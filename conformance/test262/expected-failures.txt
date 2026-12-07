@@ -1,11 +1,4 @@
-test/built-ins/JSON/stringify/value-string-escape-unicode.js
-test/built-ins/RegExp/escape/escaped-surrogates.js
-test/built-ins/String/prototype/codePointAt/return-first-code-unit.js
-test/built-ins/String/prototype/codePointAt/return-single-code-unit.js
-test/built-ins/String/prototype/isWellFormed/returns-boolean.js
 test/language/expressions/dynamic-import/await-import-evaluation.js
-test/language/expressions/greater-than/S11.8.2_A4.12_T1.js
-test/language/expressions/less-than/S11.8.1_A4.12_T1.js
 test/language/import/import-attributes/text-empty.js
 test/language/import/import-attributes/text-string.js
 test/language/import/import-attributes/text-via-namespace.js

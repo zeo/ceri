@@ -855,6 +855,19 @@ impl FunctionState {
         index
     }
 
+    fn name_js(&mut self, name: &Name) -> u32 {
+        if !name.has_surrogates() {
+            return self.name(name);
+        }
+        // keep surrogate strings out of name_index so borrow<str> lookups stay exact
+        if let Some(pos) = self.names.iter().position(|existing| existing == name) {
+            return pos as u32;
+        }
+        let index = self.names.len() as u32;
+        self.names.push(name.clone());
+        index
+    }
+
     fn emit(&mut self, op: Op) -> usize {
         self.ops.push(op);
         self.ops.len() - 1
@@ -1249,6 +1262,10 @@ impl Compiler {
 
     fn name(&mut self, name: &str) -> u32 {
         self.state().name(name)
+    }
+
+    fn name_js(&mut self, name: &Name) -> u32 {
+        self.state().name_js(name)
     }
 
     // v8's call printer names the iterated expression, and a call by its callee with both ways
@@ -4349,7 +4366,7 @@ impl Compiler {
                 self.emit(Op::BigInt(index));
             }
             Expr::String(value) => {
-                let index = self.name(value);
+                let index = self.name_js(value);
                 self.emit(Op::String(index));
             }
             Expr::Bool(true) => {
@@ -4362,7 +4379,7 @@ impl Compiler {
                 self.emit(Op::Null);
             }
             Expr::Regex { pattern, flags } => {
-                let pattern = self.name(pattern);
+                let pattern = self.name_js(pattern);
                 let flags = self.name(flags);
                 self.emit(Op::Regex { pattern, flags });
             }
@@ -4373,7 +4390,7 @@ impl Compiler {
                 let mut count = 0u16;
                 for (index, quasi) in quasis.iter().enumerate() {
                     if !quasi.is_empty() {
-                        let name = self.name(quasi);
+                        let name = self.name_js(quasi);
                         self.emit(Op::String(name));
                         count += 1;
                     }
@@ -6101,7 +6118,7 @@ fn remap_op_targets(op: &mut Op, remap: &[u32]) {
 }
 
 // checks whether a compiled child (or any descendant) touches the scope at target_depth
-// relative to the closure.scope it receives, or uses dynamic/block scope ops that could
+// relative to the closure.scope it receives, or uses dynamic scope ops that could
 fn captures_scope_at(code: &Code, target_depth: u16) -> bool {
     if code.captures_nothing {
         return false;
@@ -6114,13 +6131,16 @@ fn captures_scope_at(code: &Code, target_depth: u16) -> bool {
     } else {
         target_depth.saturating_add(1)
     };
+    let mut nested = 0u16;
     for &op in &code.ops {
         match op {
-            Op::PushScope(_)
-            | Op::PushVarScope(_)
-            | Op::PopScope
-            | Op::CloneScope
-            | Op::Class { .. }
+            Op::PushScope(_) | Op::PushVarScope(_) => {
+                nested = nested.saturating_add(1);
+            }
+            Op::PopScope => {
+                nested = nested.saturating_sub(1);
+            }
+            Op::Class { .. }
             | Op::CallEval(_)
             | Op::CallEvalSpread
             | Op::TailCallEval(_)
@@ -6143,12 +6163,15 @@ fn captures_scope_at(code: &Code, target_depth: u16) -> bool {
             | Op::GetLocalMethod { depth, .. }
             | Op::SetLocalPop { depth, .. }
             | Op::UpdateLocalPop { depth, .. }
-                if depth == check_depth =>
+                if depth == check_depth.saturating_add(nested) =>
             {
                 return true;
             }
             Op::Closure(index)
-                if captures_scope_at(&code.children[index as usize], check_depth) =>
+                if captures_scope_at(
+                    &code.children[index as usize],
+                    check_depth.saturating_add(nested),
+                ) =>
             {
                 return true;
             }
@@ -6198,8 +6221,15 @@ fn shift_captured_depths(code: &mut Code, above_depth: u16) {
     } else {
         above_depth.saturating_add(1)
     };
+    let mut nested = 0u16;
     for op in &mut code.ops {
         match op {
+            Op::PushScope(_) | Op::PushVarScope(_) => {
+                nested = nested.saturating_add(1);
+            }
+            Op::PopScope => {
+                nested = nested.saturating_sub(1);
+            }
             Op::GetLocal { depth, .. }
             | Op::SetLocal { depth, .. }
             | Op::InitLocal { depth, .. }
@@ -6208,20 +6238,21 @@ fn shift_captured_depths(code: &mut Code, above_depth: u16) {
             | Op::GetLocalMethod { depth, .. }
             | Op::SetLocalPop { depth, .. }
             | Op::UpdateLocalPop { depth, .. }
-                if *depth > threshold && *depth != GLOBAL =>
+                if *depth > threshold.saturating_add(nested) && *depth != GLOBAL =>
             {
                 *depth -= 1;
+            }
+            Op::Closure(index) => {
+                let child = &mut code.children[*index as usize];
+                if !child.captures_nothing {
+                    let child_mut = Rc::get_mut(child).expect("compiled child code is unique");
+                    shift_captured_depths(child_mut, threshold.saturating_add(nested));
+                }
             }
             _ => {}
         }
     }
     code.max_scope_depth = compute_max_scope_depth(&code.ops);
-    for child in &mut code.children {
-        if !child.captures_nothing {
-            let child_mut = Rc::get_mut(child).expect("compiled child code is unique");
-            shift_captured_depths(child_mut, threshold);
-        }
-    }
 }
 
 fn is_split_regex_pop(

@@ -1,6 +1,4 @@
-// document.startViewTransition: the update callback runs at the next rendering opportunity and
-// its promises settle as the spec orders them; the engine draws no snapshot animation, so a
-// transition is finished as soon as its update is done
+// view transition lifecycle wired to document snapshot state machine
 
 use super::object::{JsObject, ObjectClass, Property, new_object};
 use super::operations::is_callable;
@@ -25,6 +23,9 @@ pub(super) struct ViewTransition {
     ready: PromiseHandle,
     finished: PromiseHandle,
     skipped: Cell<bool>,
+    animating: Cell<bool>,
+    duration_ms: Cell<u64>,
+    had_named_old: Cell<bool>,
 }
 
 impl ViewTransition {
@@ -61,10 +62,43 @@ impl ScriptRuntime {
             ready,
             finished: Self::pending_promise(),
             skipped: Cell::new(false),
+            animating: Cell::new(false),
+            duration_ms: Cell::new(250),
+            had_named_old: Cell::new(false),
         });
         // a newer transition skips the one still under way
         if let Some((_, previous)) = self.view_transition.take() {
             self.skip_view_transition(&previous);
+        }
+        self.document.borrow_mut().start_view_transition(self.clock);
+        let old_layout = self.measure_layout();
+        if let Some(layout) = old_layout {
+            match layout.capture_view_transition_snapshots() {
+                Ok(old_captures) => {
+                    transition
+                        .had_named_old
+                        .set(old_captures.iter().any(|c| c.name != "root"));
+                    let captured = self
+                        .document
+                        .borrow_mut()
+                        .capture_view_transition_old(old_captures);
+                    if captured.is_err() {
+                        self.skip_view_transition_with(
+                            &transition,
+                            "InvalidStateError",
+                            "Duplicate view-transition-name",
+                        );
+                    }
+                }
+                Err(msg) => {
+                    self.skip_view_transition_with(&transition, "InvalidStateError", msg);
+                }
+            }
+        } else {
+            let _ = self
+                .document
+                .borrow_mut()
+                .capture_view_transition_old(Vec::new());
         }
         let object = new_object(JsObject::with_prototype(
             Some(self.intrinsics.hosts["ViewTransition"].clone()),
@@ -107,11 +141,28 @@ impl ScriptRuntime {
     }
 
     fn skip_view_transition(&mut self, transition: &Rc<ViewTransition>) {
+        self.skip_view_transition_with(transition, "AbortError", "Transition was skipped");
+    }
+
+    fn skip_view_transition_with(
+        &mut self,
+        transition: &Rc<ViewTransition>,
+        error_name: &str,
+        message: &str,
+    ) {
         if transition.skipped.replace(true) {
             return;
         }
-        let reason = dom_exception("AbortError", "Transition was skipped");
+        self.document.borrow_mut().skip_view_transition();
+        let reason = dom_exception(error_name, message);
         self.settle_promise(&transition.ready, PromiseOutcome::Rejected(reason));
+        if transition.animating.replace(false) {
+            self.settle_promise(
+                &transition.finished,
+                PromiseOutcome::Fulfilled(Value::Undefined),
+            );
+            self.end_view_transition(transition);
+        }
     }
 
     fn end_view_transition(&mut self, transition: &Rc<ViewTransition>) {
@@ -122,6 +173,30 @@ impl ScriptRuntime {
         {
             self.view_transition = None;
         }
+    }
+
+    pub(super) fn pump_view_transition(&mut self) -> Result<(), ScriptError> {
+        let Some((_, transition)) = self.view_transition.clone() else {
+            return Ok(());
+        };
+        if !transition.animating.get() {
+            return Ok(());
+        }
+        let duration = transition.duration_ms.get();
+        let still_animating = self
+            .document
+            .borrow_mut()
+            .advance_view_transition(self.clock, duration);
+        if !still_animating {
+            transition.animating.set(false);
+            self.settle_promise(
+                &transition.finished,
+                PromiseOutcome::Fulfilled(Value::Undefined),
+            );
+            self.end_view_transition(&transition);
+            self.drain_microtasks()?;
+        }
+        Ok(())
     }
 
     pub(super) fn step_view_transition(
@@ -166,17 +241,88 @@ impl ScriptRuntime {
                     &transition.update_done,
                     PromiseOutcome::Fulfilled(Value::Undefined),
                 );
+                if transition.skipped.get() {
+                    self.settle_promise(
+                        &transition.finished,
+                        PromiseOutcome::Fulfilled(Value::Undefined),
+                    );
+                    self.end_view_transition(transition);
+                    return Ok(Value::Undefined);
+                }
+                let new_layout = self.measure_layout();
+                let Some(layout) = new_layout else {
+                    let _ = self
+                        .document
+                        .borrow_mut()
+                        .activate_view_transition(Vec::new(), self.clock);
+                    let _ = self
+                        .document
+                        .borrow_mut()
+                        .advance_view_transition(self.clock.saturating_add(250), 250);
+                    self.settle_promise(
+                        &transition.ready,
+                        PromiseOutcome::Fulfilled(Value::Undefined),
+                    );
+                    self.settle_promise(
+                        &transition.finished,
+                        PromiseOutcome::Fulfilled(Value::Undefined),
+                    );
+                    self.end_view_transition(transition);
+                    return Ok(Value::Undefined);
+                };
+                let new_captures = match layout.capture_view_transition_snapshots() {
+                    Ok(captures) => captures,
+                    Err(msg) => {
+                        self.skip_view_transition_with(transition, "InvalidStateError", msg);
+                        self.settle_promise(
+                            &transition.finished,
+                            PromiseOutcome::Fulfilled(Value::Undefined),
+                        );
+                        self.end_view_transition(transition);
+                        return Ok(Value::Undefined);
+                    }
+                };
+                let has_named =
+                    transition.had_named_old.get() || new_captures.iter().any(|c| c.name != "root");
+                let activated = self
+                    .document
+                    .borrow_mut()
+                    .activate_view_transition(new_captures, self.clock);
+                if let Err(msg) = activated {
+                    self.skip_view_transition_with(transition, "InvalidStateError", msg);
+                    self.settle_promise(
+                        &transition.finished,
+                        PromiseOutcome::Fulfilled(Value::Undefined),
+                    );
+                    self.end_view_transition(transition);
+                    return Ok(Value::Undefined);
+                }
+                let names = self.document.borrow().view_transition_group_names();
+                let (max_duration, has_author_rule, reduced_motion) =
+                    self.view_transition_timing(&names);
                 self.settle_promise(
                     &transition.ready,
                     PromiseOutcome::Fulfilled(Value::Undefined),
                 );
-                self.settle_promise(
-                    &transition.finished,
-                    PromiseOutcome::Fulfilled(Value::Undefined),
-                );
-                self.end_view_transition(transition);
+                // animate across frames when named participants or author rules drive a transition
+                if !reduced_motion && max_duration > 0 && (has_named || has_author_rule) {
+                    transition.duration_ms.set(max_duration);
+                    transition.animating.set(true);
+                } else {
+                    let finish_dur = max_duration.max(250);
+                    let _ = self
+                        .document
+                        .borrow_mut()
+                        .advance_view_transition(self.clock.saturating_add(finish_dur), finish_dur);
+                    self.settle_promise(
+                        &transition.finished,
+                        PromiseOutcome::Fulfilled(Value::Undefined),
+                    );
+                    self.end_view_transition(transition);
+                }
             }
             TransitionStep::Failed => {
+                self.document.borrow_mut().skip_view_transition();
                 self.settle_promise(
                     &transition.update_done,
                     PromiseOutcome::Rejected(settled.clone()),

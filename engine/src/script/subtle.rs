@@ -1,16 +1,38 @@
-// pure-rust webcrypto subtlecrypto: digest, hmac, aes-gcm (nist sp 800-38d), hkdf (rfc 5869), pbkdf2 (rfc 2898)
+// pure-rust webcrypto subtlecrypto: digest, hmac, aes-gcm/cbc/ctr, hkdf, pbkdf2, ecdsa/ecdh p-256
 
+use super::p256;
 use super::*;
 
 const MAX_DERIVE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AES_GCM_PLAINTEXT: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CryptoKeyType {
+    Secret,
+    Public,
+    Private,
+}
+
+impl CryptoKeyType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CryptoKeyAlgorithm {
     Hmac { hash: String },
     AesGcm { length_bits: u16 },
+    AesCbc { length_bits: u16 },
+    AesCtr { length_bits: u16 },
     Hkdf,
     Pbkdf2,
+    Ecdsa { named_curve: &'static str },
+    Ecdh { named_curve: &'static str },
 }
 
 impl CryptoKeyAlgorithm {
@@ -18,18 +40,42 @@ impl CryptoKeyAlgorithm {
         match self {
             Self::Hmac { .. } => "HMAC",
             Self::AesGcm { .. } => "AES-GCM",
+            Self::AesCbc { .. } => "AES-CBC",
+            Self::AesCtr { .. } => "AES-CTR",
             Self::Hkdf => "HKDF",
             Self::Pbkdf2 => "PBKDF2",
+            Self::Ecdsa { .. } => "ECDSA",
+            Self::Ecdh { .. } => "ECDH",
         }
     }
 }
 
 pub(super) struct CryptoKeyData {
+    pub(super) key_type: CryptoKeyType,
     pub(super) extractable: bool,
     pub(super) algorithm: CryptoKeyAlgorithm,
     pub(super) usages: Vec<String>,
     pub(super) bytes: Vec<u8>,
 }
+
+const AES_INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+];
 
 const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -141,6 +187,60 @@ impl AesKey {
                 }
             }
             add_rk(&mut s, &self.round_keys[r]);
+        }
+        s
+    }
+
+    fn decrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+        let mut s = block;
+        let add_rk = |state: &mut [u8; 16], rk: &[u8; 16]| {
+            for (dst, &k) in state.iter_mut().zip(rk.iter()) {
+                *dst ^= k;
+            }
+        };
+        let xtime = |x: u8| -> u8 { (x << 1) ^ (0u8.wrapping_sub(x >> 7) & 0x1b) };
+        let mul = |x: u8, c: u8| -> u8 {
+            let x2 = xtime(x);
+            let x4 = xtime(x2);
+            let x8 = xtime(x4);
+            match c {
+                9 => x8 ^ x,
+                11 => x8 ^ x2 ^ x,
+                13 => x8 ^ x4 ^ x,
+                _ => x8 ^ x4 ^ x2,
+            }
+        };
+
+        add_rk(&mut s, &self.round_keys[self.rounds]);
+        for r in (0..self.rounds).rev() {
+            // inverse shift rows
+            let t1 = s[13];
+            s[13] = s[9];
+            s[9] = s[5];
+            s[5] = s[1];
+            s[1] = t1;
+            s.swap(2, 10);
+            s.swap(6, 14);
+            let t3 = s[3];
+            s[3] = s[7];
+            s[7] = s[11];
+            s[11] = s[15];
+            s[15] = t3;
+
+            for byte in &mut s {
+                *byte = AES_INV_SBOX[usize::from(*byte)];
+            }
+            add_rk(&mut s, &self.round_keys[r]);
+            if r > 0 {
+                for col in 0..4 {
+                    let i = col * 4;
+                    let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    s[i] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
+                    s[i + 1] = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13);
+                    s[i + 2] = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11);
+                    s[i + 3] = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14);
+                }
+            }
         }
         s
     }
@@ -319,6 +419,161 @@ pub(super) fn aes_gcm_decrypt(
     Ok(gctr(&aes, icb, ct))
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn aes_cbc_encrypt(
+    key: &[u8],
+    iv: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, (&'static str, String)> {
+    if iv.len() != 16 {
+        return Err(("OperationError", "AES-CBC iv must be 16 bytes".to_string()));
+    }
+    if plaintext.len() > MAX_AES_GCM_PLAINTEXT {
+        return Err((
+            "OperationError",
+            "AES-CBC plaintext exceeds maximum size".to_string(),
+        ));
+    }
+    let aes = AesKey::new(key).ok_or_else(|| {
+        (
+            "DataError",
+            "AES-CBC key must be 128, 192, or 256 bits".to_string(),
+        )
+    })?;
+    let pad = 16 - (plaintext.len() % 16);
+    let total = plaintext.len() + pad;
+    let mut out = Vec::with_capacity(total);
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    let full = plaintext.len() - (plaintext.len() % 16);
+    for chunk in plaintext[..full].as_chunks::<16>().0 {
+        let mut x = *chunk;
+        for (dst, &p) in x.iter_mut().zip(prev.iter()) {
+            *dst ^= p;
+        }
+        let enc = aes.encrypt_block(x);
+        out.extend_from_slice(&enc);
+        prev = enc;
+    }
+    let mut last = [pad as u8; 16];
+    let rem = &plaintext[full..];
+    last[..rem.len()].copy_from_slice(rem);
+    for (dst, &p) in last.iter_mut().zip(prev.iter()) {
+        *dst ^= p;
+    }
+    out.extend_from_slice(&aes.encrypt_block(last));
+    Ok(out)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn aes_cbc_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, (&'static str, String)> {
+    if iv.len() != 16 {
+        return Err(("OperationError", "AES-CBC iv must be 16 bytes".to_string()));
+    }
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return Err((
+            "OperationError",
+            "AES-CBC ciphertext must be a non-empty multiple of 16 bytes".to_string(),
+        ));
+    }
+    let aes = AesKey::new(key).ok_or_else(|| {
+        (
+            "DataError",
+            "AES-CBC key must be 128, 192, or 256 bits".to_string(),
+        )
+    })?;
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    for chunk in ciphertext.as_chunks::<16>().0 {
+        let dec = aes.decrypt_block(*chunk);
+        let mut pt = [0u8; 16];
+        for i in 0..16 {
+            pt[i] = dec[i] ^ prev[i];
+        }
+        out.extend_from_slice(&pt);
+        prev = *chunk;
+    }
+    // constant-time pkcs7 padding validation over the final block
+    let last_block = &out[out.len() - 16..];
+    let pad = last_block[15];
+    let mut bad = u8::from(pad == 0 || pad > 16);
+    for (idx, &byte) in last_block.iter().enumerate() {
+        let in_pad = u8::from(idx >= 16usize.saturating_sub(usize::from(pad)));
+        bad |= (byte ^ pad) & 0u8.wrapping_sub(in_pad);
+    }
+    if bad != 0 {
+        return Err((
+            "OperationError",
+            "AES-CBC invalid PKCS#7 padding".to_string(),
+        ));
+    }
+    out.truncate(out.len() - usize::from(pad));
+    Ok(out)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn aes_ctr_crypt(
+    key: &[u8],
+    counter: &[u8],
+    length_bits: u32,
+    input: &[u8],
+) -> Result<Vec<u8>, (&'static str, String)> {
+    if counter.len() != 16 {
+        return Err((
+            "OperationError",
+            "AES-CTR counter must be 16 bytes".to_string(),
+        ));
+    }
+    if length_bits == 0 || length_bits > 128 {
+        return Err((
+            "OperationError",
+            format!("AES-CTR counter length {length_bits} must be in 1..=128"),
+        ));
+    }
+    if input.len() > MAX_AES_GCM_PLAINTEXT {
+        return Err((
+            "OperationError",
+            "AES-CTR input exceeds maximum size".to_string(),
+        ));
+    }
+    let blocks = input.len().div_ceil(16);
+    if length_bits < 128 && (blocks as u128) > (1u128 << length_bits) {
+        return Err((
+            "OperationError",
+            "AES-CTR message exceeds counter period".to_string(),
+        ));
+    }
+    let aes = AesKey::new(key).ok_or_else(|| {
+        (
+            "DataError",
+            "AES-CTR key must be 128, 192, or 256 bits".to_string(),
+        )
+    })?;
+    let mut cb_arr = [0u8; 16];
+    cb_arr.copy_from_slice(counter);
+    let mut cb = u128::from_be_bytes(cb_arr);
+    let mask = if length_bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << length_bits) - 1
+    };
+    let mut out = Vec::with_capacity(input.len());
+    for chunk in input.chunks(16) {
+        let ks = aes.encrypt_block(cb.to_be_bytes());
+        for (&p, &k) in chunk.iter().zip(ks.iter()) {
+            out.push(p ^ k);
+        }
+        let next_low = cb.wrapping_add(1) & mask;
+        cb = (cb & !mask) | next_low;
+    }
+    Ok(out)
+}
+
 fn hash_output_size(hash: &str) -> Option<usize> {
     match hash {
         "SHA-1" => Some(20),
@@ -456,16 +711,22 @@ pub(super) fn pbkdf2_derive(
     Ok(out)
 }
 
-fn aes_gcm_jwk_alg(bits: u16) -> &'static str {
-    match bits {
-        128 => "A128GCM",
-        192 => "A192GCM",
-        256 => "A256GCM",
-        _ => "A256GCM",
+fn aes_jwk_alg(alg_name: &str, bits: u16) -> &'static str {
+    match (alg_name, bits) {
+        ("AES-GCM", 128) => "A128GCM",
+        ("AES-GCM", 192) => "A192GCM",
+        ("AES-GCM", _) => "A256GCM",
+        ("AES-CBC", 128) => "A128CBC",
+        ("AES-CBC", 192) => "A192CBC",
+        ("AES-CBC", _) => "A256CBC",
+        ("AES-CTR", 128) => "A128CTR",
+        ("AES-CTR", 192) => "A192CTR",
+        _ => "A256CTR",
     }
 }
 
-fn jwk_aes_gcm_bytes(
+fn jwk_aes_bytes(
+    alg_name: &str,
     value: Option<&Value>,
     extractable: bool,
 ) -> Result<Vec<u8>, (&'static str, String)> {
@@ -477,7 +738,7 @@ fn jwk_aes_gcm_bytes(
     if kty != "oct" {
         return Err((
             "DataError",
-            format!("AES-GCM JWK kty must be oct, got {kty}"),
+            format!("{alg_name} JWK kty must be oct, got {kty}"),
         ));
     }
     if let Some(ext_val) = obj.get("ext")
@@ -490,31 +751,172 @@ fn jwk_aes_gcm_bytes(
         ));
     }
     let Some(k_val) = obj.get("k") else {
-        return Err(("DataError", "AES-GCM JWK requires k".to_string()));
+        return Err(("DataError", format!("{alg_name} JWK requires k")));
     };
     let bytes = subtle_base64url_decode(&k_val.string_value()).ok_or_else(|| {
         (
             "DataError",
-            "AES-GCM JWK k is not valid base64url".to_string(),
+            format!("{alg_name} JWK k is not valid base64url"),
         )
     })?;
     if !matches!(bytes.len(), 16 | 24 | 32) {
         return Err((
             "DataError",
-            format!("AES-GCM key length {} bits is invalid", bytes.len() * 8),
+            format!("{alg_name} key length {} bits is invalid", bytes.len() * 8),
         ));
     }
     if let Some(alg_val) = obj.get("alg") {
         let alg = alg_val.string_value();
-        let expected = aes_gcm_jwk_alg((bytes.len() * 8) as u16);
+        let expected = aes_jwk_alg(alg_name, (bytes.len() * 8) as u16);
         if alg != expected {
             return Err((
                 "DataError",
-                format!("AES-GCM JWK alg {alg} does not match {expected}"),
+                format!("{alg_name} JWK alg {alg} does not match {expected}"),
             ));
         }
     }
     Ok(bytes)
+}
+
+fn parse_named_curve(value: Option<&Value>) -> Result<&'static str, SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "EC algorithm requires namedCurve".to_string()));
+    };
+    let curve = obj
+        .borrow()
+        .get("namedCurve")
+        .map(Value::string_value)
+        .unwrap_or_default();
+    match curve.as_str() {
+        "P-256" => Ok("P-256"),
+        other => Err((
+            "NotSupportedError",
+            format!("unsupported namedCurve '{other}'"),
+        )),
+    }
+}
+
+fn parse_jwk_ec_key(
+    alg_name: &str,
+    value: Option<&Value>,
+    extractable: bool,
+) -> Result<(CryptoKeyType, Vec<u8>), SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "JWK keyData must be an object".to_string()));
+    };
+    let obj = obj.borrow();
+    let kty = obj.get("kty").map(Value::string_value).unwrap_or_default();
+    if kty != "EC" {
+        return Err((
+            "DataError",
+            format!("{alg_name} JWK kty must be EC, got {kty}"),
+        ));
+    }
+    let crv = obj.get("crv").map(Value::string_value).unwrap_or_default();
+    if crv != "P-256" {
+        return Err((
+            "DataError",
+            format!("{alg_name} JWK crv must be P-256, got {crv}"),
+        ));
+    }
+    if let Some(ext_val) = obj.get("ext")
+        && extractable
+        && !ext_val.truthy()
+    {
+        return Err((
+            "DataError",
+            "JWK ext is false for extractable key".to_string(),
+        ));
+    }
+    if alg_name == "ECDSA"
+        && let Some(alg_val) = obj.get("alg")
+    {
+        let alg = alg_val.string_value();
+        if alg != "ES256" {
+            return Err((
+                "DataError",
+                format!("ECDSA P-256 JWK alg {alg} does not match ES256"),
+            ));
+        }
+    }
+    let decode_coord = |field: &str| -> Result<[u8; 32], SubtleErr> {
+        let Some(v) = obj.get(field) else {
+            return Err(("DataError", format!("{alg_name} JWK requires {field}")));
+        };
+        let raw = subtle_base64url_decode(&v.string_value()).ok_or_else(|| {
+            (
+                "DataError",
+                format!("{alg_name} JWK {field} is not valid base64url"),
+            )
+        })?;
+        if raw.len() != 32 {
+            return Err((
+                "DataError",
+                format!("{alg_name} JWK {field} must be 32 bytes"),
+            ));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&raw);
+        Ok(arr)
+    };
+    let x = decode_coord("x")?;
+    let y = decode_coord("y")?;
+    let mut raw_pub = [0u8; 65];
+    raw_pub[0] = 0x04;
+    raw_pub[1..33].copy_from_slice(&x);
+    raw_pub[33..65].copy_from_slice(&y);
+    let pub_pt = p256::decode_public_point(&raw_pub).map_err(|m| ("DataError", m))?;
+    if obj.get("d").is_some() {
+        let d = decode_coord("d")?;
+        let derived = p256::public_from_private(&d).map_err(|m| ("DataError", m))?;
+        if derived != pub_pt {
+            return Err((
+                "DataError",
+                "EC JWK public coordinates do not match private d".to_string(),
+            ));
+        }
+        let mut stored = Vec::with_capacity(97);
+        stored.extend_from_slice(&d);
+        stored.extend_from_slice(&pub_pt);
+        Ok((CryptoKeyType::Private, stored))
+    } else {
+        Ok((CryptoKeyType::Public, pub_pt.to_vec()))
+    }
+}
+
+fn parse_aes_cbc_params(value: Option<&Value>) -> Result<Vec<u8>, SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err((
+            "TypeError",
+            "AES-CBC algorithm must be an object".to_string(),
+        ));
+    };
+    let iv_val = obj.borrow().get("iv").cloned();
+    subtle_buffer_bytes(iv_val.as_ref()).map_err(|m| ("TypeError", m))
+}
+
+fn parse_aes_ctr_params(value: Option<&Value>) -> Result<(Vec<u8>, u32), SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err((
+            "TypeError",
+            "AES-CTR algorithm must be an object".to_string(),
+        ));
+    };
+    let (ctr_val, len_val) = {
+        let b = obj.borrow();
+        (b.get("counter").cloned(), b.get("length").cloned())
+    };
+    let counter = subtle_buffer_bytes(ctr_val.as_ref()).map_err(|m| ("TypeError", m))?;
+    let len_f = len_val
+        .and_then(|v| v.number().ok())
+        .ok_or_else(|| ("TypeError", "AES-CTR length must be a number".to_string()))?;
+    if !len_f.is_finite() || len_f < 1.0 || len_f > 128.0 {
+        return Err((
+            "OperationError",
+            "AES-CTR length must be between 1 and 128".to_string(),
+        ));
+    }
+    Ok((counter, len_f.trunc() as u32))
 }
 
 fn parse_hash_prop(value: Option<&Value>) -> Result<String, (&'static str, String)> {
@@ -620,11 +1022,12 @@ impl ScriptRuntime {
         ))
     }
 
-    fn subtle_key_usages_for(
+    fn subtle_key_usages_for_opt(
         &mut self,
         value: Option<&Value>,
         allowed: &[&str],
         alg_label: &str,
+        allow_empty: bool,
     ) -> Result<Vec<String>, (&'static str, String)> {
         let Some(value) = value.map(Value::resolve) else {
             return Err(("TypeError", "key usages are required".to_string()));
@@ -645,15 +1048,25 @@ impl ScriptRuntime {
                 usages.push(name);
             }
         }
-        if usages.is_empty() {
+        if !allow_empty && usages.is_empty() {
             return Err(("SyntaxError", "key usages cannot be empty".to_string()));
         }
         Ok(usages)
     }
 
+    fn subtle_key_usages_for(
+        &mut self,
+        value: Option<&Value>,
+        allowed: &[&str],
+        alg_label: &str,
+    ) -> Result<Vec<String>, (&'static str, String)> {
+        self.subtle_key_usages_for_opt(value, allowed, alg_label, false)
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn make_crypto_key(
         &mut self,
+        key_type: CryptoKeyType,
         extractable: bool,
         algorithm: CryptoKeyAlgorithm,
         usages: Vec<String>,
@@ -674,8 +1087,10 @@ impl ScriptRuntime {
                     ),
                 ])
             }
-            CryptoKeyAlgorithm::AesGcm { length_bits } => plain_object(vec![
-                ("name".to_string(), Value::String("AES-GCM".into())),
+            CryptoKeyAlgorithm::AesGcm { length_bits }
+            | CryptoKeyAlgorithm::AesCbc { length_bits }
+            | CryptoKeyAlgorithm::AesCtr { length_bits } => plain_object(vec![
+                ("name".to_string(), Value::String(algorithm.name().into())),
                 ("length".to_string(), Value::Number(f64::from(*length_bits))),
             ]),
             CryptoKeyAlgorithm::Hkdf => {
@@ -684,6 +1099,14 @@ impl ScriptRuntime {
             CryptoKeyAlgorithm::Pbkdf2 => {
                 plain_object(vec![("name".to_string(), Value::String("PBKDF2".into()))])
             }
+            CryptoKeyAlgorithm::Ecdsa { named_curve }
+            | CryptoKeyAlgorithm::Ecdh { named_curve } => plain_object(vec![
+                ("name".to_string(), Value::String(algorithm.name().into())),
+                (
+                    "namedCurve".to_string(),
+                    Value::String((*named_curve).into()),
+                ),
+            ]),
         };
         let usages_arr = Self::new_array(
             usages
@@ -694,7 +1117,7 @@ impl ScriptRuntime {
         let obj = new_object(JsObject::new());
         {
             let mut borrowed = obj.borrow_mut();
-            borrowed.insert("type".to_string(), Value::String("secret".into()));
+            borrowed.insert("type".to_string(), Value::String(key_type.as_str().into()));
             borrowed.insert("extractable".to_string(), Value::Bool(extractable));
             borrowed.insert("algorithm".to_string(), alg_obj);
             borrowed.insert("usages".to_string(), usages_arr);
@@ -706,6 +1129,7 @@ impl ScriptRuntime {
         self.crypto_keys.insert(
             obj.id(),
             CryptoKeyData {
+                key_type,
                 extractable,
                 algorithm,
                 usages,
@@ -773,6 +1197,7 @@ impl ScriptRuntime {
                     }
                 };
                 let key = self.make_crypto_key(
+                    CryptoKeyType::Secret,
                     extractable,
                     CryptoKeyAlgorithm::Hmac { hash },
                     usages,
@@ -780,11 +1205,11 @@ impl ScriptRuntime {
                 );
                 Ok(Value::Promise(self.fulfilled_promise(key)))
             }
-            "AES-GCM" => {
+            "AES-GCM" | "AES-CBC" | "AES-CTR" => {
                 let usages = match self.subtle_key_usages_for(
                     arguments.get(4),
                     &["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-                    "AES-GCM",
+                    &alg_name,
                 ) {
                     Ok(u) => u,
                     Err((n, m)) => return self.subtle_reject(n, m),
@@ -798,12 +1223,12 @@ impl ScriptRuntime {
                         if !matches!(b.len(), 16 | 24 | 32) {
                             return self.subtle_reject(
                                 "DataError",
-                                format!("AES-GCM key length {} bits is invalid", b.len() * 8),
+                                format!("{alg_name} key length {} bits is invalid", b.len() * 8),
                             );
                         }
                         b
                     }
-                    "jwk" => match jwk_aes_gcm_bytes(arguments.get(1), extractable) {
+                    "jwk" => match jwk_aes_bytes(&alg_name, arguments.get(1), extractable) {
                         Ok(b) => b,
                         Err((n, m)) => return self.subtle_reject(n, m),
                     },
@@ -815,13 +1240,22 @@ impl ScriptRuntime {
                     }
                 };
                 let length_bits = (key_bytes.len() * 8) as u16;
+                let alg = match alg_name.as_str() {
+                    "AES-GCM" => CryptoKeyAlgorithm::AesGcm { length_bits },
+                    "AES-CBC" => CryptoKeyAlgorithm::AesCbc { length_bits },
+                    _ => CryptoKeyAlgorithm::AesCtr { length_bits },
+                };
                 let key = self.make_crypto_key(
+                    CryptoKeyType::Secret,
                     extractable,
-                    CryptoKeyAlgorithm::AesGcm { length_bits },
+                    alg,
                     usages,
                     key_bytes,
                 );
                 Ok(Value::Promise(self.fulfilled_promise(key)))
+            }
+            "ECDSA" | "ECDH" => {
+                self.subtle_import_ec_key(&format, &alg_name, arguments, extractable)
             }
             "HKDF" | "PBKDF2" => {
                 if format != "raw" {
@@ -853,7 +1287,8 @@ impl ScriptRuntime {
                 } else {
                     CryptoKeyAlgorithm::Pbkdf2
                 };
-                let key = self.make_crypto_key(false, alg, usages, key_bytes);
+                let key =
+                    self.make_crypto_key(CryptoKeyType::Secret, false, alg, usages, key_bytes);
                 Ok(Value::Promise(self.fulfilled_promise(key)))
             }
             _ => self.subtle_reject(
@@ -864,12 +1299,97 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn subtle_import_ec_key(
+        &mut self,
+        format: &str,
+        alg_name: &str,
+        arguments: &[Value],
+        extractable: bool,
+    ) -> Result<Value, ScriptError> {
+        let named_curve = match parse_named_curve(arguments.get(2)) {
+            Ok(c) => c,
+            Err((n, m)) => return self.subtle_reject(n, m),
+        };
+        let (key_type, key_bytes) = match format {
+            "raw" => {
+                let raw = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let pt = match p256::decode_public_point(&raw) {
+                    Ok(p) => p,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                (CryptoKeyType::Public, pt.to_vec())
+            }
+            "spki" => {
+                let der = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let pt = match p256::decode_spki(&der) {
+                    Ok(p) => p,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                (CryptoKeyType::Public, pt.to_vec())
+            }
+            "pkcs8" => {
+                let der = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let (d, pt) = match p256::decode_pkcs8(&der) {
+                    Ok(pair) => pair,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                let mut stored = Vec::with_capacity(97);
+                stored.extend_from_slice(&d);
+                stored.extend_from_slice(&pt);
+                (CryptoKeyType::Private, stored)
+            }
+            "jwk" => match parse_jwk_ec_key(alg_name, arguments.get(1), extractable) {
+                Ok(pair) => pair,
+                Err((n, m)) => return self.subtle_reject(n, m),
+            },
+            _ => {
+                return self.subtle_reject(
+                    "NotSupportedError",
+                    format!("SubtleCrypto.importKey does not support format {format}"),
+                );
+            }
+        };
+        let (allowed, allow_empty): (&[&str], bool) = match (alg_name, key_type) {
+            ("ECDSA", CryptoKeyType::Public) => (&["verify"], true),
+            ("ECDSA", CryptoKeyType::Private) => (&["sign"], false),
+            ("ECDH", CryptoKeyType::Public) => (&[], true),
+            ("ECDH", CryptoKeyType::Private) => (&["deriveBits", "deriveKey"], false),
+            _ => unreachable!(),
+        };
+        let usages = match self.subtle_key_usages_for_opt(
+            arguments.get(4),
+            allowed,
+            alg_name,
+            allow_empty,
+        ) {
+            Ok(u) => u,
+            Err((n, m)) => return self.subtle_reject(n, m),
+        };
+        let alg = if alg_name == "ECDSA" {
+            CryptoKeyAlgorithm::Ecdsa { named_curve }
+        } else {
+            CryptoKeyAlgorithm::Ecdh { named_curve }
+        };
+        let key = self.make_crypto_key(key_type, extractable, alg, usages, key_bytes);
+        Ok(Value::Promise(self.fulfilled_promise(key)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn subtle_call_export_key(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
         let format = arguments
             .first()
             .map(Value::string_value)
             .unwrap_or_default();
-        if format != "raw" && format != "jwk" {
+        if !matches!(format.as_str(), "raw" | "jwk" | "spki" | "pkcs8") {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.exportKey does not support format {format}"),
@@ -881,9 +1401,10 @@ impl ScriptRuntime {
                 "SubtleCrypto.exportKey requires a CryptoKey".to_string(),
             );
         };
-        let Some((extractable, algorithm, usages, bytes)) =
+        let Some((key_type, extractable, algorithm, usages, bytes)) =
             self.crypto_keys.get(&key_obj.id()).map(|data| {
                 (
+                    data.key_type,
                     data.extractable,
                     data.algorithm.clone(),
                     data.usages.clone(),
@@ -899,33 +1420,118 @@ impl ScriptRuntime {
         if !extractable {
             return self.subtle_reject("InvalidAccessError", "key is not extractable".to_string());
         }
-        let exported = if format == "raw" {
-            Value::Bytes(Rc::new(RefCell::new(bytes.into())))
-        } else {
-            let alg = match &algorithm {
-                CryptoKeyAlgorithm::Hmac { hash } => subtle_jwk_hmac_alg(hash),
-                CryptoKeyAlgorithm::AesGcm { length_bits } => aes_gcm_jwk_alg(*length_bits),
+        let exported = match format.as_str() {
+            "raw" => match key_type {
+                CryptoKeyType::Secret | CryptoKeyType::Public => {
+                    Value::Bytes(Rc::new(RefCell::new(bytes.into())))
+                }
+                CryptoKeyType::Private => {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "private keys cannot be exported in raw format".to_string(),
+                    );
+                }
+            },
+            "spki" => {
+                if key_type != CryptoKeyType::Public || bytes.len() != 65 {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "spki export requires an EC public key".to_string(),
+                    );
+                }
+                let mut pt = [0u8; 65];
+                pt.copy_from_slice(&bytes);
+                let der = p256::encode_spki(&pt);
+                Value::Bytes(Rc::new(RefCell::new(der.into())))
+            }
+            "pkcs8" => {
+                if key_type != CryptoKeyType::Private || bytes.len() != 97 {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "pkcs8 export requires an EC private key".to_string(),
+                    );
+                }
+                let mut d = [0u8; 32];
+                let mut pt = [0u8; 65];
+                d.copy_from_slice(&bytes[..32]);
+                pt.copy_from_slice(&bytes[32..97]);
+                let der = p256::encode_pkcs8(&d, &pt);
+                Value::Bytes(Rc::new(RefCell::new(der.into())))
+            }
+            "jwk" => match &algorithm {
+                CryptoKeyAlgorithm::Hmac { hash } => {
+                    let alg = subtle_jwk_hmac_alg(hash);
+                    let k = subtle_base64url_encode(&bytes);
+                    let key_ops = Self::new_array(
+                        usages
+                            .into_iter()
+                            .map(|u| Value::String(u.into()))
+                            .collect(),
+                    );
+                    self.object_from_entries(vec![
+                        ("kty".to_string(), Value::String("oct".into())),
+                        ("k".to_string(), Value::String(k.into())),
+                        ("alg".to_string(), Value::String(alg.into())),
+                        ("ext".to_string(), Value::Bool(true)),
+                        ("key_ops".to_string(), key_ops),
+                    ])
+                }
+                CryptoKeyAlgorithm::AesGcm { length_bits }
+                | CryptoKeyAlgorithm::AesCbc { length_bits }
+                | CryptoKeyAlgorithm::AesCtr { length_bits } => {
+                    let alg = aes_jwk_alg(algorithm.name(), *length_bits);
+                    let k = subtle_base64url_encode(&bytes);
+                    let key_ops = Self::new_array(
+                        usages
+                            .into_iter()
+                            .map(|u| Value::String(u.into()))
+                            .collect(),
+                    );
+                    self.object_from_entries(vec![
+                        ("kty".to_string(), Value::String("oct".into())),
+                        ("k".to_string(), Value::String(k.into())),
+                        ("alg".to_string(), Value::String(alg.into())),
+                        ("ext".to_string(), Value::Bool(true)),
+                        ("key_ops".to_string(), key_ops),
+                    ])
+                }
+                CryptoKeyAlgorithm::Ecdsa { named_curve }
+                | CryptoKeyAlgorithm::Ecdh { named_curve } => {
+                    let pub_slice = if key_type == CryptoKeyType::Private {
+                        &bytes[32..97]
+                    } else {
+                        &bytes[..65]
+                    };
+                    let x = subtle_base64url_encode(&pub_slice[1..33]);
+                    let y = subtle_base64url_encode(&pub_slice[33..65]);
+                    let key_ops = Self::new_array(
+                        usages
+                            .into_iter()
+                            .map(|u| Value::String(u.into()))
+                            .collect(),
+                    );
+                    let mut entries = vec![
+                        ("kty".to_string(), Value::String("EC".into())),
+                        ("crv".to_string(), Value::String((*named_curve).into())),
+                        ("x".to_string(), Value::String(x.into())),
+                        ("y".to_string(), Value::String(y.into())),
+                        ("ext".to_string(), Value::Bool(true)),
+                        ("key_ops".to_string(), key_ops),
+                    ];
+                    if key_type == CryptoKeyType::Private {
+                        let d = subtle_base64url_encode(&bytes[..32]);
+                        entries.push(("d".to_string(), Value::String(d.into())));
+                    }
+                    self.object_from_entries(entries)
+                }
                 CryptoKeyAlgorithm::Hkdf | CryptoKeyAlgorithm::Pbkdf2 => {
                     return self.subtle_reject(
                         "NotSupportedError",
                         format!("{} keys cannot be exported", algorithm.name()),
                     );
                 }
-            };
-            let k = subtle_base64url_encode(&bytes);
-            let key_ops = Self::new_array(
-                usages
-                    .into_iter()
-                    .map(|u| Value::String(u.into()))
-                    .collect(),
-            );
-            self.object_from_entries(vec![
-                ("kty".to_string(), Value::String("oct".into())),
-                ("k".to_string(), Value::String(k.into())),
-                ("alg".to_string(), Value::String(alg.into())),
-                ("ext".to_string(), Value::Bool(true)),
-                ("key_ops".to_string(), key_ops),
-            ])
+            },
+            _ => unreachable!(),
         };
         Ok(Value::Promise(self.fulfilled_promise(exported)))
     }
@@ -955,6 +1561,7 @@ impl ScriptRuntime {
                     return self.subtle_reject("OperationError", err.to_string());
                 }
                 let key = self.make_crypto_key(
+                    CryptoKeyType::Secret,
                     extractable,
                     CryptoKeyAlgorithm::Hmac { hash },
                     usages,
@@ -962,7 +1569,7 @@ impl ScriptRuntime {
                 );
                 Ok(Value::Promise(self.fulfilled_promise(key)))
             }
-            "AES-GCM" => {
+            "AES-GCM" | "AES-CBC" | "AES-CTR" => {
                 let length_bits = match parse_aes_gcm_length(arguments.first()) {
                     Ok(l) => l,
                     Err((n, m)) => return self.subtle_reject(n, m),
@@ -970,7 +1577,7 @@ impl ScriptRuntime {
                 let usages = match self.subtle_key_usages_for(
                     arguments.get(2),
                     &["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-                    "AES-GCM",
+                    &alg_name,
                 ) {
                     Ok(u) => u,
                     Err((n, m)) => return self.subtle_reject(n, m),
@@ -979,13 +1586,80 @@ impl ScriptRuntime {
                 if let Err(err) = fill_random(&mut key_bytes) {
                     return self.subtle_reject("OperationError", err.to_string());
                 }
+                let alg = match alg_name.as_str() {
+                    "AES-GCM" => CryptoKeyAlgorithm::AesGcm { length_bits },
+                    "AES-CBC" => CryptoKeyAlgorithm::AesCbc { length_bits },
+                    _ => CryptoKeyAlgorithm::AesCtr { length_bits },
+                };
                 let key = self.make_crypto_key(
+                    CryptoKeyType::Secret,
                     extractable,
-                    CryptoKeyAlgorithm::AesGcm { length_bits },
+                    alg,
                     usages,
                     key_bytes,
                 );
                 Ok(Value::Promise(self.fulfilled_promise(key)))
+            }
+            "ECDSA" | "ECDH" => {
+                let named_curve = match parse_named_curve(arguments.first()) {
+                    Ok(c) => c,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let allowed: &[&str] = if alg_name == "ECDSA" {
+                    &["sign", "verify"]
+                } else {
+                    &["deriveBits", "deriveKey"]
+                };
+                let usages = match self.subtle_key_usages_for(arguments.get(2), allowed, &alg_name)
+                {
+                    Ok(u) => u,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let (pub_usages, priv_usages): (Vec<String>, Vec<String>) = if alg_name == "ECDSA" {
+                    (
+                        usages.iter().filter(|u| *u == "verify").cloned().collect(),
+                        usages.iter().filter(|u| *u == "sign").cloned().collect(),
+                    )
+                } else {
+                    (Vec::new(), usages)
+                };
+                if priv_usages.is_empty() {
+                    return self.subtle_reject(
+                        "SyntaxError",
+                        format!("{alg_name} private key usages cannot be empty"),
+                    );
+                }
+                let (d, pub_pt) = match p256::generate_keypair() {
+                    Ok(pair) => pair,
+                    Err(m) => return self.subtle_reject("OperationError", m),
+                };
+                let mut priv_stored = Vec::with_capacity(97);
+                priv_stored.extend_from_slice(&d);
+                priv_stored.extend_from_slice(&pub_pt);
+                let alg = if alg_name == "ECDSA" {
+                    CryptoKeyAlgorithm::Ecdsa { named_curve }
+                } else {
+                    CryptoKeyAlgorithm::Ecdh { named_curve }
+                };
+                let public_key = self.make_crypto_key(
+                    CryptoKeyType::Public,
+                    true,
+                    alg.clone(),
+                    pub_usages,
+                    pub_pt.to_vec(),
+                );
+                let private_key = self.make_crypto_key(
+                    CryptoKeyType::Private,
+                    extractable,
+                    alg,
+                    priv_usages,
+                    priv_stored,
+                );
+                let pair = self.object_from_entries(vec![
+                    ("publicKey".to_string(), public_key),
+                    ("privateKey".to_string(), private_key),
+                ]);
+                Ok(Value::Promise(self.fulfilled_promise(pair)))
             }
             _ => self.subtle_reject(
                 "NotSupportedError",
@@ -1000,7 +1674,7 @@ impl ScriptRuntime {
             Ok(name) => name,
             Err(error) => return self.subtle_reject("TypeError", error.message),
         };
-        if alg != "HMAC" {
+        if alg != "HMAC" && alg != "ECDSA" {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.sign does not support algorithm {alg}"),
@@ -1012,22 +1686,19 @@ impl ScriptRuntime {
                 "SubtleCrypto.sign requires a CryptoKey".to_string(),
             );
         };
-        let Some((key_alg, key_bytes, can_sign)) = self.crypto_keys.get(&key_obj.id()).map(|k| {
-            (
-                k.algorithm.clone(),
-                k.bytes.clone(),
-                k.usages.iter().any(|u| u == "sign"),
-            )
-        }) else {
+        let Some((key_type, key_alg, key_bytes, can_sign)) =
+            self.crypto_keys.get(&key_obj.id()).map(|k| {
+                (
+                    k.key_type,
+                    k.algorithm.clone(),
+                    k.bytes.clone(),
+                    k.usages.iter().any(|u| u == "sign"),
+                )
+            })
+        else {
             return self.subtle_reject(
                 "TypeError",
                 "SubtleCrypto.sign requires a CryptoKey".to_string(),
-            );
-        };
-        let CryptoKeyAlgorithm::Hmac { hash } = key_alg else {
-            return self.subtle_reject(
-                "InvalidAccessError",
-                "key algorithm does not match HMAC".to_string(),
             );
         };
         if !can_sign {
@@ -1040,11 +1711,49 @@ impl ScriptRuntime {
             Ok(bytes) => bytes,
             Err(msg) => return self.subtle_reject("TypeError", msg),
         };
-        match subtle_hmac(&hash, &key_bytes, &data) {
-            Ok(mac) => Ok(Value::Promise(
-                self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(mac.into())))),
-            )),
-            Err(msg) => self.subtle_reject("NotSupportedError", msg),
+        match alg.as_str() {
+            "HMAC" => {
+                let CryptoKeyAlgorithm::Hmac { hash } = key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "key algorithm does not match HMAC".to_string(),
+                    );
+                };
+                match subtle_hmac(&hash, &key_bytes, &data) {
+                    Ok(mac) => Ok(Value::Promise(
+                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(mac.into())))),
+                    )),
+                    Err(msg) => self.subtle_reject("NotSupportedError", msg),
+                }
+            }
+            "ECDSA" => {
+                if key_type != CryptoKeyType::Private
+                    || !matches!(key_alg, CryptoKeyAlgorithm::Ecdsa { .. })
+                    || key_bytes.len() < 32
+                {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "ECDSA sign requires an ECDSA private key".to_string(),
+                    );
+                }
+                let hash = match parse_hash_prop(arguments.first()) {
+                    Ok(h) => h,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let digest = match subtle_digest(&hash, &data) {
+                    Ok(d) => d,
+                    Err(m) => return self.subtle_reject("NotSupportedError", m),
+                };
+                let mut d = [0u8; 32];
+                d.copy_from_slice(&key_bytes[..32]);
+                match p256::ecdsa_sign(&d, &hash, &digest) {
+                    Ok(sig) => Ok(Value::Promise(self.fulfilled_promise(Value::Bytes(
+                        Rc::new(RefCell::new(sig.to_vec().into())),
+                    )))),
+                    Err(m) => self.subtle_reject("OperationError", m),
+                }
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -1054,7 +1763,7 @@ impl ScriptRuntime {
             Ok(name) => name,
             Err(error) => return self.subtle_reject("TypeError", error.message),
         };
-        if alg != "HMAC" {
+        if alg != "HMAC" && alg != "ECDSA" {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.verify does not support algorithm {alg}"),
@@ -1066,22 +1775,19 @@ impl ScriptRuntime {
                 "SubtleCrypto.verify requires a CryptoKey".to_string(),
             );
         };
-        let Some((key_alg, key_bytes, can_verify)) = self.crypto_keys.get(&key_obj.id()).map(|k| {
-            (
-                k.algorithm.clone(),
-                k.bytes.clone(),
-                k.usages.iter().any(|u| u == "verify"),
-            )
-        }) else {
+        let Some((key_type, key_alg, key_bytes, can_verify)) =
+            self.crypto_keys.get(&key_obj.id()).map(|k| {
+                (
+                    k.key_type,
+                    k.algorithm.clone(),
+                    k.bytes.clone(),
+                    k.usages.iter().any(|u| u == "verify"),
+                )
+            })
+        else {
             return self.subtle_reject(
                 "TypeError",
                 "SubtleCrypto.verify requires a CryptoKey".to_string(),
-            );
-        };
-        let CryptoKeyAlgorithm::Hmac { hash } = key_alg else {
-            return self.subtle_reject(
-                "InvalidAccessError",
-                "key algorithm does not match HMAC".to_string(),
             );
         };
         if !can_verify {
@@ -1098,11 +1804,45 @@ impl ScriptRuntime {
             Ok(bytes) => bytes,
             Err(msg) => return self.subtle_reject("TypeError", msg),
         };
-        match subtle_hmac(&hash, &key_bytes, &data) {
-            Ok(expected) => Ok(Value::Promise(
-                self.fulfilled_promise(Value::Bool(ct_eq(&signature, &expected))),
-            )),
-            Err(msg) => self.subtle_reject("NotSupportedError", msg),
+        match alg.as_str() {
+            "HMAC" => {
+                let CryptoKeyAlgorithm::Hmac { hash } = key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "key algorithm does not match HMAC".to_string(),
+                    );
+                };
+                match subtle_hmac(&hash, &key_bytes, &data) {
+                    Ok(expected) => Ok(Value::Promise(
+                        self.fulfilled_promise(Value::Bool(ct_eq(&signature, &expected))),
+                    )),
+                    Err(msg) => self.subtle_reject("NotSupportedError", msg),
+                }
+            }
+            "ECDSA" => {
+                if key_type != CryptoKeyType::Public
+                    || !matches!(key_alg, CryptoKeyAlgorithm::Ecdsa { .. })
+                    || key_bytes.len() != 65
+                {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "ECDSA verify requires an ECDSA public key".to_string(),
+                    );
+                }
+                let hash = match parse_hash_prop(arguments.first()) {
+                    Ok(h) => h,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let digest = match subtle_digest(&hash, &data) {
+                    Ok(d) => d,
+                    Err(m) => return self.subtle_reject("NotSupportedError", m),
+                };
+                let mut pt = [0u8; 65];
+                pt.copy_from_slice(&key_bytes);
+                let ok = p256::ecdsa_verify(&pt, &digest, &signature);
+                Ok(Value::Promise(self.fulfilled_promise(Value::Bool(ok))))
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -1117,16 +1857,12 @@ impl ScriptRuntime {
             Ok(name) => name,
             Err(error) => return self.subtle_reject("TypeError", error.message),
         };
-        if alg != "AES-GCM" {
+        if !matches!(alg.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR") {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.{op} does not support algorithm {alg}"),
             );
         }
-        let (iv, aad, tag_bits) = match parse_aes_gcm_params(arguments.first()) {
-            Ok(p) => p,
-            Err((n, m)) => return self.subtle_reject(n, m),
-        };
         let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
             return self.subtle_reject(
                 "TypeError",
@@ -1145,10 +1881,10 @@ impl ScriptRuntime {
                 format!("SubtleCrypto.{op} requires a CryptoKey"),
             );
         };
-        if !matches!(key_alg, CryptoKeyAlgorithm::AesGcm { .. }) {
+        if key_alg.name() != alg {
             return self.subtle_reject(
                 "InvalidAccessError",
-                "key algorithm does not match AES-GCM".to_string(),
+                format!("key algorithm does not match {alg}"),
             );
         }
         if !allowed {
@@ -1161,10 +1897,37 @@ impl ScriptRuntime {
             Ok(b) => b,
             Err(m) => return self.subtle_reject("TypeError", m),
         };
-        let res = if encrypt {
-            aes_gcm_encrypt(&key_bytes, &iv, &aad, &data, tag_bits)
-        } else {
-            aes_gcm_decrypt(&key_bytes, &iv, &aad, &data, tag_bits)
+        let res = match alg.as_str() {
+            "AES-GCM" => {
+                let (iv, aad, tag_bits) = match parse_aes_gcm_params(arguments.first()) {
+                    Ok(p) => p,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                if encrypt {
+                    aes_gcm_encrypt(&key_bytes, &iv, &aad, &data, tag_bits)
+                } else {
+                    aes_gcm_decrypt(&key_bytes, &iv, &aad, &data, tag_bits)
+                }
+            }
+            "AES-CBC" => {
+                let iv = match parse_aes_cbc_params(arguments.first()) {
+                    Ok(iv) => iv,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                if encrypt {
+                    aes_cbc_encrypt(&key_bytes, &iv, &data)
+                } else {
+                    aes_cbc_decrypt(&key_bytes, &iv, &data)
+                }
+            }
+            "AES-CTR" => {
+                let (counter, len_bits) = match parse_aes_ctr_params(arguments.first()) {
+                    Ok(p) => p,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                aes_ctr_crypt(&key_bytes, &counter, len_bits, &data)
+            }
+            _ => unreachable!(),
         };
         match res {
             Ok(out) => Ok(Value::Promise(
@@ -1174,20 +1937,14 @@ impl ScriptRuntime {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     fn subtle_run_kdf(
         &self,
         alg_val: Option<&Value>,
         key_val: Option<&Value>,
         required_usage: &str,
-        out_bits: usize,
+        out_bits: Option<usize>,
     ) -> Result<Vec<u8>, (&'static str, String)> {
-        if !out_bits.is_multiple_of(8) {
-            return Err((
-                "OperationError",
-                "derived bit length must be a multiple of 8".to_string(),
-            ));
-        }
-        let out_bytes = out_bits / 8;
         let alg = subtle_algorithm_name(alg_val).map_err(|e| ("TypeError", e.message))?;
         let Some(Value::Object(key_obj)) = key_val.map(Value::resolve) else {
             return Err(("TypeError", "baseKey must be a CryptoKey".to_string()));
@@ -1201,6 +1958,79 @@ impl ScriptRuntime {
                 format!("key does not allow {required_usage} usage"),
             ));
         }
+        if alg == "ECDH" {
+            if key.key_type != CryptoKeyType::Private
+                || !matches!(key.algorithm, CryptoKeyAlgorithm::Ecdh { .. })
+                || key.bytes.len() < 32
+            {
+                return Err((
+                    "InvalidAccessError",
+                    "ECDH derivation requires an ECDH private baseKey".to_string(),
+                ));
+            }
+            let Some(Value::Object(params_obj)) = alg_val.map(Value::resolve) else {
+                return Err(("TypeError", "ECDH params must be an object".to_string()));
+            };
+            let peer_val = params_obj.borrow().get("public").cloned();
+            let Some(Value::Object(peer_obj)) = peer_val.as_ref().map(Value::resolve) else {
+                return Err((
+                    "TypeError",
+                    "ECDH params.public must be a CryptoKey".to_string(),
+                ));
+            };
+            let Some(peer_key) = self.crypto_keys.get(&peer_obj.id()) else {
+                return Err((
+                    "TypeError",
+                    "ECDH params.public must be a CryptoKey".to_string(),
+                ));
+            };
+            if peer_key.key_type != CryptoKeyType::Public
+                || peer_key.algorithm != key.algorithm
+                || peer_key.bytes.len() != 65
+            {
+                return Err((
+                    "InvalidAccessError",
+                    "ECDH public key must be a matching ECDH P-256 public key".to_string(),
+                ));
+            }
+            let bits = out_bits.unwrap_or(256);
+            if bits > 256 {
+                return Err((
+                    "OperationError",
+                    "ECDH derived bit length exceeds P-256 coordinate size (256 bits)".to_string(),
+                ));
+            }
+            let mut d = [0u8; 32];
+            let mut pt = [0u8; 65];
+            d.copy_from_slice(&key.bytes[..32]);
+            pt.copy_from_slice(&peer_key.bytes);
+            let secret = p256::ecdh_shared_secret(&d, &pt).map_err(|m| ("OperationError", m))?;
+            if bits == 0 {
+                return Ok(Vec::new());
+            }
+            let byte_len = bits.div_ceil(8);
+            let mut out = secret[..byte_len].to_vec();
+            let rem = bits % 8;
+            if rem != 0
+                && let Some(last) = out.last_mut()
+            {
+                *last &= !((1u8 << (8 - rem)) - 1);
+            }
+            return Ok(out);
+        }
+        let Some(bits) = out_bits else {
+            return Err((
+                "OperationError",
+                "deriveBits requires an explicit bit length".to_string(),
+            ));
+        };
+        if !bits.is_multiple_of(8) {
+            return Err((
+                "OperationError",
+                "derived bit length must be a multiple of 8".to_string(),
+            ));
+        }
+        let out_bytes = bits / 8;
         match alg.as_str() {
             "HKDF" => {
                 if key.algorithm != CryptoKeyAlgorithm::Hkdf {
@@ -1262,15 +2092,10 @@ impl ScriptRuntime {
     fn subtle_call_derive_bits(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
         let len_val = arguments.get(2).cloned().unwrap_or(Value::Undefined);
         let bits = match len_val {
-            Value::Null | Value::Undefined => {
-                return self.subtle_reject(
-                    "OperationError",
-                    "deriveBits requires an explicit bit length".to_string(),
-                );
-            }
+            Value::Null | Value::Undefined => None,
             v => match self.coerce_number(v) {
                 Ok(n) if n.is_finite() && n >= 0.0 && n <= (MAX_DERIVE_BYTES * 8) as f64 => {
-                    n.trunc() as usize
+                    Some(n.trunc() as usize)
                 }
                 _ => {
                     return self.subtle_reject(
@@ -1296,7 +2121,7 @@ impl ScriptRuntime {
         };
         let extractable = arguments.get(3).is_some_and(Value::truthy);
         let (target_alg, bits, usages) = match derived_alg.as_str() {
-            "AES-GCM" => {
+            "AES-GCM" | "AES-CBC" | "AES-CTR" => {
                 let len = match parse_aes_gcm_length(arguments.get(2)) {
                     Ok(l) => l,
                     Err((n, m)) => return self.subtle_reject(n, m),
@@ -1304,16 +2129,17 @@ impl ScriptRuntime {
                 let usages = match self.subtle_key_usages_for(
                     arguments.get(4),
                     &["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-                    "AES-GCM",
+                    &derived_alg,
                 ) {
                     Ok(u) => u,
                     Err((n, m)) => return self.subtle_reject(n, m),
                 };
-                (
-                    CryptoKeyAlgorithm::AesGcm { length_bits: len },
-                    usize::from(len),
-                    usages,
-                )
+                let alg = match derived_alg.as_str() {
+                    "AES-GCM" => CryptoKeyAlgorithm::AesGcm { length_bits: len },
+                    "AES-CBC" => CryptoKeyAlgorithm::AesCbc { length_bits: len },
+                    _ => CryptoKeyAlgorithm::AesCtr { length_bits: len },
+                };
+                (alg, Some(usize::from(len)), usages)
             }
             "HMAC" => {
                 let hash = match subtle_hmac_hash(arguments.get(2)) {
@@ -1337,7 +2163,29 @@ impl ScriptRuntime {
                         Ok(u) => u,
                         Err((n, m)) => return self.subtle_reject(n, m),
                     };
-                (CryptoKeyAlgorithm::Hmac { hash }, bits, usages)
+                (CryptoKeyAlgorithm::Hmac { hash }, Some(bits), usages)
+            }
+            "HKDF" | "PBKDF2" => {
+                if extractable {
+                    return self.subtle_reject(
+                        "SyntaxError",
+                        format!("{derived_alg} keys must not be extractable"),
+                    );
+                }
+                let usages = match self.subtle_key_usages_for(
+                    arguments.get(4),
+                    &["deriveBits", "deriveKey"],
+                    &derived_alg,
+                ) {
+                    Ok(u) => u,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let alg = if derived_alg == "HKDF" {
+                    CryptoKeyAlgorithm::Hkdf
+                } else {
+                    CryptoKeyAlgorithm::Pbkdf2
+                };
+                (alg, None, usages)
             }
             _ => {
                 return self.subtle_reject(
@@ -1351,7 +2199,63 @@ impl ScriptRuntime {
                 Ok(b) => b,
                 Err((n, m)) => return self.subtle_reject(n, m),
             };
-        let key = self.make_crypto_key(extractable, target_alg, usages, derived);
+        let key = self.make_crypto_key(
+            CryptoKeyType::Secret,
+            extractable,
+            target_alg,
+            usages,
+            derived,
+        );
         Ok(Value::Promise(self.fulfilled_promise(key)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn aes_cbc_and_ctr_match_nist_sp_800_38a_vectors() {
+        // nist sp 800-38a f.2.1 cbc-aes128
+        let k128 = hex("2b7e151628aed2a6abf7158809cf4f3c");
+        let iv = hex("000102030405060708090a0b0c0d0e0f");
+        let pt = hex("6bc1bee22e409f96e93d7e117393172a\
+             ae2d8a571e03ac9c9eb76fac45af8e51\
+             30c81c46a35ce411e5fbc1191a0a52ef\
+             f69f2445df4f9b17ad2b417be66c3710");
+        let expected_cbc = hex("7649abac8119b246cee98e9b12e9197d\
+             5086cb9b507219ee95db113a917678b2\
+             73bed6b8e3c1743b7116e69e22229516\
+             3ff1caa1681fac09120eca307586e1a7");
+        let ct = aes_cbc_encrypt(&k128, &iv, &pt).unwrap();
+        assert_eq!(&ct[..64], &expected_cbc[..]);
+        assert_eq!(ct.len(), 80);
+        assert_eq!(aes_cbc_decrypt(&k128, &iv, &ct).unwrap(), pt);
+
+        // corrupted pkcs7 padding must fail with operation error
+        let mut bad_ct = ct.clone();
+        bad_ct[79] ^= 1;
+        assert_eq!(
+            aes_cbc_decrypt(&k128, &iv, &bad_ct).unwrap_err().0,
+            "OperationError"
+        );
+
+        // nist sp 800-38a f.5.5 ctr-aes256
+        let k256 = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+        let ctr = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+        let expected_ctr = hex("601ec313775789a5b7a7f504bbf3d228\
+             f443e3ca4d62b59aca84e990cacaf5c5\
+             2b0930daa23de94ce87017ba2d84988d\
+             dfc9c58db67aada613c2dd08457941a6");
+        let ct_ctr = aes_ctr_crypt(&k256, &ctr, 64, &pt).unwrap();
+        assert_eq!(ct_ctr, expected_ctr);
+        assert_eq!(aes_ctr_crypt(&k256, &ctr, 64, &ct_ctr).unwrap(), pt);
     }
 }

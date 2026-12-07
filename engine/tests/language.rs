@@ -6293,3 +6293,421 @@ fn subtle_crypto_aes_gcm_hkdf_and_pbkdf2_nist_rfc_vectors() {
         ]
     );
 }
+
+#[test]
+fn view_transition_document_lifecycle_snapshots_and_skip() {
+    let html = r#"<!doctype html><style>
+      #hero { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; background: #f00; view-transition-name: hero; }
+      #dup { position: absolute; left: 60px; top: 10px; width: 20px; height: 20px; background: #00f; }
+      ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+    </style><div id="hero"></div><div id="dup"></div><script>
+      const log = [];
+      const hero = document.getElementById("hero");
+      const vt = document.startViewTransition(() => {
+        log.push("cb");
+        hero.style.left = "110px";
+      });
+      vt.updateCallbackDone.then(() => log.push("done"));
+      vt.ready.then(() => log.push("ready"));
+      vt.finished.then(() => {
+        log.push("finished:" + (document.activeViewTransition === null));
+        setTimeout(() => {
+          const vt2 = document.startViewTransition(() => {
+            hero.style.left = "20px";
+          });
+          vt2.ready.then(() => {
+            log.push("vt2-ready");
+            vt2.skipTransition();
+          });
+          vt2.finished.then(() => {
+            log.push("vt2-finished");
+            setTimeout(() => {
+              document.getElementById("dup").style.viewTransitionName = "hero";
+              const vt3 = document.startViewTransition(() => {});
+              vt3.ready.catch((e) => log.push("dup:" + e.name));
+              vt3.finished.then(() => console.log(log.join("|")));
+            }, 50);
+          });
+        }, 50);
+      });
+    </script>"#;
+    let mut bundle = ceri_engine::ResourceBundle::default();
+    bundle
+        .insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            html.as_bytes().to_vec(),
+        )
+        .expect("insert");
+    let mut browser = ceri_engine::Browser::new(bundle);
+    browser
+        .navigate("https://app.ceri.invalid/index.html")
+        .expect("navigate");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "updating-dom");
+    }
+    // tick 1 (16ms): callback runs and activates animating snapshot phase
+    browser.advance_time(16).expect("tick 1");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "animating");
+        assert!(doc.borrow().has_active_view_transition());
+        assert!(
+            doc.borrow()
+                .view_transition_group_names()
+                .iter()
+                .any(|n| n == "hero")
+        );
+    }
+    // mid-animation at +100ms stays animating
+    browser.advance_time(100).expect("mid tick");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "animating");
+    }
+    // past 200ms finishes animation and resolves finished promise
+    browser.advance_time(150).expect("end tick");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "finished");
+        assert!(!doc.borrow().has_active_view_transition());
+    }
+    // +60ms fires vt2 timer and skips it inside vt2.ready
+    browser.advance_time(60).expect("vt2 timer");
+    browser.advance_time(16).expect("vt2 activate and skip");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "skipped");
+    }
+    // +60ms fires vt3 duplicate-name timer and rejects ready with invalid state error
+    browser.advance_time(60).expect("vt3 timer");
+    browser.advance_time(32).expect("vt3 settle");
+    assert_eq!(
+        browser.console_logs(),
+        &["cb|done|ready|finished:true|vt2-ready|vt2-finished|dup:InvalidStateError"]
+    );
+}
+
+#[test]
+fn audio_buffer_source_detune_and_worklet_port_roundtrip() {
+    struct CaptureDevice(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
+    struct DummyOut;
+    impl ceri_engine::AudioOutput for DummyOut {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+    impl ceri_engine::AudioDevice for CaptureDevice {
+        fn open(
+            &self,
+            _rate: Option<u32>,
+            render: ceri_engine::AudioRender,
+        ) -> Result<Box<dyn ceri_engine::AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(DummyOut))
+        }
+    }
+
+    let renders = Rc::new(RefCell::new(Vec::new()));
+    let document = Document::parse("<p></p>").expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(Rc::new(CaptureDevice(renders.clone()))));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const ctx = new AudioContext({ sampleRate: 48000 });
+              const buf = ctx.createBuffer(1, 8, 48000);
+              const ch = buf.getChannelData(0);
+              for (let i = 0; i < 8; i++) ch[i] = i / 8;
+              // detune +1200 cents doubles playback rate from 1.0 to 2.0
+              const src = new AudioBufferSourceNode(ctx, {
+                buffer: buf,
+                playbackRate: 1.0,
+                detune: 1200,
+                loop: true,
+                loopStart: 0,
+                loopEnd: 4 / 48000,
+              });
+              src.connect(ctx.destination);
+              src.start(0);
+
+              const procSrc = `
+                class EchoProc extends AudioWorkletProcessor {
+                  constructor() {
+                    super();
+                    this.port.onmessage = (e) => {
+                      this.port.postMessage({ pong: e.data.ping + 1 });
+                    };
+                  }
+                  process(inputs, outputs) { return true; }
+                }
+                registerProcessor("echo-proc", EchoProc);
+              `;
+              const modUrl = URL.createObjectURL(new Blob([procSrc], { type: "application/javascript" }));
+              await ctx.audioWorklet.addModule(modUrl);
+              const node = new AudioWorkletNode(ctx, "echo-proc");
+              const reply = await new Promise((resolve) => {
+                node.port.onmessage = (e) => resolve(e.data.pong);
+                node.port.postMessage({ ping: 41 });
+              });
+              console.log([
+                src.playbackRate.value,
+                src.detune.value,
+                src.loop,
+                Math.round(src.loopEnd * 48000),
+                reply,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("audio detune + worklet port script");
+    for _ in 0..8 {
+        runtime.advance_time(20).expect("audio pump");
+        if !runtime.logs().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let captured = renders.borrow().clone();
+    assert_eq!(captured.len(), 1);
+    let mut pcm = vec![0.0f32; 4 * 2];
+    captured[0].render(&mut pcm, 2);
+    // at 2x speed with loop [0, 4): frames 0, 2, 0, 2 -> values 0.0, 0.25, 0.0, 0.25
+    assert!((pcm[0] - 0.0).abs() < 1e-3, "frame0={}", pcm[0]);
+    assert!((pcm[2] - 0.25).abs() < 1e-3, "frame1={}", pcm[2]);
+    assert!((pcm[4] - 0.0).abs() < 1e-3, "frame2={}", pcm[4]);
+    assert!((pcm[6] - 0.25).abs() < 1e-3, "frame3={}", pcm[6]);
+    assert_eq!(runtime.logs(), &["1|1200|true|4|42"]);
+}
+
+#[test]
+fn webgpu_hdr_formats_query_set_and_indirect_validation() {
+    let document =
+        Document::parse(r#"<canvas id="c" width="4" height="4"></canvas>"#).expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const adapter = await navigator.gpu.requestAdapter({ forceFallbackAdapter: true });
+              const device = await adapter.requestDevice();
+              const other = await adapter.requestDevice();
+
+              const hasTs = adapter.features.has("timestamp-query") && device.features.has("timestamp-query");
+
+              // hdr texture formats rgba16float and rgb10a2unorm on textures and canvas context
+              const canvas = document.getElementById("c");
+              const gctx = canvas.getContext("webgpu");
+              gctx.configure({ device, format: "rgba16float", alphaMode: "opaque" });
+              const texF16 = gctx.getCurrentTexture();
+              const fmtF16 = texF16.format;
+              gctx.configure({ device, format: "rgb10a2unorm", alphaMode: "opaque" });
+              const tex10 = gctx.getCurrentTexture();
+              const fmt10 = tex10.format;
+
+              // timestamp query set write, resolve, and mapped readback
+              const tsQs = device.createQuerySet({ type: "timestamp", count: 2, label: "ts" });
+              const occQs = device.createQuerySet({ type: "occlusion", count: 2, label: "occ" });
+              const resolveBuf = device.createBuffer({
+                size: 256,
+                usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+              });
+              const readBuf = device.createBuffer({
+                size: 256,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              const enc = device.createCommandEncoder();
+              enc.writeTimestamp(tsQs, 0);
+              const rp = enc.beginRenderPass({
+                colorAttachments: [{
+                  view: tex10.createView(),
+                  loadOp: "clear",
+                  clearValue: { r: 1, g: 0.5, b: 0, a: 1 },
+                  storeOp: "store",
+                }],
+                occlusionQuerySet: occQs,
+              });
+              rp.beginOcclusionQuery(0);
+              rp.endOcclusionQuery();
+              rp.end();
+              enc.writeTimestamp(tsQs, 1);
+              enc.resolveQuerySet(tsQs, 0, 2, resolveBuf, 0);
+              enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 16);
+              device.queue.submit([enc.finish()]);
+              await readBuf.mapAsync(GPUMapMode.READ);
+              const tsWords = new BigUint64Array(readBuf.getMappedRange(0, 16));
+              const tsValid = tsWords.length === 2 && tsWords[1] >= tsWords[0];
+              readBuf.unmap();
+
+              // validation errors: non-indirect buffer, misaligned offset, cross-device queryset
+              const plainBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE });
+              const indBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+              const otherQs = other.createQuerySet({ type: "timestamp", count: 1 });
+              const vEnc = device.createCommandEncoder();
+              let crossQsErr = "";
+              try { vEnc.writeTimestamp(otherQs, 0); } catch (e) { crossQsErr = e.name; }
+              const cp = vEnc.beginComputePass();
+              let noIndErr = "";
+              try { cp.dispatchWorkgroupsIndirect(plainBuf, 0); } catch (e) { noIndErr = e.name; }
+              let alignErr = "";
+              try { cp.dispatchWorkgroupsIndirect(indBuf, 2); } catch (e) { alignErr = e.name; }
+              cp.end();
+              vEnc.finish();
+
+              tsQs.destroy();
+              occQs.destroy();
+              otherQs.destroy();
+              console.log([
+                hasTs,
+                fmtF16,
+                fmt10,
+                tsQs instanceof GPUQuerySet,
+                tsQs.type,
+                tsQs.count,
+                occQs.type,
+                tsValid,
+                crossQsErr,
+                noIndErr,
+                alignErr,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("webgpu hdr/query/indirect script");
+    runtime.advance_time(20).expect("webgpu promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|rgba16float|rgb10a2unorm|true|timestamp|2|occlusion|true|OperationError|OperationError|OperationError"
+        ]
+    );
+}
+
+#[test]
+fn subtle_crypto_aes_cbc_ctr_ecdsa_ecdh_p256_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+              const b64u = (hexStr) => btoa(String.fromCharCode(...fromHex(hexStr))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+              // aes-cbc nist sp 800-38a f.2.1 + jwk roundtrip + bad padding rejection
+              const pt = fromHex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+              const cbcKey = await crypto.subtle.importKey("raw", fromHex("2b7e151628aed2a6abf7158809cf4f3c"), "AES-CBC", true, ["encrypt", "decrypt"]);
+              const cbcIv = fromHex("000102030405060708090a0b0c0d0e0f");
+              const cbcCt = await crypto.subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey, pt);
+              const cbcJwk = await crypto.subtle.exportKey("jwk", cbcKey);
+              const cbcRe = await crypto.subtle.importKey("jwk", cbcJwk, "AES-CBC", false, ["decrypt"]);
+              const cbcPt = await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcRe, cbcCt);
+              const badCbc = new Uint8Array(cbcCt).slice();
+              badCbc[badCbc.length - 1] ^= 1;
+              let cbcPadErr = "";
+              try { await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcRe, badCbc); } catch (e) { cbcPadErr = e.name; }
+
+              // aes-ctr nist sp 800-38a f.5.5 + counter overflow rejection
+              const ctrKey = await crypto.subtle.importKey("raw", fromHex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"), "AES-CTR", true, ["encrypt", "decrypt"]);
+              const ctrIv = fromHex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+              const ctrCt = await crypto.subtle.encrypt({ name: "AES-CTR", counter: ctrIv, length: 64 }, ctrKey, pt);
+              const ctrPt = await crypto.subtle.decrypt({ name: "AES-CTR", counter: ctrIv, length: 64 }, ctrKey, ctrCt);
+              const ctrJwk = await crypto.subtle.exportKey("jwk", ctrKey);
+              let ctrWrapErr = "";
+              try { await crypto.subtle.encrypt({ name: "AES-CTR", counter: ctrIv, length: 1 }, ctrKey, new Uint8Array(48)); } catch (e) { ctrWrapErr = e.name; }
+
+              // ecdsa p-256: rfc 6979 a.2.5 exact vector + spki/pkcs8/jwk/raw roundtrip
+              const rfcPrivJwk = {
+                kty: "EC",
+                crv: "P-256",
+                x: b64u("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"),
+                y: b64u("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"),
+                d: b64u("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"),
+                ext: true,
+              };
+              const rfcPriv = await crypto.subtle.importKey("jwk", rfcPrivJwk, { name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+              const pkcs8 = await crypto.subtle.exportKey("pkcs8", rfcPriv);
+              const rfcPriv2 = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+              const sigSample = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, rfcPriv2, new TextEncoder().encode("sample"));
+              const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+              const spki = await crypto.subtle.exportKey("spki", kp.publicKey);
+              const pubFromSpki = await crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
+              const rawPub = await crypto.subtle.exportKey("raw", pubFromSpki);
+              const pubFromRaw = await crypto.subtle.importKey("raw", rawPub, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+              const msg = new TextEncoder().encode("ceri-p256-message");
+              const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, kp.privateKey, msg);
+              const okVer = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, pubFromRaw, sig, msg);
+              const badSig = new Uint8Array(sig).slice();
+              badSig[0] ^= 0xff;
+              const badVer = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, pubFromRaw, badSig, msg);
+
+              // ecdh p-256 rfc 5903 vector plus alice/bob derive bits and aes-ctr key
+              const alice = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits", "deriveKey"]);
+              const bob = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits", "deriveKey"]);
+              const bitsA = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: bob.publicKey }, alice.privateKey, 256));
+              const bitsB = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: alice.publicKey }, bob.privateKey, null));
+              const bits12 = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: bob.publicKey }, alice.privateKey, 12));
+              const aesFromDh = await crypto.subtle.deriveKey(
+                { name: "ECDH", public: bob.publicKey },
+                alice.privateKey,
+                { name: "AES-CBC", length: 256 },
+                true,
+                ["encrypt", "decrypt"],
+              );
+              const dhCt = await crypto.subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, aesFromDh, msg);
+              const dhRt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, aesFromDh, dhCt)) === "ceri-p256-message";
+
+              const rfcDiJwk = {
+                kty: "EC", crv: "P-256",
+                x: b64u("dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180"),
+                y: b64u("5271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"),
+                d: b64u("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"),
+              };
+              const rfcPubRJwk = {
+                kty: "EC", crv: "P-256",
+                x: b64u("d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63"),
+                y: b64u("56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"),
+              };
+              const rfcPrivI = await crypto.subtle.importKey("jwk", rfcDiJwk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+              const rfcPubR = await crypto.subtle.importKey("jwk", rfcPubRJwk, { name: "ECDH", namedCurve: "P-256" }, true, []);
+              const rfcShared = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: rfcPubR }, rfcPrivI, 256));
+
+              console.log([
+                toHex(cbcCt).slice(0, 128) === "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7",
+                toHex(cbcPt) === toHex(pt),
+                cbcJwk.alg === "A128CBC",
+                cbcPadErr,
+                toHex(ctrCt) === "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6",
+                toHex(ctrPt) === toHex(pt),
+                ctrJwk.alg === "A256CTR",
+                ctrWrapErr,
+              ].join("|"));
+              console.log([
+                toHex(sigSample) === "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+                okVer,
+                !badVer,
+                bitsA === bitsB && bitsA.length === 64,
+                bits12.length === 2 && (bits12[1] & 0x0f) === 0,
+                dhRt,
+                rfcShared === "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de",
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle cbc/ctr/p256 test");
+    runtime.advance_time(20).expect("crypto promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|true|true|OperationError|true|true|true|OperationError",
+            "true|true|true|true|true|true|true",
+        ]
+    );
+}

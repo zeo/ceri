@@ -559,7 +559,7 @@ impl ScriptRuntime {
     }
 
     // a fresh layout when the document or its state changed since the last measurement
-    fn measure(&self) -> Option<std::cell::Ref<'_, MeasuredLayout>> {
+    pub(super) fn measure(&self) -> Option<std::cell::Ref<'_, MeasuredLayout>> {
         if self.measure_pinned.get() && self.measured.borrow().is_some() {
             return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
         }
@@ -627,6 +627,70 @@ impl ScriptRuntime {
             });
         }
         std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok()
+    }
+
+    pub(super) fn measure_layout(&self) -> Option<Rc<LayoutDocument>> {
+        self.measure().map(|m| m.layout.clone())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn view_transition_timing(&self, names: &[String]) -> (u64, bool, bool) {
+        let Some(inputs_cell) = &self.layout_inputs else {
+            return (0, false, false);
+        };
+        self.refresh_stylesheet();
+        let inputs = inputs_cell.borrow();
+        let state = self.layout_state(&inputs);
+        if state.reduced_motion {
+            return (0, false, true);
+        }
+        let document = self.document.borrow();
+        let Some(root_el) = document.document_element() else {
+            return (0, false, false);
+        };
+        let default_timing = (250_u64, 0_u64, crate::css::Timing::EASE);
+        let parent = (
+            16.0_f32,
+            crate::css::Color::BLACK,
+            crate::css::FontWeight::NORMAL,
+            crate::css::SharedText::default(),
+        );
+        let mut max_end = 0_u64;
+        let mut has_author_rule = false;
+        let pseudos_for = |vt_name: crate::css::ViewTransitionName| {
+            let target = crate::css::ViewTransitionTarget::Named(vt_name);
+            [
+                crate::css::PseudoElement::ViewTransitionGroup(target),
+                crate::css::PseudoElement::ViewTransitionImagePair(target),
+                crate::css::PseudoElement::ViewTransitionOld(target),
+                crate::css::PseudoElement::ViewTransitionNew(target),
+            ]
+        };
+        for name in names {
+            let vt_name = crate::css::ViewTransitionName::intern(name);
+            let mut inherited = default_timing;
+            for (idx, pseudo) in pseudos_for(vt_name).into_iter().enumerate() {
+                let (_, dur, del, tim, custom) = inputs.stylesheet.view_transition_pseudo_style(
+                    &document,
+                    root_el,
+                    pseudo,
+                    false,
+                    true,
+                    0,
+                    parent.clone(),
+                    &state,
+                    inherited,
+                );
+                if custom || dur != default_timing.0 || del != 0 {
+                    has_author_rule = true;
+                }
+                max_end = max_end.max(del.saturating_add(dur));
+                if idx < 2 {
+                    inherited = (dur, del, tim);
+                }
+            }
+        }
+        (max_end, has_author_rule, false)
     }
 
     // the layout a script's read of a box last made, when the frame about to be laid out is

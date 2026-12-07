@@ -330,13 +330,17 @@ pub(super) struct AsyncFunctionData {
 
 #[derive(Clone)]
 pub(super) struct Handler {
-    catch: u32,
-    finally: u32,
-    stack: usize,
-    scopes: u16,
-    chains: usize,
-    iters: usize,
+    pub(super) catch: u32,
+    pub(super) finally: u32,
+    pub(super) stack: usize,
+    pub(super) scopes: u16,
+    pub(super) chains: usize,
+    pub(super) iters: usize,
 }
+
+#[repr(C)]
+#[derive(Clone)]
+pub(super) struct VmIter(pub(super) ArrayHandle, pub(super) u32);
 
 #[derive(Clone)]
 pub(super) enum Pending {
@@ -2501,7 +2505,7 @@ impl ScriptRuntime {
 
     // a direct eval runs in a frame of its own over the caller's scopes, with the
     // caller's this, new.target, function and home object
-    fn direct_eval(&mut self, source: &str) -> Result<Option<RunResult>, ScriptError> {
+    fn direct_eval(&mut self, source: &JsStr) -> Result<Option<RunResult>, ScriptError> {
         let fallback_this = self.global_this_value();
         let frame = self.frames.last_mut().expect("a frame is running");
         frame.mark_scopes_escaped();
@@ -3567,6 +3571,7 @@ impl ScriptRuntime {
 
     #[inline(always)]
     fn try_fast_set_index(
+        &self,
         heap: &super::heap::Heap,
         object: &Value,
         key: &Value,
@@ -3608,7 +3613,14 @@ impl ScriptRuntime {
                 let Some(data) = (unsafe { heap.object_mut(obj) }) else {
                     return Err(value);
                 };
-                data.set_own_plain_data_or_add(obj, heap, key, value)
+                data.set_own_plain_data_or_add(
+                    obj,
+                    heap,
+                    &self.intrinsics.object_prototype,
+                    self.intrinsics.object_proto_shape,
+                    key,
+                    value,
+                )
             }
             _ => Err(value),
         }
@@ -5414,7 +5426,7 @@ impl ScriptRuntime {
                 let len = self.vm_stack.len();
                 let hit = len >= 3 && {
                     let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                    Self::try_fast_set_index(
+                    self.try_fast_set_index(
                         unsafe { &*heap_ptr },
                         unsafe { self.vm_stack.get_unchecked(len - 3) },
                         unsafe { self.vm_stack.get_unchecked(len - 2) },
@@ -5442,7 +5454,7 @@ impl ScriptRuntime {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = pop_fast(&mut self.vm_stack);
                 let object = pop_fast(&mut self.vm_stack);
-                match Self::try_fast_set_index(
+                match self.try_fast_set_index(
                     unsafe { &*heap_ptr },
                     &object,
                     &key,
@@ -5492,7 +5504,7 @@ impl ScriptRuntime {
                     unreachable!("arguments arrive as an array");
                 };
                 let iter_slot = self.vm_iters.len() as u32;
-                self.vm_iters.push((array, 0));
+                self.vm_iters.push(VmIter(array, 0));
                 *slot = Value::ArrayIter(iter_slot);
             }
             Op::GetIterator(callsite) => {
@@ -5512,7 +5524,7 @@ impl ScriptRuntime {
                 if let Some(array) = fast {
                     let len = self.vm_stack.len();
                     let iter_slot = self.vm_iters.len() as u32;
-                    self.vm_iters.push((array, 0));
+                    self.vm_iters.push(VmIter(array, 0));
                     unsafe {
                         *self.vm_stack.get_unchecked_mut(len - 1) = Value::ArrayIter(iter_slot);
                     }
@@ -5528,7 +5540,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(Value::Undefined)
@@ -5561,7 +5573,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(None)
@@ -6236,7 +6248,8 @@ impl ScriptRuntime {
         let fast = if len > 0
             && let Value::ArrayIter(iter_slot) = unsafe { self.vm_stack.get_unchecked(len - 1) }
         {
-            let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+            let VmIter(array, index) =
+                unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
             if *index == u32::MAX {
                 Some(Vec::new())
             } else if let Some(data) = unsafe { heap.array_ref(array) } {
@@ -6389,17 +6402,13 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline(always)]
-    pub(super) fn jit_ic_get_value_only(
+    pub(super) fn jit_ic_get_hit(
         &self,
         heap: &super::heap::Heap,
         receiver: &Value,
         cache: &super::object::PropIc,
-    ) -> Option<Value> {
-        match self.ic_get_value(heap, receiver, cache) {
-            Some(super::object::IcGetHit::Value(v)) => Some(v),
-            Some(super::object::IcGetHit::Missing) => Some(Value::Undefined),
-            _ => None,
-        }
+    ) -> Option<super::object::IcGetHit> {
+        self.ic_get_value(heap, receiver, cache)
     }
 
     #[cfg(all(
@@ -6464,7 +6473,14 @@ impl ScriptRuntime {
                 let Some(data) = (unsafe { heap.object_mut(obj) }) else {
                     return Err(value);
                 };
-                data.set_own_plain_data_or_add(obj, heap, key, value)
+                data.set_own_plain_data_or_add(
+                    obj,
+                    heap,
+                    &self.intrinsics.object_prototype,
+                    self.intrinsics.object_proto_shape,
+                    key,
+                    value,
+                )
             }
             _ => Err(value),
         }
@@ -6734,75 +6750,12 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
-    pub(super) fn jit_push_handler(&mut self, top: usize, sp_len: usize, catch: u32, finally: u32) {
-        let frame = unsafe { self.frames.get_unchecked(top) };
-        let stack_offset = sp_len - frame.stack_base;
-        let chains = self.vm_chains.len() - frame.chain_base as usize;
-        let iters = self.vm_iters.len() - frame.iter_base as usize;
-        self.vm_handlers.push(Handler {
-            catch,
-            finally,
-            stack: stack_offset,
-            scopes: frame.scopes,
-            chains,
-            iters,
-        });
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_pop_handler(&mut self, top: usize) {
-        let base = unsafe { self.frames.get_unchecked(top) }.handler_base as usize;
-        if self.vm_handlers.len() > base {
-            self.vm_handlers.pop();
-        }
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_completion_normal(&mut self) {
-        self.vm_pending.push(Pending::Normal);
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_chain_start(&mut self, top: usize, sp_len: usize) {
-        let offset = sp_len - unsafe { self.frames.get_unchecked(top) }.stack_base;
-        self.vm_chains.push(offset);
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_chain_end(&mut self, top: usize) {
-        let base = unsafe { self.frames.get_unchecked(top) }.chain_base as usize;
-        if self.vm_chains.len() > base {
-            self.vm_chains.pop();
-        }
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
     pub(super) fn jit_args_iter(&mut self, slot: &mut Value) {
         let Value::Array(array) = slot.clone() else {
             unreachable!("arguments arrive as an array");
         };
         let iter_slot = self.vm_iters.len() as u32;
-        self.vm_iters.push((array, 0));
+        self.vm_iters.push(VmIter(array, 0));
         *slot = Value::ArrayIter(iter_slot);
     }
 
@@ -6824,65 +6777,9 @@ impl ScriptRuntime {
         }
         let array = array.clone();
         let iter_slot = self.vm_iters.len() as u32;
-        self.vm_iters.push((array, 0));
+        self.vm_iters.push(VmIter(array, 0));
         *slot = Value::ArrayIter(iter_slot);
         true
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_iter_value_fast(
-        &mut self,
-        heap: &super::heap::Heap,
-        slot: &Value,
-    ) -> Option<Value> {
-        let Value::ArrayIter(iter_slot) = slot else {
-            return None;
-        };
-        let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-        if *index == u32::MAX {
-            return Some(Value::Undefined);
-        }
-        let data = unsafe { heap.array_ref(array)? };
-        let idx = *index as usize;
-        if let Some(val) = data.values.get(idx) {
-            *index = (idx + 1) as u32;
-            Some(val.clone().filled())
-        } else {
-            *index = u32::MAX;
-            Some(Value::Undefined)
-        }
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_iter_step_fast(
-        &mut self,
-        heap: &super::heap::Heap,
-        slot: &Value,
-    ) -> Option<Option<Value>> {
-        let Value::ArrayIter(iter_slot) = slot else {
-            return None;
-        };
-        let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-        if *index == u32::MAX {
-            return Some(None);
-        }
-        let data = unsafe { heap.array_ref(array)? };
-        let idx = *index as usize;
-        if let Some(val) = data.values.get(idx) {
-            *index = (idx + 1) as u32;
-            Some(Some(val.clone().filled()))
-        } else {
-            *index = u32::MAX;
-            Some(None)
-        }
     }
 
     #[cfg(all(
@@ -6910,7 +6807,7 @@ impl ScriptRuntime {
         let Value::ArrayIter(iter_slot) = slot else {
             return None;
         };
-        let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+        let VmIter(array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
         let rest = if *index == u32::MAX {
             Vec::new()
         } else {
@@ -8051,7 +7948,7 @@ impl ScriptRuntime {
                 let len = self.vm_stack.len();
                 let hit = len >= 3 && {
                     let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                    Self::try_fast_set_index(
+                    self.try_fast_set_index(
                         heap,
                         unsafe { self.vm_stack.get_unchecked(len - 3) },
                         unsafe { self.vm_stack.get_unchecked(len - 2) },
@@ -8083,7 +7980,7 @@ impl ScriptRuntime {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = pop_fast(&mut self.vm_stack);
                 let object = pop_fast(&mut self.vm_stack);
-                match Self::try_fast_set_index(
+                match self.try_fast_set_index(
                     heap,
                     &object,
                     &key,
@@ -8131,7 +8028,7 @@ impl ScriptRuntime {
                     unreachable!("arguments arrive as an array");
                 };
                 let iter_slot = self.vm_iters.len() as u32;
-                self.vm_iters.push((array, 0));
+                self.vm_iters.push(VmIter(array, 0));
                 *slot = Value::ArrayIter(iter_slot);
                 Ok(None)
             }
@@ -8151,7 +8048,7 @@ impl ScriptRuntime {
                 if let Some(array) = fast {
                     let len = self.vm_stack.len();
                     let iter_slot = self.vm_iters.len() as u32;
-                    self.vm_iters.push((array, 0));
+                    self.vm_iters.push(VmIter(array, 0));
                     unsafe {
                         *self.vm_stack.get_unchecked_mut(len - 1) = Value::ArrayIter(iter_slot);
                     }
@@ -8174,7 +8071,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(Value::Undefined)
@@ -8209,7 +8106,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(None)
@@ -8258,7 +8155,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(Vec::new())
@@ -8476,12 +8373,20 @@ impl ScriptRuntime {
             match &object {
                 Value::Object(handle) => {
                     if let Ok(object) = handle.try_borrow() {
-                        object.record_get_ic(&key, cache);
+                        if object.can_record_get_ic() {
+                            object.record_get_ic(&key, cache);
+                        } else {
+                            cache.note_uncacheable();
+                        }
                     }
                 }
                 Value::Element(handle) => {
                     if let Ok(object) = handle.object.try_borrow() {
-                        object.record_get_ic(&key, cache);
+                        if object.can_record_get_ic() {
+                            object.record_get_ic(&key, cache);
+                        } else {
+                            cache.note_uncacheable();
+                        }
                     }
                 }
                 Value::Array(array) => {
@@ -10079,17 +9984,33 @@ impl ScriptRuntime {
                     return Ok(());
                 }
                 let parts = self.pop_arguments(count as usize);
-                let mut text = String::new();
+                let mut resolved: Vec<JsStr> = Vec::with_capacity(parts.len());
+                let mut any_surrogate = false;
                 for part in parts {
-                    match part {
-                        Value::String(part) => text.push_str(&part),
+                    let s = match part {
+                        Value::String(part) => part,
                         Value::Symbol(_) => {
                             return Err(self.type_error("cannot convert a symbol to a string"));
                         }
-                        other => text.push_str(&self.coerce_string(other)?),
-                    }
+                        other => JsStr::from(self.coerce_string(other)?),
+                    };
+                    any_surrogate |= s.has_surrogates();
+                    resolved.push(s);
                 }
-                self.vm_stack.push(Value::String(text.into()));
+                let out = if any_surrogate {
+                    let mut units = Vec::new();
+                    for s in resolved {
+                        units.extend(s.to_utf16());
+                    }
+                    JsStr::from_utf16(&units)
+                } else {
+                    let mut text = String::new();
+                    for s in resolved {
+                        text.push_str(&s);
+                    }
+                    text.into()
+                };
+                self.vm_stack.push(Value::String(out));
             }
             Op::JumpIfFalse(target) => {
                 let value = self.pop();
@@ -10204,7 +10125,7 @@ impl ScriptRuntime {
                     unreachable!("arguments arrive as an array")
                 };
                 let iter_slot = self.vm_iters.len() as u32;
-                self.vm_iters.push((array, 0));
+                self.vm_iters.push(VmIter(array, 0));
                 self.vm_stack.push(Value::ArrayIter(iter_slot));
             }
             Op::GetAsyncIterator => {
@@ -10214,7 +10135,7 @@ impl ScriptRuntime {
             }
             Op::IterValue => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
-                    let (array, index) = &mut self.vm_iters[iter_slot as usize];
+                    let VmIter(array, index) = &mut self.vm_iters[iter_slot as usize];
                     let value = if *index == u32::MAX {
                         Value::Undefined
                     } else {
@@ -10239,7 +10160,7 @@ impl ScriptRuntime {
             }
             Op::IterRest => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
-                    let (array, index) = &mut self.vm_iters[iter_slot as usize];
+                    let VmIter(array, index) = &mut self.vm_iters[iter_slot as usize];
                     let rest = if *index == u32::MAX {
                         Vec::new()
                     } else {
@@ -10279,7 +10200,7 @@ impl ScriptRuntime {
             }
             Op::IterStep(target) => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
-                    let (array, index) = &mut self.vm_iters[iter_slot as usize];
+                    let VmIter(array, index) = &mut self.vm_iters[iter_slot as usize];
                     let next = if *index == u32::MAX {
                         None
                     } else {
@@ -10434,7 +10355,7 @@ impl ScriptRuntime {
                 let sent = self.pop();
                 if let Some(Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
                     let iter_slot = *iter_slot;
-                    let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                    let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                     let state = if index == u32::MAX {
                         VmIterator::Done
                     } else {
@@ -10484,7 +10405,7 @@ impl ScriptRuntime {
                 let sent = self.pop();
                 if let Some(Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
                     let iter_slot = *iter_slot;
-                    let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                    let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                     let state = if index == u32::MAX {
                         VmIterator::Done
                     } else {
@@ -10549,7 +10470,7 @@ impl ScriptRuntime {
                 truncate_stack(&mut self.vm_stack, frame.return_base);
                 for value in &mut saved {
                     if let Value::ArrayIter(iter_slot) = *value {
-                        let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                        let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                         let state = if index == u32::MAX {
                             VmIterator::Done
                         } else {
@@ -11431,7 +11352,7 @@ impl ScriptRuntime {
         // materialize inline array iterators before suspending so vm_iters stays LIFO
         for value in &mut saved {
             if let Value::ArrayIter(iter_slot) = *value {
-                let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                 let state = if index == u32::MAX {
                     VmIterator::Done
                 } else {

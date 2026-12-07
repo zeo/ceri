@@ -9,21 +9,25 @@ use crate::host::gpu::{
     GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer,
     GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCompareFunction, GpuComputePipeline,
     GpuComputePipelineDescriptor, GpuDepthLoadOp, GpuDepthStencilState, GpuDevice, GpuFilterMode,
-    GpuIndexFormat, GpuLimits, GpuLoadOp, GpuPowerPreference, GpuPrimitiveTopology, GpuQueue,
-    GpuRenderPassColorAttachment, GpuRenderPassDepthStencilAttachment, GpuRenderPipeline,
-    GpuRenderPipelineDescriptor, GpuRenderProgram, GpuSampler, GpuSamplerDescriptor,
-    GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
-    GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu,
+    GpuIndexFormat, GpuLimits, GpuLoadOp, GpuPowerPreference, GpuPrimitiveTopology, GpuQuerySet,
+    GpuQuerySetDescriptor, GpuQueryType, GpuQueue, GpuRenderPassColorAttachment,
+    GpuRenderPassDepthStencilAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor,
+    GpuRenderProgram, GpuSampler, GpuSamplerDescriptor, GpuShaderModule, GpuShaderSource,
+    GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureDimension, GpuTextureFormat,
+    GpuTextureUsage, HostGpu, decode_pixel_slice,
 };
 use std::rc::Weak;
 
 const MAP_MODE_READ: u32 = 1;
 const MAP_MODE_WRITE: u32 = 2;
+const BUFFER_USAGE_QUERY_RESOLVE: u32 = 0x0200;
 const MAX_JS_GPU_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LIVE_BUFFERS: usize = 512;
 const MAX_LIVE_TEXTURES: usize = 256;
 const MAX_LIVE_SAMPLERS: usize = 128;
 const MAX_LIVE_PIPELINES: usize = 256;
+const MAX_LIVE_QUERY_SETS: usize = 128;
+const MAX_QUERY_SET_COUNT: u32 = 4_096;
 const MAX_COMMANDS_PER_ENCODER: usize = 4_096;
 const MAX_PASS_OPS: usize = 4_096;
 const MAX_BIND_GROUP_LAYOUTS: usize = 16;
@@ -49,6 +53,7 @@ pub(super) struct WebGpuInterfaces {
     pub(super) compute_pass_encoder: ObjectHandle,
     pub(super) render_pass_encoder: ObjectHandle,
     pub(super) command_buffer: ObjectHandle,
+    pub(super) query_set: ObjectHandle,
     pub(super) canvas_context: ObjectHandle,
 }
 
@@ -75,6 +80,7 @@ impl WebGpuInterfaces {
             self.compute_pass_encoder.clone(),
             self.render_pass_encoder.clone(),
             self.command_buffer.clone(),
+            self.query_set.clone(),
             self.canvas_context.clone(),
         ]);
     }
@@ -104,6 +110,7 @@ impl WebGpuInterfaces {
             (&self.compute_pass_encoder, &other.compute_pass_encoder),
             (&self.render_pass_encoder, &other.render_pass_encoder),
             (&self.command_buffer, &other.command_buffer),
+            (&self.query_set, &other.query_set),
             (&self.canvas_context, &other.canvas_context),
         ];
         for (mine, theirs) in pairs {
@@ -144,8 +151,12 @@ pub(super) enum WebGpuMember {
     DeviceCreateRenderPipeline,
     DeviceCreateRenderPipelineAsync,
     DeviceCreateCommandEncoder,
+    DeviceCreateQuerySet,
     DevicePushErrorScope,
     DevicePopErrorScope,
+    QuerySetType,
+    QuerySetCount,
+    QuerySetDestroy,
     QueueSubmit,
     QueueOnSubmittedWorkDone,
     QueueWriteBuffer,
@@ -174,6 +185,8 @@ pub(super) enum WebGpuMember {
     EncoderCopyBufferToBuffer,
     EncoderCopyBufferToTexture,
     EncoderCopyTextureToBuffer,
+    EncoderWriteTimestamp,
+    EncoderResolveQuerySet,
     EncoderFinish,
     ComputePassSetPipeline,
     ComputePassSetBindGroup,
@@ -186,6 +199,8 @@ pub(super) enum WebGpuMember {
     RenderPassSetIndexBuffer,
     RenderPassSetViewport,
     RenderPassSetScissorRect,
+    RenderPassBeginOcclusionQuery,
+    RenderPassEndOcclusionQuery,
     RenderPassDraw,
     RenderPassDrawIndexed,
     RenderPassDrawIndirect,
@@ -262,6 +277,7 @@ struct GpuDeviceInner {
     error_scopes: Vec<ErrorScope>,
     buffers: Vec<Weak<GpuBufferState>>,
     textures: Vec<Weak<GpuTextureState>>,
+    query_sets: Vec<Weak<GpuQuerySetState>>,
     sampler_count: usize,
     pipeline_count: usize,
 }
@@ -419,6 +435,13 @@ pub(super) struct GpuRenderPipelineState {
     label: RefCell<String>,
 }
 
+pub(super) struct GpuQuerySetState {
+    device: Rc<GpuDeviceState>,
+    handle: GpuQuerySet,
+    label: RefCell<String>,
+    destroyed: Cell<bool>,
+}
+
 #[derive(Clone)]
 enum RecordedComputeOp {
     SetPipeline(GpuComputePipeline),
@@ -435,6 +458,8 @@ enum RecordedRenderOp {
     SetIndexBuffer(GpuBuffer, GpuIndexFormat, u64),
     SetViewport([f32; 4]),
     SetScissor([u32; 4]),
+    BeginOcclusionQuery(GpuQuerySet, u32),
+    EndOcclusionQuery,
     Draw(u32, u32),
     DrawIndexed(u32, u32, i32),
     DrawIndirect(GpuBuffer, u64),
@@ -465,6 +490,17 @@ enum RecordedCommand {
         src: GpuBuffer,
         bytes_per_row: u32,
         dst: GpuTexture,
+    },
+    WriteTimestamp {
+        query_set: GpuQuerySet,
+        query_index: u32,
+    },
+    ResolveQuerySet {
+        query_set: GpuQuerySet,
+        first_query: u32,
+        query_count: u32,
+        destination: GpuBuffer,
+        destination_offset: u64,
     },
 }
 
@@ -497,12 +533,14 @@ pub(super) struct GpuRenderPassState {
     encoder: Rc<GpuCommandEncoderState>,
     attachment: GpuRenderPassColorAttachment,
     depth_stencil: Option<GpuRenderPassDepthStencilAttachment>,
+    occlusion_query_set: Option<Rc<GpuQuerySetState>>,
     inner: RefCell<GpuRenderPassInner>,
 }
 
 struct GpuRenderPassInner {
     label: String,
     ended: bool,
+    active_occlusion: bool,
     ops: Vec<RecordedRenderOp>,
 }
 
@@ -578,30 +616,48 @@ impl GpuCanvasContextState {
             return None;
         }
         let raw = tex.device.device.read_texture(tex.handle).ok()?;
-        let expected = width as usize * height as usize * 4;
+        let bpp = format.bytes_per_pixel() as usize;
+        let expected = width as usize * height as usize * bpp;
         if raw.len() < expected {
             return None;
         }
         let opaque = alpha_mode == "opaque";
-        let bgra = format == GpuTextureFormat::Bgra8Unorm;
-        let pixels = raw[..expected]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&px| {
-                let (r, g, b, a) = if bgra {
-                    (px[2], px[1], px[0], px[3])
-                } else {
-                    (px[0], px[1], px[2], px[3])
-                };
-                crate::css::Color {
-                    red: r,
-                    green: g,
-                    blue: b,
-                    alpha: if opaque { 255 } else { a },
-                }
-            })
-            .collect();
+        let pixels = match format {
+            GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm => {
+                let bgra = format == GpuTextureFormat::Bgra8Unorm;
+                raw[..expected]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&px| {
+                        let (r, g, b, a) = if bgra {
+                            (px[2], px[1], px[0], px[3])
+                        } else {
+                            (px[0], px[1], px[2], px[3])
+                        };
+                        crate::css::Color {
+                            red: r,
+                            green: g,
+                            blue: b,
+                            alpha: if opaque { 255 } else { a },
+                        }
+                    })
+                    .collect()
+            }
+            _ => raw[..expected]
+                .chunks_exact(bpp)
+                .map(|px| {
+                    let c = decode_pixel_slice(format, px);
+                    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                    crate::css::Color {
+                        red: to_u8(c[0]),
+                        green: to_u8(c[1]),
+                        blue: to_u8(c[2]),
+                        alpha: if opaque { 255 } else { to_u8(c[3]) },
+                    }
+                })
+                .collect(),
+        };
         let image = std::sync::Arc::new(crate::image::Image {
             levels: Default::default(),
             width,
@@ -635,6 +691,7 @@ pub(super) enum WebGpuObject {
     ComputePassEncoder(Rc<GpuComputePassState>),
     RenderPassEncoder(Rc<GpuRenderPassState>),
     CommandBuffer(Rc<GpuCommandBufferState>),
+    QuerySet(Rc<GpuQuerySetState>),
     CanvasContext(Rc<GpuCanvasContextState>),
 }
 
@@ -688,6 +745,7 @@ impl WebGpuObject {
                     tracer.mark_object(obj.clone());
                 }
             }
+            Self::QuerySet(qs) => qs.device.trace(tracer),
             Self::CanvasContext(ctx) => ctx.trace(tracer),
         }
     }
@@ -883,6 +941,7 @@ fn init_gpu_core_protos(
             WebGpuMember::DeviceCreateCommandEncoder,
             0,
         ),
+        ("createQuerySet", WebGpuMember::DeviceCreateQuerySet, 1),
         ("pushErrorScope", WebGpuMember::DevicePushErrorScope, 1),
         ("popErrorScope", WebGpuMember::DevicePopErrorScope, 0),
     ] {
@@ -1122,6 +1181,8 @@ fn init_gpu_encoder_protos_and_constants(
             WebGpuMember::EncoderCopyTextureToBuffer,
             3,
         ),
+        ("writeTimestamp", WebGpuMember::EncoderWriteTimestamp, 2),
+        ("resolveQuerySet", WebGpuMember::EncoderResolveQuerySet, 5),
         ("finish", WebGpuMember::EncoderFinish, 0),
     ] {
         add_method(build, &command_encoder, name, member, len);
@@ -1172,6 +1233,16 @@ fn init_gpu_encoder_protos_and_constants(
         ("setIndexBuffer", WebGpuMember::RenderPassSetIndexBuffer, 2),
         ("setViewport", WebGpuMember::RenderPassSetViewport, 6),
         ("setScissorRect", WebGpuMember::RenderPassSetScissorRect, 4),
+        (
+            "beginOcclusionQuery",
+            WebGpuMember::RenderPassBeginOcclusionQuery,
+            1,
+        ),
+        (
+            "endOcclusionQuery",
+            WebGpuMember::RenderPassEndOcclusionQuery,
+            0,
+        ),
         ("draw", WebGpuMember::RenderPassDraw, 1),
         ("drawIndexed", WebGpuMember::RenderPassDrawIndexed, 1),
         ("drawIndirect", WebGpuMember::RenderPassDrawIndirect, 2),
@@ -1295,6 +1366,40 @@ fn init_gpu_canvas_context_proto(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+fn init_gpu_query_set_proto(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> ObjectHandle {
+    let query_set = tagged_proto(object_prototype, "GPUQuerySet");
+    add_getter(
+        build,
+        &query_set,
+        "label",
+        WebGpuMember::LabelGet,
+        Some(WebGpuMember::LabelSet),
+    );
+    add_getter(build, &query_set, "type", WebGpuMember::QuerySetType, None);
+    add_getter(
+        build,
+        &query_set,
+        "count",
+        WebGpuMember::QuerySetCount,
+        None,
+    );
+    add_method(
+        build,
+        &query_set,
+        "destroy",
+        WebGpuMember::QuerySetDestroy,
+        0,
+    );
+    let ctor = build.constructor(Native::IllegalConstructor, "GPUQuerySet", 0, &query_set);
+    globals.push(("GPUQuerySet", Value::Object(ctor)));
+    query_set
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn create(
     build: &Builder,
     object_prototype: &ObjectHandle,
@@ -1316,6 +1421,7 @@ pub(super) fn create(
     ) = init_gpu_resource_protos(build, object_prototype, globals);
     let (command_encoder, compute_pass_encoder, render_pass_encoder, command_buffer) =
         init_gpu_encoder_protos_and_constants(build, object_prototype, globals);
+    let query_set = init_gpu_query_set_proto(build, object_prototype, globals);
     let canvas_context = init_gpu_canvas_context_proto(build, object_prototype, globals);
     WebGpuInterfaces {
         gpu_instance,
@@ -1338,6 +1444,7 @@ pub(super) fn create(
         compute_pass_encoder,
         render_pass_encoder,
         command_buffer,
+        query_set,
         canvas_context,
     }
 }
@@ -1346,6 +1453,8 @@ fn parse_texture_format(name: &str) -> Option<(GpuTextureFormat, &'static str)> 
     Some(match name {
         "rgba8unorm" => (GpuTextureFormat::Rgba8Unorm, "rgba8unorm"),
         "bgra8unorm" => (GpuTextureFormat::Bgra8Unorm, "bgra8unorm"),
+        "rgba16float" => (GpuTextureFormat::Rgba16Float, "rgba16float"),
+        "rgb10a2unorm" => (GpuTextureFormat::Rgb10a2Unorm, "rgb10a2unorm"),
         "r32uint" => (GpuTextureFormat::R32Uint, "r32uint"),
         "r32float" => (GpuTextureFormat::R32Float, "r32float"),
         "depth24plus" => (GpuTextureFormat::Depth24Plus, "depth24plus"),
@@ -2315,11 +2424,12 @@ impl ScriptRuntime {
     }
 
     fn webgpu_features_value(&mut self) -> Value {
+        let mut set = super::collections::Collection::new(false);
+        let ts = Value::String("timestamp-query".into());
+        set.set(ts.clone(), ts);
         let obj = new_object(JsObject::with_prototype(
             Some(self.intrinsics.set_prototype.clone()),
-            ObjectClass::Set(Rc::new(RefCell::new(super::collections::Collection::new(
-                false,
-            )))),
+            ObjectClass::Set(Rc::new(RefCell::new(set))),
         ));
         Value::Object(obj)
     }
@@ -2465,6 +2575,7 @@ impl ScriptRuntime {
             | M::DeviceCreateRenderPipeline
             | M::DeviceCreateRenderPipelineAsync
             | M::DeviceCreateCommandEncoder
+            | M::DeviceCreateQuerySet
             | M::DevicePushErrorScope
             | M::DevicePopErrorScope => self.call_webgpu_device(member, this, &arguments),
             M::QueueSubmit
@@ -2491,6 +2602,9 @@ impl ScriptRuntime {
             | M::TextureDestroy
             | M::ShaderGetCompilationInfo
             | M::PipelineGetBindGroupLayout
+            | M::QuerySetType
+            | M::QuerySetCount
+            | M::QuerySetDestroy
             | M::LabelGet
             | M::LabelSet => self.call_webgpu_misc(member, this, &arguments),
             M::EncoderBeginComputePass
@@ -2498,6 +2612,8 @@ impl ScriptRuntime {
             | M::EncoderCopyBufferToBuffer
             | M::EncoderCopyBufferToTexture
             | M::EncoderCopyTextureToBuffer
+            | M::EncoderWriteTimestamp
+            | M::EncoderResolveQuerySet
             | M::EncoderFinish => self.call_webgpu_encoder(member, this, &arguments),
             M::ComputePassSetPipeline
             | M::ComputePassSetBindGroup
@@ -2510,6 +2626,8 @@ impl ScriptRuntime {
             | M::RenderPassSetIndexBuffer
             | M::RenderPassSetViewport
             | M::RenderPassSetScissorRect
+            | M::RenderPassBeginOcclusionQuery
+            | M::RenderPassEndOcclusionQuery
             | M::RenderPassDraw
             | M::RenderPassDrawIndexed
             | M::RenderPassDrawIndirect
@@ -2628,6 +2746,8 @@ impl ScriptRuntime {
                 let (format, format_name) = match fmt_str.as_str() {
                     "rgba8unorm" => (GpuTextureFormat::Rgba8Unorm, "rgba8unorm"),
                     "bgra8unorm" => (GpuTextureFormat::Bgra8Unorm, "bgra8unorm"),
+                    "rgba16float" => (GpuTextureFormat::Rgba16Float, "rgba16float"),
+                    "rgb10a2unorm" => (GpuTextureFormat::Rgb10a2Unorm, "rgb10a2unorm"),
                     other => {
                         return Err(self.type_error(format!(
                             "Unsupported GPUCanvasConfiguration format '{other}'"
@@ -2927,6 +3047,7 @@ impl ScriptRuntime {
                         error_scopes: Vec::new(),
                         buffers: Vec::new(),
                         textures: Vec::new(),
+                        query_sets: Vec::new(),
                         sampler_count: 0,
                         pipeline_count: 0,
                     }),
@@ -2973,13 +3094,14 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             M::DeviceDestroy => {
-                let (buffers, textures, was_destroyed) = {
+                let (buffers, textures, query_sets, was_destroyed) = {
                     let mut inner = dev.inner.borrow_mut();
                     let was = inner.destroyed;
                     inner.destroyed = true;
                     (
                         std::mem::take(&mut inner.buffers),
                         std::mem::take(&mut inner.textures),
+                        std::mem::take(&mut inner.query_sets),
                         was,
                     )
                 };
@@ -3010,6 +3132,13 @@ impl ScriptRuntime {
                         && !tex.destroyed.replace(true)
                     {
                         dev.device.destroy_texture(tex.handle);
+                    }
+                }
+                for weak in query_sets {
+                    if let Some(qs) = weak.upgrade()
+                        && !qs.destroyed.replace(true)
+                    {
+                        dev.device.destroy_query_set(qs.handle);
                     }
                 }
                 if !was_destroyed {
@@ -3098,8 +3227,80 @@ impl ScriptRuntime {
                 );
                 Ok(Value::Object(obj))
             }
+            M::DeviceCreateQuerySet => self.gpu_create_query_set(dev, &first),
             _ => unreachable!(),
         }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn gpu_create_query_set(
+        &mut self,
+        dev: Rc<GpuDeviceState>,
+        desc: &Value,
+    ) -> Result<Value, ScriptError> {
+        if is_primitive(desc) {
+            return Err(self.type_error("createQuerySet requires a descriptor object"));
+        }
+        if dev.is_destroyed() {
+            return Err(self.throw_value(dom_exception("OperationError", "GPUDevice is destroyed")));
+        }
+        let label = self.opt_label(desc)?;
+        let type_val = self.get_property(desc, "type")?;
+        let type_str = self.coerce_string(type_val)?;
+        let query_type = match type_str.as_str() {
+            "occlusion" => GpuQueryType::Occlusion,
+            "timestamp" => GpuQueryType::Timestamp,
+            other => {
+                return Err(self.type_error(format!("Invalid GPUQueryType '{other}'")));
+            }
+        };
+        let count_val = self.get_property(desc, "count")?;
+        let count = self.coerce_uint32(count_val)?;
+        if count == 0 || count > MAX_QUERY_SET_COUNT {
+            dev.record_error(
+                ErrorFilter::Validation,
+                format!("GPUQuerySet count {count} out of range"),
+            );
+            return Err(self.range_error("GPUQuerySet count out of range"));
+        }
+        {
+            let mut inner = dev.inner.borrow_mut();
+            inner.query_sets.retain(|w| w.strong_count() > 0);
+            if inner.query_sets.len() >= MAX_LIVE_QUERY_SETS {
+                dev.record_error(
+                    ErrorFilter::OutOfMemory,
+                    "live GPUQuerySet limit exceeded".to_string(),
+                );
+                return Err(self.range_error("live GPUQuerySet limit exceeded"));
+            }
+        }
+        let host_desc = GpuQuerySetDescriptor {
+            label: (!label.is_empty()).then(|| label.clone()),
+            query_type,
+            count,
+        };
+        let handle = match dev.device.create_query_set(&host_desc) {
+            Ok(h) => h,
+            Err(msg) => {
+                dev.record_error(ErrorFilter::Validation, msg.clone());
+                return Err(self.throw_value(dom_exception("OperationError", &msg)));
+            }
+        };
+        let state = Rc::new(GpuQuerySetState {
+            device: dev.clone(),
+            handle,
+            label: RefCell::new(label),
+            destroyed: Cell::new(false),
+        });
+        dev.inner
+            .borrow_mut()
+            .query_sets
+            .push(Rc::downgrade(&state));
+        let obj = self.new_webgpu_object(
+            &self.intrinsics.webgpu.query_set,
+            WebGpuObject::QuerySet(state),
+        );
+        Ok(Value::Object(obj))
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -3164,9 +3365,11 @@ impl ScriptRuntime {
                 return Err(self.range_error("live GPUBuffer limit exceeded"));
             }
         }
-        // host write_buffer needs copy-dst when uploading mapped or writable data
-        let needs_upload = mapped_at_creation || (js_usage & GpuBufferUsage::MAP_WRITE.bits()) != 0;
-        let host_bits = if needs_upload {
+        // host write_buffer and resolve_query_set require copy-dst on the underlying buffer
+        let needs_copy_dst = mapped_at_creation
+            || (js_usage & GpuBufferUsage::MAP_WRITE.bits()) != 0
+            || (js_usage & BUFFER_USAGE_QUERY_RESOLVE) != 0;
+        let host_bits = if needs_copy_dst {
             js_usage | GpuBufferUsage::COPY_DST.bits()
         } else {
             js_usage
@@ -4383,6 +4586,7 @@ impl ScriptRuntime {
                     WebGpuObject::ComputePassEncoder(s) => s.inner.borrow().label.clone(),
                     WebGpuObject::RenderPassEncoder(s) => s.inner.borrow().label.clone(),
                     WebGpuObject::CommandBuffer(s) => s.inner.borrow().label.clone(),
+                    WebGpuObject::QuerySet(s) => s.label.borrow().clone(),
                     _ => String::new(),
                 };
                 Ok(Value::String(text.into()))
@@ -4406,6 +4610,7 @@ impl ScriptRuntime {
                     WebGpuObject::ComputePassEncoder(st) => st.inner.borrow_mut().label = s,
                     WebGpuObject::RenderPassEncoder(st) => st.inner.borrow_mut().label = s,
                     WebGpuObject::CommandBuffer(st) => st.inner.borrow_mut().label = s,
+                    WebGpuObject::QuerySet(st) => *st.label.borrow_mut() = s,
                     _ => {}
                 }
                 Ok(Value::Undefined)
@@ -4503,6 +4708,28 @@ impl ScriptRuntime {
                 );
                 Ok(Value::Object(layout))
             }
+            M::QuerySetType | M::QuerySetCount | M::QuerySetDestroy => {
+                let WebGpuObject::QuerySet(qs) = obj else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                match member {
+                    M::QuerySetType => {
+                        let name = match qs.handle.query_type() {
+                            GpuQueryType::Occlusion => "occlusion",
+                            GpuQueryType::Timestamp => "timestamp",
+                        };
+                        Ok(Value::String(name.into()))
+                    }
+                    M::QuerySetCount => Ok(Value::Number(f64::from(qs.handle.count()))),
+                    M::QuerySetDestroy => {
+                        if !qs.destroyed.replace(true) {
+                            qs.device.device.destroy_query_set(qs.handle);
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    _ => unreachable!(),
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -4552,7 +4779,140 @@ impl ScriptRuntime {
             | M::EncoderCopyBufferToTexture => {
                 self.webgpu_encoder_copy(member, enc, first, arguments)
             }
+            M::EncoderWriteTimestamp | M::EncoderResolveQuerySet => {
+                self.webgpu_encoder_query(member, enc, first, arguments)
+            }
             M::EncoderFinish => self.webgpu_encoder_finish(enc, first),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn webgpu_encoder_query(
+        &mut self,
+        member: &WebGpuMember,
+        enc: Rc<GpuCommandEncoderState>,
+        first: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use WebGpuMember as M;
+        let Some(WebGpuObject::QuerySet(qs)) = webgpu_obj(&first) else {
+            return Err(self.type_error("querySet must be a GPUQuerySet"));
+        };
+        self.ensure_same_device(&enc.device, &qs.device, "GPUQuerySet")?;
+        if qs.destroyed.get() {
+            return Err(
+                self.throw_value(dom_exception("OperationError", "GPUQuerySet is destroyed"))
+            );
+        }
+        match member {
+            M::EncoderWriteTimestamp => {
+                if qs.handle.query_type() != GpuQueryType::Timestamp {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "writeTimestamp requires a timestamp GPUQuerySet",
+                    )));
+                }
+                let query_index =
+                    self.coerce_uint32(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
+                if query_index >= qs.handle.count() {
+                    return Err(self.range_error("writeTimestamp queryIndex out of bounds"));
+                }
+                let mut inner = enc.inner.borrow_mut();
+                if inner.finished || inner.active_pass {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "GPUCommandEncoder is not open",
+                    )));
+                }
+                if inner.commands.len() >= MAX_COMMANDS_PER_ENCODER {
+                    return Err(self.range_error("GPUCommandEncoder command limit exceeded"));
+                }
+                if let Value::Object(obj) = &first {
+                    inner.held_objects.push(obj.clone());
+                }
+                inner.commands.push(RecordedCommand::WriteTimestamp {
+                    query_set: qs.handle,
+                    query_index,
+                });
+                Ok(Value::Undefined)
+            }
+            M::EncoderResolveQuerySet => {
+                let first_query =
+                    self.coerce_uint32(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
+                let query_count =
+                    self.coerce_uint32(arguments.get(2).cloned().unwrap_or(Value::Undefined))?;
+                let dst_val = arguments.get(3).cloned().unwrap_or(Value::Undefined);
+                let Some(WebGpuObject::Buffer(dst)) = webgpu_obj(&dst_val) else {
+                    return Err(self.type_error("resolveQuerySet destination must be a GPUBuffer"));
+                };
+                self.ensure_same_device(&enc.device, &dst.device, "GPUBuffer")?;
+                if dst.inner.borrow().destroyed {
+                    return Err(
+                        self.throw_value(dom_exception("OperationError", "GPUBuffer is destroyed"))
+                    );
+                }
+                if (dst.js_usage & BUFFER_USAGE_QUERY_RESOLVE) == 0 {
+                    enc.device.record_error(
+                        ErrorFilter::Validation,
+                        "resolveQuerySet destination buffer missing QUERY_RESOLVE usage"
+                            .to_string(),
+                    );
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "resolveQuerySet destination buffer missing QUERY_RESOLVE usage",
+                    )));
+                }
+                let dst_offset_f =
+                    self.coerce_number(arguments.get(4).cloned().unwrap_or(Value::Number(0.0)))?;
+                if !dst_offset_f.is_finite() || dst_offset_f < 0.0 {
+                    return Err(self.range_error("resolveQuerySet destinationOffset out of range"));
+                }
+                let destination_offset = dst_offset_f as u64;
+                if !destination_offset.is_multiple_of(256) {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "resolveQuerySet destinationOffset must be a multiple of 256",
+                    )));
+                }
+                if first_query
+                    .checked_add(query_count)
+                    .is_none_or(|end| end > qs.handle.count())
+                {
+                    return Err(self.range_error("resolveQuerySet query range out of bounds"));
+                }
+                let bytes_needed = u64::from(query_count).saturating_mul(8);
+                if destination_offset
+                    .checked_add(bytes_needed)
+                    .is_none_or(|end| end > dst.handle.size())
+                {
+                    return Err(self.range_error("resolveQuerySet destination range out of bounds"));
+                }
+                let mut inner = enc.inner.borrow_mut();
+                if inner.finished || inner.active_pass {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "GPUCommandEncoder is not open",
+                    )));
+                }
+                if inner.commands.len() >= MAX_COMMANDS_PER_ENCODER {
+                    return Err(self.range_error("GPUCommandEncoder command limit exceeded"));
+                }
+                if let Value::Object(obj) = &first {
+                    inner.held_objects.push(obj.clone());
+                }
+                if let Value::Object(obj) = &dst_val {
+                    inner.held_objects.push(obj.clone());
+                }
+                inner.commands.push(RecordedCommand::ResolveQuerySet {
+                    query_set: qs.handle,
+                    first_query,
+                    query_count,
+                    destination: dst.handle,
+                    destination_offset,
+                });
+                Ok(Value::Undefined)
+            }
             _ => unreachable!(),
         }
     }
@@ -4653,6 +5013,27 @@ impl ScriptRuntime {
                 depth_store_op,
             })
         };
+        let occ_val = self.get_property(&first, "occlusionQuerySet")?;
+        let occlusion_query_set = if matches!(occ_val, Value::Undefined | Value::Null) {
+            None
+        } else {
+            let Some(WebGpuObject::QuerySet(qs)) = webgpu_obj(&occ_val) else {
+                return Err(self.type_error("occlusionQuerySet must be a GPUQuerySet"));
+            };
+            self.ensure_same_device(&enc.device, &qs.device, "GPUQuerySet")?;
+            if qs.destroyed.get() {
+                return Err(
+                    self.throw_value(dom_exception("OperationError", "GPUQuerySet is destroyed"))
+                );
+            }
+            if qs.handle.query_type() != GpuQueryType::Occlusion {
+                return Err(self.throw_value(dom_exception(
+                    "OperationError",
+                    "occlusionQuerySet must have type 'occlusion'",
+                )));
+            }
+            Some(qs)
+        };
         {
             let mut inner = enc.inner.borrow_mut();
             if inner.finished || inner.active_pass {
@@ -4668,14 +5049,19 @@ impl ScriptRuntime {
             if let Value::Object(obj) = &resolve_val {
                 inner.held_objects.push(obj.clone());
             }
+            if let Value::Object(obj) = &occ_val {
+                inner.held_objects.push(obj.clone());
+            }
         }
         let pass = Rc::new(GpuRenderPassState {
             encoder: enc,
             attachment,
             depth_stencil,
+            occlusion_query_set,
             inner: RefCell::new(GpuRenderPassInner {
                 label,
                 ended: false,
+                active_occlusion: false,
                 ops: Vec::new(),
             }),
         });
@@ -4891,6 +5277,10 @@ impl ScriptRuntime {
                                 RecordedRenderOp::SetScissor([x, y, w, h]) => {
                                     pass.set_scissor_rect(x, y, w, h)
                                 }
+                                RecordedRenderOp::BeginOcclusionQuery(qs, idx) => {
+                                    pass.begin_occlusion_query(qs, idx)
+                                }
+                                RecordedRenderOp::EndOcclusionQuery => pass.end_occlusion_query(),
                                 RecordedRenderOp::Draw(vc, fv) => pass.draw(vc, fv),
                                 RecordedRenderOp::DrawIndexed(ic, fi, bv) => {
                                     pass.draw_indexed(ic, fi, bv)
@@ -4921,6 +5311,23 @@ impl ScriptRuntime {
                         bytes_per_row,
                         dst,
                     } => host_enc.copy_buffer_to_texture(src, bytes_per_row, dst),
+                    RecordedCommand::WriteTimestamp {
+                        query_set,
+                        query_index,
+                    } => host_enc.write_timestamp(query_set, query_index),
+                    RecordedCommand::ResolveQuerySet {
+                        query_set,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    } => host_enc.resolve_query_set(
+                        query_set,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    ),
                 }
             }
             Some(host_enc.finish())
@@ -4967,6 +5374,45 @@ impl ScriptRuntime {
         let b = self.coerce_number(b_val)? as f32;
         let a = self.coerce_number(a_val)? as f32;
         Ok([r, g, b, a])
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_indirect_call(
+        &mut self,
+        encoder: &Rc<GpuCommandEncoderState>,
+        arguments: &[Value],
+        method_name: &str,
+    ) -> Result<(GpuBuffer, u64), ScriptError> {
+        let buf_val = arguments.first().cloned().unwrap_or(Value::Undefined);
+        let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
+            return Err(self.type_error(format!("{method_name} requires a GPUBuffer")));
+        };
+        self.ensure_same_device(&encoder.device, &buf.device, "GPUBuffer")?;
+        if buf.inner.borrow().destroyed {
+            return Err(self.throw_value(dom_exception("OperationError", "GPUBuffer is destroyed")));
+        }
+        if (buf.js_usage & GpuBufferUsage::INDIRECT.bits()) == 0 {
+            let msg = format!("{method_name} buffer missing INDIRECT usage");
+            encoder
+                .device
+                .record_error(ErrorFilter::Validation, msg.clone());
+            return Err(self.throw_value(dom_exception("OperationError", &msg)));
+        }
+        let off_f = self.coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?;
+        if !off_f.is_finite() || off_f < 0.0 {
+            return Err(self.range_error("indirectOffset out of range"));
+        }
+        let offset = off_f as u64;
+        if !offset.is_multiple_of(4) {
+            return Err(self.throw_value(dom_exception(
+                "OperationError",
+                "indirectOffset must be a multiple of 4",
+            )));
+        }
+        if let Value::Object(obj) = &buf_val {
+            encoder.inner.borrow_mut().held_objects.push(obj.clone());
+        }
+        Ok((buf.handle, offset))
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -5028,18 +5474,15 @@ impl ScriptRuntime {
                 }
             }
             M::ComputePassDispatchWorkgroupsIndirect => {
-                let buf_val = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
-                    return Err(self.type_error("dispatchWorkgroupsIndirect requires a GPUBuffer"));
-                };
-                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
-                let offset = self
-                    .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
-                    as u64;
+                let (handle, offset) = self.parse_indirect_call(
+                    &pass.encoder,
+                    arguments,
+                    "dispatchWorkgroupsIndirect",
+                )?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner
                         .ops
-                        .push(RecordedComputeOp::DispatchIndirect(buf.handle, offset));
+                        .push(RecordedComputeOp::DispatchIndirect(handle, offset));
                 }
             }
             M::ComputePassEnd => {
@@ -5205,42 +5648,73 @@ impl ScriptRuntime {
                     ));
                 }
             }
-            M::RenderPassDrawIndirect => {
-                let buf_val = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
-                    return Err(self.type_error("drawIndirect requires a GPUBuffer"));
+            M::RenderPassBeginOcclusionQuery => {
+                let Some(qs) = &pass.occlusion_query_set else {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "beginOcclusionQuery requires occlusionQuerySet on render pass",
+                    )));
                 };
-                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
-                let offset = self
-                    .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
-                    as u64;
+                if inner.active_occlusion {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "occlusion query already active on render pass",
+                    )));
+                }
+                let query_index =
+                    self.coerce_uint32(arguments.first().cloned().unwrap_or(Value::Undefined))?;
+                if query_index >= qs.handle.count() {
+                    return Err(self.range_error("beginOcclusionQuery queryIndex out of bounds"));
+                }
+                inner.active_occlusion = true;
+                if inner.ops.len() < MAX_PASS_OPS {
+                    inner.ops.push(RecordedRenderOp::BeginOcclusionQuery(
+                        qs.handle,
+                        query_index,
+                    ));
+                }
+            }
+            M::RenderPassEndOcclusionQuery => {
+                if !inner.active_occlusion {
+                    return Err(self.throw_value(dom_exception(
+                        "OperationError",
+                        "no active occlusion query on render pass",
+                    )));
+                }
+                inner.active_occlusion = false;
+                if inner.ops.len() < MAX_PASS_OPS {
+                    inner.ops.push(RecordedRenderOp::EndOcclusionQuery);
+                }
+            }
+            M::RenderPassDrawIndirect => {
+                let (handle, offset) =
+                    self.parse_indirect_call(&pass.encoder, arguments, "drawIndirect")?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner
                         .ops
-                        .push(RecordedRenderOp::DrawIndirect(buf.handle, offset));
+                        .push(RecordedRenderOp::DrawIndirect(handle, offset));
                 }
             }
             M::RenderPassDrawIndexedIndirect => {
-                let buf_val = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
-                    return Err(self.type_error("drawIndexedIndirect requires a GPUBuffer"));
-                };
-                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
-                let offset = self
-                    .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
-                    as u64;
+                let (handle, offset) =
+                    self.parse_indirect_call(&pass.encoder, arguments, "drawIndexedIndirect")?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner
                         .ops
-                        .push(RecordedRenderOp::DrawIndexedIndirect(buf.handle, offset));
+                        .push(RecordedRenderOp::DrawIndexedIndirect(handle, offset));
                 }
             }
             M::RenderPassEnd => {
+                let unclosed_query = inner.active_occlusion;
+                inner.active_occlusion = false;
                 inner.ended = true;
                 let ops = std::mem::take(&mut inner.ops);
                 drop(inner);
                 let mut enc = pass.encoder.inner.borrow_mut();
                 enc.active_pass = false;
+                if unclosed_query && enc.error.is_none() {
+                    enc.error = Some("render pass ended with active occlusion query".to_string());
+                }
                 if enc.commands.len() < MAX_COMMANDS_PER_ENCODER {
                     enc.commands.push(RecordedCommand::RenderPass {
                         attachment: pass.attachment,

@@ -1021,9 +1021,10 @@ impl<'a> Parser<'a> {
     }
 
     fn atom_escape(&mut self) -> Result<Node, String> {
-        let character = self
-            .peek_char()
-            .ok_or_else(|| syntax("\\ at end of pattern"))?;
+        let unit = self.peek().ok_or_else(|| syntax("\\ at end of pattern"))?;
+        let Some(character) = char::from_u32(unit) else {
+            return Ok(Node::Char(self.character_escape(false)?, self.ignore_case));
+        };
         match character {
             '1'..='9' => {
                 let start = self.position;
@@ -1155,10 +1156,14 @@ impl<'a> Parser<'a> {
 
     // an escape that stands for one character; in_class allows \b as backspace and \- as dash
     fn character_escape(&mut self, in_class: bool) -> Result<u32, String> {
-        let character = self
-            .peek_char()
-            .ok_or_else(|| syntax("\\ at end of pattern"))?;
+        let unit = self.peek().ok_or_else(|| syntax("\\ at end of pattern"))?;
         self.position += 1;
+        let Some(character) = char::from_u32(unit) else {
+            if self.flags.full_unicode() {
+                return Err(syntax("Invalid escape"));
+            }
+            return Ok(unit);
+        };
         Ok(match character {
             't' => 0x09,
             'n' => 0x0a,
@@ -1909,16 +1914,10 @@ impl Compiler<'_> {
 
 type ParsedPattern = (Node, usize, Vec<(String, Vec<usize>)>);
 
-fn parse_pattern(pattern: &str, flags: Flags) -> Result<ParsedPattern, String> {
-    // unicode mode reads the pattern by code point, otherwise by utf-16 unit
-    let units: Vec<u32> = if flags.full_unicode() {
-        pattern.chars().map(|character| character as u32).collect()
-    } else {
-        pattern.encode_utf16().map(u32::from).collect()
-    };
-    let (total_groups, has_names) = Parser::scan_groups(&units, flags.unicode_sets);
+fn parse_pattern_units(units: &[u32], flags: Flags) -> Result<ParsedPattern, String> {
+    let (total_groups, has_names) = Parser::scan_groups(units, flags.unicode_sets);
     let mut parser = Parser {
-        pattern: &units,
+        pattern: units,
         position: 0,
         flags,
         ignore_case: flags.ignore_case,
@@ -1946,15 +1945,61 @@ fn parse_pattern(pattern: &str, flags: Flags) -> Result<ParsedPattern, String> {
     Ok((node, parser.groups + 1, parser.names))
 }
 
-pub(super) fn validate(pattern: &str, flags: &str) -> Result<(), String> {
+fn parse_pattern(pattern: &str, flags: Flags) -> Result<ParsedPattern, String> {
+    // unicode mode reads the pattern by code point, otherwise by utf-16 unit
+    let units: Vec<u32> = if flags.full_unicode() {
+        pattern.chars().map(|character| character as u32).collect()
+    } else {
+        pattern.encode_utf16().map(u32::from).collect()
+    };
+    parse_pattern_units(&units, flags)
+}
+
+fn parse_pattern_js(pattern: &super::JsStr, flags: Flags) -> Result<ParsedPattern, String> {
+    let Some(raw) = pattern.surrogate_units() else {
+        return parse_pattern(pattern, flags);
+    };
+    let units: Vec<u32> = if flags.full_unicode() {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < raw.len() {
+            let u = raw[i];
+            if (0xd800..0xdc00).contains(&u)
+                && let Some(&low) = raw.get(i + 1)
+                && (0xdc00..0xe000).contains(&low)
+            {
+                let cp = 0x10000 + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
+                out.push(cp);
+                i += 2;
+            } else {
+                out.push(u as u32);
+                i += 1;
+            }
+        }
+        out
+    } else {
+        raw.iter().copied().map(u32::from).collect()
+    };
+    parse_pattern_units(&units, flags)
+}
+
+pub(super) fn validate_js(pattern: &super::JsStr, flags: &str) -> Result<(), String> {
     let parsed = Flags::parse(flags)?;
-    let _ = parse_pattern(pattern, parsed)?;
+    let _ = parse_pattern_js(pattern, parsed)?;
     Ok(())
 }
 
 impl Regex {
     pub(super) fn new(pattern: &str, flags: Flags) -> Result<Self, String> {
-        let (node, groups, names) = parse_pattern(pattern, flags)?;
+        Self::from_parsed(parse_pattern(pattern, flags)?, flags)
+    }
+
+    pub(super) fn new_js(pattern: &super::JsStr, flags: Flags) -> Result<Self, String> {
+        Self::from_parsed(parse_pattern_js(pattern, flags)?, flags)
+    }
+
+    fn from_parsed(parsed: ParsedPattern, flags: Flags) -> Result<Self, String> {
+        let (node, groups, names) = parsed;
         let mut compiler = Compiler {
             program: Vec::new(),
             classes: Vec::new(),
@@ -2798,8 +2843,62 @@ pub(super) fn escape_source(source: &str) -> String {
     escaped
 }
 
+pub(super) fn escape_source_js(source: &super::JsStr) -> super::JsStr {
+    let Some(units) = source.surrogate_units() else {
+        return escape_source(source).into();
+    };
+    if units.is_empty() {
+        return "(?:)".into();
+    }
+    let mut escaped = Vec::with_capacity(units.len());
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        i += 1;
+        match u {
+            0x005c => {
+                escaped.push(u);
+                if let Some(&next) = units.get(i) {
+                    escaped.push(next);
+                    i += 1;
+                }
+            }
+            0x005b => {
+                in_class = true;
+                escaped.push(u);
+            }
+            0x005d => {
+                in_class = false;
+                escaped.push(u);
+            }
+            0x002f if !in_class => escaped.extend_from_slice(&[b'\\' as u16, b'/' as u16]),
+            0x000a => escaped.extend_from_slice(&[b'\\' as u16, b'n' as u16]),
+            0x000d => escaped.extend_from_slice(&[b'\\' as u16, b'r' as u16]),
+            0x2028 => escaped.extend_from_slice(&[
+                b'\\' as u16,
+                b'u' as u16,
+                b'2' as u16,
+                b'0' as u16,
+                b'2' as u16,
+                b'8' as u16,
+            ]),
+            0x2029 => escaped.extend_from_slice(&[
+                b'\\' as u16,
+                b'u' as u16,
+                b'2' as u16,
+                b'0' as u16,
+                b'2' as u16,
+                b'9' as u16,
+            ]),
+            other => escaped.push(other),
+        }
+    }
+    super::JsStr::from_utf16(&escaped)
+}
+
 pub(super) struct RegExpData {
-    pub(super) source: String,
+    pub(super) source: super::JsStr,
     pub(super) regex: Rc<Regex>,
 }
 

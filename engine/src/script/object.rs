@@ -1088,6 +1088,15 @@ impl PropIc {
         unsafe { (*self.0.get()).next >= 32 }
     }
 
+    #[inline(always)]
+    pub(super) fn note_uncacheable(&self) {
+        // safety: single-threaded vm update of eviction counter
+        unsafe {
+            let inner = &mut *self.0.get();
+            inner.next = inner.next.saturating_add(1);
+        }
+    }
+
     fn replace_or_insert(&self, matches_existing: impl Fn(&IcEntry) -> bool, entry: IcEntry) {
         // safety: single-threaded VM, never re-entered during mutation
         let inner = unsafe { &mut *self.0.get() };
@@ -1614,6 +1623,19 @@ impl JsObject {
 
     #[inline]
     pub(super) fn own_data_or_missing(&self, heap: &super::heap::Heap, key: &str) -> Option<Value> {
+        match self.own_data_or_getter_or_missing(heap, key)? {
+            IcGetHit::Value(val) => Some(val),
+            IcGetHit::Missing => Some(Value::Undefined),
+            IcGetHit::Getter(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn own_data_or_getter_or_missing(
+        &self,
+        heap: &super::heap::Heap,
+        key: &str,
+    ) -> Option<IcGetHit> {
         if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
             return None;
         }
@@ -1621,8 +1643,11 @@ impl JsObject {
         let mut hash32 = 0u32;
         if let Some(index) = self.shape.position_with_mask_hash(key, mask, &mut hash32) {
             return match self.properties.get(index)? {
-                Slot::Data(value) => Some(value.resolve()),
-                Slot::Accessor(_) => None,
+                Slot::Data(value) => Some(IcGetHit::Value(value.resolve())),
+                Slot::Accessor(accessors) => Some(match &accessors.get {
+                    Some(getter) => IcGetHit::Getter(getter.clone()),
+                    None => IcGetHit::Value(Value::Undefined),
+                }),
             };
         }
         if self.orphan {
@@ -1631,7 +1656,7 @@ impl JsObject {
         let mut proto = self.prototype.as_ref();
         for _ in 0..6 {
             let Some(handle) = proto else {
-                return Some(Value::Undefined);
+                return Some(IcGetHit::Missing);
             };
             // safety: non-reentrant read of plain prototype chain objects inside run_fast
             let borrowed = unsafe { heap.object_ref(handle)? };
@@ -1643,8 +1668,11 @@ impl JsObject {
                 .position_with_mask_hash(key, mask, &mut hash32)
             {
                 return match borrowed.properties.get(index)? {
-                    Slot::Data(value) => Some(value.resolve()),
-                    Slot::Accessor(_) => None,
+                    Slot::Data(value) => Some(IcGetHit::Value(value.resolve())),
+                    Slot::Accessor(accessors) => Some(match &accessors.get {
+                        Some(getter) => IcGetHit::Getter(getter.clone()),
+                        None => IcGetHit::Value(Value::Undefined),
+                    }),
                 };
             }
             if borrowed.orphan {
@@ -1657,13 +1685,18 @@ impl JsObject {
 
     #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn record_get_ic_fast(&self, heap: &super::heap::Heap, key: &str, ic: &PropIc) {
-        if ic.is_megamorphic() || self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+        if ic.is_megamorphic() {
+            return;
+        }
+        if self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            ic.note_uncacheable();
             return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
         let mask = key_bloom_mask(key);
         if let Some(index) = self.shape.position_with_mask(key, mask) {
             let Ok(index_u16) = u16::try_from(index) else {
+                ic.note_uncacheable();
                 return;
             };
             let attrs = self.shape.attrs[index];
@@ -1691,6 +1724,7 @@ impl JsObject {
             return;
         }
         if matches!(self.class, ObjectClass::String(_)) {
+            ic.note_uncacheable();
             return;
         }
         let Some(first_proto) = self.prototype.clone() else {
@@ -1704,6 +1738,8 @@ impl JsObject {
                         proto: None,
                     },
                 );
+            } else {
+                ic.note_uncacheable();
             }
             return;
         };
@@ -1714,11 +1750,13 @@ impl JsObject {
             let Some(object) = (unsafe { heap.object_ref(&current) }) else {
                 return;
             };
-            if object.shape.own || (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            if (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                ic.note_uncacheable();
                 return;
             }
             if let Some(index) = object.shape.position_with_mask(key, mask) {
                 let Ok(index_u16) = u16::try_from(index) else {
+                    ic.note_uncacheable();
                     return;
                 };
                 let accessor = (object.shape.attrs[index] & ATTR_ACCESSOR) != 0;
@@ -1807,7 +1845,13 @@ impl JsObject {
                         },
                         entry,
                     );
+                } else {
+                    ic.note_uncacheable();
                 }
+                return;
+            }
+            if object.orphan {
+                ic.note_uncacheable();
                 return;
             }
             skipped[depth] = Some((current.downgrade(), ShapePin::new(&object.shape)));
@@ -1816,6 +1860,7 @@ impl JsObject {
             };
             current = next;
         }
+        ic.note_uncacheable();
     }
 
     #[inline]
@@ -2044,6 +2089,8 @@ impl JsObject {
         &mut self,
         receiver: &ObjectHandle,
         heap: &super::heap::Heap,
+        object_proto: &ObjectHandle,
+        object_proto_shape: u32,
         key: &str,
         value: Value,
     ) -> Result<(), Value> {
@@ -2082,7 +2129,12 @@ impl JsObject {
             let Some(borrowed) = (unsafe { heap.object_ref(proto) }) else {
                 return Err(value);
             };
-            if borrowed.prototype.is_some()
+            if ObjectHandle::ptr_eq(proto, object_proto) && borrowed.shape_id == object_proto_shape
+            {
+                if key == "__proto__" {
+                    return Err(value);
+                }
+            } else if borrowed.prototype.is_some()
                 || borrowed.orphan
                 || !matches!(borrowed.class, ObjectClass::Ordinary)
                 || borrowed
@@ -2494,13 +2546,23 @@ impl JsObject {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn can_record_get_ic(&self) -> bool {
+        !self.shape.own && (self.jit_flags & JIT_FLAG_NO_PROTO_IC) == 0
+    }
+
     pub(super) fn record_get_ic(&self, key: &str, ic: &PropIc) {
-        if ic.is_megamorphic() || self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+        if ic.is_megamorphic() {
+            return;
+        }
+        if self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            ic.note_uncacheable();
             return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
         if let Some(index) = self.shape.position(key) {
             let Ok(index_u16) = u16::try_from(index) else {
+                ic.note_uncacheable();
                 return;
             };
             let attrs = self.shape.attrs[index];
@@ -2528,6 +2590,7 @@ impl JsObject {
             return;
         }
         if matches!(self.class, ObjectClass::String(_)) {
+            ic.note_uncacheable();
             return;
         }
         let Some(first_proto) = self.prototype.clone() else {
@@ -2541,6 +2604,8 @@ impl JsObject {
                         proto: None,
                     },
                 );
+            } else {
+                ic.note_uncacheable();
             }
             return;
         };
@@ -2552,15 +2617,8 @@ impl JsObject {
             let Ok(object) = current.try_borrow() else {
                 return;
             };
-            if object.shape.own
-                || matches!(
-                    object.class,
-                    ObjectClass::Proxy(_)
-                        | ObjectClass::String(_)
-                        | ObjectClass::ArrayProto(_)
-                        | ObjectClass::TypedArrayProto(_)
-                )
-            {
+            if (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                ic.note_uncacheable();
                 return;
             }
             if let Some(index) = object.shape.position(key) {
@@ -2650,10 +2708,13 @@ impl JsObject {
                         },
                         entry,
                     );
+                } else {
+                    ic.note_uncacheable();
                 }
                 return;
             }
             if object.orphan {
+                ic.note_uncacheable();
                 return;
             }
             let next = object.prototype.clone().expect("checked above");
@@ -2661,6 +2722,7 @@ impl JsObject {
             drop(object);
             current = next;
         }
+        ic.note_uncacheable();
     }
 
     pub(super) fn record_set_ic(&self, key: &str, from_shape: Option<Rc<Shape>>, ic: &PropIc) {

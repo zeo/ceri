@@ -326,8 +326,9 @@ impl ScriptRuntime {
                 "Array.prototype.{method} called on null or undefined"
             ))),
             Value::String(text) => Ok(text
-                .encode_utf16()
-                .map(|unit| Value::String(String::from_utf16_lossy(&[unit]).into()))
+                .to_utf16()
+                .into_iter()
+                .map(|unit| Value::String(JsStr::from_utf16(&[unit])))
                 .collect()),
             Value::Object(_) => self.array_like_list(this),
             other => {
@@ -2767,7 +2768,7 @@ impl ScriptRuntime {
         let keys: Option<Vec<Vec<u16>>> = if matches!(comparator, Value::Undefined) {
             let mut keys = Vec::with_capacity(defined.len());
             for value in &defined {
-                keys.push(self.coerce_string(value.clone())?.encode_utf16().collect());
+                keys.push(self.coerce_js_str(value.clone())?.to_utf16());
             }
             Some(keys)
         } else {

@@ -64,6 +64,7 @@ mod object;
 mod observers;
 mod offscreen;
 mod operations;
+mod p256;
 mod parser;
 mod path2d;
 mod pattern;
@@ -1264,7 +1265,7 @@ pub struct ScriptRuntime {
     vm_handlers: Vec<vm::Handler>,
     vm_chains: Vec<usize>,
     vm_pending: Vec<vm::Pending>,
-    vm_iters: Vec<(ArrayHandle, u32)>,
+    vm_iters: Vec<vm::VmIter>,
     // the length and name a bound function starts with, by its target's name and its length
     bound_templates: HashMap<(JsStr, u64), object::ObjectTemplate>,
     // milliseconds from an animation frame request to its callback
@@ -5493,6 +5494,7 @@ impl ScriptRuntime {
             executed += 1;
         }
         self.clock = target;
+        self.pump_view_transition()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             self.collect_if_due();
@@ -14393,7 +14395,7 @@ fn clone_regexp_value(source: &str, flags: &str) -> Result<Value, ScriptError> {
     let regex = pattern::Regex::new(source, parsed_flags)
         .map_err(|_| data_clone_error("RegExp pattern is invalid"))?;
     let mut obj = JsObject::with_class(ObjectClass::RegExp(Rc::new(pattern::RegExpData {
-        source: source.to_string(),
+        source: source.into(),
         regex: Rc::new(regex),
     })));
     obj.define(
@@ -18996,7 +18998,7 @@ impl ScriptRuntime {
         for pending in &self.vm_pending {
             pending.trace(tracer);
         }
-        for (array, _) in &self.vm_iters {
+        for vm::VmIter(array, _) in &self.vm_iters {
             tracer.mark_array(array.clone());
         }
         for template in self.bound_templates.values() {

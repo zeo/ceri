@@ -9,6 +9,45 @@ use std::ptr::NonNull;
 const ASCII_UNKNOWN: u32 = 0;
 const ASCII_YES: u32 = 1;
 const ASCII_NO: u32 = 2;
+pub(crate) const HAS_SURROGATE: u32 = 4;
+
+fn has_unpaired_surrogate(units: &[u16]) -> bool {
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xd800..0xdc00).contains(&u) {
+            if units
+                .get(i + 1)
+                .is_some_and(|&low| (0xdc00..0xe000).contains(&low))
+            {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xdc00..0xe000).contains(&u) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline(always)]
+fn surrogate_meta_offset(utf8_len: usize) -> usize {
+    let align = std::mem::align_of::<usize>();
+    (DATA_OFFSET + utf8_len + align - 1) & !(align - 1)
+}
+
+fn surrogate_layout(utf8_len: usize, u16_len: usize) -> (Layout, usize) {
+    let meta_off = surrogate_meta_offset(utf8_len);
+    let size = meta_off
+        .checked_add(std::mem::size_of::<usize>())
+        .and_then(|s| s.checked_add(u16_len.checked_mul(2)?))
+        .expect("a string fits in memory");
+    let layout = Layout::from_size_align(size, HEADER_ALIGN).expect("a string fits in memory");
+    (layout, meta_off)
+}
 
 #[repr(C)]
 struct Header {
@@ -165,12 +204,170 @@ impl JsStr {
 
     #[inline]
     pub(crate) fn concat_js(a: &Self, b: &Self) -> Self {
-        let flags = if a.header().flags.get() == ASCII_YES && b.header().flags.get() == ASCII_YES {
+        let fa = a.header().flags.get();
+        let fb = b.header().flags.get();
+        if ((fa | fb) & HAS_SURROGATE) != 0 {
+            let mut units = a.to_utf16();
+            units.extend(b.to_utf16());
+            return Self::from_utf16(&units);
+        }
+        let flags = if fa == ASCII_YES && fb == ASCII_YES {
             ASCII_YES
         } else {
             ASCII_UNKNOWN
         };
         Self::concat_with_flags(a, b, flags)
+    }
+
+    pub(crate) fn from_utf16(units: &[u16]) -> Self {
+        if units.is_empty() {
+            return EMPTY.with(JsStr::clone);
+        }
+        if units.len() == 1 && units[0] < 128 {
+            return ASCII_CHARS.with(|table| table[units[0] as usize].clone());
+        }
+        if !has_unpaired_surrogate(units) {
+            let text = String::from_utf16(units).expect("validated utf-16");
+            let flags = if text.is_ascii() { ASCII_YES } else { ASCII_NO };
+            return Self::alloc_bytes(&text, flags);
+        }
+        Self::alloc_surrogate(units)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_surrogate(units: &[u16]) -> Self {
+        let utf8 = String::from_utf16_lossy(units);
+        let (layout, meta_off) = surrogate_layout(utf8.len(), units.len());
+        // safety: header, valid utf-8 bytes, u16 length, and aligned u16 slice fit in layout
+        unsafe {
+            let raw = alloc(layout);
+            if raw.is_null() {
+                handle_alloc_error(layout);
+            }
+            let header = NonNull::new_unchecked(raw.cast::<Header>());
+            header.as_ptr().write(Header {
+                count: Cell::new(1),
+                flags: Cell::new(HAS_SURROGATE),
+                len: utf8.len(),
+            });
+            std::ptr::copy_nonoverlapping(utf8.as_ptr(), raw.add(DATA_OFFSET), utf8.len());
+            raw.add(meta_off).cast::<usize>().write(units.len());
+            let units_ptr = raw
+                .add(meta_off + std::mem::size_of::<usize>())
+                .cast::<u16>();
+            std::ptr::copy_nonoverlapping(units.as_ptr(), units_ptr, units.len());
+            Self(header)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_surrogates(&self) -> bool {
+        self.header().flags.get() == HAS_SURROGATE
+    }
+
+    #[inline(always)]
+    pub(crate) fn surrogate_units(&self) -> Option<&[u16]> {
+        if self.header().flags.get() != HAS_SURROGATE {
+            return None;
+        }
+        // safety: has_surrogate allocations always store u16 len and slice at meta_off
+        unsafe {
+            let raw = self.0.as_ptr().cast::<u8>();
+            let meta_off = surrogate_meta_offset(self.header().len);
+            let u16_len = raw.add(meta_off).cast::<usize>().read();
+            let units_ptr = raw
+                .add(meta_off + std::mem::size_of::<usize>())
+                .cast::<u16>();
+            Some(std::slice::from_raw_parts(units_ptr, u16_len))
+        }
+    }
+
+    pub(crate) fn to_utf16(&self) -> Vec<u16> {
+        if let Some(units) = self.surrogate_units() {
+            units.to_vec()
+        } else {
+            self.as_str().encode_utf16().collect()
+        }
+    }
+
+    pub(crate) fn surrogate_byte_map(&self) -> Option<Vec<(usize, u16)>> {
+        let units = self.surrogate_units()?;
+        let mut map = Vec::new();
+        let mut byte_pos = 0usize;
+        let mut i = 0usize;
+        while i < units.len() {
+            let u = units[i];
+            if (0xd800..0xdc00).contains(&u)
+                && let Some(&low) = units.get(i + 1)
+                && (0xdc00..0xe000).contains(&low)
+            {
+                byte_pos += 4;
+                i += 2;
+            } else if (0xd800..0xe000).contains(&u) {
+                map.push((byte_pos, u));
+                byte_pos += 3;
+                i += 1;
+            } else {
+                byte_pos += char::from_u32(u as u32).map_or(3, char::len_utf8);
+                i += 1;
+            }
+        }
+        (!map.is_empty()).then_some(map)
+    }
+
+    #[inline]
+    pub(crate) fn cmp_utf16(&self, other: &Self) -> std::cmp::Ordering {
+        if self.is_ascii_fast() && other.is_ascii_fast() {
+            return self.as_bytes().cmp(other.as_bytes());
+        }
+        match (self.surrogate_units(), other.surrogate_units()) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(a), None) => a.iter().copied().cmp(other.as_str().encode_utf16()),
+            (None, Some(b)) => self.as_str().encode_utf16().cmp(b.iter().copied()),
+            (None, None) => self
+                .as_str()
+                .encode_utf16()
+                .cmp(other.as_str().encode_utf16()),
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    pub(crate) unsafe fn eq_raw_headers(a: *const u8, b: *const u8) -> bool {
+        unsafe {
+            let fa = *(a.add(4) as *const u32);
+            let fb = *(b.add(4) as *const u32);
+            if ((fa | fb) & HAS_SURROGATE) != 0 {
+                if fa != fb {
+                    return false;
+                }
+                let la = *(a.add(8) as *const usize);
+                let lb = *(b.add(8) as *const usize);
+                let ma = surrogate_meta_offset(la);
+                let mb = surrogate_meta_offset(lb);
+                let ua_len = a.add(ma).cast::<usize>().read();
+                let ub_len = b.add(mb).cast::<usize>().read();
+                if ua_len != ub_len {
+                    return false;
+                }
+                let ua = std::slice::from_raw_parts(
+                    a.add(ma + std::mem::size_of::<usize>()).cast::<u16>(),
+                    ua_len,
+                );
+                let ub = std::slice::from_raw_parts(
+                    b.add(mb + std::mem::size_of::<usize>()).cast::<u16>(),
+                    ub_len,
+                );
+                return ua == ub;
+            }
+            let len = *(a.add(8) as *const usize);
+            let sa = std::slice::from_raw_parts(a.add(16), len);
+            let sb = std::slice::from_raw_parts(b.add(16), len);
+            sa == sb
+        }
     }
 
     #[inline]
@@ -227,6 +424,8 @@ impl JsStr {
     pub(crate) fn utf16_len(&self) -> usize {
         if self.is_ascii_fast() {
             self.header().len
+        } else if let Some(units) = self.surrogate_units() {
+            units.len()
         } else {
             super::strings::utf16_length(self.as_str())
         }
@@ -267,6 +466,16 @@ impl JsStr {
     fn dealloc_slow(&mut self) {
         let len = self.header().len;
         let ptr = self.0.as_ptr().cast::<u8>();
+        if self.header().flags.get() == HAS_SURROGATE {
+            // safety: has_surrogate allocations are never pooled and store exact u16_len at meta_off
+            unsafe {
+                let meta_off = surrogate_meta_offset(len);
+                let u16_len = ptr.add(meta_off).cast::<usize>().read();
+                let (layout, _) = surrogate_layout(len, u16_len);
+                dealloc(ptr, layout);
+            }
+            return;
+        }
         if len <= SMALL32_CAP {
             let recycled = STR_POOL
                 .try_with(|cell| {
@@ -348,7 +557,14 @@ impl std::borrow::Borrow<str> for JsStr {
 
 impl PartialEq for JsStr {
     fn eq(&self, other: &Self) -> bool {
-        Self::ptr_eq(self, other) || **self == **other
+        if Self::ptr_eq(self, other) {
+            return true;
+        }
+        let mask = self.header().flags.get() | other.header().flags.get();
+        if (mask & HAS_SURROGATE) == 0 {
+            return **self == **other;
+        }
+        self.surrogate_units() == other.surrogate_units()
     }
 }
 
@@ -356,13 +572,13 @@ impl Eq for JsStr {}
 
 impl PartialEq<str> for JsStr {
     fn eq(&self, other: &str) -> bool {
-        &**self == other
+        !self.has_surrogates() && &**self == other
     }
 }
 
 impl PartialEq<&str> for JsStr {
     fn eq(&self, other: &&str) -> bool {
-        &**self == *other
+        !self.has_surrogates() && &**self == *other
     }
 }
 
@@ -374,13 +590,23 @@ impl PartialOrd for JsStr {
 
 impl Ord for JsStr {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (**self).cmp(&**other)
+        match (self.surrogate_units(), other.surrogate_units()) {
+            (None, None) => (**self).cmp(&**other),
+            (Some(a), Some(b)) => a.cmp(b),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+        }
     }
 }
 
 impl std::hash::Hash for JsStr {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (**self).hash(state);
+        if let Some(units) = self.surrogate_units() {
+            0xffu8.hash(state);
+            units.hash(state);
+        } else {
+            (**self).hash(state);
+        }
     }
 }
 

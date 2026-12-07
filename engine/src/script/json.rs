@@ -480,6 +480,47 @@ pub(crate) fn quote(text: &str) -> String {
     quoted
 }
 
+fn quote_js(text: &JsStr) -> String {
+    let Some(units) = text.surrogate_units() else {
+        return quote(text);
+    };
+    let mut quoted = String::with_capacity(units.len() + 2);
+    quoted.push('"');
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xd800..0xdc00).contains(&u)
+            && let Some(&low) = units.get(i + 1)
+            && (0xdc00..0xe000).contains(&low)
+        {
+            let cp = 0x10000 + ((u32::from(u) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
+            if let Some(ch) = char::from_u32(cp) {
+                quoted.push(ch);
+            }
+            i += 2;
+            continue;
+        }
+        if (0xd800..0xe000).contains(&u) {
+            quoted.push_str(&format!("\\u{u:04x}"));
+        } else if let Some(ch) = char::from_u32(u32::from(u)) {
+            match ch {
+                '"' => quoted.push_str("\\\""),
+                '\\' => quoted.push_str("\\\\"),
+                '\u{8}' => quoted.push_str("\\b"),
+                '\u{c}' => quoted.push_str("\\f"),
+                '\n' => quoted.push_str("\\n"),
+                '\r' => quoted.push_str("\\r"),
+                '\t' => quoted.push_str("\\t"),
+                c if (c as u32) < 0x20 => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+                c => quoted.push(c),
+            }
+        }
+        i += 1;
+    }
+    quoted.push('"');
+    quoted
+}
+
 struct Stringifier {
     replacer: Option<Value>,
     allowed: Option<Vec<String>>,
@@ -899,7 +940,7 @@ impl ScriptRuntime {
         Ok(match value {
             Value::Null => Some("null".to_string()),
             Value::Bool(flag) => Some(flag.to_string()),
-            Value::String(text) => Some(quote(&text)),
+            Value::String(text) => Some(quote_js(&text)),
             Value::Number(number) if number.is_finite() => Some(number_to_string(number)),
             Value::Number(_) => Some("null".to_string()),
             Value::Undefined | Value::Symbol(_) | Value::Uninitialized => None,

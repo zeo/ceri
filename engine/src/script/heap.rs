@@ -24,7 +24,7 @@ const META_ALIVE: u32 = 1 << 24;
 const META_MARKED: u32 = 1 << 25;
 const META_PINNED: u32 = 1 << 26;
 
-const MINIMUM_THRESHOLD: usize = 262_144;
+const MINIMUM_THRESHOLD: usize = 393_216;
 
 #[derive(Debug)]
 pub(super) struct BorrowError;
@@ -1189,6 +1189,11 @@ impl ScopeRef {
     }
 
     #[inline(always)]
+    pub(super) unsafe fn from_raw(raw: u64) -> Self {
+        Self(unsafe { NonZeroU64::new_unchecked(raw) })
+    }
+
+    #[inline(always)]
     pub(super) fn borrow(&self) -> GcRef<'_, Scope> {
         let (heap_id, epoch, index) = unpack_handle(self.0);
         let heap = unsafe { &*heap_for(heap_id).expect("scope heap is alive") };
@@ -2333,7 +2338,7 @@ impl ScriptRuntime {
         let survivors = heap.live_count();
         heap.allocs_since_gc.set(0);
         heap.gc_threshold
-            .set(survivors.saturating_mul(2).max(MINIMUM_THRESHOLD));
+            .set(survivors.saturating_mul(3).max(MINIMUM_THRESHOLD));
 
         for collection in weak_maps {
             if let Ok(mut collection) = collection.try_borrow_mut() {
@@ -2379,6 +2384,12 @@ mod tests {
         assert_eq!(Value::Bool(true).tag(), VALUE_TAG_BOOL);
         assert_eq!(Value::Number(1.5).tag(), VALUE_TAG_NUMBER);
         assert_eq!(Value::ArrayIter(0).tag(), VALUE_TAG_ARRAY_ITER);
+        let iter_val = Value::ArrayIter(0x1234_5678);
+        let iter_slot = unsafe { *((&iter_val as *const Value as *const u8).add(8) as *const u32) };
+        assert_eq!(iter_slot, 0x1234_5678);
+        assert_eq!(std::mem::size_of::<vm::VmIter>(), 16);
+        assert_eq!(std::mem::offset_of!(vm::VmIter, 0), 0);
+        assert_eq!(std::mem::offset_of!(vm::VmIter, 1), 8);
         assert_eq!(Value::String(JsStr::new("")).tag(), VALUE_TAG_STRING);
         assert_eq!(Value::Symbol(JsStr::new("s")).tag(), VALUE_TAG_SYMBOL);
         assert_eq!(

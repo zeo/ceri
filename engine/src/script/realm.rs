@@ -2835,7 +2835,7 @@ impl ScriptRuntime {
     }
 
     // an indirect eval: its source runs as sloppy global code
-    fn evaluate_indirect(&mut self, source: &str) -> Result<Value, ScriptError> {
+    fn evaluate_indirect(&mut self, source: &JsStr) -> Result<Value, ScriptError> {
         let (code, scope) = self.instantiate_eval(source, false, EvalContext::default(), None)?;
         self.run_eval_code(code, scope)
     }
@@ -2847,12 +2847,12 @@ impl ScriptRuntime {
     // names it lacks
     pub(super) fn instantiate_eval(
         &mut self,
-        source: &str,
+        source: &JsStr,
         strict: bool,
         context: EvalContext,
         scope: Option<ScopeRef>,
     ) -> Result<(Rc<Code>, ScopeRef), ScriptError> {
-        let script = super::parser::parse_eval(source, strict, context)
+        let script = super::parser::parse_eval_js(source, strict, context)
             .map_err(|error| self.throw_error("SyntaxError", error.message))?;
         let mut chain = Vec::new();
         let mut walk = scope.clone();
@@ -4282,9 +4282,14 @@ impl ScriptRuntime {
                 };
                 if let Some(entries) = fast_entries {
                     for (key, value) in entries {
-                        let res = target_h
-                            .borrow_mut()
-                            .set_own_plain_data_or_add(target_h, heap, &key, value);
+                        let res = target_h.borrow_mut().set_own_plain_data_or_add(
+                            target_h,
+                            heap,
+                            &self.intrinsics.object_prototype,
+                            self.intrinsics.object_proto_shape,
+                            &key,
+                            value,
+                        );
                         if let Err(value) = res {
                             self.set_property(&target, &key, value, true)?;
                         }
@@ -5031,7 +5036,7 @@ impl ScriptRuntime {
                 let Value::String(text) = first.resolve() else {
                     return Err(self.type_error("RegExp.escape requires a string"));
                 };
-                Ok(Value::String(regexp_escape(&text).into()))
+                Ok(Value::String(regexp_escape_js(&text).into()))
             }
             Native::ErrorStackGet => {
                 if is_primitive(&this) {
@@ -5636,7 +5641,7 @@ impl ScriptRuntime {
                 for value in arguments {
                     units.push(to_uint32_from(self.coerce_number(value)?) as u16);
                 }
-                Ok(Value::String(String::from_utf16_lossy(&units).into()))
+                Ok(Value::String(JsStr::from_utf16(&units)))
             }
             Native::ArrayConstructor => {
                 self.construct_native(Native::ArrayConstructor, arguments, Value::Undefined, None)
@@ -6637,11 +6642,9 @@ pub(super) fn builtin_own_property(builtin: &Builtin, key: &str) -> Option<Prope
     })
 }
 
-fn string_own_property(text: &str, key: &str) -> Option<Property> {
+fn string_own_property(text: &JsStr, key: &str) -> Option<Property> {
     if key == "length" {
-        return Some(fixed(Value::Number(
-            super::strings::utf16_length(text) as f64
-        )));
+        return Some(fixed(Value::Number(text.utf16_len() as f64)));
     }
     let index = array_index(key)?;
     super::strings::unit_at(text, index as usize).map(|unit| Property {
@@ -6697,37 +6700,73 @@ fn number_to_radix(value: f64, radix: u32) -> String {
     text
 }
 
+fn regexp_escape_char(index: usize, character: char, escaped: &mut String) {
+    let code = u32::from(character);
+    let hex = || {
+        if code <= 0xff {
+            format!("\\x{code:02x}")
+        } else {
+            format!("\\u{code:04x}")
+        }
+    };
+    let piece = match character {
+        _ if index == 0 && character.is_ascii_alphanumeric() => hex(),
+        _ if "^$\\.*+?()[]{}|/".contains(character) => format!("\\{character}"),
+        '\t' => "\\t".to_string(),
+        '\n' => "\\n".to_string(),
+        '\u{b}' => "\\v".to_string(),
+        '\u{c}' => "\\f".to_string(),
+        '\r' => "\\r".to_string(),
+        _ if ",-=<>#&!%:;@~'`\"".contains(character)
+            || character.is_whitespace()
+            || character == '\u{feff}' =>
+        {
+            hex()
+        }
+        _ => character.to_string(),
+    };
+    escaped.push_str(&piece);
+}
+
+pub(super) fn regexp_escape_js(text: &JsStr) -> String {
+    let Some(units) = text.surrogate_units() else {
+        return regexp_escape(text);
+    };
+    let mut escaped = String::with_capacity(units.len() * 6);
+    let mut i = 0;
+    let mut cp_idx = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xd800..0xdc00).contains(&u)
+            && let Some(&low) = units.get(i + 1)
+            && (0xdc00..0xe000).contains(&low)
+        {
+            let cp = 0x10000 + ((u32::from(u) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
+            if let Some(ch) = char::from_u32(cp) {
+                regexp_escape_char(cp_idx, ch, &mut escaped);
+            }
+            i += 2;
+        } else if (0xd800..0xe000).contains(&u) {
+            escaped.push_str(&format!("\\u{u:04x}"));
+            i += 1;
+        } else {
+            if let Some(ch) = char::from_u32(u32::from(u)) {
+                regexp_escape_char(cp_idx, ch, &mut escaped);
+            }
+            i += 1;
+        }
+        cp_idx += 1;
+    }
+    escaped
+}
+
 // a string as a pattern that matches it exactly: syntax characters take a backslash, and a
 // leading letter or digit, punctuators and white space are written as escapes, so the result
 // can follow anything in a larger pattern
 pub(super) fn regexp_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len() * 2);
     for (index, character) in text.chars().enumerate() {
-        let code = u32::from(character);
-        let hex = || {
-            if code <= 0xff {
-                format!("\\x{code:02x}")
-            } else {
-                format!("\\u{code:04x}")
-            }
-        };
-        let piece = match character {
-            _ if index == 0 && character.is_ascii_alphanumeric() => hex(),
-            _ if "^$\\.*+?()[]{}|/".contains(character) => format!("\\{character}"),
-            '\t' => "\\t".to_string(),
-            '\n' => "\\n".to_string(),
-            '\u{b}' => "\\v".to_string(),
-            '\u{c}' => "\\f".to_string(),
-            '\r' => "\\r".to_string(),
-            _ if ",-=<>#&!%:;@~'`\"".contains(character)
-                || character.is_whitespace()
-                || character == '\u{feff}' =>
-            {
-                hex()
-            }
-            _ => character.to_string(),
-        };
-        escaped.push_str(&piece);
+        regexp_escape_char(index, character, &mut escaped);
     }
     escaped
 }

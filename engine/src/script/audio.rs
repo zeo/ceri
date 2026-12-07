@@ -165,6 +165,7 @@ pub(crate) enum AudioMember {
     Buffer,
     SetBuffer,
     PlaybackRate,
+    SourceDetune,
     Loop,
     SetLoop,
     LoopStart,
@@ -363,6 +364,7 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::PlaybackRate,
             Accessor(None),
         ),
+        (C::BufferSource, "detune", M::SourceDetune, Accessor(None)),
         (C::BufferSource, "loop", M::Loop, Accessor(Some(M::SetLoop))),
         (
             C::BufferSource,
@@ -1301,6 +1303,7 @@ impl AudioState {
                                 tracer.mark_object(buf.clone());
                             }
                             tracer.mark_object(src.rate.clone());
+                            tracer.mark_object(src.detune.clone());
                         }
                         NodeKind::Biquad(bq) => {
                             tracer.mark_object(bq.frequency.clone());
@@ -1485,6 +1488,7 @@ struct SourceState {
     // once set to a buffer, a source never takes another
     had_buffer: bool,
     rate: ObjectHandle,
+    detune: ObjectHandle,
     looped: bool,
     loop_start: f64,
     loop_end: f64,
@@ -1871,7 +1875,9 @@ impl AudioState {
             return None;
         };
         let buffer_rate = f64::from(buffer.rate);
-        let step = f64::from(self.param_value(&source.rate)) * buffer_rate / f64::from(rate);
+        let detune_factor = 2.0_f64.powf(f64::from(self.param_value(&source.detune)) / 1200.0);
+        let step = f64::from(self.param_value(&source.rate)) * detune_factor * buffer_rate
+            / f64::from(rate);
         let duration = buffer.length as f64 / buffer_rate;
         let looped = source.looped.then(|| {
             let start = if (0.0..duration).contains(&source.loop_start) {
@@ -2099,6 +2105,7 @@ impl ScriptRuntime {
                 buffer: None,
                 had_buffer: false,
                 rate: self.new_param(context),
+                detune: self.new_param_with(context, 0.0, -153_600.0, 153_600.0),
                 looped: false,
                 loop_start: 0.0,
                 loop_end: 0.0,
@@ -2385,6 +2392,7 @@ impl ScriptRuntime {
                     AudioClass::Gain => &[("gain", AudioMember::Gain, true)],
                     AudioClass::BufferSource => &[
                         ("playbackRate", AudioMember::PlaybackRate, true),
+                        ("detune", AudioMember::SourceDetune, true),
                         ("buffer", AudioMember::SetBuffer, false),
                         ("loop", AudioMember::SetLoop, false),
                         ("loopStart", AudioMember::SetLoopStart, false),
@@ -4195,6 +4203,7 @@ impl ScriptRuntime {
                 self.call_audio_param_map(id, member, this, &arguments)
             }
             AudioMember::PlaybackRate => Ok(Value::Object(self.audio.source(id).rate.clone())),
+            AudioMember::SourceDetune => Ok(Value::Object(self.audio.source(id).detune.clone())),
             AudioMember::Start => {
                 let when = self.optional_finite(argument(0), 0.0)?;
                 let offset = self.optional_finite(argument(1), 0.0)?;
