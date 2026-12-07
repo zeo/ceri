@@ -1256,8 +1256,6 @@ pub struct ScriptRuntime {
     custom_definitions: Vec<custom::Definition>,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
-    // elements being upgraded; an entry becomes None once its constructor reached super()
-    construction_stack: Vec<Option<NodeId>>,
     when_defined: HashMap<String, PromiseHandle>,
     custom_registry: Value,
     import_map: import_map::ImportMap,
@@ -1271,6 +1269,7 @@ pub struct ScriptRuntime {
     printing: bool,
     display: Option<Display>,
     screen_object: RefCell<Option<Value>>,
+    dom_implementation: RefCell<Option<Value>>,
     navigator_overrides: HashMap<String, Value>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
     // document.cookie's name, value and expiry time, kept for the page's lifetime
@@ -2570,7 +2569,6 @@ impl ScriptRuntime {
             history_activation: false,
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
-            construction_stack: Vec::new(),
             when_defined: HashMap::default(),
             custom_registry: Value::Undefined,
             import_map: import_map::ImportMap::default(),
@@ -2584,6 +2582,7 @@ impl ScriptRuntime {
             printing: false,
             display: None,
             screen_object: RefCell::new(None),
+            dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -5067,6 +5066,13 @@ impl ScriptRuntime {
         Ok(changed)
     }
 
+    pub(crate) fn rest(&mut self) {
+        *self.measured.borrow_mut() = None;
+        self.computed_styles = None;
+        self.computed_style_template = None;
+        let _ = self.collect_garbage();
+    }
+
     pub fn document(&self) -> Rc<RefCell<Document>> {
         self.document.clone()
     }
@@ -6397,7 +6403,9 @@ impl ScriptRuntime {
                     Builtin::AbortSignalRemoveEventListener(signal),
                 )),
                 "onabort" => Ok(signal.borrow().onabort.clone().unwrap_or(Value::Null)),
-                _ => Ok(Value::Undefined),
+                _ => Err(runtime_error(format!(
+                    "AbortSignal has no property {property}"
+                ))),
             },
             Value::Response(response) => match property {
                 "type" => Ok(Value::String(response.response_type.clone().into())),
@@ -6701,8 +6709,14 @@ impl ScriptRuntime {
                 "minLength" => {
                     self.set_element_length_attribute(&handle, "minlength", value.number()?)?
                 }
-                "scrollLeft" => self.set_scroll_offset_property(&handle, 0, value.number()?)?,
-                "scrollTop" => self.set_scroll_offset_property(&handle, 1, value.number()?)?,
+                "scrollLeft" => {
+                    self.set_scroll_offset_property(&handle, 0, value.number()?)?;
+                    true
+                }
+                "scrollTop" => {
+                    self.set_scroll_offset_property(&handle, 1, value.number()?)?;
+                    true
+                }
                 _ => false,
             },
             Value::Dataset(handle) => {
@@ -6720,10 +6734,11 @@ impl ScriptRuntime {
             }
             Value::Style(handle) if property == "cssText" => {
                 if value_string.trim().is_empty() {
-                    self.remove_element_attribute(&handle, "style")
+                    self.remove_element_attribute(&handle, "style");
                 } else {
-                    self.set_element_attribute(&handle, "style", value_string)
+                    self.set_element_attribute(&handle, "style", value_string);
                 }
+                true
             }
             Value::Style(handle) => {
                 self.set_element_style_property(&handle, property, value_string)
@@ -19318,7 +19333,6 @@ impl ScriptRuntime {
             history_activation: _,
             custom_definitions: _,
             custom_states: _,
-            construction_stack: _,
             when_defined: _,
             custom_registry: _,
             import_map: _,
@@ -19332,6 +19346,7 @@ impl ScriptRuntime {
             printing: _,
             display: _,
             screen_object: _,
+            dom_implementation: _,
             navigator_overrides: _,
             scroll_offsets: _,
             cookies: _,
@@ -19576,6 +19591,9 @@ impl ScriptRuntime {
         tracer.trace_value(&self.custom_registry);
         if let Some(screen) = &*self.screen_object.borrow() {
             tracer.trace_value(screen);
+        }
+        if let Some(implementation) = &*self.dom_implementation.borrow() {
+            tracer.trace_value(implementation);
         }
         for value in self.navigator_overrides.values() {
             tracer.trace_value(value);
@@ -28826,6 +28844,66 @@ mod tests {
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
             Some("2")
+        );
+    }
+
+    #[test]
+    fn wave4_dom_web_compat_regressions() {
+        let doc = Rc::new(RefCell::new(
+            Document::parse(r#"<div id="target" data-x="ok"></div><outer-el></outer-el><p id="out"></p>"#)
+                .expect("doc"),
+        ));
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r##"
+                const target = document.getElementById("target");
+                target.style = "color: red;";
+                const hadColor = target.getAttribute("style");
+                target.style.cssText = "";
+                const cleared = target.hasAttribute("style");
+                target.scrollLeft = 0;
+
+                const frag = document.createDocumentFragment();
+                frag.__proto__ = ShadowRoot.prototype;
+
+                const ac = new AbortController();
+                ac.signal.throwIfAborted();
+
+                class ChildEl extends HTMLElement {
+                    constructor() { super(); }
+                }
+                customElements.define("child-el", ChildEl);
+                class OuterEl extends HTMLElement {
+                    constructor() {
+                        super();
+                        this.child = document.createElement("child-el");
+                    }
+                }
+                customElements.define("outer-el", OuterEl);
+                const outer = document.querySelector("outer-el");
+
+                document.getElementById("out").textContent = [
+                    window instanceof Window,
+                    typeof Window.prototype,
+                    typeof AbortSignal.prototype.throwIfAborted,
+                    typeof CDATASection,
+                    typeof ProcessingInstruction,
+                    target.attributes instanceof NamedNodeMap,
+                    target.attributes.getNamedItem("data-x").value,
+                    [...target.attributes].length,
+                    hadColor,
+                    cleared,
+                    frag instanceof ShadowRoot,
+                    outer.child instanceof ChildEl,
+                ].join("|");
+                "##,
+            )
+            .expect("wave4 dom compat script should run");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("true|object|function|function|function|true|ok|2|color: red;|false|true|true")
         );
     }
 }

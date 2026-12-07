@@ -22,6 +22,7 @@ pub(super) struct Definition {
     connected: Value,
     disconnected: Value,
     attribute_changed: Value,
+    construction_stack: Vec<Option<NodeId>>,
 }
 
 impl Definition {
@@ -215,6 +216,7 @@ impl ScriptRuntime {
             connected,
             disconnected,
             attribute_changed,
+            construction_stack: Vec::new(),
         });
         self.document.borrow_mut().record_element_changes(true);
         let candidates = {
@@ -247,13 +249,16 @@ impl ScriptRuntime {
             return Err(self.type_error("Illegal constructor"));
         };
         let prototype = self.prototype_from_constructor(new_target)?;
-        let node = match self.construction_stack.last().copied().flatten() {
-            Some(node) => {
+        let node = match self.custom_definitions[index].construction_stack.last().copied() {
+            Some(Some(node)) => {
                 // later super() calls for the same upgrade find the marker and fail
-                *self.construction_stack.last_mut().expect("checked above") = None;
+                *self.custom_definitions[index]
+                    .construction_stack
+                    .last_mut()
+                    .expect("checked above") = None;
                 node
             }
-            None if !self.construction_stack.is_empty() => {
+            Some(None) => {
                 return Err(self.throw_value(dom_exception(
                     "InvalidStateError",
                     "This element has already been constructed.",
@@ -312,9 +317,11 @@ impl ScriptRuntime {
             return Ok(());
         };
         let constructor = self.custom_definitions[index].constructor.clone();
-        self.construction_stack.push(Some(node));
+        self.custom_definitions[index]
+            .construction_stack
+            .push(Some(node));
         let constructed = self.construct(constructor.clone(), Vec::new(), Some(constructor));
-        self.construction_stack.pop();
+        self.custom_definitions[index].construction_stack.pop();
         if let Err(error) = constructed {
             self.custom_states.remove(&node);
             self.report_exception(error);

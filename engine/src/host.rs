@@ -10,6 +10,7 @@ use crate::script::{Incoming, PauseSource};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
@@ -695,6 +696,7 @@ pub(crate) enum EngineWorkerCommand {
     SetMuted {
         muted: bool,
     },
+    TrimMemory,
     QueryMetrics {
         request_id: u64,
     },
@@ -733,6 +735,30 @@ pub(crate) enum EngineWorkerCommand {
     Shutdown,
 }
 
+struct WorkerThreadGuard {
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerThreadGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        // release thread-local fonts before unregistering the directwrite loader
+        crate::font::clear_active_fonts();
+        #[cfg(windows)]
+        crate::dwrite::release_thread();
+    }
+}
+
+fn worker_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        format!("engine worker panicked: {msg}")
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        format!("engine worker panicked: {msg}")
+    } else {
+        "engine worker panicked".to_string()
+    }
+}
+
 pub struct EngineWorker {
     commands: SyncSender<EngineWorkerCommand>,
     events: Receiver<EngineWorkerEvent>,
@@ -740,6 +766,7 @@ pub struct EngineWorker {
     // the window's entry in the devtools target list, while devtools are served
     _devtools: Option<crate::devtools::Registration>,
     accessibility: Arc<a11y::SharedAccessibility>,
+    alive: Arc<AtomicBool>,
 }
 
 impl EngineWorker {
@@ -752,28 +779,37 @@ impl EngineWorker {
         let (ready, ready_receiver) = mpsc::channel();
         let accessibility = Arc::new(a11y::SharedAccessibility::new(commands.clone()));
         let worker_a11y = accessibility.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = alive.clone();
         thread::Builder::new()
             .name("ceri-engine".to_string())
             .stack_size(ENGINE_STACK)
             .spawn(move || {
                 let _allocator = crate::enter_engine_allocator();
-                let browser = match factory() {
-                    Ok(browser) => browser,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
+                let _guard = WorkerThreadGuard {
+                    alive: worker_alive,
                 };
-                let _ = ready.send(Ok(()));
-                run_engine_worker(
-                    EngineHost::new(browser, viewport),
-                    command_receiver,
-                    events,
-                    worker_a11y,
-                );
-                crate::font::clear_active_fonts();
-                #[cfg(windows)]
-                crate::dwrite::release_thread();
+                let panic_events = events.clone();
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let browser = match factory() {
+                        Ok(browser) => browser,
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return;
+                        }
+                    };
+                    let _ = ready.send(Ok(()));
+                    run_engine_worker(
+                        EngineHost::new(browser, viewport),
+                        command_receiver,
+                        events,
+                        worker_a11y,
+                    );
+                })) {
+                    let _ = panic_events.send(EngineWorkerEvent::Failed(NavigationError::Script(
+                        worker_panic_message(payload),
+                    )));
+                }
             })
             .map_err(|error| format!("could not start engine worker: {error}"))?;
         match ready_receiver.recv() {
@@ -783,6 +819,7 @@ impl EngineWorker {
                 next_request_id: 1,
                 _devtools: None,
                 accessibility,
+                alive,
             }),
             Ok(Err(error)) => Err(error),
             Err(_) => Err("engine worker stopped during initialization".to_string()),
@@ -821,38 +858,48 @@ impl EngineWorker {
         let target = devtools
             .as_ref()
             .map(|registration| registration.id.clone());
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = alive.clone();
         let worker = thread::Builder::new()
             .name("ceri-engine".to_string())
             .stack_size(ENGINE_STACK)
             .spawn(move || {
                 let _allocator = crate::enter_engine_allocator();
-                if let Some(target) = target {
-                    crate::script::set_frame_id(&target);
-                }
-                let mut browser = match factory() {
-                    Ok(browser) => browser,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
+                let _guard = WorkerThreadGuard {
+                    alive: worker_alive,
                 };
-                // a full queue already holds a command that will wake the worker
-                browser.set_waker(Arc::new(move || {
-                    let _ = wake.try_send(EngineWorkerCommand::Wake);
-                }));
-                let _ = ready.send(Ok(()));
-                run_live_engine_worker(
-                    EngineHost::new(browser, viewport),
-                    command_receiver,
-                    events,
-                    notify,
-                    page,
-                    worker_a11y,
-                );
-                // release thread-local fonts before unregistering the directwrite loader
-                crate::font::clear_active_fonts();
-                #[cfg(windows)]
-                crate::dwrite::release_thread();
+                let panic_events = events.clone();
+                let panic_notify = notify.clone();
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(target) = target {
+                        crate::script::set_frame_id(&target);
+                    }
+                    let mut browser = match factory() {
+                        Ok(browser) => browser,
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return;
+                        }
+                    };
+                    // a full queue already holds a command that will wake the worker
+                    browser.set_waker(Arc::new(move || {
+                        let _ = wake.try_send(EngineWorkerCommand::Wake);
+                    }));
+                    let _ = ready.send(Ok(()));
+                    run_live_engine_worker(
+                        EngineHost::new(browser, viewport),
+                        command_receiver,
+                        events,
+                        notify,
+                        page,
+                        worker_a11y,
+                    );
+                })) {
+                    let _ = panic_events.send(EngineWorkerEvent::Failed(NavigationError::Script(
+                        worker_panic_message(payload),
+                    )));
+                    panic_notify();
+                }
             })
             .map_err(|error| format!("could not start engine worker: {error}"))?;
         // the heap a worker leaves behind is only abandoned once its thread has ended, so the
@@ -884,6 +931,7 @@ impl EngineWorker {
                 next_request_id: 1,
                 _devtools: devtools,
                 accessibility,
+                alive,
             }),
             Ok(Err(error)) => Err(error),
             Err(_) => Err("engine worker stopped during initialization".to_string()),
@@ -948,6 +996,16 @@ impl EngineWorker {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::SetMuted { muted })?;
         Ok(request_id)
+    }
+
+    pub fn trim_memory(&mut self) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::TrimMemory)?;
+        Ok(request_id)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     pub fn query_metrics(&mut self) -> Result<u64, String> {
@@ -1555,6 +1613,10 @@ fn answer(
             host.set_muted(muted);
             return None;
         }
+        EngineWorkerCommand::TrimMemory => {
+            host.trim_memory();
+            return None;
+        }
         EngineWorkerCommand::QueryMetrics { request_id } => EngineWorkerEvent::Metrics {
             id: request_id,
             json: host.frame_metrics_json(),
@@ -1691,8 +1753,7 @@ impl EngineHost {
 
     // releases idle layout/paint caches and prompts the allocator to return unused pages
     pub fn trim_memory(&mut self) {
-        self.browser.rest();
-        crate::release_memory();
+        self.browser.trim_runtime();
     }
 
     // returns the viewport-clamped css bounding box of the focused text control for ime positioning
@@ -6274,6 +6335,54 @@ mod tests {
                 _ => {}
             }
         }
+        assert!(worker.is_alive());
+        worker.trim_memory().expect("trim memory");
         worker.shutdown();
+    }
+
+    #[test]
+    fn worker_reports_panic_via_failed_event_and_clears_alive_flag() {
+        let (tx, rx) = mpsc::channel();
+        let panic_notify = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        struct PanicSite;
+        impl ResourceProvider for PanicSite {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                panic!("boom inside worker");
+            }
+        }
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 100.0,
+                height: 80.0,
+            },
+            || Ok(Browser::with_resource_provider(ResourceBundle::default(), Rc::new(PanicSite))),
+            panic_notify,
+        )
+        .expect("spawn panic worker");
+        assert!(worker.is_alive());
+        worker.navigate("https://app.ceri.invalid/missing").expect("send nav");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("notify should wake on panic");
+        let events = worker.poll();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                EngineWorkerEvent::Failed(NavigationError::Script(msg)) if msg.contains("boom inside worker")
+            )),
+            "expected Failed event with panic message, got {events:?}"
+        );
+        for _ in 0..40 {
+            if !worker.is_alive() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!worker.is_alive());
+        assert_eq!(
+            worker.render().unwrap_err(),
+            "engine worker is unavailable"
+        );
     }
 }

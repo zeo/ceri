@@ -1136,7 +1136,7 @@ impl ScriptRuntime {
                     .expect("nodes and events have wrappers");
                 return object.borrow().prototype_or(&self.intrinsics);
             }
-            Value::Window => intrinsics.dom.prototype("EventTarget"),
+            Value::Window => intrinsics.dom.prototype("Window"),
             Value::Binding(cell) | Value::ConstBinding(cell) => {
                 return self.prototype_of(&cell.borrow());
             }
@@ -1173,6 +1173,7 @@ impl ScriptRuntime {
             },
             Value::Navigator => intrinsics.hosts["Navigator"].clone(),
             Value::History(_) => intrinsics.hosts["History"].clone(),
+            Value::AbortSignal(_) => intrinsics.dom.prototype("AbortSignal"),
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),
             Value::CanvasContext(_) => intrinsics.hosts["CanvasRenderingContext2D"].clone(),
             Value::IndexedDbFactory(_) => intrinsics.hosts["IDBFactory"].clone(),
@@ -1320,7 +1321,7 @@ impl ScriptRuntime {
         match self.member(Value::Window, key) {
             Ok(value) => Ok(value),
             Err(error) if is_missing_property(&error) => {
-                let prototype = self.intrinsics.dom.prototype("EventTarget");
+                let prototype = self.intrinsics.dom.prototype("Window");
                 self.ordinary_get(prototype, key, &Value::Window)
             }
             Err(error) => Err(error),

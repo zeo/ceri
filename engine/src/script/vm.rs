@@ -721,14 +721,42 @@ pub(super) enum RunResult {
 }
 
 pub(super) const MAX_FRAMES: usize = 10_000;
-const MAX_NESTED_RUNS: usize = 400;
+const MAX_NESTED_RUNS: usize = 1024;
 // the native stack the runs nested in one another may take from where the outermost
 // began: a native callback re-enters run through tens of kilobytes of frames, a
 // hundred in a debug build, and a script may run on a thread with as little as the
 // 1 MiB a windows main thread gets
 const NATIVE_STACK_BUDGET: usize = 640 * 1024;
+#[cfg(windows)]
+const NATIVE_STACK_MARGIN: usize = 256 * 1024;
 
 impl ScriptRuntime {
+    fn enter_nested_stack_check(&mut self, here: usize) -> bool {
+        if self.nested_runs == 0 {
+            self.stack_base = here;
+            return true;
+        }
+        if self.nested_runs >= MAX_NESTED_RUNS {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let mut low = 0usize;
+            let mut high = 0usize;
+            // safety: reads the current thread's stack bounds from the TEB
+            unsafe {
+                windows::Win32::System::Threading::GetCurrentThreadStackLimits(
+                    &mut low,
+                    &mut high,
+                );
+            }
+            if low > 0 && here > low {
+                return here.saturating_sub(low) >= NATIVE_STACK_MARGIN;
+            }
+        }
+        self.stack_base.saturating_sub(here) <= NATIVE_STACK_BUDGET
+    }
+
     // ---- entry points ----
 
     pub(super) fn run_script_code(&mut self, code: Rc<Code>) -> Result<Value, ScriptError> {
@@ -988,11 +1016,7 @@ impl ScriptRuntime {
         let _heap = super::heap::enter(self.heap_id);
         let marker = 0u8;
         let here = std::hint::black_box(&marker) as *const u8 as usize;
-        if self.nested_runs == 0 {
-            self.stack_base = here;
-        } else if self.nested_runs >= MAX_NESTED_RUNS
-            || self.stack_base.saturating_sub(here) > NATIVE_STACK_BUDGET
-        {
+        if !self.enter_nested_stack_check(here) {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         if self.frames.len() >= MAX_FRAMES {
@@ -1134,11 +1158,7 @@ impl ScriptRuntime {
         if self.debugger.active || self.frames.len() >= MAX_FRAMES {
             return false;
         }
-        if self.nested_runs == 0 {
-            self.stack_base = here;
-        } else if self.nested_runs >= MAX_NESTED_RUNS
-            || self.stack_base.saturating_sub(here) > NATIVE_STACK_BUDGET
-        {
+        if !self.enter_nested_stack_check(here) {
             return false;
         }
         self.nested_runs += 1;
@@ -2002,11 +2022,7 @@ impl ScriptRuntime {
         let _heap = super::heap::enter(self.heap_id);
         let marker = 0u8;
         let here = std::hint::black_box(&marker) as *const u8 as usize;
-        if self.nested_runs == 0 {
-            self.stack_base = here;
-        } else if self.nested_runs >= MAX_NESTED_RUNS
-            || self.stack_base.saturating_sub(here) > NATIVE_STACK_BUDGET
-        {
+        if !self.enter_nested_stack_check(here) {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         self.nested_runs += 1;

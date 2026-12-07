@@ -413,6 +413,7 @@ pub struct ResourceRequest {
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     cache_mode: ResourceCacheMode,
+    top_level: bool,
 }
 
 impl ResourceRequest {
@@ -437,6 +438,7 @@ impl ResourceRequest {
             headers: normalized_headers,
             body,
             cache_mode: ResourceCacheMode::Default,
+            top_level: false,
         })
     }
 
@@ -447,12 +449,22 @@ impl ResourceRequest {
             headers: BTreeMap::new(),
             body: Vec::new(),
             cache_mode: ResourceCacheMode::Default,
+            top_level: false,
         }
     }
 
     pub fn with_cache_mode(mut self, cache_mode: ResourceCacheMode) -> Self {
         self.cache_mode = cache_mode;
         self
+    }
+
+    pub fn with_top_level(mut self, top_level: bool) -> Self {
+        self.top_level = top_level;
+        self
+    }
+
+    pub fn is_top_level(&self) -> bool {
+        self.top_level
     }
 
     pub fn url(&self) -> &AppUrl {
@@ -1074,8 +1086,9 @@ fn redirect_navigation_request(
         headers.remove("content-type");
     }
     let cache_mode = request.cache_mode().clone();
+    let top_level = request.is_top_level();
     ResourceRequest::new(target, method, headers, body)
-        .map(|request| request.with_cache_mode(cache_mode))
+        .map(|request| request.with_cache_mode(cache_mode).with_top_level(top_level))
 }
 
 pub(crate) fn is_http_redirect(status: u16) -> bool {
@@ -1904,6 +1917,7 @@ impl Browser {
             "elementCount": element_count,
             "frameCount": self.frame_count.get(),
             "zoom": self.zoom,
+            "playingAudio": self.is_playing_audio(),
         })
         .to_string()
     }
@@ -2057,11 +2071,15 @@ impl Browser {
         self.preferences
     }
 
-    fn load_resource(&self, url: &AppUrl) -> Result<LoadedResource, NavigationError> {
+    fn load_resource_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<LoadedResource, NavigationError> {
+        let url = request.url();
         if self.web_mode || url.is_custom_origin() {
             if let Some(provider) = &self.resource_provider
                 && let Some((loaded_url, resource)) =
-                    load_provider_resource(provider.as_ref(), url)?
+                    load_provider_request_at(provider.as_ref(), request, 0)?
             {
                 return Ok(LoadedResource {
                     url: loaded_url,
@@ -2078,7 +2096,7 @@ impl Browser {
             Err(NavigationError::ResourceNotFound(path)) => {
                 if let Some(provider) = &self.resource_provider
                     && let Some((loaded_url, resource)) =
-                        load_provider_resource(provider.as_ref(), url)?
+                        load_provider_request_at(provider.as_ref(), request, 0)?
                 {
                     return Ok(LoadedResource {
                         url: loaded_url,
@@ -2109,7 +2127,7 @@ impl Browser {
         request: &ResourceRequest,
     ) -> Result<LoadedResource, NavigationError> {
         if request.method() == "GET" {
-            return self.load_resource(request.url());
+            return self.load_resource_request(request);
         }
         let Some(provider) = &self.resource_provider else {
             return Err(NavigationError::ResourceProvider(
@@ -2182,7 +2200,11 @@ impl Browser {
         commit: HistoryCommit,
         redirect_depth: usize,
     ) -> Result<NavigationStatus, NavigationError> {
-        self.navigate_request(ResourceRequest::get(url), commit, redirect_depth)
+        self.navigate_request(
+            ResourceRequest::get(url).with_top_level(true),
+            commit,
+            redirect_depth,
+        )
     }
 
     fn navigate_request(
@@ -4342,16 +4364,23 @@ impl Browser {
     }
 
     // drops what is held only to make the next frame cheaper while frames follow each
-    // other closely: the second canvas and the layout answers kept from the last layout
+    // other closely: the cached layout/paint state and layout answers kept from the last frame
     pub(crate) fn rest(&self) {
-        if let Some(painted) = self.painted.borrow_mut().as_mut() {
-            painted.spare = None;
-            painted.behind.clear();
-        }
+        self.layout_cache.borrow_mut().take();
+        self.painted.borrow_mut().take();
         self.rest_layout_caches();
         crate::paint::forget_backdrop();
         crate::paint::forget_layers();
         crate::release_memory();
+    }
+
+    pub(crate) fn trim_runtime(&mut self) {
+        self.rest();
+        if let Some(page) = self.page.as_mut() {
+            page.runtime.rest();
+        }
+        crate::release_memory();
+        crate::trim_idle_memory();
     }
 
     pub fn paint_scaled(
@@ -4764,7 +4793,7 @@ impl Browser {
                 self.navigate_url(url, commit, redirect_depth + 1)
             }
             NavigationRequest::Submit { request } => self.navigate_request(
-                request,
+                request.with_top_level(true),
                 HistoryCommit::Push {
                     state: "null".to_string(),
                 },
@@ -14709,6 +14738,68 @@ A</div>
         assert!(!browser.is_playing_audio());
         browser.set_muted(true);
         browser.set_muted(false);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&browser.frame_metrics_json()).expect("metrics json");
+        assert_eq!(parsed["playingAudio"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn resource_request_marks_top_level_across_redirects_but_not_fetch() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        struct TopLevelProbe(Arc<Mutex<Vec<(String, bool)>>>);
+        impl ResourceProvider for TopLevelProbe {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let path = request.url().path().to_string();
+                self.0.lock().unwrap().push((path.clone(), request.is_top_level()));
+                match path.as_str() {
+                    "/start" => {
+                        let mut headers = BTreeMap::new();
+                        headers.insert("location".to_string(), "/landing".to_string());
+                        Ok(Some(ResourceResponse::new(
+                            302,
+                            "text/plain",
+                            headers,
+                            Vec::new(),
+                        )?))
+                    }
+                    "/landing" => Ok(Some(ResourceResponse::new(
+                        200,
+                        "text/html",
+                        BTreeMap::new(),
+                        b"<!doctype html><html><body><script>fetch('/api');</script></body></html>"
+                            .to_vec(),
+                    )?)),
+                    "/api" => Ok(Some(ResourceResponse::new(
+                        200,
+                        "application/json",
+                        BTreeMap::new(),
+                        b"{}".to_vec(),
+                    )?)),
+                    _ => Ok(None),
+                }
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(TopLevelProbe(seen.clone())))
+                .with_web_mode(true);
+        browser.navigate("https://site.test/start").expect("nav");
+        let _ = browser.advance_time(20);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("/start".to_string(), true),
+                ("/landing".to_string(), true),
+                ("/api".to_string(), false),
+            ]
+        );
     }
 
     #[test]
@@ -14866,10 +14957,6 @@ A</div>
         .as_ref()
         .clone();
 
-        let provider = Rc::new(LiveProvider {
-            agent,
-            cache: RefCell::new(HashMap::default()),
-        });
         let viewport = Size {
             width: 1280.0,
             height: 720.0,
@@ -14884,37 +14971,52 @@ A</div>
             "https://react.dev/",
             "https://nextjs.org/",
             "https://linear.app/",
+            "https://www.youtube.com/",
         ] {
             if let Some(ref f) = only
-                && !target.contains(f.as_str())
+                && !f.split(',').any(|part| target.contains(part))
             {
                 continue;
             }
-            let mut browser =
-                Browser::with_resource_provider(ResourceBundle::default(), provider.clone())
-                    .with_web_mode(true);
-            browser.set_viewport(viewport, 1.0);
-            let nav = browser.navigate(target);
-            assert!(nav.is_ok(), "{target} navigate failed: {nav:?}");
-            let _ = browser.advance_time(50);
-            let lay = browser.layout(viewport);
-            assert!(lay.is_ok(), "{target} layout failed: {lay:?}");
-            let painted = browser.paint(viewport);
-            assert!(painted.is_ok(), "{target} paint failed: {painted:?}");
-            let canvas = painted.unwrap();
-            let logs = browser.take_console_logs();
-            let errs: Vec<_> = logs.iter().filter(|(l, _)| l == "error").collect();
-            let metrics = browser.frame_metrics_json();
-            eprintln!(
-                "LIVE {target}: final={:?} metrics={metrics} non_bg={} logs={} errors={}",
-                browser.current_url_string(),
-                canvas.non_background_pixels(),
-                logs.len(),
-                errs.len()
-            );
-            for (lvl, msg) in errs.iter().take(12) {
-                eprintln!("  [{lvl}] {msg}");
-            }
+            let target_agent = agent.clone();
+            let target_owned = target.to_string();
+            let handle = std::thread::Builder::new()
+                .name(format!("live-smoke-{target}"))
+                .stack_size(crate::host::ENGINE_STACK)
+                .spawn(move || {
+                    let provider = Rc::new(LiveProvider {
+                        agent: target_agent,
+                        cache: RefCell::new(HashMap::default()),
+                    });
+                    let mut browser =
+                        Browser::with_resource_provider(ResourceBundle::default(), provider)
+                            .with_web_mode(true);
+                    browser.set_viewport(viewport, 1.0);
+                    let nav = browser.navigate(&target_owned);
+                    assert!(nav.is_ok(), "{target_owned} navigate failed: {nav:?}");
+                    let _ = browser.advance_time(50);
+                    let lay = browser.layout(viewport);
+                    assert!(lay.is_ok(), "{target_owned} layout failed: {lay:?}");
+                    let painted = browser.paint(viewport);
+                    assert!(painted.is_ok(), "{target_owned} paint failed: {painted:?}");
+                    let canvas = painted.unwrap();
+                    let logs = browser.take_console_logs();
+                    let errs: Vec<_> = logs.iter().filter(|(l, _)| l == "error").collect();
+                    let metrics = browser.frame_metrics_json();
+                    eprintln!(
+                        "LIVE {target_owned}: final={:?} metrics={metrics} non_bg={} audio={} logs={} errors={}",
+                        browser.current_url_string(),
+                        canvas.non_background_pixels(),
+                        browser.is_playing_audio(),
+                        logs.len(),
+                        errs.len()
+                    );
+                    for (lvl, msg) in errs.iter().take(12) {
+                        eprintln!("  [{lvl}] {msg}");
+                    }
+                })
+                .expect("spawn smoke worker");
+            handle.join().expect("smoke worker should finish");
         }
     }
 }

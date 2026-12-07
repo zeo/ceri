@@ -2058,6 +2058,7 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
         let mut max_idx = idx;
         while let Some(parent) = document.parent_element(current) {
             chain.push((current, parent));
+            max_idx = max_idx.max(current.index());
             let p_idx = parent.index();
             if let Some(slot) = cache.slots.get(p_idx)
                 && slot.stamp == stamp
@@ -2066,7 +2067,6 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
                 base = slot.bloom;
                 break;
             }
-            max_idx = max_idx.max(current.index());
             current = parent;
         }
         if cache.slots.len() <= max_idx {

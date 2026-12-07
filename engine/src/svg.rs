@@ -1370,16 +1370,25 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
 
 type CachedPath = (Rc<[Segment]>, Option<Extent>);
 
+thread_local! {
+    static PATH_CACHE: RefCell<HashMap<String, CachedPath>> = RefCell::new(HashMap::default());
+}
+
+pub(crate) fn forget_caches() {
+    PATH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.clear();
+        cache.shrink_to_fit();
+    });
+}
+
 fn parse_path_cached(data: &str) -> CachedPath {
     const MAX_CACHED_PATHS: usize = 512;
     const MAX_CACHED_LEN: usize = 4096;
     if data.len() > MAX_CACHED_LEN {
         return (Rc::from(parse_path(data)), None);
     }
-    thread_local! {
-        static CACHE: RefCell<HashMap<String, CachedPath>> = RefCell::new(HashMap::default());
-    }
-    CACHE.with(|cache| {
+    PATH_CACHE.with(|cache| {
         if let Some((found, local)) = cache.borrow().get(data) {
             return (Rc::clone(found), *local);
         }

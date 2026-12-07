@@ -99,7 +99,6 @@ mod allocator {
         }
     }
 
-    #[cfg(feature = "windowed")]
     pub(super) fn purge_immediately() {
         if !is_ready() {
             return;
@@ -273,8 +272,7 @@ pub(crate) fn resume_active_memory() {
     allocator::set_active();
 }
 
-// flushes deferred allocator purges and trims the process working set once no window is open
-#[cfg(feature = "windowed")]
+// flushes deferred allocator purges and trims the process working set
 pub(crate) fn trim_idle_memory() {
     #[cfg(feature = "mimalloc")]
     allocator::purge_immediately();

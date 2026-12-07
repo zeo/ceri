@@ -7597,6 +7597,18 @@ pub(crate) fn forget_kept_answers() {
         }
     });
     REMEMBERED_SIZES.with(|sizes| sizes.borrow_mut().clear());
+    GUTTERS.with(|gutters| {
+        let mut gutters = gutters.borrow_mut();
+        gutters.clear();
+        gutters.shrink_to_fit();
+    });
+    SVG_SCENE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.epoch = (0, 0, 0, 0, 0);
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+    });
+    crate::svg::forget_caches();
 }
 
 // a layout that takes nothing from the one before it and leaves the kept answers as they were
@@ -7726,6 +7738,12 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             false,
         )
     });
+    let (style, propagated_body) = viewport_propagated_style(
+        input.node,
+        input.context.stylesheet,
+        input.context.style_state,
+        style,
+    );
     let reads_height = [style.height, style.min_height, style.max_height]
         .into_iter()
         .any(Length::has_percent);
@@ -7755,7 +7773,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         inputs.numbers[2] = ANY_DIM;
     }
     let layout = layout_element_fresh_with_style(input, &style).map(Rc::new);
-    let momentary = style_momentary || crate::css::moment_reports() != reported;
+    let momentary = propagated_body || style_momentary || crate::css::moment_reports() != reported;
     let refers = crate::svg::reference_reads() != looked_up;
     // content-visibility: auto depends on the active viewport window, which can change within one pass
     if placed() > 0
@@ -7798,7 +7816,57 @@ fn layout_element_fresh(mut input: ElementLayoutInput<'_, '_>) -> Option<LayoutB
                     .style_context(&input.parent, input.context.style_state),
             )
         });
+    let (style, _) = viewport_propagated_style(
+        input.node,
+        input.context.stylesheet,
+        input.context.style_state,
+        style,
+    );
     layout_element_fresh_with_style(input, &style)
+}
+
+fn viewport_propagated_style(
+    node: Subject<'_>,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    style: Rc<Style>,
+) -> (Rc<Style>, bool) {
+    let Some(id) = node.own() else {
+        return (style, false);
+    };
+    if style.overflow_axes() == [Overflow::Visible; 2] {
+        return (style, false);
+    }
+    let doc = node.document;
+    let is_html =
+        doc.document_element() == Some(id) && doc.element(id).is_some_and(|e| e.name == "html");
+    let is_body = !is_html
+        && doc.body() == Some(id)
+        && doc.document_element().is_some_and(|html| {
+            doc.parent_element(id) == Some(html)
+                && doc.element(html).is_some_and(|e| e.name == "html")
+                && stylesheet
+                    .style_for(Subject::new(doc, html).style_context(
+                        &ParentStyle {
+                            font_size: 16.0,
+                            color: Color::BLACK,
+                            weight: FontWeight::NORMAL,
+                            text: SharedText::default(),
+                            opacity: 1.0,
+                        },
+                        style_state,
+                    ))
+                    .overflow_axes()
+                    == [Overflow::Visible; 2]
+        });
+    if !is_html && !is_body {
+        return (style, false);
+    }
+    let mut adjusted = (*style).clone();
+    adjusted.overflow = Overflow::Visible;
+    adjusted.overflow_x = Overflow::Visible;
+    adjusted.overflow_y = Overflow::Visible;
+    (Rc::new(adjusted), is_body)
 }
 
 fn layout_element_fresh_with_style(
@@ -8371,16 +8439,17 @@ fn layout_element_with_gutter(
         }
         Some(layout)
     };
-    if matches!(
-        style.display,
-        Display::Flex
-            | Display::InlineFlex
-            | Display::Table
-            | Display::InlineTable
-            | Display::Grid
-            | Display::InlineGrid
-    ) || style.writing_mode.is_vertical()
-        || style.is_multicol()
+    if !node.replaced()
+        && (matches!(
+            style.display,
+            Display::Flex
+                | Display::InlineFlex
+                | Display::Table
+                | Display::InlineTable
+                | Display::Grid
+                | Display::InlineGrid
+        ) || style.writing_mode.is_vertical()
+            || style.is_multicol())
     {
         return finish_rendered(layout_special_display_element(
             node,
@@ -20596,6 +20665,36 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             .unwrap_or(0.0);
         return extras + bounded(intrinsic);
     }
+    let aspect_ratio_width = style
+        .aspect_ratio
+        .filter(|ratio| *ratio > 0.0)
+        .and_then(|ratio| {
+            let resolved_height = if let Some(ch) = containing_height {
+                if style.height.has_percent() {
+                    PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
+                }
+                style.height.resolve(ch, font_size)
+            } else {
+                (!style.height.has_percent())
+                    .then(|| style.height.resolve(0.0, font_size))
+                    .flatten()
+            }?;
+            let vertical_inner = padding.top
+                + padding.bottom
+                + style.border[0].used_width()
+                + style.border[2].used_width();
+            let height_content = if style.box_sizing == crate::css::BoxSizing::BorderBox {
+                (resolved_height - vertical_inner).max(0.0)
+            } else {
+                resolved_height.max(0.0)
+            };
+            Some((height_content * ratio).max(0.0))
+        });
+    if node.replaced()
+        && let Some(width) = aspect_ratio_width
+    {
+        return extras + bounded(width);
+    }
     if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
         return extras + width;
     }
@@ -20641,7 +20740,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         && node.document.children(node.node).is_empty()
         && !matches!(style.display, Display::Grid | Display::InlineGrid)
     {
-        return extras + bounded(0.0);
+        return extras + bounded(aspect_ratio_width.unwrap_or(0.0));
     }
     // a row of flex items, or of table cells, sits side by side as inline content does
     let row_flex = (matches!(style.display, Display::Flex | Display::InlineFlex)
@@ -26642,6 +26741,14 @@ fn layout_foreign_object_subtree(
     Some(Rc::new(laid_out))
 }
 
+thread_local! {
+    static SVG_SCENE_CACHE: std::cell::RefCell<SvgSceneCache> =
+        std::cell::RefCell::new(SvgSceneCache {
+            epoch: (0, 0, 0, 0, 0),
+            entries: HashMap::default(),
+        });
+}
+
 fn build_svg_scene_cached(
     document: &Document,
     node: NodeId,
@@ -26705,13 +26812,6 @@ fn build_svg_scene_cached(
         root_style.0.font_weight.0,
         root_style.2.to_bits(),
     );
-    thread_local! {
-        static SVG_SCENE_CACHE: std::cell::RefCell<SvgSceneCache> =
-            std::cell::RefCell::new(SvgSceneCache {
-                epoch: (0, 0, 0, 0, 0),
-                entries: HashMap::default(),
-            });
-    }
     if let Some((scene, had_ref_reads)) = SVG_SCENE_CACHE.with(|cell| {
         let cache = cell.borrow();
         if cache.epoch != epoch {
@@ -31036,5 +31136,46 @@ mod tests {
             open_paren.y,
             link_runs[0].y
         );
+    }
+
+    #[test]
+    fn wave4_svg_flex_display_aspect_ratio_and_body_overflow_propagation() {
+        let doc = Document::parse_markup(
+            r##"<html><body style="margin:0; overflow:auto;">
+                <div style="display:flex; width:200px;">
+                    <svg id="logo" height="22" viewBox="0 0 400 100"><rect x="0" y="0" width="400" height="100" fill="#00ff00"/></svg>
+                    <svg id="atom" width="24" height="24" viewBox="0 0 24 24" style="display:flex;"><circle cx="12" cy="12" r="10" fill="#ff0000"/></svg>
+                </div>
+                <div id="abs" style="position:absolute; left:10px; top:40px; width:20px; height:20px; background:#0000ff;"></div>
+            </body></html>"##,
+        )
+        .expect("document should parse");
+        let sheet = Stylesheet::parse("").expect("empty stylesheet should parse");
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 240.0,
+                height: 120.0,
+            },
+        );
+        let logo = find_box_by_node(&result.root, doc.find_element_by_id("logo").unwrap())
+            .expect("logo svg");
+        assert_eq!(logo.rect.width, 88.0);
+        assert_eq!(logo.rect.height, 22.0);
+        assert!(logo.svg.is_some());
+
+        let atom = find_box_by_node(&result.root, doc.find_element_by_id("atom").unwrap())
+            .expect("atom svg with display:flex");
+        assert_eq!(atom.rect.width, 24.0);
+        assert_eq!(atom.rect.height, 24.0);
+        assert!(atom.svg.is_some());
+
+        let canvas = crate::paint::paint(&result);
+        let stride = canvas.width() as usize;
+        let red_center = &canvas.rgba_pixels()[(12 * stride + 100) * 4..][..4];
+        assert_eq!(red_center, &[255, 0, 0, 255]);
+        let abs_px = &canvas.rgba_pixels()[(50 * stride + 20) * 4..][..4];
+        assert_eq!(abs_px, &[0, 0, 255, 255]);
     }
 }

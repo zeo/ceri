@@ -1958,6 +1958,48 @@ impl ScriptRuntime {
     }
 
     pub(super) fn performance_object(&self) -> Value {
+        let t0 = self.time_origin.round();
+        let timing = plain_object(
+            [
+                ("navigationStart", t0),
+                ("unloadEventStart", 0.0),
+                ("unloadEventEnd", 0.0),
+                ("redirectStart", 0.0),
+                ("redirectEnd", 0.0),
+                ("fetchStart", t0),
+                ("domainLookupStart", t0),
+                ("domainLookupEnd", t0),
+                ("connectStart", t0),
+                ("connectEnd", t0),
+                ("secureConnectionStart", t0),
+                ("requestStart", t0),
+                ("responseStart", t0 + 1.0),
+                ("responseEnd", t0 + 2.0),
+                ("domLoading", t0 + 2.0),
+                ("domInteractive", t0 + 3.0),
+                ("domContentLoadedEventStart", t0 + 3.0),
+                ("domContentLoadedEventEnd", t0 + 3.0),
+                ("domComplete", t0 + 4.0),
+                ("loadEventStart", t0 + 4.0),
+                ("loadEventEnd", t0 + 4.0),
+            ]
+            .into_iter()
+            .map(|(name, ms)| (name.to_string(), Value::Number(ms))),
+        );
+        let timing = self.host_object(timing, "PerformanceTiming");
+        let navigation = plain_object(
+            [
+                ("type", 0.0),
+                ("redirectCount", 0.0),
+                ("TYPE_NAVIGATE", 0.0),
+                ("TYPE_RELOAD", 1.0),
+                ("TYPE_BACK_FORWARD", 2.0),
+                ("TYPE_RESERVED", 255.0),
+            ]
+            .into_iter()
+            .map(|(name, n)| (name.to_string(), Value::Number(n))),
+        );
+        let navigation = self.host_object(navigation, "PerformanceNavigation");
         let methods = [
             ("now", WindowMethod::PerformanceNow),
             ("mark", WindowMethod::PerformanceMark),
@@ -1981,7 +2023,11 @@ impl ScriptRuntime {
                         self.native_function(Native::Window(method), name, length),
                     )
                 })
-                .chain([("timeOrigin".to_string(), Value::Number(self.time_origin))]),
+                .chain([
+                    ("timeOrigin".to_string(), Value::Number(self.time_origin)),
+                    ("timing".to_string(), timing),
+                    ("navigation".to_string(), navigation),
+                ]),
         );
         self.intrinsics.hosts["Performance"]
             .borrow_mut()
@@ -2749,6 +2795,36 @@ mod tests {
         assert_eq!(
             before, after,
             "text-only edit should not bump style versions"
+        );
+    }
+
+    #[test]
+    fn performance_timing_and_navigation_are_populated() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse"),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const t = performance.timing;
+                const n = performance.navigation;
+                document.getElementById("out").textContent = [
+                    t instanceof PerformanceTiming,
+                    typeof t.navigationStart,
+                    t.responseStart >= t.navigationStart,
+                    t.loadEventEnd >= t.domInteractive,
+                    n instanceof PerformanceNavigation,
+                    n.type,
+                    n.redirectCount,
+                ].join("|");
+                "#,
+            )
+            .expect("performance timing script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("true|number|true|true|true|0|0")
         );
     }
 }

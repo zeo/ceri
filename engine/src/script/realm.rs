@@ -362,6 +362,11 @@ const HOST_INTERFACES: &[&str] = &[
     "History",
     "Navigator",
     "Performance",
+    "PerformanceTiming",
+    "PerformanceNavigation",
+    "DOMImplementation",
+    "DocumentType",
+    "NamedNodeMap",
     "MediaQueryList",
     "FileList",
     "TextMetrics",
@@ -2382,6 +2387,27 @@ fn init_intl_and_hosts(
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, &prototype);
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
+    }
+    if let Some(named_node_map) = hosts.get("NamedNodeMap") {
+        build.method(named_node_map, "@@iterator", Native::ArrayValues, 0);
+        build.method(
+            named_node_map,
+            "getNamedItem",
+            Native::Markup(super::markup::MarkupMember::NamedNodeMapGetNamedItem),
+            1,
+        );
+        build.method(
+            named_node_map,
+            "getNamedItemNS",
+            Native::Markup(super::markup::MarkupMember::NamedNodeMapGetNamedItemNs),
+            2,
+        );
+        build.method(
+            named_node_map,
+            "item",
+            Native::Markup(super::markup::MarkupMember::NamedNodeMapItem),
+            1,
+        );
     }
     let transfer = plain(object_prototype);
     build.value(
@@ -4744,10 +4770,14 @@ impl ScriptRuntime {
                             let object = super::typed_object(array);
                             self.set_object_prototype(&object, prototype)?;
                         }
-                        Value::Array(array) if !self.set_array_prototype(array, prototype) => {
+                        Value::Array(array) if !self.set_array_prototype(array, prototype.clone()) => {
                             return Err(self.type_error("#<Array> is not extensible"));
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(object) = self.wrapper_object(&this) {
+                                self.set_object_prototype(&object, prototype)?;
+                            }
+                        }
                     }
                 }
                 Ok(Value::Undefined)

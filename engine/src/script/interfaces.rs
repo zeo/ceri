@@ -229,6 +229,21 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "Window",
+        parent: "EventTarget",
+        members: &[],
+    },
+    Interface {
+        name: "AbortSignal",
+        parent: "EventTarget",
+        members: &[
+            ("aborted", ReadOnly),
+            ("reason", ReadOnly),
+            ("onabort", Handler),
+            ("throwIfAborted", Method(0)),
+        ],
+    },
+    Interface {
         name: "Node",
         parent: "EventTarget",
         members: &[
@@ -410,6 +425,16 @@ static INTERFACES: &[Interface] = &[
         members: &[],
     },
     Interface {
+        name: "CDATASection",
+        parent: "Text",
+        members: &[],
+    },
+    Interface {
+        name: "ProcessingInstruction",
+        parent: "CharacterData",
+        members: &[("target", ReadOnly)],
+    },
+    Interface {
         name: "DocumentFragment",
         parent: "Node",
         members: &[
@@ -503,6 +528,7 @@ static INTERFACES: &[Interface] = &[
             ("inputEncoding", ReadOnly),
             ("contentType", ReadOnly),
             ("compatMode", ReadOnly),
+            ("implementation", ReadOnly),
             ("referrer", ReadOnly),
             ("dir", ReadWrite),
             ("cookie", ReadWrite),
@@ -523,7 +549,7 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLElement",
         parent: "Element",
         members: &[
-            ("style", ReadOnly),
+            ("style", ReadWrite),
             ("dataset", ReadOnly),
             ("innerText", ReadWrite),
             ("offsetWidth", ReadOnly),
@@ -558,7 +584,7 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGElement",
         parent: "Element",
-        members: &[("style", ReadOnly), ("dataset", ReadOnly)],
+        members: &[("style", ReadWrite), ("dataset", ReadOnly)],
     },
     Interface {
         name: "SVGGraphicsElement",
@@ -1067,6 +1093,18 @@ pub(super) fn create(
                 }
             }
         }
+        if interface.name == "AbortSignal" {
+            for (name, builtin) in [
+                ("abort", Builtin::AbortSignalAbort),
+                ("timeout", Builtin::AbortSignalTimeout),
+                ("any", Builtin::AbortSignalAny),
+                ("@@hasInstance", Builtin::AbortSignalHasInstance),
+            ] {
+                constructor
+                    .borrow_mut()
+                    .define(name.to_string(), Property::hidden(Value::builtin(builtin)));
+            }
+        }
         globals.push((interface.name, Value::Object(constructor)));
         prototypes.insert(interface.name, prototype);
     }
@@ -1086,19 +1124,6 @@ pub(super) fn create(
     }
     let image_data = build.function(Native::DomConstructor("ImageData"), "ImageData", 2);
     globals.push(("ImageData", Value::Object(image_data)));
-    // signals come from a controller or from these statics, never from new
-    let abort_signal = build.function(Native::DomConstructor("AbortSignal"), "AbortSignal", 0);
-    for (name, builtin) in [
-        ("abort", Builtin::AbortSignalAbort),
-        ("timeout", Builtin::AbortSignalTimeout),
-        ("any", Builtin::AbortSignalAny),
-        ("@@hasInstance", Builtin::AbortSignalHasInstance),
-    ] {
-        abort_signal
-            .borrow_mut()
-            .define(name.to_string(), Property::hidden(Value::builtin(builtin)));
-    }
-    globals.push(("AbortSignal", Value::Object(abort_signal)));
     DomInterfaces { prototypes }
 }
 
@@ -1513,6 +1538,21 @@ impl ScriptRuntime {
         if let Some(result) = self.call_event_target(member, &this, &arguments)? {
             return Ok(result);
         }
+        if let Value::AbortSignal(signal) = this.resolve() {
+            return match (member.name(), member.access) {
+                ("aborted", Access::Get) => Ok(Value::Bool(signal.borrow().aborted)),
+                ("reason", Access::Get) => {
+                    Ok(signal.borrow().reason.clone().unwrap_or(Value::Undefined))
+                }
+                ("throwIfAborted", Access::Call) => {
+                    if let Some(reason) = signal.borrow().reason.clone() {
+                        return Err(self.throw_value(reason));
+                    }
+                    Ok(Value::Undefined)
+                }
+                _ => Err(self.type_error("Illegal invocation")),
+            };
+        }
         let handle = self.this_node(&this, member)?;
         let node = handle.id;
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
@@ -1561,6 +1601,10 @@ impl ScriptRuntime {
                 return Ok(Value::Undefined);
             }
             _ => {}
+        }
+        if member.name() == "style" && member.access == Access::Set {
+            self.assign_member(Value::Style(handle), "cssText", first)?;
+            return Ok(Value::Undefined);
         }
         if let Some(result) = self.call_dom_native(member, &this, &handle, &arguments)? {
             return Ok(result);
@@ -1878,19 +1922,12 @@ impl ScriptRuntime {
                     .element(node)
                     .map(|element| element.attrs.clone())
                     .unwrap_or_default();
-                let entries = attributes
-                    .into_iter()
-                    .map(|(name, value)| {
-                        self.object_from_entries(vec![
-                            ("name".to_string(), Value::String(name.clone().into())),
-                            ("localName".to_string(), Value::String(name.into())),
-                            ("value".to_string(), Value::String(value.into())),
-                            ("namespaceURI".to_string(), Value::Null),
-                            ("specified".to_string(), Value::Bool(true)),
-                        ])
-                    })
-                    .collect();
-                Self::new_array(entries)
+                self.named_node_map_object(
+                    attributes
+                        .into_iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                )
             }
             ("content", Access::Get) => {
                 let content = self.document.borrow_mut().ensure_template_content(node);
@@ -2423,6 +2460,7 @@ impl ScriptRuntime {
             }
             ("contentType", Access::Get) => Value::String("text/html".into()),
             ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
+            ("implementation", Access::Get) => self.dom_implementation_object(),
             ("referrer", Access::Get) => Value::String("".into()),
             ("location", Access::Get) if on_document => self.member(Value::Window, "location")?,
             ("scrollingElement", Access::Get) => {
