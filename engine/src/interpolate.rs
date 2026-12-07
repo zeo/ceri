@@ -24,6 +24,18 @@ pub(crate) fn interpolate_value(
     if from == to {
         return Some(from.to_string());
     }
+    if property == "display" {
+        return Some(interpolate_keyword_around_none(from, to, progress));
+    }
+    if property == "overlay" {
+        return Some(interpolate_keyword_around_none(from, to, progress));
+    }
+    if property == "visibility" {
+        return Some(interpolate_visibility(from, to, progress));
+    }
+    if property == "content-visibility" {
+        return Some(interpolate_keyword_around(from, to, "hidden", progress));
+    }
     if let (Some(start), Some(end)) = (Color::parse(from), Color::parse(to)) {
         return Some(color_text(premul_mix(start, end, progress)));
     }
@@ -70,6 +82,41 @@ pub(crate) fn interpolate_value(
         });
     }
     Some(if progress < 0.5 { from } else { to }.to_string())
+}
+
+fn interpolate_keyword_around_none(from: &str, to: &str, progress: f32) -> String {
+    interpolate_keyword_around(from, to, "none", progress)
+}
+
+// per css display 4 and css transitions 2, none/hidden stays off during the active phase
+fn interpolate_keyword_around(from: &str, to: &str, inactive: &str, progress: f32) -> String {
+    let from_inactive = from.eq_ignore_ascii_case(inactive);
+    let to_inactive = to.eq_ignore_ascii_case(inactive);
+    let chosen = if from_inactive && !to_inactive {
+        if progress >= 0.0 { to } else { from }
+    } else if !from_inactive && to_inactive {
+        if progress < 1.0 { from } else { to }
+    } else if progress < 0.5 {
+        from
+    } else {
+        to
+    };
+    chosen.to_string()
+}
+
+fn interpolate_visibility(from: &str, to: &str, progress: f32) -> String {
+    let from_visible = from.eq_ignore_ascii_case("visible");
+    let to_visible = to.eq_ignore_ascii_case("visible");
+    let chosen = if from_visible && !to_visible {
+        if progress < 1.0 { from } else { to }
+    } else if !from_visible && to_visible {
+        if progress > 0.0 { to } else { from }
+    } else if progress < 0.5 {
+        from
+    } else {
+        to
+    };
+    chosen.to_string()
 }
 
 fn is_transform_property(property: &str) -> bool {

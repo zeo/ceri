@@ -5429,8 +5429,8 @@ mod opentype_indic_shaping {
         assert_eq!(text_of(&mut host, "out"), "70,100,65,55,75");
     }
 
-    #[test]
-    fn indic_devanagari_zwnj_blocks_conjunct_and_v1_deva_fallback() {
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_dev2_zwnj_font() -> Vec<u8> {
         // dev2 font: half (ka+halant->ka_half 400) + pres (ka_half+ssa->kssa 700)
         let half = lig_sub_f1(&[(1, &[(4, &[3])])]);
         let pres = lig_sub_f1(&[(4, &[(5, &[2])])]);
@@ -5439,7 +5439,7 @@ mod opentype_indic_shaping {
             &[(*b"half", vec![0]), (*b"pres", vec![1])],
             &[(4, 0, vec![half]), (4, 0, vec![pres])],
         );
-        let ttf_v2 = build(
+        build(
             &[(0x0915, 1), (0x0937, 2), (0x094D, 3)],
             &[
                 (500, None),
@@ -5452,12 +5452,15 @@ mod opentype_indic_shaping {
             None,
             Some(gsub_v2),
             None,
-        );
+        )
+    }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_deva_v1_font() -> Vec<u8> {
         // legacy deva v1 font: blwf matches ra(2) + halant(3) -> ra_v1(4, adv 100) after v1 h+c swap
         let blwf_v1 = lig_sub_f1(&[(2, &[(4, &[3])])]);
         let gsub_v1 = ot_layout(*b"deva", &[(*b"blwf", vec![0])], &[(4, 0, vec![blwf_v1])]);
-        let ttf_v1 = build(
+        build(
             &[(0x0915, 1), (0x0930, 2), (0x094D, 3)],
             &[
                 (500, None),
@@ -5469,8 +5472,11 @@ mod opentype_indic_shaping {
             None,
             Some(gsub_v1),
             None,
-        );
+        )
+    }
 
+    #[test]
+    fn indic_devanagari_zwnj_blocks_conjunct_and_v1_deva_fallback() {
         let html = r#"<!doctype html><html><head><style>
             @font-face { font-family: "WptV2"; src: url(/fonts/v2.ttf); }
             @font-face { font-family: "WptV1"; src: url(/fonts/v1.ttf); }
@@ -5493,10 +5499,10 @@ mod opentype_indic_shaping {
 
         let mut resources = bundle(html);
         resources
-            .insert("/fonts/v2.ttf", "font/ttf", ttf_v2)
+            .insert("/fonts/v2.ttf", "font/ttf", build_dev2_zwnj_font())
             .expect("v2 font");
         resources
-            .insert("/fonts/v1.ttf", "font/ttf", ttf_v1)
+            .insert("/fonts/v1.ttf", "font/ttf", build_deva_v1_font())
             .expect("v1 font");
         let mut host = EngineHost::new(Browser::new(resources), VIEWPORT);
         host.navigate("https://app.ceri.invalid/index.html")
@@ -9233,5 +9239,1172 @@ mod svg_filter_and_compositing_polish {
         // feFlood subregion covers left 50% (120..160) in blue, leaving right 50% (160..200) red
         assert_eq!(&pixel_at(&canvas, 140, 50)[..3], &[0, 0, 255]);
         assert_eq!(&pixel_at(&canvas, 180, 50)[..3], &[255, 0, 0]);
+    }
+}
+
+mod selectors_level_4_has {
+    use super::*;
+
+    #[test]
+    fn has_complex_descendant_and_child_relative_selectors() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .card { width: 40px; height: 20px; background: #cccccc; }
+            .card:has(> .inner .leaf) { width: 120px; background: #00aa00; }
+            .box { width: 40px; height: 20px; }
+            .box:has(.mid > .deep) { width: 90px; }
+        </style></head><body>
+            <div id="match1" class="card"><div class="inner"><span><em class="leaf">x</em></span></div></div>
+            <div id="miss1" class="card"><div class="wrap"><div class="inner"><em class="leaf">x</em></div></div></div>
+            <div class="mid">
+                <div id="outer_miss" class="box"><div class="deep"></div></div>
+                <div id="inner_hit" class="box"><div class="mid"><div class="deep"></div></div></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("match1"), w("miss1"), w("outer_miss"), w("inner_hit")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // .mid outside #outer_miss must not satisfy #outer_miss:has(.mid > .deep)
+        assert_eq!(text_of(&mut host, "out"), "120,40,40,90");
+        assert_eq!(&pixel_at(&canvas, 60, 10)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn has_next_and_subsequent_sibling_relative_selectors() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .item { width: 30px; height: 15px; }
+            .item:has(+ .trigger) { width: 80px; }
+            .item:has(+ .mid + .end) { width: 110px; }
+            .item:has(~ .later) { height: 40px; }
+        </style></head><body>
+            <div id="a" class="item"></div>
+            <div id="b" class="item mid"></div>
+            <div id="c" class="item"></div>
+            <div id="d" class="item"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const dims = id => {
+                    const r = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(r.width) + "x" + Math.round(r.height);
+                };
+                const report = () => {
+                    document.getElementById("out").textContent =
+                        [dims("a"), dims("b"), dims("c"), dims("d")].join(",");
+                };
+                report();
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("c").classList.add("end");
+                    document.getElementById("d").classList.add("later");
+                    document.getElementById("b").classList.add("trigger");
+                    report();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "30x15,30x15,30x15,30x15");
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        // a matches + .mid + .end (110) and ~ .later (40); b and c match ~ .later (40); d is itself .later
+        assert_eq!(text_of(&mut host, "out"), "110x40,30x40,30x40,30x15");
+    }
+
+    #[test]
+    fn has_invalidates_ancestors_and_siblings_without_stale_cache() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .group { width: 50px; height: 20px; background: #eeeeee; }
+            .group:has(.flag) { width: 150px; background: #0000ff; }
+            .lead { width: 40px; height: 20px; }
+            .lead:has(+ .group .flag) { width: 130px; }
+        </style></head><body>
+            <div id="lead" class="lead"></div>
+            <div id="g1" class="group"><div id="leaf"></div></div>
+            <div id="g2" class="group"><div></div></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                let step = 0;
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                const report = () => {
+                    document.getElementById("out").textContent = [w("lead"), w("g1"), w("g2")].join(",");
+                };
+                report();
+                document.getElementById("snap").addEventListener("click", () => {
+                    step += 1;
+                    const leaf = document.getElementById("leaf");
+                    if (step === 1) {
+                        leaf.classList.add("flag");
+                    } else if (step === 2) {
+                        leaf.classList.remove("flag");
+                    } else {
+                        const child = document.createElement("span");
+                        child.className = "flag";
+                        document.getElementById("g2").appendChild(child);
+                    }
+                    report();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40,50,50");
+        snap(&mut host);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "130,150,50");
+        assert_eq!(&pixel_at(&canvas, 100, 25)[..3], &[0, 0, 255]);
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40,50,50");
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40,50,150");
+    }
+
+    #[test]
+    fn has_rejects_nested_has_and_pseudo_elements() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .a, .b, .c { width: 40px; height: 20px; }
+            .a:has(:has(.x)) { width: 199px; }
+            .b:has(::before) { width: 199px; }
+            .c:not(:has(.missing)) { width: 125px; }
+            .c:is(:has(.hit), .never) { height: 55px; }
+        </style></head><body>
+            <div id="a" class="a"><div><span class="x"></span></div></div>
+            <div id="b" class="b"><span>hi</span></div>
+            <div id="c" class="c"><span class="hit"></span></div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(r("a").width),
+                    Math.round(r("b").width),
+                    Math.round(r("c").width),
+                    Math.round(r("c").height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40,40,125,55");
+    }
+
+    #[test]
+    fn nth_child_and_nth_last_child_of_selector_list() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .row { width: 20px; height: 10px; }
+            .row:nth-child(2n+1 of .hot) { width: 90px; }
+            .row:nth-child(2 OF .hot, .warm) { height: 30px; }
+            .row:nth-last-child(1 of .hot) { width: 140px; }
+            .row:nth-child(1 of [data-tag="a of b"]) { height: 45px; }
+        </style></head><body>
+            <div id="r0" class="row"></div>
+            <div id="r1" class="row hot"></div>
+            <div id="r2" class="row warm"></div>
+            <div id="r3" class="row hot"></div>
+            <div id="r4" class="row hot" data-tag="a of b"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const d = id => {
+                    const r = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(r.width) + "x" + Math.round(r.height);
+                };
+                const report = () => {
+                    document.getElementById("out").textContent =
+                        ["r0","r1","r2","r3","r4"].map(d).join(",");
+                };
+                report();
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("r4").classList.remove("hot");
+                    report();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // .hot elements: r1(#1 -> 90), r3(#2 -> 20), r4(#3 -> last hot 140, attr match -> 45)
+        // .hot/.warm: r1(#1), r2(#2 -> height 30)
+        assert_eq!(text_of(&mut host, "out"), "20x10,90x10,20x30,20x10,140x45");
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        // after removing .hot from r4, r3 becomes last .hot (width 140)
+        assert_eq!(text_of(&mut host, "out"), "20x10,90x10,20x30,140x10,20x45");
+    }
+
+    #[test]
+    fn nth_child_of_rejects_pseudo_elements_and_supports_nested_has() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .card { width: 30px; height: 15px; }
+            .card:nth-child(1 of ::before) { width: 199px; }
+            .card:nth-child(odd of .card:has(.badge)) { width: 115px; }
+        </style></head><body>
+            <div id="c1" class="card"></div>
+            <div id="c2" class="card"><span class="badge"></span></div>
+            <div id="c3" class="card"><span class="badge"></span></div>
+            <div id="c4" class="card"><span class="badge"></span></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("c1"), w("c2"), w("c3"), w("c4")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "30,115,30,115");
+    }
+}
+
+mod selectors_level_4_user_validity {
+    use super::*;
+
+    #[test]
+    fn valid_and_invalid_constraint_validation_pseudo_classes() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            input { display: block; width: 40px; height: 20px; border: 0; }
+            input:valid { width: 100px; }
+            input:invalid { width: 60px; }
+        </style></head><body>
+            <input id="req_empty" required>
+            <input id="req_filled" required value="ok">
+            <input id="email_bad" type="email" value="not-an-email">
+            <input id="email_ok" type="email" value="a@b.example">
+            <input id="num_oob" type="number" min="5" max="10" value="12">
+            <input id="pat_ok" pattern="[a-z]{3}" value="abc">
+            <input id="dis_req" required disabled>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("req_empty"), w("req_filled"), w("email_bad"),
+                    w("email_ok"), w("num_oob"), w("pat_ok"), w("dis_req")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // disabled inputs are barred from constraint validation so they match neither :valid nor :invalid
+        assert_eq!(text_of(&mut host, "out"), "60,100,60,100,60,100,40");
+    }
+
+    #[test]
+    fn user_valid_and_user_invalid_wait_for_interaction_and_clear_on_reset() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            input { display: block; width: 50px; height: 20px; border: 0; background: #cccccc; }
+            input:invalid { height: 24px; }
+            input:user-invalid { width: 90px; background: #ff0000; }
+            input:user-valid { width: 130px; background: #00aa00; }
+        </style></head><body>
+            <form id="f">
+                <input id="name" type="text" required value="">
+            </form>
+            <button id="reset_btn">r</button>
+            <div id="out"></div>
+            <script>
+                const report = () => {
+                    const el = document.getElementById("name");
+                    const r = el.getBoundingClientRect();
+                    document.getElementById("out").textContent = [
+                        Math.round(r.width),
+                        Math.round(r.height),
+                        el.matches(":invalid") ? 1 : 0,
+                        el.matches(":user-invalid") ? 1 : 0,
+                        el.matches(":user-valid") ? 1 : 0
+                    ].join(",");
+                };
+                report();
+                document.getElementById("name").addEventListener("input", report);
+                document.getElementById("reset_btn").addEventListener("click", () => {
+                    document.getElementById("f").reset();
+                    report();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // pristine: :invalid matches, but neither :user-invalid nor :user-valid matches
+        assert_eq!(text_of(&mut host, "out"), "50,24,1,0,0");
+
+        // focus and type "a" -> valid + interacted => :user-valid
+        assert!(host.click_id("name").expect("focus input"));
+        let _ = host
+            .input(InputEvent::TextInput {
+                text: "a".to_string(),
+            })
+            .expect("type a");
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "130,20,0,0,1");
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
+
+        // backspace back to empty -> still interacted, now invalid => :user-invalid
+        let _ = host
+            .input(InputEvent::KeyDown {
+                key: "Backspace".to_string(),
+            })
+            .expect("backspace");
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "90,24,1,1,0");
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 0, 0]);
+
+        // form.reset() clears user-interacted state back to pristine
+        assert!(host.click_id("reset_btn").expect("click reset"));
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "50,24,1,0,0");
+    }
+
+    #[test]
+    fn user_invalid_transitions_to_user_valid_on_valid_input_edit() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            input { display: block; width: 40px; height: 20px; border: 0; }
+            input:user-invalid { width: 85px; }
+            input:user-valid { width: 145px; }
+        </style></head><body>
+            <input id="mail" type="email" required value="">
+            <div id="out"></div>
+            <script>
+                const report = () => {
+                    const r = document.getElementById("mail").getBoundingClientRect();
+                    document.getElementById("out").textContent = String(Math.round(r.width));
+                };
+                report();
+                document.getElementById("mail").addEventListener("input", report);
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40");
+
+        assert!(host.click_id("mail").expect("focus mail"));
+        let _ = host
+            .input(InputEvent::TextInput {
+                text: "bad".to_string(),
+            })
+            .expect("type bad");
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "85");
+
+        let _ = host
+            .input(InputEvent::TextInput {
+                text: "@ok.dev".to_string(),
+            })
+            .expect("type domain");
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "145");
+    }
+
+    #[test]
+    fn css_supports_selectors_level_4_and_transitions_level_2() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            div { width: 10px; height: 10px; }
+            @supports (transition-behavior: allow-discrete) { #a { width: 50px; } }
+            @supports (transition-behavior: normal) { #b { width: 60px; } }
+            @supports (transition-behavior: bogus) { #c { width: 99px; } }
+            @supports (overlay: auto) { #d { width: 70px; } }
+            @supports (overlay: bogus) { #e { width: 99px; } }
+        </style></head><body>
+            <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("a"), w("b"), w("c"), w("d"), w("e"),
+                    CSS.supports("transition-behavior", "allow-discrete") ? 1 : 0,
+                    CSS.supports("overlay", "auto") ? 1 : 0
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "50,60,10,70,10,1,1");
+    }
+}
+
+mod starting_style_and_discrete_transitions {
+    use super::*;
+
+    #[test]
+    fn starting_style_drives_entry_transition_on_initial_render() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #card {
+                width: 100px; height: 60px;
+                background: #0000ff;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            @starting-style {
+                #card { opacity: 0; }
+            }
+        </style></head><body>
+            <div id="card"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        // t=0: starting style applies opacity 0 => white canvas
+        let c0 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c0, 50, 30)[..3], &[255, 255, 255]);
+
+        // t=100ms: halfway between opacity 0 and 1 => ~(128, 128, 255)
+        host.input(InputEvent::AdvanceTime(100))
+            .expect("advance 100ms");
+        let c1 = render_frame(&mut host);
+        let mid = pixel_at(&c1, 50, 30);
+        assert!(
+            mid[0] > 105 && mid[0] < 150 && mid[2] > 245,
+            "mid opacity pixel: {mid:?}"
+        );
+
+        // t=250ms: finished => solid blue, and subsequent idle frames reuse cache cleanly
+        host.input(InputEvent::AdvanceTime(150))
+            .expect("advance 150ms");
+        let c2 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c2, 50, 30)[..3], &[0, 0, 255]);
+        host.input(InputEvent::AdvanceTime(50))
+            .expect("advance 50ms");
+        assert!(
+            host.render().expect("idle render").is_none(),
+            "finished @starting-style transition should stop waking frames and resume caching"
+        );
+    }
+
+    #[test]
+    fn starting_style_triggers_on_display_none_to_block_and_dynamic_insert() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .panel {
+                width: 80px; height: 40px;
+                background: #ff0000;
+                opacity: 1;
+                transition: opacity 200ms linear;
+            }
+            .hidden { display: none; }
+            @starting-style {
+                .panel { opacity: 0; }
+            }
+        </style></head><body>
+            <div id="p1" class="panel hidden"></div>
+            <div id="wrap"></div>
+            <button id="snap">s</button>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("p1").classList.remove("hidden");
+                    const p2 = document.createElement("div");
+                    p2.id = "p2";
+                    p2.className = "panel";
+                    document.getElementById("wrap").appendChild(p2);
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+
+        snap(&mut host);
+        // right when revealed/inserted, @starting-style sets opacity 0 on both p1 and p2
+        let c0 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c0, 20, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&c0, 20, 60)[..3], &[255, 255, 255]);
+
+        host.input(InputEvent::AdvanceTime(100)).expect("mid");
+        let c1 = render_frame(&mut host);
+        let m1 = pixel_at(&c1, 20, 20);
+        let m2 = pixel_at(&c1, 20, 60);
+        assert!(m1[0] > 245 && m1[1] > 105 && m1[1] < 150, "p1 mid: {m1:?}");
+        assert!(m2[0] > 245 && m2[1] > 105 && m2[1] < 150, "p2 mid: {m2:?}");
+
+        host.input(InputEvent::AdvanceTime(150)).expect("end");
+        let c2 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c2, 20, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&c2, 20, 60)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn starting_style_nested_inside_rule_and_media_query() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .box {
+                width: 120px; height: 40px;
+                background: #00aa00;
+                transition: width 200ms linear;
+                @starting-style {
+                    width: 20px;
+                }
+            }
+        </style></head><body>
+            <div id="b" class="box"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const report = () => {
+                    document.getElementById("out").textContent =
+                        String(Math.round(document.getElementById("b").getBoundingClientRect().width));
+                };
+                document.getElementById("snap").addEventListener("click", report);
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "20");
+
+        host.input(InputEvent::AdvanceTime(100)).expect("mid");
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        let w = parse_f32_text(&mut host, "out");
+        assert!(
+            (w - 70.0).abs() <= 3.0,
+            "expected ~70px at midpoint, got {w}"
+        );
+
+        host.input(InputEvent::AdvanceTime(150)).expect("end");
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "120");
+    }
+
+    #[test]
+    fn transition_behavior_allow_discrete_display_entry_and_exit() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #disc {
+                width: 80px; height: 40px;
+                background: #0000ff;
+                opacity: 1;
+                display: block;
+                transition: opacity 200ms linear, display 200ms allow-discrete;
+            }
+            #disc.gone { opacity: 0; display: none; }
+            #norm {
+                width: 80px; height: 40px;
+                background: #ff0000;
+                display: block;
+                transition: display 200ms normal;
+            }
+            #norm.gone { display: none; }
+        </style></head><body>
+            <div id="disc"></div>
+            <div id="norm"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                let phase = 0;
+                const report = () => {
+                    const dw = Math.round(document.getElementById("disc").getBoundingClientRect().width);
+                    const nw = Math.round(document.getElementById("norm").getBoundingClientRect().width);
+                    document.getElementById("out").textContent = dw + "," + nw;
+                };
+                report();
+                document.getElementById("snap").addEventListener("click", () => {
+                    phase += 1;
+                    if (phase === 1) {
+                        document.getElementById("disc").classList.add("gone");
+                        document.getElementById("norm").classList.add("gone");
+                    }
+                    report();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "80,80");
+
+        // trigger exit and sample transition start at t=1: #norm drops immediately (0), #disc stays rendered (80)
+        snap(&mut host);
+        host.input(InputEvent::AdvanceTime(1))
+            .expect("sample exit start");
+        host.input(InputEvent::AdvanceTime(100)).expect("mid exit");
+        let c1 = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "80,0");
+        let mid = pixel_at(&c1, 20, 20);
+        assert!(
+            mid[2] > 240 && mid[0] > 105 && mid[0] < 150,
+            "mid exit fade: {mid:?}"
+        );
+
+        // after 200ms: #disc flips to display: none
+        host.input(InputEvent::AdvanceTime(150)).expect("end exit");
+        let c2 = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "0,0");
+        assert_eq!(&pixel_at(&c2, 20, 20)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn transition_behavior_allow_discrete_all_and_discrete_keywords() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            #flex {
+                display: flex;
+                flex-direction: row;
+                transition: all 200ms linear;
+                transition-behavior: allow-discrete;
+            }
+            #flex.col { flex-direction: column; }
+            #flex > div { width: 40px; height: 20px; }
+        </style></head><body>
+            <div id="flex"><div id="a"></div><div id="b"></div></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                let toggled = false;
+                const report = () => {
+                    const b = document.getElementById("b").getBoundingClientRect();
+                    document.getElementById("out").textContent = Math.round(b.left) + "," + Math.round(b.top);
+                };
+                report();
+                document.getElementById("snap").addEventListener("click", () => {
+                    if (!toggled) {
+                        toggled = true;
+                        document.getElementById("flex").classList.add("col");
+                    }
+                    report();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40,0");
+
+        snap(&mut host);
+        host.input(InputEvent::AdvanceTime(1))
+            .expect("sample discrete start");
+        // at 25% (50ms < 50% midpoint): still row (b at 40,0)
+        host.input(InputEvent::AdvanceTime(50)).expect("50ms");
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "40,0");
+
+        // at 60% (120ms >= 50% midpoint): flipped to column (b at 0,20)
+        host.input(InputEvent::AdvanceTime(70)).expect("120ms");
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "0,20");
+    }
+
+    #[test]
+    fn transition_behavior_allow_discrete_overlay_keeps_popover_in_top_layer() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #cover {
+                position: fixed; left: 0; top: 0; width: 120px; height: 80px;
+                z-index: 9999; background: #ff0000;
+            }
+            #pop {
+                position: fixed; left: 10px; top: 10px; width: 60px; height: 40px;
+                border: 0; background: #0000ff; opacity: 1;
+                transition: opacity 200ms linear, display 200ms allow-discrete, overlay 200ms allow-discrete;
+            }
+            #pop:not(:popover-open) { opacity: 0; }
+        </style></head><body>
+            <div id="cover"></div>
+            <div id="pop" popover="manual"></div>
+            <button id="snap">s</button>
+            <script>
+                const pop = document.getElementById("pop");
+                pop.showPopover();
+                document.getElementById("snap").addEventListener("click", () => {
+                    pop.hidePopover();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        // open in top layer => blue popover covers z-index: 9999 red cover
+        let c0 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c0, 30, 30)[..3], &[0, 0, 255]);
+
+        // closing the popover starts the exit transition while keeping it in the top layer at t=100ms
+        snap(&mut host);
+        host.input(InputEvent::AdvanceTime(1))
+            .expect("sample close start");
+        host.input(InputEvent::AdvanceTime(100)).expect("mid close");
+        let c1 = render_frame(&mut host);
+        let mid = pixel_at(&c1, 30, 30);
+        assert!(
+            mid[0] > 100 && mid[0] < 160 && mid[2] > 100 && mid[2] < 160,
+            "popover should blend over #cover in top layer during exit: {mid:?}"
+        );
+
+        // after 200ms: popover exits top layer and red cover shows solidly
+        host.input(InputEvent::AdvanceTime(150)).expect("end close");
+        let c2 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c2, 30, 30)[..3], &[255, 0, 0]);
+    }
+}
+
+mod sticky_and_baseline_conformance {
+    use super::*;
+
+    #[test]
+    fn sticky_nested_inside_overflow_scroll_containers_and_overflow_clip() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #outer { width: 200px; height: 120px; overflow: auto; }
+            #inner { position: sticky; top: 0; width: 180px; height: 80px; overflow: auto; }
+            #inner_sticky { position: sticky; top: 10px; width: 100px; height: 20px; background: #00aa00; }
+            #inner_tall { height: 200px; }
+            #hidden_wrap { height: 60px; overflow: hidden; }
+            #hidden_sticky { position: sticky; top: 0; height: 20px; }
+            #clip_wrap { height: 100px; overflow: clip; }
+            #clip_sticky { position: sticky; top: 5px; height: 20px; }
+            #outer_tall { height: 300px; }
+        </style></head><body>
+            <div id="outer">
+                <div id="inner">
+                    <div id="inner_sticky"></div>
+                    <div id="inner_tall"></div>
+                </div>
+                <div id="hidden_wrap"><div id="hidden_sticky"></div></div>
+                <div id="clip_wrap"><div id="clip_sticky"></div></div>
+                <div id="outer_tall"></div>
+            </div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const topOf = id => Math.round(document.getElementById(id).getBoundingClientRect().top);
+                document.getElementById("snap").addEventListener("click", () => {
+                    const outer = document.getElementById("outer");
+                    const inner = document.getElementById("inner");
+                    inner.scrollTop = 40;
+                    outer.scrollTop = 160;
+                    document.getElementById("out").textContent = [
+                        topOf("inner"), topOf("inner_sticky"),
+                        topOf("hidden_sticky"), topOf("clip_sticky")
+                    ].join(",");
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        // inner sticks to outer top (0), inner_sticky sticks at top:10 inside inner (10),
+        // hidden_sticky is owned by hidden_wrap (scrolled to 80 - 160 = -80),
+        // clip_wrap does not trap sticky so clip_sticky sticks at outer top:5 (5)
+        assert_eq!(text_of(&mut host, "out"), "0,10,-80,5");
+    }
+
+    #[test]
+    fn sticky_horizontal_left_right_and_negative_insets() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #hscroll { width: 120px; height: 80px; overflow: auto; }
+            #track { display: flex; width: 400px; height: 40px; }
+            #hsticky { position: sticky; left: 10px; width: 30px; height: 40px; flex: 0 0 auto; }
+            #vscroll { width: 120px; height: 60px; overflow: auto; }
+            #neg { position: sticky; top: -5px; width: 80px; height: 20px; }
+            #over { position: sticky; top: 15px; bottom: 50px; width: 80px; height: 20px; }
+            #vspacer { height: 200px; }
+        </style></head><body>
+            <div id="hscroll"><div id="track"><div id="hsticky"></div></div></div>
+            <div id="vscroll"><div id="neg"></div><div id="over"></div><div id="vspacer"></div></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    const hs = document.getElementById("hscroll");
+                    const vs = document.getElementById("vscroll");
+                    hs.scrollLeft = 100;
+                    vs.scrollTop = 40;
+                    const hx = Math.round(document.getElementById("hsticky").getBoundingClientRect().left);
+                    const vy0 = vs.getBoundingClientRect().top;
+                    const ny = Math.round(document.getElementById("neg").getBoundingClientRect().top - vy0);
+                    const oy = Math.round(document.getElementById("over").getBoundingClientRect().top - vy0);
+                    document.getElementById("out").textContent = [hx, ny, oy].join(",");
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        // hsticky sticks at left:10; neg sticks at top:-5; over favors top:15 over bottom:50
+        assert_eq!(text_of(&mut host, "out"), "10,-5,15");
+    }
+
+    #[test]
+    fn sticky_inside_multicol_fragmentation_clamps_to_column_fragment() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #scroller { width: 260px; height: 80px; overflow: auto; }
+            #mc { column-count: 2; column-gap: 20px; column-fill: auto; width: 220px; height: 120px; }
+            #head { position: sticky; top: 0; height: 20px; background: #00aa00; }
+            .blk { height: 100px; }
+            #after { height: 300px; }
+        </style></head><body>
+            <div id="scroller">
+                <div id="mc">
+                    <div id="head"></div>
+                    <div class="blk"></div>
+                    <div class="blk"></div>
+                </div>
+                <div id="after"></div>
+            </div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const sc = document.getElementById("scroller");
+                const hd = document.getElementById("head");
+                document.getElementById("snap").addEventListener("click", () => {
+                    sc.scrollTop = 50;
+                    const y50 = Math.round(hd.getBoundingClientRect().top);
+                    sc.scrollTop = 110;
+                    const y110 = Math.round(hd.getBoundingClientRect().top);
+                    document.getElementById("out").textContent = y50 + "," + y110;
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        let _ = render_frame(&mut host);
+        // at scroll offset 50, #head sticks at 0; at 110, column bottom is 120-110=10 so 20px #head clamps to -10
+        assert_eq!(text_of(&mut host, "out"), "0,-10");
+    }
+
+    #[test]
+    fn subgrid_row_baseline_aligns_across_parent_and_nested_subgrid() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #grid {
+                display: grid;
+                grid-template-columns: 120px 120px;
+                grid-template-rows: auto;
+                align-items: baseline;
+                width: 240px;
+            }
+            #direct { font-size: 32px; line-height: 40px; }
+            #sub {
+                display: grid;
+                grid-template-rows: subgrid;
+                align-items: baseline;
+                padding-top: 8px;
+            }
+            #subitem { font-size: 14px; line-height: 20px; padding-bottom: 30px; }
+        </style></head><body>
+            <div id="grid">
+                <div id="direct">Ag</div>
+                <div id="sub"><div id="subitem">Ag</div></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const g = document.getElementById("grid").getBoundingClientRect();
+                const d = document.getElementById("direct").getBoundingClientRect();
+                const s = document.getElementById("subitem").getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(d.top),
+                    Math.round(s.top),
+                    Math.round(s.bottom),
+                    Math.round(g.height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let vals: Vec<i32> = text_of(&mut host, "out")
+            .split(',')
+            .map(|s| s.parse::<i32>().expect("int"))
+            .collect();
+        // #subitem must be pushed down below #sub's 8px padding to share #direct's 32px baseline,
+        // and the auto row height must grow to contain #subitem's bottom without overflow
+        assert_eq!(vals[0], 0);
+        assert!(
+            vals[1] > 10,
+            "subitem should shift down to match 32px baseline: {vals:?}"
+        );
+        assert!(
+            vals[3] >= vals[2],
+            "grid auto row should expand for baseline shim (height {} >= bottom {}): {vals:?}",
+            vals[3],
+            vals[2]
+        );
+    }
+
+    #[test]
+    fn inline_grid_and_inline_flex_export_first_baseline_to_line_box() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font-size: 16px; line-height: 20px; }
+            #ig { display: inline-grid; grid-template-columns: auto; padding-top: 24px; }
+            #ifx { display: inline-flex; align-items: baseline; padding-top: 12px; }
+            .big { font-size: 32px; line-height: 36px; }
+        </style></head><body>
+            <div id="line">
+                <span id="txt">Hi</span><span id="ig"><span id="ig_c">Hi</span></span><span id="ifx"><span id="ifx_a">Hi</span><span class="big">Hi</span></span>
+            </div>
+            <div id="out"></div>
+            <script>
+                const t = id => Math.round(document.getElementById(id).getBoundingClientRect().top);
+                document.getElementById("out").textContent = [
+                    t("txt"), t("ig_c"), t("ifx_a")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let vals: Vec<i32> = text_of(&mut host, "out")
+            .split(',')
+            .map(|s| s.parse::<i32>().expect("int"))
+            .collect();
+        // #txt, #ig_c (inside inline-grid with 24px padding-top), and #ifx_a (baseline-aligned in inline-flex)
+        // all share the same line baseline so their 16px text tops match within 2px
+        assert!(
+            (vals[0] - vals[1]).abs() <= 2 && (vals[0] - vals[2]).abs() <= 2,
+            "inline-grid and inline-flex text baselines should align with sibling text: {vals:?}"
+        );
+    }
+
+    #[test]
+    fn flex_row_baseline_shim_expands_line_cross_size_without_overflow() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #row { display: flex; align-items: baseline; width: 240px; }
+            #a { font-size: 36px; line-height: 40px; }
+            #b { font-size: 12px; line-height: 16px; padding-bottom: 34px; }
+        </style></head><body>
+            <div id="row"><div id="a">Ag</div><div id="b">Ag</div></div>
+            <div id="out"></div>
+            <script>
+                const r = document.getElementById("row").getBoundingClientRect();
+                const b = document.getElementById("b").getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(b.top), Math.round(b.bottom), Math.round(r.height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let vals: Vec<i32> = text_of(&mut host, "out")
+            .split(',')
+            .map(|s| s.parse::<i32>().expect("int"))
+            .collect();
+        // #b is 50px tall and shifted down by >15px so its bottom exceeds 65px; #row must expand to fit it
+        assert!(vals[0] > 12, "b should shift down to baseline: {vals:?}");
+        assert!(
+            vals[2] >= vals[1],
+            "flex container height {} must contain shifted baseline item bottom {}: {vals:?}",
+            vals[2],
+            vals[1]
+        );
+    }
+}
+
+mod backdrop_filter_and_compositing_polish {
+    use super::*;
+
+    #[test]
+    fn backdrop_filter_respects_clip_path_polygon_and_circle() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #000000; }
+            #glass {
+                position: absolute; left: 20px; top: 20px;
+                width: 100px; height: 100px;
+                backdrop-filter: invert(1);
+                clip-path: circle(30px at 50px 50px);
+            }
+        </style></head><body>
+            <div id="glass"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // inside circle (70,70): black inverted -> white; inside box corner (25,25) outside circle: stays black
+        assert_eq!(&pixel_at(&canvas, 70, 70)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 25, 25)[..3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn backdrop_filter_on_transformed_element_translates_and_rotates() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #bg { position: absolute; left: 100px; top: 20px; width: 80px; height: 80px; background: #ff0000; }
+            #moved {
+                position: absolute; left: 20px; top: 20px; width: 60px; height: 60px;
+                transform: translate(90px, 10px);
+                backdrop-filter: invert(1);
+            }
+        </style></head><body>
+            <div id="bg"></div>
+            <div id="moved"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // untransformed position (40, 40) stays white
+        assert_eq!(&pixel_at(&canvas, 40, 40)[..3], &[255, 255, 255]);
+        // transformed position (110..170, 30..90) inverts red (#ff0000) -> cyan (#00ffff)
+        let p = pixel_at(&canvas, 140, 60);
+        assert!(
+            p[0] < 10 && p[1] > 245 && p[2] > 245,
+            "transformed backdrop invert: {p:?}"
+        );
+    }
+
+    #[test]
+    fn backdrop_filter_combined_with_mix_blend_mode_and_opacity() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ff0000; }
+            #blend {
+                position: absolute; left: 20px; top: 20px; width: 60px; height: 60px;
+                backdrop-filter: invert(1);
+                mix-blend-mode: multiply;
+            }
+            #fade {
+                position: absolute; left: 120px; top: 20px; width: 60px; height: 60px;
+                backdrop-filter: invert(1);
+                opacity: 0.5;
+            }
+        </style></head><body>
+            <div id="blend"></div>
+            <div id="fade"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // invert(red) = cyan (0,255,255); multiply(cyan, red) = black (0,0,0)
+        assert_eq!(&pixel_at(&canvas, 50, 50)[..3], &[0, 0, 0]);
+        // invert(red) = cyan at opacity 0.5 over red => ~(128, 128, 128)
+        let f = pixel_at(&canvas, 150, 50);
+        assert!(
+            f[0] > 110 && f[0] < 145 && f[1] > 110 && f[1] < 145 && f[2] > 110 && f[2] < 145,
+            "backdrop-filter + opacity 0.5: {f:?}"
+        );
+    }
+
+    #[test]
+    fn backdrop_filter_combined_with_own_filter() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ff0000; }
+            #both {
+                position: absolute; left: 20px; top: 20px; width: 60px; height: 60px;
+                backdrop-filter: invert(1);
+                filter: invert(1);
+            }
+        </style></head><body>
+            <div id="both"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // backdrop-filter inverts red -> cyan, then own filter inverts cyan -> red
+        let p = pixel_at(&canvas, 50, 50);
+        assert!(
+            p[0] > 245 && p[1] < 10 && p[2] < 10,
+            "double invert via backdrop+own filter: {p:?}"
+        );
+    }
+
+    #[test]
+    fn backdrop_root_isolation_for_opacity_clip_path_and_mix_blend_mode() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #0000ff; }
+            .wrap { position: absolute; top: 20px; width: 60px; height: 60px; }
+            #plain { left: 10px; z-index: 2; }
+            #op { left: 90px; opacity: 0.95; }
+            #cp { left: 170px; clip-path: inset(0px); }
+            .child { width: 60px; height: 60px; backdrop-filter: invert(1); }
+        </style></head><body>
+            <div id="plain" class="wrap"><div class="child"></div></div>
+            <div id="op" class="wrap"><div class="child"></div></div>
+            <div id="cp" class="wrap"><div class="child"></div></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // plain z-index stacking context does not establish a backdrop root => inverts blue to yellow
+        let p_plain = pixel_at(&canvas, 40, 50);
+        assert!(
+            p_plain[0] > 245 && p_plain[1] > 245 && p_plain[2] < 10,
+            "plain wrapper should invert blue to yellow: {p_plain:?}"
+        );
+        // opacity < 1 and clip-path establish backdrop roots => child reads empty transparent layer, leaving blue body
+        let p_op = pixel_at(&canvas, 120, 50);
+        let p_cp = pixel_at(&canvas, 200, 50);
+        assert!(
+            p_op[2] > 240 && p_op[0] < 15,
+            "opacity backdrop root isolates blue: {p_op:?}"
+        );
+        assert!(
+            p_cp[2] > 240 && p_cp[0] < 15,
+            "clip-path backdrop root isolates blue: {p_cp:?}"
+        );
+    }
+
+    #[test]
+    fn backdrop_filter_nested_descendant_sees_parent_backdrop_root() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ff0000; }
+            #parent {
+                position: absolute; left: 20px; top: 20px; width: 100px; height: 100px;
+                backdrop-filter: invert(1);
+            }
+            #child {
+                position: absolute; left: 20px; top: 20px; width: 60px; height: 60px;
+                backdrop-filter: invert(1);
+            }
+        </style></head><body>
+            <div id="parent"><div id="child"></div></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // parent rim (30, 30) inverts red -> cyan
+        let rim = pixel_at(&canvas, 30, 30);
+        assert!(
+            rim[0] < 10 && rim[1] > 245 && rim[2] > 245,
+            "parent backdrop rim: {rim:?}"
+        );
+        // child center (70, 70) reads parent's filtered cyan backdrop and inverts it back to red
+        let inner = pixel_at(&canvas, 70, 70);
+        assert!(
+            inner[0] > 245 && inner[1] < 10 && inner[2] < 10,
+            "nested backdrop double invert: {inner:?}"
+        );
     }
 }

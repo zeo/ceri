@@ -3347,6 +3347,142 @@ fn blend_rgba(pixel: &mut [u8; 4], color: Color) {
     blend_rgba_premul(pixel, src_premul, inverse);
 }
 
+#[inline(always)]
+fn pack_two_pixels(pixel: [u8; 4]) -> u64 {
+    let p = u64::from(u32::from_ne_bytes(pixel));
+    p | (p << 32)
+}
+
+#[inline(always)]
+fn blend_step3_row(
+    span: &mut [[u8; 4]],
+    last_in: &mut u32,
+    last_out: &mut [u8; 4],
+    mut lookup: impl FnMut([u8; 4]) -> [u8; 4],
+) {
+    let mut cur_in = *last_in;
+    let mut cur_out = *last_out;
+    let (chunks, rem) = span.as_chunks_mut::<3>();
+    let (blocks, tail) = chunks.as_chunks_mut::<8>();
+    for block in blocks {
+        let p0 = u32::from_ne_bytes(block[0][0]);
+        let p1 = u32::from_ne_bytes(block[1][0]);
+        let p2 = u32::from_ne_bytes(block[2][0]);
+        let p3 = u32::from_ne_bytes(block[3][0]);
+        let p4 = u32::from_ne_bytes(block[4][0]);
+        let p5 = u32::from_ne_bytes(block[5][0]);
+        let p6 = u32::from_ne_bytes(block[6][0]);
+        let p7 = u32::from_ne_bytes(block[7][0]);
+        if ((p0 ^ cur_in)
+            | (p1 ^ cur_in)
+            | (p2 ^ cur_in)
+            | (p3 ^ cur_in)
+            | (p4 ^ cur_in)
+            | (p5 ^ cur_in)
+            | (p6 ^ cur_in)
+            | (p7 ^ cur_in))
+            == 0
+        {
+            block[0][0] = cur_out;
+            block[1][0] = cur_out;
+            block[2][0] = cur_out;
+            block[3][0] = cur_out;
+            block[4][0] = cur_out;
+            block[5][0] = cur_out;
+            block[6][0] = cur_out;
+            block[7][0] = cur_out;
+        } else {
+            for chunk in block {
+                let pixel = &mut chunk[0];
+                let current = u32::from_ne_bytes(*pixel);
+                if current != cur_in {
+                    cur_in = current;
+                    cur_out = lookup(*pixel);
+                }
+                *pixel = cur_out;
+            }
+        }
+    }
+    for chunk in tail {
+        let pixel = &mut chunk[0];
+        let current = u32::from_ne_bytes(*pixel);
+        if current != cur_in {
+            cur_in = current;
+            cur_out = lookup(*pixel);
+        }
+        *pixel = cur_out;
+    }
+    if let Some(pixel) = rem.first_mut() {
+        let current = u32::from_ne_bytes(*pixel);
+        if current != cur_in {
+            cur_in = current;
+            cur_out = lookup(*pixel);
+        }
+        *pixel = cur_out;
+    }
+    *last_in = cur_in;
+    *last_out = cur_out;
+}
+
+// caches the previous unblended row so identical vertical spans copy the already-blended row via memcpy
+#[inline(always)]
+fn paint_rows_with_repeat(
+    canvas: &mut Canvas,
+    y_range: std::ops::Range<u32>,
+    first_x: usize,
+    last_x: usize,
+    stride: usize,
+    mut blend_row: impl FnMut(&mut [[u8; 4]]),
+) {
+    let byte_start = first_x * 4;
+    let byte_end = (last_x + 1) * 4;
+    let span_bytes = byte_end - byte_start;
+    if y_range.len() < 3 || span_bytes < 128 {
+        for pixel_y in y_range {
+            let row_base = pixel_y as usize * stride;
+            let span = canvas.pixels[row_base + byte_start..row_base + byte_end]
+                .as_chunks_mut::<4>()
+                .0;
+            blend_row(span);
+        }
+        return;
+    }
+    let mut prev_src = take_layer_buffer(span_bytes);
+    let y0 = y_range.start;
+    let base0 = y0 as usize * stride;
+    prev_src.copy_from_slice(&canvas.pixels[base0 + byte_start..base0 + byte_end]);
+    blend_row(
+        canvas.pixels[base0 + byte_start..base0 + byte_end]
+            .as_chunks_mut::<4>()
+            .0,
+    );
+    let mut prev_blended_y = y0;
+    let mut consecutive_misses = 0_u32;
+    for pixel_y in y0 + 1..y_range.end {
+        let row_base = pixel_y as usize * stride;
+        if canvas.pixels[row_base + byte_start..row_base + byte_end] == prev_src[..] {
+            consecutive_misses = 0;
+            let prev_base = prev_blended_y as usize * stride;
+            let (before, after) = canvas.pixels.split_at_mut(row_base);
+            after[byte_start..byte_end]
+                .copy_from_slice(&before[prev_base + byte_start..prev_base + byte_end]);
+            continue;
+        }
+        let reseed = consecutive_misses < 2 || (pixel_y & 7) == 0;
+        consecutive_misses = consecutive_misses.saturating_add(1);
+        if reseed {
+            prev_src.copy_from_slice(&canvas.pixels[row_base + byte_start..row_base + byte_end]);
+            prev_blended_y = pixel_y;
+        }
+        blend_row(
+            canvas.pixels[row_base + byte_start..row_base + byte_end]
+                .as_chunks_mut::<4>()
+                .0,
+        );
+    }
+    recycle_layer(prev_src);
+}
+
 enum BlendLut {
     Gray(Box<[[u8; 256]; 2]>),
     Rgba(Box<[[u8; 256]; 4]>),
@@ -3531,107 +3667,44 @@ impl DownColumns {
                                 rgb[usize::from(seed[2])],
                                 a[usize::from(seed[3])],
                             ];
+                            let lut_fn = |pixel: [u8; 4]| {
+                                [
+                                    rgb[usize::from(pixel[0])],
+                                    rgb[usize::from(pixel[1])],
+                                    rgb[usize::from(pixel[2])],
+                                    a[usize::from(pixel[3])],
+                                ]
+                            };
                             if step == 3 {
-                                for pixel_y in y_range {
-                                    let row_pixels = &mut canvas.pixels[pixel_y as usize * stride
-                                        ..(pixel_y as usize + 1) * stride];
-                                    let span =
-                                        &mut row_pixels.as_chunks_mut::<4>().0[first_x..=last_x];
-                                    let (chunks, rem) = span.as_chunks_mut::<3>();
-                                    let (blocks, tail) = chunks.as_chunks_mut::<8>();
-                                    for block in blocks {
-                                        let p0 = u32::from_ne_bytes(block[0][0]);
-                                        let p1 = u32::from_ne_bytes(block[1][0]);
-                                        let p2 = u32::from_ne_bytes(block[2][0]);
-                                        let p3 = u32::from_ne_bytes(block[3][0]);
-                                        let p4 = u32::from_ne_bytes(block[4][0]);
-                                        let p5 = u32::from_ne_bytes(block[5][0]);
-                                        let p6 = u32::from_ne_bytes(block[6][0]);
-                                        let p7 = u32::from_ne_bytes(block[7][0]);
-                                        if ((p0 ^ last_in)
-                                            | (p1 ^ last_in)
-                                            | (p2 ^ last_in)
-                                            | (p3 ^ last_in)
-                                            | (p4 ^ last_in)
-                                            | (p5 ^ last_in)
-                                            | (p6 ^ last_in)
-                                            | (p7 ^ last_in))
-                                            == 0
-                                        {
-                                            block[0][0] = last_out;
-                                            block[1][0] = last_out;
-                                            block[2][0] = last_out;
-                                            block[3][0] = last_out;
-                                            block[4][0] = last_out;
-                                            block[5][0] = last_out;
-                                            block[6][0] = last_out;
-                                            block[7][0] = last_out;
-                                        } else {
-                                            for chunk in block {
-                                                let pixel = &mut chunk[0];
-                                                let current = u32::from_ne_bytes(*pixel);
-                                                if current != last_in {
-                                                    last_in = current;
-                                                    last_out = [
-                                                        rgb[usize::from(pixel[0])],
-                                                        rgb[usize::from(pixel[1])],
-                                                        rgb[usize::from(pixel[2])],
-                                                        a[usize::from(pixel[3])],
-                                                    ];
-                                                }
-                                                *pixel = last_out;
-                                            }
-                                        }
-                                    }
-                                    for chunk in tail {
-                                        let pixel = &mut chunk[0];
-                                        let current = u32::from_ne_bytes(*pixel);
-                                        if current != last_in {
-                                            last_in = current;
-                                            last_out = [
-                                                rgb[usize::from(pixel[0])],
-                                                rgb[usize::from(pixel[1])],
-                                                rgb[usize::from(pixel[2])],
-                                                a[usize::from(pixel[3])],
-                                            ];
-                                        }
-                                        *pixel = last_out;
-                                    }
-                                    if let Some(pixel) = rem.first_mut() {
-                                        let current = u32::from_ne_bytes(*pixel);
-                                        if current != last_in {
-                                            last_in = current;
-                                            last_out = [
-                                                rgb[usize::from(pixel[0])],
-                                                rgb[usize::from(pixel[1])],
-                                                rgb[usize::from(pixel[2])],
-                                                a[usize::from(pixel[3])],
-                                            ];
-                                        }
-                                        *pixel = last_out;
-                                    }
-                                }
+                                paint_rows_with_repeat(
+                                    canvas,
+                                    y_range,
+                                    first_x,
+                                    last_x,
+                                    stride,
+                                    |span| {
+                                        blend_step3_row(span, &mut last_in, &mut last_out, lut_fn)
+                                    },
+                                );
                             } else {
-                                for pixel_y in y_range {
-                                    let row_pixels = &mut canvas.pixels[pixel_y as usize * stride
-                                        ..(pixel_y as usize + 1) * stride];
-                                    let span =
-                                        &mut row_pixels.as_chunks_mut::<4>().0[first_x..=last_x];
-                                    for chunk in span.chunks_mut(step) {
-                                        let pixel = &mut chunk[0];
-                                        let current = u32::from_ne_bytes(*pixel);
-                                        if current != last_in {
-                                            last_in = current;
-                                            last_out = [
-                                                rgb[usize::from(pixel[0])],
-                                                rgb[usize::from(pixel[1])],
-                                                rgb[usize::from(pixel[2])],
-                                                a[usize::from(pixel[3])],
-                                            ];
+                                paint_rows_with_repeat(
+                                    canvas,
+                                    y_range,
+                                    first_x,
+                                    last_x,
+                                    stride,
+                                    |span| {
+                                        for chunk in span.chunks_mut(step) {
+                                            let pixel = &mut chunk[0];
+                                            let current = u32::from_ne_bytes(*pixel);
+                                            if current != last_in {
+                                                last_in = current;
+                                                last_out = lut_fn(*pixel);
+                                            }
+                                            *pixel = last_out;
                                         }
-                                        *pixel = last_out;
-                                    }
-                                }
+                                    },
+                                );
                             }
                         }
                         BlendLut::Rgba(tables) => {
@@ -3642,107 +3715,44 @@ impl DownColumns {
                                 b[usize::from(seed[2])],
                                 a[usize::from(seed[3])],
                             ];
+                            let lut_fn = |pixel: [u8; 4]| {
+                                [
+                                    r[usize::from(pixel[0])],
+                                    g[usize::from(pixel[1])],
+                                    b[usize::from(pixel[2])],
+                                    a[usize::from(pixel[3])],
+                                ]
+                            };
                             if step == 3 {
-                                for pixel_y in y_range {
-                                    let row_pixels = &mut canvas.pixels[pixel_y as usize * stride
-                                        ..(pixel_y as usize + 1) * stride];
-                                    let span =
-                                        &mut row_pixels.as_chunks_mut::<4>().0[first_x..=last_x];
-                                    let (chunks, rem) = span.as_chunks_mut::<3>();
-                                    let (blocks, tail) = chunks.as_chunks_mut::<8>();
-                                    for block in blocks {
-                                        let p0 = u32::from_ne_bytes(block[0][0]);
-                                        let p1 = u32::from_ne_bytes(block[1][0]);
-                                        let p2 = u32::from_ne_bytes(block[2][0]);
-                                        let p3 = u32::from_ne_bytes(block[3][0]);
-                                        let p4 = u32::from_ne_bytes(block[4][0]);
-                                        let p5 = u32::from_ne_bytes(block[5][0]);
-                                        let p6 = u32::from_ne_bytes(block[6][0]);
-                                        let p7 = u32::from_ne_bytes(block[7][0]);
-                                        if ((p0 ^ last_in)
-                                            | (p1 ^ last_in)
-                                            | (p2 ^ last_in)
-                                            | (p3 ^ last_in)
-                                            | (p4 ^ last_in)
-                                            | (p5 ^ last_in)
-                                            | (p6 ^ last_in)
-                                            | (p7 ^ last_in))
-                                            == 0
-                                        {
-                                            block[0][0] = last_out;
-                                            block[1][0] = last_out;
-                                            block[2][0] = last_out;
-                                            block[3][0] = last_out;
-                                            block[4][0] = last_out;
-                                            block[5][0] = last_out;
-                                            block[6][0] = last_out;
-                                            block[7][0] = last_out;
-                                        } else {
-                                            for chunk in block {
-                                                let pixel = &mut chunk[0];
-                                                let current = u32::from_ne_bytes(*pixel);
-                                                if current != last_in {
-                                                    last_in = current;
-                                                    last_out = [
-                                                        r[usize::from(pixel[0])],
-                                                        g[usize::from(pixel[1])],
-                                                        b[usize::from(pixel[2])],
-                                                        a[usize::from(pixel[3])],
-                                                    ];
-                                                }
-                                                *pixel = last_out;
-                                            }
-                                        }
-                                    }
-                                    for chunk in tail {
-                                        let pixel = &mut chunk[0];
-                                        let current = u32::from_ne_bytes(*pixel);
-                                        if current != last_in {
-                                            last_in = current;
-                                            last_out = [
-                                                r[usize::from(pixel[0])],
-                                                g[usize::from(pixel[1])],
-                                                b[usize::from(pixel[2])],
-                                                a[usize::from(pixel[3])],
-                                            ];
-                                        }
-                                        *pixel = last_out;
-                                    }
-                                    if let Some(pixel) = rem.first_mut() {
-                                        let current = u32::from_ne_bytes(*pixel);
-                                        if current != last_in {
-                                            last_in = current;
-                                            last_out = [
-                                                r[usize::from(pixel[0])],
-                                                g[usize::from(pixel[1])],
-                                                b[usize::from(pixel[2])],
-                                                a[usize::from(pixel[3])],
-                                            ];
-                                        }
-                                        *pixel = last_out;
-                                    }
-                                }
+                                paint_rows_with_repeat(
+                                    canvas,
+                                    y_range,
+                                    first_x,
+                                    last_x,
+                                    stride,
+                                    |span| {
+                                        blend_step3_row(span, &mut last_in, &mut last_out, lut_fn)
+                                    },
+                                );
                             } else {
-                                for pixel_y in y_range {
-                                    let row_pixels = &mut canvas.pixels[pixel_y as usize * stride
-                                        ..(pixel_y as usize + 1) * stride];
-                                    let span =
-                                        &mut row_pixels.as_chunks_mut::<4>().0[first_x..=last_x];
-                                    for chunk in span.chunks_mut(step) {
-                                        let pixel = &mut chunk[0];
-                                        let current = u32::from_ne_bytes(*pixel);
-                                        if current != last_in {
-                                            last_in = current;
-                                            last_out = [
-                                                r[usize::from(pixel[0])],
-                                                g[usize::from(pixel[1])],
-                                                b[usize::from(pixel[2])],
-                                                a[usize::from(pixel[3])],
-                                            ];
+                                paint_rows_with_repeat(
+                                    canvas,
+                                    y_range,
+                                    first_x,
+                                    last_x,
+                                    stride,
+                                    |span| {
+                                        for chunk in span.chunks_mut(step) {
+                                            let pixel = &mut chunk[0];
+                                            let current = u32::from_ne_bytes(*pixel);
+                                            if current != last_in {
+                                                last_in = current;
+                                                last_out = lut_fn(*pixel);
+                                            }
+                                            *pixel = last_out;
                                         }
-                                        *pixel = last_out;
-                                    }
-                                }
+                                    },
+                                );
                             }
                         }
                     }
@@ -3901,23 +3911,55 @@ fn fill_solid_span(row: &mut [u8], color: Color) {
             .fill([color.red, color.green, color.blue, 255]);
         return;
     }
-    let alpha = u16::from(color.alpha);
-    let inverse = 255 - alpha;
-    let (sr, sg, sb, sa) = (
-        u16::from(color.red) * alpha,
-        u16::from(color.green) * alpha,
-        u16::from(color.blue) * alpha,
-        alpha * 255,
-    );
+    let inverse = 255 - u64::from(color.alpha);
+    let src_premul = pack_swar_premul(color.red, color.green, color.blue, color.alpha);
+    if row.len() >= 32 {
+        let mut seed = [row[0], row[1], row[2], row[3]];
+        let mut out = seed;
+        blend_rgba_premul(&mut out, src_premul, inverse);
+        let mut src64 = pack_two_pixels(seed);
+        let mut out_bytes = pack_two_pixels(out).to_ne_bytes();
+        let (pairs, rem) = row.as_chunks_mut::<8>();
+        let (blocks, tail) = pairs.as_chunks_mut::<4>();
+        for block in blocks {
+            if ((u64::from_ne_bytes(block[0]) ^ src64)
+                | (u64::from_ne_bytes(block[1]) ^ src64)
+                | (u64::from_ne_bytes(block[2]) ^ src64)
+                | (u64::from_ne_bytes(block[3]) ^ src64))
+                == 0
+            {
+                block[0] = out_bytes;
+                block[1] = out_bytes;
+                block[2] = out_bytes;
+                block[3] = out_bytes;
+            } else {
+                let bytes: &mut [u8] = block.as_flattened_mut();
+                let pixels = bytes.as_chunks_mut::<4>().0;
+                seed = pixels[7];
+                for pixel in pixels.iter_mut() {
+                    blend_rgba_premul(pixel, src_premul, inverse);
+                }
+                out = pixels[7];
+                src64 = pack_two_pixels(seed);
+                out_bytes = pack_two_pixels(out).to_ne_bytes();
+            }
+        }
+        for pair in tail {
+            if u64::from_ne_bytes(*pair) == src64 {
+                *pair = out_bytes;
+            } else {
+                for pixel in pair.as_chunks_mut::<4>().0 {
+                    blend_rgba_premul(pixel, src_premul, inverse);
+                }
+            }
+        }
+        for pixel in rem.as_chunks_mut::<4>().0 {
+            blend_rgba_premul(pixel, src_premul, inverse);
+        }
+        return;
+    }
     for pixel in row.as_chunks_mut::<4>().0 {
-        let r = sr + u16::from(pixel[0]) * inverse;
-        let g = sg + u16::from(pixel[1]) * inverse;
-        let b = sb + u16::from(pixel[2]) * inverse;
-        let a = sa + u16::from(pixel[3]) * inverse;
-        pixel[0] = ((r + 1 + (r >> 8)) >> 8) as u8;
-        pixel[1] = ((g + 1 + (g >> 8)) >> 8) as u8;
-        pixel[2] = ((b + 1 + (b >> 8)) >> 8) as u8;
-        pixel[3] = ((a + 1 + (a >> 8)) >> 8) as u8;
+        blend_rgba_premul(pixel, src_premul, inverse);
     }
 }
 
@@ -4154,10 +4196,9 @@ fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -
     }
     let content_clip = (layout_box.overflow.clips() || layout_box.is_document())
         .then(|| translate_rect(overflow_clip_rect(layout_box), offset));
-    // when a clip rectangle lies completely inside bounds and no descendant carries a transform
-    // that could turn non-finite, children and text cannot expand bounds or clear finite
+    // when a clip rectangle lies completely inside bounds, children and text cannot expand bounds
     if let Some(clip) = content_clip
-        && !layout_box.has_stacking_descendant
+        && !layout_box.preserve_3d
         && clip.x >= bounds.x
         && clip.y >= bounds.y
         && clip.right() <= bounds.right()
@@ -4368,12 +4409,23 @@ fn fades_without_layer(layout_box: &LayoutBox) -> bool {
         && layout_box.shadows.is_empty()
         && layout_box.mix_blend_mode == BlendMode::Normal
         && !layout_box.has_blend_descendant
+        && layout_box.filters.backdrop.is_empty()
+        && !layout_box.has_backdrop_filter
         && usize::from(!layout_box.border.is_none())
             + usize::from(layout_box.background.alpha > 0)
             + layout_box.backgrounds.len()
             <= 1
         && !matches!(layout_box.tag.as_str(), "img" | "canvas" | "video" | "svg")
         && layout_box.overflow == Overflow::Visible
+}
+
+fn has_backdrop_descendant(layout_box: &LayoutBox) -> bool {
+    layout_box.has_backdrop_filter
+        && (layout_box.filters.backdrop.is_empty()
+            || layout_box
+                .children
+                .iter()
+                .any(|child| child.has_backdrop_filter))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8602,6 +8654,8 @@ fn paint_context(
             layout_box.svg.is_some()
                 && layout_box.children.is_empty()
                 && layout_box.filters.own.is_empty()
+                && layout_box.filters.backdrop.is_empty()
+                && !layout_box.has_backdrop_filter
                 && layout_box.mix_blend_mode == BlendMode::Normal
                 && !layout_box.has_blend_descendant
         }) {
@@ -8641,6 +8695,9 @@ fn paint_context(
             layer_scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
         }
         let mut layer = Canvas::transparent(bounds, layer_scale);
+        if skip.is_none() && !layout_box.filters.backdrop.is_empty() {
+            paint_transformed_backdrop(canvas, &mut layer, layout_box, images, rect, &full);
+        }
         paint_context_contents(
             &mut layer,
             layout_box,
@@ -8668,16 +8725,37 @@ fn paint_context(
         }
         return;
     }
-    if skip.is_none() {
-        paint_backdrop(
-            canvas,
-            layout_box,
-            visual_rect_for(layout_box, ancestor_offset),
-            clip,
-            opacity,
-        );
-    }
-    if !layout_box.filters.own.is_empty() {
+    let has_backdrop = !layout_box.filters.backdrop.is_empty();
+    let needs_own_filter = !layout_box.filters.own.is_empty();
+    let needs_blend = layout_box.mix_blend_mode != BlendMode::Normal;
+    let needs_isolation = layout_box.creates_stacking_context
+        && layout_box.has_blend_descendant
+        && !layout_box.is_document();
+    // filter effects 2 backdrop root triggers isolate descendant backdrop-filter readback
+    let needs_backdrop_isolation = !layout_box.is_document()
+        && has_backdrop_descendant(layout_box)
+        && (opacity < 1.0
+            || needs_own_filter
+            || has_backdrop
+            || needs_blend
+            || layout_box.clip_path.is_some()
+            || !layout_box.masks.is_empty());
+    let needs_group_layer = needs_blend
+        || needs_isolation
+        || needs_backdrop_isolation
+        || (opacity < 1.0 && !fades_without_layer(layout_box));
+    let rect = visual_rect_for(layout_box, ancestor_offset);
+    let backdrop_for_layer = if skip.is_none() && has_backdrop {
+        if needs_own_filter || needs_group_layer {
+            capture_backdrop_layer(canvas, layout_box, images, rect)
+        } else {
+            paint_backdrop(canvas, layout_box, images, rect, clip, opacity);
+            None
+        }
+    } else {
+        None
+    };
+    if needs_own_filter {
         paint_filtered(
             canvas,
             &layout_box.filters.own,
@@ -8685,6 +8763,13 @@ fn paint_context(
             opacity,
             layout_box.mix_blend_mode,
             |layer| {
+                if let Some(backdrop) = backdrop_for_layer {
+                    if let Some(shown) = DeviceBounds::of(layer, rect, None) {
+                        layer.composite(backdrop, shown, 1.0);
+                    } else {
+                        recycle_layer(backdrop.pixels);
+                    }
+                }
                 paint_context_contents(
                     layer,
                     layout_box,
@@ -8701,12 +8786,8 @@ fn paint_context(
         );
         return;
     }
-    let needs_blend = layout_box.mix_blend_mode != BlendMode::Normal;
-    let needs_isolation = layout_box.creates_stacking_context
-        && layout_box.has_blend_descendant
-        && !layout_box.is_document();
-    // group opacity, mix-blend-mode, and isolated stacking contexts paint into a layer first
-    if needs_blend || needs_isolation || (opacity < 1.0 && !fades_without_layer(layout_box)) {
+    // group opacity, mix-blend-mode, and isolated stacking/backdrop contexts paint into a layer first
+    if needs_group_layer {
         // the layer spans the whole subtree whatever the clip, so where its pixels land never
         // depends on how much of it a frame repaints
         let subtree = subtree_bounds(layout_box, ancestor_offset);
@@ -8714,9 +8795,19 @@ fn paint_context(
             DeviceBounds::of(canvas, subtree, None),
             DeviceBounds::of(canvas, subtree, clip),
         ) else {
+            if let Some(backdrop) = backdrop_for_layer {
+                recycle_layer(backdrop.pixels);
+            }
             return;
         };
         let mut layer = canvas.layer(whole);
+        if let Some(backdrop) = backdrop_for_layer {
+            if let Some(shown) = DeviceBounds::of(&layer, rect, None) {
+                layer.composite(backdrop, shown, 1.0);
+            } else {
+                recycle_layer(backdrop.pixels);
+            }
+        }
         paint_context_contents(
             &mut layer,
             layout_box,
@@ -8913,25 +9004,68 @@ fn paint_filtered(
 }
 
 // backdrop-filter redraws what the surface already holds behind the border box, filtered and
-// cut to the rounded box, before the box paints; chromium reads the backdrop past the edges
-// of the box as if mirrored there
-fn paint_backdrop(
-    canvas: &mut Canvas,
+// cut to the rounded box, clip-path, and masks before the box paints; chromium reads the
+// backdrop past the edges of the box as if mirrored there
+fn clip_backdrop_layer(
+    layer: &mut Canvas,
     layout_box: &LayoutBox,
+    images: &[ImageLayer],
     rect: Rect,
-    clip: Option<Rect>,
-    opacity: f32,
 ) {
+    let shape = layer.device_shape(Shape::from_rect(layer.snap_rect(rect), layout_box.radii));
+    let has_clip_or_mask = layout_box.clip_path.is_some() || !layout_box.masks.is_empty();
+    if let Some(region) = &layout_box.clip_path {
+        layer.push_clip_path(region, (rect.x, rect.y));
+    }
+    if !layout_box.masks.is_empty() {
+        layer.push_image_mask(layout_box, images, rect);
+    }
+    let row_bytes = layer.width as usize * 4;
+    let width = layer.width;
+    let height = layer.height;
+    for row in 0..height {
+        let row_start = row as usize * row_bytes;
+        for col in 0..width {
+            let center = (col as f32 + 0.5, row as f32 + 0.5);
+            let mut coverage = shape.coverage(center);
+            if has_clip_or_mask && coverage > 0.0 {
+                coverage *= layer.mask_at(col, row);
+            }
+            if coverage < 1.0 {
+                let start = row_start + col as usize * 4;
+                for value in &mut layer.pixels[start..start + 4] {
+                    *value = (f32::from(*value) * coverage).round() as u8;
+                }
+            }
+        }
+    }
+    if !layout_box.masks.is_empty() {
+        layer.pop_mask();
+    }
+    if layout_box.clip_path.is_some() {
+        layer.pop_mask();
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn capture_backdrop_layer(
+    canvas: &Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    rect: Rect,
+) -> Option<Canvas> {
     let filters = &layout_box.filters.backdrop;
     if filters.is_empty() {
-        return;
+        return None;
     }
-    let (Some(input), Some(shown)) = (
-        DeviceBounds::of(canvas, rect, None),
-        DeviceBounds::of(canvas, rect, clip),
-    ) else {
-        return;
-    };
+    if layout_box
+        .clip_path
+        .as_ref()
+        .is_some_and(|region| region.is_empty())
+    {
+        return None;
+    }
+    let input = DeviceBounds::of(canvas, rect, None)?;
     let mut layer = canvas.layer(input);
     let row_bytes = layer.width as usize * 4;
     let stride = canvas.width as usize * 4;
@@ -8942,20 +9076,109 @@ fn paint_backdrop(
     let size = (layer.width as usize, layer.height as usize);
     crate::filter::apply(filters, &mut layer.pixels, size, canvas.scale, true);
     let shape = canvas.device_shape(Shape::from_rect(canvas.snap_rect(rect), layout_box.radii));
-    for (row, line) in layer.pixels.chunks_exact_mut(row_bytes).enumerate() {
-        for (column, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+    let has_clip_or_mask = layout_box.clip_path.is_some() || !layout_box.masks.is_empty();
+    if let Some(region) = &layout_box.clip_path {
+        layer.push_clip_path(region, (rect.x, rect.y));
+    }
+    if !layout_box.masks.is_empty() {
+        layer.push_image_mask(layout_box, images, rect);
+    }
+    for row in 0..layer.height {
+        let row_start = row as usize * row_bytes;
+        for col in 0..layer.width {
             let center = (
-                (input.left as usize + column) as f32 + 0.5,
-                (input.top as usize + row) as f32 + 0.5,
+                (input.left + col) as f32 + 0.5,
+                (input.top + row) as f32 + 0.5,
             );
-            let coverage = shape.coverage(center);
+            let mut coverage = shape.coverage(center);
+            if has_clip_or_mask && coverage > 0.0 {
+                coverage *= layer.mask_at(col, row);
+            }
             if coverage < 1.0 {
-                for value in pixel {
+                let start = row_start + col as usize * 4;
+                for value in &mut layer.pixels[start..start + 4] {
                     *value = (f32::from(*value) * coverage).round() as u8;
                 }
             }
         }
     }
+    if !layout_box.masks.is_empty() {
+        layer.pop_mask();
+    }
+    if layout_box.clip_path.is_some() {
+        layer.pop_mask();
+    }
+    Some(layer)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_transformed_backdrop(
+    canvas: &Canvas,
+    layer: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    rect: Rect,
+    full: &crate::transform::Matrix,
+) {
+    let filters = &layout_box.filters.backdrop;
+    if filters.is_empty()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || canvas.width == 0
+        || canvas.height == 0
+        || layout_box
+            .clip_path
+            .as_ref()
+            .is_some_and(|region| region.is_empty())
+    {
+        return;
+    }
+    let mut backdrop = Canvas::transparent(rect, layer.scale);
+    let max_u = canvas.width.saturating_sub(1) as f32;
+    let max_v = canvas.height.saturating_sub(1) as f32;
+    let row_bytes = backdrop.width as usize * 4;
+    for py in 0..backdrop.height {
+        let local_y = (py as f32 + 0.5) / backdrop.scale + backdrop.shift.1;
+        let row_start = py as usize * row_bytes;
+        for px in 0..backdrop.width {
+            let local_x = (px as f32 + 0.5) / backdrop.scale + backdrop.shift.0;
+            let Some((cx, cy)) = full.map_point(local_x, local_y) else {
+                continue;
+            };
+            let u = ((cx - canvas.shift.0) * canvas.scale - 0.5).clamp(0.0, max_u);
+            let v = ((cy - canvas.shift.1) * canvas.scale - 0.5).clamp(0.0, max_v);
+            let sample = canvas.sample_premultiplied(u, v);
+            let start = row_start + px as usize * 4;
+            backdrop.pixels[start] = sample[0].round().clamp(0.0, 255.0) as u8;
+            backdrop.pixels[start + 1] = sample[1].round().clamp(0.0, 255.0) as u8;
+            backdrop.pixels[start + 2] = sample[2].round().clamp(0.0, 255.0) as u8;
+            backdrop.pixels[start + 3] = sample[3].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let size = (backdrop.width as usize, backdrop.height as usize);
+    crate::filter::apply(filters, &mut backdrop.pixels, size, backdrop.scale, true);
+    clip_backdrop_layer(&mut backdrop, layout_box, images, rect);
+    if let Some(shown) = DeviceBounds::of(layer, rect, None) {
+        layer.composite(backdrop, shown, 1.0);
+    } else {
+        recycle_layer(backdrop.pixels);
+    }
+}
+
+fn paint_backdrop(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    rect: Rect,
+    clip: Option<Rect>,
+    opacity: f32,
+) {
+    let Some(shown) = DeviceBounds::of(canvas, rect, clip) else {
+        return;
+    };
+    let Some(layer) = capture_backdrop_layer(canvas, layout_box, images, rect) else {
+        return;
+    };
     canvas.composite(layer, shown, opacity);
 }
 
@@ -13592,21 +13815,26 @@ mod tests {
 
     #[test]
     fn rounded_gradient_and_faded_surfaces_reach_the_pixels() {
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn render_card(document: &Document, css: &str) -> Canvas {
+            let stylesheet = Stylesheet::parse(css).expect("stylesheet should parse");
+            paint(&crate::layout::layout(
+                document,
+                &stylesheet,
+                Size {
+                    width: 40.0,
+                    height: 40.0,
+                },
+            ))
+        }
+
         let document = Document::parse_markup("<html><body><div id='card'></div></body></html>")
             .expect("document should parse");
-        let stylesheet = Stylesheet::parse(
-            "html, body { margin: 0 } #card { width: 40px; height: 40px; border-radius: 12px; background: #ff0000 }",
-        )
-        .expect("stylesheet should parse");
-        let layout = crate::layout::layout(
+
+        let canvas = render_card(
             &document,
-            &stylesheet,
-            Size {
-                width: 40.0,
-                height: 40.0,
-            },
+            "html, body { margin: 0 } #card { width: 40px; height: 40px; border-radius: 12px; background: #ff0000 }",
         );
-        let canvas = paint(&layout);
         let pixel = |x: usize, y: usize| {
             let index = (y * canvas.width() as usize + x) * 4;
             canvas.rgba_pixels()[index..index + 3].to_vec()
@@ -13618,18 +13846,10 @@ mod tests {
         );
         assert_ne!(pixel(0, 0), vec![255, 0, 0], "the corner should be rounded");
 
-        let faded = Stylesheet::parse(
-            "html, body { margin: 0 } #card { width: 40px; height: 40px; background: #ff0000; opacity: 0.5 }",
-        )
-        .expect("stylesheet should parse");
-        let canvas = paint(&crate::layout::layout(
+        let canvas = render_card(
             &document,
-            &faded,
-            Size {
-                width: 40.0,
-                height: 40.0,
-            },
-        ));
+            "html, body { margin: 0 } #card { width: 40px; height: 40px; background: #ff0000; opacity: 0.5 }",
+        );
         let index = (20 * canvas.width() as usize + 20) * 4;
         let blended = canvas.rgba_pixels()[index];
         assert!(
@@ -13637,18 +13857,10 @@ mod tests {
             "half opacity should blend towards the page background, got {blended}"
         );
 
-        let gradient = Stylesheet::parse(
-            "html, body { margin: 0 } #card { width: 40px; height: 40px; background: linear-gradient(90deg, #000000, #ffffff) }",
-        )
-        .expect("stylesheet should parse");
-        let canvas = paint(&crate::layout::layout(
+        let canvas = render_card(
             &document,
-            &gradient,
-            Size {
-                width: 40.0,
-                height: 40.0,
-            },
-        ));
+            "html, body { margin: 0 } #card { width: 40px; height: 40px; background: linear-gradient(90deg, #000000, #ffffff) }",
+        );
         let left = canvas.rgba_pixels()[(20 * canvas.width() as usize + 2) * 4];
         let right = canvas.rgba_pixels()[(20 * canvas.width() as usize + 37) * 4];
         assert!(

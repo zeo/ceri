@@ -603,6 +603,10 @@ pub struct Document {
     // after the stamp in `changes_lost` are unknown
     selector_changes: std::collections::VecDeque<(u64, NodeId, Box<[String]>)>,
     changes_lost: u64,
+    // latest write stamp that changed tree structure rather than attributes alone
+    structural_stamp: u64,
+    // style and link elements allocated in this document so stylesheet scans skip the full dom
+    sheet_candidates: Vec<NodeId>,
     // nodes that were created or lost their parent, so their owner can decide whether to free them
     orphans: Vec<NodeId>,
     // script elements that were prepared already, which inserting again never runs: every
@@ -771,6 +775,8 @@ impl Document {
             inline_style_version: 0,
             selector_changes: std::collections::VecDeque::new(),
             changes_lost: 0,
+            structural_stamp: 0,
+            sheet_candidates: Vec::new(),
             orphans: Vec::new(),
             started_scripts: std::collections::HashSet::default(),
             template_contents: HashMap::default(),
@@ -951,6 +957,10 @@ impl Document {
                 _ => {}
             }
         }
+        let is_sheet_candidate = matches!(
+            &kind,
+            NodeKind::Element(element) if matches!(element.name.as_str(), "style" | "link")
+        );
         let stamp = self.writing_stamp();
         let node = NodeData {
             kind,
@@ -972,6 +982,9 @@ impl Document {
             });
             NodeId::new(index, 0)
         };
+        if is_sheet_candidate {
+            self.sheet_candidates.push(id);
+        }
         if orphan {
             self.orphans.push(id);
         }
@@ -1123,6 +1136,7 @@ impl Document {
         self.version += 1;
         if !self.is_character_data(id) {
             self.selector_version = next_stamp();
+            self.structural_stamp = self.stamp;
         }
         Some((parent, index))
     }
@@ -1144,6 +1158,10 @@ impl Document {
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    pub(crate) fn structural_stamp(&self) -> u64 {
+        self.structural_stamp
     }
 
     pub(crate) fn selector_version(&self) -> u64 {
@@ -1280,6 +1298,7 @@ impl Document {
         self.version += 1;
         self.selector_version = next_stamp();
         self.mark_written(id)?;
+        self.structural_stamp = self.stamp;
         self.note_selector_change(id, Box::new(["*".to_string()]));
         match &mut self.data_mut(id)?.kind {
             NodeKind::Element(element) => Some(element),
@@ -2257,6 +2276,7 @@ impl Document {
         self.version += 1;
         if inserted.iter().any(|&node| !self.is_character_data(node)) {
             self.selector_version = next_stamp();
+            self.structural_stamp = self.stamp;
         }
         Ok(inserted)
     }
@@ -2809,12 +2829,12 @@ impl Document {
 
     pub(crate) fn stylesheet_elements(&self) -> Vec<(NodeId, StylesheetSource)> {
         let mut stylesheets = Vec::new();
-        for node in self.descendants(self.root) {
+        let mut push_node = |node: NodeId| {
             let Some(element) = self.element(node) else {
-                continue;
+                return;
             };
             if self.disabled_sheets.contains(&node) {
-                continue;
+                return;
             }
             if element.name == "style" {
                 let source = match self.cssom_rules(node) {
@@ -2830,6 +2850,46 @@ impl Document {
                 && let Some(href) = element.attr("href")
             {
                 stylesheets.push((node, StylesheetSource::External(href.to_string())));
+            }
+        };
+        if self.sheet_candidates.len() <= 64 {
+            let mut connected: Vec<NodeId> = Vec::with_capacity(self.sheet_candidates.len());
+            for &node in &self.sheet_candidates {
+                if self.is_connected(node) {
+                    connected.push(node);
+                }
+            }
+            if connected.len() > 1 {
+                let mut ordered: Vec<(Vec<usize>, NodeId)> = connected
+                    .into_iter()
+                    .map(|node| {
+                        let mut path = Vec::with_capacity(4);
+                        let mut current = node;
+                        while let Some(parent) = self.parent(current) {
+                            let pos = self
+                                .children(parent)
+                                .iter()
+                                .position(|&child| child == current)
+                                .unwrap_or(0);
+                            path.push(pos);
+                            current = parent;
+                        }
+                        path.reverse();
+                        (path, node)
+                    })
+                    .collect();
+                ordered.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, node) in ordered {
+                    push_node(node);
+                }
+            } else {
+                for node in connected {
+                    push_node(node);
+                }
+            }
+        } else {
+            for node in self.descendants(self.root) {
+                push_node(node);
             }
         }
         for text in self.adopted_sheets.get(&self.root).into_iter().flatten() {

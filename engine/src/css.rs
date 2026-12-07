@@ -854,6 +854,20 @@ pub(crate) enum Position {
     Fixed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Overlay {
+    #[default]
+    None,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TransitionBehavior {
+    #[default]
+    Normal,
+    AllowDiscrete,
+}
+
 impl Position {
     pub(crate) fn is_out_of_flow(self) -> bool {
         matches!(self, Self::Absolute | Self::Fixed)
@@ -1785,6 +1799,7 @@ struct Matching {
     container_sizes: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
     top_layer: Shared<Vec<NodeId>>,
     forced: Shared<BTreeMap<NodeId, BTreeSet<&'static str>>>,
+    user_interacted: Shared<BTreeSet<NodeId>>,
 }
 
 impl StyleState {
@@ -1891,16 +1906,17 @@ impl Matching {
             container_sizes: state.container_sizes.clone(),
             top_layer: state.top_layer.clone(),
             forced: state.forced.clone(),
+            user_interacted: state.user_interacted.clone(),
         }
     }
 }
 
 // a cascade compared by identity, held so its address is not taken by another
-pub(crate) struct CascadeIdentity(Rc<Cascade>, WritingMode, bool, bool);
+pub(crate) struct CascadeIdentity(Rc<Cascade>, WritingMode, bool, bool, Display);
 
 impl PartialEq for CascadeIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0) && self.1 == other.1 && self.2 == other.2
+        Rc::ptr_eq(&self.0, &other.0) && self.1 == other.1 && self.2 == other.2 && self.4 == other.4
     }
 }
 // a cascade and the inline style it was made with
@@ -2541,8 +2557,12 @@ impl InheritedText {
         use std::hash::{Hash, Hasher};
         let mut h = crate::hashing::Fast::default();
         self.family.hash(&mut h);
-        self.font_variations.hash(&mut h);
-        self.font_features.hash(&mut h);
+        if self.font_variations != crate::font::FontVariations::default() {
+            self.font_variations.hash(&mut h);
+        }
+        if self.font_features != crate::font::FontFeatures::default() {
+            self.font_features.hash(&mut h);
+        }
         let packed = (self.transform as u64)
             | ((self.visibility as u64) << 3)
             | ((self.cursor as u64) << 6)
@@ -2594,7 +2614,9 @@ impl InheritedText {
         if let Some(c) = self.accent_color {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
         }
-        self.svg.fast_hash(&mut h);
+        if self.svg != crate::svg::Presentation::default() {
+            self.svg.fast_hash(&mut h);
+        }
         h.finish()
     }
 }
@@ -3001,6 +3023,8 @@ pub(crate) struct StyleState {
     // the user action pseudo-classes devtools holds on for an element, whatever the pointer
     // and focus do
     pub(crate) forced: Shared<BTreeMap<NodeId, BTreeSet<&'static str>>>,
+    // form controls the user has interacted with, for :user-valid and :user-invalid
+    pub(crate) user_interacted: Shared<BTreeSet<NodeId>>,
 }
 
 // the pseudo-classes devtools can hold on, by their names
@@ -3070,6 +3094,7 @@ impl StyleState {
             && self.container_sizes == other.container_sizes
             && self.top_layer == other.top_layer
             && self.forced == other.forced
+            && self.user_interacted == other.user_interacted
     }
 
     pub(crate) fn eq_ignoring_scroll(&self, other: &Self) -> bool {
@@ -3100,6 +3125,7 @@ impl StyleState {
             && self.container_sizes == other.container_sizes
             && self.top_layer == other.top_layer
             && self.forced == other.forced
+            && self.user_interacted == other.user_interacted
     }
 
     // matches everything a layout reads besides clock, custom properties and root
@@ -3129,6 +3155,7 @@ impl StyleState {
             && self.container_sizes == other.container_sizes
             && self.top_layer == other.top_layer
             && self.forced == other.forced
+            && self.user_interacted == other.user_interacted
     }
 }
 
@@ -5174,6 +5201,7 @@ pub(crate) struct Style {
     pub border_radius: CornerLengths,
     pub opacity: f32,
     pub(crate) mix_blend_mode: BlendMode,
+    pub(crate) overlay: Overlay,
     pub(crate) isolate: bool,
     pub(crate) backgrounds: Option<LayerList>,
     pub(crate) masks: Option<LayerList>,
@@ -5423,6 +5451,7 @@ impl Style {
             border_radius: SQUARE_CORNERS,
             opacity: 1.0,
             mix_blend_mode: BlendMode::Normal,
+            overlay: Overlay::None,
             isolate: false,
             backgrounds: None,
             masks: None,
@@ -5499,15 +5528,17 @@ pub struct Stylesheet {
     has_subgrid: bool,
     has_registered_properties: bool,
     has_scroll_timelines: bool,
+    has_starting_style: bool,
+    starting_index: Option<RuleIndex>,
+    starting_transitions: RefCell<StartingTransitionStore>,
     registered_properties: BTreeMap<String, PropertyRegistration>,
     // a number no differently parsed sheet has
     identity: u64,
     // the compounds that carry :hover, or none where one sits inside another pseudo-class
     // and what it restyles is not worked out
     hovers: Option<Vec<HoverUse>>,
-    // the compounds :has() is attached to, or none where one could be any element or sits
-    // beside what it looks at, so a write is checked against the elements above it
-    has_anchors: Option<Vec<HoverUse>>,
+    // per-:has() anchor invalidation specs for ancestor and sibling pruning
+    has_anchors: Option<Vec<HasAnchor>>,
     // each media query list the rules are under, once, so a kept cascade can stand while
     // none of their answers changes, whatever size the viewport takes
     media: Vec<Rc<crate::media::MediaQueryList>>,
@@ -5644,36 +5675,243 @@ fn media_lists(rules: &[Rule]) -> Vec<Rc<crate::media::MediaQueryList>> {
     lists
 }
 
-fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HoverUse>> {
-    let mut anchors = Vec::new();
-    for selector in all_rule_selectors(rules, scope_chains) {
-        for part in &selector.parts {
-            let compound = &part.compound;
-            for class in &compound.pseudo_classes {
-                match class {
-                    PseudoClass::Has(relatives) => {
-                        let beside = relatives.iter().any(|relative| {
-                            matches!(
-                                relative.combinator,
-                                Combinator::NextSibling | Combinator::SubsequentSibling
-                            )
-                        });
-                        let named = compound.tag.is_some()
-                            || compound.id.is_some()
-                            || !compound.classes.is_empty();
-                        if beside || !named {
-                            return None;
-                        }
-                        anchors.push(HoverUse {
-                            tag: compound.tag.clone(),
-                            id: compound.id.clone(),
-                            classes: compound.classes.clone(),
-                            subject: true,
-                        });
-                    }
-                    class if class.inner().into_iter().any(Selector::mentions_has) => return None,
-                    _ => {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HasRelation {
+    Child,
+    Descendant,
+    NextSibling,
+    SubsequentSibling,
+    NextSiblingDescendant,
+    SubsequentSiblingDescendant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HasEffect {
+    SelfSubtree,
+    NextSibling,
+    FollowingSiblings,
+    ParentSubtree,
+}
+
+#[derive(Clone, Debug)]
+struct HasAnchor {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    relation: HasRelation,
+    effect: HasEffect,
+    keys: std::collections::BTreeSet<String>,
+}
+
+impl HasAnchor {
+    fn matches_element(&self, element: &Element) -> bool {
+        self.tag.as_deref().is_none_or(|tag| tag == element.name)
+            && self
+                .id
+                .as_deref()
+                .is_none_or(|id| element.id_attr() == Some(id))
+            && self
+                .classes
+                .iter()
+                .all(|class| element.has_class_token_plain(class))
+    }
+
+    fn keys_overlap(&self, changed: &[String]) -> bool {
+        self.keys.contains("*")
+            || changed
+                .iter()
+                .any(|key| key == "*" || self.keys.contains(key))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct StartingTransitionStore {
+    document: u64,
+    last_sync: Option<(u64, u64, u64, Box<StyleState>)>,
+    rendered: HashMap<NodeId, bool>,
+    active: HashMap<NodeId, BTreeMap<AnimatableProperty, TransitionState>>,
+}
+
+fn relative_has_relation(relative: &RelativeSelector) -> HasRelation {
+    let descends_after = relative.selector.parts.iter().skip(1).any(|part| {
+        matches!(
+            part.combinator,
+            Some(Combinator::Child | Combinator::Descendant)
+        )
+    });
+    let sibling_after = relative.selector.parts.iter().skip(1).any(|part| {
+        matches!(
+            part.combinator,
+            Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+        )
+    });
+    match relative.combinator {
+        Combinator::Child if !descends_after => HasRelation::Child,
+        Combinator::Child | Combinator::Descendant => HasRelation::Descendant,
+        Combinator::NextSibling if descends_after && sibling_after => {
+            HasRelation::SubsequentSiblingDescendant
+        }
+        Combinator::NextSibling if descends_after => HasRelation::NextSiblingDescendant,
+        Combinator::NextSibling if sibling_after => HasRelation::SubsequentSibling,
+        Combinator::NextSibling => HasRelation::NextSibling,
+        Combinator::SubsequentSibling if descends_after => HasRelation::SubsequentSiblingDescendant,
+        Combinator::SubsequentSibling => HasRelation::SubsequentSibling,
+    }
+}
+
+fn collect_relative_keys(
+    relative: &RelativeSelector,
+    keys: &mut std::collections::BTreeSet<String>,
+) {
+    for part in &relative.selector.parts {
+        compound_keys(&part.compound, keys);
+    }
+    // tag-only relative selectors depend on structural mutations, not arbitrary attributes
+}
+
+fn effect_after_part(parts: &[SelectorPart], index: usize, parent_wide: bool) -> HasEffect {
+    if parent_wide {
+        return HasEffect::ParentSubtree;
+    }
+    let Some(next) = parts.get(index + 1) else {
+        return HasEffect::SelfSubtree;
+    };
+    match next.combinator {
+        Some(Combinator::NextSibling) => {
+            let later_sibling = parts[index + 2..].iter().any(|part| {
+                matches!(
+                    part.combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                )
+            });
+            if later_sibling {
+                HasEffect::FollowingSiblings
+            } else {
+                HasEffect::NextSibling
+            }
+        }
+        Some(Combinator::SubsequentSibling) => HasEffect::FollowingSiblings,
+        _ => HasEffect::SelfSubtree,
+    }
+}
+
+fn collect_compound_has_anchors(
+    compound: &CompoundSelector,
+    effect: HasEffect,
+    anchors: &mut Vec<HasAnchor>,
+) {
+    for class in &compound.pseudo_classes {
+        match class {
+            PseudoClass::Has(relatives) => {
+                for relative in relatives {
+                    let mut keys = std::collections::BTreeSet::new();
+                    collect_relative_keys(relative, &mut keys);
+                    anchors.push(HasAnchor {
+                        tag: compound.tag.clone(),
+                        id: compound.id.clone(),
+                        classes: compound.classes.clone(),
+                        relation: relative_has_relation(relative),
+                        effect,
+                        keys,
+                    });
                 }
+            }
+            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                for inner in list {
+                    collect_selector_has_anchors(inner, effect, true, Some(compound), anchors);
+                }
+            }
+            PseudoClass::NthChild(_, list) | PseudoClass::NthLastChild(_, list) => {
+                for inner in list {
+                    collect_selector_has_anchors(
+                        inner,
+                        HasEffect::ParentSubtree,
+                        true,
+                        None,
+                        anchors,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_selector_has_anchors(
+    selector: &Selector,
+    outer_effect: HasEffect,
+    inside_functional: bool,
+    outer_compound: Option<&CompoundSelector>,
+    anchors: &mut Vec<HasAnchor>,
+) {
+    let last_idx = selector.parts.len().saturating_sub(1);
+    for (index, part) in selector.parts.iter().enumerate() {
+        let effect = if inside_functional && index == last_idx {
+            outer_effect
+        } else {
+            let own = effect_after_part(
+                &selector.parts,
+                index,
+                outer_effect == HasEffect::ParentSubtree,
+            );
+            match (own, outer_effect) {
+                (HasEffect::ParentSubtree, _) | (_, HasEffect::ParentSubtree) => {
+                    HasEffect::ParentSubtree
+                }
+                (HasEffect::FollowingSiblings, _) => HasEffect::FollowingSiblings,
+                (HasEffect::NextSibling, _) => HasEffect::NextSibling,
+                (HasEffect::SelfSubtree, _) => HasEffect::SelfSubtree,
+            }
+        };
+        if inside_functional
+            && index == last_idx
+            && let Some(outer) = outer_compound
+        {
+            let mut merged = part.compound.clone();
+            if merged.tag.is_none() {
+                merged.tag.clone_from(&outer.tag);
+            }
+            if merged.id.is_none() {
+                merged.id.clone_from(&outer.id);
+            }
+            for class in &outer.classes {
+                if !merged.classes.contains(class) {
+                    merged.classes.push(class.clone());
+                }
+            }
+            collect_compound_has_anchors(&merged, effect, anchors);
+        } else {
+            collect_compound_has_anchors(&part.compound, effect, anchors);
+        }
+    }
+}
+
+fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HasAnchor>> {
+    let mut anchors = Vec::new();
+    for rule in rules {
+        for selector in &rule.selectors {
+            collect_selector_has_anchors(
+                selector,
+                HasEffect::SelfSubtree,
+                false,
+                None,
+                &mut anchors,
+            );
+        }
+        for scope in rule_scope_slice(rule, scope_chains) {
+            for selector in scope
+                .start
+                .iter()
+                .flatten()
+                .chain(scope.end.iter().flatten())
+            {
+                collect_selector_has_anchors(
+                    selector,
+                    HasEffect::ParentSubtree,
+                    false,
+                    None,
+                    &mut anchors,
+                );
             }
         }
     }
@@ -5759,13 +5997,14 @@ fn motion_rules(rules: &[Rule]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, rule)| {
-            rule_declares_transition(rule)
-                || rule.declarations.iter().any(|declaration| {
-                    matches!(
-                        declaration.property.as_str(),
-                        "animation" | "animation-name"
-                    )
-                })
+            !rule.starting_style
+                && (rule_declares_transition(rule)
+                    || rule.declarations.iter().any(|declaration| {
+                        matches!(
+                            declaration.property.as_str(),
+                            "animation" | "animation-name"
+                        )
+                    }))
         })
         .map(|(index, _)| index)
         .collect()
@@ -5776,9 +6015,11 @@ fn custom_property_rules(rules: &[Rule]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, rule)| {
-            rule.declarations
-                .iter()
-                .any(|declaration| declaration.property.starts_with("--"))
+            !rule.starting_style
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|declaration| declaration.property.starts_with("--"))
         })
         .map(|(index, _)| index)
         .collect()
@@ -5789,9 +6030,11 @@ fn generated_content_rules(rules: &[Rule]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, rule)| {
-            rule.declarations
-                .iter()
-                .any(|declaration| declaration.property == "content")
+            !rule.starting_style
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|declaration| declaration.property == "content")
                 && rule.selectors.iter().any(|selector| {
                     selector
                         .parts
@@ -6107,8 +6350,23 @@ struct RuleIndex {
 
 impl RuleIndex {
     fn build(rules: &[Rule]) -> Self {
-        let positions: Vec<usize> = (0..rules.len()).collect();
+        let positions: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !rule.starting_style)
+            .map(|(index, _)| index)
+            .collect();
         Self::build_subset(rules, &positions)
+    }
+
+    fn build_starting(rules: &[Rule]) -> Option<Self> {
+        let positions: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.starting_style)
+            .map(|(index, _)| index)
+            .collect();
+        (!positions.is_empty()).then(|| Self::build_subset(rules, &positions))
     }
 
     fn build_subset(rules: &[Rule], positions: &[usize]) -> Self {
@@ -7003,7 +7261,31 @@ impl AnimatableProperty {
     pub(crate) const Scale: Self = Self(70);
     pub(crate) const Perspective: Self = Self(71);
     pub(crate) const ClipPath: Self = Self(72);
+    pub(crate) const Visibility: Self = Self(73);
+    pub(crate) const AllDiscrete: Self = Self(74);
+    pub(crate) const Display: Self = Self(75);
+    pub(crate) const Overlay: Self = Self(76);
+    pub(crate) const ContentVisibility: Self = Self(77);
+    pub(crate) const Position: Self = Self(78);
+    pub(crate) const FlexDirection: Self = Self(79);
+    pub(crate) const JustifyContent: Self = Self(80);
+    pub(crate) const AlignItems: Self = Self(81);
+    pub(crate) const AlignSelf: Self = Self(82);
+    pub(crate) const TextAlign: Self = Self(83);
+    pub(crate) const Overflow: Self = Self(84);
+    pub(crate) const PointerEvents: Self = Self(85);
+    pub(crate) const UserSelect: Self = Self(86);
+    pub(crate) const Float: Self = Self(87);
+    pub(crate) const Clear: Self = Self(88);
+    pub(crate) const BoxSizing: Self = Self(89);
+    pub(crate) const WhiteSpace: Self = Self(90);
+    pub(crate) const Cursor: Self = Self(91);
+    pub(crate) const MixBlendMode: Self = Self(92);
+    pub(crate) const Isolation: Self = Self(93);
+    pub(crate) const ObjectFit: Self = Self(94);
 
+    const DISCRETE_FIRST: u16 = 75;
+    const DISCRETE_LAST: u16 = 94;
     const CUSTOM_BASE: u16 = 256;
     const FIRST: Self = Self(0);
     const LAST: Self = Self(u16::MAX);
@@ -7014,9 +7296,14 @@ impl AnimatableProperty {
     pub(crate) const fn is_custom(self) -> bool {
         self.0 >= Self::CUSTOM_BASE
     }
+
+    #[inline]
+    pub(crate) const fn is_discrete(self) -> bool {
+        self.0 >= Self::DISCRETE_FIRST && self.0 <= Self::DISCRETE_LAST
+    }
 }
 
-const ANIMATABLE_NAMES: [&str; 73] = [
+const ANIMATABLE_NAMES: [&str; 95] = [
     "all",
     "background",
     "border",
@@ -7090,6 +7377,28 @@ const ANIMATABLE_NAMES: [&str; 73] = [
     "scale",
     "perspective",
     "clip-path",
+    "visibility",
+    "all",
+    "display",
+    "overlay",
+    "content-visibility",
+    "position",
+    "flex-direction",
+    "justify-content",
+    "align-items",
+    "align-self",
+    "text-align",
+    "overflow",
+    "pointer-events",
+    "user-select",
+    "float",
+    "clear",
+    "box-sizing",
+    "white-space",
+    "cursor",
+    "mix-blend-mode",
+    "isolation",
+    "object-fit",
 ];
 
 const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
@@ -7111,7 +7420,7 @@ const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
     (AnimatableProperty::Outline, "outline"),
 ];
 
-const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 57] = [
+const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 58] = [
     (AnimatableProperty::Color, "color"),
     (AnimatableProperty::BackgroundColor, "background-color"),
     (AnimatableProperty::BackgroundImage, "background-image"),
@@ -7184,14 +7493,53 @@ const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 57] = [
     (AnimatableProperty::Scale, "scale"),
     (AnimatableProperty::Perspective, "perspective"),
     (AnimatableProperty::ClipPath, "clip-path"),
+    (AnimatableProperty::Visibility, "visibility"),
 ];
 
-const CONCRETE_ANIMATABLE: [AnimatableProperty; 57] = {
-    let mut out = [AnimatableProperty::Color; 57];
+const DISCRETE_LONGHANDS: [(AnimatableProperty, &str); 20] = [
+    (AnimatableProperty::Display, "display"),
+    (AnimatableProperty::Overlay, "overlay"),
+    (AnimatableProperty::ContentVisibility, "content-visibility"),
+    (AnimatableProperty::Position, "position"),
+    (AnimatableProperty::FlexDirection, "flex-direction"),
+    (AnimatableProperty::JustifyContent, "justify-content"),
+    (AnimatableProperty::AlignItems, "align-items"),
+    (AnimatableProperty::AlignSelf, "align-self"),
+    (AnimatableProperty::TextAlign, "text-align"),
+    (AnimatableProperty::Overflow, "overflow"),
+    (AnimatableProperty::PointerEvents, "pointer-events"),
+    (AnimatableProperty::UserSelect, "user-select"),
+    (AnimatableProperty::Float, "float"),
+    (AnimatableProperty::Clear, "clear"),
+    (AnimatableProperty::BoxSizing, "box-sizing"),
+    (AnimatableProperty::WhiteSpace, "white-space"),
+    (AnimatableProperty::Cursor, "cursor"),
+    (AnimatableProperty::MixBlendMode, "mix-blend-mode"),
+    (AnimatableProperty::Isolation, "isolation"),
+    (AnimatableProperty::ObjectFit, "object-fit"),
+];
+
+const CONCRETE_ANIMATABLE: [AnimatableProperty; 58] = {
+    let mut out = [AnimatableProperty::Color; 58];
     let mut i = 0;
-    while i < 57 {
+    while i < 58 {
         out[i] = ANIMATABLE_LONGHANDS[i].0;
         i += 1;
+    }
+    out
+};
+
+const CONCRETE_ALL_DISCRETE: [AnimatableProperty; 78] = {
+    let mut out = [AnimatableProperty::Color; 78];
+    let mut i = 0;
+    while i < 58 {
+        out[i] = ANIMATABLE_LONGHANDS[i].0;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 20 {
+        out[58 + j] = DISCRETE_LONGHANDS[j].0;
+        j += 1;
     }
     out
 };
@@ -7258,6 +7606,7 @@ impl AnimatableProperty {
         }
         ANIMATABLE_LONGHANDS
             .iter()
+            .chain(DISCRETE_LONGHANDS.iter())
             .chain(ANIMATABLE_SHORTHANDS.iter())
             .find(|(_, candidate)| *candidate == name)
             .map(|(property, _)| *property)
@@ -7267,6 +7616,7 @@ impl AnimatableProperty {
     pub(crate) fn expand(self) -> impl Iterator<Item = Self> {
         let slice: &'static [Self] = match self {
             Self::All => &CONCRETE_ANIMATABLE,
+            Self::AllDiscrete => &CONCRETE_ALL_DISCRETE,
             Self::Background => &[
                 Self::BackgroundColor,
                 Self::BackgroundImage,
@@ -7572,6 +7922,9 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
     let mut slotted = Vec::new();
     let mut part = Vec::new();
     for (rule_index, rule) in rules.iter().enumerate() {
+        if rule.starting_style {
+            continue;
+        }
         for (selector_index, selector) in rule.selectors.iter().enumerate() {
             let Some(subject) = selector.parts.last().map(|item| &item.compound) else {
                 continue;
@@ -7591,10 +7944,10 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 }
 
 impl Stylesheet {
-    pub fn parse(source: &str) -> Result<Self, String> {
-        let (source, shifts) = strip_comments(source);
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn from_parsed(parsed: ParsedSheet) -> Self {
         let ParsedSheet {
-            mut rules,
+            rules,
             keyframes,
             font_faces,
             scope_chains,
@@ -7602,9 +7955,10 @@ impl Stylesheet {
             page_rules,
             counter_styles,
             registered_properties,
-        } = parse_stylesheet(&source, None)?;
-        unshift_rules(&mut rules, &shifts);
+        } = parsed;
         let index = RuleIndex::build(&rules);
+        let starting_index = RuleIndex::build_starting(&rules);
+        let has_starting_style = starting_index.is_some();
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
         let motion_rules = motion_rules(&rules);
         let motion_index = RuleIndex::build_subset(&rules, &motion_rules);
@@ -7626,12 +7980,16 @@ impl Stylesheet {
         let content_rules = generated_content_rules(&rules);
         let has_generated_content = !content_rules.is_empty();
         let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
-        let has_transitions = rules.iter().any(rule_declares_transition);
+        let has_transitions = rules
+            .iter()
+            .any(|rule| !rule.starting_style && rule_declares_transition(rule));
         let has_animations = !keyframes.is_empty()
             && rules.iter().any(|rule| {
-                rule.declarations.iter().any(|declaration| {
-                    declaration.property == "animation" || declaration.property == "animation-name"
-                })
+                !rule.starting_style
+                    && rule.declarations.iter().any(|declaration| {
+                        declaration.property == "animation"
+                            || declaration.property == "animation-name"
+                    })
             });
         let has_container_queries = rules.iter().any(|rule| {
             rule.conditions
@@ -7647,9 +8005,11 @@ impl Stylesheet {
             .iter()
             .enumerate()
             .filter(|(_, rule)| {
-                rule.declarations.iter().any(|declaration| {
-                    declaration.property == "writing-mode" || declaration.property == "direction"
-                })
+                !rule.starting_style
+                    && rule.declarations.iter().any(|declaration| {
+                        declaration.property == "writing-mode"
+                            || declaration.property == "direction"
+                    })
             })
             .map(|(index, _)| index)
             .collect();
@@ -7672,7 +8032,7 @@ impl Stylesheet {
         let has_registered_properties = !registered_properties.is_empty();
         let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
-        Ok(Self {
+        Self {
             identity: next_identity(),
             hovers: hover_uses(&rules, &scope_chains),
             has_anchors: has_anchors(&rules, &scope_chains),
@@ -7703,6 +8063,9 @@ impl Stylesheet {
             has_subgrid,
             has_registered_properties,
             has_scroll_timelines,
+            has_starting_style,
+            starting_index,
+            starting_transitions: RefCell::default(),
             registered_properties,
             shadow_sheets: RefCell::default(),
             styled_pseudo_elements: styled_pseudo,
@@ -7711,135 +8074,23 @@ impl Stylesheet {
             position_tries,
             page_rules,
             counter_styles,
-        })
+        }
+    }
+
+    pub fn parse(source: &str) -> Result<Self, String> {
+        let (source, shifts) = strip_comments(source);
+        let mut parsed = parse_stylesheet(&source, None)?;
+        unshift_rules(&mut parsed.rules, &shifts);
+        Ok(Self::from_parsed(parsed))
     }
 
     // page rendering follows CSS error handling: an unsupported rule is dropped, the rest applies
     pub fn parse_recovering(source: &str) -> (Self, Vec<String>) {
         let (source, shifts) = strip_comments(source);
         let mut dropped = Vec::new();
-        let ParsedSheet {
-            mut rules,
-            keyframes,
-            font_faces,
-            scope_chains,
-            position_tries,
-            page_rules,
-            counter_styles,
-            registered_properties,
-        } = parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
-        unshift_rules(&mut rules, &shifts);
-        let index = RuleIndex::build(&rules);
-        let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
-        let motion_rules = motion_rules(&rules);
-        let motion_index = RuleIndex::build_subset(&rules, &motion_rules);
-        let custom_rules = custom_property_rules(&rules);
-        let has_custom_properties = !custom_rules.is_empty();
-        let custom_props_read_unversioned = custom_rules.iter().any(|&index| {
-            let rule = &rules[index];
-            rule.selectors.iter().any(Selector::reads_unversioned)
-                || rule_scope_slice(rule, &scope_chains).iter().any(|scope| {
-                    scope
-                        .start
-                        .iter()
-                        .flatten()
-                        .chain(scope.end.iter().flatten())
-                        .any(Selector::reads_unversioned)
-                })
-        });
-        let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
-        let content_rules = generated_content_rules(&rules);
-        let has_generated_content = !content_rules.is_empty();
-        let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
-        let has_transitions = rules.iter().any(rule_declares_transition);
-        let has_animations = !keyframes.is_empty()
-            && rules.iter().any(|rule| {
-                rule.declarations.iter().any(|declaration| {
-                    declaration.property == "animation" || declaration.property == "animation-name"
-                })
-            });
-        let has_container_queries = rules.iter().any(|rule| {
-            rule.conditions
-                .iter()
-                .any(|condition| matches!(condition, RuleCondition::Container(_)))
-        });
-        let has_auto_content_visibility = rules.iter().any(|rule| {
-            rule.declarations
-                .iter()
-                .any(|declaration| declaration.property == "content-visibility")
-        });
-        let writing_rules: Vec<usize> = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| {
-                rule.declarations.iter().any(|declaration| {
-                    declaration.property == "writing-mode" || declaration.property == "direction"
-                })
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let writing_mode_index = RuleIndex::build_subset(&rules, &writing_rules);
-        let has_logical_properties = rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                let p = declaration.property.as_str();
-                logical_corner_index(p, WritingMode::HorizontalTb, false).is_some()
-                    || map_logical_single(p, WritingMode::HorizontalTb, false).is_some()
-                    || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
-            })
-        });
-        let has_bidi_properties = rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                matches!(declaration.property.as_str(), "direction" | "unicode-bidi")
-            })
-        });
-        let has_css_counters = rules_use_css_counters(&rules);
-        let has_subgrid = rules_use_subgrid(&rules);
-        let has_registered_properties = !registered_properties.is_empty();
-        let has_scroll_timelines = rules_use_scroll_timelines(&rules);
-        let styled_pseudo = styled_pseudo_elements(&rules);
-        (
-            Self {
-                identity: next_identity(),
-                hovers: hover_uses(&rules, &scope_chains),
-                has_anchors: has_anchors(&rules, &scope_chains),
-                media: media_lists(&rules),
-                reads_unversioned: reads_unversioned(&rules, &scope_chains),
-                custom_props_read_unversioned,
-                reach: selector_reach(&rules, &scope_chains),
-                sibling_keys: sibling_keys(&rules, &scope_chains),
-                cascades: RefCell::default(),
-                rules,
-                keyframes,
-                index,
-                motion_index,
-                custom_prop_index,
-                generated_content_index,
-                writing_mode_index,
-                slotted_selectors,
-                part_selectors,
-                has_custom_properties,
-                has_transitions,
-                has_animations,
-                has_container_queries,
-                has_auto_content_visibility,
-                has_logical_properties,
-                has_bidi_properties,
-                has_generated_content,
-                has_css_counters,
-                has_subgrid,
-                has_registered_properties,
-                has_scroll_timelines,
-                registered_properties,
-                shadow_sheets: RefCell::default(),
-                styled_pseudo_elements: styled_pseudo,
-                font_faces,
-                scope_chains,
-                position_tries,
-                page_rules,
-                counter_styles,
-            },
-            dropped,
-        )
+        let mut parsed = parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
+        unshift_rules(&mut parsed.rules, &shifts);
+        (Self::from_parsed(parsed), dropped)
     }
 
     pub fn register_property(
@@ -7889,7 +8140,13 @@ impl Stylesheet {
             return true;
         }
         let custom_props = inherited_custom_properties(state, document, node);
-        let identity = CascadeIdentity(cascaded, WritingMode::HorizontalTb, false, false);
+        let identity = CascadeIdentity(
+            cascaded,
+            WritingMode::HorizontalTb,
+            false,
+            false,
+            Display::Inline,
+        );
         let Some(animation) = identity.animation(custom_props) else {
             return true;
         };
@@ -8988,6 +9245,57 @@ impl Stylesheet {
         let mut out: Option<BTreeMap<String, String>> = None;
         let empty = BTreeMap::new();
         let custom_props = inherited_custom_properties(state, document, node).unwrap_or(&empty);
+        if self.has_starting_style {
+            let entries: Vec<(AnimatableProperty, TransitionState)> = {
+                let store = self.starting_transitions.borrow();
+                if store.document == document.identity() {
+                    store
+                        .active
+                        .get(&node)
+                        .map(|map| {
+                            map.iter()
+                                .filter(|(p, _)| p.is_custom())
+                                .map(|(&p, t)| (p, t.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            for (property, active) in entries {
+                if let Some(explicit) = state.transitions.get(&(node, property))
+                    && explicit.started >= active.started
+                {
+                    continue;
+                }
+                let name = property.name();
+                let elapsed = state.clock.saturating_sub(active.started);
+                let val = if elapsed < active.delay {
+                    active.from.clone()
+                } else {
+                    let progress = if active.duration == 0 {
+                        1.0
+                    } else {
+                        ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
+                    };
+                    if progress >= 1.0 {
+                        continue;
+                    }
+                    let syntax = self
+                        .registered_property(document, name)
+                        .map(|reg| &reg.syntax);
+                    crate::interpolate::interpolate_custom_property(
+                        syntax,
+                        &active.from,
+                        &active.to,
+                        active.timing.apply(progress),
+                    )
+                };
+                out.get_or_insert_with(BTreeMap::new)
+                    .insert(name.to_string(), val);
+            }
+        }
         if !state.transitions.is_empty() {
             let range =
                 (node, AnimatableProperty::CUSTOM_FIRST)..=(node, AnimatableProperty::CUSTOM_LAST);
@@ -9030,7 +9338,13 @@ impl Stylesheet {
                         && parse_animation_timeline(&tl.2)
                             .is_some_and(|parsed| !matches!(parsed, AnimationTimeline::Auto))
                 });
-                let identity = CascadeIdentity(cascaded, WritingMode::HorizontalTb, false, false);
+                let identity = CascadeIdentity(
+                    cascaded,
+                    WritingMode::HorizontalTb,
+                    false,
+                    false,
+                    Display::Block,
+                );
                 if let Some(animation) = identity.animation(Some(custom_props)) {
                     let base = BTreeMap::new();
                     if let Some(raw_progress) = scroll_timeline_progress_for(node) {
@@ -9777,6 +10091,7 @@ impl Stylesheet {
                 !sized_media
                     && !context.state.script_animations.contains_key(&node)
                     && !has_node_transition(context.state, node)
+                    && !self.has_starting_transition(context.document, node)
             });
         let cascade_key = eligible.then(|| {
             let key = CascadeStyleKey {
@@ -10102,6 +10417,7 @@ impl Stylesheet {
         if !state.reduced_motion
             && (self.has_registered_properties || document.has_registered_properties())
             && (!state.transitions.is_empty()
+                || self.has_starting_style
                 || self.has_animations
                 || !state.script_animations.is_empty()
                 || has_active_scroll_timelines())
@@ -10114,6 +10430,19 @@ impl Stylesheet {
             );
         }
         // a running transition replaces the declared value while it is in flight
+        if let Some(node) = own
+            && self.has_starting_style
+            && !state.reduced_motion
+        {
+            self.apply_starting_transitions(
+                document,
+                node,
+                state,
+                &mut style,
+                &mut custom_overrides,
+                shareable,
+            );
+        }
         if let Some(node) = own
             && !state.transitions.is_empty()
             && !state.reduced_motion
@@ -10536,7 +10865,431 @@ impl Stylesheet {
                     || map_logical_single(p, mode, rtl).is_some()
                     || map_logical_pair(p, mode, rtl).is_some()
             });
-        CascadeIdentity(cascade, mode, rtl, has_logical)
+        let default_disp = context
+            .document
+            .element(context.node)
+            .map_or(Display::Inline, |el| default_display(&el.name));
+        CascadeIdentity(cascade, mode, rtl, has_logical, default_disp)
+    }
+
+    #[inline]
+    pub(crate) fn has_starting_style(&self) -> bool {
+        self.has_starting_style
+    }
+
+    pub(crate) fn has_starting_transition(&self, document: &Document, node: NodeId) -> bool {
+        if !self.has_starting_style {
+            return false;
+        }
+        let store = self.starting_transitions.borrow();
+        store.document == document.identity()
+            && store.active.get(&node).is_some_and(|map| !map.is_empty())
+    }
+
+    // collects nodes whose discrete overlay transition keeps them in the top layer while exiting
+    pub(crate) fn active_overlay_transitions(state: &StyleState) -> Vec<NodeId> {
+        if state.transitions.is_empty() || state.reduced_motion {
+            return Vec::new();
+        }
+        let mut extra = Vec::new();
+        for (&(node, property), active) in &state.transitions {
+            if property != AnimatableProperty::Overlay || state.top_layer.contains(&node) {
+                continue;
+            }
+            let elapsed = state.clock.saturating_sub(active.started);
+            let value = if elapsed < active.delay {
+                active.from.as_str()
+            } else if active.duration == 0 {
+                continue;
+            } else {
+                let progress = ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0);
+                if progress >= 1.0 {
+                    continue;
+                }
+                if active.from.eq_ignore_ascii_case("auto")
+                    || active.to.eq_ignore_ascii_case("auto")
+                {
+                    "auto"
+                } else {
+                    "none"
+                }
+            };
+            if value.eq_ignore_ascii_case("auto") {
+                extra.push(node);
+            }
+        }
+        extra
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn apply_starting_transitions(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+        style: &mut Style,
+        custom_overrides: &mut Option<BTreeMap<String, String>>,
+        shareable: &mut bool,
+    ) {
+        let entries: Vec<(AnimatableProperty, TransitionState)> = {
+            let store = self.starting_transitions.borrow();
+            if store.document != document.identity() {
+                return;
+            }
+            let Some(map) = store.active.get(&node) else {
+                return;
+            };
+            map.iter().map(|(&p, t)| (p, t.clone())).collect()
+        };
+        if entries.is_empty() {
+            return;
+        }
+        *shareable = false;
+        for (property, active) in entries {
+            // an explicit later transition on the same property supersedes the starting transition
+            if let Some(explicit) = state.transitions.get(&(node, property))
+                && explicit.started >= active.started
+            {
+                continue;
+            }
+            let elapsed = state.clock.saturating_sub(active.started);
+            if elapsed < active.delay {
+                note_motion(Some(node), std::iter::once(property.name()));
+                note_animation_wake(active.delay - elapsed);
+                if property.is_custom() {
+                    custom_overrides
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(property.name().to_string(), active.from.clone());
+                } else {
+                    apply_declaration(style, property.name(), &active.from);
+                }
+                continue;
+            }
+            let progress = if active.duration == 0 {
+                1.0
+            } else {
+                ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
+            };
+            if progress >= 1.0 {
+                continue;
+            }
+            note_motion(Some(node), std::iter::once(property.name()));
+            note_animation_wake(0);
+            if property.is_custom() {
+                let syntax = self
+                    .registered_property(document, property.name())
+                    .map(|reg| &reg.syntax);
+                let value = crate::interpolate::interpolate_custom_property(
+                    syntax,
+                    &active.from,
+                    &active.to,
+                    active.timing.apply(progress),
+                );
+                custom_overrides
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(property.name().to_string(), value);
+            } else if let Some(value) = crate::interpolate::interpolate_value(
+                property.name(),
+                &active.from,
+                &active.to,
+                active.timing.apply(progress),
+            ) {
+                apply_declaration(style, property.name(), &value);
+            }
+        }
+    }
+
+    // builds the before-change starting-style cascade by overlaying matching @starting-style
+    // rules onto the normal cascade in normal layer/specificity/source order
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn starting_cascade_for(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> Option<Rc<Cascade>> {
+        let starting_index = self.starting_index.as_ref()?;
+        let element = document.element(node)?;
+        let is_root = is_root_element(document, node, state);
+        if !starting_index.has_candidates(element, None, is_root) {
+            return None;
+        }
+        let elem_bloom = element.class_bloom();
+        let ancestors = ancestor_bloom(document, node);
+        let active_flags = active_state_flags(state);
+        let mut matched: Vec<MatchedRuleKey> = Vec::new();
+        if let Some(buckets) = starting_index.buckets(None) {
+            buckets.for_each_candidate(element, is_root, |entry| {
+                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                    return;
+                }
+                let rule = &self.rules[entry.rule as usize];
+                if !rule.applies(document, node, state) {
+                    return;
+                }
+                let selector = &rule.selectors[entry.selector_index()];
+                let proximity = if rule.scopes == 0 {
+                    if !selector.matches_checked_element(element, document, node, None, state) {
+                        return;
+                    }
+                    0
+                } else {
+                    let Some(hops) = match_scoped_rule(
+                        &self.scope_chains[rule.scopes as usize - 1],
+                        selector,
+                        document,
+                        node,
+                        None,
+                        state,
+                    ) else {
+                        return;
+                    };
+                    scope_proximity_bits(hops)
+                };
+                matched.push(MatchedRuleKey {
+                    author: true,
+                    rule: entry.rule,
+                    specificity: selector.specificity(),
+                    proximity,
+                });
+            });
+        }
+        if matched.is_empty() {
+            return None;
+        }
+        let normal = self.cascaded_values(document, node, None, state);
+        let mut merged: Cascade = (*normal).clone();
+        for key in matched {
+            let rule = &self.rules[key.rule as usize];
+            for (position, decl) in rule.declarations.iter().enumerate() {
+                let rank = key.specificity.ranked(decl.important, rule.layer);
+                let order = key.proximity | (rule.order << 16) | position;
+                let replace =
+                    merged
+                        .get(&decl.property)
+                        .is_none_or(|(prev_rank, prev_order, _)| {
+                            (rank, order) >= (*prev_rank, *prev_order)
+                        });
+                if replace {
+                    merged.insert(decl.property.clone(), (rank, order, decl.value.clone()));
+                }
+            }
+        }
+        Some(Rc::new(merged))
+    }
+
+    // advances @starting-style entry transitions once per (document, version, clock) pass so
+    // layout caching and recheck stay deterministic within a pass
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn sync_starting_styles(&self, document: &Document, state: &StyleState) {
+        if !self.has_starting_style || state.reduced_motion {
+            return;
+        }
+        let sync_state = StyleState {
+            custom_properties: Shared::default(),
+            root: None,
+            ..state.clone()
+        };
+        let sync_head = (
+            document.identity(),
+            document.version(),
+            document.selector_version(),
+        );
+        {
+            let store = self.starting_transitions.borrow();
+            if store.document == document.identity()
+                && store.last_sync.as_ref().is_some_and(|(d, v, sv, s)| {
+                    (*d, *v, *sv) == sync_head && s.eq_ignoring_scroll(&sync_state)
+                })
+            {
+                return;
+            }
+        }
+        let clock = state.clock;
+        let doc_id = document.identity();
+        let mut store = self.starting_transitions.borrow_mut();
+        if store.document != doc_id {
+            store.document = doc_id;
+            store.rendered.clear();
+            store.active.clear();
+        }
+        store.last_sync = Some((sync_head.0, sync_head.1, sync_head.2, Box::new(sync_state)));
+        // drop finished transitions and disconnected nodes
+        store.active.retain(|&node, map| {
+            if !document.is_connected(node) {
+                return false;
+            }
+            map.retain(|_, active| active.started <= clock && clock < active.finishes);
+            !map.is_empty()
+        });
+        store
+            .rendered
+            .retain(|&node, _| document.is_connected(node));
+        let Some(starting_index) = self.starting_index.as_ref() else {
+            return;
+        };
+        let default_text = SharedText::default();
+        let elements: Vec<NodeId> = document
+            .connected_elements()
+            .filter_map(|(node, el)| {
+                let is_root = is_root_element(document, node, state);
+                starting_index
+                    .has_candidates(el, None, is_root)
+                    .then_some(node)
+            })
+            .collect();
+        drop(store);
+        type StartingUpdate = (NodeId, bool, Vec<(AnimatableProperty, TransitionState)>);
+        let mut updates: Vec<StartingUpdate> = Vec::new();
+        for node in elements {
+            let Some(el) = document.element(node) else {
+                continue;
+            };
+            let hidden = el
+                .attr("hidden")
+                .is_some_and(|h| !h.eq_ignore_ascii_case("until-found"));
+            let context = StyleContext {
+                document,
+                node,
+                pseudo: None,
+                parent_font_size: 16.0,
+                parent_color: Color::BLACK,
+                parent_weight: FontWeight::NORMAL,
+                parent_text: default_text.clone(),
+                state,
+            };
+            let identity = self.cascade_identity(context);
+            let custom_props = inherited_custom_properties(state, document, node);
+            let disp_val = identity
+                .value("display", custom_props)
+                .map(|v| v.to_ascii_lowercase());
+            let mut now_rendered = !hidden && disp_val.as_deref() != Some("none");
+            // an active discrete display exit transition keeps the box rendered until it finishes
+            if !now_rendered
+                && let Some(active_disp) =
+                    state.transitions.get(&(node, AnimatableProperty::Display))
+                && clock < active_disp.finishes
+                && !active_disp.from.eq_ignore_ascii_case("none")
+            {
+                now_rendered = true;
+            }
+            // an element inside a display: none ancestor generates no box either
+            if now_rendered {
+                for ancestor in document.ancestors(node) {
+                    let Some(anc_el) = document.element(ancestor) else {
+                        continue;
+                    };
+                    let anc_hidden = anc_el
+                        .attr("hidden")
+                        .is_some_and(|h| !h.eq_ignore_ascii_case("until-found"));
+                    let anc_ctx = StyleContext {
+                        document,
+                        node: ancestor,
+                        pseudo: None,
+                        parent_font_size: 16.0,
+                        parent_color: Color::BLACK,
+                        parent_weight: FontWeight::NORMAL,
+                        parent_text: default_text.clone(),
+                        state,
+                    };
+                    let anc_id = self.cascade_identity(anc_ctx);
+                    let anc_props = inherited_custom_properties(state, document, ancestor);
+                    let anc_disp = anc_id
+                        .value("display", anc_props)
+                        .map(|v| v.to_ascii_lowercase());
+                    let mut anc_rendered = !anc_hidden && anc_disp.as_deref() != Some("none");
+                    if !anc_rendered
+                        && let Some(active_disp) = state
+                            .transitions
+                            .get(&(ancestor, AnimatableProperty::Display))
+                        && clock < active_disp.finishes
+                        && !active_disp.from.eq_ignore_ascii_case("none")
+                    {
+                        anc_rendered = true;
+                    }
+                    if !anc_rendered {
+                        now_rendered = false;
+                        break;
+                    }
+                }
+            }
+            let was_rendered = self
+                .starting_transitions
+                .borrow()
+                .rendered
+                .get(&node)
+                .copied()
+                .unwrap_or(false);
+            if !now_rendered {
+                updates.push((node, false, Vec::new()));
+                continue;
+            }
+            if was_rendered {
+                updates.push((node, true, Vec::new()));
+                continue;
+            }
+            let transitions = identity.transitions(custom_props);
+            if transitions.iter().all(Option::is_none) {
+                updates.push((node, true, Vec::new()));
+                continue;
+            }
+            let Some(starting_cascade) = self.starting_cascade_for(document, node, state) else {
+                updates.push((node, true, Vec::new()));
+                continue;
+            };
+            let starting_identity = CascadeIdentity(
+                starting_cascade,
+                identity.1,
+                identity.2,
+                identity.3,
+                identity.4,
+            );
+            let mut started = Vec::new();
+            for transition in transitions.into_iter().flatten() {
+                if transition.duration == 0 {
+                    continue;
+                }
+                for property in transition.property.expand() {
+                    let Some(to_val) = identity.value(property.name(), custom_props) else {
+                        continue;
+                    };
+                    let Some(from_val) = starting_identity.value(property.name(), custom_props)
+                    else {
+                        continue;
+                    };
+                    if from_val.as_ref() == to_val.as_ref() {
+                        continue;
+                    }
+                    started.push((
+                        property,
+                        TransitionState {
+                            from: from_val.into_owned(),
+                            to: to_val.into_owned(),
+                            started: clock,
+                            finishes: clock
+                                .saturating_add(transition.delay)
+                                .saturating_add(transition.duration),
+                            delay: transition.delay,
+                            duration: transition.duration,
+                            timing: transition.timing,
+                        },
+                    ));
+                }
+            }
+            updates.push((node, true, started));
+        }
+        let mut store = self.starting_transitions.borrow_mut();
+        for (node, rendered, started) in updates {
+            store.rendered.insert(node, rendered);
+            if !rendered {
+                store.active.remove(&node);
+            } else if !started.is_empty() {
+                let entry = store.active.entry(node).or_default();
+                for (prop, state) in started {
+                    entry.insert(prop, state);
+                }
+            }
+        }
     }
 
     fn resolve_writing_context(
@@ -11156,7 +11909,7 @@ impl Stylesheet {
         let mut extra_roots = crate::hashing::HashSet::default();
         let mut reach = self.selector_reach();
         if reach == SelectorReach::Anywhere {
-            let Some(roots) = self.has_reach(document, written.iter().copied()) else {
+            let Some(roots) = self.has_reach_since(document, &written, since) else {
                 entries.clear();
                 return;
             };
@@ -11211,47 +11964,201 @@ impl Stylesheet {
         }
     }
 
-    // where the written elements reach through :has(): the parent of each :has() anchor at or
-    // above one, whose subtree holds the anchor, what follows it and what lies below it. none
-    // when an anchor could be anything or sits beside what it looks at
+    // where written elements reach through :has(), pruning by relative combinator and changed keys
     pub(crate) fn has_reach(
         &self,
         document: &Document,
         written: impl Iterator<Item = NodeId>,
     ) -> Option<Vec<NodeId>> {
+        let written: Vec<NodeId> = written.collect();
+        self.has_reach_internal(document, &written, None)
+    }
+
+    pub(crate) fn has_reach_since(
+        &self,
+        document: &Document,
+        written: &[NodeId],
+        since: u64,
+    ) -> Option<Vec<NodeId>> {
+        self.has_reach_internal(document, written, Some(since))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn has_reach_internal(
+        &self,
+        document: &Document,
+        written: &[NodeId],
+        since: Option<u64>,
+    ) -> Option<Vec<NodeId>> {
         with_user_agent_sheet(|ua| {
             let sheets = [self, ua];
-            let anchors: Vec<&HoverUse> = sheets
+            let anchors: Vec<&HasAnchor> = sheets
                 .iter()
                 .map(|sheet| sheet.has_anchors.as_ref())
                 .collect::<Option<Vec<_>>>()?
                 .into_iter()
                 .flatten()
                 .collect();
+            if anchors.is_empty() || written.is_empty() {
+                return Some(Vec::new());
+            }
+            let attr_only = since.is_some_and(|s| document.structural_stamp() <= s);
+            let mut changed_by_node: HashMap<NodeId, Vec<String>> = HashMap::default();
+            let mut key_filter_valid = false;
+            if attr_only
+                && let Some(s) = since
+                && let Some(changes) = document.selector_changes_since(s)
+            {
+                key_filter_valid = true;
+                for (node, keys) in changes {
+                    changed_by_node
+                        .entry(node)
+                        .or_default()
+                        .extend(keys.iter().cloned());
+                }
+            }
             let mut roots = Vec::new();
-            let mut visited = crate::hashing::HashSet::default();
-            for node in written {
-                for above in std::iter::once(node).chain(document.ancestors(node)) {
-                    if !visited.insert(above) {
-                        break;
+            let mut root_set = crate::hashing::HashSet::default();
+            let mut push_effect = |candidate: NodeId, effect: HasEffect| {
+                let mut add = |id: NodeId| {
+                    if root_set.insert(id) {
+                        roots.push(id);
                     }
-                    let Some(element) = document.element(above) else {
+                };
+                match effect {
+                    HasEffect::SelfSubtree => add(candidate),
+                    HasEffect::NextSibling => {
+                        add(candidate);
+                        if let Some(next) = document.element_sibling(candidate, true) {
+                            add(next);
+                        }
+                    }
+                    HasEffect::FollowingSiblings => {
+                        add(candidate);
+                        let mut cur = document.element_sibling(candidate, true);
+                        while let Some(next) = cur {
+                            add(next);
+                            cur = document.element_sibling(next, true);
+                        }
+                    }
+                    HasEffect::ParentSubtree => {
+                        add(document.parent(candidate).unwrap_or(candidate));
+                    }
+                }
+            };
+            for &node in written {
+                let is_el = document.element(node).is_some();
+                let node_keys = if key_filter_valid {
+                    changed_by_node.get(&node).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                for anchor in &anchors {
+                    if key_filter_valid
+                        && let Some(keys) = node_keys
+                        && !anchor.keys_overlap(keys)
+                    {
                         continue;
-                    };
-                    let anchored = anchors.iter().any(|anchor| {
-                        anchor.tag.as_deref().is_none_or(|tag| tag == element.name)
-                            && anchor
-                                .id
-                                .as_deref()
-                                .is_none_or(|id| element.id_attr() == Some(id))
-                            && anchor
-                                .classes
-                                .iter()
-                                .all(|class| element.has_class_token_plain(class))
-                    });
-                    let root = document.parent(above).unwrap_or(above);
-                    if anchored && !roots.contains(&root) {
-                        roots.push(root);
+                    }
+                    if key_filter_valid && node_keys.is_none() && is_el {
+                        // inline-style or text-only write cannot change selector keys when no structural edit occurred
+                        continue;
+                    }
+                    match anchor.relation {
+                        HasRelation::Child => {
+                            if !attr_only
+                                && let Some(el) = document.element(node)
+                                && anchor.matches_element(el)
+                            {
+                                push_effect(node, anchor.effect);
+                            }
+                            if let Some(parent) = document.parent_element(node)
+                                && let Some(el) = document.element(parent)
+                                && anchor.matches_element(el)
+                            {
+                                push_effect(parent, anchor.effect);
+                            }
+                        }
+                        HasRelation::Descendant => {
+                            let start = if attr_only {
+                                document.parent(node)
+                            } else {
+                                Some(node)
+                            };
+                            let mut cur = start;
+                            while let Some(above) = cur {
+                                if let Some(el) = document.element(above)
+                                    && anchor.matches_element(el)
+                                {
+                                    push_effect(above, anchor.effect);
+                                }
+                                cur = document.parent(above);
+                            }
+                        }
+                        HasRelation::NextSibling => {
+                            if let Some(prev) = document.element_sibling(node, false)
+                                && let Some(el) = document.element(prev)
+                                && anchor.matches_element(el)
+                            {
+                                push_effect(prev, anchor.effect);
+                            }
+                            if !attr_only {
+                                for child in document.element_children(node) {
+                                    if let Some(el) = document.element(child)
+                                        && anchor.matches_element(el)
+                                    {
+                                        push_effect(child, anchor.effect);
+                                    }
+                                }
+                            }
+                        }
+                        HasRelation::SubsequentSibling => {
+                            let mut prev = document.element_sibling(node, false);
+                            while let Some(sib) = prev {
+                                if let Some(el) = document.element(sib)
+                                    && anchor.matches_element(el)
+                                {
+                                    push_effect(sib, anchor.effect);
+                                }
+                                prev = document.element_sibling(sib, false);
+                            }
+                            if !attr_only {
+                                for child in document.element_children(node) {
+                                    if let Some(el) = document.element(child)
+                                        && anchor.matches_element(el)
+                                    {
+                                        push_effect(child, anchor.effect);
+                                    }
+                                }
+                            }
+                        }
+                        HasRelation::NextSiblingDescendant => {
+                            let mut cur = Some(node);
+                            while let Some(above) = cur {
+                                if let Some(prev) = document.element_sibling(above, false)
+                                    && let Some(el) = document.element(prev)
+                                    && anchor.matches_element(el)
+                                {
+                                    push_effect(prev, anchor.effect);
+                                }
+                                cur = document.parent(above);
+                            }
+                        }
+                        HasRelation::SubsequentSiblingDescendant => {
+                            let mut cur = Some(node);
+                            while let Some(above) = cur {
+                                let mut prev = document.element_sibling(above, false);
+                                while let Some(sib) = prev {
+                                    if let Some(el) = document.element(sib)
+                                        && anchor.matches_element(el)
+                                    {
+                                        push_effect(sib, anchor.effect);
+                                    }
+                                    prev = document.element_sibling(sib, false);
+                                }
+                                cur = document.parent(above);
+                            }
+                        }
                     }
                 }
             }
@@ -11305,6 +12212,9 @@ impl Stylesheet {
 
     pub(crate) fn forget_cascades(&self) {
         *self.cascades.borrow_mut() = Cascades::default();
+        if self.has_starting_style {
+            self.starting_transitions.borrow_mut().last_sync = None;
+        }
     }
 
     // the cascade of an element or one of its generated boxes, kept from one layout to the
@@ -12020,6 +12930,7 @@ struct Rule {
     scopes: u32,
     // the rule's rank among cascade layers, with unlayered rules above every layer
     layer: u32,
+    starting_style: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -12341,6 +13252,10 @@ enum PseudoClass {
     ReadWrite,
     Required,
     Optional,
+    Valid,
+    Invalid,
+    UserValid,
+    UserInvalid,
     Defined,
     Modal,
     Not(Vec<Selector>),
@@ -12367,24 +13282,43 @@ impl NthPattern {
             "even" => return Ok(Self { step: 2, offset: 0 }),
             _ => {}
         }
-        if let Ok(offset) = argument.parse::<i32>() {
+        if !argument.bytes().any(|b| b.is_ascii_whitespace())
+            && let Ok(offset) = argument.parse::<i32>()
+        {
             return Ok(Self { step: 0, offset });
         }
         let Some((step_text, offset_text)) = argument.split_once('n') else {
             return Err(format!("unsupported nth-child argument: {argument}"));
         };
-        let step = match step_text.trim() {
+        // css syntax forbids whitespace inside the an token (e.g. "2 n" or "+ 2n")
+        if step_text.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(format!("unsupported nth-child step: {step_text}"));
+        }
+        let step = match step_text {
             "" | "+" => 1,
             "-" => -1,
             value => value
                 .parse::<i32>()
                 .map_err(|_| format!("unsupported nth-child step: {value}"))?,
         };
-        let offset = match offset_text.replace(' ', "").as_str() {
-            "" => 0,
-            value => value
+        let offset_trimmed = offset_text.trim();
+        let offset = if offset_trimmed.is_empty() {
+            0
+        } else {
+            let mut chars = offset_trimmed.chars();
+            let sign = match chars.next() {
+                Some('+') => 1,
+                Some('-') => -1,
+                _ => return Err(format!("unsupported nth-child offset: {offset_text}")),
+            };
+            let rest = chars.as_str().trim();
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("unsupported nth-child offset: {offset_text}"));
+            }
+            let mag = rest
                 .parse::<i32>()
-                .map_err(|_| format!("unsupported nth-child offset: {value}"))?,
+                .map_err(|_| format!("unsupported nth-child offset: {offset_text}"))?;
+            sign * mag
         };
         Ok(Self { step, offset })
     }
@@ -12824,6 +13758,7 @@ impl Selector {
                             if !of.is_empty() =>
                         {
                             SelectorReach::Siblings
+                                .max(of.iter().map(Selector::reach).max().unwrap_or_default())
                         }
                         class => class
                             .inner()
@@ -13149,35 +14084,32 @@ impl PseudoClass {
                 form_control
                     && (element.attr("required").is_some() == matches!(self, Self::Required))
             }
+            Self::Valid | Self::Invalid => {
+                let want_valid = matches!(self, Self::Valid);
+                let forced = if want_valid { "valid" } else { "invalid" };
+                state.forces(node, forced)
+                    || element_validity_matches(element, document, node, state, want_valid)
+            }
+            Self::UserValid | Self::UserInvalid => {
+                let want_valid = matches!(self, Self::UserValid);
+                let forced = if want_valid {
+                    "user-valid"
+                } else {
+                    "user-invalid"
+                };
+                state.forces(node, forced)
+                    || (is_user_interacted(element, document, node, state)
+                        && control_constraint_valid(element, document, node, state)
+                            == Some(want_valid))
+            }
             Self::Defined => true,
             Self::Modal => state.top_layer.contains(&node) && !state.popovers.contains(&node),
             Self::Is(selectors) | Self::Where(selectors) => selectors
                 .iter()
                 .any(|selector| selector.matches(document, node, None, state)),
-            Self::Has(relatives) => relatives.iter().any(|relative| {
-                let matching =
-                    |candidate: NodeId| relative.selector.matches(document, candidate, None, state);
-                match relative.combinator {
-                    Combinator::Descendant => document
-                        .descendants(node)
-                        .filter(|&candidate| document.is_element(candidate))
-                        .any(matching),
-                    Combinator::Child => document.element_children(node).any(matching),
-                    Combinator::NextSibling => {
-                        document.element_sibling(node, true).is_some_and(matching)
-                    }
-                    Combinator::SubsequentSibling => {
-                        let mut sibling = document.element_sibling(node, true);
-                        while let Some(candidate) = sibling {
-                            if matching(candidate) {
-                                return true;
-                            }
-                            sibling = document.element_sibling(candidate, true);
-                        }
-                        false
-                    }
-                }
-            }),
+            Self::Has(relatives) => relatives
+                .iter()
+                .any(|relative| relative.matches_from_anchor(document, node, state)),
             Self::Not(selectors) => !selectors
                 .iter()
                 .any(|selector| selector.matches(document, node, None, state)),
@@ -13224,17 +14156,724 @@ fn sibling_position(
     counts: impl Fn(NodeId) -> bool,
 ) -> Option<i32> {
     let parent = document.parent(node)?;
-    let mut siblings = document
-        .element_children(parent)
-        .filter(|&child| counts(child))
-        .collect::<Vec<_>>();
+    let children = document.children(parent);
+    let mut pos = 0_i32;
     if from_end {
-        siblings.reverse();
+        for &child in children.iter().rev() {
+            if document.is_element(child) && counts(child) {
+                pos += 1;
+                if child == node {
+                    return Some(pos);
+                }
+            }
+        }
+    } else {
+        for &child in children {
+            if document.is_element(child) && counts(child) {
+                pos += 1;
+                if child == node {
+                    return Some(pos);
+                }
+            }
+        }
     }
-    siblings
-        .iter()
-        .position(|&child| child == node)
-        .map(|position| position as i32 + 1)
+    None
+}
+
+impl RelativeSelector {
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn matches_from_anchor(&self, document: &Document, anchor: NodeId, state: &StyleState) -> bool {
+        let parts = &self.selector.parts;
+        if parts.is_empty() {
+            return false;
+        }
+        // single-compound fast path avoids extra backtracking state
+        if parts.len() == 1 {
+            let compound = &parts[0].compound;
+            let matches_one = |candidate: NodeId| {
+                document
+                    .element(candidate)
+                    .is_some_and(|el| compound.matches(el, document, candidate, state))
+            };
+            return match self.combinator {
+                Combinator::Descendant => document.descendants(anchor).any(matches_one),
+                Combinator::Child => document.element_children(anchor).any(matches_one),
+                Combinator::NextSibling => document
+                    .element_sibling(anchor, true)
+                    .is_some_and(matches_one),
+                Combinator::SubsequentSibling => {
+                    let mut sibling = document.element_sibling(anchor, true);
+                    while let Some(candidate) = sibling {
+                        if matches_one(candidate) {
+                            return true;
+                        }
+                        sibling = document.element_sibling(candidate, true);
+                    }
+                    false
+                }
+            };
+        }
+        let descends_after = parts.iter().skip(1).any(|part| {
+            matches!(
+                part.combinator,
+                Some(Combinator::Child | Combinator::Descendant)
+            )
+        });
+        let last = parts.len() - 1;
+        let stop_ancestor = match self.combinator {
+            Combinator::Child | Combinator::Descendant => Some(anchor),
+            Combinator::NextSibling | Combinator::SubsequentSibling => document.parent(anchor),
+        };
+        let check_candidate = |candidate: NodeId| {
+            self.matches_relative_part(last, candidate, anchor, stop_ancestor, document, state)
+        };
+        match self.combinator {
+            Combinator::Child if !descends_after => {
+                document.element_children(anchor).any(check_candidate)
+            }
+            Combinator::Child | Combinator::Descendant => document
+                .descendants(anchor)
+                .filter(|&candidate| document.is_element(candidate))
+                .any(check_candidate),
+            Combinator::NextSibling if !descends_after => {
+                // sibling-only chain starting from + only visits following siblings of anchor
+                let mut sibling = document.element_sibling(anchor, true);
+                while let Some(candidate) = sibling {
+                    if check_candidate(candidate) {
+                        return true;
+                    }
+                    sibling = document.element_sibling(candidate, true);
+                }
+                false
+            }
+            Combinator::NextSibling => document.element_sibling(anchor, true).is_some_and(|next| {
+                document
+                    .descendants(next)
+                    .filter(|&candidate| document.is_element(candidate))
+                    .any(check_candidate)
+            }),
+            Combinator::SubsequentSibling if !descends_after => {
+                let mut sibling = document.element_sibling(anchor, true);
+                while let Some(candidate) = sibling {
+                    if check_candidate(candidate) {
+                        return true;
+                    }
+                    sibling = document.element_sibling(candidate, true);
+                }
+                false
+            }
+            Combinator::SubsequentSibling => {
+                let mut sibling = document.element_sibling(anchor, true);
+                while let Some(sib) = sibling {
+                    if document
+                        .descendants(sib)
+                        .filter(|&candidate| document.is_element(candidate))
+                        .any(check_candidate)
+                    {
+                        return true;
+                    }
+                    sibling = document.element_sibling(sib, true);
+                }
+                false
+            }
+        }
+    }
+
+    fn matches_relative_part(
+        &self,
+        index: usize,
+        node: NodeId,
+        anchor: NodeId,
+        stop_ancestor: Option<NodeId>,
+        document: &Document,
+        state: &StyleState,
+    ) -> bool {
+        let Some(element) = document.element(node) else {
+            return false;
+        };
+        if !self.selector.parts[index]
+            .compound
+            .matches(element, document, node, state)
+        {
+            return false;
+        }
+        if index == 0 {
+            return match self.combinator {
+                Combinator::Child => document.parent(node) == Some(anchor),
+                Combinator::Descendant => document.ancestors(node).any(|a| a == anchor),
+                Combinator::NextSibling => document.element_sibling(node, false) == Some(anchor),
+                Combinator::SubsequentSibling => {
+                    let mut prev = document.element_sibling(node, false);
+                    while let Some(sib) = prev {
+                        if sib == anchor {
+                            return true;
+                        }
+                        prev = document.element_sibling(sib, false);
+                    }
+                    false
+                }
+            };
+        }
+        match self.selector.parts[index].combinator {
+            Some(Combinator::Child) => {
+                let Some(parent) = document.parent_element(node) else {
+                    return false;
+                };
+                if stop_ancestor == Some(parent) {
+                    return false;
+                }
+                self.matches_relative_part(
+                    index - 1,
+                    parent,
+                    anchor,
+                    stop_ancestor,
+                    document,
+                    state,
+                )
+            }
+            Some(Combinator::Descendant) => {
+                let mut cur = node;
+                while let Some(ancestor) = document.parent(cur) {
+                    if stop_ancestor == Some(ancestor) {
+                        break;
+                    }
+                    if document.is_element(ancestor)
+                        && self.matches_relative_part(
+                            index - 1,
+                            ancestor,
+                            anchor,
+                            stop_ancestor,
+                            document,
+                            state,
+                        )
+                    {
+                        return true;
+                    }
+                    cur = ancestor;
+                }
+                false
+            }
+            Some(Combinator::NextSibling) => {
+                document.element_sibling(node, false).is_some_and(|prev| {
+                    self.matches_relative_part(
+                        index - 1,
+                        prev,
+                        anchor,
+                        stop_ancestor,
+                        document,
+                        state,
+                    )
+                })
+            }
+            Some(Combinator::SubsequentSibling) => {
+                let mut prev = document.element_sibling(node, false);
+                while let Some(sib) = prev {
+                    if self.matches_relative_part(
+                        index - 1,
+                        sib,
+                        anchor,
+                        stop_ancestor,
+                        document,
+                        state,
+                    ) {
+                        return true;
+                    }
+                    prev = document.element_sibling(sib, false);
+                }
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+fn is_user_interacted(
+    element: &Element,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+) -> bool {
+    if state.user_interacted.contains(&node) {
+        return true;
+    }
+    match element.name.as_str() {
+        "input" => {
+            let kind = element.attr("type").unwrap_or("text");
+            if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") {
+                state.checked.contains(&node) || state.unchecked.contains(&node)
+            } else {
+                state.control_values.contains_key(&node)
+            }
+        }
+        "textarea" => state.control_values.contains_key(&node),
+        "select" => {
+            state.control_values.contains_key(&node)
+                || document.descendants(node).any(|desc| {
+                    document.element(desc).is_some_and(|opt| {
+                        opt.name == "option"
+                            && state.is_checked(opt, desc) != opt.attr("selected").is_some()
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn element_validity_matches(
+    element: &Element,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+    want_valid: bool,
+) -> bool {
+    if matches!(element.name.as_str(), "form" | "fieldset") {
+        let mut any_invalid = false;
+        for desc in document.descendants(node) {
+            if let Some(child) = document.element(desc)
+                && control_constraint_valid(child, document, desc, state) == Some(false)
+            {
+                any_invalid = true;
+                break;
+            }
+        }
+        return want_valid != any_invalid;
+    }
+    control_constraint_valid(element, document, node, state) == Some(want_valid)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn control_constraint_valid(
+    element: &Element,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+) -> Option<bool> {
+    if !matches!(element.name.as_str(), "input" | "select" | "textarea") {
+        return None;
+    }
+    if state.is_disabled(element, node) {
+        return None;
+    }
+    if document.ancestors(node).any(|above| {
+        document
+            .element(above)
+            .is_some_and(|el| el.name == "datalist")
+    }) {
+        return None;
+    }
+    if element.name == "input" {
+        let kind = element.attr("type").unwrap_or("text").to_ascii_lowercase();
+        if matches!(
+            kind.as_str(),
+            "hidden" | "reset" | "button" | "submit" | "image"
+        ) {
+            return None;
+        }
+        if element.attr("readonly").is_some()
+            && !matches!(
+                kind.as_str(),
+                "checkbox" | "radio" | "range" | "color" | "file"
+            )
+        {
+            return None;
+        }
+        let value = state
+            .control_values
+            .get(&node)
+            .map(String::as_str)
+            .or_else(|| element.attr("value"))
+            .unwrap_or("");
+        let empty = match kind.as_str() {
+            "checkbox" => !state.is_checked(element, node),
+            "radio" => document
+                .radio_group(node)
+                .map(|group| {
+                    group.iter().all(|&candidate| {
+                        document
+                            .element(candidate)
+                            .is_none_or(|el| !state.is_checked(el, candidate))
+                    })
+                })
+                .unwrap_or_else(|| !state.is_checked(element, node)),
+            _ => value.is_empty(),
+        };
+        if element.attr("required").is_some() && empty {
+            return Some(false);
+        }
+        if !empty {
+            match kind.as_str() {
+                "email" => {
+                    if !css_valid_email(value, element.attr("multiple").is_some()) {
+                        return Some(false);
+                    }
+                }
+                "url" => {
+                    if !css_valid_url(value) {
+                        return Some(false);
+                    }
+                }
+                "number" | "range" => {
+                    let Ok(num) = value.trim().parse::<f64>() else {
+                        return Some(false);
+                    };
+                    if !num.is_finite() {
+                        return Some(false);
+                    }
+                    if let Some(min) = element
+                        .attr("min")
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        && num < min
+                    {
+                        return Some(false);
+                    }
+                    if let Some(max) = element
+                        .attr("max")
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        && num > max
+                    {
+                        return Some(false);
+                    }
+                }
+                _ => {}
+            }
+            if !matches!(
+                kind.as_str(),
+                "checkbox" | "radio" | "range" | "color" | "file"
+            ) {
+                let len = value.encode_utf16().count();
+                if let Some(min_len) = element
+                    .attr("minlength")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    && len < min_len
+                {
+                    return Some(false);
+                }
+                if let Some(max_len) = element
+                    .attr("maxlength")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    && len > max_len
+                {
+                    return Some(false);
+                }
+                if let Some(pattern) = element.attr("pattern")
+                    && css_pattern_matches(pattern, value) == Some(false)
+                {
+                    return Some(false);
+                }
+            }
+        }
+        return Some(true);
+    }
+    if element.name == "textarea" {
+        if element.attr("readonly").is_some() {
+            return None;
+        }
+        let owned;
+        let value = match state.control_values.get(&node) {
+            Some(v) => v.as_str(),
+            None => {
+                owned = document.text_content(node);
+                owned.as_str()
+            }
+        };
+        if element.attr("required").is_some() && value.is_empty() {
+            return Some(false);
+        }
+        if !value.is_empty() {
+            let len = value.encode_utf16().count();
+            if let Some(min_len) = element
+                .attr("minlength")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                && len < min_len
+            {
+                return Some(false);
+            }
+            if let Some(max_len) = element
+                .attr("maxlength")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                && len > max_len
+            {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+    // select element
+    if element.attr("required").is_some() {
+        let multiple = element.attr("multiple").is_some();
+        let size = element
+            .attr("size")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        let mut first_option = None;
+        let mut has_valid_selection = false;
+        for desc in document.descendants(node) {
+            let Some(opt) = document.element(desc) else {
+                continue;
+            };
+            if opt.name != "option" {
+                continue;
+            }
+            let is_first = first_option.is_none();
+            if is_first {
+                first_option = Some(desc);
+            }
+            if state.is_checked(opt, desc) {
+                let opt_val = opt
+                    .attr("value")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| document.text_content(desc));
+                let is_placeholder = !multiple
+                    && size <= 1
+                    && is_first
+                    && document.parent(desc) == Some(node)
+                    && opt_val.is_empty();
+                if !is_placeholder {
+                    has_valid_selection = true;
+                    break;
+                }
+            }
+        }
+        return Some(has_valid_selection);
+    }
+    Some(true)
+}
+
+fn css_valid_email(value: &str, multiple: bool) -> bool {
+    let check_one = |part: &str| {
+        let Some((local, domain)) = part.split_once('@') else {
+            return false;
+        };
+        if local.is_empty()
+            || domain.is_empty()
+            || domain.contains('@')
+            || local.chars().any(|c| {
+                c.is_ascii_whitespace()
+                    || !c.is_ascii()
+                    || matches!(c, '"' | '(' | ')' | ',' | ':' | ';' | '<' | '>' | '[' | ']')
+            })
+            || domain.starts_with('.')
+            || domain.ends_with('.')
+            || domain.contains("..")
+        {
+            return false;
+        }
+        domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+    };
+    if multiple {
+        let mut any = false;
+        for part in value.split(',').map(str::trim) {
+            any = true;
+            if !check_one(part) {
+                return false;
+            }
+        }
+        any
+    } else {
+        check_one(value)
+    }
+}
+
+fn css_valid_url(value: &str) -> bool {
+    let Some((scheme, authority)) = value.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.chars().enumerate().all(|(i, c)| {
+            if i == 0 {
+                c.is_ascii_alphabetic()
+            } else {
+                c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+            }
+        })
+        && !authority.is_empty()
+        && !authority.chars().any(char::is_whitespace)
+}
+
+fn css_pattern_matches(pattern: &str, value: &str) -> Option<bool> {
+    if pattern.len() > 256 {
+        return None;
+    }
+    #[derive(Clone)]
+    enum Atom {
+        Lit(char),
+        Any,
+        Class(Vec<(char, char)>, bool),
+    }
+    struct Tok {
+        atom: Atom,
+        min: usize,
+        max: Option<usize>,
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let atom = match chars[i] {
+            '.' => {
+                i += 1;
+                Atom::Any
+            }
+            '\\' => {
+                let esc = *chars.get(i + 1)?;
+                i += 2;
+                match esc {
+                    'd' => Atom::Class(vec![('0', '9')], false),
+                    'D' => Atom::Class(vec![('0', '9')], true),
+                    'w' => Atom::Class(vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], false),
+                    'W' => Atom::Class(vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], true),
+                    's' => Atom::Class(
+                        vec![('\t', '\t'), ('\n', '\n'), ('\r', '\r'), (' ', ' ')],
+                        false,
+                    ),
+                    'S' => Atom::Class(
+                        vec![('\t', '\t'), ('\n', '\n'), ('\r', '\r'), (' ', ' ')],
+                        true,
+                    ),
+                    c => Atom::Lit(c),
+                }
+            }
+            '[' => {
+                i += 1;
+                let neg = chars.get(i) == Some(&'^');
+                if neg {
+                    i += 1;
+                }
+                let mut ranges = Vec::new();
+                while let Some(&c) = chars.get(i) {
+                    if c == ']' {
+                        i += 1;
+                        break;
+                    }
+                    let start = if c == '\\' {
+                        let e = *chars.get(i + 1)?;
+                        i += 2;
+                        e
+                    } else {
+                        i += 1;
+                        c
+                    };
+                    if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|&n| n != ']') {
+                        i += 1;
+                        let end = if chars[i] == '\\' {
+                            let e = *chars.get(i + 1)?;
+                            i += 2;
+                            e
+                        } else {
+                            let e = chars[i];
+                            i += 1;
+                            e
+                        };
+                        ranges.push((start, end));
+                    } else {
+                        ranges.push((start, start));
+                    }
+                }
+                if ranges.is_empty() {
+                    return None;
+                }
+                Atom::Class(ranges, neg)
+            }
+            '(' | ')' | '|' | '^' | '$' => return None,
+            c => {
+                i += 1;
+                Atom::Lit(c)
+            }
+        };
+        let (min, max) = match chars.get(i) {
+            Some('*') => {
+                i += 1;
+                (0, None)
+            }
+            Some('+') => {
+                i += 1;
+                (1, None)
+            }
+            Some('?') => {
+                i += 1;
+                (0, Some(1))
+            }
+            Some('{') => {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    return None;
+                }
+                let inner: String = chars[start..end].iter().collect();
+                i = end + 1;
+                if let Some((a, b)) = inner.split_once(',') {
+                    let lo = a.trim().parse::<usize>().ok()?;
+                    let hi = if b.trim().is_empty() {
+                        None
+                    } else {
+                        Some(b.trim().parse::<usize>().ok()?)
+                    };
+                    (lo, hi)
+                } else {
+                    let n = inner.trim().parse::<usize>().ok()?;
+                    (n, Some(n))
+                }
+            }
+            _ => (1, Some(1)),
+        };
+        toks.push(Tok { atom, min, max });
+    }
+    let input: Vec<char> = value.chars().collect();
+    fn atom_ok(atom: &Atom, c: char) -> bool {
+        match atom {
+            Atom::Lit(l) => *l == c,
+            Atom::Any => c != '\n' && c != '\r',
+            Atom::Class(ranges, neg) => {
+                let hit = ranges.iter().any(|&(a, b)| c >= a && c <= b);
+                hit != *neg
+            }
+        }
+    }
+    fn run(
+        toks: &[Tok],
+        input: &[char],
+        ti: usize,
+        ii: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(&cached) = memo.get(&(ti, ii)) {
+            return cached;
+        }
+        let ans = if ti == toks.len() {
+            ii == input.len()
+        } else {
+            let tok = &toks[ti];
+            let limit = tok
+                .max
+                .map_or(input.len() - ii, |m| m.min(input.len() - ii));
+            let mut count = 0;
+            while count < limit && atom_ok(&tok.atom, input[ii + count]) {
+                count += 1;
+            }
+            let mut matched = false;
+            if count >= tok.min {
+                for take in (tok.min..=count).rev() {
+                    if run(toks, input, ti + 1, ii + take, memo) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            matched
+        };
+        memo.insert((ti, ii), ans);
+        ans
+    }
+    let mut memo = HashMap::default();
+    Some(run(&toks, &input, 0, 0, &mut memo))
 }
 
 fn skip_selector_whitespace(source: &str, cursor: &mut usize) -> bool {
@@ -13408,11 +15047,16 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     )
                 {
                     let argument = parse_function_argument(source, cursor)?;
-                    let (pattern, of) = match argument.find(" of ") {
-                        Some(split) if name.ends_with("child") => (
-                            &argument[..split],
-                            Selector::parse_list(&argument[split + 4..])?,
-                        ),
+                    let (pattern, of) = match split_nth_of_clause(&argument) {
+                        Some((pat, sel_src)) if name.ends_with("child") => {
+                            let list = Selector::parse_list(sel_src)?;
+                            if list.iter().any(selector_contains_pseudo_element) {
+                                return Err(format!(
+                                    "pseudo-element disallowed inside :nth-child of: {source}"
+                                ));
+                            }
+                            (pat, list)
+                        }
                         _ => (argument.as_str(), Vec::new()),
                     };
                     let pattern = NthPattern::parse(pattern)?;
@@ -13457,6 +15101,10 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "read-write" => PseudoClass::ReadWrite,
                         "required" => PseudoClass::Required,
                         "optional" => PseudoClass::Optional,
+                        "valid" => PseudoClass::Valid,
+                        "invalid" => PseudoClass::Invalid,
+                        "user-valid" => PseudoClass::UserValid,
+                        "user-invalid" => PseudoClass::UserInvalid,
                         "defined" => PseudoClass::Defined,
                         "modal" => PseudoClass::Modal,
                         _ => return Err(format!("unsupported pseudo-class: :{name}")),
@@ -13613,6 +15261,63 @@ fn parse_selector_name(source: &str, cursor: &mut usize) -> Result<String, Strin
     Ok(name)
 }
 
+// ignore nested parens, brackets, and quotes when splitting the top-level of clause
+fn split_nth_of_clause(argument: &str) -> Option<(&str, &str)> {
+    let bytes = argument.as_bytes();
+    let mut depth_paren = 0_usize;
+    let mut depth_bracket = 0_usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = depth_paren.saturating_sub(1),
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = depth_bracket.saturating_sub(1),
+            b'o' | b'O'
+                if depth_paren == 0
+                    && depth_bracket == 0
+                    && i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes.get(i + 1).is_some_and(|n| matches!(n, b'f' | b'F'))
+                    && bytes.get(i + 2).is_some_and(|n| {
+                        n.is_ascii_whitespace() || matches!(n, b'.' | b'#' | b'[' | b':' | b'*')
+                    }) =>
+            {
+                return Some((argument[..i].trim(), argument[i + 2..].trim()));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn selector_contains_pseudo_element(selector: &Selector) -> bool {
+    selector.parts.iter().any(|part| {
+        part.compound.pseudo_element.is_some()
+            || part.compound.shadow_pseudo.is_some()
+            || part
+                .compound
+                .pseudo_classes
+                .iter()
+                .any(|c| c.inner().into_iter().any(selector_contains_pseudo_element))
+    })
+}
+
 // the argument of :has(): relative selectors that may start with a combinator
 fn parse_relative_list(source: &str) -> Result<Vec<RelativeSelector>, String> {
     split_selector_list(source)?
@@ -13628,9 +15333,14 @@ fn parse_relative_list(source: &str) -> Result<Vec<RelativeSelector>, String> {
             } else {
                 (Combinator::Descendant, part)
             };
+            let selector = Selector::parse(rest.trim())?;
+            // selectors level 4 forbids nested :has() and pseudo-elements inside :has()
+            if selector.mentions_has() || selector_contains_pseudo_element(&selector) {
+                return Err(format!("invalid selector inside :has(): {source}"));
+            }
             Ok(RelativeSelector {
                 combinator,
-                selector: Selector::parse(rest.trim())?,
+                selector,
             })
         })
         .collect()
@@ -13885,6 +15595,7 @@ struct ParsedTransitionItem {
     duration: u64,
     delay: u64,
     timing: Timing,
+    behavior: TransitionBehavior,
 }
 
 fn parse_transition_shorthand_items(
@@ -13900,6 +15611,7 @@ fn parse_transition_shorthand_items(
         let mut properties: Option<[Option<AnimatableProperty>; 2]> = None;
         let mut durations = Vec::new();
         let mut timing = Timing::EASE;
+        let mut behavior = TransitionBehavior::Normal;
         for token in split_words(entry) {
             if token.starts_with("--") {
                 if let Some(custom) = AnimatableProperty::custom(token) {
@@ -13914,8 +15626,10 @@ fn parse_transition_shorthand_items(
                 durations.push(duration);
             } else if let Some(parsed) = parse_timing(&lowered) {
                 timing = parsed;
-            } else if matches!(lowered.as_str(), "normal" | "allow-discrete") {
-                continue;
+            } else if lowered == "allow-discrete" {
+                behavior = TransitionBehavior::AllowDiscrete;
+            } else if lowered == "normal" {
+                behavior = TransitionBehavior::Normal;
             } else if lowered == "none" {
                 properties = Some([None, None]);
             } else if let Some(resolved) = resolve_transition_targets(&lowered, mode, rtl) {
@@ -13931,6 +15645,7 @@ fn parse_transition_shorthand_items(
             duration: durations.first().copied().unwrap_or(0),
             delay: durations.get(1).copied().unwrap_or(0),
             timing,
+            behavior,
         });
     }
     items
@@ -13944,7 +15659,15 @@ fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
         if item.duration == 0 && item.delay == 0 {
             continue;
         }
+        let allow_discrete = item.behavior == TransitionBehavior::AllowDiscrete;
         for property in item.properties.into_iter().flatten() {
+            let property = if allow_discrete && property == AnimatableProperty::All {
+                AnimatableProperty::AllDiscrete
+            } else if !allow_discrete && property.is_discrete() {
+                continue;
+            } else {
+                property
+            };
             if next >= transitions.len() {
                 break;
             }
@@ -14659,6 +16382,7 @@ struct RuleScope {
     // the selector of the style rule this text is nested in, and where it was written
     parent: Option<String>,
     parent_header: Range<usize>,
+    starting_style: bool,
 }
 
 #[derive(Default)]
@@ -14861,6 +16585,12 @@ fn parse_at_rule(
                 sink.registered_properties.insert(reg.name.clone(), reg);
             }
             return Ok(());
+        }
+        "starting-style" => {
+            if !prelude.is_empty() {
+                return sink.drop_or_fail(format!("unsupported @starting-style prelude: {header}"));
+            }
+            inner.starting_style = true;
         }
         _ => return sink.drop_or_fail(format!("unsupported at-rule: {header}")),
     }
@@ -16854,6 +18584,7 @@ fn parse_scope_body(
             conditions: scope.conditions.clone(),
             scopes: scope.scopes,
             layer,
+            starting_style: scope.starting_style,
         });
     }
     for (header, nested_body) in nested {
@@ -16934,6 +18665,7 @@ fn parse_rule_body(
             conditions: scope.conditions.clone(),
             scopes: scope.scopes,
             layer,
+            starting_style: scope.starting_style,
         });
     }
     if !nested.is_empty() {
@@ -17207,6 +18939,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "backdrop-filter" => style.backdrop_filter = from.backdrop_filter,
         "opacity" => style.opacity = from.opacity,
         "mix-blend-mode" => style.mix_blend_mode = from.mix_blend_mode,
+        "overlay" => style.overlay = from.overlay,
         "isolation" => style.isolate = from.isolate,
         "anchor-name" => mutate_anchor_style(style, |data| {
             data.anchor_names = from
@@ -17726,6 +19459,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "overflow",
     "overflow-x",
     "overflow-y",
+    "overlay",
     "padding",
     "padding-bottom",
     "padding-left",
@@ -17778,6 +19512,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "transform-origin",
     "transform-style",
     "transition",
+    "transition-behavior",
     "transition-delay",
     "transition-duration",
     "transition-property",
@@ -18218,6 +19953,21 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || matches!(lower.as_str(), "auto" | "isolate")
         }
+        "overlay" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "none" | "auto")
+        }
+        "transition-behavior" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || (!lower.is_empty()
+                    && split_top_level(&lower)
+                        .into_iter()
+                        .all(|part| matches!(part.trim(), "normal" | "allow-discrete")))
+        }
         "anchor-name" => {
             let lower = value.trim().to_ascii_lowercase();
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -18650,7 +20400,7 @@ video { object-fit: contain }
 audio:not([controls]) { display: none }
 dialog:not([open]), input[type="hidden" i], datalist, template { display: none }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: white; color: black }
-dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); user-select: text; visibility: visible }
+dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); user-select: text; visibility: visible; overlay: auto }
 dialog:modal::backdrop { display: block; position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.1) }
 input, button, select, textarea { font-style: normal; font-weight: 400; font-size: 13.3333px; line-height: normal; font-family: Arial; color: black; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; margin: 0 }
 input, textarea, select, button, meter, progress { display: inline-block; cursor: default }
@@ -18664,6 +20414,7 @@ button, input[type="button" i], input[type="submit" i], input[type="reset" i], i
 select { padding: 1px 20px 1px 4px; text-align: start; background-color: white }
 button, select, meter, progress, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="color" i], input[type="search" i] { box-sizing: border-box }
 [popover]:not(:popover-open):not(dialog[open]) { display: none }
+[popover]:popover-open { overlay: auto }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas }
 input[type="checkbox" i], input[type="radio" i] { box-sizing: border-box; width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 1px solid #767676; border-radius: 2px; background-color: white }
 input[type="radio" i] { border-radius: 50%; margin: 3px 3px 0 5px }
@@ -19231,6 +20982,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "isolation" => match value.trim().to_ascii_lowercase().as_str() {
             "isolate" => style.isolate = true,
             "auto" => style.isolate = false,
+            _ => {}
+        },
+        "overlay" => match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => style.overlay = Overlay::Auto,
+            "none" => style.overlay = Overlay::None,
             _ => {}
         },
         "container-type" => style.container_type = parse_container_type(value),
@@ -20719,8 +22475,18 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         "opacity" | "flex-shrink" => "1",
         "flex-grow" => "0",
         "box-shadow" | "text-shadow" | "clip-path" | "transform" | "translate" | "rotate"
-        | "scale" => "none",
+        | "scale" | "overlay" | "float" | "clear" => "none",
         "background-color" => "transparent",
+        "visibility" | "content-visibility" | "overflow" => "visible",
+        "position" => "static",
+        "flex-direction" => "row",
+        "justify-content" => "flex-start",
+        "align-items" => "stretch",
+        "align-self" | "pointer-events" | "user-select" | "cursor" | "isolation" => "auto",
+        "text-align" => "start",
+        "box-sizing" => "content-box",
+        "white-space" | "mix-blend-mode" => "normal",
+        "object-fit" => "fill",
         _ => return None,
     })
 }
@@ -21750,6 +23516,19 @@ fn parse_timing_list(value: &str) -> Vec<Timing> {
         .collect()
 }
 
+fn parse_transition_behavior_list(value: &str) -> Vec<TransitionBehavior> {
+    split_top_level(value)
+        .into_iter()
+        .map(|part| {
+            if part.trim().eq_ignore_ascii_case("allow-discrete") {
+                TransitionBehavior::AllowDiscrete
+            } else {
+                TransitionBehavior::Normal
+            }
+        })
+        .collect()
+}
+
 // an element without its own entry reads its nearest ancestor's properties
 impl CascadeIdentity {
     pub(crate) fn ptr(&self) -> usize {
@@ -21767,19 +23546,14 @@ impl CascadeIdentity {
         &'a self,
         property: &str,
         cutoff: Option<(Specificity, usize)>,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&'a BTreeMap<String, String>>,
     ) -> Option<(Specificity, usize, Cow<'a, str>)> {
+        static EMPTY: BTreeMap<String, String> = BTreeMap::new();
         let (rank, order, raw) = self.0.get(property)?;
         if cutoff.is_some_and(|cut| (*rank, *order) <= cut) {
             return None;
         }
-        let resolved = match custom_properties {
-            Some(properties) => resolve_custom_value(raw, properties)?,
-            None => {
-                let empty = BTreeMap::new();
-                resolve_custom_value(raw, &empty)?
-            }
-        };
+        let resolved = resolve_custom_value(raw, custom_properties.unwrap_or(&EMPTY))?;
         Some((*rank, *order, resolved))
     }
 
@@ -21821,10 +23595,20 @@ impl CascadeIdentity {
             }
         }
         let Some((winner, _, _, resolved)) = best else {
+            if property == "display" {
+                return Some(Cow::Borrowed(self.4.name()));
+            }
             return initial_animatable_value(property).map(Cow::Borrowed);
         };
         if let Some(keyword) = css_wide_keyword(&resolved) {
             if matches!(keyword, "initial" | "unset") {
+                if property == "display" {
+                    return Some(Cow::Borrowed(if keyword == "initial" {
+                        "inline"
+                    } else {
+                        self.4.name()
+                    }));
+                }
                 return initial_animatable_value(property).map(Cow::Borrowed);
             }
             return None;
@@ -21870,28 +23654,34 @@ impl CascadeIdentity {
         let delay_entry = self
             .raw_entry("transition-delay", cutoff, custom_properties)
             .filter(|(r, o, _)| sh_rank.is_none_or(|sh| (*r, *o) > sh));
+        let behavior_entry = self
+            .raw_entry("transition-behavior", cutoff, custom_properties)
+            .filter(|(r, o, _)| sh_rank.is_none_or(|sh| (*r, *o) > sh));
         if shorthand.is_none()
             && prop_entry.is_none()
             && dur_entry.is_none()
             && timing_entry.is_none()
             && delay_entry.is_none()
+            && behavior_entry.is_none()
         {
             return [None; MAX_TRANSITIONS];
         }
-        let (mut props, mut durations, mut timings, mut delays) = match shorthand {
+        let (mut props, mut durations, mut timings, mut delays, mut behaviors) = match shorthand {
             Some((_, _, value)) => {
                 let items = parse_transition_shorthand_items(&value, self.1, self.2);
                 let props = items.iter().map(|item| item.properties).collect::<Vec<_>>();
                 let durations = items.iter().map(|item| item.duration).collect::<Vec<_>>();
                 let timings = items.iter().map(|item| item.timing).collect::<Vec<_>>();
                 let delays = items.iter().map(|item| item.delay).collect::<Vec<_>>();
-                (props, durations, timings, delays)
+                let behaviors = items.iter().map(|item| item.behavior).collect::<Vec<_>>();
+                (props, durations, timings, delays, behaviors)
             }
             None => (
                 vec![[Some(AnimatableProperty::All), None]],
                 vec![0],
                 vec![Timing::EASE],
                 vec![0],
+                vec![TransitionBehavior::Normal],
             ),
         };
         if let Some((_, _, value)) = prop_entry {
@@ -21906,6 +23696,9 @@ impl CascadeIdentity {
         if let Some((_, _, value)) = delay_entry {
             delays = parse_duration_list(&value);
         }
+        if let Some((_, _, value)) = behavior_entry {
+            behaviors = parse_transition_behavior_list(&value);
+        }
         if props.is_empty() || durations.is_empty() {
             return [None; MAX_TRANSITIONS];
         }
@@ -21915,12 +23708,26 @@ impl CascadeIdentity {
         if delays.is_empty() {
             delays.push(0);
         }
+        if behaviors.is_empty() {
+            behaviors.push(TransitionBehavior::Normal);
+        }
         let mut collected = Vec::with_capacity(props.len());
         for (index, targets) in props.into_iter().enumerate() {
             let duration = durations[index % durations.len()];
             let timing = timings[index % timings.len()];
             let delay = delays[index % delays.len()];
+            let behavior = behaviors[index % behaviors.len()];
             for property in targets.into_iter().flatten() {
+                if property.is_discrete() && behavior != TransitionBehavior::AllowDiscrete {
+                    continue;
+                }
+                let property = if property == AnimatableProperty::All
+                    && behavior == TransitionBehavior::AllowDiscrete
+                {
+                    AnimatableProperty::AllDiscrete
+                } else {
+                    property
+                };
                 collected.push(Transition {
                     property,
                     duration,
@@ -22184,31 +23991,76 @@ pub(crate) fn inherited_custom_properties<'a>(
         return None;
     }
     if document.has_shadow_roots() {
-        return std::iter::successors(Some(node), |&current| document.composed_parent(current))
-            .find_map(|candidate| state.custom_properties.get(&candidate));
+        let mut current = Some(node);
+        while let Some(candidate) = current {
+            if let Some(map) = state.custom_properties.get(&candidate) {
+                return Some(map);
+            }
+            current = document.composed_parent(candidate);
+        }
+        return None;
     }
-    std::iter::once(node)
-        .chain(document.ancestors(node))
-        .find_map(|candidate| state.custom_properties.get(&candidate))
+    // when only one ancestor (typically :root) declares custom properties, avoid per-hop hashing
+    if state.custom_properties.len() == 1
+        && let Some((&owner, map)) = state.custom_properties.iter().next()
+    {
+        let mut current = Some(node);
+        while let Some(candidate) = current {
+            if candidate == owner {
+                return Some(map);
+            }
+            current = document.parent(candidate);
+        }
+        return None;
+    }
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        if let Some(map) = state.custom_properties.get(&candidate) {
+            return Some(map);
+        }
+        current = document.parent(candidate);
+    }
+    None
 }
 
 fn resolve_custom_value<'a>(
     value: &'a str,
-    properties: &BTreeMap<String, String>,
+    properties: &'a BTreeMap<String, String>,
 ) -> Option<Cow<'a, str>> {
     let Some(first) = find_var_function(value) else {
         return Some(Cow::Borrowed(value));
     };
-    resolve_custom_value_inner(value, first, properties, &mut Vec::new()).map(Cow::Owned)
+    // borrow directly without allocating when the entire value is a single non-nested var()
+    if first == 0
+        && value.as_bytes().last() == Some(&b')')
+        && let Some(close) = matching_parenthesis(value, 3)
+        && close + 1 == value.len()
+        && let Some((name, fallback)) = parse_var_arguments(&value[4..close])
+    {
+        if let Some(raw) = properties.get(name) {
+            if find_var_function(raw).is_none() {
+                return Some(Cow::Borrowed(raw.as_str()));
+            }
+        } else {
+            let fb = fallback?;
+            if find_var_function(fb).is_none() {
+                return Some(Cow::Borrowed(fb));
+            }
+        }
+    }
+    let mut output = String::with_capacity(value.len());
+    let mut stack = Vec::new();
+    resolve_custom_value_into(value, first, properties, &mut stack, &mut output)?;
+    Some(Cow::Owned(output))
 }
 
-fn resolve_custom_value_inner(
-    value: &str,
+fn resolve_custom_value_into<'a>(
+    value: &'a str,
     first: usize,
-    properties: &BTreeMap<String, String>,
-    stack: &mut Vec<String>,
-) -> Option<String> {
-    let mut output = String::with_capacity(value.len());
+    properties: &'a BTreeMap<String, String>,
+    stack: &mut Vec<&'a str>,
+    output: &mut String,
+) -> Option<()> {
     let mut cursor = 0;
     let mut next = Some(first);
     while let Some(start) = next {
@@ -22216,30 +24068,47 @@ fn resolve_custom_value_inner(
         let open = start + 3;
         let close = matching_parenthesis(value, open)?;
         let (name, fallback) = parse_var_arguments(&value[open + 1..close])?;
-        let resolve = |raw: &str, stack: &mut Vec<String>| match find_var_function(raw) {
-            Some(at) => resolve_custom_value_inner(raw, at, properties, stack),
-            None => Some(raw.to_string()),
-        };
-        let replacement = if stack.iter().any(|current| current == name) {
-            fallback.and_then(|fallback| resolve(fallback, stack))
+        let write_resolved =
+            |raw: &'a str, stack: &mut Vec<&'a str>, out: &mut String| match find_var_function(raw)
+            {
+                Some(at) => {
+                    let saved = out.len();
+                    if resolve_custom_value_into(raw, at, properties, stack, out).is_none() {
+                        out.truncate(saved);
+                        None
+                    } else {
+                        Some(())
+                    }
+                }
+                None => {
+                    out.push_str(raw);
+                    Some(())
+                }
+            };
+        if stack.contains(&name) {
+            write_resolved(fallback?, stack, output)?;
         } else if let Some(raw) = properties.get(name) {
-            stack.push(name.to_string());
-            let resolved = resolve(raw, stack);
+            stack.push(name);
+            let ok = write_resolved(raw.as_str(), stack, output);
             stack.pop();
-            resolved.or_else(|| fallback.and_then(|fallback| resolve(fallback, stack)))
+            if ok.is_none() {
+                write_resolved(fallback?, stack, output)?;
+            }
         } else {
-            fallback.and_then(|fallback| resolve(fallback, stack))
-        }?;
-        output.push_str(&replacement);
+            write_resolved(fallback?, stack, output)?;
+        }
         cursor = close + 1;
         next = find_var_function(&value[cursor..]).map(|relative| cursor + relative);
     }
     output.push_str(&value[cursor..]);
-    Some(output)
+    Some(())
 }
 
 fn find_var_function(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
     let mut pos = 3;
     while pos < bytes.len() {
         let rel = bytes[pos..].iter().position(|&b| b == b'(')?;
@@ -22253,14 +24122,18 @@ fn find_var_function(value: &str) -> Option<usize> {
 }
 
 fn matching_parenthesis(value: &str, open: usize) -> Option<usize> {
-    let mut depth = 0;
-    for (index, byte) in value.as_bytes().iter().enumerate().skip(open) {
+    let bytes = value.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 1_usize;
+    for (offset, &byte) in bytes[open + 1..].iter().enumerate() {
         match byte {
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(index);
+                    return Some(open + 1 + offset);
                 }
             }
             _ => {}
@@ -23237,139 +25110,169 @@ mod tests {
 
     #[test]
     fn animations_sample_keyframes_against_the_clock() {
-        let stylesheet = Stylesheet::parse(
-            "@keyframes slide { from { width: 40px; background: #000000 } to { width: 240px; background: #ffffff } } .bar { animation: slide 1000ms linear infinite }",
-        )
-        .expect("stylesheet should parse");
-        assert!(stylesheet.has_animations());
-        let mut bar = Element::new("div");
-        bar.attrs.insert("class".to_string(), "bar".to_string());
-        let style_at = |clock: u64, reduced_motion: bool| {
-            stylesheet.style_for(context(
-                &placed(&bar, &[]),
-                &StyleState {
-                    clock,
-                    reduced_motion,
-                    ..StyleState::default()
-                },
-            ))
-        };
-
-        assert_eq!(style_at(0, false).width.resolve(0.0, 16.0), Some(40.0));
-        assert_eq!(style_at(250, false).width.resolve(0.0, 16.0), Some(90.0));
-        assert_eq!(
-            style_at(500, false).background,
-            Color::opaque(128, 128, 128)
-        );
-        // an infinite animation wraps, so the second cycle repeats the first
-        assert_eq!(style_at(1250, false).width.resolve(0.0, 16.0), Some(90.0));
-        // a motion preference stops the animation from applying at all
-        assert_eq!(style_at(500, true).width, Length::Auto);
-
-        let stepped = Stylesheet::parse(
-            "@keyframes fade { 0% { opacity: 1 } 100% { opacity: 0 } } .bar { animation: fade 800ms steps(2, end) infinite }",
-        )
-        .expect("stylesheet should parse");
-        let opacity_at = |clock: u64| {
-            stepped
-                .style_for(context(
-                    &placed(&bar, &[]),
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_slide(bar: &Element) {
+            let stylesheet = Stylesheet::parse(
+                "@keyframes slide { from { width: 40px; background: #000000 } to { width: 240px; background: #ffffff } } .bar { animation: slide 1000ms linear infinite }",
+            )
+            .expect("stylesheet should parse");
+            assert!(stylesheet.has_animations());
+            let style_at = |clock: u64, reduced_motion: bool| {
+                stylesheet.style_for(context(
+                    &placed(bar, &[]),
                     &StyleState {
                         clock,
+                        reduced_motion,
                         ..StyleState::default()
                     },
                 ))
-                .opacity
-        };
-        assert_eq!(opacity_at(100), 1.0);
-        assert_eq!(opacity_at(500), 0.5);
+            };
 
-        let once = Stylesheet::parse(
-            "@keyframes grow { from { width: 10px } to { width: 20px } } .bar { animation: grow 100ms linear }",
-        )
-        .expect("stylesheet should parse");
-        let ended = once.style_for(context(
-            &placed(&bar, &[]),
-            &StyleState {
-                clock: 5_000,
-                ..StyleState::default()
-            },
-        ));
-        assert_eq!(ended.width.resolve(0.0, 16.0), Some(20.0));
+            assert_eq!(style_at(0, false).width.resolve(0.0, 16.0), Some(40.0));
+            assert_eq!(style_at(250, false).width.resolve(0.0, 16.0), Some(90.0));
+            assert_eq!(
+                style_at(500, false).background,
+                Color::opaque(128, 128, 128)
+            );
+            // an infinite animation wraps, so the second cycle repeats the first
+            assert_eq!(style_at(1250, false).width.resolve(0.0, 16.0), Some(90.0));
+            // a motion preference stops the animation from applying at all
+            assert_eq!(style_at(500, true).width, Length::Auto);
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_stepped(bar: &Element) {
+            let stepped = Stylesheet::parse(
+                "@keyframes fade { 0% { opacity: 1 } 100% { opacity: 0 } } .bar { animation: fade 800ms steps(2, end) infinite }",
+            )
+            .expect("stylesheet should parse");
+            let opacity_at = |clock: u64| {
+                stepped
+                    .style_for(context(
+                        &placed(bar, &[]),
+                        &StyleState {
+                            clock,
+                            ..StyleState::default()
+                        },
+                    ))
+                    .opacity
+            };
+            assert_eq!(opacity_at(100), 1.0);
+            assert_eq!(opacity_at(500), 0.5);
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_once(bar: &Element) {
+            let once = Stylesheet::parse(
+                "@keyframes grow { from { width: 10px } to { width: 20px } } .bar { animation: grow 100ms linear }",
+            )
+            .expect("stylesheet should parse");
+            let ended = once.style_for(context(
+                &placed(bar, &[]),
+                &StyleState {
+                    clock: 5_000,
+                    ..StyleState::default()
+                },
+            ));
+            assert_eq!(ended.width.resolve(0.0, 16.0), Some(20.0));
+        }
+
+        let mut bar = Element::new("div");
+        bar.attrs.insert("class".to_string(), "bar".to_string());
+        check_slide(&bar);
+        check_stepped(&bar);
+        check_once(&bar);
     }
 
     #[test]
     fn animations_and_transitions_blend_translate_transforms() {
-        let stylesheet = Stylesheet::parse(
-            "@keyframes slide { from { transform: translateX(0px) } to { transform: translateX(80px) } } .bar { animation: slide 1000ms linear infinite; transform: translate(0px, 0px) }",
-        )
-        .expect("stylesheet should parse");
-        let mut bar = Element::new("div");
-        bar.attrs.insert("class".to_string(), "bar".to_string());
-        let translate_at = |clock: u64| {
-            stylesheet
-                .style_for(context(
-                    &placed(&bar, &[]),
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_slide(bar: &Element) {
+            let stylesheet = Stylesheet::parse(
+                "@keyframes slide { from { transform: translateX(0px) } to { transform: translateX(80px) } } .bar { animation: slide 1000ms linear infinite; transform: translate(0px, 0px) }",
+            )
+            .expect("stylesheet should parse");
+            let translate_at = |clock: u64| {
+                stylesheet
+                    .style_for(context(
+                        &placed(bar, &[]),
+                        &StyleState {
+                            clock,
+                            ..StyleState::default()
+                        },
+                    ))
+                    .translate
+            };
+            assert_eq!(translate_at(250), (Length::px(20.0), Length::px(0.0)));
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_drift(bar: &Element) {
+            // percentages stay relative to the box and mixed units meet in calc()
+            let stepped = Stylesheet::parse(
+                "@keyframes drift { from { transform: translate(10%, 0px) } to { transform: translate(30%, 4em) } } .bar { animation: drift 1000ms linear infinite }",
+            )
+            .expect("stylesheet should parse")
+            .style_for(context(
+                &placed(bar, &[]),
+                &StyleState {
+                    clock: 500,
+                    ..StyleState::default()
+                },
+            ));
+            let (x, y) = stepped.translate;
+            assert_eq!(x.resolve(200.0, 16.0), Some(40.0));
+            assert_eq!(y.resolve(200.0, 16.0), Some(32.0));
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_transition() {
+            let transitioned = Stylesheet::parse(
+                ".card { transform: translate(0px, 0px); transition: transform 400ms linear } .card.lift { transform: translateY(-24px) }",
+            )
+            .expect("stylesheet should parse");
+            let mut card = Element::new("div");
+            card.attrs.insert("class".to_string(), "card".to_string());
+            card.attrs.insert("id".to_string(), "hero".to_string());
+            // a lone element lands on the same node in every fresh document
+            let card_node = placed(&card, &[]).1;
+            let mut style_at = |clock: u64, lifted: bool| {
+                if lifted {
+                    card.attrs
+                        .insert("class".to_string(), "card lift".to_string());
+                } else {
+                    card.attrs.insert("class".to_string(), "card".to_string());
+                }
+                transitioned.style_for(context(
+                    &placed(&card, &[]),
                     &StyleState {
                         clock,
+                        transitions: Shared::new(BTreeMap::from([(
+                            (card_node, AnimatableProperty::Transform),
+                            TransitionState {
+                                from: "translate(0px, 0px)".to_string(),
+                                to: "translateY(-24px)".to_string(),
+                                started: 0,
+                                finishes: 400,
+                                delay: 0,
+                                duration: 400,
+                                timing: Timing::Linear,
+                            },
+                        )])),
                         ..StyleState::default()
                     },
                 ))
-                .translate
-        };
-        assert_eq!(translate_at(250), (Length::px(20.0), Length::px(0.0)));
-        // percentages stay relative to the box and mixed units meet in calc()
-        let stepped = Stylesheet::parse(
-            "@keyframes drift { from { transform: translate(10%, 0px) } to { transform: translate(30%, 4em) } } .bar { animation: drift 1000ms linear infinite }",
-        )
-        .expect("stylesheet should parse")
-        .style_for(context(&placed(&bar, &[]), &StyleState {
-                clock: 500,
-                ..StyleState::default()
-            }));
-        let (x, y) = stepped.translate;
-        assert_eq!(x.resolve(200.0, 16.0), Some(40.0));
-        assert_eq!(y.resolve(200.0, 16.0), Some(32.0));
+            };
+            let (x, y) = style_at(100, true).translate;
+            assert_eq!(x.resolve(100.0, 16.0), Some(0.0));
+            assert_eq!(y.resolve(100.0, 16.0), Some(-6.0));
+        }
 
-        let transitioned = Stylesheet::parse(
-            ".card { transform: translate(0px, 0px); transition: transform 400ms linear } .card.lift { transform: translateY(-24px) }",
-        )
-        .expect("stylesheet should parse");
-        let mut card = Element::new("div");
-        card.attrs.insert("class".to_string(), "card".to_string());
-        card.attrs.insert("id".to_string(), "hero".to_string());
-        // a lone element lands on the same node in every fresh document
-        let card_node = placed(&card, &[]).1;
-        let mut style_at = |clock: u64, lifted: bool| {
-            if lifted {
-                card.attrs
-                    .insert("class".to_string(), "card lift".to_string());
-            } else {
-                card.attrs.insert("class".to_string(), "card".to_string());
-            }
-            transitioned.style_for(context(
-                &placed(&card, &[]),
-                &StyleState {
-                    clock,
-                    transitions: Shared::new(BTreeMap::from([(
-                        (card_node, AnimatableProperty::Transform),
-                        TransitionState {
-                            from: "translate(0px, 0px)".to_string(),
-                            to: "translateY(-24px)".to_string(),
-                            started: 0,
-                            finishes: 400,
-                            delay: 0,
-                            duration: 400,
-                            timing: Timing::Linear,
-                        },
-                    )])),
-                    ..StyleState::default()
-                },
-            ))
-        };
-        let (x, y) = style_at(100, true).translate;
-        assert_eq!(x.resolve(100.0, 16.0), Some(0.0));
-        assert_eq!(y.resolve(100.0, 16.0), Some(-6.0));
+        let mut bar = Element::new("div");
+        bar.attrs.insert("class".to_string(), "bar".to_string());
+        check_slide(&bar);
+        check_drift(&bar);
+        check_transition();
     }
 
     #[test]
@@ -23793,55 +25696,70 @@ mod tests {
 
     #[test]
     fn parses_position_and_overflow_properties() {
-        let stylesheet = Stylesheet::parse(
-            ".overlay { position: absolute; z-index: -2; inset: 10px 20px auto 30px; overflow: clip; }",
-        )
-        .expect("stylesheet should parse");
-        let mut element = Element::new("div");
-        element
-            .attrs
-            .insert("class".to_string(), "overlay".to_string());
-        let style = style_within(
-            &stylesheet,
-            &element,
-            &[],
-            16.0,
-            Color::BLACK,
-            FontWeight::NORMAL,
-        );
-        assert_eq!(style.position, Position::Absolute);
-        assert_eq!(style.z_index, Some(-2));
-        assert_eq!(style.inset.top, Length::px(10.0));
-        assert_eq!(style.inset.right, Length::px(20.0));
-        assert_eq!(style.inset.bottom, Length::Auto);
-        assert_eq!(style.inset.left, Length::px(30.0));
-        assert_eq!(style.overflow, Overflow::Clip);
-        let auto =
-            Stylesheet::parse(".scroll { overflow: auto; }").expect("auto stylesheet should parse");
-        let mut scroll = Element::new("div");
-        scroll
-            .attrs
-            .insert("class".to_string(), "scroll".to_string());
-        assert_eq!(
-            style_within(&auto, &scroll, &[], 16.0, Color::BLACK, FontWeight::NORMAL,).overflow,
-            Overflow::Auto
-        );
-        let sticky = Stylesheet::parse(".sticky { position: sticky; top: 4px; }")
-            .expect("sticky stylesheet should parse");
-        let mut sticky_element = Element::new("div");
-        sticky_element
-            .attrs
-            .insert("class".to_string(), "sticky".to_string());
-        let sticky_style = style_within(
-            &sticky,
-            &sticky_element,
-            &[],
-            16.0,
-            Color::BLACK,
-            FontWeight::NORMAL,
-        );
-        assert_eq!(sticky_style.position, Position::Sticky);
-        assert_eq!(sticky_style.inset.top, Length::px(4.0));
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_overlay() {
+            let stylesheet = Stylesheet::parse(
+                ".overlay { position: absolute; z-index: -2; inset: 10px 20px auto 30px; overflow: clip; }",
+            )
+            .expect("stylesheet should parse");
+            let mut element = Element::new("div");
+            element
+                .attrs
+                .insert("class".to_string(), "overlay".to_string());
+            let style = style_within(
+                &stylesheet,
+                &element,
+                &[],
+                16.0,
+                Color::BLACK,
+                FontWeight::NORMAL,
+            );
+            assert_eq!(style.position, Position::Absolute);
+            assert_eq!(style.z_index, Some(-2));
+            assert_eq!(style.inset.top, Length::px(10.0));
+            assert_eq!(style.inset.right, Length::px(20.0));
+            assert_eq!(style.inset.bottom, Length::Auto);
+            assert_eq!(style.inset.left, Length::px(30.0));
+            assert_eq!(style.overflow, Overflow::Clip);
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_auto_scroll() {
+            let auto = Stylesheet::parse(".scroll { overflow: auto; }")
+                .expect("auto stylesheet should parse");
+            let mut scroll = Element::new("div");
+            scroll
+                .attrs
+                .insert("class".to_string(), "scroll".to_string());
+            assert_eq!(
+                style_within(&auto, &scroll, &[], 16.0, Color::BLACK, FontWeight::NORMAL).overflow,
+                Overflow::Auto
+            );
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_sticky() {
+            let sticky = Stylesheet::parse(".sticky { position: sticky; top: 4px; }")
+                .expect("sticky stylesheet should parse");
+            let mut sticky_element = Element::new("div");
+            sticky_element
+                .attrs
+                .insert("class".to_string(), "sticky".to_string());
+            let sticky_style = style_within(
+                &sticky,
+                &sticky_element,
+                &[],
+                16.0,
+                Color::BLACK,
+                FontWeight::NORMAL,
+            );
+            assert_eq!(sticky_style.position, Position::Sticky);
+            assert_eq!(sticky_style.inset.top, Length::px(4.0));
+        }
+
+        check_overlay();
+        check_auto_scroll();
+        check_sticky();
     }
 
     #[test]
@@ -24626,127 +26544,137 @@ mod tests {
 
     #[test]
     fn scope_specificity_ampersand_in_attr_nested_scope_url_clear_and_shadow_scope() {
-        let sheet = Stylesheet::parse(
-            r#"
-            @scope (.card) {
-                > p { color: #ff0000; }
-                & a[href*="a&b"] { color: #00aa00; }
-            }
-            p.explicit { color: #0000ff; }
-            .host-wrap {
-                @scope (&) to (.stop) {
-                    > span { color: #cc6600; }
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_light_dom_scope() {
+            let sheet = Stylesheet::parse(
+                r#"
+                @scope (.card) {
+                    > p { color: #ff0000; }
+                    & a[href*="a&b"] { color: #00aa00; }
                 }
-            }
-            #fx {
-                filter: blur(4px);
-                filter: url(#f);
-                mask: linear-gradient(#000, #fff);
-                mask: url(#m);
-                clip-path: inset(4px);
-                clip-path: url(#c);
-            }
-            "#,
-        )
-        .expect("stylesheet should parse");
-        let doc = Document::parse_markup(
-            r#"<html><body>
-                <div class="card">
-                    <p id="p1" class="explicit">x</p>
-                    <a id="a1" href="https://example.com/?a&amp;b=1">y</a>
-                </div>
-                <div class="host-wrap">
-                    <span id="s1">in</span>
-                    <div class="stop"><span id="s2">out</span></div>
-                </div>
-                <div id="fx"></div>
-            </body></html>"#,
-        )
-        .expect("document should parse");
-        let state = StyleState::default();
-        // > p inside @scope desugars to :where(:scope) > p (0,0,1), so p.explicit (0,1,1) wins
-        let p1 = doc.find_element_by_id("p1").unwrap();
-        assert_eq!(
-            sheet.style_for(document_context(&doc, p1, &state)).color,
-            Color::opaque(0, 0, 255)
-        );
-        // & inside attribute value is preserved while leading & becomes :where(:scope)
-        let a1 = doc.find_element_by_id("a1").unwrap();
-        assert_eq!(
-            sheet.style_for(document_context(&doc, a1, &state)).color,
-            Color::opaque(0, 0xaa, 0)
-        );
-        // nested @scope inside a style rule normalizes > span and respects to (.stop)
-        let s1 = doc.find_element_by_id("s1").unwrap();
-        let s2 = doc.find_element_by_id("s2").unwrap();
-        assert_eq!(
-            sheet.style_for(document_context(&doc, s1, &state)).color,
-            Color::opaque(0xcc, 0x66, 0)
-        );
-        assert_eq!(
-            sheet.style_for(document_context(&doc, s2, &state)).color,
-            Color::BLACK
-        );
-        // url(#id) clears css filter, mask, and clip-path
-        let fx = doc.find_element_by_id("fx").unwrap();
-        let fx_style = sheet.style_for(document_context(&doc, fx, &state));
-        assert!(fx_style.filter.is_none() && fx_style.svg.filter_url() != 0);
-        assert!(fx_style.masks.is_none() && fx_style.svg.mask_url() != 0);
-        assert!(fx_style.clip_path.is_none() && fx_style.svg.clip_path_url() != 0);
+                p.explicit { color: #0000ff; }
+                .host-wrap {
+                    @scope (&) to (.stop) {
+                        > span { color: #cc6600; }
+                    }
+                }
+                #fx {
+                    filter: blur(4px);
+                    filter: url(#f);
+                    mask: linear-gradient(#000, #fff);
+                    mask: url(#m);
+                    clip-path: inset(4px);
+                    clip-path: url(#c);
+                }
+                "#,
+            )
+            .expect("stylesheet should parse");
+            let doc = Document::parse_markup(
+                r#"<html><body>
+                    <div class="card">
+                        <p id="p1" class="explicit">x</p>
+                        <a id="a1" href="https://example.com/?a&amp;b=1">y</a>
+                    </div>
+                    <div class="host-wrap">
+                        <span id="s1">in</span>
+                        <div class="stop"><span id="s2">out</span></div>
+                    </div>
+                    <div id="fx"></div>
+                </body></html>"#,
+            )
+            .expect("document should parse");
+            let state = StyleState::default();
+            // > p inside @scope desugars to :where(:scope) > p (0,0,1), so p.explicit (0,1,1) wins
+            let p1 = doc.find_element_by_id("p1").unwrap();
+            assert_eq!(
+                sheet.style_for(document_context(&doc, p1, &state)).color,
+                Color::opaque(0, 0, 255)
+            );
+            // & inside attribute value is preserved while leading & becomes :where(:scope)
+            let a1 = doc.find_element_by_id("a1").unwrap();
+            assert_eq!(
+                sheet.style_for(document_context(&doc, a1, &state)).color,
+                Color::opaque(0, 0xaa, 0)
+            );
+            // nested @scope inside a style rule normalizes > span and respects to (.stop)
+            let s1 = doc.find_element_by_id("s1").unwrap();
+            let s2 = doc.find_element_by_id("s2").unwrap();
+            assert_eq!(
+                sheet.style_for(document_context(&doc, s1, &state)).color,
+                Color::opaque(0xcc, 0x66, 0)
+            );
+            assert_eq!(
+                sheet.style_for(document_context(&doc, s2, &state)).color,
+                Color::BLACK
+            );
+            // url(#id) clears css filter, mask, and clip-path
+            let fx = doc.find_element_by_id("fx").unwrap();
+            let fx_style = sheet.style_for(document_context(&doc, fx, &state));
+            assert!(fx_style.filter.is_none() && fx_style.svg.filter_url() != 0);
+            assert!(fx_style.masks.is_none() && fx_style.svg.mask_url() != 0);
+            assert!(fx_style.clip_path.is_none() && fx_style.svg.clip_path_url() != 0);
+        }
 
-        // @scope wrapping ::part and ::slotted restricts matching to scoped hosts and slots
-        let mut sdoc = Document::parse_markup(
-            r#"<html><body>
-                <div class="zone"><div id="h1"><em id="l1">a</em></div></div>
-                <div id="h2"><em id="l2">b</em></div>
-            </body></html>"#,
-        )
-        .expect("shadow doc");
-        let h1 = sdoc.find_element_by_id("h1").unwrap();
-        let h2 = sdoc.find_element_by_id("h2").unwrap();
-        let sr1 = sdoc.attach_shadow(h1, true).unwrap();
-        let sr2 = sdoc.attach_shadow(h2, true).unwrap();
-        let populate_shadow = |doc: &mut Document, sr: NodeId, wrapper_class: &str| -> NodeId {
-            let style_el = doc.create_element("style");
-            let text = doc.create_text("@scope (.in) { ::slotted(em) { color: #00cc44; } }");
-            doc.append_child(style_el, text).unwrap();
-            doc.append_child(sr, style_el).unwrap();
-            let wrap = doc.create_element("div");
-            doc.set_attribute(wrap, "class", wrapper_class.to_string());
-            let slot = doc.create_element("slot");
-            doc.append_child(wrap, slot).unwrap();
-            doc.append_child(sr, wrap).unwrap();
-            let part = doc.create_element("span");
-            doc.set_attribute(part, "part", "p".to_string());
-            doc.append_child(sr, part).unwrap();
-            part
-        };
-        let p_in_zone = populate_shadow(&mut sdoc, sr1, "in");
-        let p_out_zone = populate_shadow(&mut sdoc, sr2, "other");
-        let outer = Stylesheet::parse("@scope (.zone) { ::part(p) { color: #aa0055; } }")
-            .expect("outer sheet");
-        assert_eq!(
-            outer
-                .style_for(document_context(&sdoc, p_in_zone, &state))
-                .color,
-            Color::opaque(0xaa, 0, 0x55)
-        );
-        assert_eq!(
-            outer
-                .style_for(document_context(&sdoc, p_out_zone, &state))
-                .color,
-            Color::BLACK
-        );
-        let l1 = sdoc.find_element_by_id("l1").unwrap();
-        let l2 = sdoc.find_element_by_id("l2").unwrap();
-        assert_eq!(
-            outer.style_for(document_context(&sdoc, l1, &state)).color,
-            Color::opaque(0, 0xcc, 0x44)
-        );
-        assert_eq!(
-            outer.style_for(document_context(&sdoc, l2, &state)).color,
-            Color::BLACK
-        );
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_shadow_dom_scope() {
+            // @scope wrapping ::part and ::slotted restricts matching to scoped hosts and slots
+            let mut sdoc = Document::parse_markup(
+                r#"<html><body>
+                    <div class="zone"><div id="h1"><em id="l1">a</em></div></div>
+                    <div id="h2"><em id="l2">b</em></div>
+                </body></html>"#,
+            )
+            .expect("shadow doc");
+            let state = StyleState::default();
+            let h1 = sdoc.find_element_by_id("h1").unwrap();
+            let h2 = sdoc.find_element_by_id("h2").unwrap();
+            let sr1 = sdoc.attach_shadow(h1, true).unwrap();
+            let sr2 = sdoc.attach_shadow(h2, true).unwrap();
+            let populate_shadow = |doc: &mut Document, sr: NodeId, wrapper_class: &str| -> NodeId {
+                let style_el = doc.create_element("style");
+                let text = doc.create_text("@scope (.in) { ::slotted(em) { color: #00cc44; } }");
+                doc.append_child(style_el, text).unwrap();
+                doc.append_child(sr, style_el).unwrap();
+                let wrap = doc.create_element("div");
+                doc.set_attribute(wrap, "class", wrapper_class.to_string());
+                let slot = doc.create_element("slot");
+                doc.append_child(wrap, slot).unwrap();
+                doc.append_child(sr, wrap).unwrap();
+                let part = doc.create_element("span");
+                doc.set_attribute(part, "part", "p".to_string());
+                doc.append_child(sr, part).unwrap();
+                part
+            };
+            let p_in_zone = populate_shadow(&mut sdoc, sr1, "in");
+            let p_out_zone = populate_shadow(&mut sdoc, sr2, "other");
+            let outer = Stylesheet::parse("@scope (.zone) { ::part(p) { color: #aa0055; } }")
+                .expect("outer sheet");
+            assert_eq!(
+                outer
+                    .style_for(document_context(&sdoc, p_in_zone, &state))
+                    .color,
+                Color::opaque(0xaa, 0, 0x55)
+            );
+            assert_eq!(
+                outer
+                    .style_for(document_context(&sdoc, p_out_zone, &state))
+                    .color,
+                Color::BLACK
+            );
+            let l1 = sdoc.find_element_by_id("l1").unwrap();
+            let l2 = sdoc.find_element_by_id("l2").unwrap();
+            assert_eq!(
+                outer.style_for(document_context(&sdoc, l1, &state)).color,
+                Color::opaque(0, 0xcc, 0x44)
+            );
+            assert_eq!(
+                outer.style_for(document_context(&sdoc, l2, &state)).color,
+                Color::BLACK
+            );
+        }
+
+        check_light_dom_scope();
+        check_shadow_dom_scope();
     }
 
     #[test]
@@ -24831,65 +26759,74 @@ mod tests {
 
     #[test]
     fn border_none_flex_calc_delay_indexing_and_transition_tail_truncation() {
-        let sheet = Stylesheet::parse(
-            "
-            #none { border: none; border-top: hidden; flex: 1 0 calc(50% - 10px); }
-            #delayed { transition-property: width; transition-duration: 0s; transition-delay: 200ms; }
-            #zero { transition-property: width; transition-duration: 0s; transition-delay: 0s; }
-            #many {
-                transition-property: width, height, margin-top, margin-right, margin-bottom,
-                    margin-left, padding-top, padding-right, padding-bottom, padding-left,
-                    top, right, bottom, left, opacity;
-                transition-duration: 100ms;
-            }
-            ",
-        )
-        .unwrap();
-        assert!(sheet.has_transitions());
-        let delayed_only = Stylesheet::parse(
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_has_transitions(css: &str, expected: bool) {
+            let sheet = Stylesheet::parse(css).unwrap();
+            assert_eq!(sheet.has_transitions(), expected);
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_cascade_and_truncation() {
+            let sheet = Stylesheet::parse(
+                "
+                #none { border: none; border-top: hidden; flex: 1 0 calc(50% - 10px); }
+                #delayed { transition-property: width; transition-duration: 0s; transition-delay: 200ms; }
+                #zero { transition-property: width; transition-duration: 0s; transition-delay: 0s; }
+                #many {
+                    transition-property: width, height, margin-top, margin-right, margin-bottom,
+                        margin-left, padding-top, padding-right, padding-bottom, padding-left,
+                        top, right, bottom, left, opacity;
+                    transition-duration: 100ms;
+                }
+                ",
+            )
+            .unwrap();
+            assert!(sheet.has_transitions());
+
+            let doc = Document::parse_markup(
+                "<div id='none'></div><div id='delayed'></div><div id='many'></div>",
+            )
+            .unwrap();
+            let state = StyleState::default();
+            let none_el = doc.find_element_by_id("none").unwrap();
+            let none_id = sheet.cascade_identity(document_context(&doc, none_el, &state));
+            assert_eq!(
+                none_id.value("border-bottom-width", None).as_deref(),
+                Some("0px")
+            );
+            assert_eq!(
+                none_id.value("border-top-width", None).as_deref(),
+                Some("0px")
+            );
+            assert_eq!(none_id.value("flex-grow", None).as_deref(), Some("1"));
+            assert_eq!(none_id.value("flex-shrink", None).as_deref(), Some("0"));
+            assert_eq!(
+                none_id.value("flex-basis", None).as_deref(),
+                Some("calc(50% - 10px)")
+            );
+            let none_style = sheet.style_for(document_context(&doc, none_el, &state));
+            assert_eq!(none_style.flex_grow, 1.0);
+            assert_eq!(none_style.flex_shrink, 0.0);
+            assert_eq!(none_style.flex_basis.resolve(200.0, 16.0), Some(90.0));
+
+            // 15 properties must reverse before truncating to max transitions so the last 12 win
+            let many_el = doc.find_element_by_id("many").unwrap();
+            let many_id = sheet.cascade_identity(document_context(&doc, many_el, &state));
+            let many_list: Vec<_> = many_id.transitions(None).into_iter().flatten().collect();
+            assert_eq!(many_list.len(), MAX_TRANSITIONS);
+            assert_eq!(many_list[0].property, AnimatableProperty::Opacity);
+            assert_eq!(many_list[1].property, AnimatableProperty::Left);
+            assert_eq!(many_list[2].property, AnimatableProperty::Bottom);
+        }
+
+        check_has_transitions(
             "#d { transition-property: width; transition-duration: 0s; transition-delay: 150ms; }",
-        )
-        .unwrap();
-        assert!(delayed_only.has_transitions());
-        let zero_only = Stylesheet::parse(
+            true,
+        );
+        check_has_transitions(
             "#z { transition-property: width; transition-duration: 0s; transition-delay: 0s; }",
-        )
-        .unwrap();
-        assert!(!zero_only.has_transitions());
-
-        let doc = Document::parse_markup(
-            "<div id='none'></div><div id='delayed'></div><div id='many'></div>",
-        )
-        .unwrap();
-        let state = StyleState::default();
-        let none_el = doc.find_element_by_id("none").unwrap();
-        let none_id = sheet.cascade_identity(document_context(&doc, none_el, &state));
-        assert_eq!(
-            none_id.value("border-bottom-width", None).as_deref(),
-            Some("0px")
+            false,
         );
-        assert_eq!(
-            none_id.value("border-top-width", None).as_deref(),
-            Some("0px")
-        );
-        assert_eq!(none_id.value("flex-grow", None).as_deref(), Some("1"));
-        assert_eq!(none_id.value("flex-shrink", None).as_deref(), Some("0"));
-        assert_eq!(
-            none_id.value("flex-basis", None).as_deref(),
-            Some("calc(50% - 10px)")
-        );
-        let none_style = sheet.style_for(document_context(&doc, none_el, &state));
-        assert_eq!(none_style.flex_grow, 1.0);
-        assert_eq!(none_style.flex_shrink, 0.0);
-        assert_eq!(none_style.flex_basis.resolve(200.0, 16.0), Some(90.0));
-
-        // 15 properties must reverse before truncating to MAX_TRANSITIONS so the last 12 win
-        let many_el = doc.find_element_by_id("many").unwrap();
-        let many_id = sheet.cascade_identity(document_context(&doc, many_el, &state));
-        let many_list: Vec<_> = many_id.transitions(None).into_iter().flatten().collect();
-        assert_eq!(many_list.len(), MAX_TRANSITIONS);
-        assert_eq!(many_list[0].property, AnimatableProperty::Opacity);
-        assert_eq!(many_list[1].property, AnimatableProperty::Left);
-        assert_eq!(many_list[2].property, AnimatableProperty::Bottom);
+        check_cascade_and_truncation();
     }
 }

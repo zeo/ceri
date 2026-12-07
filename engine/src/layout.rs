@@ -1642,8 +1642,14 @@ pub fn layout_with_state(
 ) -> LayoutDocument {
     let _profile = crate::profile::scope("layout");
     CONTAINERS.with(|containers| containers.borrow_mut().clear());
-    HAS_TOP_LAYER.with(|flag| flag.set(!style_state.top_layer.is_empty()));
-    TOP_LAYER.with(|layer| layer.borrow_mut().clone_from(&style_state.top_layer));
+    let overlay_top = crate::css::Stylesheet::active_overlay_transitions(style_state);
+    HAS_TOP_LAYER
+        .with(|flag| flag.set(!style_state.top_layer.is_empty() || !overlay_top.is_empty()));
+    TOP_LAYER.with(|layer| {
+        let mut layer = layer.borrow_mut();
+        layer.clone_from(&style_state.top_layer);
+        layer.extend(overlay_top);
+    });
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
         root_font_size: 16.0,
@@ -1655,6 +1661,7 @@ pub fn layout_with_state(
     }
     let style_state = &computed_state;
     let _styles = crate::css::memoize_styles();
+    stylesheet.sync_starting_styles(document, style_state);
     let root_font = root_font_size(document, stylesheet, viewport, style_state);
     let _root_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
@@ -3945,7 +3952,8 @@ fn layout_document_children(
                 },
             )
     };
-    for &node in &style_state.top_layer {
+    let overlay_top = crate::css::Stylesheet::active_overlay_transitions(style_state);
+    for node in style_state.top_layer.iter().copied().chain(overlay_top) {
         let backdrop = Subject {
             document,
             node,
@@ -6946,7 +6954,7 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
     };
     let mut reach = stylesheet.selector_reach();
     if reach == SelectorReach::Anywhere && elements().next().is_some() {
-        let Some(roots) = stylesheet.has_reach(document, elements()) else {
+        let Some(roots) = stylesheet.has_reach_since(document, &written, kept.since) else {
             crate::profile::count("kept: all answers reached");
             kept.boxes.clear();
             kept.widths.clear();
@@ -10408,14 +10416,38 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
     }
 
-    // line cross sizes
+    // line cross sizes (css flexbox 9.4 includes baseline shims for row lines)
     let mut line_cross = lines
         .iter()
         .map(|line| {
-            items[line.clone()]
-                .iter()
-                .map(|item| item.laid_cross(row) + item.cross_margins(row))
-                .fold(0.0, f32::max)
+            let mut max_non_baseline = 0.0_f32;
+            let mut max_ascent = 0.0_f32;
+            let mut max_descent = 0.0_f32;
+            let mut has_baseline = false;
+            for item in &items[line.clone()] {
+                if row
+                    && !vertical
+                    && !item.auto_margins[2]
+                    && !item.auto_margins[3]
+                    && item.align(style.align_items) == AlignItems::Baseline
+                    && let Some(layout) = item.layout.as_ref()
+                {
+                    let ascent = item.margin.top + baseline_offset(layout);
+                    let descent =
+                        (layout.rect.height - baseline_offset(layout)) + item.margin.bottom;
+                    max_ascent = max_ascent.max(ascent);
+                    max_descent = max_descent.max(descent);
+                    has_baseline = true;
+                } else {
+                    max_non_baseline =
+                        max_non_baseline.max(item.laid_cross(row) + item.cross_margins(row));
+                }
+            }
+            if has_baseline {
+                max_non_baseline.max(max_ascent + max_descent)
+            } else {
+                max_non_baseline
+            }
         })
         .collect::<Vec<_>>();
     let bound_cross = |cross: f32| {
@@ -10462,6 +10494,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     };
 
     let mut children = Vec::with_capacity(items.len());
+    let mut first_line_baseline: Option<f32> = None;
     for (line_index, line) in lines.iter().enumerate() {
         let cross_size = line_cross[line_index];
         // stretched items take the line's cross size
@@ -10514,13 +10547,23 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         };
         let (start, between) = justify_offsets(style.justify_content, free, line.len());
         // in a row, baseline-aligned items share the lowest of their baselines
-        let line_baseline = items[line.clone()]
-            .iter()
-            .filter(|item| {
-                row && !vertical && item.align(style.align_items) == AlignItems::Baseline
-            })
-            .filter_map(|item| Some(item.margin.top + baseline_offset(item.layout.as_ref()?)))
-            .fold(0.0_f32, f32::max);
+        let mut line_baseline = 0.0_f32;
+        let mut line_has_baseline = false;
+        if row && !vertical {
+            for item in &items[line.clone()] {
+                if !item.auto_margins[2]
+                    && !item.auto_margins[3]
+                    && item.align(style.align_items) == AlignItems::Baseline
+                    && let Some(layout) = item.layout.as_ref()
+                {
+                    line_baseline = line_baseline.max(item.margin.top + baseline_offset(layout));
+                    line_has_baseline = true;
+                }
+            }
+            if line_index == 0 && line_has_baseline && !cross_reverse {
+                first_line_baseline = Some(content_y + cross_cursor + line_baseline);
+            }
+        }
         let mut cursor = start;
         for item in &mut items[line.clone()] {
             let Some(mut child) = item.layout.take() else {
@@ -10708,16 +10751,21 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
     };
-    if row {
-        layout.flow_meta = layout
-            .children
-            .iter()
-            .find(|item| !item.position.is_out_of_flow())
-            .map_or(BoxFlowMeta::None, |item| {
-                BoxFlowMeta::RowBaseline(
-                    first_baseline(item).unwrap_or(item.rect.y + item.rect.height) - layout.rect.y,
-                )
-            });
+    if !vertical {
+        layout.flow_meta = if let Some(baseline_y) = first_line_baseline {
+            BoxFlowMeta::RowBaseline(baseline_y - layout.rect.y)
+        } else {
+            layout
+                .children
+                .iter()
+                .find(|item| !item.position.is_out_of_flow())
+                .map_or(BoxFlowMeta::None, |item| {
+                    BoxFlowMeta::RowBaseline(
+                        first_baseline(item).unwrap_or(item.rect.y + item.rect.height)
+                            - layout.rect.y,
+                    )
+                })
+        };
     }
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -11318,7 +11366,14 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 .collect(),
             collapsed: column_collapsed[start..start + span].to_vec(),
             parent_gap: column_gap,
+            baselines: Vec::new(),
         }
+    };
+    // estimate auto row heights as single-row items lay out so later rows hit final y without cloning
+    let mut est_row_h = if row_tracks.len() > 1 {
+        vec![0.0_f32; row_tracks.len()]
+    } else {
+        Vec::new()
     };
     for (index, item) in items.iter_mut().enumerate() {
         let cell_width = span_size(&column_offsets, &column_sizes, item.area[0]);
@@ -11385,17 +11440,45 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         };
         item.width = width;
+        let row_idx = item.area[1].0;
+        let approx_y = fixed_row_y
+            .get(row_idx)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| {
+                if row_idx == 0 || est_row_h.is_empty() {
+                    return 0.0;
+                }
+                let mut y = 0.0_f32;
+                let mut seen_open = false;
+                for (r, &height) in est_row_h.iter().enumerate().take(row_idx) {
+                    if row_collapsed.get(r).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if seen_open {
+                        y += row_gap;
+                    }
+                    y += height;
+                    seen_open = true;
+                }
+                if seen_open && !row_collapsed.get(row_idx).copied().unwrap_or(false) {
+                    y += row_gap;
+                }
+                y
+            });
         let origin = (
             content_x + column_offsets[item.area[0].0],
-            content_y
-                + fixed_row_y
-                    .get(item.area[1].0)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(0.0),
+            content_y + approx_y,
         );
         let ortho_height = ortho_height_for(item);
         item.layout = lay_out(item, origin, cell_width, ortho_height, None);
+        if item.area[1].1 == 1
+            && row_idx < est_row_h.len()
+            && let Some(laid) = item.layout.as_ref()
+        {
+            let h = laid.rect.height + item.margin.top + item.margin.bottom;
+            est_row_h[row_idx] = est_row_h[row_idx].max(h);
+        }
     }
 
     let row_contributors = if has_row_subgrid {
@@ -11434,6 +11517,14 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             .map(|item| (item.area[1].0, item.area[1].1))
             .collect::<Vec<_>>(),
     };
+    // shared row baselines across direct items and row-subgrid descendants, used for shims and alignment
+    let row_baselines = compute_grid_row_baselines(
+        &items,
+        &subgrids,
+        row_tracks.len(),
+        row_gap,
+        style.align_items,
+    );
     let size_rows = |available: Option<f32>| {
         size_grid_tracks(
             GridAxis {
@@ -11446,16 +11537,40 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             },
             &row_items,
             &mut |index, _| match &row_contributors {
-                None => grid_item_row_contribution(&items[index], font_size),
+                None => grid_item_row_with_shim(
+                    &items[index],
+                    style.align_items,
+                    font_size,
+                    &row_baselines,
+                ),
                 Some(contributors) => match &contributors[index] {
-                    TrackContributor::Direct(item_index, _) => {
-                        grid_item_row_contribution(&items[*item_index], font_size)
-                    }
+                    TrackContributor::Direct(item_index, _) => grid_item_row_with_shim(
+                        &items[*item_index],
+                        style.align_items,
+                        font_size,
+                        &row_baselines,
+                    ),
                     TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
-                    TrackContributor::SubgridLeaf { path, extra, .. } => {
+                    TrackContributor::SubgridLeaf {
+                        path,
+                        extra,
+                        span: (start, span),
+                    } => {
                         let (owner, leaf) = lookup_subgrid_leaf(&subgrids, path);
+                        let shim = if *span == 1 && !row_baselines.is_empty() {
+                            subgrid_leaf_baseline_shim(
+                                &subgrids,
+                                path,
+                                row_gap,
+                                owner.style.align_items,
+                                leaf,
+                                row_baselines.get(*start).copied().unwrap_or(0.0),
+                            )
+                        } else {
+                            0.0
+                        };
                         grid_item_row_contribution(leaf, owner.font_size)
-                            .map(|value| (value + *extra).max(0.0))
+                            .map(|value| (value + *extra + shim).max(0.0))
                     }
                 },
             },
@@ -11491,29 +11606,16 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 .collect(),
             collapsed: row_collapsed[start..start + span].to_vec(),
             parent_gap: row_gap,
+            baselines: if row_baselines.is_empty() {
+                Vec::new()
+            } else {
+                row_baselines[start..start + span].to_vec()
+            },
         }
     };
 
-    // baseline-aligned items in a row share the lowest of their baselines
-    let has_baseline = items
-        .iter()
-        .any(|item| item.layout.is_some() && align(item) == AlignItems::Baseline);
-    let mut row_baselines = if has_baseline {
-        vec![0.0_f32; row_sizes.len()]
-    } else {
-        Vec::new()
-    };
-    if has_baseline {
-        for item in &items {
-            if let Some(child) = &item.layout
-                && align(item) == AlignItems::Baseline
-            {
-                let row = &mut row_baselines[item.area[1].0];
-                *row = row.max(item.margin.top + baseline_offset(child));
-            }
-        }
-    }
     let mut children = Vec::with_capacity(items.len());
+    let mut grid_order: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
     for (index, item) in items.iter_mut().enumerate() {
         let cell_width = span_size(&column_offsets, &column_sizes, item.area[0]);
         let cell_x = if style.rtl {
@@ -11536,6 +11638,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     box_opacity,
                     &subgrid_env,
                 );
+                grid_order.push((item.area[1].0, item.area[0].0, children.len()));
                 children.push(Rc::new(sub_box));
                 continue;
             }
@@ -11570,6 +11673,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             if offset != (0.0, 0.0) {
                 translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
             }
+            grid_order.push((item.area[1].0, item.area[0].0, children.len()));
             children.push(child);
             continue;
         }
@@ -11620,12 +11724,23 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         if offset != (0.0, 0.0) {
             translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
         }
+        grid_order.push((item.area[1].0, item.area[0].0, children.len()));
         children.push(child);
     }
     let rect = Rect {
         height: content_height + padding.top + padding.bottom + border.top + border.bottom,
         ..rect
     };
+    let grid_flow_meta = grid_container_baseline(
+        &children,
+        &mut grid_order,
+        row_baselines
+            .first()
+            .copied()
+            .filter(|&b| b > 0.0)
+            .and_then(|b| row_offsets.first().map(|&y| content_y + y + b)),
+        rect.y,
+    );
     let flags = child_flags(&children);
     let has_child_shift = flags.has_child_shift;
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
@@ -11687,7 +11802,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        flow_meta: BoxFlowMeta::None,
+        flow_meta: grid_flow_meta,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -13015,6 +13130,8 @@ struct FragmentAtom {
 fn can_split_block_lines(layout_box: &LayoutBox) -> bool {
     !layout_box.text.is_empty()
         && layout_box.children.iter().all(|c| c.inline)
+        && layout_box.position != Position::Sticky
+        && !layout_box.has_sticky
         && layout_box.transform.is_none()
         && layout_box.svg.is_none()
         && layout_box.control.is_none()
@@ -13519,20 +13636,57 @@ fn layout_multicol_element(
         };
         let mut col_children = Vec::new();
         let mut col_text = Vec::new();
+        let mut col_groups: Vec<(f32, Vec<Rc<LayoutBox>>)> = Vec::with_capacity(columns.len());
         for (c, col_indices) in columns.iter().enumerate() {
             if col_indices.is_empty() {
                 continue;
             }
+            let cx = col_x_for(c);
+            let mut slice_children = Vec::new();
             let h = materialize_fragment_slice(
                 atoms,
                 col_indices,
-                col_x_for(c),
+                cx,
                 seg_top,
                 false,
                 &mut col_text,
-                &mut col_children,
+                &mut slice_children,
             );
             seg_height = seg_height.max(h);
+            col_groups.push((cx, slice_children));
+        }
+        for (cx, slice_children) in col_groups {
+            // wrap columns holding sticky descendants so sticky clamping stays inside the column fragment
+            if slice_children.iter().any(|child| holds_sticky(child)) {
+                let col_flags = child_flags(&slice_children);
+                let mut col_box = anonymous_box(
+                    node.node,
+                    Rect {
+                        x: cx,
+                        y: seg_top,
+                        width: col_width,
+                        height: seg_height,
+                    },
+                    Vec::new(),
+                    (font_size, style.cursor),
+                    1.0,
+                );
+                col_box.tag = "::column".to_string();
+                col_box.pointer_events = false;
+                col_box.selectable = false;
+                col_box.children = slice_children;
+                col_box.has_child_shift = col_flags.has_child_shift;
+                col_box.has_sticky = col_flags.has_sticky;
+                col_box.has_stacking_descendant = col_flags.has_stacking_descendant;
+                col_box.has_backdrop_filter = col_flags.has_backdrop_filter;
+                col_box.has_blend_descendant = col_flags.has_blend_descendant;
+                col_box.has_blend_subtree = col_flags.has_blend_subtree;
+                col_box.has_auto_visibility = col_flags.has_auto_visibility;
+                col_box.has_anchor_data = col_flags.has_anchor_data;
+                col_children.push(Rc::new(col_box));
+            } else {
+                col_children.extend(slice_children);
+            }
         }
         // draw column rules centered in each gap between adjacent populated columns, beneath content
         let used_cols = columns.len();
@@ -14908,6 +15062,8 @@ struct SubgridAxisSlice {
     tracks: Vec<(f32, f32)>,
     collapsed: Vec<bool>,
     parent_gap: f32,
+    // shared baseline offsets from each track's start when baseline-aligned items exist
+    baselines: Vec<f32>,
 }
 
 enum TrackContributor {
@@ -15695,13 +15851,206 @@ fn slice_edges(
     edges: &[(f32, f32)],
     collapsed: &[bool],
     parent_gap: f32,
+    baselines: &[f32],
     (start, span): (usize, usize),
 ) -> SubgridAxisSlice {
     SubgridAxisSlice {
         tracks: edges[start..start + span].to_vec(),
         collapsed: collapsed[start..start + span].to_vec(),
         parent_gap,
+        baselines: if baselines.is_empty() {
+            Vec::new()
+        } else {
+            baselines[start..start + span].to_vec()
+        },
     }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn compute_grid_row_baselines(
+    items: &[GridItem<'_>],
+    subgrids: &[Option<Box<PreparedSubgrid<'_>>>],
+    row_count: usize,
+    row_gap: f32,
+    align_items: AlignItems,
+) -> Vec<f32> {
+    let mut baselines = vec![0.0_f32; row_count];
+    let mut any = false;
+    let zero_deltas = vec![0.0_f32; row_count];
+    for (index, item) in items.iter().enumerate() {
+        if let Some(sub) = subgrids.get(index).and_then(|s| s.as_deref())
+            && sub.subgridded[1]
+        {
+            if collect_subgrid_row_baselines(
+                sub,
+                item.area[1].0,
+                &zero_deltas,
+                row_gap,
+                &mut baselines,
+            ) {
+                any = true;
+            }
+            continue;
+        }
+        let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
+            .unwrap_or(item.style.align_self.unwrap_or(align_items));
+        if item_align == AlignItems::Baseline
+            && let Some(child) = item.layout.as_ref()
+            && let Some(slot) = baselines.get_mut(item.area[1].0)
+        {
+            *slot = slot.max(item.margin.top + baseline_offset(child));
+            any = true;
+        }
+    }
+    if any { baselines } else { Vec::new() }
+}
+
+fn collect_subgrid_row_baselines(
+    sub: &PreparedSubgrid<'_>,
+    parent_row_start: usize,
+    parent_deltas: &[f32],
+    parent_gap: f32,
+    baselines: &mut [f32],
+) -> bool {
+    let span = sub.counts[1];
+    let start_mbp = sub.margin.top + sub.border.top + sub.padding.top;
+    let half_diff = (sub.gaps[1] - parent_gap) * 0.5;
+    let mut sub_deltas = Vec::with_capacity(span);
+    for r in 0..span {
+        let base = parent_deltas
+            .get(parent_row_start + r)
+            .copied()
+            .unwrap_or(0.0);
+        let step = if r == 0 { start_mbp } else { half_diff };
+        sub_deltas.push(base + step);
+    }
+    let mut any = false;
+    for (index, item) in sub.items.iter().enumerate() {
+        if let Some(child_sub) = sub.nested[index].as_deref()
+            && child_sub.subgridded[1]
+        {
+            if collect_subgrid_row_baselines(
+                child_sub,
+                item.area[1].0,
+                &sub_deltas,
+                sub.gaps[1],
+                baselines,
+            ) {
+                any = true;
+            }
+            continue;
+        }
+        let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
+            .unwrap_or(item.style.align_self.unwrap_or(sub.style.align_items));
+        if item_align == AlignItems::Baseline
+            && let Some(child) = item.layout.as_ref()
+        {
+            let local_r = item.area[1].0;
+            let parent_r = parent_row_start + local_r;
+            if let Some(slot) = baselines.get_mut(parent_r) {
+                let delta = sub_deltas.get(local_r).copied().unwrap_or(0.0);
+                *slot = slot.max(delta + item.margin.top + baseline_offset(child));
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+fn grid_item_row_with_shim(
+    item: &GridItem<'_>,
+    align_items: AlignItems,
+    font_size: f32,
+    row_baselines: &[f32],
+) -> [f32; 3] {
+    let mut contrib = grid_item_row_contribution(item, font_size);
+    if row_baselines.is_empty() || item.area[1].1 != 1 {
+        return contrib;
+    }
+    let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
+        .unwrap_or(item.style.align_self.unwrap_or(align_items));
+    if item_align == AlignItems::Baseline
+        && let Some(child) = item.layout.as_ref()
+    {
+        let shared = row_baselines.get(item.area[1].0).copied().unwrap_or(0.0);
+        let shim = (shared - (item.margin.top + baseline_offset(child))).max(0.0);
+        if shim > 0.0 {
+            contrib = contrib.map(|v| v + shim);
+        }
+    }
+    contrib
+}
+
+fn subgrid_leaf_baseline_shim(
+    roots: &[Option<Box<PreparedSubgrid<'_>>>],
+    path: &[usize],
+    root_gap: f32,
+    owner_align: AlignItems,
+    leaf: &GridItem<'_>,
+    shared_baseline: f32,
+) -> f32 {
+    if shared_baseline <= 0.0 {
+        return 0.0;
+    }
+    let item_align = auto_margin_alignment(leaf.style.margin.top, leaf.style.margin.bottom)
+        .unwrap_or(leaf.style.align_self.unwrap_or(owner_align));
+    if item_align != AlignItems::Baseline {
+        return 0.0;
+    }
+    let Some(child) = leaf.layout.as_ref() else {
+        return 0.0;
+    };
+    let mut top_delta = 0.0_f32;
+    let mut current = roots[path[0]].as_deref().expect("subgrid leaf root exists");
+    let mut prev_gap = root_gap;
+    let mut chain: Vec<(&PreparedSubgrid<'_>, f32, usize)> = Vec::with_capacity(path.len());
+    for &step in &path[1..path.len() - 1] {
+        chain.push((current, prev_gap, current.items[step].area[1].0));
+        prev_gap = current.gaps[1];
+        current = current.nested[step]
+            .as_deref()
+            .expect("nested subgrid exists");
+    }
+    chain.push((current, prev_gap, leaf.area[1].0));
+    let mut accum_row = 0_usize;
+    for (sub, parent_gap, row_in_sub) in chain.into_iter().rev() {
+        accum_row += row_in_sub;
+        top_delta += if accum_row == 0 {
+            sub.margin.top + sub.border.top + sub.padding.top
+        } else {
+            (sub.gaps[1] - parent_gap) * 0.5
+        };
+    }
+    (shared_baseline - (top_delta + leaf.margin.top + baseline_offset(child))).max(0.0)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn grid_container_baseline(
+    children: &[Rc<LayoutBox>],
+    grid_order: &mut [(usize, usize, usize)],
+    row_0_baseline_y: Option<f32>,
+    container_y: f32,
+) -> BoxFlowMeta {
+    if let Some(y) = row_0_baseline_y {
+        return BoxFlowMeta::RowBaseline(y - container_y);
+    }
+    if grid_order.is_empty() {
+        return BoxFlowMeta::None;
+    }
+    grid_order.sort_by_key(|&(row, col, idx)| (row, col, idx));
+    let first_row = grid_order[0].0;
+    for &(row, _, idx) in grid_order.iter() {
+        if row != first_row {
+            break;
+        }
+        if let Some(y) = first_baseline(&children[idx]) {
+            return BoxFlowMeta::RowBaseline(y - container_y);
+        }
+    }
+    let first = &children[grid_order[0].2];
+    BoxFlowMeta::RowBaseline(
+        first_baseline(first).unwrap_or(first.rect.y + first.rect.height) - container_y,
+    )
 }
 
 fn resolve_subgrid_own_columns(
@@ -15839,7 +16188,7 @@ fn prepare_subgrid_for_rows(
         let cell_width = (cell_end_x - cell_start_x).max(0.0);
         if let Some(child_sub) = sub.nested[index].as_deref_mut() {
             let child_col_slice = child_sub.subgridded[0]
-                .then(|| slice_edges(&col_edges, col_collapsed, col_gap, area_col));
+                .then(|| slice_edges(&col_edges, col_collapsed, col_gap, &[], area_col));
             if child_sub.subgridded[1] {
                 prepare_subgrid_for_rows(
                     child_sub,
@@ -16002,7 +16351,7 @@ fn finalize_subgrid(
             let cell_width = (cell_end_x - cell_start_x).max(0.0);
             if let Some(child_sub) = sub.nested[index].as_deref_mut() {
                 let child_col_slice = child_sub.subgridded[0]
-                    .then(|| slice_edges(&col_edges, &col_collapsed, sub.gaps[0], area_col));
+                    .then(|| slice_edges(&col_edges, &col_collapsed, sub.gaps[0], &[], area_col));
                 if child_sub.subgridded[1] {
                     prepare_subgrid_for_rows(
                         child_sub,
@@ -16135,6 +16484,13 @@ fn finalize_subgrid(
                 }
             })
         });
+        let own_row_baselines = compute_grid_row_baselines(
+            &sub.items,
+            &sub.nested,
+            row_tracks.len(),
+            sub.gaps[1],
+            sub.style.align_items,
+        );
         let row_sizes = size_grid_tracks(
             GridAxis {
                 tracks: &row_tracks,
@@ -16146,14 +16502,33 @@ fn finalize_subgrid(
             },
             &spans,
             &mut |contrib_index, _| match &contributors[contrib_index] {
-                TrackContributor::Direct(index, _) => {
-                    grid_item_row_contribution(&sub.items[*index], sub.font_size)
-                }
+                TrackContributor::Direct(index, _) => grid_item_row_with_shim(
+                    &sub.items[*index],
+                    sub.style.align_items,
+                    sub.font_size,
+                    &own_row_baselines,
+                ),
                 TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
-                TrackContributor::SubgridLeaf { path, extra, .. } => {
+                TrackContributor::SubgridLeaf {
+                    path,
+                    extra,
+                    span: (start, span),
+                } => {
                     let (owner, leaf) = lookup_subgrid_leaf(&sub.nested, path);
+                    let shim = if *span == 1 && !own_row_baselines.is_empty() {
+                        subgrid_leaf_baseline_shim(
+                            &sub.nested,
+                            path,
+                            sub.gaps[1],
+                            owner.style.align_items,
+                            leaf,
+                            own_row_baselines.get(*start).copied().unwrap_or(0.0),
+                        )
+                    } else {
+                        0.0
+                    };
                     grid_item_row_contribution(leaf, owner.font_size)
-                        .map(|value| (value + *extra).max(0.0))
+                        .map(|value| (value + *extra + shim).max(0.0))
                 }
             },
         );
@@ -16174,19 +16549,27 @@ fn finalize_subgrid(
         (by, content_height + vertical_inner, edges, row_collapsed)
     };
 
-    let mut row_baselines = vec![0.0_f32; row_edges.len()];
-    for item in &sub.items {
-        let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
-            .unwrap_or(item.style.align_self.unwrap_or(sub.style.align_items));
-        if let Some(child) = &item.layout
-            && item_align == AlignItems::Baseline
-        {
-            let row = &mut row_baselines[item.area[1].0];
-            *row = row.max(item.margin.top + baseline_offset(child));
+    let mut row_baselines = compute_grid_row_baselines(
+        &sub.items,
+        &sub.nested,
+        row_edges.len(),
+        sub.gaps[1],
+        sub.style.align_items,
+    );
+    if row_baselines.is_empty() {
+        row_baselines.resize(row_edges.len(), 0.0);
+    }
+    if let Some(slice) = row_slice {
+        for (i, &parent_b) in slice.baselines.iter().enumerate() {
+            if parent_b > 0.0 && i < row_edges.len() {
+                let local_b = (slice.tracks[i].0 + parent_b - row_edges[i].0).max(0.0);
+                row_baselines[i] = row_baselines[i].max(local_b);
+            }
         }
     }
 
     let mut children = Vec::with_capacity(sub.items.len());
+    let mut grid_order: Vec<(usize, usize, usize)> = Vec::with_capacity(sub.items.len());
     for index in 0..sub.items.len() {
         let area_col = sub.items[index].area[0];
         let area_row = sub.items[index].area[1];
@@ -16196,9 +16579,16 @@ fn finalize_subgrid(
         let cell_height = (row_edges[area_row.0 + area_row.1 - 1].1 - cell_y).max(0.0);
         if let Some(child_sub) = sub.nested[index].as_deref_mut() {
             let child_col_slice = child_sub.subgridded[0]
-                .then(|| slice_edges(&col_edges, &col_collapsed, sub.gaps[0], area_col));
-            let child_row_slice = child_sub.subgridded[1]
-                .then(|| slice_edges(&row_edges, &row_collapsed, sub.gaps[1], area_row));
+                .then(|| slice_edges(&col_edges, &col_collapsed, sub.gaps[0], &[], area_col));
+            let child_row_slice = child_sub.subgridded[1].then(|| {
+                slice_edges(
+                    &row_edges,
+                    &row_collapsed,
+                    sub.gaps[1],
+                    &row_baselines,
+                    area_row,
+                )
+            });
             if child_sub.subgridded[1] {
                 let child_box = finalize_subgrid(
                     child_sub,
@@ -16209,6 +16599,7 @@ fn finalize_subgrid(
                     box_opacity,
                     env,
                 );
+                grid_order.push((area_row.0, area_col.0, children.len()));
                 children.push(Rc::new(child_box));
                 continue;
             }
@@ -16245,6 +16636,7 @@ fn finalize_subgrid(
             if offset != (0.0, 0.0) {
                 translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
             }
+            grid_order.push((area_row.0, area_col.0, children.len()));
             children.push(child);
             continue;
         }
@@ -16322,6 +16714,7 @@ fn finalize_subgrid(
         if offset != (0.0, 0.0) {
             translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
         }
+        grid_order.push((area_row.0, area_col.0, children.len()));
         children.push(child);
     }
 
@@ -16331,6 +16724,16 @@ fn finalize_subgrid(
         width: border_width,
         height: border_height,
     };
+    let sub_flow_meta = grid_container_baseline(
+        &children,
+        &mut grid_order,
+        row_baselines
+            .first()
+            .copied()
+            .filter(|&b| b > 0.0)
+            .and_then(|b| row_edges.first().map(|&(y, _)| y + b)),
+        rect.y,
+    );
     let flags = child_flags(&children);
     let has_child_shift = flags.has_child_shift;
     let has_sticky = sub.style.position == Position::Sticky || flags.has_sticky;
@@ -16398,7 +16801,7 @@ fn finalize_subgrid(
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: sub.style.scrollbar_gutter,
-        flow_meta: BoxFlowMeta::None,
+        flow_meta: sub_flow_meta,
         scrollbar: scrollbar_for(
             env.stylesheet,
             (sub.node.document, sub.node.node),
@@ -21180,6 +21583,12 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
     let offset = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
     layout.scroll_offset = offset;
     let scrollport = scrollbar_metrics(layout).scrollport;
+    let scroll_area = Rect {
+        x: scrollport.x - offset.0,
+        y: scrollport.y - offset.1,
+        width: layout.scroll_content.width,
+        height: layout.scroll_content.height,
+    };
     if offset == (0.0, 0.0) {
         if layout.children.iter().any(|child| holds_sticky(child)) {
             if layout.child_shift != (0.0, 0.0) {
@@ -21194,7 +21603,7 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
             apply_sticky_descendants(
                 &mut layout.children,
                 scrollport,
-                layout.rect,
+                scroll_area,
                 layout.visual_offset,
             );
         }
@@ -21207,7 +21616,7 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
     apply_sticky_descendants(
         &mut layout.children,
         scrollport,
-        layout.rect,
+        scroll_area,
         layout.visual_offset,
     );
 }
@@ -21299,31 +21708,50 @@ fn apply_sticky_descendants(
         if let Some(inset) = child.sticky_inset.as_deref()
             && child.position == Position::Sticky
         {
-            let top = inset
-                .top
-                .resolve(scrollport.height, child.font_size)
-                .map(|value| value.max(0.0));
-            let bottom = inset
-                .bottom
-                .resolve(scrollport.height, child.font_size)
-                .map(|value| value.max(0.0));
-            let mut shift: f32 = 0.0;
-            if let Some(top) = top {
-                shift = shift.max(scrollport.y + top - child_rect.y);
-            }
+            let top = inset.top.resolve(scrollport.height, child.font_size);
+            let bottom = inset.bottom.resolve(scrollport.height, child.font_size);
+            let mut shift_y: f32 = 0.0;
+            // apply bottom before top so top takes precedence when over-constrained
             if let Some(bottom) = bottom {
-                shift = shift.min(scrollport.bottom() - bottom - child_rect.bottom());
+                shift_y = shift_y.min(scrollport.bottom() - bottom - child_rect.bottom());
             }
-            let max_down = (containing_block.bottom() - child_rect.bottom()).max(0.0);
-            let max_up = (containing_block.y - child_rect.y).min(0.0);
-            child.visual_offset.1 += shift.clamp(max_up, max_down);
+            if let Some(top) = top {
+                shift_y = shift_y.max(scrollport.y + top - child_rect.y);
+            }
+            let max_down =
+                (containing_block.bottom() - child.margin.bottom - child_rect.bottom()).max(0.0);
+            let max_up = (containing_block.y + child.margin.top - child_rect.y).min(0.0);
+            child.visual_offset.1 += shift_y.clamp(max_up, max_down);
+
+            let left = inset.left.resolve(scrollport.width, child.font_size);
+            let right = inset.right.resolve(scrollport.width, child.font_size);
+            let mut shift_x: f32 = 0.0;
+            if let Some(right) = right {
+                shift_x = shift_x.min(scrollport.right() - right - child_rect.right());
+            }
+            if let Some(left) = left {
+                shift_x = shift_x.max(scrollport.x + left - child_rect.x);
+            }
+            let max_right =
+                (containing_block.right() - child.margin.right - child_rect.right()).max(0.0);
+            let max_left = (containing_block.x + child.margin.left - child_rect.x).min(0.0);
+            child.visual_offset.0 += shift_x.clamp(max_left, max_right);
+        }
+        // any scroll container (auto/scroll/hidden, not clip) owns sticky descendants inside it
+        if matches!(child.overflow, Overflow::Auto | Overflow::Hidden) {
+            continue;
         }
         let child_offset = visual_offset_for(child, ancestor_offset);
         let child_rect = visual_rect_for(child, ancestor_offset);
-        if child.overflow == Overflow::Auto {
-            continue;
-        }
-        apply_sticky_descendants(&mut child.children, scrollport, child_rect, child_offset);
+        let child_inner = Rect {
+            x: child_rect.x + child.border.widths.left,
+            y: child_rect.y + child.border.widths.top,
+            width: (child_rect.width - child.border.widths.left - child.border.widths.right)
+                .max(0.0),
+            height: (child_rect.height - child.border.widths.top - child.border.widths.bottom)
+                .max(0.0),
+        };
+        apply_sticky_descendants(&mut child.children, scrollport, child_inner, child_offset);
     }
 }
 
@@ -23273,12 +23701,6 @@ fn append_atomic(
     let baseline = (!clipped && !node.replaced())
         .then(|| match style.display {
             Display::InlineBlock => last_baseline(&laid_out),
-            Display::InlineFlex => laid_out
-                .children
-                .iter()
-                .find(|child| !child.position.is_out_of_flow())
-                .map(|item| first_baseline(item).unwrap_or(item.rect.y + item.rect.height))
-                .or_else(|| first_baseline(&laid_out)),
             _ => first_baseline(&laid_out),
         })
         .flatten()
@@ -24689,6 +25111,12 @@ pub(crate) fn repaint_motion(
     [last_state, next_state]: [&StyleState; 2],
     (nodes, last): (&std::collections::BTreeSet<NodeId>, &LayoutDocument),
 ) -> Option<LayoutDocument> {
+    if stylesheet.has_starting_style()
+        || !crate::css::Stylesheet::active_overlay_transitions(last_state).is_empty()
+        || !crate::css::Stylesheet::active_overlay_transitions(next_state).is_empty()
+    {
+        return None;
+    }
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
         root_font_size: 16.0,
@@ -29412,131 +29840,149 @@ mod tests {
             width: 200.0,
             height: 200.0,
         };
-        let pixel_at = |res: &LayoutDocument, x: usize, y: usize| -> [u8; 4] {
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn pixel_at(res: &LayoutDocument, x: usize, y: usize) -> [u8; 4] {
             let canvas = res.paint();
             let idx = (y * canvas.width() as usize + x) * 4;
             canvas.rgba_pixels()[idx..idx + 4].try_into().unwrap()
-        };
+        }
 
-        // flip card rotated 180deg hides front and shows back in paint and hit-testing
-        let flip_doc = Document::parse_markup(
-            r#"<style>
-                body { margin: 0; }
-                #scene { perspective: 600px; width: 100px; height: 100px; }
-                #card {
-                    position: relative;
-                    width: 100px;
-                    height: 100px;
-                    transform-style: preserve-3d;
-                    transform: rotateY(180deg);
-                }
-                #front, #back {
-                    position: absolute;
-                    inset: 0;
-                    backface-visibility: hidden;
-                }
-                #front { background-color: #ff0000; }
-                #back { background-color: #0000ff; transform: rotateY(180deg); }
-            </style>
-            <div id="scene"><div id="card"><div id="front"></div><div id="back"></div></div></div>"#,
-        )
-        .expect("flip doc");
-        let flip_sheet = Stylesheet::parse(&flip_doc.style_text()).expect("flip css");
-        let flip_res = layout(&flip_doc, &flip_sheet, viewport);
-        let back_id = flip_doc.find_element_by_id("back").expect("back");
-        assert_eq!(pixel_at(&flip_res, 50, 50), [0, 0, 255, 255]);
-        assert_eq!(flip_res.hit_test(50.0, 50.0), Some(back_id));
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_flip_card(viewport: Size) {
+            // flip card rotated 180deg hides front and shows back in paint and hit-testing
+            let flip_doc = Document::parse_markup(
+                r#"<style>
+                    body { margin: 0; }
+                    #scene { perspective: 600px; width: 100px; height: 100px; }
+                    #card {
+                        position: relative;
+                        width: 100px;
+                        height: 100px;
+                        transform-style: preserve-3d;
+                        transform: rotateY(180deg);
+                    }
+                    #front, #back {
+                        position: absolute;
+                        inset: 0;
+                        backface-visibility: hidden;
+                    }
+                    #front { background-color: #ff0000; }
+                    #back { background-color: #0000ff; transform: rotateY(180deg); }
+                </style>
+                <div id="scene"><div id="card"><div id="front"></div><div id="back"></div></div></div>"#,
+            )
+            .expect("flip doc");
+            let flip_sheet = Stylesheet::parse(&flip_doc.style_text()).expect("flip css");
+            let flip_res = layout(&flip_doc, &flip_sheet, viewport);
+            let back_id = flip_doc.find_element_by_id("back").expect("back");
+            assert_eq!(pixel_at(&flip_res, 50, 50), [0, 0, 255, 255]);
+            assert_eq!(flip_res.hit_test(50.0, 50.0), Some(back_id));
+        }
 
-        // 3d depth sorting: earlier DOM element at +60px paints over and hit-tests ahead of -60px
-        let depth_doc = Document::parse_markup(
-            r#"<style>
-                body { margin: 0; }
-                #stage {
-                    position: relative;
-                    width: 100px;
-                    height: 100px;
-                    perspective: 600px;
-                    transform-style: preserve-3d;
-                }
-                #near, #far { position: absolute; inset: 0; }
-                #near { background-color: #00aa44; transform: translateZ(60px); }
-                #far { background-color: #cc2200; transform: translateZ(-60px); }
-            </style>
-            <div id="stage"><div id="near"></div><div id="far"></div></div>"#,
-        )
-        .expect("depth doc");
-        let depth_sheet = Stylesheet::parse(&depth_doc.style_text()).expect("depth css");
-        let depth_res = layout(&depth_doc, &depth_sheet, viewport);
-        let near_id = depth_doc.find_element_by_id("near").expect("near");
-        assert_eq!(pixel_at(&depth_res, 50, 50), [0, 0xaa, 0x44, 255]);
-        assert_eq!(depth_res.hit_test(50.0, 50.0), Some(near_id));
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_depth_sorting(viewport: Size) {
+            // 3d depth sorting: earlier dom element at +60px paints over and hit-tests ahead of -60px
+            let depth_doc = Document::parse_markup(
+                r#"<style>
+                    body { margin: 0; }
+                    #stage {
+                        position: relative;
+                        width: 100px;
+                        height: 100px;
+                        perspective: 600px;
+                        transform-style: preserve-3d;
+                    }
+                    #near, #far { position: absolute; inset: 0; }
+                    #near { background-color: #00aa44; transform: translateZ(60px); }
+                    #far { background-color: #cc2200; transform: translateZ(-60px); }
+                </style>
+                <div id="stage"><div id="near"></div><div id="far"></div></div>"#,
+            )
+            .expect("depth doc");
+            let depth_sheet = Stylesheet::parse(&depth_doc.style_text()).expect("depth css");
+            let depth_res = layout(&depth_doc, &depth_sheet, viewport);
+            let near_id = depth_doc.find_element_by_id("near").expect("near");
+            assert_eq!(pixel_at(&depth_res, 50, 50), [0, 0xaa, 0x44, 255]);
+            assert_eq!(depth_res.hit_test(50.0, 50.0), Some(near_id));
+        }
 
-        // grouping property (overflow: hidden) forces used transform-style back to flat
-        let flat_doc = Document::parse_markup(
-            r#"<style>
-                body { margin: 0; }
-                #stage {
-                    position: relative;
-                    width: 100px;
-                    height: 100px;
-                    overflow: hidden;
-                    transform-style: preserve-3d;
-                }
-                #near, #far { position: absolute; inset: 0; }
-                #near { background-color: #00aa44; transform: translateZ(60px); }
-                #far { background-color: #cc2200; transform: translateZ(-60px); }
-            </style>
-            <div id="stage"><div id="near"></div><div id="far"></div></div>"#,
-        )
-        .expect("flat doc");
-        let flat_sheet = Stylesheet::parse(&flat_doc.style_text()).expect("flat css");
-        let flat_res = layout(&flat_doc, &flat_sheet, viewport);
-        let stage_id = flat_doc.find_element_by_id("stage").expect("stage");
-        let far_id = flat_doc.find_element_by_id("far").expect("far");
-        assert!(
-            !find_box_by_node(&flat_res.root, stage_id)
-                .unwrap()
-                .preserve_3d
-        );
-        assert_eq!(pixel_at(&flat_res, 50, 50), [0xcc, 0x22, 0, 255]);
-        assert_eq!(flat_res.hit_test(50.0, 50.0), Some(far_id));
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_grouping_flattening(viewport: Size) {
+            // grouping property (overflow: hidden) forces used transform-style back to flat
+            let flat_doc = Document::parse_markup(
+                r#"<style>
+                    body { margin: 0; }
+                    #stage {
+                        position: relative;
+                        width: 100px;
+                        height: 100px;
+                        overflow: hidden;
+                        transform-style: preserve-3d;
+                    }
+                    #near, #far { position: absolute; inset: 0; }
+                    #near { background-color: #00aa44; transform: translateZ(60px); }
+                    #far { background-color: #cc2200; transform: translateZ(-60px); }
+                </style>
+                <div id="stage"><div id="near"></div><div id="far"></div></div>"#,
+            )
+            .expect("flat doc");
+            let flat_sheet = Stylesheet::parse(&flat_doc.style_text()).expect("flat css");
+            let flat_res = layout(&flat_doc, &flat_sheet, viewport);
+            let stage_id = flat_doc.find_element_by_id("stage").expect("stage");
+            let far_id = flat_doc.find_element_by_id("far").expect("far");
+            assert!(
+                !find_box_by_node(&flat_res.root, stage_id)
+                    .unwrap()
+                    .preserve_3d
+            );
+            assert_eq!(pixel_at(&flat_res, 50, 50), [0xcc, 0x22, 0, 255]);
+            assert_eq!(flat_res.hit_test(50.0, 50.0), Some(far_id));
+        }
 
-        // parent perspective and perspective-origin pass through an untransformed preserve-3d wrapper
-        let persp_doc = Document::parse_markup(
-            r#"<style>
-                body { margin: 0; }
-                #scene {
-                    width: 200px;
-                    height: 200px;
-                    perspective: 200px;
-                    perspective-origin: 0px 0px;
-                }
-                #wrap {
-                    position: relative;
-                    width: 200px;
-                    height: 200px;
-                    transform-style: preserve-3d;
-                }
-                #pop {
-                    position: absolute;
-                    left: 40px;
-                    top: 40px;
-                    width: 40px;
-                    height: 40px;
-                    background-color: #2244cc;
-                    transform: translateZ(100px);
-                }
-            </style>
-            <div id="scene"><div id="wrap"><div id="pop"></div></div></div>"#,
-        )
-        .expect("persp doc");
-        let persp_sheet = Stylesheet::parse(&persp_doc.style_text()).expect("persp css");
-        let persp_res = layout(&persp_doc, &persp_sheet, viewport);
-        let pop_id = persp_doc.find_element_by_id("pop").expect("pop");
-        // z=100 at perspective 200 about (0,0) scales [40..80] to [80..160]
-        assert_eq!(pixel_at(&persp_res, 120, 120), [0x22, 0x44, 0xcc, 255]);
-        assert_eq!(pixel_at(&persp_res, 50, 50), [255, 255, 255, 255]);
-        assert_eq!(persp_res.hit_test(120.0, 120.0), Some(pop_id));
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn check_perspective_passthrough(viewport: Size) {
+            // parent perspective and perspective-origin pass through an untransformed preserve-3d wrapper
+            let persp_doc = Document::parse_markup(
+                r#"<style>
+                    body { margin: 0; }
+                    #scene {
+                        width: 200px;
+                        height: 200px;
+                        perspective: 200px;
+                        perspective-origin: 0px 0px;
+                    }
+                    #wrap {
+                        position: relative;
+                        width: 200px;
+                        height: 200px;
+                        transform-style: preserve-3d;
+                    }
+                    #pop {
+                        position: absolute;
+                        left: 40px;
+                        top: 40px;
+                        width: 40px;
+                        height: 40px;
+                        background-color: #2244cc;
+                        transform: translateZ(100px);
+                    }
+                </style>
+                <div id="scene"><div id="wrap"><div id="pop"></div></div></div>"#,
+            )
+            .expect("persp doc");
+            let persp_sheet = Stylesheet::parse(&persp_doc.style_text()).expect("persp css");
+            let persp_res = layout(&persp_doc, &persp_sheet, viewport);
+            let pop_id = persp_doc.find_element_by_id("pop").expect("pop");
+            // z=100 at perspective 200 about (0,0) scales [40..80] to [80..160]
+            assert_eq!(pixel_at(&persp_res, 120, 120), [0x22, 0x44, 0xcc, 255]);
+            assert_eq!(pixel_at(&persp_res, 50, 50), [255, 255, 255, 255]);
+            assert_eq!(persp_res.hit_test(120.0, 120.0), Some(pop_id));
+        }
+
+        check_flip_card(viewport);
+        check_depth_sorting(viewport);
+        check_grouping_flattening(viewport);
+        check_perspective_passthrough(viewport);
     }
 
     #[test]
