@@ -5132,3 +5132,746 @@ fn window_print_events_host_handler_and_reentrancy() {
         "init:true:true|onbefore|listen-before|onafter|listen-after|onbefore|listen-before|onafter|listen-after|shadow:ok"
     );
 }
+
+#[test]
+fn webgpu_cross_device_validation_and_invalid_wgsl() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const adapter = await navigator.gpu.requestAdapter({ powerPreference: "software" });
+              const devA = await adapter.requestDevice();
+              const devB = await adapter.requestDevice();
+
+              // both devices allocate id 1 for their first buffer; cross-device use must reject
+              const bufA = devA.createBuffer({
+                size: 16,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.INDIRECT,
+              });
+              const bufB = devB.createBuffer({
+                size: 16,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.INDIRECT,
+              });
+              const readA = devA.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+              devA.queue.writeBuffer(bufA, 0, new Uint32Array([11, 22, 33, 44]));
+              devB.queue.writeBuffer(bufB, 0, new Uint32Array([99, 99, 99, 99]));
+
+              const texA = devA.createTexture({ size: [2, 2], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
+              const texB = devB.createTexture({ size: [2, 2], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
+              const sampB = devB.createSampler();
+              const bglA = devA.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }] });
+              const bglB = devB.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }] });
+              const bgB = devB.createBindGroup({ layout: bglB, entries: [{ binding: 0, resource: { buffer: bufB } }] });
+              const compCode = `@group(0) @binding(0) var<storage, read_write> d: array<u32>;
+                @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) g: vec3<u32>) { d[0] = 1u; }`;
+              const modB = devB.createShaderModule({ code: compCode });
+              const cpipeB = devB.createComputePipeline({ layout: "auto", compute: { module: modB, entryPoint: "main" } });
+              const renderCode = `@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+                @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }`;
+              const rmodB = devB.createShaderModule({ code: renderCode });
+              const rpipeB = devB.createRenderPipeline({ layout: "auto", vertex: { module: rmodB, entryPoint: "vs_main" }, fragment: { module: rmodB, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] } });
+
+              function throwsOp(fn) {
+                try { fn(); return false; } catch (e) { return e.name === "OperationError"; }
+              }
+              async function rejectsOp(p) {
+                try { await p; return false; } catch (e) { return e.name === "OperationError"; }
+              }
+
+              const out = [];
+              devA.pushErrorScope("validation");
+              out.push(throwsOp(() => devA.queue.writeBuffer(bufB, 0, new Uint32Array([7, 7, 7, 7]))));
+              const scopeErr = await devA.popErrorScope();
+              out.push(scopeErr !== null && scopeErr.name === "GPUValidationError");
+              out.push(throwsOp(() => devA.queue.writeTexture({ texture: texB }, new Uint8Array(16), { bytesPerRow: 8 }, [2, 2])));
+              out.push(throwsOp(() => devA.createPipelineLayout({ bindGroupLayouts: [bglB] })));
+              out.push(throwsOp(() => devA.createBindGroup({ layout: bglB, entries: [] })));
+              out.push(throwsOp(() => devA.createBindGroup({ layout: bglA, entries: [{ binding: 0, resource: { buffer: bufB } }] })));
+              out.push(throwsOp(() => devA.createBindGroup({ layout: bglA, entries: [{ binding: 0, resource: texB.createView() }] })));
+              out.push(throwsOp(() => devA.createBindGroup({ layout: bglA, entries: [{ binding: 0, resource: sampB }] })));
+              out.push(throwsOp(() => devA.createComputePipeline({ layout: "auto", compute: { module: modB, entryPoint: "main" } })));
+              out.push(await rejectsOp(devA.createComputePipelineAsync({ layout: "auto", compute: { module: modB, entryPoint: "main" } })));
+              out.push(throwsOp(() => devA.createRenderPipeline({ layout: "auto", vertex: { module: rmodB, entryPoint: "vs_main" }, fragment: { module: rmodB, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] } })));
+              out.push(await rejectsOp(devA.createRenderPipelineAsync({ layout: "auto", vertex: { module: rmodB, entryPoint: "vs_main" }, fragment: { module: rmodB, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] } })));
+
+              const encA = devA.createCommandEncoder();
+              out.push(throwsOp(() => encA.copyBufferToBuffer(bufA, 0, bufB, 0, 16)));
+              out.push(throwsOp(() => encA.copyTextureToBuffer({ texture: texB }, { buffer: readA, bytesPerRow: 8 }, [2, 2])));
+              out.push(throwsOp(() => encA.copyBufferToTexture({ buffer: bufB, bytesPerRow: 8 }, { texture: texA }, [2, 2])));
+              out.push(throwsOp(() => encA.beginRenderPass({ colorAttachments: [{ view: texB.createView(), loadOp: "clear", clearValue: [0,0,0,1], storeOp: "store" }] })));
+
+              const cpA = encA.beginComputePass();
+              out.push(throwsOp(() => cpA.setPipeline(cpipeB)));
+              out.push(throwsOp(() => cpA.setBindGroup(0, bgB)));
+              out.push(throwsOp(() => cpA.dispatchWorkgroupsIndirect(bufB, 0)));
+              cpA.end();
+
+              const rpA = encA.beginRenderPass({ colorAttachments: [{ view: texA.createView(), loadOp: "clear", clearValue: [0,0,0,1], storeOp: "store" }] });
+              out.push(throwsOp(() => rpA.setPipeline(rpipeB)));
+              out.push(throwsOp(() => rpA.setBindGroup(0, bgB)));
+              out.push(throwsOp(() => rpA.setVertexBuffer(0, bufB)));
+              out.push(throwsOp(() => rpA.setIndexBuffer(bufB, "uint16")));
+              out.push(throwsOp(() => rpA.drawIndirect(bufB, 0)));
+              rpA.end();
+
+              // confirm devA buffer id 1 remained untouched
+              encA.copyBufferToBuffer(bufA, 0, readA, 0, 16);
+              devA.queue.submit([encA.finish()]);
+              await readA.mapAsync(GPUMapMode.READ);
+              const vals = Array.from(new Uint32Array(readA.getMappedRange())).join(",");
+              readA.unmap();
+              out.push(vals);
+
+              // invalid render wgsl containing old substring triggers must fail compilation
+              const badComment = devA.createShaderModule({ code: "// @vertex @fragment textureSample @location(0) @location(1)" });
+              const badSyntax = devA.createShaderModule({
+                code: `@vertex fn vs(@location(0) p: vec3<f32>, @location(1) c: vec4<f32>) -> @builtin(position) vec4<f32> { return 1 + ; }
+                  @fragment fn fs() -> @location(0) vec4<f32> { return textureSample(t, s, vec2<f32>(0.5, 0.5)); }`,
+              });
+              const info1 = await badComment.getCompilationInfo();
+              const info2 = await badSyntax.getCompilationInfo();
+              out.push(info1.messages.length > 0 && info1.messages[0].type === "error");
+              out.push(info2.messages.length > 0 && info2.messages[0].type === "error");
+              out.push(throwsOp(() => devA.createRenderPipeline({ layout: "auto", vertex: { module: badComment, entryPoint: "vs" }, fragment: { module: badComment, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] } })));
+              out.push(await rejectsOp(devA.createRenderPipelineAsync({ layout: "auto", vertex: { module: badSyntax, entryPoint: "vs" }, fragment: { module: badSyntax, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] } })));
+
+              // webcodecs s16 checked_mul overflow guard
+              let s16Range = false;
+              try {
+                new AudioData({ format: "s16", sampleRate: 48000, numberOfFrames: 20000000, numberOfChannels: 2, timestamp: 0, data: new Uint8Array(8) });
+              } catch (e) { s16Range = e.name === "RangeError"; }
+              out.push(s16Range);
+
+              console.log(out.join("|"));
+            })();
+            "#,
+        )
+        .expect("cross-device script executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|11,22,33,44|true|true|true|true|true"
+    );
+}
+
+#[test]
+fn webgpu_canvas_context_configure_render_present_and_unconfigure() {
+    let document = Document::parse(
+        r#"<canvas id="gpu" width="4" height="4"></canvas><canvas id="c2d" width="4" height="4"></canvas>"#,
+    )
+    .expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const gpuCanvas = document.getElementById("gpu");
+              const c2dCanvas = document.getElementById("c2d");
+              const ctx = gpuCanvas.getContext("webgpu");
+              const c2d = c2dCanvas.getContext("2d");
+              const out = [
+                ctx instanceof GPUCanvasContext,
+                ctx.canvas === gpuCanvas,
+                gpuCanvas.getContext("webgpu") === ctx,
+                gpuCanvas.getContext("2d") === null,
+                gpuCanvas.getContext("webgl") === null,
+                c2dCanvas.getContext("webgpu") === null,
+                ctx.getConfiguration() === null,
+              ];
+              let uncfgErr = "";
+              try { ctx.getCurrentTexture(); } catch (e) { uncfgErr = e.name; }
+              out.push(uncfgErr);
+
+              async function renderOn(opts) {
+                const adapter = await navigator.gpu.requestAdapter(opts);
+                const device = await adapter.requestDevice();
+                const fmt = navigator.gpu.getPreferredCanvasFormat();
+                ctx.configure({ device, format: fmt, alphaMode: "opaque" });
+                const cfg = ctx.getConfiguration();
+                const tex = ctx.getCurrentTexture();
+                const sameTex = ctx.getCurrentTexture() === tex;
+                const enc = device.createCommandEncoder();
+                const rp = enc.beginRenderPass({
+                  colorAttachments: [{
+                    view: tex.createView(),
+                    loadOp: "clear",
+                    clearValue: { r: 0.0, g: 1.0, b: 0.0, a: 0.5 },
+                    storeOp: "store",
+                  }],
+                });
+                rp.end();
+                device.queue.submit([enc.finish()]);
+                c2d.clearRect(0, 0, 4, 4);
+                c2d.drawImage(gpuCanvas, 0, 0);
+                const px = Array.from(c2d.getImageData(2, 2, 1, 1).data).join(",");
+
+                // offscreen canvas webgpu + transferToImageBitmap
+                const oc = new OffscreenCanvas(4, 4);
+                const octx = oc.getContext("webgpu");
+                octx.configure({ device, format: "rgba8unorm", alphaMode: "opaque" });
+                const oenc = device.createCommandEncoder();
+                const orp = oenc.beginRenderPass({
+                  colorAttachments: [{
+                    view: octx.getCurrentTexture().createView(),
+                    loadOp: "clear",
+                    clearValue: [0, 0, 1, 1],
+                    storeOp: "store",
+                  }],
+                });
+                orp.end();
+                device.queue.submit([oenc.finish()]);
+                const bmp = oc.transferToImageBitmap();
+                c2d.drawImage(bmp, 0, 0);
+                const opx = Array.from(c2d.getImageData(1, 1, 1, 1).data).join(",");
+                bmp.close();
+
+                return [cfg.format === fmt, cfg.device === device, sameTex, px, opx].join(":");
+              }
+
+              out.push(await renderOn({}));
+              out.push(await renderOn({ powerPreference: "software" }));
+              ctx.unconfigure();
+              let afterUncfg = "";
+              try { ctx.getCurrentTexture(); } catch (e) { afterUncfg = e.name; }
+              out.push(ctx.getConfiguration() === null, afterUncfg);
+              console.log(out.join("|"));
+            })();
+            "#,
+        )
+        .expect("webgpu canvas context script executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true|true|true|true|true|true|true|InvalidStateError|true:true:true:0,255,0,255:0,0,255,255|true:true:true:0,255,0,255:0,0,255,255|true|InvalidStateError"
+    );
+}
+
+#[test]
+fn abort_signal_any_timeout_edge_cases_and_guard_listeners() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const out = [];
+            function errName(fn) { try { fn(); return "ok"; } catch (e) { return e.name; } }
+            out.push(errName(() => AbortSignal.timeout()));
+            out.push(errName(() => AbortSignal.timeout(-1)));
+            out.push(errName(() => AbortSignal.timeout(NaN)));
+            out.push(errName(() => AbortSignal.timeout(Infinity)));
+            out.push(errName(() => AbortSignal.any()));
+
+            // validation must check every element even after an already-aborted signal
+            const already = AbortSignal.abort(undefined);
+            out.push(already.reason.name);
+            out.push(errName(() => AbortSignal.any([already, 42])));
+            const live = new AbortController();
+            out.push(errName(() => AbortSignal.any([live.signal, "bad"])));
+
+            // abort(undefined) uses AbortError, not undefined
+            const c1 = new AbortController();
+            const c2 = new AbortController();
+            const joined = AbortSignal.any([c1.signal, c2.signal, c1.signal]);
+            let heard = 0;
+            joined.addEventListener("abort", () => heard++);
+            c1.abort(undefined);
+            c2.abort("later");
+            out.push(joined.aborted, joined.reason.name, heard);
+
+            // option { signal } guard detaches listener on AbortSignal
+            const target = new AbortController();
+            const guard = new AbortController();
+            let guardedCalls = 0;
+            target.signal.addEventListener("abort", () => guardedCalls++, { signal: guard.signal });
+            guard.abort();
+            target.abort();
+            out.push(guardedCalls);
+
+            // race abort signal any against abort signal timeout with valueOf()
+            const raceCtrl = new AbortController();
+            const timed = AbortSignal.timeout({ valueOf: () => 15 });
+            const raced = AbortSignal.any([timed, raceCtrl.signal]);
+            raced.addEventListener("abort", () => {
+              console.log("raced:" + raced.reason.name);
+            });
+            console.log(out.join("|"));
+            "#,
+        )
+        .expect("abort signal script executes");
+    runtime.advance_time(14).expect("before timeout");
+    assert_eq!(runtime.logs().len(), 1);
+    runtime.advance_time(2).expect("after timeout");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "TypeError|TypeError|TypeError|TypeError|TypeError|AbortError|TypeError|TypeError|true|AbortError|1|0\nraced:TimeoutError"
+    );
+}
+
+#[test]
+fn image_bitmap_crop_options_video_frame_and_worker_offscreen_transfer() {
+    let mut bundle = ResourceBundle::default();
+    bundle
+        .insert(
+            "/paint-worker.js",
+            "application/javascript",
+            br##"
+        const oc = new OffscreenCanvas(4, 4);
+        const ctx = oc.getContext("2d");
+        ctx.fillStyle = "#ff0000";
+        ctx.fillRect(0, 0, 2, 2);
+        ctx.fillStyle = "#0000ff";
+        ctx.fillRect(2, 2, 2, 2);
+        const bmp = oc.transferToImageBitmap();
+        const before = bmp instanceof ImageBitmap && bmp.width === 4 && bmp.height === 4;
+        self.postMessage({ bmp, before }, [bmp]);
+        const afterDetached = bmp.width === 0 && bmp.height === 0;
+        self.postMessage({ detached: afterDetached });
+        "##
+            .to_vec(),
+        )
+        .expect("insert worker");
+    let document =
+        Document::parse(r#"<canvas id="out" width="4" height="4"></canvas>"#).expect("doc");
+    let mut runtime = ScriptRuntime::with_resources(
+        Rc::new(RefCell::new(document)),
+        bundle,
+        AppUrl::parse(&format!("{APP_ORIGIN}/index.html")).expect("index"),
+    );
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const log = [];
+              // 2x2 ImageData: top row red/green, bottom row blue/white
+              const data = new ImageData(new Uint8ClampedArray([
+                255,0,0,255,   0,255,0,255,
+                0,0,255,255,   255,255,255,255,
+              ]), 2, 2);
+              const bmp = await createImageBitmap(data, 0, 0, 2, 2, {
+                imageOrientation: "flipY",
+                resizeWidth: 4,
+                resizeHeight: 4,
+                resizeQuality: "pixelated",
+              });
+              const c = document.getElementById("out").getContext("2d");
+              c.drawImage(bmp, 0, 0);
+              const tl = Array.from(c.getImageData(0, 0, 1, 1).data).join(",");
+              const br = Array.from(c.getImageData(3, 3, 1, 1).data).join(",");
+              const copy = await createImageBitmap(bmp);
+              const copyOk = copy.width === 4 && copy.height === 4;
+              bmp.close();
+              const closedDims = bmp.width === 0 && bmp.height === 0;
+              let closedDrawErr = "";
+              try { c.drawImage(bmp, 0, 0); } catch (e) { closedDrawErr = e.name; }
+              let badCropErr = "";
+              try { await createImageBitmap(data, 0, 0, 0, 2); } catch (e) { badCropErr = e.name; }
+              copy.close();
+
+              // createImageBitmap from WebCodecs VideoFrame
+              const vf = new VideoFrame(new Uint8Array([10, 200, 30, 255]), {
+                format: "RGBA",
+                codedWidth: 1,
+                codedHeight: 1,
+                timestamp: 0,
+              });
+              const vbmp = await createImageBitmap(vf);
+              c.clearRect(0, 0, 4, 4);
+              c.drawImage(vbmp, 0, 0);
+              const vpx = Array.from(c.getImageData(0, 0, 1, 1).data).join(",");
+              vf.close();
+              vbmp.close();
+
+              log.push(tl, br, copyOk, closedDims, closedDrawErr, badCropErr, vpx);
+              console.log("local:" + log.join("|"));
+
+              const w = new Worker("/paint-worker.js");
+              const wlog = [];
+              w.onmessage = (e) => {
+                if (e.data.bmp) {
+                  const wb = e.data.bmp;
+                  c.clearRect(0, 0, 4, 4);
+                  c.drawImage(wb, 0, 0);
+                  const wtl = Array.from(c.getImageData(0, 0, 1, 1).data).join(",");
+                  const wbr = Array.from(c.getImageData(3, 3, 1, 1).data).join(",");
+                  wlog.push(e.data.before, wb instanceof ImageBitmap, wb.width, wtl, wbr);
+                  wb.close();
+                } else {
+                  wlog.push(e.data.detached);
+                  console.log("worker:" + wlog.join("|"));
+                  w.terminate();
+                }
+              };
+            })();
+            "#,
+        )
+        .expect("image bitmap and worker script executes");
+    for _ in 0..2000 {
+        runtime.advance_time(1).expect("pump");
+        if runtime.logs().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "local:0,0,255,255|0,255,0,255|true|true|InvalidStateError|RangeError|10,200,30,255\nworker:true|true|4|255,0,0,255|0,0,255,255|true"
+    );
+}
+
+#[test]
+fn web_audio_dsp_nodes_and_audio_worklet_end_to_end() {
+    use ceri_engine::{AudioDevice, AudioOutput, AudioRender};
+
+    #[derive(Default)]
+    struct Pulled(RefCell<Vec<AudioRender>>);
+    struct Opened(u32);
+    impl AudioOutput for Opened {
+        fn sample_rate(&self) -> u32 {
+            self.0
+        }
+    }
+    impl AudioDevice for Pulled {
+        fn open(
+            &self,
+            sample_rate: Option<u32>,
+            render: AudioRender,
+        ) -> Result<Box<dyn AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(Opened(sample_rate.unwrap_or(48_000))))
+        }
+    }
+
+    let device = Rc::new(Pulled::default());
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(device.clone()));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              // 1. BiquadFilterNode + frequency response + DelayNode + StereoPannerNode + AnalyserNode
+              const ctx1 = new AudioContext({ sampleRate: 48000 });
+              const bq = ctx1.createBiquadFilter();
+              bq.type = "lowpass";
+              bq.frequency.setValueAtTime(500, 0);
+              const freqs = new Float32Array([50, 20000]);
+              const mag = new Float32Array(2);
+              const phase = new Float32Array(2);
+              bq.getFrequencyResponse(freqs, mag, phase);
+
+              const buf1 = ctx1.createBuffer(1, 256, 48000);
+              const ch1 = buf1.getChannelData(0);
+              for (let i = 0; i < 256; i++) ch1[i] = i % 2 === 0 ? 1.0 : -1.0;
+              const src1 = ctx1.createBufferSource();
+              src1.buffer = buf1;
+              const pan = new StereoPannerNode(ctx1, { pan: 1.0 });
+              const delay = ctx1.createDelay(0.5);
+              delay.delayTime.value = 16 / 48000;
+              const analyser = ctx1.createAnalyser();
+              analyser.fftSize = 128;
+              src1.connect(bq).connect(delay).connect(pan).connect(analyser).connect(ctx1.destination);
+              src1.start(0);
+
+              // 2. DynamicsCompressorNode
+              const ctx2 = new AudioContext({ sampleRate: 48000 });
+              const buf2 = ctx2.createBuffer(1, 256, 48000);
+              buf2.getChannelData(0).fill(1.0);
+              const src2 = ctx2.createBufferSource();
+              src2.buffer = buf2;
+              const comp = ctx2.createDynamicsCompressor();
+              comp.threshold.value = -24;
+              comp.ratio.value = 12;
+              comp.attack.value = 0.001;
+              src2.connect(comp).connect(ctx2.destination);
+              src2.start(0);
+
+              // 3. AudioWorklet + AudioWorkletNode + port messaging + parameterDescriptors
+              const ctx3 = new AudioContext({ sampleRate: 48000 });
+              const workletCode = `
+                class ScaleBiasProcessor extends AudioWorkletProcessor {
+                  static get parameterDescriptors() {
+                    return [{ name: "bias", defaultValue: 0.25, minValue: -1, maxValue: 1 }];
+                  }
+                  constructor(options) {
+                    super();
+                    this.scale = (options && options.processorOptions && options.processorOptions.scale) || 1;
+                    this.sent = false;
+                    this.port.onmessage = (e) => {
+                      if (e.data && typeof e.data.scale === "number") this.scale = e.data.scale;
+                      this.port.postMessage({ ack: this.scale });
+                    };
+                  }
+                  process(inputs, outputs, parameters) {
+                    const out = outputs[0];
+                    const inp = inputs[0];
+                    const bias = parameters.bias[0];
+                    for (let ch = 0; ch < out.length; ch++) {
+                      const dst = out[ch];
+                      const src = inp && inp[ch];
+                      for (let i = 0; i < dst.length; i++) {
+                        dst[i] = (src ? src[i] : 0) * this.scale + bias;
+                      }
+                    }
+                    if (!this.sent) {
+                      this.sent = true;
+                      this.port.postMessage({ processed: out[0].length });
+                    }
+                    return true;
+                  }
+                }
+                registerProcessor("scale-bias", ScaleBiasProcessor);
+              `;
+              await ctx3.audioWorklet.addModule("data:application/javascript," + encodeURIComponent(workletCode));
+              const wn = new AudioWorkletNode(ctx3, "scale-bias", {
+                processorOptions: { scale: 0.5 },
+                parameterData: { bias: 0.25 },
+              });
+              globalThis.workletMsgs = [];
+              wn.port.onmessage = (e) => globalThis.workletMsgs.push(JSON.stringify(e.data));
+              wn.port.postMessage({ scale: 0.5 });
+              const buf3 = ctx3.createBuffer(1, 256, 48000);
+              buf3.getChannelData(0).fill(1.0);
+              const src3 = ctx3.createBufferSource();
+              src3.buffer = buf3;
+              src3.connect(wn).connect(ctx3.destination);
+              src3.start(0);
+
+              globalThis.audioRefs = { ctx1, ctx2, ctx3, analyser, comp, wn, mag0: mag[0], mag1: mag[1] };
+            })();
+            "#,
+        )
+        .expect("audio setup runs");
+    runtime.advance_time(10).expect("audio promises settle");
+
+    let renders = device.0.borrow().clone();
+    assert_eq!(renders.len(), 3, "three AudioContexts should open devices");
+
+    let mut out1 = vec![0.0f32; 256 * 2];
+    renders[0].render(&mut out1, 2);
+    // first 16 frames delayed to silence; hard-right pan keeps left channel near 0
+    assert!(out1[..32].iter().all(|&s| s.abs() < 1e-6));
+    let left_peak = out1
+        .iter()
+        .step_by(2)
+        .map(|s| s.abs())
+        .fold(0.0f32, f32::max);
+    let right_peak = out1
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|s| s.abs())
+        .fold(0.0f32, f32::max);
+    assert!(left_peak < 1e-4, "left channel should be muted when pan=1");
+    assert!(
+        right_peak > 0.0 && right_peak < 0.2,
+        "lowpass should attenuate Nyquist"
+    );
+
+    let mut out2 = vec![0.0f32; 256 * 2];
+    renders[1].render(&mut out2, 2);
+    assert!(
+        out2[out2.len() - 1].abs() < 0.5,
+        "compressor should attenuate full-scale signal"
+    );
+
+    let mut out3 = vec![0.0f32; 128 * 2];
+    renders[2].render(&mut out3, 2);
+    // 1.0 * 0.5 + 0.25 = 0.75 across the 128-frame render quantum
+    assert!((out3[0] - 0.75).abs() < 1e-5, "got {}", out3[0]);
+    assert!((out3[255] - 0.75).abs() < 1e-5, "got {}", out3[255]);
+
+    runtime.pump().expect("pump audio worklet messages");
+    runtime
+        .execute(
+            r#"
+            const { ctx1, ctx2, ctx3, analyser, comp, wn, mag0, mag1 } = globalThis.audioRefs;
+            const td = new Float32Array(analyser.fftSize);
+            const fd = new Uint8Array(analyser.frequencyBinCount);
+            analyser.getFloatTimeDomainData(td);
+            analyser.getByteFrequencyData(fd);
+            const anyTd = td.some(v => Math.abs(v) > 0);
+            console.log([
+              mag0 > 0.9,
+              mag1 < 0.05,
+              analyser.frequencyBinCount === 64,
+              anyTd,
+              fd.length === 64,
+              comp.reduction < -1.0,
+              wn.parameters.size === 1,
+              wn.parameters.get("bias").value === 0.25,
+              globalThis.workletMsgs.join(","),
+            ].join("|"));
+            ctx1.close();
+            ctx2.close();
+            ctx3.close();
+            "#,
+        )
+        .expect("audio verification runs");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        r#"true|true|true|true|true|true|true|true|{"ack":0.5},{"processed":128}"#
+    );
+}
+
+#[test]
+fn fast_constant_defaults_timsort_stability_and_jit_tail_leaf_dispatch() {
+    let document = Document::parse("<div id='box'></div>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            "use strict";
+            function withDefaults(a, b = !1, c = null, d = -1, e = void 0, f = {}, g = []) {
+              return [a, b, c, d, e, f, g];
+            }
+            const d1 = withDefaults(1);
+            const d2 = withDefaults(1, undefined, 0, false, "ok");
+            const freshContainers = d1[5] !== d2[5] && d1[6] !== d2[6];
+            function hoistedShadow(x = 7) {
+              return typeof x;
+              function x() {}
+            }
+            function hotDefault(a, b = 10) { return a + b; }
+            let defSum = 0;
+            for (let i = 0; i < 60; i++) {
+              defSum += hotDefault(i, i % 3 === 0 ? undefined : 1);
+            }
+
+            // cross-scope strict tail calls inside jit fast frames
+            function makeTail(bias) {
+              return function inner(n, acc) {
+                if (n <= 0) return acc + bias;
+                return step(n - 1, acc + 1);
+              };
+            }
+            const t1 = makeTail(3);
+            const t2 = makeTail(7);
+            function step(n, acc) {
+              return (n & 1) === 0 ? t1(n, acc) : t2(n, acc);
+            }
+            let tailSum = 0;
+            for (let i = 0; i < 40; i++) tailSum += step(12, 0);
+
+            // timsort stability across sorted, descending, mixed, and throwing comparators
+            const items = [];
+            for (let i = 0; i < 80; i++) {
+              items.push({ k: (i * 17) % 9, id: i });
+            }
+            items.sort((a, b) => a.k - b.k);
+            let stable = true;
+            for (let i = 1; i < items.length; i++) {
+              if (items[i - 1].k > items[i].k) stable = false;
+              if (items[i - 1].k === items[i].k && items[i - 1].id > items[i].id) stable = false;
+            }
+            // strictly descending reversal must preserve stability on ties
+            const desc = [];
+            for (let i = 40; i >= 0; i--) desc.push({ k: i >> 1, id: 40 - i });
+            desc.sort((a, b) => a.k - b.k);
+            for (let i = 1; i < desc.length; i++) {
+              if (desc[i - 1].k > desc[i].k) stable = false;
+              if (desc[i - 1].k === desc[i].k && desc[i - 1].id > desc[i].id) stable = false;
+            }
+            // already-sorted fast path with minimal comparisons
+            let cmpCount = 0;
+            const sorted = Array.from({ length: 100 }, (_, i) => i);
+            sorted.sort((a, b) => { cmpCount++; return a - b; });
+            let sortThrew = "";
+            try {
+              [3, 1, 2].sort(() => { throw new RangeError("stop"); });
+            } catch (e) {
+              sortThrew = e.name + ":" + e.message;
+            }
+
+            // jit leaf native calls (string, array, map, dom) past ic warmup
+            const el = document.getElementById("box");
+            const m = new Map();
+            const arr = [];
+            let leafCheck = 0;
+            for (let i = 0; i < 50; i++) {
+              const s = ("item-" + i).slice(0, 4);
+              m.set(i, s);
+              arr.push(m.get(i).charCodeAt(0));
+              el.setAttribute("data-i", String(i));
+              if (el.getAttribute("data-i") === String(i) && arr.pop() === 105) leafCheck++;
+            }
+
+            console.log([
+              withDefaults.length,
+              d1[1], d1[2], d1[3], d1[4] === undefined,
+              d2[1], d2[2], d2[3], d2[4],
+              freshContainers,
+              hoistedShadow(),
+              defSum,
+              tailSum,
+              stable,
+              cmpCount === 99,
+              sortThrew,
+              leafCheck,
+            ].join("|"));
+            "#,
+        )
+        .expect("wave 10 optimization regression test runs");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "1|false||-1|true|false|0|false|ok|true|function|2010|600|true|true|RangeError:stop|50"
+    );
+}
+
+#[test]
+fn image_bitmap_rejects_oversized_resize_and_extreme_crop_without_panicking() {
+    let document =
+        Document::parse(r#"<canvas id="out" width="2" height="2"></canvas>"#).expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const src = new ImageData(new Uint8ClampedArray([
+                255,0,0,255,   0,255,0,255,
+                0,0,255,255,   255,255,255,255,
+              ]), 2, 2);
+
+              async function errName(p) {
+                try {
+                  const b = await p;
+                  b.close();
+                  return "ok";
+                } catch (e) {
+                  return e.name;
+                }
+              }
+
+              const rWide = await errName(createImageBitmap(src, { resizeWidth: 16385, resizeHeight: 1 }));
+              const rArea = await errName(createImageBitmap(src, { resizeWidth: 10000, resizeHeight: 10000 }));
+              const cNegMin = await errName(createImageBitmap(src, 0, 0, -1e30, 2));
+              const cNegBoth = await errName(createImageBitmap(src, -1e30, 0, -1e30, -1e30));
+              const cHuge = await errName(createImageBitmap(src, 0, 0, 1e9, 1e9));
+
+              // valid negative crop rect covering [0, 2) x [0, 2) and offscreen crop
+              const negOk = await createImageBitmap(src, 2, 2, -2, -2);
+              const ctx = document.getElementById("out").getContext("2d");
+              ctx.drawImage(negOk, 0, 0);
+              const tl = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+              const br = Array.from(ctx.getImageData(1, 1, 1, 1).data).join(",");
+              negOk.close();
+
+              const offOk = await createImageBitmap(src, -100, -100, 2, 2);
+              ctx.clearRect(0, 0, 2, 2);
+              ctx.drawImage(offOk, 0, 0);
+              const offPx = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+              const offDims = offOk.width + "x" + offOk.height;
+              offOk.close();
+
+              console.log([rWide, rArea, cNegMin, cNegBoth, cHuge, tl, br, offDims, offPx].join("|"));
+            })();
+            "#,
+        )
+        .expect("image bitmap bounds test runs");
+    runtime.advance_time(10).expect("promises settle");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "RangeError|RangeError|RangeError|RangeError|RangeError|255,0,0,255|255,255,255,255|2x2|0,0,0,0"
+    );
+}

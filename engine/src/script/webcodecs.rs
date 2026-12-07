@@ -1277,6 +1277,41 @@ impl ScriptRuntime {
         self.media.encoder.clone().unwrap_or_else(software_encoder)
     }
 
+    // returns ok(some) for an open VideoFrame, ok(none) for non-VideoFrame, err(()) if closed
+    pub(super) fn video_frame_rgba(
+        &self,
+        value: &Value,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
+        let Some(WebCodecsObject::VideoFrame(vf)) = wc_obj(value) else {
+            return Ok(None);
+        };
+        let inner = vf.inner.borrow();
+        if inner.closed {
+            return Err(());
+        }
+        let mut rgba = inner.pixels.clone();
+        match inner.format {
+            VideoPixelFormat::Rgba => {}
+            VideoPixelFormat::Rgbx => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+            VideoPixelFormat::Bgra => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            VideoPixelFormat::Bgrx => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+            }
+        }
+        Ok(Some((inner.coded_width, inner.coded_height, rgba)))
+    }
+
     fn new_wc_object(
         &mut self,
         prototype: ObjectHandle,
@@ -1738,7 +1773,10 @@ impl ScriptRuntime {
                 let need = total_samples
                     .checked_mul(2)
                     .ok_or_else(|| self.range_error("AudioData byte size overflow"))?;
-                if need * 2 > MAX_AUDIO_DATA_BYTES {
+                if need
+                    .checked_mul(2)
+                    .is_none_or(|decoded| decoded > MAX_AUDIO_DATA_BYTES)
+                {
                     return Err(self.range_error("AudioData exceeds maximum size"));
                 }
                 if raw.len() < need {

@@ -246,9 +246,13 @@ pub(super) enum Native {
     AudioConstructor(super::audio::AudioClass),
     // an audio context announcing that it resumed, suspended or closed
     AudioStateChange(u32),
+    AudioWorkletPortPost,
     Wasm(super::wasm_api::WasmMember),
     WebGpu(super::webgpu::WebGpuMember),
     WebCodecs(super::webcodecs::WebCodecsMember),
+    ImageBitmapWidth,
+    ImageBitmapHeight,
+    ImageBitmapClose,
     HostCreateRealm,
     HostEvalScript(u16),
     HostDetachArrayBuffer,
@@ -2514,6 +2518,14 @@ fn init_platform_web_apis(
         .locks
         .borrow_mut()
         .set_prototype(Some(hosts["LockManager"].clone()));
+    if let Some(bitmap_proto) = hosts.get("ImageBitmap") {
+        build.getter(bitmap_proto, "width", Native::ImageBitmapWidth, None);
+        build.getter(bitmap_proto, "height", Native::ImageBitmapHeight, None);
+        let close = build.function(Native::ImageBitmapClose, "close", 0);
+        bitmap_proto
+            .borrow_mut()
+            .define_key("close", Property::hidden(Value::Object(close)));
+    }
     let streams =
         super::streams::create(build, object_prototype, async_iterator_prototype, globals);
     let animations = super::animations::create(build, event_target_prototype, globals);
@@ -4035,9 +4047,13 @@ impl ScriptRuntime {
             }
             Native::Audio(member) => self.call_audio(*member, this, arguments),
             Native::AudioStateChange(id) => self.deliver_audio_state(*id),
+            Native::AudioWorkletPortPost => self.call_audio_worklet_port_post(arguments),
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::WebGpu(member) => self.call_webgpu(member, this, arguments),
             Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
+            Native::ImageBitmapWidth | Native::ImageBitmapHeight | Native::ImageBitmapClose => {
+                self.call_image_bitmap(native, this)
+            }
             Native::FetchAbort(id) => self.abort_fetch(*id),
             Native::Source(member) => self.call_source(*member, this),
             Native::SourceReconnect(id) => self.reconnect_source(*id),

@@ -60,9 +60,143 @@ const METHODS: &[&str] = &[
 
 #[derive(Clone, Default)]
 pub(super) struct Bitmap {
-    width: u32,
-    height: u32,
-    pixels: Vec<[u8; 4]>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) pixels: Vec<[u8; 4]>,
+}
+
+impl Bitmap {
+    pub(super) fn from_raw(width: u32, height: u32, pixels: Vec<[u8; 4]>) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn from_straight_rgba(width: u32, height: u32, rgba: &[u8]) -> Self {
+        let mut bitmap = Self::new(width, height);
+        let whole = (0.0, 0.0, width as f32, height as f32);
+        bitmap.put_image_data(rgba, (width, height), (0, 0), whole);
+        bitmap
+    }
+
+    fn crop_rect(&self, sx: i64, sy: i64, sw: i64, sh: i64) -> Option<Self> {
+        let w = u32::try_from(sw.unsigned_abs()).ok()?;
+        let h = u32::try_from(sh.unsigned_abs()).ok()?;
+        if w == 0 || h == 0 || crate::image::check_dimensions(w, h).is_err() {
+            return None;
+        }
+        let x0 = if sw < 0 {
+            i128::from(sx) + i128::from(sw)
+        } else {
+            i128::from(sx)
+        };
+        let y0 = if sh < 0 {
+            i128::from(sy) + i128::from(sh)
+        } else {
+            i128::from(sy)
+        };
+        let mut out = Self::new(w, h);
+        let expected_len = (w as usize).checked_mul(h as usize)?;
+        if out.width != w || out.height != h || out.pixels.len() < expected_len {
+            return None;
+        }
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        if src_w == 0 || src_h == 0 || self.pixels.len() < src_w.saturating_mul(src_h) {
+            return Some(out);
+        }
+        let dy_start = (-y0).clamp(0, i128::from(h)) as u32;
+        let dy_end = (i128::from(self.height) - y0).clamp(0, i128::from(h)) as u32;
+        let dx_start = (-x0).clamp(0, i128::from(w)) as u32;
+        let dx_end = (i128::from(self.width) - x0).clamp(0, i128::from(w)) as u32;
+        if dy_start >= dy_end || dx_start >= dx_end {
+            return Some(out);
+        }
+        let copy_len = (dx_end - dx_start) as usize;
+        let src_x = (x0 + i128::from(dx_start)) as usize;
+        let dst_x = dx_start as usize;
+        let dst_w = w as usize;
+        for dy in dy_start..dy_end {
+            let py = (y0 + i128::from(dy)) as usize;
+            let src_row = py * src_w + src_x;
+            let dst_row = dy as usize * dst_w + dst_x;
+            out.pixels[dst_row..dst_row + copy_len]
+                .copy_from_slice(&self.pixels[src_row..src_row + copy_len]);
+        }
+        Some(out)
+    }
+
+    fn flip_y(&mut self) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h <= 1 || self.pixels.len() < w * h {
+            return;
+        }
+        for y in 0..h / 2 {
+            let top = y * w;
+            let bot = (h - 1 - y) * w;
+            let (first, second) = self.pixels.split_at_mut(bot);
+            first[top..top + w].swap_with_slice(&mut second[..w]);
+        }
+    }
+
+    fn resize_bitmap(&self, target_w: u32, target_h: u32, pixelated: bool) -> Option<Self> {
+        if target_w == 0
+            || target_h == 0
+            || crate::image::check_dimensions(target_w, target_h).is_err()
+        {
+            return None;
+        }
+        if target_w == self.width && target_h == self.height {
+            return Some(self.clone());
+        }
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        if sw == 0 || sh == 0 || self.pixels.len() < sw.saturating_mul(sh) {
+            return None;
+        }
+        let mut out = Self::new(target_w, target_h);
+        let dw = target_w as usize;
+        let dh = target_h as usize;
+        if out.width != target_w
+            || out.height != target_h
+            || out.pixels.len() < dw.checked_mul(dh)?
+        {
+            return None;
+        }
+        for y in 0..dh {
+            let fy = ((y as f64 + 0.5) * sh as f64 / dh as f64) - 0.5;
+            for x in 0..dw {
+                let fx = ((x as f64 + 0.5) * sw as f64 / dw as f64) - 0.5;
+                if pixelated {
+                    let sx = (fx.round().clamp(0.0, (sw - 1) as f64)) as usize;
+                    let sy = (fy.round().clamp(0.0, (sh - 1) as f64)) as usize;
+                    out.pixels[y * dw + x] = self.pixels[sy * sw + sx];
+                } else {
+                    let x0 = fx.floor().clamp(0.0, (sw - 1) as f64) as usize;
+                    let y0 = fy.floor().clamp(0.0, (sh - 1) as f64) as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let y1 = (y0 + 1).min(sh - 1);
+                    let tx = (fx - x0 as f64).clamp(0.0, 1.0);
+                    let ty = (fy - y0 as f64).clamp(0.0, 1.0);
+                    let p00 = self.pixels[y0 * sw + x0];
+                    let p10 = self.pixels[y0 * sw + x1];
+                    let p01 = self.pixels[y1 * sw + x0];
+                    let p11 = self.pixels[y1 * sw + x1];
+                    let mut px = [0u8; 4];
+                    for c in 0..4 {
+                        let top = f64::from(p00[c]) * (1.0 - tx) + f64::from(p10[c]) * tx;
+                        let bot = f64::from(p01[c]) * (1.0 - tx) + f64::from(p11[c]) * tx;
+                        px[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+                    }
+                    out.pixels[y * dw + x] = px;
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1663,6 +1797,7 @@ impl ScriptRuntime {
     // setting width or height, even to the value it had, clears the bitmap and the context
     pub(super) fn reset_canvas(&mut self, node: NodeId) {
         self.resize_webgl(node);
+        self.resize_webgpu(node);
         let Some(context) = self.canvas_contexts.get(&node) else {
             return;
         };
@@ -1676,6 +1811,7 @@ impl ScriptRuntime {
     // a layer for each connected canvas with a bitmap, for paint to place like an img
     pub(crate) fn canvas_layers(&self) -> Vec<ImageLayer> {
         let mut layers = self.webgl_layers();
+        layers.extend(self.webgpu_layers());
         let document = self.document.borrow();
         let drawn = self
             .canvas_contexts
@@ -2606,55 +2742,221 @@ impl ScriptRuntime {
     // video with anamorphic pixels differs from the picture's; None while it has nothing
     // a picture of an ImageData, a canvas, an image, a video or an encoded image blob, kept
     // apart from what it was taken of
+    #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn create_image_bitmap(
         &mut self,
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
-        let source = arguments
-            .first()
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .resolve();
+        let Some(raw_source) = arguments.first() else {
+            return Ok(Value::Promise(self.rejected_promise_value(self.make_error(
+                "TypeError",
+                "Failed to execute 'createImageBitmap': 1 argument required, but only 0 present.",
+            ))));
+        };
+        let source = raw_source.clone().resolve();
+        // overloads: (image[, options]) or (image, sx, sy, sw, sh[, options])
+        let (crop, options_val) = if arguments.len() >= 5 {
+            let sx = self.coerce_number(arguments[1].clone())?;
+            let sy = self.coerce_number(arguments[2].clone())?;
+            let sw = self.coerce_number(arguments[3].clone())?;
+            let sh = self.coerce_number(arguments[4].clone())?;
+            if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() || !sh.is_finite() {
+                return Ok(Value::Promise(self.rejected_promise_value(
+                    self.make_error(
+                        "RangeError",
+                        "createImageBitmap crop coordinates must be finite",
+                    ),
+                )));
+            }
+            let (sx, sy, sw, sh) = (
+                sx.trunc() as i64,
+                sy.trunc() as i64,
+                sw.trunc() as i64,
+                sh.trunc() as i64,
+            );
+            if sw == 0 || sh == 0 {
+                return Ok(Value::Promise(self.rejected_promise_value(
+                    self.make_error(
+                        "RangeError",
+                        "createImageBitmap crop width and height must be non-zero",
+                    ),
+                )));
+            }
+            (
+                Some((sx, sy, sw, sh)),
+                arguments.get(5).cloned().unwrap_or(Value::Undefined),
+            )
+        } else {
+            (None, arguments.get(1).cloned().unwrap_or(Value::Undefined))
+        };
+        let mut flip_y = false;
+        let mut resize_w: Option<u32> = None;
+        let mut resize_h: Option<u32> = None;
+        let mut pixelated = false;
+        if !matches!(options_val, Value::Undefined | Value::Null) {
+            if super::operations::is_primitive(&options_val) {
+                return Ok(Value::Promise(self.rejected_promise_value(
+                    self.make_error("TypeError", "createImageBitmap options must be an object"),
+                )));
+            }
+            if let Value::String(orient) = self.get_property(&options_val, "imageOrientation")? {
+                match orient.as_str() {
+                    "from-image" | "none" => {}
+                    "flipY" => flip_y = true,
+                    other => {
+                        return Ok(Value::Promise(self.rejected_promise_value(
+                            self.make_error(
+                                "TypeError",
+                                &format!("Invalid imageOrientation '{other}'"),
+                            ),
+                        )));
+                    }
+                }
+            }
+            if let Value::String(premul) = self.get_property(&options_val, "premultiplyAlpha")?
+                && !matches!(premul.as_str(), "default" | "premultiply" | "none")
+            {
+                return Ok(Value::Promise(self.rejected_promise_value(
+                    self.make_error("TypeError", &format!("Invalid premultiplyAlpha '{premul}'")),
+                )));
+            }
+            if let Value::String(qual) = self.get_property(&options_val, "resizeQuality")? {
+                match qual.as_str() {
+                    "pixelated" => pixelated = true,
+                    "low" | "medium" | "high" => {}
+                    other => {
+                        return Ok(Value::Promise(self.rejected_promise_value(
+                            self.make_error(
+                                "TypeError",
+                                &format!("Invalid resizeQuality '{other}'"),
+                            ),
+                        )));
+                    }
+                }
+            }
+            let rw_val = self.get_property(&options_val, "resizeWidth")?;
+            if !matches!(rw_val, Value::Undefined) {
+                let rw = self.coerce_uint32(rw_val)?;
+                if rw == 0 {
+                    return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
+                        "InvalidStateError",
+                        "resizeWidth must be greater than 0",
+                    ))));
+                }
+                resize_w = Some(rw);
+            }
+            let rh_val = self.get_property(&options_val, "resizeHeight")?;
+            if !matches!(rh_val, Value::Undefined) {
+                let rh = self.coerce_uint32(rh_val)?;
+                if rh == 0 {
+                    return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
+                        "InvalidStateError",
+                        "resizeHeight must be greater than 0",
+                    ))));
+                }
+                resize_h = Some(rh);
+            }
+        }
         let decoded = |bytes: &[u8], mime_type: &str| {
             crate::image::decode_image(bytes, mime_type)
                 .ok()
                 .map(|image| Bitmap::from_image(&image))
         };
-        let bitmap = match &source {
-            Value::Element(_) => self.canvas_source(&source)?.map(|(bitmap, _)| bitmap),
+        let mut bitmap = match &source {
+            Value::Element(_) => self.canvas_source(&source).ok().flatten().map(|(b, _)| b),
             offscreen if Self::offscreen_element(offscreen).is_some() => {
-                self.canvas_source(&source)?.map(|(bitmap, _)| bitmap)
+                self.canvas_source(&source).ok().flatten().map(|(b, _)| b)
+            }
+            Value::Object(obj)
+                if matches!(
+                    obj.borrow().class,
+                    super::object::ObjectClass::ImageBitmap(_)
+                ) =>
+            {
+                let held = match &obj.borrow().class {
+                    super::object::ObjectClass::ImageBitmap(h) => h.clone(),
+                    _ => unreachable!(),
+                };
+                held.borrow().clone()
             }
             Value::Blob(blob) => decoded(&blob.bytes, &blob.mime_type),
             Value::File(file) => decoded(&file.bytes, &file.mime_type),
-            data => {
-                let width = self.get_property(data, "width")?;
-                let width = self.coerce_uint32(width)?;
-                let height = self.get_property(data, "height")?;
-                let height = self.coerce_uint32(height)?;
-                let bytes = match self.get_property(data, "data")? {
-                    Value::TypedArray(array) => {
-                        let array = array.borrow();
-                        array
-                            .buffer
-                            .borrow()
-                            .get(super::typed::byte_range(&array))
-                            .map(<[u8]>::to_vec)
-                    }
-                    _ => None,
-                };
-                bytes
-                    .filter(|bytes| {
-                        width > 0 && bytes.len() == width as usize * height as usize * 4
-                    })
-                    .map(|bytes| {
-                        let mut bitmap = Bitmap::new(width, height);
-                        let whole = (0.0, 0.0, width as f32, height as f32);
-                        bitmap.put_image_data(&bytes, (width, height), (0, 0), whole);
-                        bitmap
-                    })
-            }
+            other => match self.video_frame_rgba(other) {
+                Ok(Some((w, h, rgba))) if w > 0 && h > 0 => {
+                    Some(Bitmap::from_straight_rgba(w, h, &rgba))
+                }
+                Err(()) => None,
+                Ok(None) | Ok(Some(_)) => {
+                    let width = self.get_property(other, "width")?;
+                    let width = self.coerce_uint32(width)?;
+                    let height = self.get_property(other, "height")?;
+                    let height = self.coerce_uint32(height)?;
+                    let bytes = match self.get_property(other, "data")? {
+                        Value::TypedArray(array) => {
+                            let array = array.borrow();
+                            array
+                                .buffer
+                                .borrow()
+                                .get(super::typed::byte_range(&array))
+                                .map(<[u8]>::to_vec)
+                        }
+                        _ => None,
+                    };
+                    bytes
+                        .filter(|bytes| {
+                            width > 0
+                                && height > 0
+                                && (width as usize)
+                                    .checked_mul(height as usize)
+                                    .and_then(|n| n.checked_mul(4))
+                                    == Some(bytes.len())
+                        })
+                        .map(|bytes| Bitmap::from_straight_rgba(width, height, &bytes))
+                }
+            },
         };
+        if let Some(mut bmp) = bitmap.take() {
+            if let Some((sx, sy, sw, sh)) = crop {
+                let Some(cropped) = bmp.crop_rect(sx, sy, sw, sh) else {
+                    return Ok(Value::Promise(self.rejected_promise_value(
+                        self.make_error(
+                            "RangeError",
+                            "createImageBitmap crop dimensions exceed maximum size",
+                        ),
+                    )));
+                };
+                bmp = cropped;
+            }
+            if flip_y {
+                bmp.flip_y();
+            }
+            if resize_w.is_some() || resize_h.is_some() {
+                let tw = resize_w.unwrap_or_else(|| {
+                    let rh = resize_h.unwrap();
+                    ((f64::from(bmp.width) * f64::from(rh) / f64::from(bmp.height.max(1)))
+                        .round()
+                        .clamp(1.0, f64::from(u32::MAX))) as u32
+                });
+                let th = resize_h.unwrap_or_else(|| {
+                    let rw = resize_w.unwrap();
+                    ((f64::from(bmp.height) * f64::from(rw) / f64::from(bmp.width.max(1)))
+                        .round()
+                        .clamp(1.0, f64::from(u32::MAX))) as u32
+                });
+                let Some(resized) = bmp.resize_bitmap(tw, th, pixelated) else {
+                    return Ok(Value::Promise(self.rejected_promise_value(
+                        self.make_error(
+                            "RangeError",
+                            "createImageBitmap resize dimensions exceed maximum size",
+                        ),
+                    )));
+                };
+                bmp = resized;
+            }
+            if bmp.width > 0 && bmp.height > 0 {
+                bitmap = Some(bmp);
+            }
+        }
         Ok(Value::Promise(match bitmap {
             Some(bitmap) => self.fulfilled_promise(self.image_bitmap_object(bitmap)),
             None => self.rejected_promise_value(dom_exception(
@@ -2665,13 +2967,14 @@ impl ScriptRuntime {
     }
 
     // the pixels a canvas holds, when anything has drawn on it: its 2D bitmap or what its
-    // WebGL context draws
+    // webgl or webgpu context draws
     pub(super) fn canvas_bitmap(&self, node: NodeId) -> Option<Bitmap> {
         self.canvas_contexts
             .get(&node)
             .map(|context| context.borrow().bitmap.clone())
             .or_else(|| {
                 self.webgl_image(node)
+                    .or_else(|| self.webgpu_image(node))
                     .map(|image| Bitmap::from_image(&image))
             })
     }
@@ -2733,19 +3036,44 @@ impl ScriptRuntime {
             .map(|(bitmap, _)| straight(bitmap)))
     }
 
-    // an ImageBitmap holding pixels until it is closed
+    // an ImageBitmap holding pixels until it is closed or transferred
     pub(super) fn image_bitmap_object(&self, bitmap: Bitmap) -> Value {
-        let (width, height) = (bitmap.width, bitmap.height);
         let held = Rc::new(RefCell::new(Some(bitmap)));
-        let bitmap = plain_object([
-            ("width".to_string(), Value::Number(f64::from(width))),
-            ("height".to_string(), Value::Number(f64::from(height))),
-            (
-                "close".to_string(),
-                Value::builtin(Builtin::ImageBitmapClose(held)),
-            ),
-        ]);
-        self.host_object(bitmap, "ImageBitmap")
+        let obj = new_object(JsObject::with_class(
+            super::object::ObjectClass::ImageBitmap(held),
+        ));
+        self.tag_object_realm(&obj);
+        Value::Object(obj)
+    }
+
+    pub(super) fn call_image_bitmap(
+        &mut self,
+        member: &super::realm::Native,
+        this: Value,
+    ) -> Result<Value, ScriptError> {
+        let held = match &this {
+            Value::Object(obj) => match &obj.borrow().class {
+                super::object::ObjectClass::ImageBitmap(h) => Some(h.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(held) = held else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        match member {
+            super::realm::Native::ImageBitmapWidth => Ok(Value::Number(f64::from(
+                held.borrow().as_ref().map_or(0, |b| b.width),
+            ))),
+            super::realm::Native::ImageBitmapHeight => Ok(Value::Number(f64::from(
+                held.borrow().as_ref().map_or(0, |b| b.height),
+            ))),
+            super::realm::Native::ImageBitmapClose => {
+                held.borrow_mut().take();
+                Ok(Value::Undefined)
+            }
+            _ => unreachable!(),
+        }
     }
 
     // a canvas's pixels as a PNG or JPEG blob, for OffscreenCanvas.convertToBlob
@@ -2795,19 +3123,35 @@ impl ScriptRuntime {
         // an OffscreenCanvas draws as the canvas element behind it
         let behind = Self::offscreen_element(source).map(Value::Element);
         let source = behind.as_ref().unwrap_or(source);
-        // an ImageBitmap is known by the close that carries its pixels
-        if !matches!(source, Value::Element(_))
-            && let Ok(Value::Builtin(b)) = self.get_property(source, "close")
-            && let Builtin::ImageBitmapClose(held) = b.as_ref()
-        {
-            let Some(bitmap) = held.borrow().clone() else {
+        // an ImageBitmap carries its pixels in ObjectClass::ImageBitmap until closed
+        if let Value::Object(obj) = source {
+            let held = match &obj.borrow().class {
+                super::object::ObjectClass::ImageBitmap(h) => Some(h.clone()),
+                _ => None,
+            };
+            if let Some(held) = held {
+                let Some(bitmap) = held.borrow().clone() else {
+                    return Err(self.throw_value(dom_exception(
+                        "InvalidStateError",
+                        "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image source is detached.",
+                    )));
+                };
+                let size = (bitmap.width as f32, bitmap.height as f32);
+                return Ok(Some((bitmap, size)));
+            }
+        }
+        match self.video_frame_rgba(source) {
+            Ok(Some((w, h, rgba))) if w > 0 && h > 0 => {
+                let bitmap = Bitmap::from_straight_rgba(w, h, &rgba);
+                return Ok(Some((bitmap, (w as f32, h as f32))));
+            }
+            Err(()) => {
                 return Err(self.throw_value(dom_exception(
                     "InvalidStateError",
-                    "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image source is detached.",
+                    "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The VideoFrame is closed.",
                 )));
-            };
-            let size = (bitmap.width as f32, bitmap.height as f32);
-            return Ok(Some((bitmap, size)));
+            }
+            Ok(None) | Ok(Some(_)) => {}
         }
         let node = match source {
             Value::Element(handle) => Some(handle.id),

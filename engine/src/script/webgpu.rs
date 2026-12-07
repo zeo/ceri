@@ -49,6 +49,7 @@ pub(super) struct WebGpuInterfaces {
     pub(super) compute_pass_encoder: ObjectHandle,
     pub(super) render_pass_encoder: ObjectHandle,
     pub(super) command_buffer: ObjectHandle,
+    pub(super) canvas_context: ObjectHandle,
 }
 
 impl WebGpuInterfaces {
@@ -74,6 +75,7 @@ impl WebGpuInterfaces {
             self.compute_pass_encoder.clone(),
             self.render_pass_encoder.clone(),
             self.command_buffer.clone(),
+            self.canvas_context.clone(),
         ]);
     }
 
@@ -102,6 +104,7 @@ impl WebGpuInterfaces {
             (&self.compute_pass_encoder, &other.compute_pass_encoder),
             (&self.render_pass_encoder, &other.render_pass_encoder),
             (&self.command_buffer, &other.command_buffer),
+            (&self.canvas_context, &other.canvas_context),
         ];
         for (mine, theirs) in pairs {
             if ObjectHandle::ptr_eq(proto, mine) {
@@ -190,6 +193,11 @@ pub(super) enum WebGpuMember {
     RenderPassEnd,
     LabelGet,
     LabelSet,
+    CanvasContextCanvas,
+    CanvasContextConfigure,
+    CanvasContextUnconfigure,
+    CanvasContextGetConfiguration,
+    CanvasContextGetCurrentTexture,
     CompleteMapAsync(Rc<PendingMapAsync>),
 }
 
@@ -244,6 +252,7 @@ pub(super) struct GpuDeviceState {
     limits: GpuLimits,
     queue_obj: ObjectHandle,
     lost_promise: PromiseHandle,
+    submit_generation: Cell<u64>,
     inner: RefCell<GpuDeviceInner>,
 }
 
@@ -509,6 +518,104 @@ struct GpuCommandBufferInner {
     held_objects: Vec<ObjectHandle>,
 }
 
+struct GpuCanvasConfig {
+    device: Rc<GpuDeviceState>,
+    device_obj: ObjectHandle,
+    format: GpuTextureFormat,
+    format_name: &'static str,
+    js_usage: u32,
+    alpha_mode: &'static str,
+    color_space: String,
+    view_formats: Vec<&'static str>,
+}
+
+struct GpuCanvasContextInner {
+    config: Option<GpuCanvasConfig>,
+    current_texture: Option<(ObjectHandle, Rc<GpuTextureState>)>,
+    snapshot: Option<std::sync::Arc<crate::image::Image>>,
+    snapshot_gen: u64,
+}
+
+pub(super) struct GpuCanvasContextState {
+    canvas: Value,
+    node: NodeId,
+    inner: RefCell<GpuCanvasContextInner>,
+}
+
+impl GpuCanvasContextState {
+    pub(super) fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
+        if !tracer.visit_rc(self) {
+            return;
+        }
+        tracer.trace_value(&self.canvas);
+        let inner = self.inner.borrow();
+        if let Some(cfg) = &inner.config {
+            cfg.device.trace(tracer);
+            tracer.mark_object(cfg.device_obj.clone());
+        }
+        if let Some((obj, _)) = &inner.current_texture {
+            tracer.mark_object(obj.clone());
+        }
+    }
+
+    fn present_image(&self) -> Option<std::sync::Arc<crate::image::Image>> {
+        let mut inner = self.inner.borrow_mut();
+        let (alpha_mode, format, tex) = {
+            let cfg = inner.config.as_ref()?;
+            let (_, tex) = inner.current_texture.as_ref()?;
+            if tex.destroyed.get() || cfg.device.is_destroyed() {
+                return inner.snapshot.clone();
+            }
+            (cfg.alpha_mode, cfg.format, tex.clone())
+        };
+        let submit_gen = tex.device.submit_generation.get();
+        if inner.snapshot.is_some() && inner.snapshot_gen == submit_gen {
+            return inner.snapshot.clone();
+        }
+        let width = tex.handle.width();
+        let height = tex.handle.height();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let raw = tex.device.device.read_texture(tex.handle).ok()?;
+        let expected = width as usize * height as usize * 4;
+        if raw.len() < expected {
+            return None;
+        }
+        let opaque = alpha_mode == "opaque";
+        let bgra = format == GpuTextureFormat::Bgra8Unorm;
+        let pixels = raw[..expected]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&px| {
+                let (r, g, b, a) = if bgra {
+                    (px[2], px[1], px[0], px[3])
+                } else {
+                    (px[0], px[1], px[2], px[3])
+                };
+                crate::css::Color {
+                    red: r,
+                    green: g,
+                    blue: b,
+                    alpha: if opaque { 255 } else { a },
+                }
+            })
+            .collect();
+        let image = std::sync::Arc::new(crate::image::Image {
+            levels: Default::default(),
+            width,
+            height,
+            pixels,
+        });
+        inner.snapshot = Some(image.clone());
+        inner.snapshot_gen = submit_gen;
+        Some(image)
+    }
+}
+
+pub(super) type WebGpuHandle = (ObjectHandle, Rc<GpuCanvasContextState>);
+
 #[derive(Clone)]
 pub(super) enum WebGpuObject {
     Adapter(Rc<GpuAdapterState>),
@@ -528,6 +635,7 @@ pub(super) enum WebGpuObject {
     ComputePassEncoder(Rc<GpuComputePassState>),
     RenderPassEncoder(Rc<GpuRenderPassState>),
     CommandBuffer(Rc<GpuCommandBufferState>),
+    CanvasContext(Rc<GpuCanvasContextState>),
 }
 
 impl WebGpuObject {
@@ -580,6 +688,7 @@ impl WebGpuObject {
                     tracer.mark_object(obj.clone());
                 }
             }
+            Self::CanvasContext(ctx) => ctx.trace(tracer),
         }
     }
 }
@@ -1146,6 +1255,46 @@ fn init_gpu_encoder_protos_and_constants(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+fn init_gpu_canvas_context_proto(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> ObjectHandle {
+    let canvas_context = tagged_proto(object_prototype, "GPUCanvasContext");
+    add_getter(
+        build,
+        &canvas_context,
+        "canvas",
+        WebGpuMember::CanvasContextCanvas,
+        None,
+    );
+    for (name, member, len) in [
+        ("configure", WebGpuMember::CanvasContextConfigure, 1),
+        ("unconfigure", WebGpuMember::CanvasContextUnconfigure, 0),
+        (
+            "getConfiguration",
+            WebGpuMember::CanvasContextGetConfiguration,
+            0,
+        ),
+        (
+            "getCurrentTexture",
+            WebGpuMember::CanvasContextGetCurrentTexture,
+            0,
+        ),
+    ] {
+        add_method(build, &canvas_context, name, member, len);
+    }
+    let ctor = build.constructor(
+        Native::IllegalConstructor,
+        "GPUCanvasContext",
+        0,
+        &canvas_context,
+    );
+    globals.push(("GPUCanvasContext", Value::Object(ctor)));
+    canvas_context
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn create(
     build: &Builder,
     object_prototype: &ObjectHandle,
@@ -1167,6 +1316,7 @@ pub(super) fn create(
     ) = init_gpu_resource_protos(build, object_prototype, globals);
     let (command_encoder, compute_pass_encoder, render_pass_encoder, command_buffer) =
         init_gpu_encoder_protos_and_constants(build, object_prototype, globals);
+    let canvas_context = init_gpu_canvas_context_proto(build, object_prototype, globals);
     WebGpuInterfaces {
         gpu_instance,
         gpu,
@@ -1188,6 +1338,7 @@ pub(super) fn create(
         compute_pass_encoder,
         render_pass_encoder,
         command_buffer,
+        canvas_context,
     }
 }
 
@@ -1244,24 +1395,820 @@ fn webgpu_obj(value: &Value) -> Option<WebGpuObject> {
     }
 }
 
-// classifies wgsl render shaders that use hostgpu built-in vertex/textured render programs
-fn infer_render_program_from_wgsl(code: &str) -> Option<GpuRenderProgram> {
-    if code.contains("@compute") || !code.contains("@vertex") || !code.contains("@fragment") {
-        return None;
+// parses and validates wgsl syntax so invalid render shaders report compilation errors instead
+// of silently matching built-in hostgpu render programs via substring checks
+mod wgsl_validate {
+    use super::GpuRenderProgram;
+    use std::collections::HashMap;
+
+    const MAX_SOURCE_BYTES: usize = 256 * 1024;
+    const MAX_TOKENS: usize = 65_536;
+    const MAX_DEPTH: usize = 64;
+
+    pub(super) enum ParsedShader {
+        Compute,
+        RenderWgsl,
+        RenderProgram(GpuRenderProgram),
     }
-    if code.contains("textureSample") {
-        return Some(GpuRenderProgram::TexturedQuad);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Tok {
+        Ident(String),
+        Num(Option<u32>),
+        At,
+        LParen,
+        RParen,
+        LBrace,
+        RBrace,
+        LBracket,
+        RBracket,
+        LAngle,
+        RAngle,
+        Comma,
+        Semi,
+        Colon,
+        Dot,
+        Arrow,
+        Eq,
+        CompoundEq,
+        Cmp,
+        Logic,
+        PlusPlus,
+        MinusMinus,
+        Op,
     }
-    if code.contains("@location(0)") && code.contains("@location(1)") {
-        if code.contains("vec3<f32>") || code.contains("vec3f") {
-            return Some(GpuRenderProgram::VertexColoredTriangles3d);
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn lex(source: &str) -> Result<Vec<Tok>, String> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(format!(
+                "wgsl source size {} exceeds {} byte limit",
+                source.len(),
+                MAX_SOURCE_BYTES
+            ));
         }
-        return Some(GpuRenderProgram::VertexColoredTriangles);
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        let mut out = Vec::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err("unterminated block comment in wgsl".to_string());
+                }
+                continue;
+            }
+            if out.len() >= MAX_TOKENS {
+                return Err("wgsl token count exceeds limit".to_string());
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(Tok::Ident(source[start..i].to_string()));
+                continue;
+            }
+            if b.is_ascii_digit()
+                || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+            {
+                let start = i;
+                if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                    i += 2;
+                    let hex_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                    if i == hex_start {
+                        return Err("invalid hex literal in wgsl".to_string());
+                    }
+                } else {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'.' {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                        i += 1;
+                        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                            i += 1;
+                        }
+                        let exp_start = i;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        if i == exp_start {
+                            return Err("invalid float exponent in wgsl".to_string());
+                        }
+                    }
+                }
+                let num_end = i;
+                if i < bytes.len() && matches!(bytes[i], b'u' | b'i' | b'f' | b'h') {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    return Err(format!(
+                        "invalid numeric literal suffix near '{}'",
+                        &source[start..=i]
+                    ));
+                }
+                let int_val = source[start..num_end].parse::<u32>().ok();
+                out.push(Tok::Num(int_val));
+                continue;
+            }
+            let two = if i + 1 < bytes.len() {
+                Some((b, bytes[i + 1]))
+            } else {
+                None
+            };
+            if let Some((a, c)) = two {
+                let tok = match (a, c) {
+                    (b'-', b'>') => Some(Tok::Arrow),
+                    (b'=', b'=') | (b'!', b'=') | (b'<', b'=') | (b'>', b'=') => Some(Tok::Cmp),
+                    (b'&', b'&') | (b'|', b'|') => Some(Tok::Logic),
+                    (b'+', b'+') => Some(Tok::PlusPlus),
+                    (b'-', b'-') => Some(Tok::MinusMinus),
+                    (b'+', b'=')
+                    | (b'-', b'=')
+                    | (b'*', b'=')
+                    | (b'/', b'=')
+                    | (b'%', b'=')
+                    | (b'&', b'=')
+                    | (b'|', b'=')
+                    | (b'^', b'=') => Some(Tok::CompoundEq),
+                    (b'<', b'<') | (b'>', b'>') => Some(Tok::Op),
+                    _ => None,
+                };
+                if let Some(t) = tok {
+                    out.push(t);
+                    i += 2;
+                    continue;
+                }
+            }
+            let tok = match b {
+                b'@' => Tok::At,
+                b'(' => Tok::LParen,
+                b')' => Tok::RParen,
+                b'{' => Tok::LBrace,
+                b'}' => Tok::RBrace,
+                b'[' => Tok::LBracket,
+                b']' => Tok::RBracket,
+                b'<' => Tok::LAngle,
+                b'>' => Tok::RAngle,
+                b',' => Tok::Comma,
+                b';' => Tok::Semi,
+                b':' => Tok::Colon,
+                b'.' => Tok::Dot,
+                b'=' => Tok::Eq,
+                b'+' | b'-' | b'*' | b'/' | b'%' | b'!' | b'~' | b'&' | b'|' | b'^' => Tok::Op,
+                _ => {
+                    return Err(format!("unexpected character '{}' in wgsl", b as char));
+                }
+            };
+            out.push(tok);
+            i += 1;
+        }
+        Ok(out)
     }
-    None
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VecKind {
+        Vec3,
+        Other,
+    }
+
+    struct Parser {
+        tokens: Vec<Tok>,
+        pos: usize,
+        depth: usize,
+        structs: HashMap<String, Vec<(u32, VecKind)>>,
+        in_fragment: bool,
+        frag_texture_sample: bool,
+    }
+
+    impl Parser {
+        fn peek(&self) -> Option<&Tok> {
+            self.tokens.get(self.pos)
+        }
+
+        fn next(&mut self) -> Option<Tok> {
+            let t = self.tokens.get(self.pos).cloned();
+            if t.is_some() {
+                self.pos += 1;
+            }
+            t
+        }
+
+        fn enter(&mut self) -> Result<(), String> {
+            self.depth += 1;
+            if self.depth > MAX_DEPTH {
+                return Err("wgsl nesting depth exceeds limit".to_string());
+            }
+            Ok(())
+        }
+
+        fn leave(&mut self) {
+            self.depth -= 1;
+        }
+
+        fn expect(&mut self, expected: &Tok) -> Result<(), String> {
+            match self.next() {
+                Some(ref t) if t == expected => Ok(()),
+                Some(t) => Err(format!(
+                    "unexpected wgsl token {t:?}, expected {expected:?}"
+                )),
+                None => Err(format!("unexpected end of wgsl, expected {expected:?}")),
+            }
+        }
+
+        fn expect_ident(&mut self) -> Result<String, String> {
+            match self.next() {
+                Some(Tok::Ident(s)) => Ok(s),
+                Some(t) => Err(format!("expected wgsl identifier, got {t:?}")),
+                None => Err("unexpected end of wgsl, expected identifier".to_string()),
+            }
+        }
+
+        fn parse_attrs(&mut self) -> Result<Vec<(String, Option<u32>)>, String> {
+            let mut attrs = Vec::new();
+            while matches!(self.peek(), Some(Tok::At)) {
+                self.next();
+                let name = self.expect_ident()?;
+                let mut first_num = None;
+                if matches!(self.peek(), Some(Tok::LParen)) {
+                    self.next();
+                    let mut first = true;
+                    while !matches!(self.peek(), Some(Tok::RParen) | None) {
+                        if first && let Some(Tok::Num(v)) = self.peek() {
+                            first_num = *v;
+                        }
+                        first = false;
+                        self.parse_attr_arg()?;
+                        if matches!(self.peek(), Some(Tok::Comma)) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                }
+                attrs.push((name, first_num));
+            }
+            Ok(attrs)
+        }
+
+        fn parse_attr_arg(&mut self) -> Result<(), String> {
+            self.parse_expr()
+        }
+
+        fn parse_type(&mut self) -> Result<(String, VecKind), String> {
+            self.enter()?;
+            let res = (|| {
+                let name = self.expect_ident()?;
+                if matches!(self.peek(), Some(Tok::LAngle)) {
+                    self.next();
+                    while !matches!(self.peek(), Some(Tok::RAngle) | None) {
+                        if matches!(self.peek(), Some(Tok::Ident(_))) {
+                            self.parse_type()?;
+                        } else {
+                            self.parse_expr()?;
+                        }
+                        if matches!(self.peek(), Some(Tok::Comma)) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RAngle)?;
+                }
+                let kind = if name == "vec3" || name == "vec3f" {
+                    VecKind::Vec3
+                } else {
+                    VecKind::Other
+                };
+                Ok((name, kind))
+            })();
+            self.leave();
+            res
+        }
+
+        fn parse_block(&mut self) -> Result<(), String> {
+            self.enter()?;
+            let res = (|| {
+                self.expect(&Tok::LBrace)?;
+                while !matches!(self.peek(), Some(Tok::RBrace) | None) {
+                    self.parse_stmt()?;
+                }
+                self.expect(&Tok::RBrace)?;
+                Ok(())
+            })();
+            self.leave();
+            res
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_stmt(&mut self) -> Result<(), String> {
+            self.enter()?;
+            let res = match self.peek() {
+                Some(Tok::Semi) => {
+                    self.next();
+                    Ok(())
+                }
+                Some(Tok::LBrace) => self.parse_block(),
+                Some(Tok::Ident(kw)) => match kw.as_str() {
+                    "return" => {
+                        self.next();
+                        if !matches!(self.peek(), Some(Tok::Semi)) {
+                            self.parse_expr()?;
+                        }
+                        self.expect(&Tok::Semi)
+                    }
+                    "let" | "const" => {
+                        self.next();
+                        self.expect_ident()?;
+                        if matches!(self.peek(), Some(Tok::Colon)) {
+                            self.next();
+                            self.parse_type()?;
+                        }
+                        self.expect(&Tok::Eq)?;
+                        self.parse_expr()?;
+                        self.expect(&Tok::Semi)
+                    }
+                    "var" => {
+                        self.next();
+                        if matches!(self.peek(), Some(Tok::LAngle)) {
+                            self.skip_template()?;
+                        }
+                        self.expect_ident()?;
+                        if matches!(self.peek(), Some(Tok::Colon)) {
+                            self.next();
+                            self.parse_type()?;
+                        }
+                        if matches!(self.peek(), Some(Tok::Eq)) {
+                            self.next();
+                            self.parse_expr()?;
+                        }
+                        self.expect(&Tok::Semi)
+                    }
+                    "if" => {
+                        self.next();
+                        self.parse_expr()?;
+                        self.parse_block()?;
+                        if matches!(self.peek(), Some(Tok::Ident(s)) if s == "else") {
+                            self.next();
+                            if matches!(self.peek(), Some(Tok::Ident(s)) if s == "if") {
+                                self.parse_stmt()?;
+                            } else {
+                                self.parse_block()?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    "while" => {
+                        self.next();
+                        self.parse_expr()?;
+                        self.parse_block()
+                    }
+                    "loop" => {
+                        self.next();
+                        self.parse_block()
+                    }
+                    "for" => {
+                        self.next();
+                        self.expect(&Tok::LParen)?;
+                        if !matches!(self.peek(), Some(Tok::Semi)) {
+                            self.parse_for_clause()?;
+                        }
+                        self.expect(&Tok::Semi)?;
+                        if !matches!(self.peek(), Some(Tok::Semi)) {
+                            self.parse_expr()?;
+                        }
+                        self.expect(&Tok::Semi)?;
+                        if !matches!(self.peek(), Some(Tok::RParen)) {
+                            self.parse_for_clause()?;
+                        }
+                        self.expect(&Tok::RParen)?;
+                        self.parse_block()
+                    }
+                    "switch" => {
+                        self.next();
+                        self.parse_expr()?;
+                        self.expect(&Tok::LBrace)?;
+                        while !matches!(self.peek(), Some(Tok::RBrace) | None) {
+                            let tag = self.expect_ident()?;
+                            if tag == "case" {
+                                loop {
+                                    self.parse_expr()?;
+                                    if matches!(self.peek(), Some(Tok::Comma)) {
+                                        self.next();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else if tag != "default" {
+                                return Err(format!("unexpected switch clause '{tag}' in wgsl"));
+                            }
+                            if matches!(self.peek(), Some(Tok::Colon)) {
+                                self.next();
+                            }
+                            self.parse_block()?;
+                        }
+                        self.expect(&Tok::RBrace)
+                    }
+                    "break" | "continue" | "discard" => {
+                        self.next();
+                        self.expect(&Tok::Semi)
+                    }
+                    _ => self.parse_assign_or_call_stmt(true),
+                },
+                _ => self.parse_assign_or_call_stmt(true),
+            };
+            self.leave();
+            res
+        }
+
+        fn parse_for_clause(&mut self) -> Result<(), String> {
+            if matches!(self.peek(), Some(Tok::Ident(s)) if matches!(s.as_str(), "var" | "let")) {
+                self.next();
+                self.expect_ident()?;
+                if matches!(self.peek(), Some(Tok::Colon)) {
+                    self.next();
+                    self.parse_type()?;
+                }
+                if matches!(self.peek(), Some(Tok::Eq)) {
+                    self.next();
+                    self.parse_expr()?;
+                }
+                Ok(())
+            } else {
+                self.parse_assign_or_call_stmt(false)
+            }
+        }
+
+        fn parse_assign_or_call_stmt(&mut self, need_semi: bool) -> Result<(), String> {
+            self.parse_expr()?;
+            match self.peek() {
+                Some(Tok::Eq | Tok::CompoundEq) => {
+                    self.next();
+                    self.parse_expr()?;
+                }
+                Some(Tok::PlusPlus | Tok::MinusMinus) => {
+                    self.next();
+                }
+                _ => {}
+            }
+            if need_semi {
+                self.expect(&Tok::Semi)?;
+            }
+            Ok(())
+        }
+
+        fn skip_template(&mut self) -> Result<(), String> {
+            self.expect(&Tok::LAngle)?;
+            let mut depth = 1usize;
+            while depth > 0 {
+                match self.next() {
+                    Some(Tok::LAngle) => depth += 1,
+                    Some(Tok::RAngle) => depth -= 1,
+                    Some(_) => {}
+                    None => return Err("unterminated template argument list in wgsl".to_string()),
+                }
+            }
+            Ok(())
+        }
+
+        fn looks_like_template_call(&self) -> bool {
+            if !matches!(self.peek(), Some(Tok::LAngle)) {
+                return false;
+            }
+            let mut i = self.pos + 1;
+            let mut depth = 1usize;
+            while i < self.tokens.len() && depth > 0 {
+                match &self.tokens[i] {
+                    Tok::LAngle => depth += 1,
+                    Tok::RAngle => depth -= 1,
+                    Tok::Semi | Tok::LBrace | Tok::RBrace | Tok::RParen | Tok::Eq => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            depth == 0 && matches!(self.tokens.get(i), Some(Tok::LParen))
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_expr(&mut self) -> Result<(), String> {
+            self.enter()?;
+            let res = (|| {
+                self.parse_unary()?;
+                while matches!(
+                    self.peek(),
+                    Some(Tok::Op | Tok::Cmp | Tok::Logic | Tok::LAngle | Tok::RAngle)
+                ) {
+                    self.next();
+                    self.parse_unary()?;
+                }
+                Ok(())
+            })();
+            self.leave();
+            res
+        }
+
+        fn parse_unary(&mut self) -> Result<(), String> {
+            while matches!(self.peek(), Some(Tok::Op)) {
+                self.next();
+            }
+            self.parse_postfix()
+        }
+
+        fn parse_postfix(&mut self) -> Result<(), String> {
+            let mut callee = None;
+            match self.next() {
+                Some(Tok::Num(_)) => {}
+                Some(Tok::Ident(name)) => {
+                    if self.looks_like_template_call() {
+                        self.skip_template()?;
+                    }
+                    callee = Some(name);
+                }
+                Some(Tok::LParen) => {
+                    self.parse_expr()?;
+                    self.expect(&Tok::RParen)?;
+                }
+                Some(t) => return Err(format!("unexpected token {t:?} in wgsl expression")),
+                None => return Err("unexpected end of wgsl expression".to_string()),
+            }
+            loop {
+                match self.peek() {
+                    Some(Tok::LParen) => {
+                        if self.in_fragment
+                            && matches!(
+                                callee.as_deref(),
+                                Some(
+                                    "textureSample"
+                                        | "textureSampleLevel"
+                                        | "textureSampleBias"
+                                        | "textureSampleGrad"
+                                )
+                            )
+                        {
+                            self.frag_texture_sample = true;
+                        }
+                        callee = None;
+                        self.next();
+                        while !matches!(self.peek(), Some(Tok::RParen) | None) {
+                            self.parse_expr()?;
+                            if matches!(self.peek(), Some(Tok::Comma)) {
+                                self.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(&Tok::RParen)?;
+                    }
+                    Some(Tok::LBracket) => {
+                        callee = None;
+                        self.next();
+                        self.parse_expr()?;
+                        self.expect(&Tok::RBracket)?;
+                    }
+                    Some(Tok::Dot) => {
+                        callee = None;
+                        self.next();
+                        self.expect_ident()?;
+                    }
+                    _ => break,
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn parse_and_classify(source: &str) -> Result<ParsedShader, String> {
+        let tokens = lex(source)?;
+        let mut p = Parser {
+            tokens,
+            pos: 0,
+            depth: 0,
+            structs: HashMap::new(),
+            in_fragment: false,
+            frag_texture_sample: false,
+        };
+        let mut has_compute = false;
+        let mut has_vertex = false;
+        let mut has_fragment = false;
+        let mut vertex_locations: Vec<(u32, VecKind)> = Vec::new();
+
+        while p.peek().is_some() {
+            if matches!(p.peek(), Some(Tok::Semi)) {
+                p.next();
+                continue;
+            }
+            let attrs = p.parse_attrs()?;
+            let kw = p.expect_ident()?;
+            match kw.as_str() {
+                "enable" => {
+                    loop {
+                        p.expect_ident()?;
+                        if matches!(p.peek(), Some(Tok::Comma)) {
+                            p.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    p.expect(&Tok::Semi)?;
+                }
+                "diagnostic" => {
+                    p.expect(&Tok::LParen)?;
+                    while !matches!(p.peek(), Some(Tok::RParen) | None) {
+                        p.next();
+                    }
+                    p.expect(&Tok::RParen)?;
+                    p.expect(&Tok::Semi)?;
+                }
+                "struct" => {
+                    let name = p.expect_ident()?;
+                    p.expect(&Tok::LBrace)?;
+                    let mut fields = Vec::new();
+                    while !matches!(p.peek(), Some(Tok::RBrace) | None) {
+                        let f_attrs = p.parse_attrs()?;
+                        p.expect_ident()?;
+                        p.expect(&Tok::Colon)?;
+                        let (_, vkind) = p.parse_type()?;
+                        for (aname, num_val) in &f_attrs {
+                            if aname == "location"
+                                && let Some(loc) = *num_val
+                            {
+                                fields.push((loc, vkind));
+                            }
+                        }
+                        if matches!(p.peek(), Some(Tok::Comma)) {
+                            p.next();
+                        }
+                    }
+                    p.expect(&Tok::RBrace)?;
+                    p.structs.insert(name, fields);
+                }
+                "alias" => {
+                    p.expect_ident()?;
+                    p.expect(&Tok::Eq)?;
+                    p.parse_type()?;
+                    p.expect(&Tok::Semi)?;
+                }
+                "const" => {
+                    p.expect_ident()?;
+                    if matches!(p.peek(), Some(Tok::Colon)) {
+                        p.next();
+                        p.parse_type()?;
+                    }
+                    p.expect(&Tok::Eq)?;
+                    p.parse_expr()?;
+                    p.expect(&Tok::Semi)?;
+                }
+                "override" => {
+                    p.expect_ident()?;
+                    if matches!(p.peek(), Some(Tok::Colon)) {
+                        p.next();
+                        p.parse_type()?;
+                    }
+                    if matches!(p.peek(), Some(Tok::Eq)) {
+                        p.next();
+                        p.parse_expr()?;
+                    }
+                    p.expect(&Tok::Semi)?;
+                }
+                "var" => {
+                    if matches!(p.peek(), Some(Tok::LAngle)) {
+                        p.skip_template()?;
+                    }
+                    p.expect_ident()?;
+                    if matches!(p.peek(), Some(Tok::Colon)) {
+                        p.next();
+                        p.parse_type()?;
+                    }
+                    if matches!(p.peek(), Some(Tok::Eq)) {
+                        p.next();
+                        p.parse_expr()?;
+                    }
+                    p.expect(&Tok::Semi)?;
+                }
+                "fn" => {
+                    let is_compute = attrs.iter().any(|(a, _)| a == "compute");
+                    let is_vertex = attrs.iter().any(|(a, _)| a == "vertex");
+                    let is_fragment = attrs.iter().any(|(a, _)| a == "fragment");
+                    has_compute |= is_compute;
+                    has_vertex |= is_vertex;
+                    has_fragment |= is_fragment;
+                    p.expect_ident()?;
+                    p.expect(&Tok::LParen)?;
+                    while !matches!(p.peek(), Some(Tok::RParen) | None) {
+                        let pattrs = p.parse_attrs()?;
+                        p.expect_ident()?;
+                        p.expect(&Tok::Colon)?;
+                        let (ty_name, vkind) = p.parse_type()?;
+                        if is_vertex {
+                            let mut matched_loc = false;
+                            for (aname, num_val) in &pattrs {
+                                if aname == "location"
+                                    && let Some(loc) = *num_val
+                                {
+                                    vertex_locations.push((loc, vkind));
+                                    matched_loc = true;
+                                }
+                            }
+                            if !matched_loc && let Some(fields) = p.structs.get(&ty_name) {
+                                vertex_locations.extend_from_slice(fields);
+                            }
+                        }
+                        if matches!(p.peek(), Some(Tok::Comma)) {
+                            p.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    p.expect(&Tok::RParen)?;
+                    if matches!(p.peek(), Some(Tok::Arrow)) {
+                        p.next();
+                        p.parse_attrs()?;
+                        p.parse_type()?;
+                    }
+                    let prev_frag = p.in_fragment;
+                    p.in_fragment = is_fragment;
+                    p.parse_block()?;
+                    p.in_fragment = prev_frag;
+                }
+                other => {
+                    return Err(format!("unsupported top-level wgsl declaration '{other}'"));
+                }
+            }
+        }
+
+        if has_compute {
+            return Ok(ParsedShader::Compute);
+        }
+        if has_vertex && has_fragment {
+            if p.frag_texture_sample {
+                return Ok(ParsedShader::RenderProgram(GpuRenderProgram::TexturedQuad));
+            }
+            let loc0 = vertex_locations.iter().find(|(l, _)| *l == 0);
+            let loc1 = vertex_locations.iter().find(|(l, _)| *l == 1);
+            if let (Some((_, kind0)), Some(_)) = (loc0, loc1) {
+                return Ok(ParsedShader::RenderProgram(if *kind0 == VecKind::Vec3 {
+                    GpuRenderProgram::VertexColoredTriangles3d
+                } else {
+                    GpuRenderProgram::VertexColoredTriangles
+                }));
+            }
+            return Ok(ParsedShader::RenderWgsl);
+        }
+        Err("wgsl module defines neither @compute nor @vertex+@fragment entry points".to_string())
+    }
 }
 
 impl ScriptRuntime {
+    fn ensure_same_device(
+        &mut self,
+        expected: &Rc<GpuDeviceState>,
+        actual: &Rc<GpuDeviceState>,
+        what: &str,
+    ) -> Result<(), ScriptError> {
+        if Rc::ptr_eq(expected, actual) {
+            return Ok(());
+        }
+        let msg = format!("{what} belongs to another GPUDevice");
+        expected.record_error(ErrorFilter::Validation, msg.clone());
+        Err(self.throw_value(dom_exception("OperationError", &msg)))
+    }
+
     fn new_webgpu_object(&self, prototype: &ObjectHandle, class: WebGpuObject) -> ObjectHandle {
         let handle = new_object(JsObject::with_prototype(
             Some(prototype.clone()),
@@ -1568,6 +2515,314 @@ impl ScriptRuntime {
             | M::RenderPassDrawIndirect
             | M::RenderPassDrawIndexedIndirect
             | M::RenderPassEnd => self.call_webgpu_render_pass(member, this, &arguments),
+            M::CanvasContextCanvas
+            | M::CanvasContextConfigure
+            | M::CanvasContextUnconfigure
+            | M::CanvasContextGetConfiguration
+            | M::CanvasContextGetCurrentTexture => {
+                self.call_webgpu_canvas_context(member, this, &arguments)
+            }
+        }
+    }
+
+    pub(super) fn webgpu_get_context(
+        &mut self,
+        canvas: Value,
+        node: NodeId,
+    ) -> Result<Value, ScriptError> {
+        if let Some((obj, _)) = self.webgpu_contexts.get(&node) {
+            return Ok(Value::Object(obj.clone()));
+        }
+        if self.canvas_contexts.contains_key(&node) || self.has_webgl_context(node) {
+            return Ok(Value::Null);
+        }
+        let state = Rc::new(GpuCanvasContextState {
+            canvas,
+            node,
+            inner: RefCell::new(GpuCanvasContextInner {
+                config: None,
+                current_texture: None,
+                snapshot: None,
+                snapshot_gen: 0,
+            }),
+        });
+        let obj = self.new_webgpu_object(
+            &self.intrinsics.webgpu.canvas_context,
+            WebGpuObject::CanvasContext(state.clone()),
+        );
+        self.webgpu_contexts.insert(node, (obj.clone(), state));
+        Ok(Value::Object(obj))
+    }
+
+    pub(super) fn has_webgpu_context(&self, node: NodeId) -> bool {
+        self.webgpu_contexts.contains_key(&node)
+    }
+
+    pub(super) fn resize_webgpu(&mut self, node: NodeId) {
+        let Some((_, ctx)) = self.webgpu_contexts.get(&node) else {
+            return;
+        };
+        let mut inner = ctx.inner.borrow_mut();
+        if let Some((_, tex)) = inner.current_texture.take()
+            && !tex.destroyed.replace(true)
+        {
+            tex.device.device.destroy_texture(tex.handle);
+        }
+        inner.snapshot = None;
+    }
+
+    pub(super) fn webgpu_layers(&self) -> Vec<crate::layout::ImageLayer> {
+        let document = self.document.borrow();
+        self.webgpu_contexts
+            .iter()
+            .filter(|(node, _)| document.is_connected(**node))
+            .filter_map(|(node, (_, ctx))| {
+                let image = ctx.present_image()?;
+                Some(crate::layout::ImageLayer {
+                    node: *node,
+                    image,
+                    background: None,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn webgpu_image(&self, node: NodeId) -> Option<crate::image::Image> {
+        let (_, ctx) = self.webgpu_contexts.get(&node)?;
+        ctx.present_image().map(|img| (*img).clone())
+    }
+
+    pub(super) fn forget_webgpu(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        self.webgpu_contexts.retain(|node, _| !gone(*node));
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_webgpu_canvas_context(
+        &mut self,
+        member: &WebGpuMember,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use WebGpuMember as M;
+        let Some(WebGpuObject::CanvasContext(ctx)) = webgpu_obj(&this) else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        match member {
+            M::CanvasContextCanvas => Ok(ctx.canvas.clone()),
+            M::CanvasContextConfigure => {
+                let desc = arguments.first().cloned().unwrap_or(Value::Undefined);
+                if is_primitive(&desc) {
+                    return Err(self.type_error("GPUCanvasContext.configure requires an object"));
+                }
+                let dev_val = self.get_property(&desc, "device")?;
+                let (device, device_obj) = match (&dev_val, webgpu_obj(&dev_val)) {
+                    (Value::Object(obj), Some(WebGpuObject::Device(dev))) => (dev, obj.clone()),
+                    _ => {
+                        return Err(
+                            self.type_error("GPUCanvasConfiguration.device must be a GPUDevice")
+                        );
+                    }
+                };
+                let fmt_val = self.get_property(&desc, "format")?;
+                let fmt_str = self.coerce_string(fmt_val)?;
+                let (format, format_name) = match fmt_str.as_str() {
+                    "rgba8unorm" => (GpuTextureFormat::Rgba8Unorm, "rgba8unorm"),
+                    "bgra8unorm" => (GpuTextureFormat::Bgra8Unorm, "bgra8unorm"),
+                    other => {
+                        return Err(self.type_error(format!(
+                            "Unsupported GPUCanvasConfiguration format '{other}'"
+                        )));
+                    }
+                };
+                let js_usage = match self.get_property(&desc, "usage")? {
+                    Value::Undefined => GpuTextureUsage::RENDER_ATTACHMENT.bits(),
+                    v => self.coerce_uint32(v)?,
+                };
+                if js_usage == 0 {
+                    return Err(self.type_error("GPUCanvasConfiguration.usage must be non-zero"));
+                }
+                let alpha_mode = match self.get_property(&desc, "alphaMode")? {
+                    Value::Undefined => "opaque",
+                    v => {
+                        let s = self.coerce_string(v)?;
+                        match s.as_str() {
+                            "opaque" => "opaque",
+                            "premultiplied" => "premultiplied",
+                            other => {
+                                return Err(self
+                                    .type_error(format!("Invalid GPUCanvasAlphaMode '{other}'")));
+                            }
+                        }
+                    }
+                };
+                let color_space = match self.get_property(&desc, "colorSpace")? {
+                    Value::Undefined => "srgb".to_string(),
+                    v => {
+                        let s = self.coerce_string(v)?;
+                        if !matches!(s.as_str(), "srgb" | "display-p3") {
+                            return Err(
+                                self.type_error(format!("Invalid PredefinedColorSpace '{s}'"))
+                            );
+                        }
+                        s
+                    }
+                };
+                let view_formats = match self.get_property(&desc, "viewFormats")? {
+                    Value::Undefined => Vec::new(),
+                    v => {
+                        let items = self.iterate_to_vec(v)?;
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            let s = self.coerce_string(item)?;
+                            let Some((_, name)) = parse_texture_format(&s) else {
+                                return Err(
+                                    self.type_error(format!("Unsupported viewFormat '{s}'"))
+                                );
+                            };
+                            out.push(name);
+                        }
+                        out
+                    }
+                };
+                let mut inner = ctx.inner.borrow_mut();
+                if let Some((_, old)) = inner.current_texture.take()
+                    && !old.destroyed.replace(true)
+                {
+                    old.device.device.destroy_texture(old.handle);
+                }
+                inner.snapshot = None;
+                inner.config = Some(GpuCanvasConfig {
+                    device,
+                    device_obj,
+                    format,
+                    format_name,
+                    js_usage,
+                    alpha_mode,
+                    color_space,
+                    view_formats,
+                });
+                Ok(Value::Undefined)
+            }
+            M::CanvasContextUnconfigure => {
+                let mut inner = ctx.inner.borrow_mut();
+                if let Some((_, old)) = inner.current_texture.take()
+                    && !old.destroyed.replace(true)
+                {
+                    old.device.device.destroy_texture(old.handle);
+                }
+                inner.config = None;
+                inner.snapshot = None;
+                Ok(Value::Undefined)
+            }
+            M::CanvasContextGetConfiguration => {
+                let inner = ctx.inner.borrow();
+                let Some(cfg) = &inner.config else {
+                    return Ok(Value::Null);
+                };
+                let vf: Vec<Value> = cfg
+                    .view_formats
+                    .iter()
+                    .map(|&s| Value::String(s.into()))
+                    .collect();
+                Ok(plain_object([
+                    ("device".to_string(), Value::Object(cfg.device_obj.clone())),
+                    ("format".to_string(), Value::String(cfg.format_name.into())),
+                    ("usage".to_string(), Value::Number(f64::from(cfg.js_usage))),
+                    (
+                        "alphaMode".to_string(),
+                        Value::String(cfg.alpha_mode.into()),
+                    ),
+                    (
+                        "colorSpace".to_string(),
+                        Value::String(cfg.color_space.clone().into()),
+                    ),
+                    ("viewFormats".to_string(), Self::new_array(vf)),
+                ]))
+            }
+            M::CanvasContextGetCurrentTexture => {
+                let (width, height) = super::canvas::canvas_size(&self.document.borrow(), ctx.node);
+                let (device, format, format_name, js_usage) = {
+                    let inner = ctx.inner.borrow();
+                    let Some(cfg) = &inner.config else {
+                        return Err(self.throw_value(dom_exception(
+                            "InvalidStateError",
+                            "GPUCanvasContext is not configured",
+                        )));
+                    };
+                    if cfg.device.is_destroyed() {
+                        return Err(self.throw_value(dom_exception(
+                            "InvalidStateError",
+                            "GPUCanvasContext device is destroyed",
+                        )));
+                    }
+                    if width == 0 || height == 0 {
+                        return Err(self.throw_value(dom_exception(
+                            "OperationError",
+                            "GPUCanvasContext canvas has zero width or height",
+                        )));
+                    }
+                    if let Some((obj, tex)) = &inner.current_texture
+                        && !tex.destroyed.get()
+                        && tex.handle.width() == width
+                        && tex.handle.height() == height
+                        && tex.handle.format() == cfg.format
+                        && Rc::ptr_eq(&tex.device, &cfg.device)
+                    {
+                        return Ok(Value::Object(obj.clone()));
+                    }
+                    (
+                        cfg.device.clone(),
+                        cfg.format,
+                        cfg.format_name,
+                        cfg.js_usage,
+                    )
+                };
+                // add copy-src internally so canvas presentation can read back rendered pixels
+                let host_usage =
+                    GpuTextureUsage::from_bits(js_usage | GpuTextureUsage::COPY_SRC.bits());
+                let host_desc = GpuTextureDescriptor {
+                    label: Some("GPUCanvasContext".to_string()),
+                    width,
+                    height,
+                    format,
+                    usage: host_usage,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 1,
+                };
+                let handle = match device.device.create_texture(&host_desc) {
+                    Ok(h) => h,
+                    Err(msg) => {
+                        device.record_error(ErrorFilter::Validation, msg.clone());
+                        return Err(self.throw_value(dom_exception("OperationError", &msg)));
+                    }
+                };
+                let state = Rc::new(GpuTextureState {
+                    device: device.clone(),
+                    handle,
+                    js_usage,
+                    format_name,
+                    label: RefCell::new(String::new()),
+                    destroyed: Cell::new(false),
+                });
+                device
+                    .inner
+                    .borrow_mut()
+                    .textures
+                    .push(Rc::downgrade(&state));
+                let obj = self.new_webgpu_object(
+                    &self.intrinsics.webgpu.texture,
+                    WebGpuObject::Texture(state.clone()),
+                );
+                let mut inner = ctx.inner.borrow_mut();
+                if let Some((_, old)) = inner.current_texture.replace((obj.clone(), state))
+                    && !old.destroyed.replace(true)
+                {
+                    old.device.device.destroy_texture(old.handle);
+                }
+                inner.snapshot = None;
+                Ok(Value::Object(obj))
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -1665,6 +2920,7 @@ impl ScriptRuntime {
                     limits,
                     queue_obj: placeholder_queue.clone(),
                     lost_promise,
+                    submit_generation: Cell::new(0),
                     inner: RefCell::new(GpuDeviceInner {
                         label,
                         destroyed: false,
@@ -2092,16 +3348,12 @@ impl ScriptRuntime {
                     .ok_or_else(|| self.type_error(format!("Invalid addressModeV '{s}'")))?;
             }
         }
-        {
-            let mut inner = dev.inner.borrow_mut();
-            if inner.sampler_count >= MAX_LIVE_SAMPLERS {
-                dev.record_error(
-                    ErrorFilter::OutOfMemory,
-                    "GPUSampler limit exceeded".to_string(),
-                );
-                return Err(self.range_error("GPUSampler limit exceeded"));
-            }
-            inner.sampler_count += 1;
+        if dev.inner.borrow().sampler_count >= MAX_LIVE_SAMPLERS {
+            dev.record_error(
+                ErrorFilter::OutOfMemory,
+                "GPUSampler limit exceeded".to_string(),
+            );
+            return Err(self.range_error("GPUSampler limit exceeded"));
         }
         let handle = match dev.device.create_sampler(&host_desc) {
             Ok(h) => h,
@@ -2110,6 +3362,7 @@ impl ScriptRuntime {
                 return Err(self.throw_value(dom_exception("OperationError", &msg)));
             }
         };
+        dev.inner.borrow_mut().sampler_count += 1;
         let state = Rc::new(GpuSamplerState {
             device: dev,
             handle,
@@ -2137,12 +3390,29 @@ impl ScriptRuntime {
             return Err(self.type_error("GPUShaderModuleDescriptor requires a code string"));
         }
         let code = self.coerce_string(code_val)?;
-        let source = match infer_render_program_from_wgsl(&code) {
-            Some(prog) => GpuShaderSource::Render(prog),
-            None => GpuShaderSource::Wgsl(code),
-        };
-        let (handle, messages) = match dev.device.create_shader_module(source) {
-            Ok(h) => (Some(h), Vec::new()),
+        let (handle, messages) = match wgsl_validate::parse_and_classify(&code) {
+            Ok(kind) => {
+                let source = match kind {
+                    wgsl_validate::ParsedShader::RenderProgram(prog) => {
+                        GpuShaderSource::Render(prog)
+                    }
+                    wgsl_validate::ParsedShader::Compute
+                    | wgsl_validate::ParsedShader::RenderWgsl => GpuShaderSource::Wgsl(code),
+                };
+                match dev.device.create_shader_module(source) {
+                    Ok(h) => (Some(h), Vec::new()),
+                    Err(msg) => {
+                        dev.record_error(ErrorFilter::Validation, msg.clone());
+                        (
+                            None,
+                            vec![CompilationMsg {
+                                message: msg,
+                                kind: "error",
+                            }],
+                        )
+                    }
+                }
+            }
             Err(msg) => {
                 dev.record_error(ErrorFilter::Validation, msg.clone());
                 (
@@ -2232,12 +3502,22 @@ impl ScriptRuntime {
             let Value::Object(obj) = item else {
                 return Err(self.type_error("bindGroupLayouts entries must be GPUBindGroupLayout"));
             };
-            if !matches!(
-                &obj.borrow().class,
-                ObjectClass::WebGpu(gpu) if matches!(&**gpu, WebGpuObject::BindGroupLayout(_))
-            ) {
-                return Err(self.type_error("bindGroupLayouts entries must be GPUBindGroupLayout"));
-            }
+            let bgl_dev = match &obj.borrow().class {
+                ObjectClass::WebGpu(gpu) => match &**gpu {
+                    WebGpuObject::BindGroupLayout(bgl) => bgl.device.clone(),
+                    _ => {
+                        return Err(
+                            self.type_error("bindGroupLayouts entries must be GPUBindGroupLayout")
+                        );
+                    }
+                },
+                _ => {
+                    return Err(
+                        self.type_error("bindGroupLayouts entries must be GPUBindGroupLayout")
+                    );
+                }
+            };
+            self.ensure_same_device(&dev, &bgl_dev, "GPUBindGroupLayout")?;
             layouts.push(obj);
         }
         let state = Rc::new(GpuPipelineLayoutState {
@@ -2267,6 +3547,7 @@ impl ScriptRuntime {
             Some(WebGpuObject::BindGroupLayout(l)) => l,
             _ => return Err(self.type_error("createBindGroup requires a GPUBindGroupLayout")),
         };
+        self.ensure_same_device(&dev, &layout_state.device, "GPUBindGroupLayout")?;
         let entries_val = self.get_property(desc, "entries")?;
         let raw_entries = self.iterate_to_vec(entries_val)?;
         let mut host_entries = Vec::with_capacity(raw_entries.len());
@@ -2285,6 +3566,7 @@ impl ScriptRuntime {
                 .map(|(_, k)| *k);
             let resource = match webgpu_obj(&res_val) {
                 Some(WebGpuObject::TextureView(view)) => {
+                    self.ensure_same_device(&dev, &view.texture.device, "GPUTextureView")?;
                     if let Value::Object(obj) = &res_val {
                         resources.push(obj.clone());
                     }
@@ -2300,6 +3582,7 @@ impl ScriptRuntime {
                     }
                 }
                 Some(WebGpuObject::Sampler(sampler)) => {
+                    self.ensure_same_device(&dev, &sampler.device, "GPUSampler")?;
                     if let Value::Object(obj) = &res_val {
                         resources.push(obj.clone());
                     }
@@ -2310,6 +3593,7 @@ impl ScriptRuntime {
                     let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                         return Err(self.type_error("GPUBufferBinding requires a GPUBuffer"));
                     };
+                    self.ensure_same_device(&dev, &buf.device, "GPUBuffer")?;
                     if let Value::Object(obj) = &buf_val {
                         resources.push(obj.clone());
                     }
@@ -2368,6 +3652,19 @@ impl ScriptRuntime {
             return Err(self.type_error("createComputePipeline requires a descriptor object"));
         }
         let label = self.opt_label(desc)?;
+        let layout_val = self.get_property(desc, "layout")?;
+        if let Some(WebGpuObject::PipelineLayout(pl)) = webgpu_obj(&layout_val)
+            && !Rc::ptr_eq(&dev, &pl.device)
+        {
+            let msg = "GPUPipelineLayout belongs to another GPUDevice".to_string();
+            dev.record_error(ErrorFilter::Validation, msg.clone());
+            if is_async {
+                return Ok(Value::Promise(
+                    self.rejected_promise_value(dom_exception("OperationError", &msg)),
+                ));
+            }
+            return Err(self.throw_value(dom_exception("OperationError", &msg)));
+        }
         let compute = self.get_property(desc, "compute")?;
         if is_primitive(&compute) {
             return Err(self.type_error("GPUComputePipelineDescriptor requires compute stage"));
@@ -2376,6 +3673,16 @@ impl ScriptRuntime {
         let Some(WebGpuObject::ShaderModule(shader)) = webgpu_obj(&module_val) else {
             return Err(self.type_error("compute.module must be a GPUShaderModule"));
         };
+        if !Rc::ptr_eq(&dev, &shader.device) {
+            let msg = "GPUShaderModule belongs to another GPUDevice".to_string();
+            dev.record_error(ErrorFilter::Validation, msg.clone());
+            if is_async {
+                return Ok(Value::Promise(
+                    self.rejected_promise_value(dom_exception("OperationError", &msg)),
+                ));
+            }
+            return Err(self.throw_value(dom_exception("OperationError", &msg)));
+        }
         let entry_point = match self.get_property(&compute, "entryPoint")? {
             Value::Undefined => "main".to_string(),
             v => self.coerce_string(v)?,
@@ -2393,12 +3700,8 @@ impl ScriptRuntime {
             }
             return Err(self.throw_value(dom_exception("OperationError", &msg)));
         };
-        {
-            let mut inner = dev.inner.borrow_mut();
-            if inner.pipeline_count >= MAX_LIVE_PIPELINES {
-                return Err(self.range_error("GPUPipeline limit exceeded"));
-            }
-            inner.pipeline_count += 1;
+        if dev.inner.borrow().pipeline_count >= MAX_LIVE_PIPELINES {
+            return Err(self.range_error("GPUPipeline limit exceeded"));
         }
         let host_desc = GpuComputePipelineDescriptor {
             label: (!label.is_empty()).then(|| label.clone()),
@@ -2417,6 +3720,7 @@ impl ScriptRuntime {
                 return Err(self.throw_value(dom_exception("OperationError", &msg)));
             }
         };
+        dev.inner.borrow_mut().pipeline_count += 1;
         let state = Rc::new(GpuComputePipelineState {
             device: dev,
             handle,
@@ -2444,6 +3748,19 @@ impl ScriptRuntime {
             return Err(self.type_error("createRenderPipeline requires a descriptor object"));
         }
         let label = self.opt_label(desc)?;
+        let layout_val = self.get_property(desc, "layout")?;
+        if let Some(WebGpuObject::PipelineLayout(pl)) = webgpu_obj(&layout_val)
+            && !Rc::ptr_eq(&dev, &pl.device)
+        {
+            let msg = "GPUPipelineLayout belongs to another GPUDevice".to_string();
+            dev.record_error(ErrorFilter::Validation, msg.clone());
+            if is_async {
+                return Ok(Value::Promise(
+                    self.rejected_promise_value(dom_exception("OperationError", &msg)),
+                ));
+            }
+            return Err(self.throw_value(dom_exception("OperationError", &msg)));
+        }
         let vertex = self.get_property(desc, "vertex")?;
         if is_primitive(&vertex) {
             return Err(self.type_error("GPURenderPipelineDescriptor requires vertex stage"));
@@ -2452,6 +3769,16 @@ impl ScriptRuntime {
         let Some(WebGpuObject::ShaderModule(shader)) = webgpu_obj(&module_val) else {
             return Err(self.type_error("vertex.module must be a GPUShaderModule"));
         };
+        if !Rc::ptr_eq(&dev, &shader.device) {
+            let msg = "GPUShaderModule belongs to another GPUDevice".to_string();
+            dev.record_error(ErrorFilter::Validation, msg.clone());
+            if is_async {
+                return Ok(Value::Promise(
+                    self.rejected_promise_value(dom_exception("OperationError", &msg)),
+                ));
+            }
+            return Err(self.throw_value(dom_exception("OperationError", &msg)));
+        }
         let vertex_entry = match self.get_property(&vertex, "entryPoint")? {
             Value::Undefined => "vs_main".to_string(),
             v => self.coerce_string(v)?,
@@ -2464,6 +3791,36 @@ impl ScriptRuntime {
                 GpuBlendState::Replace,
             )
         } else {
+            let frag_mod_val = self.get_property(&fragment, "module")?;
+            if !matches!(frag_mod_val, Value::Undefined) {
+                let Some(WebGpuObject::ShaderModule(frag_shader)) = webgpu_obj(&frag_mod_val)
+                else {
+                    return Err(self.type_error("fragment.module must be a GPUShaderModule"));
+                };
+                if !Rc::ptr_eq(&dev, &frag_shader.device) {
+                    let msg = "GPUShaderModule belongs to another GPUDevice".to_string();
+                    dev.record_error(ErrorFilter::Validation, msg.clone());
+                    if is_async {
+                        return Ok(Value::Promise(
+                            self.rejected_promise_value(dom_exception("OperationError", &msg)),
+                        ));
+                    }
+                    return Err(self.throw_value(dom_exception("OperationError", &msg)));
+                }
+                if frag_shader.handle.is_none() {
+                    let msg = frag_shader.messages.first().map_or_else(
+                        || "invalid fragment shader module".to_string(),
+                        |m| m.message.clone(),
+                    );
+                    dev.record_error(ErrorFilter::Validation, msg.clone());
+                    if is_async {
+                        return Ok(Value::Promise(
+                            self.rejected_promise_value(dom_exception("OperationError", &msg)),
+                        ));
+                    }
+                    return Err(self.throw_value(dom_exception("OperationError", &msg)));
+                }
+            }
             let fs_entry = match self.get_property(&fragment, "entryPoint")? {
                 Value::Undefined => "fs_main".to_string(),
                 v => self.coerce_string(v)?,
@@ -2533,12 +3890,8 @@ impl ScriptRuntime {
             }
             return Err(self.throw_value(dom_exception("OperationError", &msg)));
         };
-        {
-            let mut inner = dev.inner.borrow_mut();
-            if inner.pipeline_count >= MAX_LIVE_PIPELINES {
-                return Err(self.range_error("GPUPipeline limit exceeded"));
-            }
-            inner.pipeline_count += 1;
+        if dev.inner.borrow().pipeline_count >= MAX_LIVE_PIPELINES {
+            return Err(self.range_error("GPUPipeline limit exceeded"));
         }
         let host_desc = GpuRenderPipelineDescriptor {
             label: (!label.is_empty()).then(|| label.clone()),
@@ -2563,6 +3916,7 @@ impl ScriptRuntime {
                 return Err(self.throw_value(dom_exception("OperationError", &msg)));
             }
         };
+        dev.inner.borrow_mut().pipeline_count += 1;
         let state = Rc::new(GpuRenderPipelineState {
             device: dev,
             handle,
@@ -2599,6 +3953,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                     return Err(self.type_error("writeBuffer requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&q.device, &buf.device, "GPUBuffer")?;
                 if buf.inner.borrow().destroyed
                     || buf.inner.borrow().map_state != BufferMapState::Unmapped
                 {
@@ -2640,6 +3995,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Texture(tex)) = webgpu_obj(&tex_val) else {
                     return Err(self.type_error("writeTexture destination requires a GPUTexture"));
                 };
+                self.ensure_same_device(&q.device, &tex.device, "GPUTexture")?;
                 if tex.destroyed.get() {
                     return Err(self
                         .throw_value(dom_exception("OperationError", "GPUTexture is destroyed")));
@@ -2668,6 +4024,9 @@ impl ScriptRuntime {
                     q.device.record_error(ErrorFilter::Validation, msg.clone());
                     return Err(self.throw_value(dom_exception("OperationError", &msg)));
                 }
+                q.device
+                    .submit_generation
+                    .set(q.device.submit_generation.get().wrapping_add(1));
                 Ok(Value::Undefined)
             }
             M::QueueSubmit => {
@@ -2700,6 +4059,9 @@ impl ScriptRuntime {
                     q.device.record_error(ErrorFilter::Validation, msg.clone());
                     return Err(self.throw_value(dom_exception("OperationError", &msg)));
                 }
+                q.device
+                    .submit_generation
+                    .set(q.device.submit_generation.get().wrapping_add(1));
                 Ok(Value::Undefined)
             }
             _ => unreachable!(),
@@ -3217,6 +4579,7 @@ impl ScriptRuntime {
         let Some(WebGpuObject::TextureView(view)) = webgpu_obj(&view_val) else {
             return Err(self.type_error("colorAttachment.view must be a GPUTextureView"));
         };
+        self.ensure_same_device(&enc.device, &view.texture.device, "GPUTextureView")?;
         let resolve_val = self.get_property(color0, "resolveTarget")?;
         let resolve_target = if matches!(resolve_val, Value::Undefined | Value::Null) {
             None
@@ -3226,6 +4589,7 @@ impl ScriptRuntime {
                     self.type_error("colorAttachment.resolveTarget must be a GPUTextureView")
                 );
             };
+            self.ensure_same_device(&enc.device, &rv.texture.device, "GPUTextureView")?;
             Some(rv.texture.handle)
         };
         let load_val = self.get_property(color0, "loadOp")?;
@@ -3260,6 +4624,7 @@ impl ScriptRuntime {
             let Some(WebGpuObject::TextureView(ds_view)) = webgpu_obj(&ds_view_val) else {
                 return Err(self.type_error("depthStencilAttachment.view must be a GPUTextureView"));
             };
+            self.ensure_same_device(&enc.device, &ds_view.texture.device, "GPUTextureView")?;
             let d_load_val = self.get_property(&ds_val, "depthLoadOp")?;
             let d_load_str = self.coerce_string(d_load_val)?;
             let depth_load_op = match d_load_str.as_str() {
@@ -3335,6 +4700,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(src)) = webgpu_obj(&first) else {
                     return Err(self.type_error("copyBufferToBuffer source must be a GPUBuffer"));
                 };
+                self.ensure_same_device(&enc.device, &src.device, "GPUBuffer")?;
                 let src_offset = self
                     .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
                     as u64;
@@ -3342,6 +4708,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(dst)) = webgpu_obj(&dst_val) else {
                     return Err(self.type_error("copyBufferToBuffer dest must be a GPUBuffer"));
                 };
+                self.ensure_same_device(&enc.device, &dst.device, "GPUBuffer")?;
                 let dst_offset = self
                     .coerce_number(arguments.get(3).cloned().unwrap_or(Value::Number(0.0)))?
                     as u64;
@@ -3375,6 +4742,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Texture(src)) = webgpu_obj(&src_tex_val) else {
                     return Err(self.type_error("copyTextureToBuffer source requires a GPUTexture"));
                 };
+                self.ensure_same_device(&enc.device, &src.device, "GPUTexture")?;
                 let dst_val = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 if is_primitive(&dst_val) {
                     return Err(self.type_error("copyTextureToBuffer requires destination object"));
@@ -3385,6 +4753,7 @@ impl ScriptRuntime {
                         self.type_error("copyTextureToBuffer destination requires a GPUBuffer")
                     );
                 };
+                self.ensure_same_device(&enc.device, &dst.device, "GPUBuffer")?;
                 let bytes_per_row = match self.get_property(&dst_val, "bytesPerRow")? {
                     Value::Undefined => 0,
                     v => self.coerce_uint32(v)?,
@@ -3414,6 +4783,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(src)) = webgpu_obj(&src_buf_val) else {
                     return Err(self.type_error("copyBufferToTexture source requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&enc.device, &src.device, "GPUBuffer")?;
                 let bytes_per_row = match self.get_property(&first, "bytesPerRow")? {
                     Value::Undefined => 0,
                     v => self.coerce_uint32(v)?,
@@ -3428,6 +4798,7 @@ impl ScriptRuntime {
                         self.type_error("copyBufferToTexture destination requires a GPUTexture")
                     );
                 };
+                self.ensure_same_device(&enc.device, &dst.device, "GPUTexture")?;
                 let mut inner = enc.inner.borrow_mut();
                 if inner.finished || inner.active_pass {
                     return Err(self.throw_value(dom_exception(
@@ -3622,6 +4993,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::ComputePipeline(p)) = webgpu_obj(&arg) else {
                     return Err(self.type_error("setPipeline requires a GPUComputePipeline"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &p.device, "GPUComputePipeline")?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner.ops.push(RecordedComputeOp::SetPipeline(p.handle));
                 }
@@ -3633,6 +5005,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::BindGroup(bg)) = webgpu_obj(&bg_val) else {
                     return Err(self.type_error("setBindGroup requires a GPUBindGroup"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &bg.device, "GPUBindGroup")?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner
                         .ops
@@ -3659,6 +5032,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                     return Err(self.type_error("dispatchWorkgroupsIndirect requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
                 let offset = self
                     .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
                     as u64;
@@ -3707,6 +5081,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::RenderPipeline(p)) = webgpu_obj(&arg) else {
                     return Err(self.type_error("setPipeline requires a GPURenderPipeline"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &p.device, "GPURenderPipeline")?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner.ops.push(RecordedRenderOp::SetPipeline(p.handle));
                 }
@@ -3718,6 +5093,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::BindGroup(bg)) = webgpu_obj(&bg_val) else {
                     return Err(self.type_error("setBindGroup requires a GPUBindGroup"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &bg.device, "GPUBindGroup")?;
                 if inner.ops.len() < MAX_PASS_OPS {
                     inner
                         .ops
@@ -3731,6 +5107,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                     return Err(self.type_error("setVertexBuffer requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
                 let offset = match arguments.get(2) {
                     None | Some(Value::Undefined) => 0u64,
                     Some(v) => self.coerce_number(v.clone())?.max(0.0) as u64,
@@ -3746,6 +5123,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                     return Err(self.type_error("setIndexBuffer requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
                 let fmt_str =
                     self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
                 let fmt = match fmt_str.as_str() {
@@ -3832,6 +5210,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                     return Err(self.type_error("drawIndirect requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
                 let offset = self
                     .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
                     as u64;
@@ -3846,6 +5225,7 @@ impl ScriptRuntime {
                 let Some(WebGpuObject::Buffer(buf)) = webgpu_obj(&buf_val) else {
                     return Err(self.type_error("drawIndexedIndirect requires a GPUBuffer"));
                 };
+                self.ensure_same_device(&pass.encoder.device, &buf.device, "GPUBuffer")?;
                 let offset = self
                     .coerce_number(arguments.get(1).cloned().unwrap_or(Value::Number(0.0)))?
                     as u64;

@@ -3938,14 +3938,38 @@ impl Compiler {
             self_scope = Some(outer.layout());
             state.scopes.push(outer);
         }
+        // pure literal defaults with no rest, arguments, eval, generator, or async need neither
+        // an arguments array nor a separate var environment because defaults cannot read bindings
+        // or capture closures
+        let pure_simple_params = function.rest.is_none()
+            && function
+                .params
+                .iter()
+                .all(|param| matches!(param, Pattern::Identifier(_)));
+        let fast_default_params = !pure_simple_params
+            && !function.is_generator
+            && !function.is_async
+            && function.eval_context.is_none()
+            && function.kind != FunctionKind::DerivedConstructor
+            && function.rest.is_none()
+            && !function_uses_arguments(&function.body, &function.params)
+            && function.params.iter().all(|param| match param {
+                Pattern::Identifier(_) => true,
+                Pattern::Default { target, default } => {
+                    matches!(target.as_ref(), Pattern::Identifier(_))
+                        && is_pure_const_default(default)
+                }
+                _ => false,
+            });
         // with parameter expressions the body's vars live in a variable
         // environment of their own over the parameters, so closures made in the
         // parameter list never see them, as the function instantiation steps give
-        let has_param_expressions = function
-            .params
-            .iter()
-            .chain(function.rest.as_ref())
-            .any(contains_expression);
+        let has_param_expressions = !fast_default_params
+            && function
+                .params
+                .iter()
+                .chain(function.rest.as_ref())
+                .any(contains_expression);
         // a direct eval in a sloppy function may grow its variable environment
         let grows = !state.strict && function.eval_context.is_some();
         let mut scope = ScopeInfo::new(ScopeKind::Function, true);
@@ -3966,18 +3990,23 @@ impl Compiler {
         for _ in 0..4 {
             self.emit(Op::Nop);
         }
-        let simple_params = function.rest.is_none()
-            && function
-                .params
-                .iter()
-                .all(|param| matches!(param, Pattern::Identifier(_)));
+        let simple_params = pure_simple_params || fast_default_params;
         let mut param_slots = Vec::new();
         let mut param_names = Vec::new();
         if simple_params {
             for param in &function.params {
-                if let Pattern::Identifier(name) = param {
-                    param_names.push(name.clone());
-                    param_slots.push(Some(self.declare(name, BindingKind::Param)));
+                match param {
+                    Pattern::Identifier(name) => {
+                        param_names.push(name.clone());
+                        param_slots.push(Some(self.declare(name, BindingKind::Param)));
+                    }
+                    Pattern::Default { target, .. } => {
+                        if let Pattern::Identifier(name) = target.as_ref() {
+                            param_names.push(name.clone());
+                            param_slots.push(Some(self.declare(name, BindingKind::Param)));
+                        }
+                    }
+                    _ => {}
                 }
             }
         } else {
@@ -4015,7 +4044,30 @@ impl Compiler {
             let slot = self.state().scopes[index].declare("arguments".into(), BindingKind::Var);
             self.state().arguments_slot = Some(slot);
         }
-        if !simple_params {
+        if fast_default_params {
+            for (param, slot) in function.params.iter().zip(param_slots.iter()) {
+                if let (Pattern::Default { target, default }, Some(slot)) = (param, *slot)
+                    && let Pattern::Identifier(name) = target.as_ref()
+                {
+                    let name_idx = self.name(name);
+                    self.emit(Op::GetLocal {
+                        depth: 0,
+                        index: slot,
+                        name: name_idx,
+                    });
+                    let skip = self.emit(Op::JumpIfNotUndefined(0));
+                    self.emit(Op::Pop);
+                    self.compile_expression(default)?;
+                    self.emit(Op::SetLocal {
+                        depth: 0,
+                        index: slot,
+                        name: name_idx,
+                    });
+                    self.patch_here(skip);
+                    self.emit(Op::Pop);
+                }
+            }
+        } else if !simple_params {
             // the VM leaves every argument as an array on the stack for destructuring
             self.emit(Op::ArgumentsIterator);
             for param in &function.params {
@@ -5581,6 +5633,25 @@ fn default_constructor(name: &Name, derived: bool, source: (usize, usize)) -> Fu
 }
 
 // whether binding a pattern runs code: a default or a computed key, at any depth
+fn is_pure_const_default(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null => true,
+        Expr::Unary { operator, argument } => {
+            matches!(
+                operator,
+                UnaryOperator::Not
+                    | UnaryOperator::Negative
+                    | UnaryOperator::Positive
+                    | UnaryOperator::BitNot
+                    | UnaryOperator::Void
+            ) && is_pure_const_default(argument)
+        }
+        Expr::Array(elements) => elements.is_empty(),
+        Expr::Object(properties) => properties.is_empty(),
+        _ => false,
+    }
+}
+
 fn contains_expression(pattern: &Pattern) -> bool {
     match pattern {
         Pattern::Identifier(_) => false,

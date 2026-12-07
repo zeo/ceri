@@ -59,19 +59,46 @@ impl ScriptRuntime {
     // starts a load for every img, audio and video with a source in a tree that just came
     // into being
     pub(super) fn load_images_in(&mut self, root: NodeId) {
-        let nodes = {
+        let (image_nodes, media_nodes) = {
             let document = self.document.borrow();
-            std::iter::once(root)
-                .chain(document.descendants(root))
-                .filter(|&node| {
-                    is_image(&document, node) && document.attribute(node, "src").is_some()
-                })
-                .collect::<Vec<_>>()
+            let mut image_nodes = Vec::new();
+            let mut media_nodes = Vec::new();
+            let mut visit = |node: NodeId| {
+                if let Some(el) = document.element(node)
+                    && el.namespace == Namespace::Html
+                {
+                    if el.name == "img" && document.attribute(node, "src").is_some() {
+                        image_nodes.push(node);
+                    } else if matches!(el.name.as_str(), "audio" | "video") {
+                        media_nodes.push(node);
+                    }
+                }
+            };
+            visit(root);
+            let root_kids = document.children(root);
+            if !root_kids.is_empty() {
+                let mut stack = Vec::with_capacity(root_kids.len());
+                for &child in root_kids.iter().rev() {
+                    stack.push(child);
+                }
+                while let Some(node) = stack.pop() {
+                    visit(node);
+                    let kids = document.children(node);
+                    if !kids.is_empty() {
+                        for &child in kids.iter().rev() {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            (image_nodes, media_nodes)
         };
-        for node in nodes {
+        for node in image_nodes {
             self.update_image(node);
         }
-        self.start_media_loads_in(root);
+        for node in media_nodes {
+            self.load_media_if_referenced(node);
+        }
     }
 
     // runs when src is set, even to the value it had, or removed

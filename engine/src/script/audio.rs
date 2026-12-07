@@ -1,13 +1,23 @@
 // web audio over the engine mixer: contexts, gain and buffer source nodes, and buffers decoded
 // off the script thread
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::typed::ElementKind;
 use super::*;
-use crate::audio::{AudioDevice, AudioOutput, AudioRender, Clock, Voice, decode};
+use crate::audio::{
+    AnalyserTap, AudioDevice, AudioGraph, AudioGraphNode, AudioOutput, AudioRender,
+    AudioWorkletNode as HostWorkletNode, AudioWorkletProcessor as HostWorkletProcessor,
+    BiquadFilter, BiquadFilterType, BiquadParams, Clock, DelayNode as HostDelayNode,
+    DynamicsCompressorNode as HostCompressorNode, DynamicsCompressorParams, GainStage,
+    StereoPannerNode as HostPannerNode, Voice, decode,
+};
 use crate::bridge::Waker;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +29,16 @@ pub(crate) enum AudioClass {
     Gain,
     ScheduledSource,
     BufferSource,
+    BiquadFilter,
+    DynamicsCompressor,
+    Delay,
+    StereoPanner,
+    Analyser,
+    Worklet,
+    WorkletNode,
+    WorkletPort,
     Param,
+    ParamMap,
     Buffer,
 }
 
@@ -52,7 +71,40 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
         Some(AudioClass::ScheduledSource),
         1,
     ),
+    (
+        AudioClass::BiquadFilter,
+        "BiquadFilterNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (
+        AudioClass::DynamicsCompressor,
+        "DynamicsCompressorNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (AudioClass::Delay, "DelayNode", Some(AudioClass::Node), 1),
+    (
+        AudioClass::StereoPanner,
+        "StereoPannerNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (
+        AudioClass::Analyser,
+        "AnalyserNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (AudioClass::Worklet, "AudioWorklet", None, 0),
+    (
+        AudioClass::WorkletNode,
+        "AudioWorkletNode",
+        Some(AudioClass::Node),
+        2,
+    ),
     (AudioClass::Param, "AudioParam", None, 0),
+    (AudioClass::ParamMap, "AudioParamMap", None, 0),
     (AudioClass::Buffer, "AudioBuffer", None, 1),
 ];
 
@@ -62,8 +114,14 @@ pub(crate) enum AudioMember {
     CurrentTime,
     State,
     Destination,
+    AudioWorklet,
     CreateGain,
     CreateBufferSource,
+    CreateBiquadFilter,
+    CreateDynamicsCompressor,
+    CreateDelay,
+    CreateStereoPanner,
+    CreateAnalyser,
     CreateBuffer,
     DecodeAudioData,
     Resume,
@@ -88,11 +146,57 @@ pub(crate) enum AudioMember {
     SetLoopStart,
     LoopEnd,
     SetLoopEnd,
+    BiquadType,
+    SetBiquadType,
+    BiquadFrequency,
+    BiquadDetune,
+    BiquadQ,
+    BiquadGain,
+    BiquadGetFrequencyResponse,
+    CompressorThreshold,
+    CompressorKnee,
+    CompressorRatio,
+    CompressorAttack,
+    CompressorRelease,
+    CompressorReduction,
+    DelayTime,
+    PannerPan,
+    AnalyserFftSize,
+    SetAnalyserFftSize,
+    AnalyserFrequencyBinCount,
+    AnalyserMinDecibels,
+    SetAnalyserMinDecibels,
+    AnalyserMaxDecibels,
+    SetAnalyserMaxDecibels,
+    AnalyserSmoothing,
+    SetAnalyserSmoothing,
+    AnalyserGetFloatFrequencyData,
+    AnalyserGetByteFrequencyData,
+    AnalyserGetFloatTimeDomainData,
+    AnalyserGetByteTimeDomainData,
+    WorkletAddModule,
+    WorkletParameters,
+    WorkletPort,
+    WorkletPortPostMessage,
+    WorkletPortStart,
+    WorkletPortClose,
     ParamValue,
     SetParamValue,
     DefaultValue,
     MinValue,
     MaxValue,
+    ParamSetValueAtTime,
+    ParamLinearRampToValueAtTime,
+    ParamExponentialRampToValueAtTime,
+    ParamSetTargetAtTime,
+    ParamCancelScheduledValues,
+    ParamMapSize,
+    ParamMapGet,
+    ParamMapHas,
+    ParamMapKeys,
+    ParamMapValues,
+    ParamMapEntries,
+    ParamMapForEach,
     BufferRate,
     Length,
     Duration,
@@ -127,11 +231,42 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::Destination,
             Accessor(None),
         ),
+        (
+            C::BaseContext,
+            "audioWorklet",
+            M::AudioWorklet,
+            Accessor(None),
+        ),
         (C::BaseContext, "createGain", M::CreateGain, Method(0)),
         (
             C::BaseContext,
             "createBufferSource",
             M::CreateBufferSource,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createBiquadFilter",
+            M::CreateBiquadFilter,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createDynamicsCompressor",
+            M::CreateDynamicsCompressor,
+            Method(0),
+        ),
+        (C::BaseContext, "createDelay", M::CreateDelay, Method(0)),
+        (
+            C::BaseContext,
+            "createStereoPanner",
+            M::CreateStereoPanner,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createAnalyser",
+            M::CreateAnalyser,
             Method(0),
         ),
         (C::BaseContext, "createBuffer", M::CreateBuffer, Method(3)),
@@ -190,6 +325,135 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             Accessor(Some(M::SetLoopEnd)),
         ),
         (
+            C::BiquadFilter,
+            "type",
+            M::BiquadType,
+            Accessor(Some(M::SetBiquadType)),
+        ),
+        (
+            C::BiquadFilter,
+            "frequency",
+            M::BiquadFrequency,
+            Accessor(None),
+        ),
+        (C::BiquadFilter, "detune", M::BiquadDetune, Accessor(None)),
+        (C::BiquadFilter, "Q", M::BiquadQ, Accessor(None)),
+        (C::BiquadFilter, "gain", M::BiquadGain, Accessor(None)),
+        (
+            C::BiquadFilter,
+            "getFrequencyResponse",
+            M::BiquadGetFrequencyResponse,
+            Method(3),
+        ),
+        (
+            C::DynamicsCompressor,
+            "threshold",
+            M::CompressorThreshold,
+            Accessor(None),
+        ),
+        (
+            C::DynamicsCompressor,
+            "knee",
+            M::CompressorKnee,
+            Accessor(None),
+        ),
+        (
+            C::DynamicsCompressor,
+            "ratio",
+            M::CompressorRatio,
+            Accessor(None),
+        ),
+        (
+            C::DynamicsCompressor,
+            "attack",
+            M::CompressorAttack,
+            Accessor(None),
+        ),
+        (
+            C::DynamicsCompressor,
+            "release",
+            M::CompressorRelease,
+            Accessor(None),
+        ),
+        (
+            C::DynamicsCompressor,
+            "reduction",
+            M::CompressorReduction,
+            Accessor(None),
+        ),
+        (C::Delay, "delayTime", M::DelayTime, Accessor(None)),
+        (C::StereoPanner, "pan", M::PannerPan, Accessor(None)),
+        (
+            C::Analyser,
+            "fftSize",
+            M::AnalyserFftSize,
+            Accessor(Some(M::SetAnalyserFftSize)),
+        ),
+        (
+            C::Analyser,
+            "frequencyBinCount",
+            M::AnalyserFrequencyBinCount,
+            Accessor(None),
+        ),
+        (
+            C::Analyser,
+            "minDecibels",
+            M::AnalyserMinDecibels,
+            Accessor(Some(M::SetAnalyserMinDecibels)),
+        ),
+        (
+            C::Analyser,
+            "maxDecibels",
+            M::AnalyserMaxDecibels,
+            Accessor(Some(M::SetAnalyserMaxDecibels)),
+        ),
+        (
+            C::Analyser,
+            "smoothingTimeConstant",
+            M::AnalyserSmoothing,
+            Accessor(Some(M::SetAnalyserSmoothing)),
+        ),
+        (
+            C::Analyser,
+            "getFloatFrequencyData",
+            M::AnalyserGetFloatFrequencyData,
+            Method(1),
+        ),
+        (
+            C::Analyser,
+            "getByteFrequencyData",
+            M::AnalyserGetByteFrequencyData,
+            Method(1),
+        ),
+        (
+            C::Analyser,
+            "getFloatTimeDomainData",
+            M::AnalyserGetFloatTimeDomainData,
+            Method(1),
+        ),
+        (
+            C::Analyser,
+            "getByteTimeDomainData",
+            M::AnalyserGetByteTimeDomainData,
+            Method(1),
+        ),
+        (C::Worklet, "addModule", M::WorkletAddModule, Method(1)),
+        (
+            C::WorkletNode,
+            "parameters",
+            M::WorkletParameters,
+            Accessor(None),
+        ),
+        (C::WorkletNode, "port", M::WorkletPort, Accessor(None)),
+        (
+            C::WorkletPort,
+            "postMessage",
+            M::WorkletPortPostMessage,
+            Method(1),
+        ),
+        (C::WorkletPort, "start", M::WorkletPortStart, Method(0)),
+        (C::WorkletPort, "close", M::WorkletPortClose, Method(0)),
+        (
             C::Param,
             "value",
             M::ParamValue,
@@ -198,6 +462,43 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
         (C::Param, "defaultValue", M::DefaultValue, Accessor(None)),
         (C::Param, "minValue", M::MinValue, Accessor(None)),
         (C::Param, "maxValue", M::MaxValue, Accessor(None)),
+        (
+            C::Param,
+            "setValueAtTime",
+            M::ParamSetValueAtTime,
+            Method(2),
+        ),
+        (
+            C::Param,
+            "linearRampToValueAtTime",
+            M::ParamLinearRampToValueAtTime,
+            Method(2),
+        ),
+        (
+            C::Param,
+            "exponentialRampToValueAtTime",
+            M::ParamExponentialRampToValueAtTime,
+            Method(2),
+        ),
+        (
+            C::Param,
+            "setTargetAtTime",
+            M::ParamSetTargetAtTime,
+            Method(3),
+        ),
+        (
+            C::Param,
+            "cancelScheduledValues",
+            M::ParamCancelScheduledValues,
+            Method(1),
+        ),
+        (C::ParamMap, "size", M::ParamMapSize, Accessor(None)),
+        (C::ParamMap, "get", M::ParamMapGet, Method(1)),
+        (C::ParamMap, "has", M::ParamMapHas, Method(1)),
+        (C::ParamMap, "keys", M::ParamMapKeys, Method(0)),
+        (C::ParamMap, "values", M::ParamMapValues, Method(0)),
+        (C::ParamMap, "entries", M::ParamMapEntries, Method(0)),
+        (C::ParamMap, "forEach", M::ParamMapForEach, Method(1)),
         (C::Buffer, "sampleRate", M::BufferRate, Accessor(None)),
         (C::Buffer, "length", M::Length, Accessor(None)),
         (C::Buffer, "duration", M::Duration, Accessor(None)),
@@ -225,6 +526,32 @@ impl AudioInterfaces {
     }
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn define_audio_members(build: &Builder, class: AudioClass, prototype: &ObjectHandle) {
+    for &(_, key, member, kind) in MEMBERS.iter().filter(|entry| entry.0 == class) {
+        let function = |native: AudioMember, name: &str, length: u32| {
+            Value::Object(build.function(Native::Audio(native), name, length))
+        };
+        let property = match kind {
+            Member::Method(length) => Property {
+                enumerable: true,
+                ..Property::data(function(member, key, length))
+            },
+            Member::Accessor(setter) => Property {
+                slot: Slot::accessor(
+                    Some(function(member, &format!("get {key}"), 0)),
+                    setter.map(|setter| function(setter, &format!("set {key}"), 1)),
+                ),
+                enumerable: true,
+                writable: false,
+                configurable: true,
+            },
+        };
+        prototype.borrow_mut().define(key.to_string(), property);
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn create(
     build: &Builder,
     event_target: &ObjectHandle,
@@ -235,33 +562,17 @@ pub(super) fn create(
     for &(class, name, parent, length) in INTERFACES {
         let base = match parent {
             Some(parent) => AudioInterfaces(prototypes.clone()).prototype(parent),
-            None if matches!(class, AudioClass::Param | AudioClass::Buffer) => {
+            None if matches!(
+                class,
+                AudioClass::Param | AudioClass::Buffer | AudioClass::Worklet | AudioClass::ParamMap
+            ) =>
+            {
                 object_prototype.clone()
             }
             None => event_target.clone(),
         };
         let prototype = new_object(JsObject::with_prototype(Some(base), ObjectClass::Ordinary));
-        for &(_, key, member, kind) in MEMBERS.iter().filter(|entry| entry.0 == class) {
-            let function = |native: AudioMember, name: &str, length: u32| {
-                Value::Object(build.function(Native::Audio(native), name, length))
-            };
-            let property = match kind {
-                Member::Method(length) => Property {
-                    enumerable: true,
-                    ..Property::data(function(member, key, length))
-                },
-                Member::Accessor(setter) => Property {
-                    slot: Slot::accessor(
-                        Some(function(member, &format!("get {key}"), 0)),
-                        setter.map(|setter| function(setter, &format!("set {key}"), 1)),
-                    ),
-                    enumerable: true,
-                    writable: false,
-                    configurable: true,
-                },
-            };
-            prototype.borrow_mut().define(key.to_string(), property);
-        }
+        define_audio_members(build, class, &prototype);
         prototype.borrow_mut().define(
             "@@toStringTag".to_string(),
             Property::hidden(Value::String(name.into())),
@@ -271,6 +582,16 @@ pub(super) fn create(
         globals.push((name, Value::Object(constructor)));
         prototypes.push((class, prototype));
     }
+    let port_proto = new_object(JsObject::with_prototype(
+        Some(event_target.clone()),
+        ObjectClass::Ordinary,
+    ));
+    define_audio_members(build, AudioClass::WorkletPort, &port_proto);
+    port_proto.borrow_mut().define(
+        "@@toStringTag".to_string(),
+        Property::hidden(Value::String("MessagePort".into())),
+    );
+    prototypes.push((AudioClass::WorkletPort, port_proto));
     AudioInterfaces(prototypes)
 }
 
@@ -345,6 +666,528 @@ fn write_floats(bytes: &mut [u8], samples: &[f32]) {
 
 type Decoded = (u64, Option<Vec<Vec<f32>>>);
 
+#[derive(Clone, Debug)]
+struct WorkletParamDesc {
+    name: String,
+    default_value: f32,
+    min_value: f32,
+    max_value: f32,
+}
+
+type WorkletModuleResult = Result<Vec<(String, Vec<WorkletParamDesc>)>, String>;
+
+enum WorkletCommand {
+    AddModule {
+        source: String,
+        reply: Sender<WorkletModuleResult>,
+    },
+    CreateProcessor {
+        id: u64,
+        name: String,
+        options: CloneValue,
+        reply: Sender<Result<(), String>>,
+    },
+    PostToProcessor {
+        id: u64,
+        message: CloneValue,
+    },
+    Process {
+        id: u64,
+        inputs: Vec<f32>,
+        channels: usize,
+        frames: usize,
+        sample_rate: u32,
+        params: Vec<(String, f32)>,
+        reply: Sender<Result<(Vec<f32>, bool), String>>,
+    },
+    Shutdown,
+}
+
+enum WorkletEvent {
+    PortMessage {
+        processor_id: u64,
+        message: CloneValue,
+    },
+    ProcessorError {
+        node_id: u32,
+        message: String,
+    },
+}
+
+#[derive(Clone)]
+struct JsWorkletHandle {
+    tx: SyncSender<WorkletCommand>,
+    id: u64,
+    node_id: u32,
+    param_shared: Arc<Mutex<Vec<(String, f32)>>>,
+    events: Sender<WorkletEvent>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl HostWorkletProcessor for JsWorkletHandle {
+    fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], sample_rate: u32) -> bool {
+        if !self.active.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let channels = outputs.len();
+        let frames = outputs.first().map_or(0, |ch| ch.len());
+        if channels == 0 || frames == 0 {
+            return true;
+        }
+        let mut flat_in = Vec::with_capacity(channels * frames);
+        for ch in 0..channels {
+            if let Some(plane) = inputs.get(ch) {
+                flat_in.extend_from_slice(&plane[..frames.min(plane.len())]);
+                if plane.len() < frames {
+                    flat_in.resize(flat_in.len() + (frames - plane.len()), 0.0);
+                }
+            } else {
+                flat_in.resize(flat_in.len() + frames, 0.0);
+            }
+        }
+        let params = self
+            .param_shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (reply_tx, reply_rx) = channel();
+        if self
+            .tx
+            .send(WorkletCommand::Process {
+                id: self.id,
+                inputs: flat_in,
+                channels,
+                frames,
+                sample_rate,
+                params,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.active.store(false, Ordering::Release);
+            return false;
+        }
+        match reply_rx.recv() {
+            Ok(Ok((out_flat, keep_alive))) => {
+                for (ch, plane) in outputs.iter_mut().enumerate() {
+                    let start = ch * frames;
+                    let end = start + frames;
+                    if end <= out_flat.len() {
+                        plane.copy_from_slice(&out_flat[start..end]);
+                    }
+                }
+                if !keep_alive {
+                    self.active.store(false, Ordering::Release);
+                }
+                keep_alive
+            }
+            Ok(Err(message)) => {
+                self.active.store(false, Ordering::Release);
+                let _ = self.events.send(WorkletEvent::ProcessorError {
+                    node_id: self.node_id,
+                    message,
+                });
+                false
+            }
+            Err(_) => {
+                self.active.store(false, Ordering::Release);
+                false
+            }
+        }
+    }
+}
+
+struct WorkletHost {
+    tx: SyncSender<WorkletCommand>,
+    event_tx: Sender<WorkletEvent>,
+    event_rx: Receiver<WorkletEvent>,
+    registered: HashMap<String, Vec<WorkletParamDesc>>,
+    next_processor_id: u64,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for WorkletHost {
+    fn drop(&mut self) {
+        // mark stop before try_send so a full channel still wakes and exits cleanly
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(WorkletCommand::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+const WORKLET_BOOTSTRAP_JS: &str = r#"
+globalThis.currentFrame = 0;
+globalThis.currentTime = 0;
+const __ceriRegistry = new Map();
+const __ceriInstances = new Map();
+let __ceriCreatingId = 0;
+function __ceriMakePort(id) {
+    return {
+        onmessage: null,
+        _listeners: [],
+        postMessage(data) { __ceriPortPost(id, data); },
+        addEventListener(type, fn) {
+            if (type === "message" && typeof fn === "function") this._listeners.push(fn);
+        },
+        removeEventListener(type, fn) {
+            if (type === "message") this._listeners = this._listeners.filter(f => f !== fn);
+        },
+        start() {},
+        close() {}
+    };
+}
+class AudioWorkletProcessor {
+    constructor() {
+        this.port = __ceriMakePort(__ceriCreatingId);
+    }
+}
+globalThis.AudioWorkletProcessor = AudioWorkletProcessor;
+globalThis.registerProcessor = function registerProcessor(name, ctor) {
+    if (typeof name !== "string" || name.length === 0) {
+        throw new DOMException("Processor name must be a non-empty string", "NotSupportedError");
+    }
+    if (typeof ctor !== "function") {
+        throw new TypeError("Processor constructor must be a function");
+    }
+    if (__ceriRegistry.has(name)) {
+        throw new DOMException("Processor '" + name + "' is already registered", "NotSupportedError");
+    }
+    const raw = ctor.parameterDescriptors;
+    const descs = [];
+    if (Array.isArray(raw)) {
+        for (const d of raw) {
+            if (!d || typeof d.name !== "string") continue;
+            const def = Number.isFinite(d.defaultValue) ? d.defaultValue : 0;
+            const min = Number.isFinite(d.minValue) ? d.minValue : -3.4028234663852886e38;
+            const max = Number.isFinite(d.maxValue) ? d.maxValue : 3.4028234663852886e38;
+            descs.push([d.name, def, min, max]);
+        }
+    }
+    __ceriRegistry.set(name, { ctor, descs });
+};
+globalThis.__ceriListProcessors = function() {
+    const out = [];
+    for (const [name, entry] of __ceriRegistry.entries()) {
+        out.push([name, entry.descs]);
+    }
+    return out;
+};
+globalThis.__ceriWorkletCreate = function(id, name, options) {
+    const entry = __ceriRegistry.get(name);
+    if (!entry) throw new DOMException("Unknown AudioWorkletProcessor '" + name + "'", "InvalidStateError");
+    __ceriCreatingId = id;
+    let inst;
+    try {
+        inst = new entry.ctor(options || {});
+    } finally {
+        __ceriCreatingId = 0;
+    }
+    __ceriInstances.set(id, inst);
+};
+globalThis.__ceriWorkletDeliver = function(id, data) {
+    const inst = __ceriInstances.get(id);
+    if (!inst || !inst.port) return;
+    const ev = { type: "message", data };
+    if (typeof inst.port.onmessage === "function") inst.port.onmessage(ev);
+    for (const fn of inst.port._listeners.slice()) fn(ev);
+};
+globalThis.__ceriWorkletProcess = function(id, inArr, channels, frames, paramNames, paramVals, rate) {
+    const inst = __ceriInstances.get(id);
+    if (!inst || typeof inst.process !== "function") return [false, new Float32Array(channels * frames)];
+    globalThis.sampleRate = rate;
+    globalThis.currentTime = globalThis.currentFrame / rate;
+    const inChs = [];
+    const outChs = [];
+    for (let ch = 0; ch < channels; ch++) {
+        inChs.push(inArr.subarray(ch * frames, (ch + 1) * frames));
+        outChs.push(new Float32Array(frames));
+    }
+    const params = Object.create(null);
+    for (let i = 0; i < paramNames.length; i++) {
+        const a = new Float32Array(1);
+        a[0] = paramVals[i];
+        params[paramNames[i]] = a;
+    }
+    const keepAlive = Boolean(inst.process([inChs], [outChs], params));
+    globalThis.currentFrame += frames;
+    globalThis.currentTime = globalThis.currentFrame / rate;
+    const flat = new Float32Array(channels * frames);
+    for (let ch = 0; ch < channels; ch++) {
+        flat.set(outChs[ch], ch * frames);
+    }
+    return [keepAlive, flat];
+};
+"#;
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worklet_thread_main(
+    rate: u32,
+    rx: Receiver<WorkletCommand>,
+    event_tx: Sender<WorkletEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(document) = crate::dom::Document::parse("<html><body></body></html>") else {
+        return;
+    };
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.audio.worklet_port_out = Some(event_tx.clone());
+    let post_fn = runtime.native_function(Native::AudioWorkletPortPost, "__ceriPortPost", 2);
+    runtime
+        .global
+        .borrow_mut()
+        .values
+        .insert("__ceriPortPost".to_string(), post_fn);
+    runtime
+        .global
+        .borrow_mut()
+        .values
+        .insert("sampleRate".to_string(), Value::Number(f64::from(rate)));
+    if runtime.execute(WORKLET_BOOTSTRAP_JS).is_err() {
+        return;
+    }
+    while !stop.load(Ordering::SeqCst) {
+        let Ok(cmd) = rx.recv() else {
+            break;
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match cmd {
+            WorkletCommand::Shutdown => break,
+            WorkletCommand::AddModule { source, reply } => {
+                let res = worklet_exec_add_module(&mut runtime, &source);
+                let _ = reply.send(res);
+            }
+            WorkletCommand::CreateProcessor {
+                id,
+                name,
+                options,
+                reply,
+            } => {
+                let res = worklet_exec_create(&mut runtime, id, &name, options);
+                let _ = reply.send(res);
+            }
+            WorkletCommand::PostToProcessor { id, message } => {
+                let _ = worklet_exec_deliver(&mut runtime, id, message);
+            }
+            WorkletCommand::Process {
+                id,
+                inputs,
+                channels,
+                frames,
+                sample_rate,
+                params,
+                reply,
+            } => {
+                let res = worklet_exec_process(
+                    &mut runtime,
+                    id,
+                    &inputs,
+                    channels,
+                    frames,
+                    sample_rate,
+                    &params,
+                );
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worklet_exec_add_module(
+    runtime: &mut ScriptRuntime,
+    source: &str,
+) -> Result<Vec<(String, Vec<WorkletParamDesc>)>, String> {
+    runtime.execute(source).map_err(|e| e.message)?;
+    let list_fn = runtime
+        .global
+        .borrow()
+        .values
+        .get("__ceriListProcessors")
+        .cloned()
+        .unwrap_or(Value::Undefined);
+    let listed = runtime
+        .call_function(list_fn, Value::Undefined, Vec::new())
+        .map_err(|e| e.message)?;
+    let entries = runtime.iterate_to_vec(listed).map_err(|e| e.message)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let pair = runtime.iterate_to_vec(entry).map_err(|e| e.message)?;
+        let name = pair.first().map(Value::string_value).unwrap_or_default();
+        let raw_descs = pair
+            .get(1)
+            .cloned()
+            .map(|v| runtime.iterate_to_vec(v))
+            .transpose()
+            .map_err(|e| e.message)?
+            .unwrap_or_default();
+        let mut descs = Vec::with_capacity(raw_descs.len());
+        for d in raw_descs {
+            let fields = runtime.iterate_to_vec(d).map_err(|e| e.message)?;
+            if fields.len() >= 4 {
+                descs.push(WorkletParamDesc {
+                    name: fields[0].string_value(),
+                    default_value: fields[1].number().unwrap_or(0.0) as f32,
+                    min_value: fields[2].number().unwrap_or(f64::from(f32::MIN)) as f32,
+                    max_value: fields[3].number().unwrap_or(f64::from(f32::MAX)) as f32,
+                });
+            }
+        }
+        out.push((name, descs));
+    }
+    Ok(out)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worklet_exec_create(
+    runtime: &mut ScriptRuntime,
+    id: u64,
+    name: &str,
+    options: CloneValue,
+) -> Result<(), String> {
+    let opts_val = options.into_value().map_err(|e| e.message)?;
+    let create_fn = runtime
+        .global
+        .borrow()
+        .values
+        .get("__ceriWorkletCreate")
+        .cloned()
+        .unwrap_or(Value::Undefined);
+    runtime
+        .call_function(
+            create_fn,
+            Value::Undefined,
+            vec![
+                Value::Number(id as f64),
+                Value::String(name.into()),
+                opts_val,
+            ],
+        )
+        .map_err(|e| e.message)?;
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worklet_exec_deliver(
+    runtime: &mut ScriptRuntime,
+    id: u64,
+    message: CloneValue,
+) -> Result<(), String> {
+    let data = message.into_value().map_err(|e| e.message)?;
+    let deliver_fn = runtime
+        .global
+        .borrow()
+        .values
+        .get("__ceriWorkletDeliver")
+        .cloned()
+        .unwrap_or(Value::Undefined);
+    runtime
+        .call_function(
+            deliver_fn,
+            Value::Undefined,
+            vec![Value::Number(id as f64), data],
+        )
+        .map_err(|e| e.message)?;
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worklet_exec_process(
+    runtime: &mut ScriptRuntime,
+    id: u64,
+    inputs: &[f32],
+    channels: usize,
+    frames: usize,
+    sample_rate: u32,
+    params: &[(String, f32)],
+) -> Result<(Vec<f32>, bool), String> {
+    let mut in_bytes = Vec::with_capacity(inputs.len() * 4);
+    for &sample in inputs {
+        in_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let byte_len = in_bytes.len();
+    let in_ta = typed::new_typed(
+        ElementKind::Float32,
+        Rc::new(RefCell::new(in_bytes.into())),
+        0,
+        byte_len,
+    );
+    let p_names = ScriptRuntime::new_array(
+        params
+            .iter()
+            .map(|(n, _)| Value::String(n.clone().into()))
+            .collect(),
+    );
+    let p_vals = ScriptRuntime::new_array(
+        params
+            .iter()
+            .map(|(_, v)| Value::Number(f64::from(*v)))
+            .collect(),
+    );
+    let run_fn = runtime
+        .global
+        .borrow()
+        .values
+        .get("__ceriWorkletProcess")
+        .cloned()
+        .unwrap_or(Value::Undefined);
+    let res = runtime
+        .call_function(
+            run_fn,
+            Value::Undefined,
+            vec![
+                Value::Number(id as f64),
+                in_ta,
+                Value::Number(channels as f64),
+                Value::Number(frames as f64),
+                p_names,
+                p_vals,
+                Value::Number(f64::from(sample_rate)),
+            ],
+        )
+        .map_err(|e| e.message)?;
+    let pair = runtime.iterate_to_vec(res).map_err(|e| e.message)?;
+    let keep_alive = pair.first().is_some_and(Value::truthy);
+    let out_samples = match pair.get(1) {
+        Some(Value::TypedArray(ta)) => {
+            let view = ta.borrow();
+            let buf = view.buffer.borrow();
+            let slice = buf.get(super::typed::byte_range(&view)).unwrap_or_default();
+            read_floats(slice)
+        }
+        _ => vec![0.0; channels * frames],
+    };
+    Ok((out_samples, keep_alive))
+}
+
+impl WorkletHost {
+    fn spawn(rate: u32) -> Result<Self, String> {
+        let (tx, rx) = sync_channel(64);
+        let (event_tx, event_rx) = channel();
+        let ev_tx_thread = event_tx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("ceri-audio-worklet".to_string())
+            .spawn(move || worklet_thread_main(rate, rx, ev_tx_thread, stop_thread))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            tx,
+            event_tx,
+            event_rx,
+            registered: HashMap::default(),
+            next_processor_id: 1,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AudioState {
     device: Option<Rc<dyn AudioDevice>>,
@@ -353,19 +1196,23 @@ pub(super) struct AudioState {
     decodes: Vec<Decoding>,
     next_decode: u64,
     finished: Option<(Sender<Decoded>, Receiver<Decoded>)>,
+    worklet_port_out: Option<Sender<WorkletEvent>>,
 }
 
 impl AudioState {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         for object in self.objects.values() {
             match object {
-                AudioObject::Context(ctx) => tracer.mark_object(ctx.destination.clone()),
+                AudioObject::Context(ctx) => {
+                    tracer.mark_object(ctx.destination.clone());
+                    tracer.mark_object(ctx.worklet.clone());
+                }
                 AudioObject::Node(node) => {
                     for (_, out) in &node.outputs {
                         tracer.mark_object(out.clone());
                     }
                     match &node.kind {
-                        NodeKind::Destination => {}
+                        NodeKind::Destination | NodeKind::Analyser(_) => {}
                         NodeKind::Gain(param) => tracer.mark_object(param.clone()),
                         NodeKind::Source(src) => {
                             if let Some(buf) = &src.buffer {
@@ -373,9 +1220,36 @@ impl AudioState {
                             }
                             tracer.mark_object(src.rate.clone());
                         }
+                        NodeKind::Biquad(bq) => {
+                            tracer.mark_object(bq.frequency.clone());
+                            tracer.mark_object(bq.detune.clone());
+                            tracer.mark_object(bq.q.clone());
+                            tracer.mark_object(bq.gain.clone());
+                        }
+                        NodeKind::Compressor(comp) => {
+                            tracer.mark_object(comp.threshold.clone());
+                            tracer.mark_object(comp.knee.clone());
+                            tracer.mark_object(comp.ratio.clone());
+                            tracer.mark_object(comp.attack.clone());
+                            tracer.mark_object(comp.release.clone());
+                        }
+                        NodeKind::Delay(delay) => tracer.mark_object(delay.delay_time.clone()),
+                        NodeKind::Panner(panner) => tracer.mark_object(panner.pan.clone()),
+                        NodeKind::Worklet(wn) => {
+                            tracer.mark_object(wn.params_map.clone());
+                            tracer.mark_object(wn.port.clone());
+                            for (_, p) in &wn.param_entries {
+                                tracer.mark_object(p.clone());
+                            }
+                        }
                     }
                 }
-                AudioObject::Param(_) => {}
+                AudioObject::Worklet(_) | AudioObject::WorkletPort(_) | AudioObject::Param(_) => {}
+                AudioObject::ParamMap(map) => {
+                    for (_, p) in &map.entries {
+                        tracer.mark_object(p.clone());
+                    }
+                }
                 AudioObject::Buffer(buf) => {
                     for view in buf.views.iter().flatten() {
                         tracer.trace_typed_array(view);
@@ -402,8 +1276,21 @@ struct Decoding {
 enum AudioObject {
     Context(ContextState),
     Node(NodeState),
+    Worklet(u32),
+    WorkletPort(WorkletPortState),
     Param(ParamState),
+    ParamMap(ParamMapState),
     Buffer(BufferState),
+}
+
+struct WorkletPortState {
+    context: u32,
+    processor_id: u64,
+    closed: bool,
+}
+
+struct ParamMapState {
+    entries: Vec<(String, ObjectHandle)>,
 }
 
 struct ContextState {
@@ -412,7 +1299,11 @@ struct ContextState {
     rate: u32,
     state: &'static str,
     destination: ObjectHandle,
+    worklet: ObjectHandle,
     playing: Vec<u32>,
+    graph: Arc<Mutex<AudioGraph>>,
+    graph_slots: Vec<u32>,
+    worklet_host: Option<WorkletHost>,
 }
 
 struct NodeState {
@@ -422,10 +1313,58 @@ struct NodeState {
     outputs: Vec<(u32, ObjectHandle)>,
 }
 
+struct BiquadNodeState {
+    filter_type: BiquadFilterType,
+    frequency: ObjectHandle,
+    detune: ObjectHandle,
+    q: ObjectHandle,
+    gain: ObjectHandle,
+}
+
+struct CompressorNodeState {
+    threshold: ObjectHandle,
+    knee: ObjectHandle,
+    ratio: ObjectHandle,
+    attack: ObjectHandle,
+    release: ObjectHandle,
+}
+
+struct DelayNodeState {
+    max_delay_secs: f32,
+    delay_time: ObjectHandle,
+}
+
+struct PannerNodeState {
+    pan: ObjectHandle,
+}
+
+struct AnalyserNodeState {
+    tap: Arc<Mutex<AnalyserTap>>,
+    min_db: f32,
+    max_db: f32,
+    smoothing: f32,
+}
+
+struct WorkletNodeState {
+    processor_id: u64,
+    handle: JsWorkletHandle,
+    params_map: ObjectHandle,
+    param_entries: Vec<(String, ObjectHandle)>,
+    param_shared: Arc<Mutex<Vec<(String, f32)>>>,
+    port: ObjectHandle,
+    port_id: u32,
+}
+
 enum NodeKind {
     Destination,
     Gain(ObjectHandle),
     Source(SourceState),
+    Biquad(BiquadNodeState),
+    Compressor(CompressorNodeState),
+    Delay(DelayNodeState),
+    Panner(PannerNodeState),
+    Analyser(AnalyserNodeState),
+    Worklet(WorkletNodeState),
 }
 
 struct SourceState {
@@ -445,6 +1384,8 @@ struct SourceState {
 struct ParamState {
     value: f32,
     default: f32,
+    min: f32,
+    max: f32,
     context: u32,
 }
 
@@ -464,8 +1405,17 @@ impl AudioObject {
                 NodeKind::Destination => AudioClass::Destination,
                 NodeKind::Gain(_) => AudioClass::Gain,
                 NodeKind::Source(_) => AudioClass::BufferSource,
+                NodeKind::Biquad(_) => AudioClass::BiquadFilter,
+                NodeKind::Compressor(_) => AudioClass::DynamicsCompressor,
+                NodeKind::Delay(_) => AudioClass::Delay,
+                NodeKind::Panner(_) => AudioClass::StereoPanner,
+                NodeKind::Analyser(_) => AudioClass::Analyser,
+                NodeKind::Worklet(_) => AudioClass::WorkletNode,
             },
+            Self::Worklet(_) => AudioClass::Worklet,
+            Self::WorkletPort(_) => AudioClass::WorkletPort,
             Self::Param(_) => AudioClass::Param,
+            Self::ParamMap(_) => AudioClass::ParamMap,
             Self::Buffer(_) => AudioClass::Buffer,
         }
     }
@@ -572,15 +1522,61 @@ impl AudioState {
         }
     }
 
+    fn biquad_params(&self, node_id: u32) -> Option<BiquadParams> {
+        let Some(AudioObject::Node(NodeState {
+            kind: NodeKind::Biquad(bq),
+            ..
+        })) = self.get(node_id)
+        else {
+            return None;
+        };
+        Some(BiquadParams {
+            filter_type: bq.filter_type,
+            frequency: self.param_value(&bq.frequency),
+            q: self.param_value(&bq.q),
+            gain_db: self.param_value(&bq.gain),
+            detune_cents: self.param_value(&bq.detune),
+        })
+    }
+
+    fn compressor_params(&self, node_id: u32) -> Option<DynamicsCompressorParams> {
+        let Some(AudioObject::Node(NodeState {
+            kind: NodeKind::Compressor(c),
+            ..
+        })) = self.get(node_id)
+        else {
+            return None;
+        };
+        Some(DynamicsCompressorParams {
+            threshold_db: self.param_value(&c.threshold),
+            knee_db: self.param_value(&c.knee),
+            ratio: self.param_value(&c.ratio),
+            attack_secs: self.param_value(&c.attack),
+            release_secs: self.param_value(&c.release),
+        })
+    }
+
     // how loud a node reaches the speakers: every path's gains multiplied, the paths summed
-    fn route_gain(&self, node: u32, depth: usize) -> f32 {
+    fn route_gain(&self, node: u32, mounted_gains: &[u32], depth: usize) -> f32 {
         let Some(AudioObject::Node(state)) = self.get(node) else {
             return 0.0;
         };
         let own = match &state.kind {
             NodeKind::Destination => return 1.0,
-            NodeKind::Gain(param) => self.param_value(param),
-            NodeKind::Source(_) => 1.0,
+            NodeKind::Gain(param) => {
+                if mounted_gains.contains(&node) {
+                    1.0
+                } else {
+                    self.param_value(param)
+                }
+            }
+            NodeKind::Source(_)
+            | NodeKind::Biquad(_)
+            | NodeKind::Compressor(_)
+            | NodeKind::Delay(_)
+            | NodeKind::Panner(_)
+            | NodeKind::Analyser(_)
+            | NodeKind::Worklet(_) => 1.0,
         };
         if depth == 64 {
             return 0.0;
@@ -588,8 +1584,150 @@ impl AudioState {
         own * state
             .outputs
             .iter()
-            .map(|(output, _)| self.route_gain(*output, depth + 1))
+            .map(|(output, _)| self.route_gain(*output, mounted_gains, depth + 1))
             .sum::<f32>()
+    }
+
+    fn can_reach_destination(&self, node: u32, depth: usize) -> bool {
+        if depth >= 64 {
+            return false;
+        }
+        let Some(AudioObject::Node(state)) = self.get(node) else {
+            return false;
+        };
+        if matches!(state.kind, NodeKind::Destination) {
+            return true;
+        }
+        state
+            .outputs
+            .iter()
+            .any(|(out, _)| self.can_reach_destination(*out, depth + 1))
+    }
+
+    fn collect_active_dsp_order(&self, context: u32) -> Vec<u32> {
+        // collect nodes reachable from sources/worklets to destination or side-tap analysers
+        let mut nodes_in_ctx: Vec<u32> = self
+            .objects
+            .iter()
+            .filter_map(|(&id, obj)| match obj {
+                AudioObject::Node(n) if n.context == context => Some(id),
+                _ => None,
+            })
+            .collect();
+        nodes_in_ctx.sort_unstable();
+        let mut reaches_dest: HashMap<u32, bool> = HashMap::default();
+        for &id in &nodes_in_ctx {
+            reaches_dest.insert(id, self.can_reach_destination(id, 0));
+        }
+        // find nodes downstream of any nonlinear node (compressor or worklet)
+        let mut after_nonlinear: Vec<u32> = Vec::new();
+        let mut stack: Vec<u32> = nodes_in_ctx
+            .iter()
+            .copied()
+            .filter(|&id| {
+                matches!(
+                    self.get(id),
+                    Some(AudioObject::Node(NodeState {
+                        kind: NodeKind::Compressor(_) | NodeKind::Worklet(_),
+                        ..
+                    }))
+                ) && reaches_dest.get(&id).copied().unwrap_or(false)
+            })
+            .collect();
+        while let Some(cur) = stack.pop() {
+            if let Some(AudioObject::Node(n)) = self.get(cur) {
+                for &(out, _) in &n.outputs {
+                    if !after_nonlinear.contains(&out) {
+                        after_nonlinear.push(out);
+                        stack.push(out);
+                    }
+                }
+            }
+        }
+        // collect side-tap analysers fed by any source or worklet
+        let mut fed_analysers: Vec<u32> = Vec::new();
+        let mut astack: Vec<u32> = nodes_in_ctx
+            .iter()
+            .copied()
+            .filter(|&id| {
+                matches!(
+                    self.get(id),
+                    Some(AudioObject::Node(NodeState {
+                        kind: NodeKind::Source(_) | NodeKind::Worklet(_),
+                        ..
+                    }))
+                )
+            })
+            .collect();
+        let mut visited_fed: Vec<u32> = astack.clone();
+        while let Some(cur) = astack.pop() {
+            if let Some(AudioObject::Node(n)) = self.get(cur) {
+                if matches!(n.kind, NodeKind::Analyser(_)) && !fed_analysers.contains(&cur) {
+                    fed_analysers.push(cur);
+                }
+                for &(out, _) in &n.outputs {
+                    if !visited_fed.contains(&out) {
+                        visited_fed.push(out);
+                        astack.push(out);
+                    }
+                }
+            }
+        }
+        let mut active_set: Vec<u32> = Vec::new();
+        for &id in &nodes_in_ctx {
+            let Some(AudioObject::Node(n)) = self.get(id) else {
+                continue;
+            };
+            let include = match &n.kind {
+                NodeKind::Biquad(_)
+                | NodeKind::Compressor(_)
+                | NodeKind::Delay(_)
+                | NodeKind::Panner(_)
+                | NodeKind::Worklet(_) => reaches_dest.get(&id).copied().unwrap_or(false),
+                NodeKind::Analyser(_) => {
+                    reaches_dest.get(&id).copied().unwrap_or(false) || fed_analysers.contains(&id)
+                }
+                NodeKind::Gain(_) => {
+                    reaches_dest.get(&id).copied().unwrap_or(false) && after_nonlinear.contains(&id)
+                }
+                NodeKind::Destination | NodeKind::Source(_) => false,
+            };
+            if include {
+                active_set.push(id);
+            }
+        }
+        if active_set.is_empty() {
+            return Vec::new();
+        }
+        // topological sort of active_set following output edges
+        let mut post: Vec<u32> = Vec::new();
+        let mut state: HashMap<u32, u8> = HashMap::default();
+        fn dfs(
+            audio: &AudioState,
+            id: u32,
+            active: &[u32],
+            state: &mut HashMap<u32, u8>,
+            post: &mut Vec<u32>,
+        ) {
+            if state.get(&id).copied().unwrap_or(0) != 0 {
+                return;
+            }
+            state.insert(id, 1);
+            if let Some(AudioObject::Node(n)) = audio.get(id) {
+                for &(out, _) in &n.outputs {
+                    if active.contains(&out) {
+                        dfs(audio, out, active, state, post);
+                    }
+                }
+            }
+            state.insert(id, 2);
+            post.push(id);
+        }
+        for &id in &active_set {
+            dfs(self, id, &active_set, &mut state, &mut post);
+        }
+        post.reverse();
+        post
     }
 
     // a playing source's speed in buffer frames per context frame and its looped stretch
@@ -636,10 +1774,61 @@ impl AudioState {
     }
 }
 
+fn parse_biquad_type(name: &str) -> Option<BiquadFilterType> {
+    Some(match name {
+        "lowpass" => BiquadFilterType::Lowpass,
+        "highpass" => BiquadFilterType::Highpass,
+        "bandpass" => BiquadFilterType::Bandpass,
+        "lowshelf" => BiquadFilterType::Lowshelf,
+        "highshelf" => BiquadFilterType::Highshelf,
+        "peaking" => BiquadFilterType::Peaking,
+        "notch" => BiquadFilterType::Notch,
+        "allpass" => BiquadFilterType::Allpass,
+        _ => return None,
+    })
+}
+
+fn biquad_type_name(kind: BiquadFilterType) -> &'static str {
+    match kind {
+        BiquadFilterType::Lowpass => "lowpass",
+        BiquadFilterType::Highpass => "highpass",
+        BiquadFilterType::Bandpass => "bandpass",
+        BiquadFilterType::Lowshelf => "lowshelf",
+        BiquadFilterType::Highshelf => "highshelf",
+        BiquadFilterType::Peaking => "peaking",
+        BiquadFilterType::Notch => "notch",
+        BiquadFilterType::Allpass => "allpass",
+    }
+}
+
 impl ScriptRuntime {
     pub(crate) fn set_audio(&mut self, device: Option<Rc<dyn AudioDevice>>, waker: Option<Waker>) {
         self.audio.device = device;
         self.audio.waker = waker;
+    }
+
+    pub fn set_audio_device(&mut self, device: Option<Rc<dyn AudioDevice>>) {
+        self.audio.device = device;
+    }
+
+    pub(super) fn call_audio_worklet_port_post(
+        &mut self,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let Some(sender) = self.audio.worklet_port_out.clone() else {
+            return Ok(Value::Undefined);
+        };
+        let processor_id = arguments
+            .first()
+            .and_then(|v| v.number().ok())
+            .unwrap_or(0.0) as u64;
+        let payload = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+        let cloned = clone_payload(&payload, MAX_CLONE_BYTES)?;
+        let _ = sender.send(WorkletEvent::PortMessage {
+            processor_id,
+            message: cloned,
+        });
+        Ok(Value::Undefined)
     }
 
     pub(super) fn prune_audio(&mut self) {
@@ -695,29 +1884,64 @@ impl ScriptRuntime {
     }
 
     fn new_param(&mut self, context: u32) -> ObjectHandle {
+        self.new_param_with(context, 1.0, f32::MIN, f32::MAX)
+    }
+
+    fn new_param_with(&mut self, context: u32, default: f32, min: f32, max: f32) -> ObjectHandle {
         self.new_audio_object(
             AudioClass::Param,
             AudioObject::Param(ParamState {
-                value: 1.0,
-                default: 1.0,
+                value: default,
+                default,
+                min,
+                max,
                 context,
             }),
         )
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     fn new_node(
         &mut self,
         context: u32,
         class: AudioClass,
         prototype: ObjectHandle,
     ) -> ObjectHandle {
-        let param = self.new_param(context);
+        let rate = self.audio.context(context).rate;
+        let nyquist = rate as f32 * 0.5;
         let kind = match class {
-            AudioClass::Gain => NodeKind::Gain(param),
+            AudioClass::Gain => NodeKind::Gain(self.new_param(context)),
+            AudioClass::BiquadFilter => NodeKind::Biquad(BiquadNodeState {
+                filter_type: BiquadFilterType::Lowpass,
+                frequency: self.new_param_with(context, 350.0, 0.0, nyquist),
+                detune: self.new_param_with(context, 0.0, -153_600.0, 153_600.0),
+                q: self.new_param_with(context, 1.0, f32::MIN, f32::MAX),
+                gain: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
+            }),
+            AudioClass::DynamicsCompressor => NodeKind::Compressor(CompressorNodeState {
+                threshold: self.new_param_with(context, -24.0, -100.0, 0.0),
+                knee: self.new_param_with(context, 30.0, 0.0, 40.0),
+                ratio: self.new_param_with(context, 12.0, 1.0, 20.0),
+                attack: self.new_param_with(context, 0.003, 0.0, 1.0),
+                release: self.new_param_with(context, 0.25, 0.0, 1.0),
+            }),
+            AudioClass::Delay => NodeKind::Delay(DelayNodeState {
+                max_delay_secs: 1.0,
+                delay_time: self.new_param_with(context, 0.0, 0.0, 1.0),
+            }),
+            AudioClass::StereoPanner => NodeKind::Panner(PannerNodeState {
+                pan: self.new_param_with(context, 0.0, -1.0, 1.0),
+            }),
+            AudioClass::Analyser => NodeKind::Analyser(AnalyserNodeState {
+                tap: Arc::new(Mutex::new(AnalyserTap::new(2048))),
+                min_db: -100.0,
+                max_db: -30.0,
+                smoothing: 0.8,
+            }),
             _ => NodeKind::Source(SourceState {
                 buffer: None,
                 had_buffer: false,
-                rate: param,
+                rate: self.new_param(context),
                 looped: false,
                 loop_start: 0.0,
                 loop_end: 0.0,
@@ -734,6 +1958,35 @@ impl ScriptRuntime {
                 outputs: Vec::new(),
             }),
         )
+    }
+
+    fn new_delay_node(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+        max_delay_secs: f64,
+    ) -> Result<ObjectHandle, ScriptError> {
+        if !max_delay_secs.is_finite() || max_delay_secs <= 0.0 || max_delay_secs >= 180.0 {
+            return Err(self.audio_error(
+                "NotSupportedError",
+                &format!(
+                    "The max delay time provided ({max_delay_secs}) is outside the range (0, 180)."
+                ),
+            ));
+        }
+        let max_f = max_delay_secs as f32;
+        let delay_time = self.new_param_with(context, 0.0, 0.0, max_f);
+        Ok(self.new_audio_object_with(
+            prototype,
+            AudioObject::Node(NodeState {
+                context,
+                kind: NodeKind::Delay(DelayNodeState {
+                    max_delay_secs: max_f,
+                    delay_time,
+                }),
+                outputs: Vec::new(),
+            }),
+        ))
     }
 
     fn new_buffer(
@@ -780,6 +2033,124 @@ impl ScriptRuntime {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn construct_worklet_node(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+        name: String,
+        options: Value,
+    ) -> Result<Value, ScriptError> {
+        let (tx, event_tx, stop, descs, processor_id) = {
+            let ctx = self.audio.context(context);
+            let Some(host) = ctx.worklet_host.as_mut() else {
+                return Err(self.audio_error(
+                    "InvalidStateError",
+                    &format!("AudioWorkletProcessor '{name}' is not registered."),
+                ));
+            };
+            let Some(descs) = host.registered.get(&name).cloned() else {
+                return Err(self.audio_error(
+                    "InvalidStateError",
+                    &format!("AudioWorkletProcessor '{name}' is not registered."),
+                ));
+            };
+            let id = host.next_processor_id;
+            host.next_processor_id += 1;
+            (
+                host.tx.clone(),
+                host.event_tx.clone(),
+                host.stop.clone(),
+                descs,
+                id,
+            )
+        };
+        let cloned_opts = if matches!(options, Value::Undefined | Value::Null) {
+            CloneValue::Object(Vec::new())
+        } else {
+            clone_payload(&options, MAX_CLONE_BYTES)?
+        };
+        let (reply_tx, reply_rx) = channel();
+        tx.send(WorkletCommand::CreateProcessor {
+            id: processor_id,
+            name: name.clone(),
+            options: cloned_opts,
+            reply: reply_tx,
+        })
+        .map_err(|_| self.audio_error("InvalidStateError", "AudioWorklet thread is unavailable"))?;
+        match reply_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => return Err(self.audio_error("InvalidStateError", &msg)),
+            Err(_) => {
+                return Err(self.audio_error(
+                    "InvalidStateError",
+                    "AudioWorklet processor creation failed",
+                ));
+            }
+        }
+        let param_data = self.option(&options, "parameterData")?;
+        let mut param_entries = Vec::with_capacity(descs.len());
+        let mut shared_vals = Vec::with_capacity(descs.len());
+        for desc in descs {
+            let mut val = desc.default_value;
+            if !is_primitive(&param_data)
+                && let Ok(v) = self.get_property(&param_data, &desc.name)
+                && !matches!(v, Value::Undefined)
+            {
+                let n = self.finite(v, "float")? as f32;
+                val = n.clamp(desc.min_value, desc.max_value);
+            }
+            let param_obj = self.new_param_with(context, val, desc.min_value, desc.max_value);
+            shared_vals.push((desc.name.clone(), val));
+            param_entries.push((desc.name, param_obj));
+        }
+        let param_shared = Arc::new(Mutex::new(shared_vals));
+        let params_map = self.new_audio_object(
+            AudioClass::ParamMap,
+            AudioObject::ParamMap(ParamMapState {
+                entries: param_entries.clone(),
+            }),
+        );
+        let port = self.new_audio_object(
+            AudioClass::WorkletPort,
+            AudioObject::WorkletPort(WorkletPortState {
+                context,
+                processor_id,
+                closed: false,
+            }),
+        );
+        let port_id = object_id(&port).expect("worklet port is an event target");
+        let object = self.new_event_target(prototype);
+        let node_id = object_id(&object).expect("worklet node is an event target");
+        let handle = JsWorkletHandle {
+            tx,
+            id: processor_id,
+            node_id,
+            param_shared: param_shared.clone(),
+            events: event_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            stop,
+        };
+        self.audio.objects.insert(
+            node_id,
+            AudioObject::Node(NodeState {
+                context,
+                kind: NodeKind::Worklet(WorkletNodeState {
+                    processor_id,
+                    handle,
+                    params_map,
+                    param_entries,
+                    param_shared,
+                    port,
+                    port_id,
+                }),
+                outputs: Vec::new(),
+            }),
+        );
+        Ok(Value::Object(object))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn construct_audio(
         &mut self,
         class: AudioClass,
@@ -807,7 +2178,13 @@ impl ScriptRuntime {
                 let rate = required(self, "sampleRate")?;
                 self.new_buffer(prototype, channels, length, rate)
             }
-            AudioClass::Gain | AudioClass::BufferSource => {
+            AudioClass::Gain
+            | AudioClass::BufferSource
+            | AudioClass::BiquadFilter
+            | AudioClass::DynamicsCompressor
+            | AudioClass::Delay
+            | AudioClass::StereoPanner
+            | AudioClass::Analyser => {
                 let context = audio_id(&argument(0)).filter(|id| {
                     self.audio
                         .get(*id)
@@ -819,24 +2196,60 @@ impl ScriptRuntime {
                         class_name(class)
                     )));
                 };
-                let node = Value::Object(self.new_node(context, class, prototype));
                 let options = argument(1);
-                let settings: &[(&str, AudioMember)] = match class {
-                    AudioClass::Gain => &[("gain", AudioMember::Gain)],
-                    _ => &[
-                        ("playbackRate", AudioMember::PlaybackRate),
-                        ("buffer", AudioMember::SetBuffer),
-                        ("loop", AudioMember::SetLoop),
-                        ("loopStart", AudioMember::SetLoopStart),
-                        ("loopEnd", AudioMember::SetLoopEnd),
-                    ],
+                let node_obj = if class == AudioClass::Delay {
+                    let max_delay = match self.option(&options, "maxDelayTime")? {
+                        Value::Undefined => 1.0,
+                        value => self.finite(value, "double")?,
+                    };
+                    self.new_delay_node(context, prototype, max_delay)?
+                } else {
+                    self.new_node(context, class, prototype)
                 };
-                for &(key, member) in settings {
+                let node = Value::Object(node_obj);
+                let settings: &[(&str, AudioMember, bool)] = match class {
+                    AudioClass::Gain => &[("gain", AudioMember::Gain, true)],
+                    AudioClass::BufferSource => &[
+                        ("playbackRate", AudioMember::PlaybackRate, true),
+                        ("buffer", AudioMember::SetBuffer, false),
+                        ("loop", AudioMember::SetLoop, false),
+                        ("loopStart", AudioMember::SetLoopStart, false),
+                        ("loopEnd", AudioMember::SetLoopEnd, false),
+                    ],
+                    AudioClass::BiquadFilter => &[
+                        ("type", AudioMember::SetBiquadType, false),
+                        ("frequency", AudioMember::BiquadFrequency, true),
+                        ("detune", AudioMember::BiquadDetune, true),
+                        ("Q", AudioMember::BiquadQ, true),
+                        ("gain", AudioMember::BiquadGain, true),
+                    ],
+                    AudioClass::DynamicsCompressor => &[
+                        ("threshold", AudioMember::CompressorThreshold, true),
+                        ("knee", AudioMember::CompressorKnee, true),
+                        ("ratio", AudioMember::CompressorRatio, true),
+                        ("attack", AudioMember::CompressorAttack, true),
+                        ("release", AudioMember::CompressorRelease, true),
+                    ],
+                    AudioClass::Delay => &[("delayTime", AudioMember::DelayTime, true)],
+                    AudioClass::StereoPanner => &[("pan", AudioMember::PannerPan, true)],
+                    AudioClass::Analyser => &[
+                        ("fftSize", AudioMember::SetAnalyserFftSize, false),
+                        ("minDecibels", AudioMember::SetAnalyserMinDecibels, false),
+                        ("maxDecibels", AudioMember::SetAnalyserMaxDecibels, false),
+                        (
+                            "smoothingTimeConstant",
+                            AudioMember::SetAnalyserSmoothing,
+                            false,
+                        ),
+                    ],
+                    _ => &[],
+                };
+                for &(key, member, is_param) in settings {
                     let value = self.option(&options, key)?;
                     if matches!(value, Value::Undefined) {
                         continue;
                     }
-                    if matches!(member, AudioMember::Gain | AudioMember::PlaybackRate) {
+                    if is_param {
                         let param = self.call_audio(member, node.clone(), Vec::new())?;
                         self.call_audio(AudioMember::SetParamValue, param, vec![value])?;
                     } else {
@@ -844,6 +2257,26 @@ impl ScriptRuntime {
                     }
                 }
                 Ok(node)
+            }
+            AudioClass::WorkletNode => {
+                let context = audio_id(&argument(0)).filter(|id| {
+                    self.audio
+                        .get(*id)
+                        .is_some_and(|object| inherits(object.class(), AudioClass::BaseContext))
+                });
+                let Some(context) = context else {
+                    return Err(self.type_error(
+                        "Failed to construct 'AudioWorkletNode': parameter 1 is not of type 'BaseAudioContext'.",
+                    ));
+                };
+                let name_val = argument(1);
+                if matches!(name_val, Value::Undefined) {
+                    return Err(self.type_error(
+                        "Failed to construct 'AudioWorkletNode': 2 arguments required, but only 1 present.",
+                    ));
+                }
+                let name = self.coerce_string(name_val)?;
+                self.construct_worklet_node(context, prototype, name, argument(2))
             }
             _ => Err(self.type_error("Illegal constructor")),
         }
@@ -871,19 +2304,26 @@ impl ScriptRuntime {
                 outputs: Vec::new(),
             }),
         );
+        let worklet = self.new_audio_object(AudioClass::Worklet, AudioObject::Worklet(id));
         let render = AudioRender::default();
         render.set_waker(self.audio.waker.clone());
         let output = self.audio.open(rate.map(|rate| rate as u32), &render);
+        let actual_rate = output.sample_rate();
+        render.set_sample_rate(actual_rate);
         render.set_running(true);
         self.audio.objects.insert(
             id,
             AudioObject::Context(ContextState {
-                rate: output.sample_rate(),
+                rate: actual_rate,
                 render,
                 output: Some(output),
                 state: "running",
                 destination,
+                worklet,
                 playing: Vec::new(),
+                graph: Arc::new(Mutex::new(AudioGraph::new())),
+                graph_slots: Vec::new(),
+                worklet_host: None,
             }),
         );
         // a context plays until it is closed, whether or not script still holds it
@@ -931,6 +2371,9 @@ impl ScriptRuntime {
             render.set_running(next == "running");
             if next == "closed" {
                 render.silence();
+                render.set_graph(None);
+                context.graph_slots.clear();
+                context.worklet_host = None;
                 for source in std::mem::take(&mut context.playing) {
                     if let Some(AudioObject::Node(NodeState {
                         kind: NodeKind::Source(source),
@@ -948,13 +2391,163 @@ impl ScriptRuntime {
         Value::Promise(self.fulfilled_promise(Value::Undefined))
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn sync_audio_graph(&mut self, context: u32) -> Vec<u32> {
+        let active_order = self.audio.collect_active_dsp_order(context);
+        let Some(AudioObject::Context(ctx)) = self.audio.get(context) else {
+            return Vec::new();
+        };
+        let (render, rate, existing_slots, existing_graph) = (
+            ctx.render.clone(),
+            ctx.rate,
+            ctx.graph_slots.clone(),
+            ctx.graph.clone(),
+        );
+        if active_order.is_empty() {
+            render.set_graph(None);
+            self.audio.context(context).graph_slots.clear();
+            return Vec::new();
+        }
+        let mounted_gains: Vec<u32> = active_order
+            .iter()
+            .copied()
+            .filter(|&id| {
+                matches!(
+                    self.audio.get(id),
+                    Some(AudioObject::Node(NodeState {
+                        kind: NodeKind::Gain(_),
+                        ..
+                    }))
+                )
+            })
+            .collect();
+        if existing_slots == active_order {
+            let mut graph = existing_graph
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, &node_id) in active_order.iter().enumerate() {
+                let Some(slot) = graph.nodes_mut().get_mut(idx) else {
+                    continue;
+                };
+                match (slot, self.audio.get(node_id)) {
+                    (
+                        AudioGraphNode::Gain(stage),
+                        Some(AudioObject::Node(NodeState {
+                            kind: NodeKind::Gain(param),
+                            ..
+                        })),
+                    ) => {
+                        stage.set_gain(self.audio.param_value(param));
+                    }
+                    (AudioGraphNode::Biquad(filter), _) => {
+                        if let Some(params) = self.audio.biquad_params(node_id) {
+                            filter.set_params(params);
+                        }
+                    }
+                    (AudioGraphNode::DynamicsCompressor(comp), _) => {
+                        if let Some(params) = self.audio.compressor_params(node_id) {
+                            comp.set_params(params);
+                        }
+                    }
+                    (
+                        AudioGraphNode::Delay(delay),
+                        Some(AudioObject::Node(NodeState {
+                            kind: NodeKind::Delay(d),
+                            ..
+                        })),
+                    ) => {
+                        delay.set_delay(self.audio.param_value(&d.delay_time));
+                    }
+                    (
+                        AudioGraphNode::StereoPanner(panner),
+                        Some(AudioObject::Node(NodeState {
+                            kind: NodeKind::Panner(p),
+                            ..
+                        })),
+                    ) => {
+                        panner.set_pan(self.audio.param_value(&p.pan));
+                    }
+                    (
+                        AudioGraphNode::Worklet(_),
+                        Some(AudioObject::Node(NodeState {
+                            kind: NodeKind::Worklet(w),
+                            ..
+                        })),
+                    ) => {
+                        let vals: Vec<(String, f32)> = w
+                            .param_entries
+                            .iter()
+                            .map(|(n, p)| (n.clone(), self.audio.param_value(p)))
+                            .collect();
+                        *w.param_shared
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = vals;
+                    }
+                    _ => {}
+                }
+            }
+            return mounted_gains;
+        }
+        // topology changed: build a fresh graph in topological order
+        let mut graph = AudioGraph::new();
+        for &node_id in &active_order {
+            let Some(AudioObject::Node(n)) = self.audio.get(node_id) else {
+                continue;
+            };
+            match &n.kind {
+                NodeKind::Gain(param) => {
+                    graph.push_gain(GainStage::new(self.audio.param_value(param)));
+                }
+                NodeKind::Biquad(_) => {
+                    if let Some(params) = self.audio.biquad_params(node_id) {
+                        graph.push_biquad(BiquadFilter::new(params, rate));
+                    }
+                }
+                NodeKind::Compressor(_) => {
+                    if let Some(params) = self.audio.compressor_params(node_id) {
+                        graph.push_compressor(HostCompressorNode::new(params, rate));
+                    }
+                }
+                NodeKind::Delay(d) => {
+                    let delay_secs = self.audio.param_value(&d.delay_time);
+                    graph.push_delay(HostDelayNode::new(d.max_delay_secs, delay_secs, rate));
+                }
+                NodeKind::Panner(p) => {
+                    graph.push_panner(HostPannerNode::new(self.audio.param_value(&p.pan)));
+                }
+                NodeKind::Analyser(a) => {
+                    graph.push_analyser(a.tap.clone());
+                }
+                NodeKind::Worklet(w) => {
+                    let vals: Vec<(String, f32)> = w
+                        .param_entries
+                        .iter()
+                        .map(|(n, p)| (n.clone(), self.audio.param_value(p)))
+                        .collect();
+                    *w.param_shared
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = vals;
+                    graph.push_worklet(HostWorkletNode::new(Box::new(w.handle.clone())));
+                }
+                NodeKind::Destination | NodeKind::Source(_) => {}
+            }
+        }
+        let shared = Arc::new(Mutex::new(graph));
+        render.set_graph(Some(shared.clone()));
+        let ctx = self.audio.context(context);
+        ctx.graph = shared;
+        ctx.graph_slots = active_order;
+        mounted_gains
+    }
+
     fn refresh_voices(&mut self, context: u32) {
+        let mounted_gains = self.sync_audio_graph(context);
         let Some(AudioObject::Context(state)) = self.audio.get(context) else {
             return;
         };
         let (render, rate) = (state.render.clone(), state.rate);
         for source in state.playing.clone() {
-            let gain = self.audio.route_gain(source, 0);
+            let gain = self.audio.route_gain(source, &mounted_gains, 0);
             let Some((step, looped)) = self.audio.voice_shape(source, rate) else {
                 continue;
             };
@@ -969,6 +2562,7 @@ impl ScriptRuntime {
     // hands a started source to the mixer once it has a buffer to play
     fn launch(&mut self, id: u32) {
         let context = self.audio.node(id).context;
+        let mounted_gains = self.sync_audio_graph(context);
         let source = self.audio.source(id);
         let (Some((when, offset, duration)), false, Some(buffer)) =
             (source.start, source.playing, source.buffer.clone())
@@ -1009,7 +2603,7 @@ impl ScriptRuntime {
             end: length as f64,
             looped,
             step,
-            gain: self.audio.route_gain(id, 0),
+            gain: self.audio.route_gain(id, &mounted_gains, 0),
         });
         self.audio.source(id).playing = true;
         self.audio.context(context).playing.push(id);
@@ -1025,6 +2619,63 @@ impl ScriptRuntime {
 
     pub(super) fn pump_audio(&mut self) -> Result<usize, ScriptError> {
         let mut processed = 0;
+        let worklet_events: Vec<(u32, WorkletEvent)> = self
+            .audio
+            .objects
+            .iter()
+            .filter_map(|(&ctx_id, obj)| match obj {
+                AudioObject::Context(ctx) => ctx.worklet_host.as_ref().map(|host| {
+                    host.event_rx
+                        .try_iter()
+                        .map(|ev| (ctx_id, ev))
+                        .collect::<Vec<_>>()
+                }),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (ctx_id, ev) in worklet_events {
+            processed += 1;
+            match ev {
+                WorkletEvent::PortMessage {
+                    processor_id,
+                    message,
+                } => {
+                    let port_id = self.audio.objects.values().find_map(|obj| match obj {
+                        AudioObject::Node(NodeState {
+                            context,
+                            kind: NodeKind::Worklet(w),
+                            ..
+                        }) if *context == ctx_id && w.processor_id == processor_id => {
+                            Some(w.port_id)
+                        }
+                        _ => None,
+                    });
+                    if let Some(port_id) = port_id
+                        && let Ok(val) = message.into_value()
+                    {
+                        let fields = events::HostEventFields {
+                            value: Some(val),
+                            origin: Some(String::new()),
+                            source: Some(Value::Null),
+                            ..events::HostEventFields::default()
+                        };
+                        self.fire(events::ListenerTarget::Object(port_id), "message", fields)?;
+                    }
+                }
+                WorkletEvent::ProcessorError { node_id, message } => {
+                    let fields = events::HostEventFields {
+                        message: Some(message),
+                        ..events::HostEventFields::default()
+                    };
+                    self.fire(
+                        events::ListenerTarget::Object(node_id),
+                        "processorerror",
+                        fields,
+                    )?;
+                }
+            }
+        }
         let finished: Vec<Decoded> = self
             .audio
             .finished
@@ -1295,6 +2946,604 @@ impl ScriptRuntime {
         Ok(start as usize)
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_dsp(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::BiquadType => {
+                let NodeKind::Biquad(bq) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::String(biquad_type_name(bq.filter_type).into()))
+            }
+            AudioMember::SetBiquadType => {
+                let name = self.coerce_string(argument(0))?;
+                let Some(kind) = parse_biquad_type(&name) else {
+                    return Err(self.type_error(format!(
+                        "The provided value '{name}' is not a valid enum value of type BiquadFilterType."
+                    )));
+                };
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::Biquad(bq) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    bq.filter_type = kind;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::BiquadFrequency
+            | AudioMember::BiquadDetune
+            | AudioMember::BiquadQ
+            | AudioMember::BiquadGain => {
+                let NodeKind::Biquad(bq) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                let param = match member {
+                    AudioMember::BiquadFrequency => bq.frequency.clone(),
+                    AudioMember::BiquadDetune => bq.detune.clone(),
+                    AudioMember::BiquadQ => bq.q.clone(),
+                    _ => bq.gain.clone(),
+                };
+                Ok(Value::Object(param))
+            }
+            AudioMember::BiquadGetFrequencyResponse => {
+                let freq_arr = self.float32_argument(argument(0), "getFrequencyResponse")?;
+                let mag_arr = self.float32_argument(argument(1), "getFrequencyResponse")?;
+                let phase_arr = self.float32_argument(argument(2), "getFrequencyResponse")?;
+                let freqs = {
+                    let view = freq_arr.borrow();
+                    let bytes = view.buffer.borrow();
+                    read_floats(
+                        bytes
+                            .get(super::typed::byte_range(&view))
+                            .unwrap_or_default(),
+                    )
+                };
+                let mag_len = super::typed::element_count(&mag_arr.borrow());
+                let phase_len = super::typed::element_count(&phase_arr.borrow());
+                if freqs.len() != mag_len || freqs.len() != phase_len {
+                    return Err(self.audio_error(
+                        "InvalidAccessError",
+                        "Float32Array arguments to getFrequencyResponse must have matching lengths.",
+                    ));
+                }
+                let context = self.audio.node(id).context;
+                let rate = self.audio.context(context).rate;
+                let params = self.audio.biquad_params(id).unwrap_or_default();
+                let filter = BiquadFilter::new(params, rate);
+                let resp = filter.frequency_response(&freqs, rate);
+                let mags: Vec<f32> = resp.iter().map(|&(m, _)| m).collect();
+                let phases: Vec<f32> = resp.iter().map(|&(_, p)| p).collect();
+                {
+                    let view = mag_arr.borrow();
+                    let range = super::typed::byte_range(&view);
+                    let mut bytes = view.buffer.borrow_mut();
+                    if let Some(window) = bytes.get_mut(range) {
+                        write_floats(window, &mags);
+                    }
+                }
+                {
+                    let view = phase_arr.borrow();
+                    let range = super::typed::byte_range(&view);
+                    let mut bytes = view.buffer.borrow_mut();
+                    if let Some(window) = bytes.get_mut(range) {
+                        write_floats(window, &phases);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            AudioMember::CompressorThreshold
+            | AudioMember::CompressorKnee
+            | AudioMember::CompressorRatio
+            | AudioMember::CompressorAttack
+            | AudioMember::CompressorRelease => {
+                let NodeKind::Compressor(c) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                let param = match member {
+                    AudioMember::CompressorThreshold => c.threshold.clone(),
+                    AudioMember::CompressorKnee => c.knee.clone(),
+                    AudioMember::CompressorRatio => c.ratio.clone(),
+                    AudioMember::CompressorAttack => c.attack.clone(),
+                    _ => c.release.clone(),
+                };
+                Ok(Value::Object(param))
+            }
+            AudioMember::CompressorReduction => {
+                let context = self.audio.node(id).context;
+                let reduction = match self.audio.get(context) {
+                    Some(AudioObject::Context(ctx)) => {
+                        if let Some(slot) = ctx.graph_slots.iter().position(|&nid| nid == id) {
+                            let graph = ctx.graph.lock().unwrap_or_else(PoisonError::into_inner);
+                            match graph.nodes().get(slot) {
+                                Some(AudioGraphNode::DynamicsCompressor(comp)) => {
+                                    comp.reduction_db()
+                                }
+                                _ => 0.0,
+                            }
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
+                };
+                Ok(Value::Number(f64::from(reduction)))
+            }
+            AudioMember::DelayTime => {
+                let NodeKind::Delay(d) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Object(d.delay_time.clone()))
+            }
+            AudioMember::PannerPan => {
+                let NodeKind::Panner(p) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Object(p.pan.clone()))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_analyser(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let tap = match &self.audio.node(id).kind {
+            NodeKind::Analyser(a) => a.tap.clone(),
+            _ => unreachable!("checked against interface"),
+        };
+        match member {
+            AudioMember::AnalyserFftSize => {
+                let sz = tap
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .fft_size();
+                Ok(Value::Number(sz as f64))
+            }
+            AudioMember::SetAnalyserFftSize => {
+                let val = to_u32(self.coerce_number(argument(0))?) as usize;
+                if !(32..=32_768).contains(&val) || !val.is_power_of_two() {
+                    return Err(self.audio_error(
+                        "IndexSizeError",
+                        &format!(
+                            "The value provided ({val}) is not a power of two in [32, 32768]."
+                        ),
+                    ));
+                }
+                tap.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_fft_size(val);
+                Ok(Value::Undefined)
+            }
+            AudioMember::AnalyserFrequencyBinCount => {
+                let bins = tap
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .frequency_bin_count();
+                Ok(Value::Number(bins as f64))
+            }
+            AudioMember::AnalyserMinDecibels => {
+                let NodeKind::Analyser(a) = &self.audio.node(id).kind else {
+                    unreachable!();
+                };
+                Ok(Value::Number(f64::from(a.min_db)))
+            }
+            AudioMember::SetAnalyserMinDecibels => {
+                let val = self.finite(argument(0), "double")? as f32;
+                let NodeKind::Analyser(a) = &mut self.audio.node(id).kind else {
+                    unreachable!();
+                };
+                if val >= a.max_db {
+                    return Err(self.audio_error(
+                        "IndexSizeError",
+                        "minDecibels must be strictly less than maxDecibels.",
+                    ));
+                }
+                a.min_db = val;
+                let max_db = a.max_db;
+                tap.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_decibel_range(val, max_db);
+                Ok(Value::Undefined)
+            }
+            AudioMember::AnalyserMaxDecibels => {
+                let NodeKind::Analyser(a) = &self.audio.node(id).kind else {
+                    unreachable!();
+                };
+                Ok(Value::Number(f64::from(a.max_db)))
+            }
+            AudioMember::SetAnalyserMaxDecibels => {
+                let val = self.finite(argument(0), "double")? as f32;
+                let NodeKind::Analyser(a) = &mut self.audio.node(id).kind else {
+                    unreachable!();
+                };
+                if val <= a.min_db {
+                    return Err(self.audio_error(
+                        "IndexSizeError",
+                        "maxDecibels must be strictly greater than minDecibels.",
+                    ));
+                }
+                a.max_db = val;
+                let min_db = a.min_db;
+                tap.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_decibel_range(min_db, val);
+                Ok(Value::Undefined)
+            }
+            AudioMember::AnalyserSmoothing => {
+                let NodeKind::Analyser(a) = &self.audio.node(id).kind else {
+                    unreachable!();
+                };
+                Ok(Value::Number(f64::from(a.smoothing)))
+            }
+            AudioMember::SetAnalyserSmoothing => {
+                let val = self.finite(argument(0), "double")? as f32;
+                if !(0.0..=1.0).contains(&val) {
+                    return Err(self.audio_error(
+                        "IndexSizeError",
+                        "smoothingTimeConstant must be within [0, 1].",
+                    ));
+                }
+                let NodeKind::Analyser(a) = &mut self.audio.node(id).kind else {
+                    unreachable!();
+                };
+                a.smoothing = val;
+                tap.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_smoothing_time_constant(val);
+                Ok(Value::Undefined)
+            }
+            AudioMember::AnalyserGetFloatFrequencyData
+            | AudioMember::AnalyserGetFloatTimeDomainData => {
+                let arr = self.float32_argument(argument(0), "AnalyserNode")?;
+                let len = super::typed::element_count(&arr.borrow());
+                let mut out = vec![0.0f32; len];
+                let mut guard = tap.lock().unwrap_or_else(PoisonError::into_inner);
+                if member == AudioMember::AnalyserGetFloatFrequencyData {
+                    guard.get_float_frequency_data(&mut out);
+                } else {
+                    guard.get_float_time_domain_data(&mut out);
+                }
+                drop(guard);
+                let view = arr.borrow();
+                let range = super::typed::byte_range(&view);
+                let mut bytes = view.buffer.borrow_mut();
+                if let Some(window) = bytes.get_mut(range) {
+                    write_floats(window, &out);
+                }
+                Ok(Value::Undefined)
+            }
+            AudioMember::AnalyserGetByteFrequencyData
+            | AudioMember::AnalyserGetByteTimeDomainData => {
+                let Value::TypedArray(arr) = argument(0) else {
+                    return Err(self.type_error(
+                        "Failed to execute method on 'AnalyserNode': parameter 1 is not of type 'Uint8Array'.",
+                    ));
+                };
+                if arr.borrow().kind != ElementKind::Uint8 {
+                    return Err(self.type_error(
+                        "Failed to execute method on 'AnalyserNode': parameter 1 is not of type 'Uint8Array'.",
+                    ));
+                }
+                let view = arr.borrow();
+                let range = super::typed::byte_range(&view);
+                let mut bytes = view.buffer.borrow_mut();
+                if let Some(window) = bytes.get_mut(range) {
+                    let mut guard = tap.lock().unwrap_or_else(PoisonError::into_inner);
+                    if member == AudioMember::AnalyserGetByteFrequencyData {
+                        guard.get_byte_frequency_data(window);
+                    } else {
+                        guard.get_byte_time_domain_data(window);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn resolve_worklet_module_source(&mut self, reference: &str) -> Result<String, String> {
+        let trimmed = reference.trim();
+        if let Some((_, bytes)) = crate::image::decode_data_url(trimmed) {
+            return String::from_utf8(bytes).map_err(|_| "worklet module is not UTF-8".to_string());
+        }
+        if let Some((_, bytes)) = self.object_url(trimmed) {
+            return String::from_utf8(bytes).map_err(|_| "worklet module is not UTF-8".to_string());
+        }
+        let base_url = self
+            .base_url
+            .clone()
+            .unwrap_or_else(|| self.location.borrow().clone());
+        let url = base_url.resolve(trimmed).map_err(|e| e.to_string())?;
+        let resources = self.resources.clone().unwrap_or_default();
+        let provider = self.resource_provider.clone();
+        let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)
+            .map_err(|e| e.message)?
+            .ok_or_else(|| format!("worklet module {} was not found", url.path()))?;
+        if resource.body().len() > MAX_WORKER_SOURCE_BYTES {
+            return Err("worklet module exceeds 1 MiB limit".to_string());
+        }
+        String::from_utf8(resource.body().to_vec())
+            .map_err(|_| "worklet module is not UTF-8".to_string())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_worklet(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::WorkletAddModule => {
+                let url_val = argument(0);
+                if matches!(url_val, Value::Undefined) {
+                    return Ok(Value::Promise(self.rejected_promise_value(self.make_error(
+                        "TypeError",
+                        "Failed to execute 'addModule' on 'Worklet': 1 argument required, but only 0 present.",
+                    ))));
+                }
+                let reference = self.coerce_string(url_val)?;
+                let context_id = match self.audio.get(id) {
+                    Some(AudioObject::Worklet(ctx_id)) => *ctx_id,
+                    _ => unreachable!("checked against interface"),
+                };
+                if self.audio.context(context_id).state == "closed" {
+                    return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
+                        "InvalidStateError",
+                        "Cannot call addModule on a closed AudioContext.",
+                    ))));
+                }
+                let source = match self.resolve_worklet_module_source(&reference) {
+                    Ok(src) => src,
+                    Err(msg) => {
+                        return Ok(Value::Promise(
+                            self.rejected_promise_value(dom_exception("AbortError", &msg)),
+                        ));
+                    }
+                };
+                let rate = self.audio.context(context_id).rate;
+                let tx = {
+                    let ctx = self.audio.context(context_id);
+                    if ctx.worklet_host.is_none() {
+                        match WorkletHost::spawn(rate) {
+                            Ok(host) => ctx.worklet_host = Some(host),
+                            Err(msg) => {
+                                return Ok(Value::Promise(
+                                    self.rejected_promise_value(dom_exception("AbortError", &msg)),
+                                ));
+                            }
+                        }
+                    }
+                    ctx.worklet_host.as_ref().unwrap().tx.clone()
+                };
+                let (reply_tx, reply_rx) = channel();
+                if tx
+                    .send(WorkletCommand::AddModule {
+                        source,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
+                        "AbortError",
+                        "AudioWorklet thread stopped",
+                    ))));
+                }
+                match reply_rx.recv() {
+                    Ok(Ok(registered)) => {
+                        if let Some(host) = self.audio.context(context_id).worklet_host.as_mut() {
+                            for (name, descs) in registered {
+                                host.registered.insert(name, descs);
+                            }
+                        }
+                        Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)))
+                    }
+                    Ok(Err(msg)) => Ok(Value::Promise(
+                        self.rejected_promise_value(dom_exception("AbortError", &msg)),
+                    )),
+                    Err(_) => Ok(Value::Promise(self.rejected_promise_value(dom_exception(
+                        "AbortError",
+                        "AudioWorklet module failed",
+                    )))),
+                }
+            }
+            AudioMember::WorkletParameters => {
+                let NodeKind::Worklet(w) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Object(w.params_map.clone()))
+            }
+            AudioMember::WorkletPort => {
+                let NodeKind::Worklet(w) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Object(w.port.clone()))
+            }
+            AudioMember::WorkletPortPostMessage => {
+                let (context_id, processor_id, closed) = match self.audio.get(id) {
+                    Some(AudioObject::WorkletPort(p)) => (p.context, p.processor_id, p.closed),
+                    _ => unreachable!("checked against interface"),
+                };
+                if closed {
+                    return Ok(Value::Undefined);
+                }
+                let payload = argument(0);
+                let cloned = clone_payload(&payload, MAX_CLONE_BYTES)?;
+                if let Some(AudioObject::Context(ctx)) = self.audio.get(context_id)
+                    && let Some(host) = &ctx.worklet_host
+                {
+                    let _ = host.tx.send(WorkletCommand::PostToProcessor {
+                        id: processor_id,
+                        message: cloned,
+                    });
+                }
+                Ok(Value::Undefined)
+            }
+            AudioMember::WorkletPortStart => Ok(Value::Undefined),
+            AudioMember::WorkletPortClose => {
+                if let Some(AudioObject::WorkletPort(p)) = self.audio.objects.get_mut(&id) {
+                    p.closed = true;
+                }
+                Ok(Value::Undefined)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_param(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::ParamValue => Ok(Value::Number(f64::from(self.audio.param(id).value))),
+            AudioMember::SetParamValue => {
+                let value = self.finite(argument(0), "float")? as f32;
+                let context = {
+                    let param = self.audio.param(id);
+                    param.value = value.clamp(param.min, param.max);
+                    param.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::DefaultValue => Ok(Value::Number(f64::from(self.audio.param(id).default))),
+            AudioMember::MinValue => Ok(Value::Number(f64::from(self.audio.param(id).min))),
+            AudioMember::MaxValue => Ok(Value::Number(f64::from(self.audio.param(id).max))),
+            AudioMember::ParamSetValueAtTime
+            | AudioMember::ParamLinearRampToValueAtTime
+            | AudioMember::ParamExponentialRampToValueAtTime => {
+                let value = self.finite(argument(0), "float")? as f32;
+                let time = self.finite(argument(1), "double")?;
+                if time < 0.0 {
+                    return Err(self.range_error("AudioParam event time must be non-negative."));
+                }
+                if member == AudioMember::ParamExponentialRampToValueAtTime && value == 0.0 {
+                    return Err(self.range_error(
+                        "The float target value provided (0) should not be in the range (-0, 0].",
+                    ));
+                }
+                let context = {
+                    let param = self.audio.param(id);
+                    param.value = value.clamp(param.min, param.max);
+                    param.context
+                };
+                self.refresh_voices(context);
+                Ok(this)
+            }
+            AudioMember::ParamSetTargetAtTime => {
+                let target = self.finite(argument(0), "float")? as f32;
+                let start = self.finite(argument(1), "double")?;
+                let constant = self.finite(argument(2), "float")?;
+                if start < 0.0 || constant < 0.0 {
+                    return Err(
+                        self.range_error("AudioParam setTargetAtTime times must be non-negative.")
+                    );
+                }
+                let context = {
+                    let param = self.audio.param(id);
+                    param.value = target.clamp(param.min, param.max);
+                    param.context
+                };
+                self.refresh_voices(context);
+                Ok(this)
+            }
+            AudioMember::ParamCancelScheduledValues => {
+                let time = self.finite(argument(0), "double")?;
+                if time < 0.0 {
+                    return Err(
+                        self.range_error("cancelScheduledValues time must be non-negative.")
+                    );
+                }
+                Ok(this)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_param_map(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let entries = match self.audio.get(id) {
+            Some(AudioObject::ParamMap(map)) => map.entries.clone(),
+            _ => unreachable!("checked against interface"),
+        };
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::ParamMapSize => Ok(Value::Number(entries.len() as f64)),
+            AudioMember::ParamMapGet => {
+                let key = self.coerce_string(argument(0))?;
+                Ok(entries
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(Value::Undefined, |(_, p)| Value::Object(p.clone())))
+            }
+            AudioMember::ParamMapHas => {
+                let key = self.coerce_string(argument(0))?;
+                Ok(Value::Bool(entries.iter().any(|(k, _)| *k == key)))
+            }
+            AudioMember::ParamMapKeys => Ok(Self::new_array(
+                entries
+                    .into_iter()
+                    .map(|(k, _)| Value::String(k.into()))
+                    .collect(),
+            )),
+            AudioMember::ParamMapValues => Ok(Self::new_array(
+                entries.into_iter().map(|(_, p)| Value::Object(p)).collect(),
+            )),
+            AudioMember::ParamMapEntries => Ok(Self::new_array(
+                entries
+                    .into_iter()
+                    .map(|(k, p)| Self::new_array(vec![Value::String(k.into()), Value::Object(p)]))
+                    .collect(),
+            )),
+            AudioMember::ParamMapForEach => {
+                let callback = argument(0);
+                let this_arg = argument(1);
+                if !is_callable(&callback) {
+                    return Err(
+                        self.type_error("AudioParamMap.forEach requires a callback function")
+                    );
+                }
+                for (k, p) in entries {
+                    self.call_function(
+                        callback.clone(),
+                        this_arg.clone(),
+                        vec![Value::Object(p), Value::String(k.into()), this.clone()],
+                    )?;
+                }
+                Ok(Value::Undefined)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn call_audio(
         &mut self,
         member: AudioMember,
@@ -1321,13 +3570,30 @@ impl ScriptRuntime {
             AudioMember::Destination => {
                 Ok(Value::Object(self.audio.context(id).destination.clone()))
             }
-            AudioMember::CreateGain | AudioMember::CreateBufferSource => {
+            AudioMember::AudioWorklet => Ok(Value::Object(self.audio.context(id).worklet.clone())),
+            AudioMember::CreateGain
+            | AudioMember::CreateBufferSource
+            | AudioMember::CreateBiquadFilter
+            | AudioMember::CreateDynamicsCompressor
+            | AudioMember::CreateStereoPanner
+            | AudioMember::CreateAnalyser => {
                 let class = match member {
                     AudioMember::CreateGain => AudioClass::Gain,
+                    AudioMember::CreateBiquadFilter => AudioClass::BiquadFilter,
+                    AudioMember::CreateDynamicsCompressor => AudioClass::DynamicsCompressor,
+                    AudioMember::CreateStereoPanner => AudioClass::StereoPanner,
+                    AudioMember::CreateAnalyser => AudioClass::Analyser,
                     _ => AudioClass::BufferSource,
                 };
                 let prototype = self.intrinsics.audio.prototype(class);
                 Ok(Value::Object(self.new_node(id, class, prototype)))
+            }
+            AudioMember::CreateDelay => {
+                let max_delay = self.optional_finite(argument(0), 1.0)?;
+                let prototype = self.intrinsics.audio.prototype(AudioClass::Delay);
+                Ok(Value::Object(
+                    self.new_delay_node(id, prototype, max_delay)?,
+                ))
             }
             AudioMember::CreateBuffer => {
                 let channels = to_u32(self.coerce_number(argument(0))?);
@@ -1363,6 +3629,63 @@ impl ScriptRuntime {
                 NodeKind::Gain(param) => Ok(Value::Object(param.clone())),
                 _ => unreachable!("checked against the member's interface"),
             },
+            AudioMember::BiquadType
+            | AudioMember::SetBiquadType
+            | AudioMember::BiquadFrequency
+            | AudioMember::BiquadDetune
+            | AudioMember::BiquadQ
+            | AudioMember::BiquadGain
+            | AudioMember::BiquadGetFrequencyResponse
+            | AudioMember::CompressorThreshold
+            | AudioMember::CompressorKnee
+            | AudioMember::CompressorRatio
+            | AudioMember::CompressorAttack
+            | AudioMember::CompressorRelease
+            | AudioMember::CompressorReduction
+            | AudioMember::DelayTime
+            | AudioMember::PannerPan => self.call_audio_dsp(id, member, &arguments),
+            AudioMember::AnalyserFftSize
+            | AudioMember::SetAnalyserFftSize
+            | AudioMember::AnalyserFrequencyBinCount
+            | AudioMember::AnalyserMinDecibels
+            | AudioMember::SetAnalyserMinDecibels
+            | AudioMember::AnalyserMaxDecibels
+            | AudioMember::SetAnalyserMaxDecibels
+            | AudioMember::AnalyserSmoothing
+            | AudioMember::SetAnalyserSmoothing
+            | AudioMember::AnalyserGetFloatFrequencyData
+            | AudioMember::AnalyserGetByteFrequencyData
+            | AudioMember::AnalyserGetFloatTimeDomainData
+            | AudioMember::AnalyserGetByteTimeDomainData => {
+                self.call_audio_analyser(id, member, &arguments)
+            }
+            AudioMember::WorkletAddModule
+            | AudioMember::WorkletParameters
+            | AudioMember::WorkletPort
+            | AudioMember::WorkletPortPostMessage
+            | AudioMember::WorkletPortStart
+            | AudioMember::WorkletPortClose => self.call_audio_worklet(id, member, &arguments),
+            AudioMember::ParamValue
+            | AudioMember::SetParamValue
+            | AudioMember::DefaultValue
+            | AudioMember::MinValue
+            | AudioMember::MaxValue
+            | AudioMember::ParamSetValueAtTime
+            | AudioMember::ParamLinearRampToValueAtTime
+            | AudioMember::ParamExponentialRampToValueAtTime
+            | AudioMember::ParamSetTargetAtTime
+            | AudioMember::ParamCancelScheduledValues => {
+                self.call_audio_param(id, member, this, &arguments)
+            }
+            AudioMember::ParamMapSize
+            | AudioMember::ParamMapGet
+            | AudioMember::ParamMapHas
+            | AudioMember::ParamMapKeys
+            | AudioMember::ParamMapValues
+            | AudioMember::ParamMapEntries
+            | AudioMember::ParamMapForEach => {
+                self.call_audio_param_map(id, member, this, &arguments)
+            }
             AudioMember::PlaybackRate => Ok(Value::Object(self.audio.source(id).rate.clone())),
             AudioMember::Start => {
                 let when = self.optional_finite(argument(0), 0.0)?;
@@ -1465,18 +3788,6 @@ impl ScriptRuntime {
                 self.refresh_voices(context);
                 Ok(Value::Undefined)
             }
-            AudioMember::ParamValue => number(f64::from(self.audio.param(id).value)),
-            AudioMember::SetParamValue => {
-                let value = self.finite(argument(0), "float")? as f32;
-                let param = self.audio.param(id);
-                param.value = value;
-                let context = param.context;
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::DefaultValue => number(f64::from(self.audio.param(id).default)),
-            AudioMember::MinValue => number(f64::from(f32::MIN)),
-            AudioMember::MaxValue => number(f64::from(f32::MAX)),
             AudioMember::BufferRate => number(f64::from(self.audio.buffer(id).rate)),
             AudioMember::Length => number(self.audio.buffer(id).length as f64),
             AudioMember::Duration => {
@@ -1496,8 +3807,9 @@ impl ScriptRuntime {
                 buffer.sync(channel);
                 let samples = buffer.channels[channel].clone();
                 let target = target.borrow();
+                let range = super::typed::byte_range(&target);
                 let mut bytes = target.buffer.borrow_mut();
-                if let Some(window) = bytes.get_mut(super::typed::byte_range(&target)) {
+                if let Some(window) = bytes.get_mut(range) {
                     write_floats(window, &samples[start..]);
                 }
                 Ok(Value::Undefined)
@@ -1523,8 +3835,9 @@ impl ScriptRuntime {
                 }
                 if let Some(view) = &buffer.views[channel] {
                     let view = view.borrow();
+                    let range = super::typed::byte_range(&view);
                     let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.get_mut(super::typed::byte_range(&view)) {
+                    if let Some(window) = bytes.get_mut(range) {
                         write_floats(window, &data);
                     }
                 }
@@ -1670,5 +3983,69 @@ mod tests {
             0,
             "channel views go once script lets go"
         );
+    }
+
+    #[test]
+    fn worklet_host_drop_exits_promptly_when_queue_is_full_or_idle() {
+        // full queue with an extra live tx clone must not deadlock join
+        let host = WorkletHost::spawn(48_000).expect("spawn full-queue host");
+        let held_tx = host.tx.clone();
+        let (busy_tx, _busy_rx) = channel();
+        let _ = host.tx.try_send(WorkletCommand::AddModule {
+            source: "let s = 0; for (let i = 0; i < 200000; i++) s += i;".to_string(),
+            reply: busy_tx,
+        });
+        let mut hit_full = false;
+        for id in 0..1024u64 {
+            match host.tx.try_send(WorkletCommand::PostToProcessor {
+                id,
+                message: CloneValue::Undefined,
+            }) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    hit_full = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    panic!("worklet thread disconnected unexpectedly");
+                }
+            }
+        }
+        assert!(hit_full, "expected bounded worklet channel to fill");
+        let (done_tx, done_rx) = channel();
+        let dropper = std::thread::spawn(move || {
+            drop(host);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("full-queue WorkletHost::drop must not deadlock");
+        dropper.join().expect("dropper thread");
+        drop(held_tx);
+
+        // idle worker parked in recv with an extra live tx clone must also exit promptly
+        let idle = WorkletHost::spawn(48_000).expect("spawn idle host");
+        let idle_tx = idle.tx.clone();
+        let (ack_tx, ack_rx) = channel();
+        idle.tx
+            .send(WorkletCommand::AddModule {
+                source: String::new(),
+                reply: ack_tx,
+            })
+            .expect("send addModule");
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("addModule reply")
+            .expect("empty module succeeds");
+        let (done_tx, done_rx) = channel();
+        let dropper = std::thread::spawn(move || {
+            drop(idle);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("idle WorkletHost::drop must not deadlock");
+        dropper.join().expect("idle dropper thread");
+        drop(idle_tx);
     }
 }

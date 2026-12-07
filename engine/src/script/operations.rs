@@ -1413,6 +1413,7 @@ impl ScriptRuntime {
             Next(Option<ObjectHandle>),
         }
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let mask = super::object::key_bloom_mask(key);
         let mut current = object;
         loop {
             let found = {
@@ -1420,7 +1421,7 @@ impl ScriptRuntime {
                 if let Some(borrowed) = unsafe { heap.object_ref(&current) }
                     && (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0
                 {
-                    match borrowed.slot_ref(key) {
+                    match borrowed.slot_ref_with_mask(key, mask) {
                         Some(Slot::Data(value)) => Found::Data(value.resolve()),
                         Some(Slot::Accessor(accessors)) => Found::Getter(accessors.get.clone()),
                         None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
@@ -1428,7 +1429,7 @@ impl ScriptRuntime {
                 } else {
                     let borrowed = current.borrow();
                     if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0 {
-                        match borrowed.slot_ref(key) {
+                        match borrowed.slot_ref_with_mask(key, mask) {
                             Some(Slot::Data(value)) => Found::Data(value.resolve()),
                             Some(Slot::Accessor(accessors)) => Found::Getter(accessors.get.clone()),
                             None => Found::Next(borrowed.prototype_or(&self.intrinsics)),

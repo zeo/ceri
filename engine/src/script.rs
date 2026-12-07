@@ -751,6 +751,11 @@ enum CloneValue {
         code: Option<String>,
         class_name: String,
     },
+    ImageBitmap {
+        width: u32,
+        height: u32,
+        pixels: Vec<[u8; 4]>,
+    },
     Ref(usize),
     Graph {
         nodes: Vec<CloneValue>,
@@ -873,8 +878,6 @@ enum Builtin {
     ElementAnimate(ElementHandle),
     ElementGetAnimations(ElementHandle),
     DocumentGetAnimations,
-    // an ImageBitmap's close, which carries its pixels until it is called
-    ImageBitmapClose(canvas::ImageBitmapHandle),
     SetTimeout,
     ClearTimeout,
     SetInterval,
@@ -993,6 +996,8 @@ enum Builtin {
     AbortSignalHasInstance,
     // aborts the second signal with the first one's reason
     AbortSignalFollow(Box<(AbortSignalHandle, AbortSignalHandle)>),
+    // detaches a registered listener when its option guard signal aborts first
+    AbortSignalUnregister(Box<(AbortSignalHandle, Value)>),
     // aborts the signal with the reason it is called with
     AbortSignalAbortWith(AbortSignalHandle),
     WorkerPostMessage(WorkerHandle),
@@ -1272,6 +1277,7 @@ pub struct ScriptRuntime {
     canvas_contexts: HashMap<NodeId, CanvasContextHandle>,
     // each canvas's WebGL context, with the object script holds
     webgl_contexts: HashMap<NodeId, webgl::WebGlHandle>,
+    webgpu_contexts: HashMap<NodeId, webgpu::WebGpuHandle>,
     // the OffscreenCanvas objects standing in front of canvas elements no document holds
     offscreen_canvases: HashMap<NodeId, object::ObjectWeak>,
     logs: Vec<String>,
@@ -2547,6 +2553,7 @@ impl ScriptRuntime {
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
             webgl_contexts: HashMap::default(),
+            webgpu_contexts: HashMap::default(),
             offscreen_canvases: HashMap::default(),
             logs: Vec::new(),
             clock: 0,
@@ -2940,6 +2947,7 @@ impl ScriptRuntime {
         self.scroll_offsets.retain(|node, _| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
         self.forget_webgl(&gone);
+        self.forget_webgpu(&gone);
         self.image_loads.retain(|node, _| !gone(*node));
         self.forget_media(gone);
         self.dialogs.retain(|node, _| !gone(*node));
@@ -3064,14 +3072,16 @@ impl ScriptRuntime {
         node: NodeId,
         reference: Option<NodeId>,
     ) -> Result<Vec<NodeId>, ScriptError> {
-        let checked = self
-            .document
-            .borrow()
-            .validate_insertion(parent, node, reference);
+        let (checked, old_parent) = {
+            let doc = self.document.borrow();
+            (
+                doc.validate_insertion(parent, node, reference),
+                doc.parent(node),
+            )
+        };
         if let Err(error) = checked {
             return Err(self.dom_error(error));
         }
-        let old_parent = self.document.borrow().parent(node);
         let inserted = self
             .document
             .borrow_mut()
@@ -3083,19 +3093,39 @@ impl ScriptRuntime {
         match old_parent {
             Some(old_parent) => self.refresh_select_state_after_move(old_parent, node),
             None => {
-                // scan once for select or script elements before taking any slow refresh path
+                // scan inserted nodes without allocating a full subtree vec on leaf inserts
                 let (has_select, parent_in_select, has_script) = {
                     let document = self.document.borrow();
+                    let connected = document.is_connected(parent);
                     let mut found_select = false;
                     let mut found_script = false;
+                    let mut stack = Vec::new();
                     for &child in &inserted {
-                        let connected = document.is_connected(child);
-                        for candidate in document.subtree(child) {
-                            if let Some(element) = document.element(candidate) {
-                                if element.name == "select" {
-                                    found_select = true;
-                                } else if connected && element.name == "script" {
-                                    found_script = true;
+                        if let Some(element) = document.element(child) {
+                            if element.name == "select" {
+                                found_select = true;
+                            } else if connected && element.name == "script" {
+                                found_script = true;
+                            }
+                            let kids = document.children(child);
+                            if !kids.is_empty() && (!found_select || (connected && !found_script)) {
+                                stack.extend_from_slice(kids);
+                                while let Some(candidate) = stack.pop() {
+                                    if let Some(el) = document.element(candidate) {
+                                        if el.name == "select" {
+                                            found_select = true;
+                                        } else if connected && el.name == "script" {
+                                            found_script = true;
+                                        }
+                                        if found_select && (!connected || found_script) {
+                                            stack.clear();
+                                            break;
+                                        }
+                                        let sub = document.children(candidate);
+                                        if !sub.is_empty() {
+                                            stack.extend_from_slice(sub);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -9367,7 +9397,6 @@ impl ScriptRuntime {
             | Builtin::ElementAnimate(_)
             | Builtin::ElementGetAnimations(_)
             | Builtin::DocumentGetAnimations
-            | Builtin::ImageBitmapClose(_)
             | Builtin::Btoa
             | Builtin::Atob
             | Builtin::StructuredClone
@@ -9425,6 +9454,7 @@ impl ScriptRuntime {
             | Builtin::CanvasPatternSetTransform(_)
             | Builtin::AbortSignalAbortWith(_)
             | Builtin::AbortSignalFollow(_)
+            | Builtin::AbortSignalUnregister(_)
             | Builtin::AbortSignalAbort
             | Builtin::AbortSignalTimeout
             | Builtin::AbortSignalAny
@@ -10163,7 +10193,7 @@ impl ScriptRuntime {
                     .map(Value::string_value)
                     .unwrap_or_default();
                 match kind.as_str() {
-                    "2d" if !self.has_webgl_context(node) => {
+                    "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
                         Ok(Value::CanvasContext(self.canvas_context(node)))
                     }
                     "webgl" | "experimental-webgl" | "webgl2" => {
@@ -10175,6 +10205,7 @@ impl ScriptRuntime {
                             &options,
                         )
                     }
+                    "webgpu" => self.webgpu_get_context(Value::Element(handle.clone()), node),
                     _ => Ok(Value::Null),
                 }
             }
@@ -10642,10 +10673,6 @@ impl ScriptRuntime {
             Builtin::ElementAnimate(handle) => self.animate_element(handle.id, &arguments),
             Builtin::ElementGetAnimations(handle) => Ok(self.animations_of(Some(handle.id))),
             Builtin::DocumentGetAnimations => Ok(self.animations_of(None)),
-            Builtin::ImageBitmapClose(held) => {
-                held.borrow_mut().take();
-                Ok(Value::Undefined)
-            }
             // a string of bytes, one to a character, to base64 and back
             Builtin::Btoa => {
                 let text =
@@ -11470,7 +11497,10 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match builtin {
             Builtin::AbortControllerAbort(controller) => {
-                let reason = arguments.first().cloned().unwrap_or_else(abort_error_value);
+                let reason = match arguments.first() {
+                    None | Some(Value::Undefined) => abort_error_value(),
+                    Some(v) => v.clone(),
+                };
                 let signal = controller.borrow().signal.clone();
                 self.abort_signal(signal, reason)?;
                 Ok(Value::Undefined)
@@ -11505,19 +11535,40 @@ impl ScriptRuntime {
                 self.abort_signal(signal, reason.unwrap_or_else(abort_error_value))?;
                 Ok(Value::Undefined)
             }
+            Builtin::AbortSignalUnregister(pair) => {
+                let (target, callback) = *pair;
+                target
+                    .borrow_mut()
+                    .listeners
+                    .retain(|listener| !values_equal(listener, &callback));
+                Ok(Value::Undefined)
+            }
             Builtin::AbortSignalAbort => {
                 let signal = new_abort_signal();
-                let reason = arguments.first().cloned().unwrap_or_else(abort_error_value);
+                let reason = match arguments.first() {
+                    None | Some(Value::Undefined) => abort_error_value(),
+                    Some(v) => v.clone(),
+                };
                 self.abort_signal(signal.clone(), reason)?;
                 Ok(Value::AbortSignal(signal))
             }
             Builtin::AbortSignalTimeout => {
-                let delay = arguments.first().map_or(Ok(0.0), Value::number)?;
+                let Some(arg) = arguments.first().cloned() else {
+                    return Err(self.type_error(
+                        "Failed to execute 'timeout' on 'AbortSignal': 1 argument required, but only 0 present.",
+                    ));
+                };
+                let delay = self.coerce_number(arg)?;
+                if !delay.is_finite() || delay < 0.0 || delay > 9_007_199_254_740_991.0 {
+                    return Err(self.type_error(
+                        "Failed to execute 'timeout' on 'AbortSignal': Value is outside the 'unsigned long long' value range.",
+                    ));
+                }
                 let signal = new_abort_signal();
                 self.schedule_task(
                     vec![
                         Value::builtin(Builtin::AbortSignalAbortWith(signal.clone())),
-                        Value::Number(delay),
+                        Value::Number(delay.trunc()),
                         dom_exception("TimeoutError", "signal timed out"),
                     ],
                     TaskKind::Timeout,
@@ -11525,22 +11576,34 @@ impl ScriptRuntime {
                 Ok(Value::AbortSignal(signal))
             }
             Builtin::AbortSignalAny => {
-                let sources = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let signal = new_abort_signal();
-                for source in self.iterate_to_vec(sources)? {
-                    let Value::AbortSignal(source) = source else {
+                let Some(sources) = arguments.first().cloned() else {
+                    return Err(self.type_error(
+                        "Failed to execute 'any' on 'AbortSignal': 1 argument required, but only 0 present.",
+                    ));
+                };
+                let items = self.iterate_to_vec(sources)?;
+                let mut valid: Vec<AbortSignalHandle> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::AbortSignal(source) = item else {
                         return Err(self.type_error(
                             "Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.",
                         ));
                     };
-                    if source.borrow().aborted {
-                        let reason = source.borrow().reason.clone();
-                        self.abort_signal(
-                            signal.clone(),
-                            reason.unwrap_or_else(abort_error_value),
-                        )?;
-                        break;
+                    if !valid.iter().any(|seen| Rc::ptr_eq(seen, &source)) {
+                        valid.push(source);
                     }
+                }
+                let signal = new_abort_signal();
+                if let Some(aborted) = valid.iter().find(|s| s.borrow().aborted) {
+                    let reason = aborted
+                        .borrow()
+                        .reason
+                        .clone()
+                        .unwrap_or_else(abort_error_value);
+                    self.abort_signal(signal.clone(), reason)?;
+                    return Ok(Value::AbortSignal(signal));
+                }
+                for source in valid {
                     let follow =
                         Builtin::AbortSignalFollow(Box::new((source.clone(), signal.clone())));
                     source.borrow_mut().listeners.push(Value::builtin(follow));
@@ -11565,17 +11628,41 @@ impl ScriptRuntime {
                     .first()
                     .map(Value::string_value)
                     .unwrap_or_default();
-                if event != "abort" {
-                    return Err(runtime_error(
-                        "AbortSignal only supports abort event listeners",
-                    ));
-                }
                 let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                if !is_callable(&callback) {
-                    return Err(runtime_error("AbortSignal listener must be a function"));
+                if matches!(callback, Value::Null | Value::Undefined) {
+                    return Ok(Value::Undefined);
                 }
-                if !signal.borrow().aborted {
-                    signal.borrow_mut().listeners.push(callback);
+                if !is_callable(&callback) {
+                    return Err(self.type_error("AbortSignal listener must be a function"));
+                }
+                let guard = if let Some(opts) = arguments.get(2)
+                    && !operations::is_primitive(opts)
+                {
+                    match self.get_property(opts, "signal")? {
+                        Value::Undefined => None,
+                        Value::AbortSignal(s) => Some(s),
+                        _ => {
+                            return Err(self.type_error(
+                                "Failed to execute 'addEventListener' on 'AbortSignal': member signal is not of type 'AbortSignal'.",
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if event != "abort"
+                    || signal.borrow().aborted
+                    || guard.as_ref().is_some_and(|g| g.borrow().aborted)
+                {
+                    return Ok(Value::Undefined);
+                }
+                signal.borrow_mut().listeners.push(callback.clone());
+                if let Some(guard) = guard {
+                    // detach this listener if the option's guard signal fires first
+                    let cleanup = Value::builtin(Builtin::AbortSignalUnregister(Box::new((
+                        signal, callback,
+                    ))));
+                    guard.borrow_mut().listeners.push(cleanup);
                 }
                 Ok(Value::Undefined)
             }
@@ -14139,23 +14226,35 @@ fn data_clone_error(message: impl Into<String>) -> ScriptError {
     runtime_error(format!("DataCloneError: {}", message.into()))
 }
 
-// a transfer hands a buffer's bytes to the copy, which leaves the original detached
-fn detach_buffers(buffers: Vec<BytesHandle>) {
-    for buffer in buffers {
-        let mut buffer = buffer.borrow_mut();
-        buffer.bytes = Vec::new();
-        buffer.detached = true;
+enum TransferItem {
+    Buffer(BytesHandle),
+    ImageBitmap(canvas::ImageBitmapHandle),
+}
+
+// a transfer hands a buffer's bytes or bitmap's pixels to the copy, leaving the original detached
+fn detach_buffers(items: Vec<TransferItem>) {
+    for item in items {
+        match item {
+            TransferItem::Buffer(buffer) => {
+                let mut buffer = buffer.borrow_mut();
+                buffer.bytes = Vec::new();
+                buffer.detached = true;
+            }
+            TransferItem::ImageBitmap(bitmap) => {
+                bitmap.borrow_mut().take();
+            }
+        }
     }
 }
 
 impl ScriptRuntime {
-    // the ArrayBuffers a postMessage transfer list or a { transfer } options bag hands over;
+    // arraybuffers and imagebitmaps a postMessage transfer list or { transfer } bag hands over
     // structuredClone takes only the options bag
     fn transfer_buffers(
         &mut self,
         argument: Option<&Value>,
         options_only: bool,
-    ) -> Result<Vec<BytesHandle>, ScriptError> {
+    ) -> Result<Vec<TransferItem>, ScriptError> {
         let argument = argument.map(Value::resolve).unwrap_or(Value::Undefined);
         let list = match &argument {
             Value::Undefined | Value::Null => return Ok(Vec::new()),
@@ -14168,36 +14267,66 @@ impl ScriptRuntime {
                 transfer => transfer,
             },
         };
-        let mut buffers: Vec<BytesHandle> = Vec::new();
+        let mut items: Vec<TransferItem> = Vec::new();
         for (index, item) in self.iterate_to_vec(list)?.into_iter().enumerate() {
-            let Value::Bytes(buffer) = item.resolve() else {
-                return Err(data_clone_error(format!(
-                    "Value at index {index} does not have a transferable type"
-                )));
-            };
-            if buffer.borrow().detached {
-                return Err(data_clone_error(format!(
-                    "ArrayBuffer at index {index} is already detached"
-                )));
+            match item.resolve() {
+                Value::Bytes(buffer) => {
+                    if buffer.borrow().detached {
+                        return Err(data_clone_error(format!(
+                            "ArrayBuffer at index {index} is already detached"
+                        )));
+                    }
+                    if self.is_shared_buffer(&buffer) {
+                        return Err(data_clone_error(format!(
+                            "SharedArrayBuffer at index {index} cannot be transferred"
+                        )));
+                    }
+                    if self.is_immutable_buffer(&buffer) {
+                        return Err(data_clone_error(format!(
+                            "ArrayBuffer at index {index} is immutable and cannot be transferred"
+                        )));
+                    }
+                    if items.iter().any(
+                        |seen| matches!(seen, TransferItem::Buffer(b) if Rc::ptr_eq(b, &buffer)),
+                    ) {
+                        return Err(data_clone_error(format!(
+                            "ArrayBuffer at index {index} is a duplicate of an earlier ArrayBuffer"
+                        )));
+                    }
+                    items.push(TransferItem::Buffer(buffer));
+                }
+                Value::Object(obj) => {
+                    let held = match &obj.borrow().class {
+                        ObjectClass::ImageBitmap(h) => Some(h.clone()),
+                        _ => None,
+                    };
+                    let Some(bitmap) = held else {
+                        return Err(data_clone_error(format!(
+                            "Value at index {index} does not have a transferable type"
+                        )));
+                    };
+                    if bitmap.borrow().is_none() {
+                        return Err(data_clone_error(format!(
+                            "ImageBitmap at index {index} is already detached"
+                        )));
+                    }
+                    if items.iter().any(|seen| {
+                        matches!(seen, TransferItem::ImageBitmap(b) if Rc::ptr_eq(b, &bitmap))
+                    }) {
+                        return Err(data_clone_error(format!(
+                            "ImageBitmap at index {index} is a duplicate of an earlier ImageBitmap"
+                        )));
+                    }
+                    items.push(TransferItem::ImageBitmap(bitmap));
+                }
+                _ => {
+                    return Err(data_clone_error(format!(
+                        "Value at index {index} does not have a transferable type"
+                    )));
+                }
             }
-            if self.is_shared_buffer(&buffer) {
-                return Err(data_clone_error(format!(
-                    "SharedArrayBuffer at index {index} cannot be transferred"
-                )));
-            }
-            if self.is_immutable_buffer(&buffer) {
-                return Err(data_clone_error(format!(
-                    "ArrayBuffer at index {index} is immutable and cannot be transferred"
-                )));
-            }
-            if buffers.iter().any(|seen| Rc::ptr_eq(seen, &buffer)) {
-                return Err(data_clone_error(format!(
-                    "ArrayBuffer at index {index} is a duplicate of an earlier ArrayBuffer"
-                )));
-            }
-            buffers.push(buffer);
         }
-        Ok(buffers)
+        Ok(items)
     }
 }
 
@@ -14329,6 +14458,25 @@ fn clone_object_class(
         }
         ObjectClass::BigInt(n) => {
             CloneValue::BoxedBigInt(clone_text(&n.to_string_radix(10), context, "BigInt")?)
+        }
+        ObjectClass::ImageBitmap(held) => {
+            let borrowed = held.borrow();
+            let Some(bitmap) = borrowed.as_ref() else {
+                return Err(data_clone_error(
+                    "An ImageBitmap is detached and could not be cloned",
+                ));
+            };
+            let byte_len = bitmap
+                .pixels
+                .len()
+                .checked_mul(4)
+                .ok_or_else(|| data_clone_error("ImageBitmap is too large"))?;
+            context.account_bytes(byte_len)?;
+            CloneValue::ImageBitmap {
+                width: bitmap.width,
+                height: bitmap.height,
+                pixels: bitmap.pixels.clone(),
+            }
         }
         ObjectClass::Error => {
             let read = |key: &str| {
@@ -14587,6 +14735,17 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
             code: code.clone(),
             class_name: class_name.clone(),
         })),
+        CloneValue::ImageBitmap {
+            width,
+            height,
+            pixels,
+        } => Value::Object(new_object(JsObject::with_class(ObjectClass::ImageBitmap(
+            Rc::new(RefCell::new(Some(canvas::Bitmap::from_raw(
+                *width,
+                *height,
+                pixels.clone(),
+            )))),
+        )))),
         CloneValue::TypedArray(kind, bytes) => {
             let end = bytes.len();
             typed::new_typed(*kind, Rc::new(RefCell::new(bytes.clone().into())), 0, end)
@@ -14810,6 +14969,15 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
             code,
             class_name,
         })),
+        CloneValue::ImageBitmap {
+            width,
+            height,
+            pixels,
+        } => Value::Object(new_object(JsObject::with_class(ObjectClass::ImageBitmap(
+            Rc::new(RefCell::new(Some(canvas::Bitmap::from_raw(
+                width, height, pixels,
+            )))),
+        )))),
         _ => Value::Undefined,
     })
 }
@@ -15272,6 +15440,20 @@ fn write_clone_value(
             }
             write_clone_value(writer, root, depth + 1)?;
         }
+        CloneValue::ImageBitmap {
+            width,
+            height,
+            pixels,
+        } => {
+            writer.write_u8(27);
+            writer.write_u32(*width);
+            writer.write_u32(*height);
+            let mut raw = Vec::with_capacity(pixels.len() * 4);
+            for px in pixels {
+                raw.extend_from_slice(px);
+            }
+            writer.write_bytes(&raw, MAX_CLONE_BYTES, "structured clone ImageBitmap")?;
+        }
     }
     Ok(())
 }
@@ -15502,6 +15684,25 @@ fn read_clone_value(
             }
             let root = Box::new(read_clone_value(reader, context, depth + 1)?);
             Ok(CloneValue::Graph { nodes, root })
+        }
+        27 => {
+            let width = reader.read_u32()?;
+            let height = reader.read_u32()?;
+            let raw = read_clone_bytes(reader, context, "structured clone ImageBitmap")?;
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4));
+            if expected != Some(raw.len()) {
+                return Err(storage_invalid(
+                    "structured clone ImageBitmap size mismatch",
+                ));
+            }
+            let pixels = raw.as_chunks::<4>().0.to_vec();
+            Ok(CloneValue::ImageBitmap {
+                width,
+                height,
+                pixels,
+            })
         }
         _ => Err(storage_invalid("structured clone type tag is invalid")),
     }
@@ -18935,6 +19136,7 @@ impl ScriptRuntime {
             viewport: _,
             canvas_contexts: _,
             webgl_contexts: _,
+            webgpu_contexts: _,
             offscreen_canvases: _,
             logs: _,
             clock: _,
@@ -19176,6 +19378,10 @@ impl ScriptRuntime {
             if tracer.visit_rc(gl) {
                 gl.borrow().trace(tracer);
             }
+        }
+        for (object, gpu_ctx) in self.webgpu_contexts.values() {
+            tracer.mark_object(object.clone());
+            gpu_ctx.trace(tracer);
         }
         self.wasm_state.trace(tracer);
     }

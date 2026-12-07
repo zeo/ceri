@@ -781,9 +781,16 @@ impl Heap {
 
     #[inline(always)]
     pub(super) fn free_scope_fast(&self, scope: ScopeRef) {
+        let _ = self.free_scope_and_parent_raw(scope);
+    }
+
+    // frees a non-escaped scope in one slab lookup and returns its parent's raw handle bits (or 0)
+    #[inline(always)]
+    pub(super) fn free_scope_and_parent_raw(&self, scope: ScopeRef) -> u64 {
         let (heap_id, epoch, index) = unpack_handle(scope.0);
         if heap_id == self.id {
             if let Some(mut freed) = self.scopes.take_free_slot(index, epoch) {
+                let parent_raw = freed.parent.as_ref().map_or(0, ScopeRef::raw_bits);
                 let slots = std::mem::take(&mut freed.slots);
                 self.recycle_scope_slots(slots);
                 if freed.extra.is_none() {
@@ -801,9 +808,13 @@ impl Heap {
                 if count > 0 {
                     self.allocs_since_gc.set(count - 1);
                 }
+                parent_raw
+            } else {
+                0
             }
         } else {
             free_scope(scope);
+            0
         }
     }
 }
@@ -1733,7 +1744,6 @@ impl Tracer {
             | Builtin::CreateImageBitmap
             | Builtin::WindowPostMessage
             | Builtin::DocumentGetAnimations
-            | Builtin::ImageBitmapClose(_)
             | Builtin::SetTimeout
             | Builtin::ClearTimeout
             | Builtin::SetInterval
@@ -1866,6 +1876,10 @@ impl Tracer {
             Builtin::AbortSignalFollow(pair) => {
                 self.trace_abort_signal(&pair.0);
                 self.trace_abort_signal(&pair.1);
+            }
+            Builtin::AbortSignalUnregister(pair) => {
+                self.trace_abort_signal(&pair.0);
+                self.trace_value(&pair.1);
             }
             Builtin::WorkerPostMessage(w)
             | Builtin::WorkerTerminate(w)
@@ -2038,7 +2052,8 @@ impl Tracer {
             | ObjectClass::Matrix(_)
             | ObjectClass::Sheet(_)
             | ObjectClass::Segmenter(_)
-            | ObjectClass::TypedArray(_) => {}
+            | ObjectClass::TypedArray(_)
+            | ObjectClass::ImageBitmap(_) => {}
             ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),
             ObjectClass::ArrayProto(array) => self.mark_array(array.clone()),
             ObjectClass::TypedArrayProto(array) => {

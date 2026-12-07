@@ -2780,7 +2780,7 @@ impl ScriptRuntime {
         };
         let fast_comparator = Self::simple_closure(comparator);
         let mut order: Vec<usize> = (0..defined.len()).collect();
-        let mut scratch = order.clone();
+        let mut scratch = vec![0usize; defined.len() / 2 + 1];
         #[cfg(all(
             target_arch = "x86_64",
             any(target_os = "windows", target_os = "linux")
@@ -2793,7 +2793,11 @@ impl ScriptRuntime {
                 comparator.clone(),
                 Value::Undefined,
                 defined.len(),
-                |session| merge_sort_jit(session, &mut order, &mut scratch, &defined),
+                |session| {
+                    timsort_order(&mut order, &mut scratch, |left, right| {
+                        compare_elements_jit(session, left, right, &defined)
+                    })
+                },
             ) {
             outcome?;
             true
@@ -2806,14 +2810,16 @@ impl ScriptRuntime {
         )))]
         let sorted_via_jit = false;
         if !sorted_via_jit {
-            self.merge_sort(
-                &mut order,
-                &mut scratch,
-                &defined,
-                keys.as_deref(),
-                comparator,
-                fast_comparator.as_ref(),
-            )?;
+            timsort_order(&mut order, &mut scratch, |left, right| {
+                self.compare_elements(
+                    left,
+                    right,
+                    &defined,
+                    keys.as_deref(),
+                    comparator,
+                    fast_comparator.as_ref(),
+                )
+            })?;
         }
         let mut sorted: Vec<Value> = order
             .into_iter()
@@ -2860,93 +2866,6 @@ impl ScriptRuntime {
             Ordering::Equal
         })
     }
-
-    fn merge_sort(
-        &mut self,
-        order: &mut [usize],
-        scratch: &mut [usize],
-        values: &[Value],
-        keys: Option<&[Vec<u16>]>,
-        comparator: &Value,
-        fast_comparator: Option<&Rc<super::vm::Closure>>,
-    ) -> Result<(), ScriptError> {
-        let length = order.len();
-        if length <= 1 {
-            return Ok(());
-        }
-        if length <= 12 {
-            // insertion sort for short runs
-            for i in 1..length {
-                let mut j = i;
-                while j > 0
-                    && self.compare_elements(
-                        order[j - 1],
-                        order[j],
-                        values,
-                        keys,
-                        comparator,
-                        fast_comparator,
-                    )? == Ordering::Greater
-                {
-                    order.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
-            return Ok(());
-        }
-        let middle = length / 2;
-        {
-            let (left, right) = order.split_at_mut(middle);
-            let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
-            self.merge_sort(
-                left,
-                left_scratch,
-                values,
-                keys,
-                comparator,
-                fast_comparator,
-            )?;
-            self.merge_sort(
-                right,
-                right_scratch,
-                values,
-                keys,
-                comparator,
-                fast_comparator,
-            )?;
-        }
-        let (mut i, mut j, mut k) = (0, middle, 0);
-        while i < middle && j < length {
-            if self.compare_elements(
-                order[i],
-                order[j],
-                values,
-                keys,
-                comparator,
-                fast_comparator,
-            )? == Ordering::Greater
-            {
-                scratch[k] = order[j];
-                j += 1;
-            } else {
-                scratch[k] = order[i];
-                i += 1;
-            }
-            k += 1;
-        }
-        while i < middle {
-            scratch[k] = order[i];
-            i += 1;
-            k += 1;
-        }
-        while j < length {
-            scratch[k] = order[j];
-            j += 1;
-            k += 1;
-        }
-        order.copy_from_slice(&scratch[..length]);
-        Ok(())
-    }
 }
 
 #[cfg(all(
@@ -2977,62 +2896,211 @@ fn compare_elements_jit(
     })
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "windows", target_os = "linux")
-))]
-fn merge_sort_jit(
-    session: &mut super::jit::JitCallbackSession<'_>,
+#[cfg_attr(debug_assertions, inline(never))]
+fn binary_insert_order<F>(
     order: &mut [usize],
-    scratch: &mut [usize],
-    values: &[Value],
-) -> Result<(), ScriptError> {
-    let length = order.len();
-    if length <= 1 {
-        return Ok(());
-    }
-    if length <= 12 {
-        for i in 1..length {
-            let mut j = i;
-            while j > 0
-                && compare_elements_jit(session, order[j - 1], order[j], values)?
-                    == Ordering::Greater
-            {
-                order.swap(j - 1, j);
-                j -= 1;
+    sorted_len: usize,
+    cmp: &mut F,
+) -> Result<(), ScriptError>
+where
+    F: FnMut(usize, usize) -> Result<Ordering, ScriptError>,
+{
+    for i in sorted_len..order.len() {
+        let item = order[i];
+        if cmp(order[i - 1], item)? != Ordering::Greater {
+            continue;
+        }
+        let mut lo = 0usize;
+        let mut hi = i - 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if cmp(order[mid], item)? == Ordering::Greater {
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
         }
+        order.copy_within(lo..i, lo + 1);
+        order[lo] = item;
+    }
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn merge_runs_order<F>(
+    order: &mut [usize],
+    scratch: &mut [usize],
+    start: usize,
+    mid: usize,
+    end: usize,
+    cmp: &mut F,
+) -> Result<(), ScriptError>
+where
+    F: FnMut(usize, usize) -> Result<Ordering, ScriptError>,
+{
+    if cmp(order[mid - 1], order[mid])? != Ordering::Greater {
         return Ok(());
     }
-    let middle = length / 2;
-    {
-        let (left, right) = order.split_at_mut(middle);
-        let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
-        merge_sort_jit(session, left, left_scratch, values)?;
-        merge_sort_jit(session, right, right_scratch, values)?;
-    }
-    let (mut i, mut j, mut k) = (0, middle, 0);
-    while i < middle && j < length {
-        if compare_elements_jit(session, order[i], order[j], values)? == Ordering::Greater {
-            scratch[k] = order[j];
-            j += 1;
+    // trim already-placed prefix of left and suffix of right via binary search
+    let mut lo = start;
+    let mut hi = mid - 1;
+    let right_first = order[mid];
+    while lo < hi {
+        let m = lo + (hi - lo) / 2;
+        if cmp(order[m], right_first)? == Ordering::Greater {
+            hi = m;
         } else {
-            scratch[k] = order[i];
-            i += 1;
+            lo = m + 1;
         }
-        k += 1;
     }
-    while i < middle {
-        scratch[k] = order[i];
-        i += 1;
-        k += 1;
+    let left_start = lo;
+
+    let mut lo = mid + 1;
+    let mut hi = end;
+    let left_last = order[mid - 1];
+    while lo < hi {
+        let m = lo + (hi - lo) / 2;
+        if cmp(left_last, order[m])? == Ordering::Greater {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
     }
-    while j < length {
-        scratch[k] = order[j];
+    let right_end = lo;
+
+    let len_a = mid - left_start;
+    let len_b = right_end - mid;
+    if len_a <= len_b {
+        scratch[..len_a].copy_from_slice(&order[left_start..mid]);
+        let mut i = 0usize;
+        let mut j = mid;
+        let mut dst = left_start;
+        // right_first < scratch[0] already established by left_start search
+        order[dst] = order[j];
+        dst += 1;
         j += 1;
-        k += 1;
+        while i < len_a && j < right_end {
+            if cmp(scratch[i], order[j])? == Ordering::Greater {
+                order[dst] = order[j];
+                j += 1;
+            } else {
+                order[dst] = scratch[i];
+                i += 1;
+            }
+            dst += 1;
+        }
+        if i < len_a {
+            order[dst..dst + (len_a - i)].copy_from_slice(&scratch[i..len_a]);
+        }
+    } else {
+        scratch[..len_b].copy_from_slice(&order[mid..right_end]);
+        let mut i = mid;
+        let mut j = len_b;
+        let mut dst = right_end;
+        // left_last > scratch[len_b - 1] already established by right_end search
+        dst -= 1;
+        i -= 1;
+        order[dst] = order[i];
+        while i > left_start && j > 0 {
+            if cmp(order[i - 1], scratch[j - 1])? == Ordering::Greater {
+                dst -= 1;
+                i -= 1;
+                order[dst] = order[i];
+            } else {
+                dst -= 1;
+                j -= 1;
+                order[dst] = scratch[j];
+            }
+        }
+        if j > 0 {
+            order[left_start..left_start + j].copy_from_slice(&scratch[..j]);
+        }
     }
-    order.copy_from_slice(&scratch[..length]);
+    Ok(())
+}
+
+// stable natural-run adaptive merge sort preserving comparator error propagation
+#[cfg_attr(debug_assertions, inline(never))]
+fn timsort_order<F>(
+    order: &mut [usize],
+    scratch: &mut [usize],
+    mut cmp: F,
+) -> Result<(), ScriptError>
+where
+    F: FnMut(usize, usize) -> Result<Ordering, ScriptError>,
+{
+    const MIN_RUN: usize = 16;
+    let n = order.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut runs = [(0usize, 0usize); 64];
+    let mut run_count = 0usize;
+    let mut cur = 0usize;
+    while cur < n {
+        let mut end = cur + 1;
+        if end < n {
+            if cmp(order[cur], order[end])? == Ordering::Greater {
+                end += 1;
+                // strict Greater only so reversing never reorders equal elements
+                while end < n && cmp(order[end - 1], order[end])? == Ordering::Greater {
+                    end += 1;
+                }
+                order[cur..end].reverse();
+            } else {
+                end += 1;
+                while end < n && cmp(order[end - 1], order[end])? != Ordering::Greater {
+                    end += 1;
+                }
+            }
+        }
+        let natural = end - cur;
+        if natural < MIN_RUN && end < n {
+            let target_end = (cur + MIN_RUN).min(n);
+            binary_insert_order(&mut order[cur..target_end], natural, &mut cmp)?;
+            end = target_end;
+        }
+        if run_count == runs.len() {
+            let last = run_count - 1;
+            let (s, l) = runs[last - 1];
+            merge_runs_order(order, scratch, s, s + l, s + l + runs[last].1, &mut cmp)?;
+            runs[last - 1].1 += runs[last].1;
+            run_count -= 1;
+        }
+        runs[run_count] = (cur, end - cur);
+        run_count += 1;
+        cur = end;
+        while run_count > 1 {
+            let c = run_count - 1;
+            if c >= 2 && runs[c - 2].1 <= runs[c - 1].1 + runs[c].1 {
+                if runs[c - 2].1 < runs[c].1 {
+                    let (s, l) = runs[c - 2];
+                    merge_runs_order(order, scratch, s, s + l, s + l + runs[c - 1].1, &mut cmp)?;
+                    runs[c - 2].1 += runs[c - 1].1;
+                    runs[c - 1] = runs[c];
+                } else {
+                    let (s, l) = runs[c - 1];
+                    merge_runs_order(order, scratch, s, s + l, s + l + runs[c].1, &mut cmp)?;
+                    runs[c - 1].1 += runs[c].1;
+                }
+                run_count -= 1;
+            } else if runs[c - 1].1 <= runs[c].1 {
+                let (s, l) = runs[c - 1];
+                merge_runs_order(order, scratch, s, s + l, s + l + runs[c].1, &mut cmp)?;
+                runs[c - 1].1 += runs[c].1;
+                run_count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    while run_count > 1 {
+        let c = run_count - 1;
+        let (s, l) = runs[c - 1];
+        merge_runs_order(order, scratch, s, s + l, s + l + runs[c].1, &mut cmp)?;
+        runs[c - 1].1 += runs[c].1;
+        run_count -= 1;
+    }
     Ok(())
 }
 

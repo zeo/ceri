@@ -165,6 +165,7 @@ const OFF_FF_SCOPE_RESTORE: i32 = offset_of!(FastFrame, scope_restore_count) as 
 const CALL_IC_EMPTY: u8 = 0;
 const CALL_IC_FAST_JS: u8 = 1;
 const CALL_IC_NATIVE: u8 = 2;
+const CALL_IC_LEAF_FN: u8 = 3;
 const CALL_IC_FLAG_STRICT: u8 = 1;
 const CALL_IC_FLAG_BOUND_THIS: u8 = 2;
 
@@ -3551,8 +3552,195 @@ unsafe fn try_fast_leaf_dom(
     }
 }
 
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline(never))]
+#[inline(always)]
+unsafe fn prep_leaf_call(ctx: &JitCtx, count: u32, is_method: bool) -> Option<LeafCall> {
+    unsafe {
+        if !(*ctx.rt).extra_realms.is_empty() {
+            return None;
+        }
+        let count_usize = count as usize;
+        let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
+        if sp_len < count_usize + 1 + usize::from(is_method) {
+            return None;
+        }
+        let arg_start = sp_len - count_usize;
+        let callee_at = arg_start - 1;
+        let return_base = callee_at - usize::from(is_method);
+        Some(LeafCall {
+            count: count_usize,
+            is_method,
+            sp_len,
+            arg_start,
+            callee_at,
+            return_base,
+        })
+    }
+}
+
+#[inline(never)]
+extern "sysv64" fn leaf_call_object_math(
+    ctx: *mut JitCtx,
+    count: u32,
+    method: u32,
+    native_ptr: *const Native,
+) -> u32 {
+    unsafe {
+        let ctx = &mut *ctx;
+        let Some(call) = prep_leaf_call(ctx, count, method != 0) else {
+            return 0;
+        };
+        let heap = &*ctx.heap;
+        u32::from(try_fast_leaf_object_math(ctx, heap, &*native_ptr, call))
+    }
+}
+
+#[inline(never)]
+extern "sysv64" fn leaf_call_array(
+    ctx: *mut JitCtx,
+    count: u32,
+    method: u32,
+    native_ptr: *const Native,
+) -> u32 {
+    unsafe {
+        if method == 0 {
+            return 0;
+        }
+        let ctx = &mut *ctx;
+        let Some(call) = prep_leaf_call(ctx, count, true) else {
+            return 0;
+        };
+        let Native::Array(arr_m) = &*native_ptr else {
+            return 0;
+        };
+        let heap = &*ctx.heap;
+        u32::from(try_fast_leaf_array(ctx, heap, *arr_m, call))
+    }
+}
+
+#[inline(never)]
+extern "sysv64" fn leaf_call_collection(
+    ctx: *mut JitCtx,
+    count: u32,
+    method: u32,
+    native_ptr: *const Native,
+) -> u32 {
+    unsafe {
+        if method == 0 {
+            return 0;
+        }
+        let ctx = &mut *ctx;
+        let Some(call) = prep_leaf_call(ctx, count, true) else {
+            return 0;
+        };
+        let Native::Collection(col_m) = &*native_ptr else {
+            return 0;
+        };
+        let heap = &*ctx.heap;
+        u32::from(try_fast_leaf_collection(ctx, heap, *col_m, call))
+    }
+}
+
+#[inline(never)]
+extern "sysv64" fn leaf_call_string(
+    ctx: *mut JitCtx,
+    count: u32,
+    method: u32,
+    native_ptr: *const Native,
+) -> u32 {
+    unsafe {
+        if method == 0 {
+            return 0;
+        }
+        let ctx = &mut *ctx;
+        let Some(call) = prep_leaf_call(ctx, count, true) else {
+            return 0;
+        };
+        let Native::String(str_m) = &*native_ptr else {
+            return 0;
+        };
+        u32::from(try_fast_leaf_string(ctx, *str_m, call))
+    }
+}
+
+#[inline(never)]
+extern "sysv64" fn leaf_call_dom(
+    ctx: *mut JitCtx,
+    count: u32,
+    method: u32,
+    native_ptr: *const Native,
+) -> u32 {
+    unsafe {
+        if method == 0 {
+            return 0;
+        }
+        let ctx = &mut *ctx;
+        let Some(call) = prep_leaf_call(ctx, count, true) else {
+            return 0;
+        };
+        let Native::Dom(member) = &*native_ptr else {
+            return 0;
+        };
+        u32::from(try_fast_leaf_dom(ctx, *member, call))
+    }
+}
+
+#[inline]
+fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8> {
+    use super::arrays::ArrayMethod as AM;
+    use super::collections::CollectionMethod as CM;
+    use super::strings::StringMethod as SM;
+    match native {
+        Native::ArrayIsArray
+        | Native::ObjectGetOwnPropertyNames
+        | Native::ObjectKeys
+        | Native::ObjectCreate
+        | Native::ObjectGetOwnPropertyDescriptor
+        | Native::ObjectHasOwn
+        | Native::ObjectGetPrototypeOf
+        | Native::Math(_)
+        | Native::FunctionBind
+        | Native::ObjectHasOwnProperty => Some(leaf_call_object_math as *const () as *const u8),
+        Native::Array(
+            AM::Pop
+            | AM::Push
+            | AM::IndexOf
+            | AM::Includes
+            | AM::ForEach
+            | AM::Map
+            | AM::Filter
+            | AM::Some
+            | AM::Every
+            | AM::Find
+            | AM::FindIndex,
+        ) if is_method => Some(leaf_call_array as *const () as *const u8),
+        Native::Collection(
+            CM::Get(_)
+            | CM::Has(_)
+            | CM::Set(_)
+            | CM::Add(_)
+            | CM::Delete(_)
+            | CM::Clear(_)
+            | CM::Size(_),
+        ) if is_method => Some(leaf_call_collection as *const () as *const u8),
+        Native::String(
+            SM::Slice
+            | SM::Substring
+            | SM::CharCodeAt
+            | SM::LocaleCompare
+            | SM::ToLowerCase
+            | SM::Includes
+            | SM::StartsWith
+            | SM::EndsWith
+            | SM::IndexOf,
+        ) if is_method => Some(leaf_call_string as *const () as *const u8),
+        Native::Dom(member) if is_method && member.is_leaf_hot() => {
+            Some(leaf_call_dom as *const () as *const u8)
+        }
+        _ => None,
+    }
+}
+
+#[inline(never)]
 unsafe fn try_fast_leaf_native(
     ctx: &mut JitCtx,
     heap: &Heap,
@@ -3878,19 +4066,19 @@ unsafe fn helper_call_scoped(
         let initial_stack = if code.simple_params {
             if count_usize > 0 {
                 let stack_ptr = ctx.stack_ptr;
-                for (position, slot) in code.param_slots.iter().enumerate() {
+                let param_count = code.param_slots.len();
+                let copy_count = count_usize.min(param_count);
+                for (position, slot) in code.param_slots.iter().take(copy_count).enumerate() {
+                    let arg_ptr = stack_ptr.add(arg_start + position);
                     if let Some(slot) = slot {
-                        let arg = if position < count_usize {
-                            std::ptr::replace(stack_ptr.add(arg_start + position), Value::Undefined)
-                        } else {
-                            Value::Undefined
-                        };
-                        let dst = slots.as_mut_ptr().add(*slot as usize);
-                        drop_slot_fast(dst);
-                        std::ptr::write(dst, arg);
+                        // slots were freshly filled with Copy Value::Undefined, so overwrite directly
+                        let arg = std::ptr::read(arg_ptr);
+                        std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
+                    } else {
+                        drop_slot_fast(arg_ptr);
                     }
                 }
-                for i in arg_start..(arg_start + count_usize) {
+                for i in (arg_start + copy_count)..(arg_start + count_usize) {
                     drop_slot_fast(stack_ptr.add(i));
                 }
             }
@@ -3905,7 +4093,8 @@ unsafe fn helper_call_scoped(
         } else {
             for (slot, kind) in slots.iter_mut().zip(code.layout.kinds.iter()) {
                 if *kind == super::compiler::BindingKind::Param {
-                    *slot = Value::Uninitialized;
+                    // slots were freshly filled with Copy Value::Undefined, avoid drop_glue
+                    std::ptr::write(slot, Value::Uninitialized);
                 }
             }
             let args_vec = if count_usize == 0 {
@@ -4154,6 +4343,57 @@ unsafe fn resolve_fast_scope(
         });
     }
     None
+}
+
+#[inline(always)]
+unsafe fn apply_tail_scope_switch(
+    ctx: &mut JitCtx,
+    ff: &mut FastFrame,
+    scope_switch: FastScopeSwitch,
+) {
+    match scope_switch {
+        FastScopeSwitch::Same => {}
+        FastScopeSwitch::Switch1 { raw, ptr0, len0 } => {
+            if ff.scope_restore_count == 0 {
+                ff.saved_scope_ptrs[0] = ctx.scope_ptrs[0];
+                ff.saved_scope_lens[0] = ctx.scope_lens[0];
+                ff.saved_cached_scope_raw = ctx.cached_scope_raw;
+                ff.saved_cached_scope_depth = ctx.cached_scope_depth;
+                ff.scope_restore_count = 1;
+            }
+            ctx.scope_ptrs[0] = ptr0;
+            ctx.scope_lens[0] = len0;
+            ctx.cached_scope_raw = raw;
+            ctx.cached_scope_depth = 1;
+        }
+        FastScopeSwitch::Switch2 {
+            raw,
+            ptr0,
+            len0,
+            ptr1,
+            len1,
+        } => {
+            if ff.scope_restore_count == 0 {
+                ff.saved_scope_ptrs[0] = ctx.scope_ptrs[0];
+                ff.saved_scope_lens[0] = ctx.scope_lens[0];
+                ff.saved_scope_ptrs[1] = ctx.scope_ptrs[1];
+                ff.saved_scope_lens[1] = ctx.scope_lens[1];
+                ff.saved_cached_scope_raw = ctx.cached_scope_raw;
+                ff.saved_cached_scope_depth = ctx.cached_scope_depth;
+                ff.scope_restore_count = 2;
+            } else if ff.scope_restore_count == 1 {
+                ff.saved_scope_ptrs[1] = ctx.scope_ptrs[1];
+                ff.saved_scope_lens[1] = ctx.scope_lens[1];
+                ff.scope_restore_count = 2;
+            }
+            ctx.scope_ptrs[0] = ptr0;
+            ctx.scope_lens[0] = len0;
+            ctx.scope_ptrs[1] = ptr1;
+            ctx.scope_lens[1] = len1;
+            ctx.cached_scope_raw = raw;
+            ctx.cached_scope_depth = 2;
+        }
+    }
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -4617,8 +4857,17 @@ extern "sysv64" fn helper_call(
                             if !call_ic.is_null() {
                                 let ic = &mut *call_ic;
                                 ic.callee_handle = obj.raw_bits();
-                                ic.target_ptr = native_ptr as *const u8;
-                                ic.kind = CALL_IC_NATIVE;
+                                if let Some(leaf_target) =
+                                    specialized_leaf_target(native.as_ref(), is_method)
+                                {
+                                    ic.target_ptr = leaf_target;
+                                    ic.scope_raw = native_ptr as u64;
+                                    ic.kind = CALL_IC_LEAF_FN;
+                                } else {
+                                    ic.target_ptr = native_ptr as *const u8;
+                                    ic.scope_raw = native_ptr as u64;
+                                    ic.kind = CALL_IC_NATIVE;
+                                }
                             }
                             return helper_call_native(
                                 run,
@@ -4949,17 +5198,11 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                             let entry_target = jit.target(closure.code.entry);
                             let reg_count = closure.code.registers as usize;
                             let max_pushes = closure.code.max_pushes as usize;
-                            let max_scope_depth = closure.code.max_scope_depth;
-                            let new_scope_raw = scope_raw(&closure.scope);
-                            let scope_ok = max_scope_depth == 0
-                                || (new_scope_raw != 0
-                                    && ctx.cached_scope_raw == new_scope_raw
-                                    && ctx.cached_scope_depth >= max_scope_depth);
                             let new_regs = caller_ret_base.add(1);
                             let new_sp = new_regs.add(reg_count);
-                            if scope_ok
-                                && (ctx.stack_end as usize)
-                                    >= (new_sp as usize) + max_pushes * std::mem::size_of::<Value>()
+                            if (ctx.stack_end as usize)
+                                >= (new_sp as usize) + max_pushes * std::mem::size_of::<Value>()
+                                && let Some(scope_switch) = resolve_fast_scope(ctx, heap, closure)
                             {
                                 let raw_this = std::ptr::replace(this_ptr_slot, Value::Undefined);
                                 let new_this = if closure.code.uses_lexical_this {
@@ -4991,6 +5234,7 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                                     std::ptr::copy(arg_start_ptr, new_regs, keep);
                                 }
                                 fill_undefined_fast(new_regs.add(keep), reg_count - keep);
+                                apply_tail_scope_switch(ctx, ff, scope_switch);
                                 ff.callee_regs = new_regs;
                                 ctx.regs = new_regs;
                                 ctx.sp = new_sp;
@@ -5013,17 +5257,11 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                             let entry_target = jit.target(closure.code.entry);
                             let reg_count = closure.code.registers as usize;
                             let max_pushes = closure.code.max_pushes as usize;
-                            let max_scope_depth = closure.code.max_scope_depth;
-                            let new_scope_raw = scope_raw(&closure.scope);
-                            let scope_ok = max_scope_depth == 0
-                                || (new_scope_raw != 0
-                                    && ctx.cached_scope_raw == new_scope_raw
-                                    && ctx.cached_scope_depth >= max_scope_depth);
                             let new_regs = caller_ret_base.add(1);
                             let new_sp = new_regs.add(reg_count);
-                            if scope_ok
-                                && (ctx.stack_end as usize)
-                                    >= (new_sp as usize) + max_pushes * std::mem::size_of::<Value>()
+                            if (ctx.stack_end as usize)
+                                >= (new_sp as usize) + max_pushes * std::mem::size_of::<Value>()
+                                && let Some(scope_switch) = resolve_fast_scope(ctx, heap, closure)
                             {
                                 let new_this = if closure.code.uses_lexical_this {
                                     closure.lexical_this().unwrap_or(Value::Undefined)
@@ -5054,6 +5292,7 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                                     std::ptr::copy(arg_start_ptr, new_regs, keep);
                                 }
                                 fill_undefined_fast(new_regs.add(keep), reg_count - keep);
+                                apply_tail_scope_switch(ctx, ff, scope_switch);
                                 ff.callee_regs = new_regs;
                                 ctx.regs = new_regs;
                                 ctx.sp = new_sp;
@@ -5342,22 +5581,18 @@ extern "sysv64" fn helper_tail_call(
                 let max_scope_depth = code.max_scope_depth;
                 let initial_stack = if code.simple_params {
                     if count_usize > 0 {
-                        for (position, slot) in code.param_slots.iter().enumerate() {
+                        let copy_count = count_usize.min(code.param_slots.len());
+                        for (position, slot) in code.param_slots.iter().take(copy_count).enumerate()
+                        {
+                            let arg_ptr = stack_ptr.add(arg_start + position);
                             if let Some(slot) = slot {
-                                let arg = if position < count_usize {
-                                    std::ptr::replace(
-                                        stack_ptr.add(arg_start + position),
-                                        Value::Undefined,
-                                    )
-                                } else {
-                                    Value::Undefined
-                                };
-                                let dst = slots.as_mut_ptr().add(*slot as usize);
-                                drop_slot_fast(dst);
-                                std::ptr::write(dst, arg);
+                                let arg = std::ptr::read(arg_ptr);
+                                std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
+                            } else {
+                                drop_slot_fast(arg_ptr);
                             }
                         }
-                        for i in arg_start..(arg_start + count_usize) {
+                        for i in (arg_start + copy_count)..(arg_start + count_usize) {
                             drop_slot_fast(stack_ptr.add(i));
                         }
                     }
@@ -5373,7 +5608,7 @@ extern "sysv64" fn helper_tail_call(
                 } else {
                     for (slot, kind) in slots.iter_mut().zip(code.layout.kinds.iter()) {
                         if *kind == super::compiler::BindingKind::Param {
-                            *slot = Value::Uninitialized;
+                            std::ptr::write(slot, Value::Uninitialized);
                         }
                     }
                     let args_vec = if count_usize == 0 {
@@ -5523,18 +5758,23 @@ unsafe fn clean_return_slow(
             }
         } else if (frame.flags & FLAG_OWNS_SCOPE) != 0 {
             let popped_raw = scope_raw(&frame.scope);
-            if popped_raw != 0 && ctx.cached_scope_raw == popped_raw {
+            let matched = popped_raw != 0 && ctx.cached_scope_raw == popped_raw;
+            let parent_raw = if frame.escaped_scopes == 0
+                && let Some(scope) = frame.scope.take()
+            {
+                heap.free_scope_and_parent_raw(scope)
+            } else if matched && ctx.cached_scope_depth >= 2 {
+                frame
+                    .scope
+                    .as_ref()
+                    .and_then(|s| heap.scope_at_ref(s, 0).map(|sc| scope_raw(&sc.parent)))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if matched {
                 let depth = ctx.cached_scope_depth as usize;
-                let parent_raw = if depth >= 2 {
-                    frame
-                        .scope
-                        .as_ref()
-                        .and_then(|s| heap.scope_at_ref(s, 0).map(|sc| scope_raw(&sc.parent)))
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                if parent_raw != 0 {
+                if depth >= 2 && parent_raw != 0 {
                     for i in 0..(depth - 1) {
                         *ctx.scope_ptrs.get_unchecked_mut(i) = *ctx.scope_ptrs.get_unchecked(i + 1);
                         *ctx.scope_lens.get_unchecked_mut(i) = *ctx.scope_lens.get_unchecked(i + 1);
@@ -5545,11 +5785,6 @@ unsafe fn clean_return_slow(
                     ctx.cached_scope_raw = 0;
                     ctx.cached_scope_depth = 0;
                 }
-            }
-            if frame.escaped_scopes == 0
-                && let Some(scope) = frame.scope.take()
-            {
-                heap.free_scope_fast(scope);
             }
         }
     }
@@ -6033,6 +6268,8 @@ struct Compiler<'a> {
     dispatch_next: usize,
     return_entry: usize,
     call_commit_tail: usize,
+    call_native_tail: usize,
+    call_slow_tail: usize,
     code_has_cleanup: bool,
     call_ics: Box<[std::cell::UnsafeCell<CallIc>]>,
     call_ic_next: usize,
@@ -6122,6 +6359,8 @@ impl<'a> Compiler<'a> {
         let dispatch_next = asm.label();
         let return_entry = asm.label();
         let call_commit_tail = asm.label();
+        let call_native_tail = asm.label();
+        let call_slow_tail = asm.label();
         let mut call_ic_count = 0usize;
         let mut code_has_cleanup = false;
         for op in &code.ops {
@@ -6147,6 +6386,8 @@ impl<'a> Compiler<'a> {
             dispatch_next,
             return_entry,
             call_commit_tail,
+            call_native_tail,
+            call_slow_tail,
             code_has_cleanup,
             call_ics,
             call_ic_next: 0,
@@ -6359,6 +6600,59 @@ impl<'a> Compiler<'a> {
             self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
             self.asm.mov_rr(R_SP, R11);
             self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
+            self.asm.jmp_r(RAX);
+
+            // shared leaf/native and slow call tails across all call sites in this function
+            self.asm.bind(self.call_native_tail);
+            let check_generic_native = self.asm.label();
+            let leaf_miss = self.asm.label();
+            let do_helper_native = self.asm.label();
+            self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_LEAF_FN);
+            self.asm.jcc(CC_NE, check_generic_native);
+            self.asm.mov_mem_r(RSP, 0, R8);
+            self.asm.mov_mem_r(RSP, 8, R9);
+            self.asm.mov_mem_r(RSP, 16, RSI);
+            self.asm.mov_mem_r(RSP, 24, RDX);
+            self.asm.mov_mem_r(RSP, 32, RCX);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+            self.asm.mov_rr(RDI, R_CTX);
+            self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
+            self.asm.call_r(RAX);
+            self.asm.test_r32(RAX, RAX);
+            self.asm.jcc(CC_E, leaf_miss);
+            self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
+            self.asm.mov_r_mem(RAX, RSP, 0);
+            self.asm.jmp_r(RAX);
+
+            self.asm.bind(leaf_miss);
+            self.asm.mov_r_mem(R8, RSP, 0);
+            self.asm.mov_r_mem(R9, RSP, 8);
+            self.asm.mov_r_mem(RSI, RSP, 16);
+            self.asm.mov_r_mem(RDX, RSP, 24);
+            self.asm.mov_r_mem(RCX, RSP, 32);
+            self.asm.jmp(do_helper_native);
+
+            self.asm.bind(check_generic_native);
+            self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NATIVE);
+            self.asm.jcc(CC_NE, self.call_slow_tail);
+            self.asm.mov_mem_r(RSP, 0, R8);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+            self.asm.bind(do_helper_native);
+            self.asm.mov_rr(RDI, R_CTX);
+            self.asm.mov_r_mem(R9, R9, OFF_CALL_IC_SCOPE_RAW);
+            self.asm.call_abs(helper_call_native as *const () as usize);
+            self.emit_check_helper_status();
+            self.asm.mov_r_mem(RAX, RSP, 0);
+            self.asm.jmp_r(RAX);
+
+            self.asm.bind(self.call_slow_tail);
+            self.asm.mov_mem_r(RSP, 0, R8);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+            self.asm.mov_rr(RDI, R_CTX);
+            self.asm.call_abs(helper_call as *const () as usize);
+            self.emit_check_helper_status();
+            self.asm.mov_r_mem(RAX, RSP, 0);
             self.asm.jmp_r(RAX);
         }
 
@@ -9145,30 +9439,19 @@ impl<'a> Compiler<'a> {
                     cont,
                 } => {
                     self.asm.bind(check_native);
-                    self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NATIVE);
-                    self.asm.jcc(CC_NE, slow_call);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
                     self.asm.mov_ri32(RSI, count);
                     self.asm.mov_ri32(RDX, method);
                     self.asm.mov_ri32(RCX, next_pc as u32);
                     self.asm.lea_rip_label(R8, cont);
-                    self.asm.mov_r_mem(R9, R9, OFF_CALL_IC_TARGET_PTR);
-                    self.asm.call_abs(helper_call_native as *const () as usize);
-                    self.emit_check_helper_status();
-                    self.asm.jmp(cont);
+                    self.asm.jmp(self.call_native_tail);
 
                     self.asm.bind(slow_call);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
                     self.asm.mov_ri32(RSI, count);
                     self.asm.mov_ri32(RDX, method);
                     self.asm.mov_ri32(RCX, next_pc as u32);
                     self.asm.lea_rip_label(R8, cont);
                     self.asm.mov_ri64(R9, call_ic_ptr as u64);
-                    self.asm.call_abs(helper_call as *const () as usize);
-                    self.emit_check_helper_status();
-                    self.asm.jmp(cont);
+                    self.asm.jmp(self.call_slow_tail);
                 }
                 Stub::GetPropSlow {
                     label,

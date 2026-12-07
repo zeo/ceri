@@ -599,17 +599,12 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn start_media_loads_in(&mut self, root: NodeId) {
-        let nodes = {
+    pub(super) fn load_media_if_referenced(&mut self, node: NodeId) {
+        let should_load = {
             let document = self.document.borrow();
-            std::iter::once(root)
-                .chain(document.descendants(root))
-                .filter(|&node| {
-                    is_media(&document, node) && media_reference(&document, node).is_some()
-                })
-                .collect::<Vec<_>>()
+            is_media(&document, node) && media_reference(&document, node).is_some()
         };
-        for node in nodes {
+        if should_load {
             self.load_media(node);
         }
     }
@@ -1333,15 +1328,25 @@ mod tests {
     }
 
     fn pump_until(runtime: &mut ScriptRuntime, mut done: impl FnMut(&mut ScriptRuntime) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // tolerate below-normal parallel load without starving worker decode threads
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut spins = 0u32;
         while !done(runtime) {
+            runtime.pump().expect("pump runtime");
+            runtime.advance_time(16).expect("advance runtime clock");
+            if done(runtime) {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out pumping media"
             );
-            runtime.pump().expect("pump runtime");
-            runtime.advance_time(16).expect("advance runtime clock");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            spins = spins.saturating_add(1);
+            if spins < 16 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
     }
 

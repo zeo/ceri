@@ -64,6 +64,22 @@ impl std::hash::Hasher for KeyHasher {
         let mut ptr = bytes.as_ptr();
         let mut len = bytes.len();
         unsafe {
+            if len <= 8 {
+                let tail = if len >= 4 {
+                    u64::from(std::ptr::read_unaligned(ptr as *const u32))
+                        | (u64::from(std::ptr::read_unaligned(ptr.add(len - 4) as *const u32))
+                            << 32)
+                } else if len >= 2 {
+                    u64::from(std::ptr::read_unaligned(ptr as *const u16))
+                        | (u64::from(*ptr.add(len - 1)) << 16)
+                } else if len == 1 {
+                    u64::from(*ptr)
+                } else {
+                    0
+                };
+                self.0 = (h.rotate_left(5) ^ tail ^ (len as u64)).wrapping_mul(MUL);
+                return;
+            }
             while len >= 8 {
                 let word = std::ptr::read_unaligned(ptr as *const u64);
                 h = (h.rotate_left(5) ^ word).wrapping_mul(MUL);
@@ -71,28 +87,8 @@ impl std::hash::Hasher for KeyHasher {
                 len -= 8;
             }
             if len > 0 {
-                let mut tail = 0u64;
-                if len >= 4 {
-                    tail = u64::from(std::ptr::read_unaligned(ptr as *const u32));
-                    ptr = ptr.add(4);
-                    len -= 4;
-                    let mut shift = 32u32;
-                    while len > 0 {
-                        tail |= u64::from(*ptr) << shift;
-                        ptr = ptr.add(1);
-                        shift += 8;
-                        len -= 1;
-                    }
-                } else {
-                    let mut shift = 0u32;
-                    while len > 0 {
-                        tail |= u64::from(*ptr) << shift;
-                        ptr = ptr.add(1);
-                        shift += 8;
-                        len -= 1;
-                    }
-                }
-                h = (h.rotate_left(5) ^ tail).wrapping_mul(MUL);
+                let tail = std::ptr::read_unaligned(ptr.sub(8 - len) as *const u64);
+                h = (h.rotate_left(5) ^ tail ^ (len as u64)).wrapping_mul(MUL);
             }
         }
         self.0 = h;
@@ -128,14 +124,18 @@ unsafe fn bytes_eq_same_len(a: *const u8, b: *const u8, len: usize) -> bool {
 }
 
 #[inline(always)]
-fn key_bloom_mask(key: &str) -> u64 {
+pub(super) fn key_bloom_mask(key: &str) -> u64 {
     let bytes = key.as_bytes();
     let len = bytes.len();
     let mut h = len as u64;
     if len > 0 {
-        h ^= u64::from(bytes[0]) << 8;
-        h ^= u64::from(bytes[len - 1]) << 16;
-        h ^= u64::from(bytes[len >> 1]) << 24;
+        let ptr = bytes.as_ptr();
+        // safety: len > 0 guarantees indices 0, len - 1, and len >> 1 are in bounds
+        unsafe {
+            h ^= u64::from(*ptr) << 8;
+            h ^= u64::from(*ptr.add(len - 1)) << 16;
+            h ^= u64::from(*ptr.add(len >> 1)) << 24;
+        }
     }
     let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (1u64 << (mixed >> 58)) | (1u64 << ((mixed >> 52) & 63))
@@ -370,6 +370,7 @@ pub(super) enum ObjectClass {
     Wasm(Rc<super::wasm_api::WasmObject>),
     WebGpu(Rc<super::webgpu::WebGpuObject>),
     WebCodecs(Rc<super::webcodecs::WebCodecsObject>),
+    ImageBitmap(super::canvas::ImageBitmapHandle),
 }
 
 type AttrTransitions = Vec<(Rc<str>, u8, Weak<Shape>)>;
@@ -506,7 +507,14 @@ impl Shape {
 
     #[inline(always)]
     fn position(&self, key: &str) -> Option<usize> {
-        let mask = key_bloom_mask(key);
+        if self.key_bloom == 0 {
+            return None;
+        }
+        self.position_with_mask(key, key_bloom_mask(key))
+    }
+
+    #[inline(always)]
+    fn position_with_mask(&self, key: &str, mask: u64) -> Option<usize> {
         if (self.key_bloom & mask) != mask {
             return None;
         }
@@ -1459,7 +1467,8 @@ impl JsObject {
         if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
             return None;
         }
-        if let Some(index) = self.shape.position(key) {
+        let mask = key_bloom_mask(key);
+        if let Some(index) = self.shape.position_with_mask(key, mask) {
             return match self.properties.get(index)? {
                 Slot::Data(value) => Some(value.resolve()),
                 Slot::Accessor(_) => None,
@@ -1478,7 +1487,7 @@ impl JsObject {
             if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
                 return None;
             }
-            if let Some(index) = borrowed.shape.position(key) {
+            if let Some(index) = borrowed.shape.position_with_mask(key, mask) {
                 return match borrowed.properties.get(index)? {
                     Slot::Data(value) => Some(value.resolve()),
                     Slot::Accessor(_) => None,
@@ -1498,7 +1507,8 @@ impl JsObject {
             return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
-        if let Some(index) = self.shape.position(key) {
+        let mask = key_bloom_mask(key);
+        if let Some(index) = self.shape.position_with_mask(key, mask) {
             let Ok(index_u16) = u16::try_from(index) else {
                 return;
             };
@@ -1553,7 +1563,7 @@ impl JsObject {
             if object.shape.own || (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
                 return;
             }
-            if let Some(index) = object.shape.position(key) {
+            if let Some(index) = object.shape.position_with_mask(key, mask) {
                 let Ok(index_u16) = u16::try_from(index) else {
                     return;
                 };
@@ -1835,7 +1845,8 @@ impl JsObject {
         if !matches!(self.class, ObjectClass::Ordinary) {
             return Err(value);
         }
-        if let Some(index) = self.shape.position(key) {
+        let mask = key_bloom_mask(key);
+        if let Some(index) = self.shape.position_with_mask(key, mask) {
             let attrs = self.shape.attrs[index];
             if (attrs & ATTR_ACCESSOR) != 0 || (attrs & ATTR_WRITABLE) == 0 {
                 return Err(value);
@@ -1868,7 +1879,7 @@ impl JsObject {
             if borrowed.prototype.is_some()
                 || borrowed.orphan
                 || !matches!(borrowed.class, ObjectClass::Ordinary)
-                || borrowed.shape.position(key).is_some()
+                || borrowed.shape.position_with_mask(key, mask).is_some()
             {
                 return Err(value);
             }
@@ -2646,6 +2657,7 @@ impl JsObject {
                 ObjectClass::String(_) => intrinsics.string_prototype.clone(),
                 ObjectClass::BigInt(_) => intrinsics.bigint_prototype.clone(),
                 ObjectClass::Promise => intrinsics.promise_prototype.clone(),
+                ObjectClass::ImageBitmap(_) => intrinsics.hosts["ImageBitmap"].clone(),
                 ObjectClass::TypedArray(kind) => {
                     let index = super::typed::ELEMENT_KINDS
                         .iter()
@@ -2699,6 +2711,12 @@ impl JsObject {
     #[inline(always)]
     pub(super) fn slot_ref(&self, key: &str) -> Option<&Slot> {
         let position = self.position(key)?;
+        self.properties.get(position)
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_ref_with_mask(&self, key: &str, mask: u64) -> Option<&Slot> {
+        let position = self.shape.position_with_mask(key, mask)?;
         self.properties.get(position)
     }
 
