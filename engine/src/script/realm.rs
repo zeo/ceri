@@ -250,6 +250,7 @@ pub(super) enum Native {
     Wasm(super::wasm_api::WasmMember),
     WebGpu(super::webgpu::WebGpuMember),
     WebCodecs(super::webcodecs::WebCodecsMember),
+    MediaRecorder(super::mediarecorder::MediaRecorderMember),
     ImageBitmapWidth,
     ImageBitmapHeight,
     ImageBitmapClose,
@@ -347,6 +348,7 @@ impl Native {
             || matches!(self, Native::Stream(function) if function.is_constructor())
             || matches!(self, Native::Wasm(member) if member.is_constructor())
             || matches!(self, Native::WebCodecs(member) if member.is_constructor())
+            || matches!(self, Native::MediaRecorder(member) if member.is_constructor())
     }
 }
 
@@ -388,6 +390,13 @@ pub(super) struct Intrinsics {
     pub(super) object_prototype: ObjectHandle,
     pub(super) object_proto_shape: u32,
     pub(super) array_proto_shape: u32,
+    pub(super) string_proto_shape: u32,
+    pub(super) string_split_slot: usize,
+    pub(super) string_split_fn: super::object::ObjectWeak,
+    pub(super) regexp_split_slot: usize,
+    pub(super) regexp_split_fn: super::object::ObjectWeak,
+    pub(super) array_pop_slot: usize,
+    pub(super) array_pop_fn: super::object::ObjectWeak,
     pub(super) data_descriptor_shape: Rc<super::object::Shape>,
     pub(super) accessor_descriptor_shape: Rc<super::object::Shape>,
     pub(super) function_prototype: ObjectHandle,
@@ -488,6 +497,7 @@ pub(super) struct Intrinsics {
     pub(super) wasm: super::wasm_api::WasmInterfaces,
     pub(super) webgpu: super::webgpu::WebGpuInterfaces,
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
+    pub(super) media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
 fn plain(prototype: &ObjectHandle) -> ObjectHandle {
@@ -630,6 +640,10 @@ impl Intrinsics {
             .matching_prototype(proto, &other.wasm)
             .or_else(|| self.webgpu.matching_prototype(proto, &other.webgpu))
             .or_else(|| self.webcodecs.matching_prototype(proto, &other.webcodecs))
+            .or_else(|| {
+                self.media_recorder
+                    .matching_prototype(proto, &other.media_recorder)
+            })
     }
 
     pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
@@ -693,6 +707,7 @@ impl Intrinsics {
         self.wasm.collect_roots(out);
         self.webgpu.collect_roots(out);
         self.webcodecs.collect_roots(out);
+        self.media_recorder.collect_roots(out);
     }
 }
 
@@ -926,6 +941,7 @@ struct PlatformWebApiIntrinsics {
     wasm: super::wasm_api::WasmInterfaces,
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
+    media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -2507,6 +2523,7 @@ fn init_platform_web_apis(
     object_prototype: &ObjectHandle,
     async_iterator_prototype: &ObjectHandle,
     event_target_prototype: &ObjectHandle,
+    event_prototype: &ObjectHandle,
     error_prototype: &ObjectHandle,
     error: &ObjectHandle,
     hosts: &HashMap<&'static str, ObjectHandle>,
@@ -2545,6 +2562,8 @@ fn init_platform_web_apis(
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs = super::webcodecs::create(build, object_prototype, globals);
+    let media_recorder =
+        super::mediarecorder::create(build, event_target_prototype, event_prototype, globals);
     Box::new(PlatformWebApiIntrinsics {
         navigator_apis,
         streams,
@@ -2557,6 +2576,7 @@ fn init_platform_web_apis(
         wasm,
         webgpu,
         webcodecs,
+        media_recorder,
     })
 }
 
@@ -2617,11 +2637,13 @@ fn create_intrinsics_inner(
         &mut globals,
     );
     let event_target_prototype = dom_web.dom.prototype("EventTarget");
+    let event_prototype = dom_web.events.prototype("Event");
     let platform = init_platform_web_apis(
         &build,
         &object_prototype,
         &iter_arr.async_iterator_prototype,
         &event_target_prototype,
+        &event_prototype,
         &prim.error_prototype,
         &prim.error,
         &intl.hosts,
@@ -2629,8 +2651,37 @@ fn create_intrinsics_inner(
     );
     let object_proto_shape = object_prototype.borrow().shape_id();
     let array_proto_shape = iter_arr.array_prototype.borrow().shape_id();
+    let string_proto_shape = prim.string_prototype.borrow().shape_id();
     let regexp_proto_shape = prom_re.regexp_prototype.borrow().shape_id();
     let regexp_ctor_shape = prom_re.regexp_constructor.borrow().shape_id();
+    let (string_split_slot, string_split_fn) = {
+        let obj = prim.string_prototype.borrow();
+        let slot = obj
+            .slot_position("split")
+            .expect("String.prototype.split slot");
+        match obj.slot_ref("split") {
+            Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
+            _ => unreachable!("String.prototype.split installed"),
+        }
+    };
+    let (regexp_split_slot, regexp_split_fn) = {
+        let obj = prom_re.regexp_prototype.borrow();
+        let slot = obj
+            .slot_position("@@split")
+            .expect("RegExp.prototype[@@split] slot");
+        match obj.slot_ref("@@split") {
+            Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
+            _ => unreachable!("RegExp.prototype[@@split] installed"),
+        }
+    };
+    let (array_pop_slot, array_pop_fn) = {
+        let obj = iter_arr.array_prototype.borrow();
+        let slot = obj.slot_position("pop").expect("Array.prototype.pop slot");
+        match obj.slot_ref("pop") {
+            Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
+            _ => unreachable!("Array.prototype.pop installed"),
+        }
+    };
     let data_descriptor_shape =
         super::object::Shape::from_keys(&["value", "writable", "enumerable", "configurable"]);
     let accessor_descriptor_shape =
@@ -2639,6 +2690,13 @@ fn create_intrinsics_inner(
         object_prototype,
         object_proto_shape,
         array_proto_shape,
+        string_proto_shape,
+        string_split_slot,
+        string_split_fn,
+        regexp_split_slot,
+        regexp_split_fn,
+        array_pop_slot,
+        array_pop_fn,
         data_descriptor_shape,
         accessor_descriptor_shape,
         function_prototype,
@@ -2737,6 +2795,7 @@ fn create_intrinsics_inner(
         wasm: platform.wasm,
         webgpu: platform.webgpu,
         webcodecs: platform.webcodecs,
+        media_recorder: platform.media_recorder,
     };
     let tracked = build
         .tracked
@@ -4051,6 +4110,7 @@ impl ScriptRuntime {
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::WebGpu(member) => self.call_webgpu(member, this, arguments),
             Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
+            Native::MediaRecorder(member) => self.call_media_recorder(*member, this, arguments),
             Native::ImageBitmapWidth | Native::ImageBitmapHeight | Native::ImageBitmapClose => {
                 self.call_image_bitmap(native, this)
             }
@@ -6232,6 +6292,9 @@ impl ScriptRuntime {
             Native::AudioConstructor(class) => self.construct_audio(class, arguments, new_target),
             Native::Wasm(member) => self.construct_wasm(&member, arguments, new_target),
             Native::WebCodecs(member) => self.construct_webcodecs(&member, arguments, new_target),
+            Native::MediaRecorder(member) => {
+                self.construct_media_recorder(member, arguments, new_target)
+            }
             Native::Codec(method) => {
                 self.call_codec(method, Value::Undefined, arguments, Some(new_target))
             }

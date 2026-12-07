@@ -695,6 +695,7 @@ static INTERFACES: &[Interface] = &[
             ("width", ReadWrite),
             ("height", ReadWrite),
             ("getContext", Method(1)),
+            ("captureStream", Method(0)),
             ("toDataURL", Method(0)),
             ("toBlob", Method(1)),
         ],

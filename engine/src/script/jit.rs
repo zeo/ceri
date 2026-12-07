@@ -9,7 +9,7 @@ use super::object::{
     JIT_FLAG_NO_PROTO_IC, JIT_FLAG_ORDINARY, JIT_FLAG_PROXY, JsObject, MONO_ARRAY_LENGTH,
     MONO_ARRAY_METHOD, MONO_COUNT, MONO_MISSING, MONO_OWN_DATA, MONO_OWN_GETTER, MONO_PROTO_DATA,
     MONO_PROTO_GETTER, MONO_STRING_LENGTH, MONO_STRING_METHOD, MonoEntry, PropIc, Properties,
-    SHARED_CAP,
+    SHARED_PRIMITIVE_CAP,
 };
 use super::vm::{
     Closure, FLAG_CALLBACK_REUSE, FLAG_CALLEE_ON_STACK, FLAG_OWNS_SCOPE, FLAG_USES_REGS,
@@ -177,6 +177,8 @@ struct CallIc {
     scope_raw: u64,
     scope_ptr0: *mut Value,
     scope_len0: usize,
+    scope_ptr1: *mut Value,
+    scope_len1: usize,
     reg_count: u16,
     max_pushes: u16,
     max_scope_depth: u8,
@@ -193,6 +195,8 @@ impl CallIc {
         scope_raw: 0,
         scope_ptr0: std::ptr::null_mut(),
         scope_len0: 0,
+        scope_ptr1: std::ptr::null_mut(),
+        scope_len1: 0,
         reg_count: 0,
         max_pushes: 0,
         max_scope_depth: 0,
@@ -203,7 +207,62 @@ impl CallIc {
     };
 }
 
-const _: () = assert!(std::mem::size_of::<CallIc>() == 64);
+const _: () = assert!(std::mem::size_of::<CallIc>() == 80);
+const CALL_IC_SIZE: i32 = std::mem::size_of::<CallIc>() as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CallIcPair {
+    entries: [CallIc; 2],
+    next: u8,
+}
+
+impl CallIcPair {
+    const EMPTY: Self = Self {
+        entries: [CallIc::EMPTY; 2],
+        next: 0,
+    };
+
+    #[inline(always)]
+    fn select_slot(&mut self, handle: u64) -> &mut CallIc {
+        if self.entries[0].kind == CALL_IC_EMPTY || self.entries[0].callee_handle == handle {
+            return &mut self.entries[0];
+        }
+        if self.entries[1].kind == CALL_IC_EMPTY || self.entries[1].callee_handle == handle {
+            return &mut self.entries[1];
+        }
+        let idx = (self.next & 1) as usize;
+        self.next ^= 1;
+        &mut self.entries[idx]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlobalIc {
+    version: u64,
+    value_bits: [u64; 2],
+}
+
+impl GlobalIc {
+    const EMPTY: Self = Self {
+        version: u64::MAX,
+        value_bits: [0; 2],
+    };
+}
+
+const OFF_GLOBAL_IC_VER: i32 = offset_of!(GlobalIc, version) as i32;
+const OFF_GLOBAL_IC_VAL: i32 = offset_of!(GlobalIc, value_bits) as i32;
+static ZERO_GLOBAL_VERSION: u64 = 0;
+
+#[inline(always)]
+fn global_version_ptr(rt: &ScriptRuntime) -> *const u64 {
+    if rt.active_realm == 0 {
+        rt.global.version_ptr()
+    } else {
+        &ZERO_GLOBAL_VERSION as *const u64
+    }
+}
 
 #[inline(always)]
 fn copy_value_bits(val: &Value) -> [u64; 2] {
@@ -216,6 +275,8 @@ const OFF_CALL_IC_TARGET_PTR: i32 = offset_of!(CallIc, target_ptr) as i32;
 const OFF_CALL_IC_SCOPE_RAW: i32 = offset_of!(CallIc, scope_raw) as i32;
 const OFF_CALL_IC_SCOPE_PTR0: i32 = offset_of!(CallIc, scope_ptr0) as i32;
 const OFF_CALL_IC_SCOPE_LEN0: i32 = offset_of!(CallIc, scope_len0) as i32;
+const OFF_CALL_IC_SCOPE_PTR1: i32 = offset_of!(CallIc, scope_ptr1) as i32;
+const OFF_CALL_IC_SCOPE_LEN1: i32 = offset_of!(CallIc, scope_len1) as i32;
 const OFF_CALL_IC_REG_COUNT: i32 = offset_of!(CallIc, reg_count) as i32;
 const OFF_CALL_IC_MAX_PUSHES: i32 = offset_of!(CallIc, max_pushes) as i32;
 const OFF_CALL_IC_MAX_SCOPE_DEPTH: i32 = offset_of!(CallIc, max_scope_depth) as i32;
@@ -223,9 +284,12 @@ const OFF_CALL_IC_KIND: i32 = offset_of!(CallIc, kind) as i32;
 const OFF_CALL_IC_FLAGS: i32 = offset_of!(CallIc, flags) as i32;
 const OFF_CALL_IC_BOUND_THIS: i32 = offset_of!(CallIc, bound_this) as i32;
 
-// stack-allocated scratch area inside the JIT prologue (RSP+0..RSP+32)
+// stack-allocated scratch area inside the JIT prologue (RSP+0..RSP+56)
 const SCRATCH_VAL: i32 = 0;
 const SCRATCH_TMP: i32 = 16;
+const SCRATCH_SAVE0: i32 = 32;
+const SCRATCH_SAVE1: i32 = 40;
+const SCRATCH_SAVE2: i32 = 48;
 
 const SLAB_SIZE: usize = 65_536;
 const PAGE_SIZE: usize = 4_096;
@@ -421,7 +485,8 @@ impl JitPool {
 
 pub(super) struct JitCode {
     _slab: Rc<ExecSlab>,
-    _call_ics: Box<[std::cell::UnsafeCell<CallIc>]>,
+    _call_ics: Box<[std::cell::UnsafeCell<CallIcPair>]>,
+    _global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]>,
     ptr: *const u8,
     pc_offsets: Box<[u32]>,
 }
@@ -468,6 +533,7 @@ pub(super) struct JitCtx {
     pub(super) next_target: *const u8,
     pub(super) array_proto: u64,
     pub(super) string_proto: u64,
+    pub(super) global_version_ptr: *const u64,
     pub(super) scope_ptrs: [*mut Value; SCOPE_CACHE_DEPTH],
     pub(super) scope_lens: [usize; SCOPE_CACHE_DEPTH],
     // head ScopeRef raw bits and valid depth currently cached in scope_ptrs/scope_lens
@@ -507,6 +573,7 @@ const OFF_CTX_THIS_PTR: i32 = offset_of!(JitCtx, this_ptr) as i32;
 const OFF_CTX_NEXT_TARGET: i32 = offset_of!(JitCtx, next_target) as i32;
 const OFF_CTX_ARRAY_PROTO: i32 = offset_of!(JitCtx, array_proto) as i32;
 const OFF_CTX_STRING_PROTO: i32 = offset_of!(JitCtx, string_proto) as i32;
+const OFF_CTX_GLOBAL_VER_PTR: i32 = offset_of!(JitCtx, global_version_ptr) as i32;
 const OFF_CTX_SCOPE_PTRS: i32 = offset_of!(JitCtx, scope_ptrs) as i32;
 const OFF_CTX_SCOPE_LENS: i32 = offset_of!(JitCtx, scope_lens) as i32;
 const OFF_CTX_CACHED_SCOPE_RAW: i32 = offset_of!(JitCtx, cached_scope_raw) as i32;
@@ -861,8 +928,8 @@ impl Asm {
         self.modrm(3, 5, r);
     }
 
-    fn add_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
-        self.rex(1, 0, 0, base);
+    fn add_m32_imm(&mut self, base: u8, disp: i32, imm: i32) {
+        self.rex_if(0, 0, 0, base);
         if (-128..=127).contains(&imm) {
             self.emit(0x83);
             self.emit_mem(0, base, disp);
@@ -874,8 +941,8 @@ impl Asm {
         }
     }
 
-    fn sub_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
-        self.rex(1, 0, 0, base);
+    fn sub_m32_imm(&mut self, base: u8, disp: i32, imm: i32) {
+        self.rex_if(0, 0, 0, base);
         if (-128..=127).contains(&imm) {
             self.emit(0x83);
             self.emit_mem(5, base, disp);
@@ -883,6 +950,19 @@ impl Asm {
         } else {
             self.emit(0x81);
             self.emit_mem(5, base, disp);
+            self.emit_i32(imm);
+        }
+    }
+
+    fn add_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
+        self.rex(1, 0, 0, base);
+        if (-128..=127).contains(&imm) {
+            self.emit(0x83);
+            self.emit_mem(0, base, disp);
+            self.emit(imm as i8 as u8);
+        } else {
+            self.emit(0x81);
+            self.emit_mem(0, base, disp);
             self.emit_i32(imm);
         }
     }
@@ -1287,6 +1367,7 @@ unsafe fn sync_to_jit(run: *mut JitRun, rt: &mut ScriptRuntime, refresh_scopes: 
         ctx.sp = base.add(rt.vm_stack.len());
         ctx.regs = base.add(ctx.reg_base);
         ctx.this_ptr = &rt.frames.get_unchecked(ctx.top).this as *const Value;
+        ctx.global_version_ptr = global_version_ptr(rt);
         ctx.steps = rt.steps;
         ctx.fast_limit = compute_fast_limit(rt);
         if refresh_scopes {
@@ -1623,11 +1704,7 @@ extern "sysv64" fn helper_str_len_leaf(recv: *const Value, out: *mut Value, repl
         let Value::String(text) = &*recv else {
             return 0;
         };
-        let len = if text.is_ascii() {
-            text.len()
-        } else {
-            super::strings::utf16_length(text)
-        };
+        let len = text.utf16_len();
         if replace != 0 {
             let old = std::mem::replace(&mut *out, Value::Number(len as f64));
             old.fast_drop();
@@ -1740,6 +1817,7 @@ extern "sysv64" fn helper_get_index_replace(
 }
 
 extern "sysv64" fn helper_set_index_leaf(
+    rt: *const ScriptRuntime,
     heap: *const Heap,
     obj_ptr: *mut Value,
     key_ptr: *mut Value,
@@ -1749,7 +1827,7 @@ extern "sysv64" fn helper_set_index_leaf(
     unsafe {
         if pop_all != 0 {
             let val = std::ptr::read(val_ptr);
-            match ScriptRuntime::jit_try_fast_set_index(&*heap, &*obj_ptr, &*key_ptr, val) {
+            match (*rt).jit_try_fast_set_index(&*heap, &*obj_ptr, &*key_ptr, val) {
                 Ok(()) => {
                     std::ptr::read(key_ptr).fast_drop();
                     std::ptr::read(obj_ptr).fast_drop();
@@ -1762,7 +1840,10 @@ extern "sysv64" fn helper_set_index_leaf(
             }
         } else {
             let val = (*val_ptr).clone();
-            if ScriptRuntime::jit_try_fast_set_index(&*heap, &*obj_ptr, &*key_ptr, val).is_ok() {
+            if (*rt)
+                .jit_try_fast_set_index(&*heap, &*obj_ptr, &*key_ptr, val)
+                .is_ok()
+            {
                 std::ptr::read(key_ptr).fast_drop();
                 let old = std::mem::replace(&mut *obj_ptr, std::ptr::read(val_ptr));
                 old.fast_drop();
@@ -1926,12 +2007,25 @@ extern "sysv64" fn helper_get_global_leaf(
     code: *const Code,
     name: u32,
     out: *mut Value,
+    global_ic: *mut GlobalIc,
 ) -> u32 {
     unsafe {
+        let rt = &*rt;
         let key: &str = (&*code).names.get_unchecked(name as usize);
-        let Some(val) = (*rt).jit_get_global_fast(key) else {
+        let Some((val, cacheable)) = rt.jit_get_global_fast(key) else {
             return 0;
         };
+        if cacheable && !global_ic.is_null() {
+            if val.is_copy() {
+                let ic = &mut *global_ic;
+                ic.value_bits = copy_value_bits(&val);
+                ic.version = rt.global.version();
+            } else if matches!(val, Value::Document | Value::Window) {
+                let ic = &mut *global_ic;
+                ic.value_bits = [u64::from(val.tag()), 0];
+                ic.version = rt.global.version();
+            }
+        }
         std::ptr::write(out, val);
         1
     }
@@ -2199,7 +2293,7 @@ extern "sysv64" fn helper_str_concat(
         } else if sr.is_empty() {
             sl.clone()
         } else {
-            JsStr::concat(sl, sr)
+            JsStr::concat_js(sl, sr)
         };
         if drop_inputs != 0 {
             std::ptr::read(r).fast_drop();
@@ -3290,7 +3384,7 @@ unsafe fn try_fast_leaf_string(
         match method {
             super::strings::StringMethod::Slice if count_usize <= 2 => {
                 if let Value::String(text) = &*stack_ptr.add(return_base)
-                    && text.is_ascii()
+                    && text.is_ascii_fast()
                 {
                     let len = text.len() as f64;
                     let start_opt = if count_usize == 0 {
@@ -3327,9 +3421,9 @@ unsafe fn try_fast_leaf_string(
                             return true;
                         }
                         let res = if e <= s {
-                            JsStr::new("")
+                            JsStr::new_ascii("")
                         } else {
-                            JsStr::new(&text[s..e])
+                            JsStr::new_ascii(&text[s..e])
                         };
                         std::ptr::read(stack_ptr.add(return_base)).fast_drop();
                         std::ptr::write(stack_ptr.add(return_base), Value::String(res));
@@ -3340,7 +3434,7 @@ unsafe fn try_fast_leaf_string(
             }
             super::strings::StringMethod::Substring if count_usize <= 2 => {
                 if let Value::String(text) = &*stack_ptr.add(return_base)
-                    && text.is_ascii()
+                    && text.is_ascii_fast()
                 {
                     let len = text.len() as f64;
                     let start_opt = if count_usize == 0 {
@@ -3370,9 +3464,9 @@ unsafe fn try_fast_leaf_string(
                             return true;
                         }
                         let res = if lo == hi {
-                            JsStr::new("")
+                            JsStr::new_ascii("")
                         } else {
-                            JsStr::new(&text[lo..hi])
+                            JsStr::new_ascii(&text[lo..hi])
                         };
                         std::ptr::read(stack_ptr.add(return_base)).fast_drop();
                         std::ptr::write(stack_ptr.add(return_base), Value::String(res));
@@ -3398,7 +3492,7 @@ unsafe fn try_fast_leaf_string(
                             Some(f64::NAN)
                         } else if idx == 0.0 && text.as_bytes()[0] < 0x80 {
                             Some(f64::from(text.as_bytes()[0]))
-                        } else if text.is_ascii() {
+                        } else if text.is_ascii_fast() {
                             Some(f64::from(text.as_bytes()[idx as usize]))
                         } else {
                             None
@@ -3438,7 +3532,7 @@ unsafe fn try_fast_leaf_string(
             }
             super::strings::StringMethod::ToLowerCase => {
                 if let Value::String(text) = &*stack_ptr.add(return_base)
-                    && text.is_ascii()
+                    && text.is_ascii_fast()
                 {
                     let bytes = text.as_bytes();
                     if !bytes.iter().any(u8::is_ascii_uppercase) {
@@ -3453,7 +3547,7 @@ unsafe fn try_fast_leaf_string(
                         for (i, &b) in bytes.iter().enumerate() {
                             *ptr.add(i) = b.to_ascii_lowercase();
                         }
-                        let lowered = JsStr::new(std::str::from_utf8_unchecked(
+                        let lowered = JsStr::new_ascii(std::str::from_utf8_unchecked(
                             std::slice::from_raw_parts(ptr, bytes.len()),
                         ));
                         for i in return_base..sp_len {
@@ -3474,7 +3568,7 @@ unsafe fn try_fast_leaf_string(
                 if let Value::String(text) = &*stack_ptr.add(return_base)
                     && let Value::String(needle) = &*stack_ptr.add(arg_start)
                     && (!matches!(sm, super::strings::StringMethod::IndexOf)
-                        || (text.is_ascii() && needle.is_ascii()))
+                        || (text.is_ascii_fast() && needle.is_ascii_fast()))
                 {
                     let out = match sm {
                         super::strings::StringMethod::Includes => {
@@ -4206,7 +4300,7 @@ unsafe fn helper_call_scoped(
 #[allow(clippy::too_many_arguments)]
 unsafe fn populate_call_ic_js(
     heap: &Heap,
-    call_ic: *mut CallIc,
+    call_ic: *mut CallIcPair,
     callee_handle: u64,
     entry_target: *const u8,
     closure: &Closure,
@@ -4246,28 +4340,73 @@ unsafe fn populate_call_ic_js(
     } else {
         return;
     };
-    let (scope_ptr0, scope_len0) = if closure.code.max_scope_depth == 1
+    let (scope_ptr0, scope_len0, scope_ptr1, scope_len1) = if closure.code.max_scope_depth == 1
         && let Some(s0) = closure.scope.as_ref()
         && let Some((ptr0, len0, _)) = unsafe { heap.scope_slots_fast(s0) }
         && !ptr0.is_null()
     {
-        (ptr0, len0)
+        (ptr0, len0, std::ptr::null_mut(), 0)
+    } else if closure.code.max_scope_depth == 2
+        && let Some(s0) = closure.scope.as_ref()
+        && let Some((ptr0, len0, parent)) = unsafe { heap.scope_slots_fast(s0) }
+        && !ptr0.is_null()
+    {
+        match parent.as_ref() {
+            Some(s1) => {
+                if let Some((ptr1, len1, _)) = unsafe { heap.scope_slots_fast(s1) }
+                    && !ptr1.is_null()
+                {
+                    (ptr0, len0, ptr1, len1)
+                } else {
+                    (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0)
+                }
+            }
+            None => (ptr0, len0, std::ptr::null_mut(), 0),
+        }
     } else {
-        (std::ptr::null_mut(), 0)
+        (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0)
     };
     unsafe {
-        let ic = &mut *call_ic;
+        let ic = (*call_ic).select_slot(callee_handle);
         ic.callee_handle = callee_handle;
         ic.target_ptr = entry_target;
         ic.scope_raw = scope_raw(&closure.scope);
         ic.scope_ptr0 = scope_ptr0;
         ic.scope_len0 = scope_len0;
+        ic.scope_ptr1 = scope_ptr1;
+        ic.scope_len1 = scope_len1;
         ic.reg_count = closure.code.registers;
         ic.max_pushes = closure.code.max_pushes as u16;
         ic.max_scope_depth = closure.code.max_scope_depth;
         ic.flags = flags;
         ic.bound_this = bound_bits;
         ic.kind = CALL_IC_FAST_JS;
+    }
+}
+
+#[inline(always)]
+unsafe fn populate_call_ic_native(
+    call_ic: *mut CallIcPair,
+    callee_handle: u64,
+    native: &Native,
+    is_method: bool,
+) {
+    if call_ic.is_null() {
+        return;
+    }
+    unsafe {
+        let ic = (*call_ic).select_slot(callee_handle);
+        let native_ptr = native as *const Native;
+        ic.callee_handle = callee_handle;
+        if let Some(leaf_target) = specialized_leaf_target(native, is_method) {
+            ic.target_ptr = leaf_target;
+            ic.scope_raw = native_ptr as u64;
+            ic.kind = CALL_IC_LEAF_FN;
+        } else {
+            ic.target_ptr = native_ptr as *const u8;
+            ic.scope_raw = native_ptr as u64;
+            ic.kind = CALL_IC_NATIVE;
+        }
     }
 }
 
@@ -4530,7 +4669,7 @@ unsafe fn helper_call_bound(
     arg_start: usize,
     callee_at: usize,
     return_base: usize,
-    call_ic: *mut CallIc,
+    call_ic: *mut CallIcPair,
 ) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
@@ -4755,7 +4894,7 @@ extern "sysv64" fn helper_call(
     method: u32,
     next_pc: usize,
     return_target: *const u8,
-    call_ic: *mut CallIc,
+    call_ic: *mut CallIcPair,
 ) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
@@ -4854,21 +4993,12 @@ extern "sysv64" fn helper_call(
                         }
                         ObjectClass::Native(native) => {
                             let native_ptr = native.as_ref() as *const Native;
-                            if !call_ic.is_null() {
-                                let ic = &mut *call_ic;
-                                ic.callee_handle = obj.raw_bits();
-                                if let Some(leaf_target) =
-                                    specialized_leaf_target(native.as_ref(), is_method)
-                                {
-                                    ic.target_ptr = leaf_target;
-                                    ic.scope_raw = native_ptr as u64;
-                                    ic.kind = CALL_IC_LEAF_FN;
-                                } else {
-                                    ic.target_ptr = native_ptr as *const u8;
-                                    ic.scope_raw = native_ptr as u64;
-                                    ic.kind = CALL_IC_NATIVE;
-                                }
-                            }
+                            populate_call_ic_native(
+                                call_ic,
+                                obj.raw_bits(),
+                                native.as_ref(),
+                                is_method,
+                            );
                             return helper_call_native(
                                 run,
                                 count,
@@ -5171,7 +5301,11 @@ unsafe fn helper_tail_call_slow(run: *mut JitRun, count_usize: usize, try_plain:
 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline(never))]
-unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Option<u32> {
+unsafe fn try_tail_call_fast_frame(
+    ctx: &mut JitCtx,
+    count_usize: usize,
+    call_ic: *mut CallIcPair,
+) -> Option<u32> {
     unsafe {
         let heap = &*ctx.heap;
         let stack_ptr = ctx.stack_ptr;
@@ -5196,6 +5330,16 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                                     closure.code.jit_code.get().and_then(Option::as_ref) =>
                         {
                             let entry_target = jit.target(closure.code.entry);
+                            populate_call_ic_js(
+                                heap,
+                                call_ic,
+                                obj.raw_bits(),
+                                entry_target,
+                                closure,
+                                count_usize,
+                                true,
+                                None,
+                            );
                             let reg_count = closure.code.registers as usize;
                             let max_pushes = closure.code.max_pushes as usize;
                             let new_regs = caller_ret_base.add(1);
@@ -5272,6 +5416,16 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                                 } else {
                                     Value::Window
                                 };
+                                populate_call_ic_js(
+                                    heap,
+                                    call_ic,
+                                    obj.raw_bits(),
+                                    entry_target,
+                                    closure,
+                                    count_usize,
+                                    true,
+                                    Some(&new_this),
+                                );
                                 std::ptr::replace(this_ptr_slot, Value::Undefined).fast_drop();
                                 let keep = count_usize.min(closure.code.param_slots.len());
                                 let callee_val = Value::Object(obj.clone());
@@ -5305,6 +5459,7 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                         }
                         ObjectClass::Native(native) => {
                             let native_ptr = native.as_ref() as *const Native;
+                            populate_call_ic_native(call_ic, obj.raw_bits(), native.as_ref(), true);
                             if try_fast_leaf_native(ctx, heap, count_usize, true, native_ptr) {
                                 return Some(pop_fast_frame_after_leaf(ctx));
                             }
@@ -5329,12 +5484,13 @@ extern "sysv64" fn helper_tail_call(
     count: u32,
     op_pc: usize,
     return_target: *const u8,
+    call_ic: *mut CallIcPair,
 ) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
         let count_usize = count as usize;
         if ctx.fast_depth > 0
-            && let Some(status) = try_tail_call_fast_frame(ctx, count_usize)
+            && let Some(status) = try_tail_call_fast_frame(ctx, count_usize, call_ic)
         {
             return status;
         }
@@ -5386,9 +5542,22 @@ extern "sysv64" fn helper_tail_call(
                         if fast_call != 0
                             && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
                         {
+                            let entry_target = jit.target(closure.code.entry);
+                            if fast_call == 1 {
+                                populate_call_ic_js(
+                                    heap,
+                                    call_ic,
+                                    obj.raw_bits(),
+                                    entry_target,
+                                    closure,
+                                    count_usize,
+                                    true,
+                                    None,
+                                );
+                            }
                             TailTarget::Js {
                                 fast_call,
-                                entry_target: jit.target(closure.code.entry),
+                                entry_target,
                                 closure: closure.clone(),
                                 callee_val: Value::Object(obj.clone()),
                                 bound_this: None,
@@ -5404,9 +5573,32 @@ extern "sysv64" fn helper_tail_call(
                             && closure.code.fast_call != 0
                             && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
                         {
+                            let entry_target = jit.target(closure.code.entry);
+                            if closure.code.fast_call == 1 {
+                                let resolved_this = if closure.code.uses_lexical_this {
+                                    closure.lexical_this().unwrap_or(Value::Undefined)
+                                } else if closure.code.strict_or_arrow
+                                    || !matches!(bound.this, Value::Undefined | Value::Null)
+                                {
+                                    bound.this.clone()
+                                } else {
+                                    Value::Window
+                                };
+                                populate_call_ic_js(
+                                    heap,
+                                    call_ic,
+                                    obj.raw_bits(),
+                                    entry_target,
+                                    closure,
+                                    count_usize,
+                                    true,
+                                    Some(&resolved_this),
+                                );
+                                resolved_this.fast_drop();
+                            }
                             TailTarget::Js {
                                 fast_call: closure.code.fast_call,
-                                entry_target: jit.target(closure.code.entry),
+                                entry_target,
                                 closure: closure.clone(),
                                 callee_val: bound.target.clone(),
                                 bound_this: Some(bound.this.clone()),
@@ -5416,6 +5608,7 @@ extern "sysv64" fn helper_tail_call(
                         }
                     }
                     ObjectClass::Native(native) => {
+                        populate_call_ic_native(call_ic, obj.raw_bits(), native.as_ref(), true);
                         TailTarget::LeafNative(native.as_ref() as *const Native)
                     }
                     _ => TailTarget::Slow,
@@ -6270,9 +6463,15 @@ struct Compiler<'a> {
     call_commit_tail: usize,
     call_native_tail: usize,
     call_slow_tail: usize,
+    tail_call_commit_tail: usize,
+    tail_call_leaf_tail: usize,
+    tail_call_slow_tail: usize,
+    has_tail_calls: bool,
     code_has_cleanup: bool,
-    call_ics: Box<[std::cell::UnsafeCell<CallIc>]>,
+    call_ics: Box<[std::cell::UnsafeCell<CallIcPair>]>,
     call_ic_next: usize,
+    global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]>,
+    global_ic_next: usize,
     stubs: Vec<Stub>,
     block_start: usize,
 }
@@ -6322,7 +6521,37 @@ enum Stub {
         count: u32,
         method: u32,
         next_pc: usize,
-        call_ic_ptr: *mut CallIc,
+        call_ic_ptr: *mut CallIcPair,
+        cont: usize,
+    },
+    TailCallSlow {
+        check_leaf: usize,
+        slow_tail: usize,
+        count: u32,
+        op_pc: usize,
+        call_ic_ptr: *mut CallIcPair,
+        cont: usize,
+    },
+    GetGlobalSlow {
+        label: usize,
+        op_pc: usize,
+        name: u32,
+        global_ic_ptr: *mut GlobalIc,
+        cont: usize,
+    },
+    ThisGetPropSlow {
+        label: usize,
+        getter_slow: usize,
+        op_pc: usize,
+        name: u32,
+        ic: u32,
+        ic_ptr: *const PropIc,
+        cont: usize,
+    },
+    NumConstBinSlow {
+        label: usize,
+        op_pc: usize,
+        value_bits: u64,
         cont: usize,
     },
     GetPropSlow {
@@ -6361,11 +6590,21 @@ impl<'a> Compiler<'a> {
         let call_commit_tail = asm.label();
         let call_native_tail = asm.label();
         let call_slow_tail = asm.label();
+        let tail_call_commit_tail = asm.label();
+        let tail_call_leaf_tail = asm.label();
+        let tail_call_slow_tail = asm.label();
         let mut call_ic_count = 0usize;
+        let mut global_ic_count = 0usize;
+        let mut has_tail_calls = false;
         let mut code_has_cleanup = false;
         for op in &code.ops {
             match op {
                 Op::Call(_) | Op::CallMethod(_) => call_ic_count += 1,
+                Op::TailCallMethod(_) => {
+                    call_ic_count += 1;
+                    has_tail_calls = true;
+                }
+                Op::GetGlobal(_) => global_ic_count += 1,
                 Op::PushHandler { .. }
                 | Op::ChainStart
                 | Op::PushScope(_)
@@ -6375,8 +6614,11 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        let call_ics: Box<[std::cell::UnsafeCell<CallIc>]> = (0..call_ic_count)
-            .map(|_| std::cell::UnsafeCell::new(CallIc::EMPTY))
+        let call_ics: Box<[std::cell::UnsafeCell<CallIcPair>]> = (0..call_ic_count)
+            .map(|_| std::cell::UnsafeCell::new(CallIcPair::EMPTY))
+            .collect();
+        let global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]> = (0..global_ic_count)
+            .map(|_| std::cell::UnsafeCell::new(GlobalIc::EMPTY))
             .collect();
         Self {
             code,
@@ -6388,9 +6630,15 @@ impl<'a> Compiler<'a> {
             call_commit_tail,
             call_native_tail,
             call_slow_tail,
+            tail_call_commit_tail,
+            tail_call_leaf_tail,
+            tail_call_slow_tail,
+            has_tail_calls,
             code_has_cleanup,
             call_ics,
             call_ic_next: 0,
+            global_ics,
+            global_ic_next: 0,
             stubs: Vec::new(),
             block_start: 0,
         }
@@ -6404,7 +6652,7 @@ impl<'a> Compiler<'a> {
         self.asm.push(R13);
         self.asm.push(R14);
         self.asm.push(R15);
-        self.asm.sub_ri(RSP, 40);
+        self.asm.sub_ri(RSP, 56);
         self.asm.mov_rr(R_CTX, RDI);
         self.asm.mov_r_mem(R_RT, R_CTX, OFF_CTX_RT);
         self.asm.mov_r_mem(R_HEAP, R_CTX, OFF_CTX_HEAP);
@@ -6574,7 +6822,17 @@ impl<'a> Compiler<'a> {
             self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
             self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
             self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
-            self.asm.mov_m8_imm(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, 1);
+            self.asm.mov_m8_r(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, RSI);
+            self.asm.cmp_r8_imm(RSI, 1);
+            self.asm.jcc(CC_E, scope_commit_done);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS + 8);
+            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR1, RAX);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS + 8);
+            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN1, RAX);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR1);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS + 8, RAX);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN1);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS + 8, RAX);
             self.asm.bind(scope_commit_done);
 
             // off_ff_callee_this == 0 so rdi points directly to callee_this
@@ -6634,8 +6892,6 @@ impl<'a> Compiler<'a> {
             self.asm.jmp(do_helper_native);
 
             self.asm.bind(check_generic_native);
-            self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NATIVE);
-            self.asm.jcc(CC_NE, self.call_slow_tail);
             self.asm.mov_mem_r(RSP, 0, R8);
             self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
             self.asm.bind(do_helper_native);
@@ -6656,6 +6912,10 @@ impl<'a> Compiler<'a> {
             self.asm.jmp_r(RAX);
         }
 
+        if self.has_tail_calls {
+            self.emit_tail_call_tails();
+        }
+
         // direct JIT-to-JIT tail jump: reloads sp/regs and jumps to next_target
         self.asm.bind(self.dispatch_next);
         self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
@@ -6665,7 +6925,7 @@ impl<'a> Compiler<'a> {
 
         self.asm.bind(self.epilogue);
         self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.add_ri(RSP, 40);
+        self.asm.add_ri(RSP, 56);
         self.asm.pop(R15);
         self.asm.pop(R14);
         self.asm.pop(R13);
@@ -6673,6 +6933,237 @@ impl<'a> Compiler<'a> {
         self.asm.pop(RBX);
         self.asm.pop(RBP);
         self.asm.ret();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_tail_call_tails(&mut self) {
+        // shared inline fast-frame reuse tail for Op::TailCallMethod
+        // inputs: RDI=ff, R9=ic, RSI=scope_switch(0..=2), R10=new_regs, R11=new_sp, RDX=max_pushes*16, RCX=count
+        let drop_loop = self.asm.label();
+        let drop_noncopy = self.asm.label();
+        let drop_done = self.asm.label();
+        let drop_old_this = self.asm.label();
+        let old_this_done = self.asm.label();
+        let load_stack_this = self.asm.label();
+        let this_stored = self.asm.label();
+        let copy_loop = self.asm.label();
+        let copy_done = self.asm.label();
+        let fill_loop = self.asm.label();
+        let fill_done = self.asm.label();
+        let scope_done = self.asm.label();
+        let switch2 = self.asm.label();
+        let install1 = self.asm.label();
+        let save_only1 = self.asm.label();
+        let install2 = self.asm.label();
+
+        self.asm.bind(self.tail_call_commit_tail);
+        self.asm.mov_rr(R8, RCX);
+        self.asm.shl_ri(R8, 4);
+        self.asm.mov_rr(RAX, R_SP);
+        self.asm.sub_rr(RAX, R8);
+        self.asm.lea_mem(R8, RAX, -2 * VAL_SIZE);
+        self.asm.mov_rr(RAX, R_REGS);
+        self.asm.bind(drop_loop);
+        self.asm.cmp_r_r(RAX, R8);
+        self.asm.jcc(CC_AE, drop_done);
+        self.asm.cmp_m8_imm(RAX, 0, VALUE_TAG_ARRAY_ITER);
+        self.asm.jcc(CC_A, drop_noncopy);
+        self.asm.add_ri(RAX, VAL_SIZE);
+        self.asm.jmp(drop_loop);
+
+        self.asm.bind(drop_done);
+        self.asm
+            .cmp_m8_imm(RDI, OFF_FF_CALLEE_THIS, VALUE_TAG_ARRAY_ITER);
+        self.asm.jcc(CC_A, drop_old_this);
+        self.asm.bind(old_this_done);
+
+        self.asm
+            .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+        self.asm.jcc(CC_E, load_stack_this);
+        self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
+        self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+        self.asm.jmp(this_stored);
+        self.asm.bind(load_stack_this);
+        self.asm.movdqu_load(XMM0, R8, 0);
+        self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+        self.asm.bind(this_stored);
+
+        // store callee handle at caller_return_base (new_regs - VAL_SIZE) for materialization
+        self.asm.movdqu_load(XMM0, R8, VAL_SIZE);
+        self.asm.movdqu_store(R10, -VAL_SIZE, XMM0);
+
+        self.asm.add_ri(R8, 2 * VAL_SIZE);
+        self.asm.mov_rr(RAX, R10);
+        self.asm.test_r32(RCX, RCX);
+        self.asm.jcc(CC_E, copy_done);
+        self.asm.bind(copy_loop);
+        self.asm.movdqu_load(XMM0, R8, 0);
+        self.asm.movdqu_store(RAX, 0, XMM0);
+        self.asm.add_ri(R8, VAL_SIZE);
+        self.asm.add_ri(RAX, VAL_SIZE);
+        self.asm.sub_ri(RCX, 1);
+        self.asm.jcc(CC_NE, copy_loop);
+        self.asm.bind(copy_done);
+
+        self.asm.cmp_r_r(RAX, R11);
+        self.asm.jcc(CC_AE, fill_done);
+        self.asm.bind(fill_loop);
+        self.asm.mov_m8_imm(RAX, 0, VALUE_TAG_UNDEFINED);
+        self.asm.add_ri(RAX, VAL_SIZE);
+        self.asm.cmp_r_r(RAX, R11);
+        self.asm.jcc(CC_B, fill_loop);
+        self.asm.bind(fill_done);
+
+        self.asm.test_r32(RSI, RSI);
+        self.asm.jcc(CC_E, scope_done);
+        self.asm.movzx_r_m8(RCX, RDI, OFF_FF_SCOPE_RESTORE);
+        self.asm.cmp_r8_imm(RSI, 1);
+        self.asm.jcc(CC_NE, switch2);
+        self.asm.test_r32(RCX, RCX);
+        self.asm.jcc(CC_NE, install1);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR0, RAX);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN0, RAX);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_RAW, RAX);
+        self.asm.movzx_r_m8(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
+        self.asm.mov_m8_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_DEPTH, RAX);
+        self.asm.mov_m8_imm(RDI, OFF_FF_SCOPE_RESTORE, 1);
+        self.asm.bind(install1);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR0);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN0);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
+        self.asm.mov_m8_imm(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, 1);
+        self.asm.jmp(scope_done);
+
+        self.asm.bind(switch2);
+        self.asm.cmp_r8_imm(RCX, 2);
+        self.asm.jcc(CC_AE, install2);
+        self.asm.test_r32(RCX, RCX);
+        self.asm.jcc(CC_NE, save_only1);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR0, RAX);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN0, RAX);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_RAW, RAX);
+        self.asm.movzx_r_m8(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
+        self.asm.mov_m8_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_DEPTH, RAX);
+        self.asm.bind(save_only1);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS + 8);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR1, RAX);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS + 8);
+        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN1, RAX);
+        self.asm.mov_m8_imm(RDI, OFF_FF_SCOPE_RESTORE, 2);
+        self.asm.bind(install2);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR0);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN0);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR1);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS + 8, RAX);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN1);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS + 8, RAX);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
+        self.asm.mov_m8_imm(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, 2);
+        self.asm.bind(scope_done);
+
+        self.asm.mov_mem_r(RDI, OFF_FF_CALLEE_REGS, R10);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RDI);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
+        self.asm.sub_rr(RAX, RDX);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
+        self.asm.shr_ri(RDX, 4);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RDX);
+        self.asm.mov_rr(R_REGS, R10);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
+        self.asm.mov_rr(R_SP, R11);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
+        self.asm.jmp_r(RAX);
+
+        self.asm.bind(drop_noncopy);
+        self.asm.mov_mem_r(RSP, SCRATCH_VAL, RDI);
+        self.asm.mov_mem_r(RSP, SCRATCH_VAL + 8, R9);
+        self.asm.mov_mem_r(RSP, SCRATCH_TMP, RSI);
+        self.asm.mov_mem_r(RSP, SCRATCH_TMP + 8, R11);
+        self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, RDX);
+        self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, RCX);
+        self.asm.mov_mem_r(RSP, SCRATCH_SAVE2, R8);
+        self.asm.mov_rr(RDI, RAX);
+        self.asm.mov_rr(RSI, R8);
+        self.asm.call_abs(helper_drop_range as *const () as usize);
+        self.asm.mov_r_mem(RDI, RSP, SCRATCH_VAL);
+        self.asm.mov_r_mem(R9, RSP, SCRATCH_VAL + 8);
+        self.asm.mov_r_mem(RSI, RSP, SCRATCH_TMP);
+        self.asm.mov_r_mem(R11, RSP, SCRATCH_TMP + 8);
+        self.asm.mov_r_mem(RDX, RSP, SCRATCH_SAVE0);
+        self.asm.mov_r_mem(RCX, RSP, SCRATCH_SAVE1);
+        self.asm.mov_r_mem(R8, RSP, SCRATCH_SAVE2);
+        self.asm.mov_r_mem(R10, RDI, OFF_FF_CALLER_RET_BASE);
+        self.asm.add_ri(R10, VAL_SIZE);
+        self.asm.jmp(drop_done);
+
+        self.asm.bind(drop_old_this);
+        self.asm.mov_mem_r(RSP, SCRATCH_VAL, RDI);
+        self.asm.mov_mem_r(RSP, SCRATCH_VAL + 8, R9);
+        self.asm.mov_mem_r(RSP, SCRATCH_TMP, RSI);
+        self.asm.mov_mem_r(RSP, SCRATCH_TMP + 8, R11);
+        self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, RDX);
+        self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, RCX);
+        self.asm.mov_mem_r(RSP, SCRATCH_SAVE2, R8);
+        self.asm
+            .call_abs(helper_drop_in_place as *const () as usize);
+        self.asm.mov_r_mem(RDI, RSP, SCRATCH_VAL);
+        self.asm.mov_r_mem(R9, RSP, SCRATCH_VAL + 8);
+        self.asm.mov_r_mem(RSI, RSP, SCRATCH_TMP);
+        self.asm.mov_r_mem(R11, RSP, SCRATCH_TMP + 8);
+        self.asm.mov_r_mem(RDX, RSP, SCRATCH_SAVE0);
+        self.asm.mov_r_mem(RCX, RSP, SCRATCH_SAVE1);
+        self.asm.mov_r_mem(R8, RSP, SCRATCH_SAVE2);
+        self.asm.mov_r_mem(R10, RDI, OFF_FF_CALLER_RET_BASE);
+        self.asm.add_ri(R10, VAL_SIZE);
+        self.asm.jmp(old_this_done);
+
+        // shared leaf-native tail call path (only reached when fast_depth > 0)
+        // inputs: R9=matched CallIc, RSI=count, RDX=op_pc, RCX=next_label, R8=call_ic_pair_ptr
+        let leaf_miss = self.asm.label();
+        self.asm.bind(self.tail_call_leaf_tail);
+        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_LEAF_FN);
+        self.asm.jcc(CC_NE, self.tail_call_slow_tail);
+        self.asm.mov_mem_r(RSP, 0, RSI);
+        self.asm.mov_mem_r(RSP, 8, RDX);
+        self.asm.mov_mem_r(RSP, 16, RCX);
+        self.asm.mov_mem_r(RSP, 24, R8);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+        self.asm.mov_rr(RDI, R_CTX);
+        self.asm.mov_ri32(RDX, 1);
+        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
+        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
+        self.asm.call_r(RAX);
+        self.asm.test_r32(RAX, RAX);
+        self.asm.jcc(CC_E, leaf_miss);
+        self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
+        self.asm.jmp(self.return_entry);
+
+        self.asm.bind(leaf_miss);
+        self.asm.mov_r_mem(RSI, RSP, 0);
+        self.asm.mov_r_mem(RDX, RSP, 8);
+        self.asm.mov_r_mem(RCX, RSP, 16);
+        self.asm.mov_r_mem(R8, RSP, 24);
+
+        self.asm.bind(self.tail_call_slow_tail);
+        self.asm.mov_mem_r(RSP, 0, RCX);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+        self.asm.mov_rr(RDI, R_CTX);
+        self.asm.call_abs(helper_tail_call as *const () as usize);
+        self.emit_check_helper_status();
+        self.asm.mov_r_mem(RAX, RSP, 0);
+        self.asm.jmp_r(RAX);
     }
 
     // checks status in EAX after a full-sync helper: 0 -> reload & continue, 4 -> tail-jump, else -> epilogue
@@ -6709,7 +7200,7 @@ impl<'a> Compiler<'a> {
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
         self.asm.jcc(CC_NE, slow);
         self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.add_m64_imm(RCX, 0, 1);
+        self.asm.add_m32_imm(RCX, 0, 1);
         self.asm.jmp(done);
         self.asm.bind(slow);
         self.asm.lea_mem(RDI, base, disp);
@@ -6727,9 +7218,9 @@ impl<'a> Compiler<'a> {
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
         self.asm.jcc(CC_NE, slow);
         self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.sub_m64_imm(RCX, 0, 1);
+        self.asm.sub_m32_imm(RCX, 0, 1);
         self.asm.jcc(CC_NE, done);
-        self.asm.add_m64_imm(RCX, 0, 1);
+        self.asm.add_m32_imm(RCX, 0, 1);
         self.asm.bind(slow);
         self.asm.lea_mem(RDI, base, disp);
         self.asm
@@ -6739,13 +7230,12 @@ impl<'a> Compiler<'a> {
 
     fn emit_truthy_branch(&mut self, base: u8, disp: i32, if_true: usize, if_false: usize) {
         let check_num = self.asm.label();
-        let check_str = self.asm.label();
+        let check_obj_arr = self.asm.label();
         let check_other = self.asm.label();
         self.asm.movzx_r_m8(RAX, base, disp);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-        self.asm.jcc(CC_E, if_false);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-        self.asm.jcc(CC_E, if_false);
+        // undefined(0), null(1), uninitialized(2) are all falsy
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+        self.asm.jcc(CC_BE, if_false);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
         self.asm.jcc(CC_NE, check_num);
         self.asm.cmp_m8_imm(base, disp + 8, 0);
@@ -6754,7 +7244,7 @@ impl<'a> Compiler<'a> {
 
         self.asm.bind(check_num);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
-        self.asm.jcc(CC_NE, check_str);
+        self.asm.jcc(CC_NE, check_obj_arr);
         self.asm.movsd_load(XMM0, base, disp + 8);
         self.asm.xorpd(XMM1, XMM1);
         self.asm.ucomisd(XMM0, XMM1);
@@ -6762,7 +7252,10 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_E, if_false);
         self.asm.jmp(if_true);
 
-        self.asm.bind(check_str);
+        self.asm.bind(check_obj_arr);
+        // object(5) and array(6) are always truthy (al > 4 already)
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
+        self.asm.jcc(CC_BE, if_true);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
         self.asm.jcc(CC_NE, check_other);
         self.asm.mov_r_mem(RCX, base, disp + 8);
@@ -6771,15 +7264,72 @@ impl<'a> Compiler<'a> {
         self.asm.jmp(if_false);
 
         self.asm.bind(check_other);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_E, if_true);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
-        self.asm.jcc(CC_E, if_true);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_ELEMENT);
         self.asm.jcc(CC_E, if_true);
         self.asm.lea_mem(RDI, base, disp);
         self.asm.call_abs(helper_truthy_slow as *const () as usize);
         self.asm.test_r32(RAX, RAX);
+        self.asm.jcc(CC_NE, if_true);
+        self.asm.jmp(if_false);
+    }
+
+    // pops top of vm_stack, dropping only non-Copy variants, and branches on JS truthiness
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_truthy_branch_pop(&mut self, if_true: usize, if_false: usize) {
+        let check_num = self.asm.label();
+        let check_obj_arr = self.asm.label();
+        let check_other = self.asm.label();
+        let str_false = self.asm.label();
+        let slow_truthy = self.asm.label();
+        self.asm.sub_ri(R_SP, VAL_SIZE);
+        self.asm.movzx_r_m8(RAX, R_SP, 0);
+        // undefined(0), null(1), uninitialized(2) are falsy and copy
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+        self.asm.jcc(CC_BE, if_false);
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
+        self.asm.jcc(CC_NE, check_num);
+        self.asm.cmp_m8_imm(R_SP, 8, 0);
+        self.asm.jcc(CC_NE, if_true);
+        self.asm.jmp(if_false);
+
+        self.asm.bind(check_num);
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
+        self.asm.jcc(CC_NE, check_obj_arr);
+        self.asm.movsd_load(XMM0, R_SP, 8);
+        self.asm.xorpd(XMM1, XMM1);
+        self.asm.ucomisd(XMM0, XMM1);
+        self.asm.jcc(CC_P, if_false);
+        self.asm.jcc(CC_E, if_false);
+        self.asm.jmp(if_true);
+
+        self.asm.bind(check_obj_arr);
+        // object(5) and array(6) are truthy and copy
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
+        self.asm.jcc(CC_BE, if_true);
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
+        self.asm.jcc(CC_NE, check_other);
+        self.asm.mov_r_mem(RCX, R_SP, 8);
+        self.asm.cmp_m64_imm(RCX, 8, 0);
+        self.asm.jcc(CC_E, str_false);
+        self.emit_drop_string(R_SP, 0);
+        self.asm.jmp(if_true);
+        self.asm.bind(str_false);
+        self.emit_drop_string(R_SP, 0);
+        self.asm.jmp(if_false);
+
+        self.asm.bind(check_other);
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ELEMENT);
+        self.asm.jcc(CC_NE, slow_truthy);
+        self.emit_drop_value(R_SP, 0);
+        self.asm.jmp(if_true);
+
+        self.asm.bind(slow_truthy);
+        self.asm.mov_rr(RDI, R_SP);
+        self.asm.call_abs(helper_truthy_slow as *const () as usize);
+        self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
+        self.asm.movzx_r_m8(RAX, R_SP, 0);
+        self.emit_drop_value(R_SP, 0);
+        self.asm.cmp_m8_imm(RSP, SCRATCH_TMP, 0);
         self.asm.jcc(CC_NE, if_true);
         self.asm.jmp(if_false);
     }
@@ -6877,6 +7427,7 @@ impl<'a> Compiler<'a> {
     ) {
         let replace_in_place = recv_base == out_base && recv_disp == out_disp;
         let matched = self.asm.label();
+        let poly_probe = self.asm.label();
         let check_proto = self.asm.label();
         let check_missing = self.asm.label();
         let check_getter = self.asm.label();
@@ -6900,18 +7451,9 @@ impl<'a> Compiler<'a> {
         self.asm.test_r32(RAX, RAX);
         self.asm.jcc(CC_E, miss);
         self.asm.mov_ri64(R9, ic_ptr as u64);
-        // check mono entries[0..MONO_COUNT]
-        for i in 0..MONO_COUNT {
-            if i > 0 {
-                self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-            }
-            self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
-            if i + 1 < MONO_COUNT {
-                self.asm.jcc(CC_E, matched);
-            } else {
-                self.asm.jcc(CC_NE, miss);
-            }
-        }
+        // fall through on monomorphic entry[0] hit; probe entries[1..MONO_COUNT] out of line
+        self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
+        self.asm.jcc(CC_NE, poly_probe);
 
         self.asm.bind(matched);
         self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_DATA);
@@ -6923,16 +7465,25 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
         self.asm.add_rr(R10, RDX);
         self.asm.movzx_r_m8(RAX, R10, 0);
+        // binding(65), constbinding(66), and accessor(>=67) all sit at >= value_tag_binding
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_COUNT);
         self.asm.jcc(CC_AE, miss);
         self.asm.movdqu_load(XMM0, R10, 0);
         self.asm.movdqu_store(out_base, out_disp, XMM0);
         self.emit_clone_value(out_base, out_disp);
         self.asm.jmp(done);
+
+        self.asm.bind(poly_probe);
+        for i in 1..MONO_COUNT {
+            self.asm.add_ri(R9, MONO_ENTRY_SIZE);
+            self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
+            if i + 1 < MONO_COUNT {
+                self.asm.jcc(CC_E, matched);
+            } else {
+                self.asm.jcc(CC_E, matched);
+                self.asm.jmp(miss);
+            }
+        }
 
         // 1-level prototype data property hit
         self.asm.bind(check_proto);
@@ -6956,10 +7507,6 @@ impl<'a> Compiler<'a> {
         self.asm.add_rr(R10, RDX);
         self.asm.movzx_r_m8(RAX, R10, 0);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_COUNT);
         self.asm.jcc(CC_AE, miss);
         self.asm.movdqu_load(XMM0, R10, 0);
         self.asm.movdqu_store(out_base, out_disp, XMM0);
@@ -7064,6 +7611,29 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_NE, miss);
 
         self.asm.bind(string_len);
+        let string_len_slow = self.asm.label();
+        self.asm.mov_r_mem(RDX, recv_base, recv_disp + 8);
+        // ascii_yes (1) at header offset +4 means byte len == utf-16 len
+        self.asm.cmp_m32_imm(RDX, 4, 1);
+        self.asm.jcc(CC_NE, string_len_slow);
+        self.asm.mov_r_mem(RAX, RDX, 8);
+        if replace_in_place {
+            let str_len_drop_slow = self.asm.label();
+            self.asm.sub_m32_imm(RDX, 0, 1);
+            self.asm.jcc(CC_E, str_len_drop_slow);
+            self.asm.cvtsi2sd_r64(XMM0, RAX);
+            self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
+            self.asm.movsd_store(out_base, out_disp + 8, XMM0);
+            self.asm.jmp(done);
+            self.asm.bind(str_len_drop_slow);
+            self.asm.add_m32_imm(RDX, 0, 1);
+        } else {
+            self.asm.cvtsi2sd_r64(XMM0, RAX);
+            self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
+            self.asm.movsd_store(out_base, out_disp + 8, XMM0);
+            self.asm.jmp(done);
+        }
+        self.asm.bind(string_len_slow);
         self.asm.lea_mem(RDI, recv_base, recv_disp);
         self.asm.lea_mem(RSI, out_base, out_disp);
         self.asm.mov_ri32(RDX, u32::from(replace_in_place));
@@ -7088,10 +7658,6 @@ impl<'a> Compiler<'a> {
         self.asm.add_rr(R10, RDX);
         self.asm.movzx_r_m8(RAX, R10, 0);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_COUNT);
         self.asm.jcc(CC_AE, miss);
         if replace_in_place {
             // drop non-Copy String receiver when replacing in place on vm_stack
@@ -7117,6 +7683,7 @@ impl<'a> Compiler<'a> {
         miss: usize,
     ) {
         let matched = self.asm.label();
+        let poly_probe = self.asm.label();
         self.asm.cmp_m8_imm(obj_base, obj_disp, VALUE_TAG_OBJECT);
         self.asm.jcc(CC_NE, miss);
         self.asm.mov_r_mem(RCX, obj_base, obj_disp + 8);
@@ -7124,24 +7691,16 @@ impl<'a> Compiler<'a> {
         self.asm
             .test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_ORDINARY);
         self.asm.jcc(CC_E, miss);
+        // reject both SHARED_PRIMITIVE_CAP (u32::MAX - 1) and SHARED_CAP (u32::MAX)
         self.asm
-            .cmp_m32_imm(R8, OFF_OBJ_PROPS_CAP, SHARED_CAP as i32);
-        self.asm.jcc(CC_E, miss);
+            .cmp_m32_imm(R8, OFF_OBJ_PROPS_CAP, SHARED_PRIMITIVE_CAP as i32);
+        self.asm.jcc(CC_AE, miss);
         self.asm.mov_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
         self.asm.test_r32(RAX, RAX);
         self.asm.jcc(CC_E, miss);
         self.asm.mov_ri64(R9, ic_ptr as u64);
-        for i in 0..MONO_COUNT {
-            if i > 0 {
-                self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-            }
-            self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
-            if i + 1 < MONO_COUNT {
-                self.asm.jcc(CC_E, matched);
-            } else {
-                self.asm.jcc(CC_NE, miss);
-            }
-        }
+        self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
+        self.asm.jcc(CC_NE, poly_probe);
 
         self.asm.bind(matched);
         self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_DATA);
@@ -7154,10 +7713,6 @@ impl<'a> Compiler<'a> {
         self.asm.add_rr(R10, RDX);
         self.asm.movzx_r_m8(RAX, R10, 0);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-        self.asm.jcc(CC_E, miss);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_COUNT);
         self.asm.jcc(CC_AE, miss);
         let non_copy = self.asm.label();
         let done = self.asm.label();
@@ -7174,6 +7729,18 @@ impl<'a> Compiler<'a> {
             self.asm.sub_ri(R_SP, VAL_SIZE);
         }
         self.asm.jmp(done);
+
+        self.asm.bind(poly_probe);
+        for i in 1..MONO_COUNT {
+            self.asm.add_ri(R9, MONO_ENTRY_SIZE);
+            self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
+            if i + 1 < MONO_COUNT {
+                self.asm.jcc(CC_E, matched);
+            } else {
+                self.asm.jcc(CC_E, matched);
+                self.asm.jmp(miss);
+            }
+        }
 
         self.asm.bind(non_copy);
         self.asm.movdqu_load(XMM0, R10, 0);
@@ -7224,31 +7791,22 @@ impl<'a> Compiler<'a> {
             self.asm.jmp(ret_false);
         } else {
             let check_r_nullish = self.asm.label();
-            let l_is_nullish = self.asm.label();
-            self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-            self.asm.jcc(CC_E, l_is_nullish);
+            // undefined(0) and null(1) are contiguous
             self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_NE, check_r_nullish);
-            self.asm.bind(l_is_nullish);
-            self.asm.cmp_r8_imm(RCX, VALUE_TAG_UNDEFINED);
-            self.asm.jcc(CC_E, ret_true);
+            self.asm.jcc(CC_A, check_r_nullish);
             self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_E, ret_true);
+            self.asm.jcc(CC_BE, ret_true);
             self.asm.jmp(ret_false);
 
             self.asm.bind(check_r_nullish);
-            self.asm.cmp_r8_imm(RCX, VALUE_TAG_UNDEFINED);
-            self.asm.jcc(CC_E, ret_false);
             self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_E, ret_false);
+            self.asm.jcc(CC_BE, ret_false);
             self.asm.jmp(slow);
         }
 
         self.asm.bind(same_tag);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-        self.asm.jcc(CC_E, ret_true);
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-        self.asm.jcc(CC_E, ret_true);
+        self.asm.jcc(CC_BE, ret_true);
 
         let not_bool = self.asm.label();
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
@@ -7271,13 +7829,10 @@ impl<'a> Compiler<'a> {
         self.asm.jmp(ret_false);
 
         self.asm.bind(not_num);
-        let not_handle = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_E, not_handle);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
         let check_str = self.asm.label();
-        self.asm.jcc(CC_NE, check_str);
-        self.asm.bind(not_handle);
+        // object(5) and array(6) are contiguous right above number(4)
+        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
+        self.asm.jcc(CC_A, check_str);
         self.asm.mov_r_mem(RDX, lbase, ldisp + 8);
         self.asm.cmp_r_mem(RDX, rbase, rdisp + 8);
         self.asm.jcc(CC_E, ret_true);
@@ -7543,9 +8098,9 @@ impl<'a> Compiler<'a> {
     fn emit_drop_string(&mut self, base: u8, disp: i32) {
         let done = self.asm.label();
         self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.sub_m64_imm(RCX, 0, 1);
+        self.asm.sub_m32_imm(RCX, 0, 1);
         self.asm.jcc(CC_NE, done);
-        self.asm.add_m64_imm(RCX, 0, 1);
+        self.asm.add_m32_imm(RCX, 0, 1);
         self.asm.lea_mem(RDI, base, disp);
         self.asm
             .call_abs(helper_drop_in_place as *const () as usize);
@@ -7707,6 +8262,148 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_this_get_prop(&mut self, op_pc: usize, name: u32, ic: u32, end_pc: usize) {
+        let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
+        let miss = self.asm.label();
+        let getter_slow = self.asm.label();
+        self.stubs.push(Stub::ThisGetPropSlow {
+            label: miss,
+            getter_slow,
+            op_pc,
+            name,
+            ic,
+            ic_ptr,
+            cont: self.pc_labels[end_pc],
+        });
+        self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_THIS_PTR);
+        self.emit_mono_ic_get(ic_ptr, R11, 0, R_SP, 0, miss, getter_slow);
+        self.asm.add_ri(R_SP, VAL_SIZE);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_const_num_bin(
+        &mut self,
+        op_pc: usize,
+        value: f64,
+        bin_op: BinaryOperator,
+        end_pc: usize,
+    ) {
+        let slow = self.asm.label();
+        let bits = value.to_bits();
+        self.stubs.push(Stub::NumConstBinSlow {
+            label: slow,
+            op_pc: op_pc + 1,
+            value_bits: bits,
+            cont: self.pc_labels[end_pc],
+        });
+        self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_NUMBER);
+        self.asm.jcc(CC_NE, slow);
+        self.asm.movsd_load(XMM0, R_SP, -VAL_SIZE + 8);
+        self.asm.mov_ri64(RAX, bits);
+        self.asm.movq_xmm_r(XMM1, RAX);
+        match bin_op {
+            BinaryOperator::Add => self.asm.addsd(XMM0, XMM1),
+            BinaryOperator::Subtract => self.asm.subsd(XMM0, XMM1),
+            BinaryOperator::Multiply => self.asm.mulsd(XMM0, XMM1),
+            BinaryOperator::Divide => self.asm.divsd(XMM0, XMM1),
+            _ => unreachable!(),
+        }
+        self.asm.movsd_store(R_SP, -VAL_SIZE + 8, XMM0);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_const_num_cmp_jump(
+        &mut self,
+        op_pc: usize,
+        value: f64,
+        cmp_op: BinaryOperator,
+        target: usize,
+        end_pc: usize,
+    ) {
+        let cmp_pc = op_pc + 1;
+        let end_label = self.pc_labels[end_pc];
+        let bits = value.to_bits();
+        match cmp_op {
+            BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual => {
+                let slow = self.asm.label();
+                self.stubs.push(Stub::NumConstBinSlow {
+                    label: slow,
+                    op_pc: cmp_pc,
+                    value_bits: bits,
+                    cont: end_label,
+                });
+                self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, slow);
+                self.asm.movsd_load(XMM0, R_SP, -VAL_SIZE + 8);
+                self.asm.mov_ri64(RAX, bits);
+                self.asm.movq_xmm_r(XMM1, RAX);
+                self.asm.sub_ri(R_SP, VAL_SIZE);
+                let cc_true = match cmp_op {
+                    BinaryOperator::Greater => {
+                        self.asm.ucomisd(XMM0, XMM1);
+                        CC_A
+                    }
+                    BinaryOperator::GreaterEqual => {
+                        self.asm.ucomisd(XMM0, XMM1);
+                        CC_AE
+                    }
+                    BinaryOperator::Less => {
+                        self.asm.ucomisd(XMM1, XMM0);
+                        CC_A
+                    }
+                    BinaryOperator::LessEqual => {
+                        self.asm.ucomisd(XMM1, XMM0);
+                        CC_AE
+                    }
+                    _ => unreachable!(),
+                };
+                self.asm.jcc(cc_true, end_label);
+                if target <= cmp_pc {
+                    self.emit_safepoint_inline(cmp_pc, target, true);
+                }
+                self.asm.jmp(self.pc_labels[target]);
+            }
+            BinaryOperator::StrictEqual | BinaryOperator::StrictNotEqual => {
+                let not_num = self.asm.label();
+                let take_jump = self.asm.label();
+                self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, not_num);
+                self.asm.movsd_load(XMM0, R_SP, -VAL_SIZE + 8);
+                self.asm.mov_ri64(RAX, bits);
+                self.asm.movq_xmm_r(XMM1, RAX);
+                self.asm.sub_ri(R_SP, VAL_SIZE);
+                self.asm.ucomisd(XMM0, XMM1);
+                if matches!(cmp_op, BinaryOperator::StrictEqual) {
+                    self.asm.jcc(CC_P, take_jump);
+                    self.asm.jcc(CC_E, end_label);
+                    self.asm.jmp(take_jump);
+                } else {
+                    self.asm.jcc(CC_P, end_label);
+                    self.asm.jcc(CC_NE, end_label);
+                    self.asm.jmp(take_jump);
+                }
+                self.asm.bind(not_num);
+                self.asm.sub_ri(R_SP, VAL_SIZE);
+                // al still holds the non-number lhs tag
+                self.emit_drop_value(R_SP, 0);
+                if matches!(cmp_op, BinaryOperator::StrictNotEqual) {
+                    self.asm.jmp(end_label);
+                }
+                self.asm.bind(take_jump);
+                if target <= cmp_pc {
+                    self.emit_safepoint_inline(cmp_pc, target, true);
+                }
+                self.asm.jmp(self.pc_labels[target]);
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn emit_all(&mut self) {
         self.emit_prologue();
         let ops_len = self.code.ops.len();
@@ -7795,6 +8492,51 @@ impl<'a> Compiler<'a> {
                     op_pc += 2;
                     continue;
                 }
+            } else if matches!(op, Op::This)
+                && op_pc + 1 < ops_len
+                && !is_target[op_pc + 1]
+                && let Op::GetProp { name, ic } = self.code.ops[op_pc + 1]
+            {
+                self.emit_this_get_prop(op_pc, name, ic, op_pc + 2);
+                op_pc += 2;
+                continue;
+            } else if let Op::Number(value) = op
+                && op_pc + 1 < ops_len
+                && !is_target[op_pc + 1]
+            {
+                match self.code.ops[op_pc + 1] {
+                    Op::Binary(
+                        bin_op @ (BinaryOperator::Add
+                        | BinaryOperator::Subtract
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide),
+                    ) => {
+                        self.emit_const_num_bin(op_pc, value, bin_op, op_pc + 2);
+                        op_pc += 2;
+                        continue;
+                    }
+                    Op::JumpIfNotCompare {
+                        op:
+                            cmp_op @ (BinaryOperator::Less
+                            | BinaryOperator::LessEqual
+                            | BinaryOperator::Greater
+                            | BinaryOperator::GreaterEqual
+                            | BinaryOperator::StrictEqual
+                            | BinaryOperator::StrictNotEqual),
+                        target,
+                    } => {
+                        self.emit_const_num_cmp_jump(
+                            op_pc,
+                            value,
+                            cmp_op,
+                            target as usize,
+                            op_pc + 2,
+                        );
+                        op_pc += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             self.emit_op(op_pc, op);
             op_pc += 1;
@@ -7843,7 +8585,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_STRING);
                 self.asm.mov_ri64(RAX, raw_ptr);
                 self.asm.mov_mem_r(R_SP, 8, RAX);
-                self.asm.add_m64_imm(RAX, 0, 1);
+                self.asm.add_m32_imm(RAX, 0, 1);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::GlobalThis => {
@@ -7990,9 +8732,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-                self.asm.jcc(CC_E, binding);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-                self.asm.jcc(CC_E, binding);
+                self.asm.jcc(CC_AE, binding);
                 self.asm.movdqu_load(XMM0, R10, off);
                 self.asm.movdqu_store(R_SP, 0, XMM0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
@@ -8016,9 +8756,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-                self.asm.jcc(CC_E, slow);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_AE, slow);
                 self.emit_overwrite_slot(R10, off, R_SP, -VAL_SIZE, true);
             }
             Op::SetLocalPop { depth, index } if (depth as usize) < SCOPE_CACHE_DEPTH => {
@@ -8029,9 +8767,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-                self.asm.jcc(CC_E, slow);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_AE, slow);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
                 self.emit_overwrite_slot(R10, off, R_SP, 0, false);
             }
@@ -8041,9 +8777,7 @@ impl<'a> Compiler<'a> {
                 self.emit_load_scope_ptr(depth, index, R10, slow);
                 self.asm.movzx_r_m8(RAX, R10, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-                self.asm.jcc(CC_E, slow);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_AE, slow);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
                 self.emit_overwrite_slot(R10, off, R_SP, 0, false);
             }
@@ -8104,15 +8838,23 @@ impl<'a> Compiler<'a> {
                 self.asm.movsd_store(R10, off + 8, XMM0);
             }
             Op::GetGlobal(name) => {
-                let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_ri64(RSI, code_ptr);
-                self.asm.mov_ri32(RDX, name);
-                self.asm.mov_rr(RCX, R_SP);
-                self.asm
-                    .call_abs(helper_get_global_leaf as *const () as usize);
-                self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
+                let global_ic_ptr = self.global_ics[self.global_ic_next].get();
+                self.global_ic_next += 1;
+                let miss = self.asm.label();
+                self.stubs.push(Stub::GetGlobalSlow {
+                    label: miss,
+                    op_pc,
+                    name,
+                    global_ic_ptr,
+                    cont: next_label,
+                });
+                self.asm.mov_ri64(R9, global_ic_ptr as u64);
+                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_GLOBAL_VER_PTR);
+                self.asm.mov_r_mem(RAX, RAX, 0);
+                self.asm.cmp_r_mem(RAX, R9, OFF_GLOBAL_IC_VER);
+                self.asm.jcc(CC_NE, miss);
+                self.asm.movdqu_load(XMM0, R9, OFF_GLOBAL_IC_VAL);
+                self.asm.movdqu_store(R_SP, 0, XMM0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::This => {
@@ -8288,11 +9030,12 @@ impl<'a> Compiler<'a> {
             }
             Op::SetIndex => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_HEAP);
-                self.asm.lea_mem(RSI, R_SP, -3 * VAL_SIZE);
-                self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
-                self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-                self.asm.mov_ri32(R8, 0);
+                self.asm.mov_rr(RDI, R_RT);
+                self.asm.mov_rr(RSI, R_HEAP);
+                self.asm.lea_mem(RDX, R_SP, -3 * VAL_SIZE);
+                self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
+                self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
+                self.asm.mov_ri32(R9, 0);
                 self.asm
                     .call_abs(helper_set_index_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
@@ -8301,11 +9044,12 @@ impl<'a> Compiler<'a> {
             }
             Op::SetIndexPop => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_HEAP);
-                self.asm.lea_mem(RSI, R_SP, -3 * VAL_SIZE);
-                self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
-                self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-                self.asm.mov_ri32(R8, 1);
+                self.asm.mov_rr(RDI, R_RT);
+                self.asm.mov_rr(RSI, R_HEAP);
+                self.asm.lea_mem(RDX, R_SP, -3 * VAL_SIZE);
+                self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
+                self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
+                self.asm.mov_ri32(R9, 1);
                 self.asm
                     .call_abs(helper_set_index_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
@@ -8349,10 +9093,8 @@ impl<'a> Compiler<'a> {
             Op::JumpIfNullishChain(_) => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-                self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_BE, slow);
             }
             Op::ArgumentsIterator => {
                 self.asm.mov_rr(RDI, R_CTX);
@@ -8547,10 +9289,8 @@ impl<'a> Compiler<'a> {
                     next_pc,
                 });
                 self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-                self.asm.jcc(CC_E, err_stub);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-                self.asm.jcc(CC_E, err_stub);
+                self.asm.jcc(CC_BE, err_stub);
             }
             Op::ToPropertyKey => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -8561,10 +9301,8 @@ impl<'a> Compiler<'a> {
                 let done = self.asm.label();
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-                self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_BE, slow);
                 self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
                 self.asm.jcc(CC_E, done);
@@ -8634,6 +9372,19 @@ impl<'a> Compiler<'a> {
                         | BinaryOperator::NotEqual
                 ) {
                     self.emit_equality_check(operator, R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE, slow);
+                    let drop_slow = self.asm.label();
+                    let drop_done = self.asm.label();
+                    // (tag_l | tag_r) <= 7 iff both operands are Copy (VALUE_TAG_ARRAY_ITER == 7)
+                    self.asm.movzx_r_m8(RCX, R_SP, -VAL_SIZE);
+                    self.asm.movzx_r_m8(RDX, R_SP, -2 * VAL_SIZE);
+                    self.asm.or_r32_rr(RCX, RDX);
+                    self.asm.cmp_r8_imm(RCX, VALUE_TAG_ARRAY_ITER);
+                    self.asm.jcc(CC_A, drop_slow);
+                    self.asm.sub_ri(R_SP, VAL_SIZE);
+                    self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
+                    self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
+                    self.asm.jmp(drop_done);
+                    self.asm.bind(drop_slow);
                     self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
                     self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
                     self.emit_drop_value(R_SP, -VAL_SIZE);
@@ -8643,6 +9394,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
                     self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
                     self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
+                    self.asm.bind(drop_done);
                 } else if matches!(operator, BinaryOperator::Add) {
                     let check_str = self.asm.label();
                     self.emit_numeric_binary(
@@ -8771,25 +9523,21 @@ impl<'a> Compiler<'a> {
             Op::JumpIfFalse(target) | Op::JumpIfTrue(target) => {
                 let jump_on_true = matches!(op, Op::JumpIfTrue(_));
                 let target = target as usize;
-                let take = self.asm.label();
-                let fall = self.asm.label();
-                if jump_on_true {
-                    self.emit_truthy_branch(R_SP, -VAL_SIZE, take, fall);
+                let take = if target <= op_pc {
+                    self.asm.label()
                 } else {
-                    self.emit_truthy_branch(R_SP, -VAL_SIZE, fall, take);
+                    self.pc_labels[target]
+                };
+                if jump_on_true {
+                    self.emit_truthy_branch_pop(take, next_label);
+                } else {
+                    self.emit_truthy_branch_pop(next_label, take);
                 }
-                self.asm.bind(take);
-                self.asm.sub_ri(R_SP, VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, 0);
-                self.emit_drop_value(R_SP, 0);
                 if target <= op_pc {
+                    self.asm.bind(take);
                     self.emit_safepoint_inline(op_pc, target, true);
+                    self.asm.jmp(self.pc_labels[target]);
                 }
-                self.asm.jmp(self.pc_labels[target]);
-                self.asm.bind(fall);
-                self.asm.sub_ri(R_SP, VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, 0);
-                self.emit_drop_value(R_SP, 0);
             }
             Op::JumpIfFalseKeep(target) | Op::JumpIfTrueKeep(target) => {
                 let jump_on_true = matches!(op, Op::JumpIfTrueKeep(_));
@@ -8809,10 +9557,8 @@ impl<'a> Compiler<'a> {
             Op::JumpIfNotNullishKeep(target) => {
                 let target = target as usize;
                 self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
-                self.asm.jcc(CC_E, next_label);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-                self.asm.jcc(CC_E, next_label);
+                self.asm.jcc(CC_BE, next_label);
                 if target <= op_pc {
                     self.emit_safepoint_inline(op_pc, target, true);
                 }
@@ -8907,13 +9653,25 @@ impl<'a> Compiler<'a> {
                             -VAL_SIZE,
                             slow,
                         );
+                        let drop_slow = self.asm.label();
+                        let check_res = self.asm.label();
+                        self.asm.movzx_r_m8(RCX, R_SP, -VAL_SIZE);
+                        self.asm.movzx_r_m8(RDX, R_SP, -2 * VAL_SIZE);
+                        self.asm.or_r32_rr(RCX, RDX);
+                        self.asm.cmp_r8_imm(RCX, VALUE_TAG_ARRAY_ITER);
+                        self.asm.jcc(CC_A, drop_slow);
+                        self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
+                        self.asm.jmp(check_res);
+                        self.asm.bind(drop_slow);
                         self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
                         self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
                         self.emit_drop_value(R_SP, -VAL_SIZE);
                         self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
                         self.emit_drop_value(R_SP, -2 * VAL_SIZE);
                         self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-                        self.asm.cmp_m8_imm(RSP, SCRATCH_TMP, 0);
+                        self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
+                        self.asm.bind(check_res);
+                        self.asm.test_r32(RAX, RAX);
                         self.asm.jcc(CC_NE, next_label);
                         if target <= op_pc {
                             self.emit_safepoint_inline(op_pc, target, true);
@@ -9155,15 +9913,7 @@ impl<'a> Compiler<'a> {
                 );
             }
             Op::TailCallMethod(count) => {
-                self.emit_safepoint_inline(op_pc, op_pc, false);
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                self.asm.mov_rr(RDI, R_CTX);
-                self.asm.mov_ri32(RSI, count as u32);
-                self.asm.mov_ri32(RDX, op_pc as u32);
-                self.asm.lea_rip_label(RCX, next_label);
-                self.asm.call_abs(helper_tail_call as *const () as usize);
-                self.emit_check_helper_status();
-                self.block_start = next_pc;
+                self.emit_tail_call_op(op_pc, next_pc, next_label, count as u32);
             }
             Op::Return => {
                 self.asm.mov_ri32(RSI, next_pc as u32);
@@ -9188,6 +9938,7 @@ impl<'a> Compiler<'a> {
         self.call_ic_next += 1;
         let check_native = self.asm.label();
         let slow_call = self.asm.label();
+        let ic_hit = self.asm.label();
         self.stubs.push(Stub::CallSlow {
             check_native,
             slow_call,
@@ -9204,13 +9955,17 @@ impl<'a> Compiler<'a> {
         self.asm.mov_ri64(R9, call_ic_ptr as u64);
         self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
         self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_E, ic_hit);
+        self.asm.add_ri(R9, CALL_IC_SIZE);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
         self.asm.jcc(CC_NE, slow_call);
+        self.asm.bind(ic_hit);
         self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
         self.asm.jcc(CC_NE, check_native);
 
         // pure x86-64 inline fast-frame call (zero rust call, zero rc clone)
         let scope_ok = self.asm.label();
-        let check_scope1 = self.asm.label();
+        let check_scope_switch = self.asm.label();
         self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
         self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_FAST_LIMIT);
         self.asm.jcc(CC_AE, slow_call);
@@ -9219,16 +9974,16 @@ impl<'a> Compiler<'a> {
         self.asm.test_r32(RDX, RDX);
         self.asm.jcc(CC_E, scope_ok);
         self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-        self.asm.jcc(CC_A, check_scope1);
+        self.asm.jcc(CC_A, check_scope_switch);
         self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
         self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
         self.asm.jcc(CC_E, scope_ok);
-        self.asm.bind(check_scope1);
-        self.asm.cmp_r8_imm(RDX, 1);
-        self.asm.jcc(CC_NE, slow_call);
+        self.asm.bind(check_scope_switch);
+        self.asm.cmp_r8_imm(RDX, 2);
+        self.asm.jcc(CC_A, slow_call);
         self.asm.cmp_m64_imm(R9, OFF_CALL_IC_SCOPE_PTR0, 0);
         self.asm.jcc(CC_E, slow_call);
-        self.asm.mov_ri32(RSI, 1);
+        self.asm.mov_rr(RSI, RDX);
         self.asm.bind(scope_ok);
 
         self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
@@ -9252,10 +10007,8 @@ impl<'a> Compiler<'a> {
                 .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
             self.asm.jcc(CC_NE, this_ready);
             self.asm.movzx_r_m8(RCX, R_SP, this_off);
-            self.asm.cmp_r8_imm(RCX, VALUE_TAG_UNDEFINED);
-            self.asm.jcc(CC_E, slow_call);
             self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_E, slow_call);
+            self.asm.jcc(CC_BE, slow_call);
             self.asm.jmp(this_ready);
             self.asm.bind(check_bound_recv);
             self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
@@ -9306,6 +10059,97 @@ impl<'a> Compiler<'a> {
         self.asm
             .mov_m32_imm(RDI, OFF_FF_CALLER_NEXT_PC, next_pc as i32);
         self.asm.jmp(self.call_commit_tail);
+        self.block_start = next_pc;
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_tail_call_op(&mut self, op_pc: usize, next_pc: usize, next_label: usize, count: u32) {
+        let call_ic_ptr = self.call_ics[self.call_ic_next].get();
+        self.call_ic_next += 1;
+        let check_leaf = self.asm.label();
+        let slow_tail = self.asm.label();
+        let ic_hit = self.asm.label();
+        self.stubs.push(Stub::TailCallSlow {
+            check_leaf,
+            slow_tail,
+            count,
+            op_pc,
+            call_ic_ptr,
+            cont: next_label,
+        });
+        self.emit_safepoint_inline(op_pc, op_pc, false);
+        self.asm.cmp_m32_imm(R_CTX, OFF_CTX_FAST_DEPTH, 0);
+        self.asm.jcc(CC_E, slow_tail);
+        let callee_off = -((count as i32 + 1) * VAL_SIZE);
+        self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
+        self.asm.jcc(CC_NE, slow_tail);
+        self.asm.mov_ri64(R9, call_ic_ptr as u64);
+        self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_E, ic_hit);
+        self.asm.add_ri(R9, CALL_IC_SIZE);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_NE, slow_tail);
+        self.asm.bind(ic_hit);
+        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
+        self.asm.jcc(CC_NE, check_leaf);
+
+        let scope_ok = self.asm.label();
+        let check_scope_switch = self.asm.label();
+        self.asm.mov_ri32(RSI, 0);
+        self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
+        self.asm.test_r32(RDX, RDX);
+        self.asm.jcc(CC_E, scope_ok);
+        self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
+        self.asm.jcc(CC_A, check_scope_switch);
+        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
+        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
+        self.asm.jcc(CC_E, scope_ok);
+        self.asm.bind(check_scope_switch);
+        self.asm.cmp_r8_imm(RDX, 2);
+        self.asm.jcc(CC_A, slow_tail);
+        self.asm.cmp_m64_imm(R9, OFF_CALL_IC_SCOPE_PTR0, 0);
+        self.asm.jcc(CC_E, slow_tail);
+        self.asm.mov_rr(RSI, RDX);
+        self.asm.bind(scope_ok);
+
+        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
+        self.asm.sub_ri(RAX, 1);
+        self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
+        self.asm.shl_ri(RAX, 7);
+        self.asm.add_rr(RDI, RAX);
+
+        self.asm.mov_r_mem(R10, RDI, OFF_FF_CALLER_RET_BASE);
+        self.asm.add_ri(R10, VAL_SIZE);
+        self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
+        self.asm.shl_ri(R8, 4);
+        self.asm.lea_sib(R11, R10, R8, 0, 0);
+        self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
+        self.asm.shl_ri(RDX, 4);
+        self.asm.lea_sib(RCX, R11, RDX, 0, 0);
+        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
+        self.asm.jcc(CC_A, slow_tail);
+
+        let this_off = -((count as i32 + 2) * VAL_SIZE);
+        let check_bound_recv = self.asm.label();
+        let this_ready = self.asm.label();
+        self.asm
+            .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+        self.asm.jcc(CC_NE, check_bound_recv);
+        self.asm
+            .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
+        self.asm.jcc(CC_NE, this_ready);
+        self.asm.movzx_r_m8(RCX, R_SP, this_off);
+        self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
+        self.asm.jcc(CC_BE, slow_tail);
+        self.asm.jmp(this_ready);
+        self.asm.bind(check_bound_recv);
+        self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
+        self.asm.jcc(CC_A, slow_tail);
+        self.asm.bind(this_ready);
+
+        self.asm.mov_ri32(RCX, count);
+        self.asm.jmp(self.tail_call_commit_tail);
         self.block_start = next_pc;
     }
 
@@ -9439,6 +10283,8 @@ impl<'a> Compiler<'a> {
                     cont,
                 } => {
                     self.asm.bind(check_native);
+                    self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NATIVE);
+                    self.asm.jcc(CC_B, slow_call);
                     self.asm.mov_ri32(RSI, count);
                     self.asm.mov_ri32(RDX, method);
                     self.asm.mov_ri32(RCX, next_pc as u32);
@@ -9452,6 +10298,126 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_rip_label(R8, cont);
                     self.asm.mov_ri64(R9, call_ic_ptr as u64);
                     self.asm.jmp(self.call_slow_tail);
+                }
+                Stub::TailCallSlow {
+                    check_leaf,
+                    slow_tail,
+                    count,
+                    op_pc,
+                    call_ic_ptr,
+                    cont,
+                } => {
+                    self.asm.bind(check_leaf);
+                    self.asm.mov_ri32(RSI, count);
+                    self.asm.mov_ri32(RDX, op_pc as u32);
+                    self.asm.lea_rip_label(RCX, cont);
+                    self.asm.mov_ri64(R8, call_ic_ptr as u64);
+                    self.asm.jmp(self.tail_call_leaf_tail);
+
+                    self.asm.bind(slow_tail);
+                    self.asm.mov_ri32(RSI, count);
+                    self.asm.mov_ri32(RDX, op_pc as u32);
+                    self.asm.lea_rip_label(RCX, cont);
+                    self.asm.mov_ri64(R8, call_ic_ptr as u64);
+                    self.asm.jmp(self.tail_call_slow_tail);
+                }
+                Stub::GetGlobalSlow {
+                    label,
+                    op_pc,
+                    name,
+                    global_ic_ptr,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    let full_slow = self.asm.label();
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_ri64(RSI, self.code as *const Code as u64);
+                    self.asm.mov_ri32(RDX, name);
+                    self.asm.mov_rr(RCX, R_SP);
+                    self.asm.mov_ri64(R8, global_ic_ptr as u64);
+                    self.asm
+                        .call_abs(helper_get_global_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, full_slow);
+                    self.asm.add_ri(R_SP, VAL_SIZE);
+                    self.asm.jmp(cont);
+                    self.asm.bind(full_slow);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
+                }
+                Stub::ThisGetPropSlow {
+                    label,
+                    getter_slow,
+                    op_pc,
+                    name,
+                    ic,
+                    ic_ptr,
+                    cont,
+                } => {
+                    let uninit_this = self.asm.label();
+                    let full_slow = self.asm.label();
+                    let key_ptr = &self.code.names[name as usize] as *const JsStr as u64;
+                    self.asm.bind(getter_slow);
+                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                    self.asm.mov_rr(RSI, R9);
+                    self.asm.mov_r_mem(RDX, R_CTX, OFF_CTX_THIS_PTR);
+                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.mov_ri32(RCX, 1);
+                    self.asm.mov_ri32(R8, (op_pc + 2) as u32);
+                    self.asm.lea_rip_label(R9, cont);
+                    self.asm.call_abs(helper_ic_getter as *const () as usize);
+                    self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
+                    self.asm.jcc(CC_E, self.dispatch_next);
+
+                    self.asm.bind(label);
+                    self.asm.mov_r_mem(R10, R_CTX, OFF_CTX_THIS_PTR);
+                    self.asm.movzx_r_m8(RAX, R10, 0);
+                    self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+                    self.asm.jcc(CC_E, uninit_this);
+                    self.asm.movdqu_load(XMM0, R10, 0);
+                    self.asm.movdqu_store(R_SP, 0, XMM0);
+                    self.asm.add_ri(R_SP, VAL_SIZE);
+                    self.emit_clone_value(R_SP, -VAL_SIZE);
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_rr(RSI, R_HEAP);
+                    self.asm.mov_ri64(RDX, ic_ptr as u64);
+                    self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+                    self.asm.mov_ri64(R8, key_ptr);
+                    self.asm
+                        .call_abs(helper_ic_get_leaf_replace as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_NE, cont);
+
+                    self.asm.bind(full_slow);
+                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.mov_ri32(RSI, (op_pc + 1) as u32);
+                    self.asm.mov_ri32(RDX, name);
+                    self.asm.mov_ri32(RCX, ic);
+                    self.asm.mov_ri32(R8, 0);
+                    self.asm.lea_rip_label(R9, cont);
+                    self.asm
+                        .call_abs(helper_get_prop_slow as *const () as usize);
+                    self.emit_check_helper_status();
+                    self.asm.jmp(cont);
+
+                    self.asm.bind(uninit_this);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
+                }
+                Stub::NumConstBinSlow {
+                    label,
+                    op_pc,
+                    value_bits,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_NUMBER);
+                    self.asm.mov_ri64(RAX, value_bits);
+                    self.asm.mov_mem_r(R_SP, 8, RAX);
+                    self.asm.add_ri(R_SP, VAL_SIZE);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
                 }
                 Stub::GetPropSlow {
                     label,
@@ -9510,9 +10476,7 @@ impl<'a> Compiler<'a> {
                             self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                             self.asm.jcc(CC_E, full_slow);
                             self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-                            self.asm.jcc(CC_E, full_slow);
-                            self.asm.cmp_r8_imm(RAX, VALUE_TAG_CONST_BINDING);
-                            self.asm.jcc(CC_E, full_slow);
+                            self.asm.jcc(CC_AE, full_slow);
                             self.asm.mov_rr(RDI, R_RT);
                             self.asm.mov_rr(RSI, R_HEAP);
                             self.asm.mov_ri64(RDX, ic_ptr as u64);
@@ -9622,6 +10586,7 @@ impl<'a> Compiler<'a> {
         Some(JitCode {
             _slab: slab,
             _call_ics: self.call_ics,
+            _global_ics: self.global_ics,
             ptr,
             pc_offsets,
         })
@@ -9657,6 +10622,7 @@ pub(super) fn run_jit_frame(
     let this_ptr = unsafe { &rt.frames.get_unchecked(top).this as *const Value };
     let fast_frames = ensure_fast_frames_ptr(rt);
     let fast_limit = compute_fast_limit(rt);
+    let global_ver_ptr = global_version_ptr(rt);
     let mut run = JitRun {
         ctx: JitCtx {
             rt: rt as *mut ScriptRuntime,
@@ -9670,6 +10636,7 @@ pub(super) fn run_jit_frame(
             next_target: std::ptr::null(),
             array_proto: rt.intrinsics.array_prototype.id() as u64,
             string_proto: rt.intrinsics.string_prototype.id() as u64,
+            global_version_ptr: global_ver_ptr,
             scope_ptrs: [std::ptr::null_mut(); SCOPE_CACHE_DEPTH],
             scope_lens: [0; SCOPE_CACHE_DEPTH],
             cached_scope_raw: 0,
@@ -9713,8 +10680,7 @@ pub(super) struct JitCallbackSession<'a> {
     _heap_guard: super::heap::HeapGuard,
     entry: extern "sysv64" fn(*mut JitRun, *const u8) -> u32,
     target: *const u8,
-    code: Rc<Code>,
-    closure: Rc<Closure>,
+    closure: &'a Rc<Closure>,
     callee: Value,
     this: Value,
     reg_count: usize,
@@ -9738,7 +10704,7 @@ pub(super) struct JitCallbackSession<'a> {
 impl<'a> JitCallbackSession<'a> {
     pub(super) fn with_session<R>(
         rt: &'a mut ScriptRuntime,
-        closure: &Rc<Closure>,
+        closure: &'a Rc<Closure>,
         callee: Value,
         receiver: Value,
         expected_calls: usize,
@@ -9800,6 +10766,7 @@ impl<'a> JitCallbackSession<'a> {
             reserve_frame_slot(&mut rt.frames);
         }
         let fast_frames = ensure_fast_frames_ptr(rt);
+        let global_ver_ptr = global_version_ptr(rt);
         let stack_ptr = rt.vm_stack.as_mut_ptr();
         let cap = rt.vm_stack.capacity();
         let mut run = JitRun {
@@ -9815,6 +10782,7 @@ impl<'a> JitCallbackSession<'a> {
                 next_target: std::ptr::null(),
                 array_proto: rt.intrinsics.array_prototype.id() as u64,
                 string_proto: rt.intrinsics.string_prototype.id() as u64,
+                global_version_ptr: global_ver_ptr,
                 scope_ptrs: [std::ptr::null_mut(); SCOPE_CACHE_DEPTH],
                 scope_lens: [0; SCOPE_CACHE_DEPTH],
                 cached_scope_raw: 0,
@@ -9872,8 +10840,7 @@ impl<'a> JitCallbackSession<'a> {
             _heap_guard: heap_guard,
             entry,
             target,
-            code: code.clone(),
-            closure: closure.clone(),
+            closure,
             callee,
             this,
             reg_count,
@@ -9907,8 +10874,8 @@ impl<'a> JitCallbackSession<'a> {
         self.run.ctx.heap
     }
 
-    #[cold]
-    #[inline(never)]
+    #[cfg_attr(not(debug_assertions), inline)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn push_reusable_frame(&mut self) {
         let needed = 1 + self.reg_count + self.max_pushes;
         if self.rt.vm_stack.capacity() - self.stack_floor < needed {
@@ -9925,9 +10892,9 @@ impl<'a> JitCallbackSession<'a> {
             let new_len = self.stack_floor + 1 + self.reg_count;
             let frame_slot = self.rt.frames.as_mut_ptr().add(self.frame_floor);
             frame_slot.write(Frame {
-                code: self.code.clone(),
+                code: self.closure.code.clone(),
                 closure: Some(self.closure.clone()),
-                pc: self.code.entry,
+                pc: self.closure.code.entry,
                 reg_base: self.stack_floor + 1,
                 stack_base: new_len,
                 return_base: self.stack_floor,
@@ -9966,8 +10933,8 @@ impl<'a> JitCallbackSession<'a> {
         self.warm = true;
     }
 
-    #[cold]
-    #[inline(never)]
+    #[cfg_attr(not(debug_assertions), inline)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn pop_reusable_frame(&mut self) {
         self.warm = false;
         if self.frame_live {
@@ -9993,6 +10960,7 @@ impl<'a> JitCallbackSession<'a> {
         self.run.ctx.stack_safe_limit =
             unsafe { stack_ptr.add(cap.saturating_sub(self.max_pushes)) };
         self.run.ctx.regs = unsafe { stack_ptr.add(self.stack_floor + 1) };
+        self.run.ctx.global_version_ptr = global_version_ptr(self.rt);
         self.run.ctx.steps = self.rt.steps;
         self.run.ctx.safepoint_at = self.rt.jit_callback_safepoint(self.sampling);
         self.run.ctx.cached_scope_raw = 0;
@@ -10014,7 +10982,10 @@ impl<'a> JitCallbackSession<'a> {
     fn hit_safepoint_cold(&mut self) -> Result<(), ScriptError> {
         self.pop_reusable_frame();
         self.rt.steps = self.run.ctx.steps;
-        match self.rt.jit_hit_safepoint(self.sampling, self.code.entry) {
+        match self
+            .rt
+            .jit_hit_safepoint(self.sampling, self.closure.code.entry)
+        {
             Ok(next) => {
                 self.run.ctx.safepoint_at = next;
                 self.resync_after_external();
@@ -10550,6 +11521,42 @@ mod tests {
 
     #[test]
     fn jit_split_regex_pop_fast_path_and_fallbacks() {
+        {
+            let doc = Rc::new(RefCell::new(
+                crate::dom::Document::parse("<p id='out'></p>").expect("doc"),
+            ));
+            let rt = ScriptRuntime::new(doc);
+            let _guard = super::super::heap::enter(rt.heap_id);
+            let heap = unsafe { &*super::super::heap::heap_ptr(rt.heap_id) };
+            let intr = &rt.intrinsics;
+            assert!(
+                intr.string_prototype.borrow().string_split_intact_fast(
+                    heap,
+                    intr.string_proto_shape,
+                    intr.string_split_slot,
+                    intr.string_split_fn,
+                ),
+                "string_split_intact_fast should hit on unmodified prototype"
+            );
+            assert!(
+                intr.regexp_prototype.borrow().regexp_split_intact_fast(
+                    heap,
+                    intr.regexp_proto_shape,
+                    intr.regexp_split_slot,
+                    intr.regexp_split_fn,
+                ),
+                "regexp_split_intact_fast should hit on unmodified prototype"
+            );
+            assert!(
+                intr.array_prototype.borrow().array_pop_intact_fast(
+                    heap,
+                    intr.array_proto_shape,
+                    intr.array_pop_slot,
+                    intr.array_pop_fn,
+                ),
+                "array_pop_intact_fast should hit on unmodified prototype"
+            );
+        }
         let out = run_js(
             r#"
             function leaf1(s) { return s.split(/[\\/]/).pop(); }
@@ -11324,5 +12331,174 @@ mod tests {
                 c1 + c2 + c1_scaled_2 + c2_make_pair_3 + poly_read + poly_scale + call_scaled;
         }
         assert_eq!(out, format!("{expected}|280|nested:39:125|39:40"));
+    }
+
+    #[test]
+    fn jit_global_ic_poly_call_tail_fusion_and_destructuring_params() {
+        // verify non-computed destructuring + const default params stay register-only fast_call == 1
+        let param_src =
+            "function f({ a, b = 2 } = { a: 1 }, [c, d = 3] = [4]) { return a + b + c + d; }";
+        let parsed = super::super::parser::parse_script(param_src).expect("parse params");
+        let compiled = super::super::compiler::Compiler::new(param_src)
+            .compile_script(&parsed)
+            .expect("compile params");
+        let f_code = &compiled.children[0];
+        assert!(
+            f_code.uses_regs,
+            "destructuring params should stay register-only"
+        );
+        assert_eq!(f_code.fast_call, 1);
+
+        let out = run_js(
+            r#"
+            "use strict";
+            var gNum = 10;
+            function readG() { return gNum + (document ? 1 : 0) + (window ? 2 : 0); }
+            let gSum = 0;
+            for (let i = 0; i < 30; i++) gSum += readG();
+            gNum = 25;
+            gSum += readG();
+            globalThis.gNum = 40;
+            gSum += readG();
+
+            // 2-entry polymorphic call ic + depth-2 scope switch + inline tail calls
+            function makeD2(a) {
+                let outer = a;
+                return function mid(b) {
+                    let midv = b;
+                    const leaf = {
+                        evalD2(x) { return outer + midv + x; },
+                        hop(n, acc) {
+                            const tag = "s" + n;
+                            if (n <= 0) return this.evalD2(acc + tag.length);
+                            return this.hop(n - 1, acc + n);
+                        },
+                        tailLeaf(s) { return s.slice(1, 3); },
+                    };
+                    return leaf;
+                };
+            }
+            const d2A = makeD2(10)(1);
+            const d2B = makeD2(20)(2);
+            const pairFns = [(x) => x + 1, (x) => x * 3];
+            function callPair(f, x) { return f(x); }
+            let polySum = 0;
+            let tailSum = 0;
+            let leafTailOk = 0;
+            for (let i = 0; i < 40; i++) {
+                polySum += callPair(pairFns[i & 1], i);
+                tailSum += (i & 1 ? d2B : d2A).hop(4, 0);
+                if (d2A.tailLeaf("abcd") === "bc") leafTailOk++;
+            }
+
+            // this.prop fusion (own, proto, getter, derived ctor tdz)
+            const tProto = { p: 5, get g() { return this.x * 2; } };
+            const tObj = Object.create(tProto);
+            tObj.x = 7;
+            tObj.readAll = function() { return this.x + this.p + this.g; };
+            let thisSum = 0;
+            for (let i = 0; i < 30; i++) thisSum += tObj.readAll();
+            class Base {}
+            class Derived extends Base {
+                constructor() {
+                    const _ = this.x;
+                    super();
+                }
+            }
+            let derivedTdz = "";
+            try { new Derived(); } catch (e) { derivedTdz = e.name; }
+
+            // number constant binary & compare-jump fusion (numeric, NaN, -0, string fallback)
+            function numFuse(x) {
+                let r = (x + 2) * 3 - 4;
+                r = r / 2;
+                let tag = 0;
+                if (x === 0) tag += 1;
+                if (x !== 5) tag += 2;
+                if (x < 10) tag += 4;
+                if (x >= 0) tag += 8;
+                return typeof r === "number" ? r + tag : String(r) + ":" + tag;
+            }
+            let numSum = 0;
+            for (let i = 0; i < 30; i++) numSum += numFuse(i);
+            const negZero = numFuse(-0);
+            const nanRes = numFuse(NaN);
+            const strFallback = numFuse("ab");
+
+            // inline ASCII str.length + non-ASCII fallback + array append set-index
+            function strLenTest(s) {
+                const fresh = s + "!";
+                return s.length + fresh.length;
+            }
+            const appended = [];
+            let lenSum = 0;
+            for (let i = 0; i < 30; i++) {
+                lenSum += strLenTest(i & 1 ? "a\u{1F600}" : "hello");
+                appended[appended.length] = i;
+            }
+
+            // fast destructuring & const default params
+            function unpack({ a, b = 2 } = { a: 1 }, [c, d = 3] = [4]) {
+                return a + b + c + d;
+            }
+            let unpackSum = 0;
+            for (let i = 0; i < 30; i++) {
+                unpackSum += unpack() + unpack({ a: i }, [i, i + 1]);
+            }
+
+            document.getElementById("out").textContent = [
+                gSum,
+                polySum,
+                tailSum,
+                leafTailOk,
+                thisSum,
+                derivedTdz,
+                numSum,
+                negZero,
+                Number.isNaN(nanRes),
+                strFallback,
+                lenSum,
+                appended.length,
+                unpackSum,
+            ].join("|");
+            "#,
+        )
+        .expect("wave 11 jit features");
+        // gSum = 30*(10+3) + (25+3) + (40+3) = 390 + 28 + 43 = 461
+        // polySum = sum_{i=0..40} (even: i+1, odd: i*3)
+        let poly_sum: i64 = (0..40)
+            .map(|i| if i & 1 == 0 { i + 1 } else { i * 3 })
+            .sum();
+        // hop(4, 0): acc = 4+3+2+1 = 10, tag="s0" len=2 -> acc+2 = 12; A: 10+1+12=23, B: 20+2+12=34 -> 20*(23+34)=1140
+        // thisSum = 30 * (7 + 5 + 14) = 780
+        // numFuse(x): r = ((x+2)*3 - 4)/2 = (3x+2)/2 = 1.5*x + 1
+        let num_sum: f64 = (0..30)
+            .map(|i| {
+                let x = i as f64;
+                let r = ((x + 2.0) * 3.0 - 4.0) / 2.0;
+                let mut tag = 0.0;
+                if i == 0 {
+                    tag += 1.0;
+                }
+                if i != 5 {
+                    tag += 2.0;
+                }
+                if i < 10 {
+                    tag += 4.0;
+                }
+                if i >= 0 {
+                    tag += 8.0;
+                }
+                r + tag
+            })
+            .sum();
+        // negZero: r=1, tag=1+2+4+8=15 -> 16
+        // strFallback: ("ab"+2)="ab2", *3=NaN -> typeof NaN === "number" so NaN
+        // lenSum: 15*(5+6) + 15*(3+4) = 165 + 105 = 270
+        // unpackSum: 30*(1+2+4+3) + sum_{i=0..30}(i+2+i+i+1) = 300 + sum_{i=0..30}(3i+3) = 300 + 3*435 + 90 = 1695
+        assert_eq!(
+            out,
+            format!("461|{poly_sum}|1140|40|780|ReferenceError|{num_sum}|16|true|NaN|270|30|1695")
+        );
     }
 }

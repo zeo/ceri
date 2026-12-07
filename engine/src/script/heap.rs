@@ -436,6 +436,21 @@ impl<T> Slab<T> {
     }
 }
 
+#[inline(always)]
+fn slot_bucket(len: usize) -> Option<(usize, usize)> {
+    if len <= 4 {
+        Some((0, 4))
+    } else if len <= 8 {
+        Some((1, 8))
+    } else if len <= 16 {
+        Some((2, 16))
+    } else if len <= 32 {
+        Some((3, 32))
+    } else {
+        None
+    }
+}
+
 #[repr(C)]
 pub(super) struct Heap {
     pub(super) id: u16,
@@ -444,8 +459,8 @@ pub(super) struct Heap {
     scopes: Slab<Scope>,
     allocs_since_gc: Cell<usize>,
     gc_threshold: Cell<usize>,
-    // recycled small scope slot vectors avoiding malloc/free on short-lived scopes
-    slot_pool: UnsafeCell<Vec<Vec<Value>>>,
+    // size-bucketed recycled scope slot vectors (caps 4/8/16/32) avoiding reallocs on reuse
+    slot_pool: UnsafeCell<[Vec<Vec<Value>>; 4]>,
     error_stacks: UnsafeCell<HashMap<NonZeroU64, JsStr>>,
     #[cfg(all(
         target_arch = "x86_64",
@@ -480,7 +495,7 @@ impl Heap {
             scopes: Slab::default(),
             allocs_since_gc: Cell::new(0),
             gc_threshold: Cell::new(MINIMUM_THRESHOLD),
-            slot_pool: UnsafeCell::new(Vec::new()),
+            slot_pool: UnsafeCell::new([const { Vec::new() }; 4]),
             error_stacks: UnsafeCell::new(HashMap::default()),
             #[cfg(all(
                 target_arch = "x86_64",
@@ -491,20 +506,24 @@ impl Heap {
     }
 
     #[inline(always)]
+    fn pop_slot_vec(&self, len: usize) -> Vec<Value> {
+        if let Some((bucket, cap)) = slot_bucket(len) {
+            let pools = unsafe { &mut *self.slot_pool.get() };
+            if let Some(reused) = pools[bucket].pop() {
+                debug_assert!(reused.capacity() >= len);
+                return reused;
+            }
+            return Vec::with_capacity(cap);
+        }
+        Vec::with_capacity(len)
+    }
+
+    #[inline(always)]
     pub(super) fn alloc_scope_slots(&self, len: usize, uninit: bool) -> Vec<Value> {
         if len == 0 {
             return Vec::new();
         }
-        let pool = unsafe { &mut *self.slot_pool.get() };
-        let mut buf = match pool.pop() {
-            Some(mut reused) => {
-                if reused.capacity() < len {
-                    reused.reserve(len);
-                }
-                reused
-            }
-            None => Vec::with_capacity(len),
-        };
+        let mut buf = self.pop_slot_vec(len);
         unsafe {
             let ptr = buf.as_mut_ptr();
             if uninit {
@@ -568,16 +587,7 @@ impl Heap {
         if len == 0 {
             return Vec::new();
         }
-        let pool = unsafe { &mut *self.slot_pool.get() };
-        let mut buf = match pool.pop() {
-            Some(mut reused) => {
-                if reused.capacity() < len {
-                    reused.reserve(len);
-                }
-                reused
-            }
-            None => Vec::with_capacity(len),
-        };
+        let mut buf = self.pop_slot_vec(len);
         unsafe {
             let dst = buf.as_mut_ptr();
             let sp = src.as_ptr();
@@ -609,9 +619,12 @@ impl Heap {
             }
         }
         let cap = slots.capacity();
-        if cap > 0 && cap <= 16 {
-            let pool = unsafe { &mut *self.slot_pool.get() };
-            if pool.len() < 256 {
+        if cap > 0
+            && let Some((bucket, expected)) = slot_bucket(cap)
+            && cap >= expected
+        {
+            let pool = unsafe { &mut (*self.slot_pool.get())[bucket] };
+            if pool.len() < 128 {
                 pool.push(slots);
             }
         }
@@ -1230,7 +1243,11 @@ unsafe fn mark_chunk_entry<T>(
     }
     let entry = unsafe { base.add((index as usize) & CHUNK_MASK) };
     let meta = unsafe { (*entry).meta.get() };
-    if (meta & (META_ALIVE | META_MARKED | META_GEN_MASK)) == (META_ALIVE | epoch) {
+    // most edges hit already-marked objects, so exit before checking generation
+    if (meta & META_MARKED) != 0 {
+        return None;
+    }
+    if (meta & (META_ALIVE | META_GEN_MASK)) == (META_ALIVE | epoch) {
         unsafe { (*entry).meta.set(meta | META_MARKED) };
         Some(entry)
     } else {
@@ -1254,13 +1271,13 @@ impl Tracer {
             (
                 oc.as_ptr(),
                 oc.len(),
-                h.objects.live.get().clamp(256, 16_384),
+                h.objects.live.get().clamp(256, 131_072),
                 ac.as_ptr(),
                 ac.len(),
-                h.arrays.live.get().clamp(64, 4_096),
+                h.arrays.live.get().clamp(64, 32_768),
                 sc.as_ptr(),
                 sc.len(),
-                h.scopes.live.get().clamp(64, 4_096),
+                h.scopes.live.get().clamp(64, 16_384),
             )
         };
         Self {
@@ -1764,6 +1781,10 @@ impl Tracer {
             | Builtin::SubtleGenerateKey
             | Builtin::SubtleSign
             | Builtin::SubtleVerify
+            | Builtin::SubtleEncrypt
+            | Builtin::SubtleDecrypt
+            | Builtin::SubtleDeriveBits
+            | Builtin::SubtleDeriveKey
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
             | Builtin::HeadersAppend(_)
@@ -1807,6 +1828,7 @@ impl Tracer {
             | Builtin::ElementReportValidity(h)
             | Builtin::ElementSetCustomValidity(h)
             | Builtin::CanvasGetContext(h)
+            | Builtin::CanvasCaptureStream(h)
             | Builtin::ElementAnimate(h)
             | Builtin::ElementGetAnimations(h)
             | Builtin::ElementClick(h)
@@ -1985,24 +2007,28 @@ impl Tracer {
     }
 
     pub(super) fn trace_jsobject(&mut self, object: &JsObject) {
-        for slot in object.slots() {
-            // safety: Slot niche layout puts Value's repr(C, u8) tag at offset 0 for Slot::Data
-            let raw_ptr = slot as *const Slot as *const u8;
-            let tag = unsafe { *raw_ptr };
-            if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
-                continue;
+        if object.properties.len != 0
+            && object.properties.cap != super::object::SHARED_PRIMITIVE_CAP
+        {
+            for slot in object.slots() {
+                // safety: Slot niche layout puts Value's repr(C, u8) tag at offset 0 for Slot::Data
+                let raw_ptr = slot as *const Slot as *const u8;
+                let tag = unsafe { *raw_ptr };
+                if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 2 {
+                    continue;
+                }
+                if tag == VALUE_TAG_OBJECT {
+                    let bits = unsafe { *(raw_ptr.add(8) as *const u64) };
+                    self.mark_object_bits(bits);
+                    continue;
+                }
+                if tag == VALUE_TAG_ARRAY {
+                    let bits = unsafe { *(raw_ptr.add(8) as *const u64) };
+                    self.mark_array_bits(bits);
+                    continue;
+                }
+                self.trace_slot(slot);
             }
-            if tag == VALUE_TAG_OBJECT {
-                let bits = unsafe { *(raw_ptr.add(8) as *const u64) };
-                self.mark_object_bits(bits);
-                continue;
-            }
-            if tag == VALUE_TAG_ARRAY {
-                let bits = unsafe { *(raw_ptr.add(8) as *const u64) };
-                self.mark_array_bits(bits);
-                continue;
-            }
-            self.trace_slot(slot);
         }
         if let Some(prototype) = object.own_prototype() {
             let bits = prototype.0.get();
@@ -2163,7 +2189,7 @@ impl Tracer {
                 for value in array.values.as_slice() {
                     let raw_ptr = value as *const Value as *const u8;
                     let tag = unsafe { *raw_ptr };
-                    if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                    if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 2 {
                         continue;
                     }
                     if tag == VALUE_TAG_OBJECT {
@@ -2192,7 +2218,7 @@ impl Tracer {
                 for value in &scope.slots {
                     let raw_ptr = value as *const Value as *const u8;
                     let tag = unsafe { *raw_ptr };
-                    if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                    if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 2 {
                         continue;
                     }
                     if tag == VALUE_TAG_OBJECT {
@@ -2285,6 +2311,8 @@ impl ScriptRuntime {
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
         drop(tracer);
 
+        // invalidate JIT GetGlobal inline caches before sweeping any handles
+        self.global.bump_version();
         let cleared = heap.objects.sweep() + heap.arrays.sweep() + heap.scopes.sweep();
         let stacks = unsafe { &mut *heap.error_stacks.get() };
         if !stacks.is_empty() {
@@ -2346,16 +2374,22 @@ mod tests {
         assert_eq!(std::mem::size_of::<compiler::Op>(), 16);
         // verify Value repr(C, u8) and Slot niche layout assumptions used by JIT
         assert_eq!(Value::Undefined.tag(), VALUE_TAG_UNDEFINED);
-        assert_eq!(Value::Uninitialized.tag(), VALUE_TAG_UNINITIALIZED);
         assert_eq!(Value::Null.tag(), VALUE_TAG_NULL);
+        assert_eq!(Value::Uninitialized.tag(), VALUE_TAG_UNINITIALIZED);
         assert_eq!(Value::Bool(true).tag(), VALUE_TAG_BOOL);
         assert_eq!(Value::Number(1.5).tag(), VALUE_TAG_NUMBER);
         assert_eq!(Value::ArrayIter(0).tag(), VALUE_TAG_ARRAY_ITER);
         assert_eq!(Value::String(JsStr::new("")).tag(), VALUE_TAG_STRING);
+        assert_eq!(Value::Symbol(JsStr::new("s")).tag(), VALUE_TAG_SYMBOL);
         assert_eq!(
-            Value::builtin(Builtin::SetTimeout).tag(),
-            VALUE_TAG_COUNT - 1
+            Value::Binding(Rc::new(RefCell::new(Value::Undefined))).tag(),
+            VALUE_TAG_BINDING
         );
+        assert_eq!(
+            Value::ConstBinding(Rc::new(RefCell::new(Value::Undefined))).tag(),
+            VALUE_TAG_CONST_BINDING
+        );
+        assert_eq!(VALUE_TAG_CONST_BINDING, VALUE_TAG_COUNT - 1);
         let data_slot = Slot::Data(Value::Number(42.5));
         let acc_slot = Slot::accessor(None, None);
         let data_tag = unsafe { *(&data_slot as *const Slot as *const u8) };

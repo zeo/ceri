@@ -3519,9 +3519,7 @@ impl ScriptRuntime {
             }
             Value::String(text) => {
                 if cache.is_string_length() {
-                    Some(IcGetHit::Value(Value::Number(
-                        super::strings::utf16_length(text) as f64,
-                    )))
+                    Some(IcGetHit::Value(Value::Number(text.utf16_len() as f64)))
                 } else {
                     JsObject::ic_string_get_fast(heap, &self.intrinsics.string_prototype, cache)
                         .map(IcGetHit::Value)
@@ -3557,8 +3555,8 @@ impl ScriptRuntime {
                 if (idx as f64) != num || idx >= text.len() {
                     return None;
                 }
-                if idx == 0 && text.as_bytes()[0] < 0x80 || text.is_ascii() {
-                    Some(Value::String(JsStr::new(&text[idx..idx + 1])))
+                if (idx == 0 && text.as_bytes()[0] < 0x80) || text.is_ascii_fast() {
+                    Some(Value::String(JsStr::new_ascii(&text[idx..idx + 1])))
                 } else {
                     None
                 }
@@ -6423,12 +6421,53 @@ impl ScriptRuntime {
     ))]
     #[inline(always)]
     pub(super) fn jit_try_fast_set_index(
+        &self,
         heap: &super::heap::Heap,
         object: &Value,
         key: &Value,
         value: Value,
     ) -> Result<(), Value> {
-        Self::try_fast_set_index(heap, object, key, value, false)
+        match (object, key) {
+            (Value::Array(array), Value::Number(number)) => {
+                let num = *number;
+                let idx = num as usize;
+                if (idx as f64) != num || idx >= u32::MAX as usize {
+                    return Err(value);
+                }
+                let Some(data) = (unsafe { heap.array_mut(array) }) else {
+                    return Err(value);
+                };
+                if data.extra.is_some() {
+                    return Err(value);
+                }
+                let len = data.values.len();
+                if idx < len {
+                    if matches!(data.values[idx], Value::Uninitialized)
+                        && !self.array_protos_clean(heap)
+                    {
+                        return Err(value);
+                    }
+                    let old = std::mem::replace(&mut data.values[idx], value);
+                    old.fast_drop();
+                    return Ok(());
+                }
+                if idx == len && len < MAX_RUNTIME_ARRAY_LENGTH && self.array_protos_clean(heap) {
+                    if len < 2 && data.values.capacity() <= len {
+                        data.values.reserve_exact(1);
+                    }
+                    data.values.push(value);
+                    return Ok(());
+                }
+                Err(value)
+            }
+            (Value::Object(obj), Value::String(key)) => {
+                let Some(data) = (unsafe { heap.object_mut(obj) }) else {
+                    return Err(value);
+                };
+                data.set_own_plain_data_or_add(obj, heap, key, value)
+            }
+            _ => Err(value),
+        }
     }
 
     #[cfg(all(
@@ -6489,12 +6528,29 @@ impl ScriptRuntime {
         let Value::String(text) = &*slot else {
             return false;
         };
-        let intact = unsafe { heap.object_ref(&self.intrinsics.string_prototype) }
-            .is_some_and(|o| o.string_split_intact(heap))
-            && unsafe { heap.object_ref(&self.intrinsics.regexp_prototype) }
-                .is_some_and(|o| o.regexp_split_intact(heap))
-            && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
-                .is_some_and(|o| o.array_pop_intact(heap));
+        let intr = &self.intrinsics;
+        let intact = unsafe { heap.object_ref(&intr.string_prototype) }.is_some_and(|o| {
+            o.string_split_intact_fast(
+                heap,
+                intr.string_proto_shape,
+                intr.string_split_slot,
+                intr.string_split_fn,
+            )
+        }) && unsafe { heap.object_ref(&intr.regexp_prototype) }.is_some_and(|o| {
+            o.regexp_split_intact_fast(
+                heap,
+                intr.regexp_proto_shape,
+                intr.regexp_split_slot,
+                intr.regexp_split_fn,
+            )
+        }) && unsafe { heap.object_ref(&intr.array_prototype) }.is_some_and(|o| {
+            o.array_pop_intact_fast(
+                heap,
+                intr.array_proto_shape,
+                intr.array_pop_slot,
+                intr.array_pop_fn,
+            )
+        });
         if !intact {
             return false;
         }
@@ -6513,17 +6569,51 @@ impl ScriptRuntime {
         };
         // UTF-8 continuation bytes are >= 0x80 so ASCII delimiter bytes never split a character
         let bytes = text.as_bytes();
+        let mut i = bytes.len();
         let last_cut = match kind {
-            super::pattern::AsciiSplit::One(b0) => bytes.iter().rposition(|&b| b == b0),
+            super::pattern::AsciiSplit::One(b0) => {
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    if unsafe { *bytes.get_unchecked(i) } == b0 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
+            }
             super::pattern::AsciiSplit::Two(b0, b1) => {
-                bytes.iter().rposition(|&b| b == b0 || b == b1)
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    let b = unsafe { *bytes.get_unchecked(i) };
+                    if b == b0 || b == b1 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
             }
             super::pattern::AsciiSplit::Mask(mask) => {
-                bytes.iter().rposition(|&b| b < 128 && (mask >> b) & 1 == 1)
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    let b = unsafe { *bytes.get_unchecked(i) };
+                    if b < 128 && ((mask >> b) & 1) == 1 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
             }
         };
         if let Some(pos) = last_cut {
-            let tail = JsStr::new(&text[pos + 1..]);
+            let slice = &text[pos + 1..];
+            let tail = if text.is_ascii_fast() {
+                JsStr::new_ascii(slice)
+            } else {
+                JsStr::new(slice)
+            };
             let old = std::mem::replace(slot, Value::String(tail));
             old.fast_drop();
         }
@@ -6600,17 +6690,26 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
-    pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<Value> {
+    pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<(Value, bool)> {
         if self.active_realm != 0 {
             return None;
         }
         let global = self.global.borrow();
         if global.lexicals.is_empty() || !global.lexicals.contains(key) {
             if let Some(value) = global.values.get(key) {
-                (!matches!(value, Value::Uninitialized)).then(|| value.resolve())
+                if matches!(value, Value::Uninitialized) {
+                    None
+                } else {
+                    let cacheable = !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
+                    Some((value.resolve(), cacheable))
+                }
             } else if let Some(prop) = global.accessors.get(key) {
                 match &prop.slot {
-                    Slot::Data(value) => Some(value.resolve()),
+                    Slot::Data(value) => {
+                        let cacheable =
+                            !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
+                        Some((value.resolve(), cacheable))
+                    }
                     Slot::Accessor(_) => None,
                 }
             } else {

@@ -3938,9 +3938,9 @@ impl Compiler {
             self_scope = Some(outer.layout());
             state.scopes.push(outer);
         }
-        // pure literal defaults with no rest, arguments, eval, generator, or async need neither
-        // an arguments array nor a separate var environment because defaults cannot read bindings
-        // or capture closures
+        // pure literal defaults and non-computed destructuring patterns with no rest, arguments,
+        // eval, generator, or async need neither an arguments array nor a separate var environment
+        // because defaults cannot read bindings or capture closures
         let pure_simple_params = function.rest.is_none()
             && function
                 .params
@@ -3953,14 +3953,8 @@ impl Compiler {
             && function.kind != FunctionKind::DerivedConstructor
             && function.rest.is_none()
             && !function_uses_arguments(&function.body, &function.params)
-            && function.params.iter().all(|param| match param {
-                Pattern::Identifier(_) => true,
-                Pattern::Default { target, default } => {
-                    matches!(target.as_ref(), Pattern::Identifier(_))
-                        && is_pure_const_default(default)
-                }
-                _ => false,
-            });
+            && function.params.iter().all(is_fast_param_pattern)
+            && params_bound_names_unique(&function.params);
         // with parameter expressions the body's vars live in a variable
         // environment of their own over the parameters, so closures made in the
         // parameter list never see them, as the function instantiation steps give
@@ -3994,20 +3988,32 @@ impl Compiler {
         let mut param_slots = Vec::new();
         let mut param_names = Vec::new();
         if simple_params {
-            for param in &function.params {
+            let mut structured_names = Vec::new();
+            for (pos, param) in function.params.iter().enumerate() {
                 match param {
                     Pattern::Identifier(name) => {
                         param_names.push(name.clone());
                         param_slots.push(Some(self.declare(name, BindingKind::Param)));
                     }
-                    Pattern::Default { target, .. } => {
+                    Pattern::Default { target, .. }
+                        if matches!(target.as_ref(), Pattern::Identifier(_)) =>
+                    {
                         if let Pattern::Identifier(name) = target.as_ref() {
                             param_names.push(name.clone());
                             param_slots.push(Some(self.declare(name, BindingKind::Param)));
                         }
                     }
-                    _ => {}
+                    _ => {
+                        // reserve linear incoming slot for destructuring parameter
+                        let hidden: Name = format!("%param {pos}").into();
+                        param_slots.push(Some(self.declare(&hidden, BindingKind::Param)));
+                        bound_names(param, &mut structured_names);
+                    }
                 }
+            }
+            for name in structured_names {
+                param_names.push(name.clone());
+                self.declare(&name, BindingKind::Param);
             }
         } else {
             // declare parameter slots first so defaults see tdz for later params
@@ -4045,26 +4051,55 @@ impl Compiler {
             self.state().arguments_slot = Some(slot);
         }
         if fast_default_params {
-            for (param, slot) in function.params.iter().zip(param_slots.iter()) {
-                if let (Pattern::Default { target, default }, Some(slot)) = (param, *slot)
-                    && let Pattern::Identifier(name) = target.as_ref()
-                {
-                    let name_idx = self.name(name);
-                    self.emit(Op::GetLocal {
-                        depth: 0,
-                        index: slot,
-                        name: name_idx,
-                    });
-                    let skip = self.emit(Op::JumpIfNotUndefined(0));
-                    self.emit(Op::Pop);
-                    self.compile_expression(default)?;
-                    self.emit(Op::SetLocal {
-                        depth: 0,
-                        index: slot,
-                        name: name_idx,
-                    });
-                    self.patch_here(skip);
-                    self.emit(Op::Pop);
+            for (pos, (param, slot)) in function.params.iter().zip(param_slots.iter()).enumerate() {
+                let Some(slot) = *slot else {
+                    continue;
+                };
+                match param {
+                    Pattern::Identifier(_) => {}
+                    Pattern::Default { target, default } => {
+                        if let Pattern::Identifier(name) = target.as_ref() {
+                            let name_idx = self.name(name);
+                            self.emit(Op::GetLocal {
+                                depth: 0,
+                                index: slot,
+                                name: name_idx,
+                            });
+                            let skip = self.emit(Op::JumpIfNotUndefined(0));
+                            self.emit(Op::Pop);
+                            self.compile_expression(default)?;
+                            self.emit(Op::SetLocal {
+                                depth: 0,
+                                index: slot,
+                                name: name_idx,
+                            });
+                            self.patch_here(skip);
+                            self.emit(Op::Pop);
+                        } else {
+                            let hidden: Name = format!("%param {pos}").into();
+                            let name_idx = self.name(&hidden);
+                            self.emit(Op::GetLocal {
+                                depth: 0,
+                                index: slot,
+                                name: name_idx,
+                            });
+                            let skip = self.emit(Op::JumpIfNotUndefined(0));
+                            self.emit(Op::Pop);
+                            self.compile_expression(default)?;
+                            self.patch_here(skip);
+                            self.compile_pattern(target, Some(DeclarationKind::Let))?;
+                        }
+                    }
+                    _ => {
+                        let hidden: Name = format!("%param {pos}").into();
+                        let name_idx = self.name(&hidden);
+                        self.emit(Op::GetLocal {
+                            depth: 0,
+                            index: slot,
+                            name: name_idx,
+                        });
+                        self.compile_pattern(param, Some(DeclarationKind::Let))?;
+                    }
                 }
             }
         } else if !simple_params {
@@ -5646,10 +5681,55 @@ fn is_pure_const_default(expr: &Expr) -> bool {
                     | UnaryOperator::Void
             ) && is_pure_const_default(argument)
         }
-        Expr::Array(elements) => elements.is_empty(),
-        Expr::Object(properties) => properties.is_empty(),
+        Expr::Array(elements) => elements.iter().all(|el| match el {
+            ArrayElement::Hole => true,
+            ArrayElement::Item(item) => is_pure_const_default(item),
+            ArrayElement::Spread(_) => false,
+        }),
+        Expr::Object(properties) => properties.iter().all(|prop| match prop {
+            ObjectProperty::Value(PropertyKey::Static(_), value) => is_pure_const_default(value),
+            _ => false,
+        }),
         _ => false,
     }
+}
+
+fn is_fast_param_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Identifier(_) => true,
+        Pattern::Expression(_) => false,
+        Pattern::Default { target, default } => {
+            is_fast_param_pattern(target) && is_pure_const_default(default)
+        }
+        Pattern::Object { properties, rest } => {
+            properties.iter().all(|(key, value)| {
+                matches!(key, PropertyKey::Static(_)) && is_fast_param_pattern(value)
+            }) && rest
+                .as_deref()
+                .is_none_or(|r| matches!(r, Pattern::Identifier(_)))
+        }
+        Pattern::Array { elements, rest } => {
+            elements.iter().flatten().all(is_fast_param_pattern)
+                && rest
+                    .as_deref()
+                    .is_none_or(|r| matches!(r, Pattern::Identifier(_)))
+        }
+    }
+}
+
+fn params_bound_names_unique(params: &[Pattern]) -> bool {
+    let mut names = Vec::new();
+    for param in params {
+        bound_names(param, &mut names);
+    }
+    for i in 0..names.len() {
+        for j in (i + 1)..names.len() {
+            if names[i] == names[j] {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn contains_expression(pattern: &Pattern) -> bool {

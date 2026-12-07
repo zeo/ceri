@@ -5875,3 +5875,421 @@ fn image_bitmap_rejects_oversized_resize_and_extreme_crop_without_panicking() {
         "RangeError|RangeError|RangeError|RangeError|RangeError|255,0,0,255|255,255,255,255|2x2|0,0,0,0"
     );
 }
+
+#[test]
+fn web_audio_convolver_and_waveshaper_nodes_end_to_end() {
+    use ceri_engine::{AudioDevice, AudioOutput, AudioRender};
+
+    #[derive(Default)]
+    struct Pulled(RefCell<Vec<AudioRender>>);
+    struct Opened(u32);
+    impl AudioOutput for Opened {
+        fn sample_rate(&self) -> u32 {
+            self.0
+        }
+    }
+    impl AudioDevice for Pulled {
+        fn open(
+            &self,
+            sample_rate: Option<u32>,
+            render: AudioRender,
+        ) -> Result<Box<dyn AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(Opened(sample_rate.unwrap_or(48_000))))
+        }
+    }
+
+    let device = Rc::new(Pulled::default());
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(device.clone()));
+    runtime
+        .execute(
+            r#"
+            // 1. ConvolverNode: 2-sample delay impulse with normalize=false
+            const ctx1 = new AudioContext({ sampleRate: 48000 });
+            const ir = ctx1.createBuffer(1, 4, 48000);
+            ir.getChannelData(0).set([0, 0, 1, 0]);
+            const conv = new ConvolverNode(ctx1, { buffer: ir, disableNormalization: true });
+            const src1 = ctx1.createBufferSource();
+            const in1 = ctx1.createBuffer(1, 16, 48000);
+            in1.getChannelData(0).set([0.5, 0.25, 0, 0]);
+            src1.buffer = in1;
+            src1.connect(conv).connect(ctx1.destination);
+            src1.start(0);
+
+            let badRateErr = "";
+            try { conv.buffer = ctx1.createBuffer(1, 4, 44100); } catch (e) { badRateErr = e.name; }
+            let badChErr = "";
+            try { conv.buffer = ctx1.createBuffer(3, 4, 48000); } catch (e) { badChErr = e.name; }
+
+            // 2. WaveShaperNode: sign-inverting + 0.5x clamp curve
+            const ctx2 = new AudioContext({ sampleRate: 48000 });
+            const curve = new Float32Array([0.5, 0.0, -0.5]);
+            const ws = new WaveShaperNode(ctx2, { curve, oversample: "none" });
+            const src2 = ctx2.createBufferSource();
+            const in2 = ctx2.createBuffer(1, 16, 48000);
+            in2.getChannelData(0).fill(1.0);
+            src2.buffer = in2;
+            src2.connect(ws).connect(ctx2.destination);
+            src2.start(0);
+
+            let badCurveErr = "";
+            try { ws.curve = new Float32Array([1.0]); } catch (e) { badCurveErr = e.name; }
+            let badOverErr = "";
+            try { ws.oversample = "8x"; } catch (e) { badOverErr = e.name; }
+            const ws2 = ctx2.createWaveShaper();
+            ws2.oversample = "2x";
+            const ws4 = ctx2.createWaveShaper();
+            ws4.oversample = "4x";
+            const conv2 = ctx1.createConvolver();
+
+            console.log([
+              conv.normalize,
+              conv.buffer === ir,
+              conv2.normalize,
+              conv2.buffer === null,
+              badRateErr,
+              badChErr,
+              ws.oversample,
+              ws.curve.length,
+              ws2.oversample,
+              ws4.oversample,
+              badCurveErr,
+              badOverErr,
+            ].join("|"));
+            "#,
+        )
+        .expect("convolver and waveshaper script runs");
+
+    let renders = device.0.borrow().clone();
+    assert_eq!(renders.len(), 2);
+
+    let mut out1 = vec![0.0f32; 16 * 2];
+    renders[0].render(&mut out1, 2);
+    // delayed by 2 frames: frames 0,1 near 0; frame 2 = 0.5; frame 3 = 0.25
+    assert!(
+        out1[0].abs() < 1e-4 && out1[2].abs() < 1e-4,
+        "frames 0..2: {:?}",
+        &out1[..8]
+    );
+    assert!(
+        (out1[4] - 0.5).abs() < 1e-3,
+        "frame 2 expected 0.5, got {}",
+        out1[4]
+    );
+    assert!(
+        (out1[6] - 0.25).abs() < 1e-3,
+        "frame 3 expected 0.25, got {}",
+        out1[6]
+    );
+
+    let mut out2 = vec![0.0f32; 16 * 2];
+    renders[1].render(&mut out2, 2);
+    // input 1.0 maps to curve[2] = -0.5
+    assert!(
+        (out2[0] - -0.5).abs() < 1e-4,
+        "expected -0.5, got {}",
+        out2[0]
+    );
+    assert!(
+        (out2[1] - -0.5).abs() < 1e-4,
+        "expected -0.5, got {}",
+        out2[1]
+    );
+
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "false|true|true|true|NotSupportedError|NotSupportedError|none|3|2x|4x|InvalidStateError|TypeError"
+    );
+}
+
+#[test]
+fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
+    let document =
+        Document::parse(r#"<canvas id="c" width="8" height="8"></canvas>"#).expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r##"
+            const supported = [
+              MediaRecorder.isTypeSupported(""),
+              MediaRecorder.isTypeSupported("video/webm"),
+              MediaRecorder.isTypeSupported("video/webm; codecs=vp9,opus"),
+              MediaRecorder.isTypeSupported("video/mp4; codecs=avc1.42E01E"),
+              MediaRecorder.isTypeSupported("audio/wav"),
+              MediaRecorder.isTypeSupported("video/bogus"),
+              MediaRecorder.isTypeSupported("audio/webm; codecs=vp9"),
+              MediaRecorder.isTypeSupported("audio/wav; codecs=opus"),
+            ].join(",");
+
+            const canvas = document.getElementById("c");
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#ff4400";
+            ctx.fillRect(0, 0, 8, 8);
+            const vstream = canvas.captureStream(30);
+            const vtracks = vstream.getVideoTracks();
+
+            let badMimeErr = "";
+            try { new MediaRecorder(vstream, { mimeType: "video/unknown" }); } catch (e) { badMimeErr = e.name; }
+
+            // 1. WebM with timeslice, pause, resume, requestData, and stop
+            const rec = new MediaRecorder(vstream, { mimeType: "video/webm; codecs=vp9" });
+            const events = [];
+            const webmChunks = [];
+            rec.onstart = () => events.push("start:" + rec.state);
+            rec.onpause = () => events.push("pause:" + rec.state);
+            rec.onresume = () => events.push("resume:" + rec.state);
+            rec.ondataavailable = (e) => {
+              events.push("data:" + (e instanceof BlobEvent) + ":" + (e.data instanceof Blob) + ":" + (e.data.size > 0));
+              webmChunks.push(e.data);
+            };
+            rec.onstop = () => events.push("stop:" + rec.state);
+
+            let prePauseErr = "";
+            try { rec.pause(); } catch (e) { prePauseErr = e.name; }
+
+            rec.start(40);
+            globalThis.__rec = rec;
+            globalThis.__webmChunks = webmChunks;
+            globalThis.__events = events;
+            globalThis.__meta = [supported, vstream.active, vtracks.length, vtracks[0].kind, badMimeErr, prePauseErr].join("|");
+
+            // 2. MP4 H.264 recorder
+            const mp4Rec = new MediaRecorder(vstream, { mimeType: "video/mp4; codecs=avc1.42E01E" });
+            globalThis.__mp4Chunks = [];
+            mp4Rec.ondataavailable = (e) => globalThis.__mp4Chunks.push(e.data);
+            mp4Rec.start();
+            mp4Rec.stop();
+
+            // 3. WAV recorder from AudioContext.createMediaStreamDestination()
+            const actx = new AudioContext({ sampleRate: 48000 });
+            const buf = actx.createBuffer(1, 2048, 48000);
+            buf.getChannelData(0).fill(0.5);
+            const src = actx.createBufferSource();
+            src.buffer = buf;
+            const dest = actx.createMediaStreamDestination();
+            src.connect(dest);
+            src.start(0);
+            const wavRec = new MediaRecorder(dest.stream, { mimeType: "audio/wav" });
+            globalThis.__wavChunks = [];
+            wavRec.ondataavailable = (e) => globalThis.__wavChunks.push(e.data);
+            wavRec.start();
+            wavRec.stop();
+            actx.close();
+            "##,
+        )
+        .expect("media recorder setup runs");
+
+    // advance 50ms -> triggers timeslice chunk #1
+    runtime.advance_time(50).expect("timeslice tick");
+    runtime
+        .execute(
+            r#"
+            globalThis.__rec.pause();
+            globalThis.__rec.resume();
+            globalThis.__rec.requestData();
+            "#,
+        )
+        .expect("pause/resume/requestData");
+    runtime.advance_time(25).expect("post-resume tick");
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              globalThis.__rec.stop();
+              const webmBuf = new Uint8Array(await globalThis.__webmChunks[0].arrayBuffer());
+              const mp4Buf = new Uint8Array(await globalThis.__mp4Chunks[0].arrayBuffer());
+              const wavBuf = new Uint8Array(await globalThis.__wavChunks[0].arrayBuffer());
+              const toHex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join("");
+              const webmMagic = webmBuf[0] === 0x1A && webmBuf[1] === 0x45 && webmBuf[2] === 0xDF && webmBuf[3] === 0xA3;
+              const mp4Magic = String.fromCharCode(mp4Buf[4], mp4Buf[5], mp4Buf[6], mp4Buf[7]) === "ftyp";
+              const wavMagic = String.fromCharCode(wavBuf[0], wavBuf[1], wavBuf[2], wavBuf[3]) === "RIFF"
+                && String.fromCharCode(wavBuf[8], wavBuf[9], wavBuf[10], wavBuf[11]) === "WAVE";
+              console.log(globalThis.__meta);
+              console.log(globalThis.__events.join(","));
+              console.log([
+                globalThis.__webmChunks.length >= 3,
+                webmMagic,
+                mp4Magic,
+                wavMagic,
+                globalThis.__webmChunks[0].type,
+                globalThis.__wavChunks[0].type,
+              ].join("|"));
+              console.log("HEX:" + toHex(webmBuf) + "|" + toHex(mp4Buf) + "|" + toHex(wavBuf));
+            })();
+            "#,
+        )
+        .expect("verify recorded blobs");
+    runtime.advance_time(10).expect("blob promises settle");
+    assert_eq!(
+        &runtime.logs()[..3],
+        &[
+            "true,true,true,true,true,false,false,false|true|1|video|NotSupportedError|InvalidStateError",
+            "start:recording,data:true:true:true,pause:paused,resume:recording,data:true:true:true,data:true:true:true,stop:inactive",
+            "true|true|true|true|video/webm; codecs=vp9|audio/wav",
+        ]
+    );
+    let hex_line = runtime.logs()[3]
+        .strip_prefix("HEX:")
+        .expect("hex line present");
+    let parts: Vec<&str> = hex_line.split('|').collect();
+    assert_eq!(parts.len(), 3);
+    let decode_hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex byte"))
+            .collect()
+    };
+    let webm_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[0]))
+        .expect("webm blob must demux cleanly");
+    assert!(
+        !webm_demux.video_chunks.is_empty(),
+        "webm should contain recorded video chunks"
+    );
+    let mp4_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[1]))
+        .expect("mp4 blob must demux cleanly");
+    assert!(
+        !mp4_demux.video_chunks.is_empty(),
+        "mp4 should contain recorded video chunks"
+    );
+    let wav_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[2]))
+        .expect("wav blob must demux cleanly");
+    let pcm = wav_demux.pcm_audio.expect("wav should contain pcm audio");
+    assert!(
+        pcm.samples.iter().any(|&s| (s - 0.5).abs() < 0.02),
+        "wav pcm should contain AudioContext rendered 0.5 amplitude"
+    );
+}
+
+#[test]
+fn subtle_crypto_aes_gcm_hkdf_and_pbkdf2_nist_rfc_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+              // nist sp 800-38d test case 2 (aes-128-gcm)
+              const k2 = await crypto.subtle.importKey("raw", fromHex("00".repeat(16)), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct2 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: fromHex("00".repeat(12)) }, k2, fromHex("00".repeat(16)));
+              const pt2 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromHex("00".repeat(12)) }, k2, ct2);
+
+              // nist sp 800-38d test case 4 (aes-128-gcm + aad)
+              const aad = fromHex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+              const ptLong = fromHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+              const iv96 = fromHex("cafebabefacedbaddecaf888");
+              const k4 = await crypto.subtle.importKey("raw", fromHex("feffe9928665731c6d6a8f9467308308"), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct4 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k4, ptLong);
+              const pt4 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k4, ct4);
+
+              // tampered tag and tampered AAD must both fail authentication
+              const badCt = new Uint8Array(ct4).slice();
+              badCt[badCt.length - 1] ^= 0x01;
+              let tamperTagErr = "";
+              try { await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k4, badCt); } catch (e) { tamperTagErr = e.name; }
+              let tamperAadErr = "";
+              try { await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, additionalData: new Uint8Array([1]) }, k4, ct4); } catch (e) { tamperAadErr = e.name; }
+
+              // nist sp 800-38d test case 10 (aes-192-gcm + aad)
+              const k10 = await crypto.subtle.importKey("raw", fromHex("feffe9928665731c6d6a8f9467308308feffe9928665731c"), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct10 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k10, ptLong);
+
+              // nist sp 800-38d test case 16 (aes-256-gcm + aad) and test case 18 (non-96-bit 60b iv)
+              const k16 = await crypto.subtle.importKey("raw", fromHex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct16 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k16, ptLong);
+              const iv60 = fromHex("9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b");
+              const ct18 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv60, additionalData: aad }, k16, ptLong);
+              const pt18 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv60, additionalData: aad }, k16, ct18);
+
+              // generateKey + exportKey raw/jwk + importKey jwk + 96-bit tagLength roundtrip
+              const genKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+              const jwk = await crypto.subtle.exportKey("jwk", genKey);
+              const reimported = await crypto.subtle.importKey("jwk", jwk, "AES-GCM", false, ["encrypt", "decrypt"]);
+              const rawLen = (await crypto.subtle.exportKey("raw", genKey)).byteLength;
+              const msg = new TextEncoder().encode("hello-ceri-gcm");
+              const ct96 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, tagLength: 96 }, genKey, msg);
+              const pt96 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, tagLength: 96 }, reimported, ct96);
+              const gcmRt = new TextDecoder().decode(pt96) === "hello-ceri-gcm" && ct96.byteLength === msg.length + 12 && jwk.alg === "A256GCM" && rawLen === 32;
+
+              // rfc 5869 hkdf test cases 1 and 3
+              const ikm = fromHex("0b".repeat(22));
+              const hkdfKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits", "deriveKey"]);
+              const okm1 = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: fromHex("000102030405060708090a0b0c"), info: fromHex("f0f1f2f3f4f5f6f7f8f9") }, hkdfKey, 42 * 8);
+              const okm3 = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdfKey, 42 * 8);
+              let hkdfExtErr = "";
+              try { await crypto.subtle.importKey("raw", ikm, "HKDF", true, ["deriveBits"]); } catch (e) { hkdfExtErr = e.name; }
+              const hkdfAes = await crypto.subtle.deriveKey(
+                { name: "HKDF", hash: "SHA-256", salt: fromHex("000102030405060708090a0b0c"), info: fromHex("f0f1f2f3f4f5f6f7f8f9") },
+                hkdfKey,
+                { name: "AES-GCM", length: 256 },
+                true,
+                ["encrypt", "decrypt"],
+              );
+              const hkdfAesRaw = toHex(await crypto.subtle.exportKey("raw", hkdfAes));
+
+              // rfc 6070 pbkdf2-hmac-sha1 and rfc 7914 pbkdf2-hmac-sha256
+              const pw = new TextEncoder().encode("password");
+              const salt = new TextEncoder().encode("salt");
+              const pbKey = await crypto.subtle.importKey("raw", pw, "PBKDF2", false, ["deriveBits", "deriveKey"]);
+              const pbSha1_1 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt, iterations: 1 }, pbKey, 160));
+              const pbSha1_4096 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt, iterations: 4096 }, pbKey, 160));
+              const pbSha256_1 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 1 }, pbKey, 256));
+              const pbSha256_4096 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 4096 }, pbKey, 256));
+              let pbZeroIterErr = "";
+              try { await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 0 }, pbKey, 128); } catch (e) { pbZeroIterErr = e.name; }
+              const pbAes = await crypto.subtle.deriveKey(
+                { name: "PBKDF2", hash: "SHA-256", salt, iterations: 2 },
+                pbKey,
+                { name: "AES-GCM", length: 128 },
+                false,
+                ["encrypt", "decrypt"],
+              );
+              const pbCt = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96 }, pbAes, msg);
+              const pbRt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96 }, pbAes, pbCt)) === "hello-ceri-gcm";
+
+              console.log([
+                toHex(ct2) === "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+                toHex(pt2) === "00".repeat(16),
+                toHex(ct4) === "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47",
+                toHex(pt4) === toHex(ptLong),
+                tamperTagErr,
+                tamperAadErr,
+                toHex(ct10) === "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda27102519498e80f1478f37ba55bd6d27618c",
+                toHex(ct16) === "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b",
+                toHex(ct18) === "5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3fa44a8266ee1c8eb0c8b5d4cf5ae9f19a",
+                toHex(pt18) === toHex(ptLong),
+                gcmRt,
+              ].join("|"));
+              console.log([
+                toHex(okm1) === "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+                toHex(okm3) === "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+                hkdfAesRaw === "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf",
+                hkdfExtErr,
+                pbSha1_1 === "0c60c80f961f0e71f3a9b524af6012062fe037a6",
+                pbSha1_4096 === "4b007901b765489abead49d926f721d065a429c1",
+                pbSha256_1 === "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+                pbSha256_4096 === "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+                pbZeroIterErr,
+                pbRt,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle crypto vector test runs");
+    runtime.advance_time(10).expect("crypto promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|true|true|true|OperationError|OperationError|true|true|true|true|true",
+            "true|true|true|SyntaxError|true|true|true|true|OperationError|true",
+        ]
+    );
+}

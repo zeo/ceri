@@ -1295,6 +1295,9 @@ impl ScriptRuntime {
                 } else {
                     Vec::new()
                 };
+                let Value::Array(array_handle) = &this else {
+                    unreachable!("checked above")
+                };
                 #[cfg(all(
                     target_arch = "x86_64",
                     any(target_os = "windows", target_os = "linux")
@@ -1311,37 +1314,29 @@ impl ScriptRuntime {
                             let heap_ptr = session.heap_ptr();
                             let keep_value = matches!(method, M::Filter | M::Find);
                             for index in 0..length {
-                                let mut value = if let Value::Array(array) = &this {
-                                    match unsafe { (&*heap_ptr).array_ref(array) } {
-                                        Some(data) => {
-                                            if index >= data.len() {
-                                                Value::Uninitialized
-                                            } else if param_count == 0
-                                                && !keep_value
-                                                && !matches!(
-                                                    data.values[index],
-                                                    Value::Uninitialized
-                                                )
-                                            {
-                                                Value::Undefined
-                                            } else {
-                                                data.values[index].clone()
-                                            }
-                                        }
-                                        None => {
-                                            let borrowed = array.borrow();
-                                            if index >= borrowed.len() {
-                                                Value::Uninitialized
-                                            } else {
-                                                borrowed[index].clone()
-                                            }
+                                let mut value = match unsafe {
+                                    (&*heap_ptr).array_ref(array_handle)
+                                } {
+                                    Some(data) => {
+                                        if index >= data.len() {
+                                            Value::Uninitialized
+                                        } else if param_count == 0
+                                            && !keep_value
+                                            && !matches!(data.values[index], Value::Uninitialized)
+                                        {
+                                            Value::Undefined
+                                        } else {
+                                            data.values[index].clone()
                                         }
                                     }
-                                } else {
-                                    if index >= Self::element_count(&this, &values) {
-                                        break;
+                                    None => {
+                                        let borrowed = array_handle.borrow();
+                                        if index >= borrowed.len() {
+                                            Value::Uninitialized
+                                        } else {
+                                            borrowed[index].clone()
+                                        }
                                     }
-                                    Self::element(&this, &values, index).unwrap_or(Value::Undefined)
                                 };
                                 if matches!(value, Value::Uninitialized) {
                                     if session

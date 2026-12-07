@@ -17,33 +17,48 @@ pub(super) const ATTR_DATA: u8 = ATTR_ENUMERABLE | ATTR_WRITABLE | ATTR_CONFIGUR
 #[derive(Clone, Copy)]
 pub(super) struct KeyHasher(u64);
 
+static KEY_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cold]
 #[inline(never)]
-fn init_key_seed(cell: &std::cell::Cell<u64>) -> u64 {
-    static PROCESS_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let seed = *PROCESS_SEED.get_or_init(|| {
-        use std::hash::{BuildHasher, Hasher};
-        std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish()
-            | 1
-    });
-    cell.set(seed);
-    seed
+fn init_key_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::Ordering;
+    let fresh = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        | 1;
+    match KEY_SEED.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => fresh,
+        Err(existing) => existing,
+    }
+}
+
+#[inline(always)]
+fn key_seed() -> u64 {
+    let s = KEY_SEED.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 { s } else { init_key_seed() }
 }
 
 impl Default for KeyHasher {
     #[inline(always)]
     fn default() -> Self {
-        thread_local! {
-            static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        }
-        let seed = SEED.with(|cell| {
-            let s = cell.get();
-            if s != 0 { s } else { init_key_seed(cell) }
-        });
-        Self(seed)
+        Self(key_seed())
     }
+}
+
+#[inline(always)]
+fn key_hash_u64(key: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = KeyHasher(key_seed());
+    h.write(key.as_bytes());
+    h.0
+}
+
+#[inline(always)]
+fn key_hash32(key: &str) -> u32 {
+    let h = key_hash_u64(key);
+    ((h >> 32) ^ h) as u32
 }
 
 impl std::hash::Hasher for KeyHasher {
@@ -114,6 +129,12 @@ unsafe fn bytes_eq_same_len(a: *const u8, b: *const u8, len: usize) -> bool {
                     && *a.add(len - 1) == *b.add(len - 1);
             }
             return *a == *b;
+        }
+        if len <= 16 {
+            return std::ptr::read_unaligned(a as *const u64)
+                == std::ptr::read_unaligned(b as *const u64)
+                && std::ptr::read_unaligned(a.add(len - 8) as *const u64)
+                    == std::ptr::read_unaligned(b.add(len - 8) as *const u64);
         }
         if std::ptr::read_unaligned(a as *const u64) != std::ptr::read_unaligned(b as *const u64) {
             return false;
@@ -373,6 +394,96 @@ pub(super) enum ObjectClass {
     ImageBitmap(super::canvas::ImageBitmapHandle),
 }
 
+#[derive(Clone)]
+struct ShapeIndex {
+    // open-addressed (hash32, key_slot) table; u32::MAX marks an empty bucket
+    entries: Vec<(u32, u32)>,
+    count: usize,
+}
+
+impl ShapeIndex {
+    fn from_keys(keys: &[Rc<str>]) -> Self {
+        let cap = (keys.len() * 2).next_power_of_two().max(16);
+        let mut idx = Self {
+            entries: vec![(0, u32::MAX); cap],
+            count: 0,
+        };
+        for (pos, key) in keys.iter().enumerate() {
+            idx.insert_hash(key_hash32(key), pos as u32);
+        }
+        idx
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &str, pos: usize) {
+        if (self.count + 1) * 4 >= self.entries.len() * 3 {
+            self.grow();
+        }
+        self.insert_hash(key_hash32(key), pos as u32);
+    }
+
+    #[inline(always)]
+    fn insert_hash(&mut self, hash32: u32, pos: u32) {
+        let mask = self.entries.len() - 1;
+        let mut slot = (hash32 as usize) & mask;
+        loop {
+            let entry = unsafe { self.entries.get_unchecked_mut(slot) };
+            if entry.1 == u32::MAX {
+                *entry = (hash32, pos);
+                self.count += 1;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.entries.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![(0, u32::MAX); new_cap];
+        for &(hash32, pos) in &self.entries {
+            if pos == u32::MAX {
+                continue;
+            }
+            let mut slot = (hash32 as usize) & mask;
+            while unsafe { next.get_unchecked(slot).1 } != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            unsafe {
+                *next.get_unchecked_mut(slot) = (hash32, pos);
+            }
+        }
+        self.entries = next;
+    }
+
+    #[inline(always)]
+    fn lookup(&self, keys: &[Rc<str>], key: &str, hash32: u32) -> Option<usize> {
+        let mask = self.entries.len() - 1;
+        let mut slot = (hash32 as usize) & mask;
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        let key_ptr = key_bytes.as_ptr();
+        loop {
+            let (entry_hash, pos) = unsafe { *self.entries.get_unchecked(slot) };
+            if pos == u32::MAX {
+                return None;
+            }
+            if entry_hash == hash32 {
+                let candidate = unsafe { keys.get_unchecked(pos as usize) };
+                let cb = candidate.as_bytes();
+                if cb.len() == key_len
+                    && unsafe { bytes_eq_same_len(cb.as_ptr(), key_ptr, key_len) }
+                {
+                    return Some(pos as usize);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
 type AttrTransitions = Vec<(Rc<str>, u8, Weak<Shape>)>;
 
 // the keys and attributes of an object in insertion order. objects that gained the same keys
@@ -384,7 +495,7 @@ pub(super) struct Shape {
     keys: Vec<Rc<str>>,
     attrs: Vec<u8>,
     // built once a shape grows past a handful of keys
-    index: Option<KeyMap<usize>>,
+    index: Option<ShapeIndex>,
     // the shapes one key longer with default data attributes, while some object still has them
     transitions: RefCell<KeyMap<Weak<Shape>>>,
     // shapes one key longer with non-default attributes (hidden, accessor, read-only)
@@ -518,13 +629,27 @@ impl Shape {
         if (self.key_bloom & mask) != mask {
             return None;
         }
-        self.position_matched(key)
+        self.position_matched(key, 0)
+    }
+
+    #[inline(always)]
+    fn position_with_mask_hash(&self, key: &str, mask: u64, hash32: &mut u32) -> Option<usize> {
+        if (self.key_bloom & mask) != mask {
+            return None;
+        }
+        if self.index.is_some() && *hash32 == 0 {
+            *hash32 = key_hash32(key);
+        }
+        self.position_matched(key, *hash32)
     }
 
     #[inline]
-    fn position_matched(&self, key: &str) -> Option<usize> {
+    fn position_matched(&self, key: &str, hash32: u32) -> Option<usize> {
         match &self.index {
-            Some(index) => index.get(key).copied(),
+            Some(index) => {
+                let h = if hash32 != 0 { hash32 } else { key_hash32(key) };
+                index.lookup(&self.keys, key, h)
+            }
             None => {
                 let key_bytes = key.as_bytes();
                 let key_len = key_bytes.len();
@@ -543,13 +668,7 @@ impl Shape {
     }
 
     fn reindex(&mut self) {
-        self.index = (self.keys.len() > INDEX_THRESHOLD).then(|| {
-            self.keys
-                .iter()
-                .enumerate()
-                .map(|(position, key)| (key.clone(), position))
-                .collect()
-        });
+        self.index = (self.keys.len() > INDEX_THRESHOLD).then(|| ShapeIndex::from_keys(&self.keys));
     }
 
     fn recompute_flags(&mut self) {
@@ -572,7 +691,7 @@ impl Shape {
             self.has_integer_key = true;
         }
         if let Some(index) = &mut self.index {
-            index.insert(key.clone(), self.keys.len());
+            index.insert(&key, self.keys.len());
         }
         self.keys.push(key);
         self.attrs.push(attrs);
@@ -1046,8 +1165,26 @@ impl std::fmt::Debug for PropIc {
     }
 }
 
-// sentinel capacity indicating ptr/len came from Rc<[Slot]>::into_raw rather than an owned Vec
+// sentinel capacities indicating ptr/len came from Rc<[Slot]>::into_raw rather than an owned Vec;
+// shared primitive capacity marks all slots as gc-leaf primitives so gc can skip scanning them
+pub(super) const SHARED_PRIMITIVE_CAP: u32 = u32::MAX - 1;
 pub(super) const SHARED_CAP: u32 = u32::MAX;
+
+#[inline]
+fn slot_is_gc_leaf(slot: &Slot) -> bool {
+    matches!(
+        slot,
+        Slot::Data(
+            Value::Undefined
+                | Value::Uninitialized
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Symbol(_)
+        )
+    )
+}
 
 // compact 16-byte slot storage: either an owned Vec<Slot> buffer or a shared Rc<[Slot]>
 // until mutated, keeping JsObject entries compact with branchless reads
@@ -1070,10 +1207,10 @@ impl Default for Properties {
 
 impl Drop for Properties {
     fn drop(&mut self) {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let raw =
                 std::ptr::slice_from_raw_parts(self.ptr.as_ptr() as *const Slot, self.len as usize);
-            // safety: SHARED_CAP entries were created from Rc::<[Slot]>::into_raw
+            // safety: shared cap entries were created from Rc::<[Slot]>::into_raw
             drop(unsafe { Rc::from_raw(raw) });
         } else if self.cap != 0 {
             let ptr = self.ptr.as_ptr();
@@ -1105,7 +1242,7 @@ impl Drop for Properties {
 
 impl Clone for Properties {
     fn clone(&self) -> Self {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let raw =
                 std::ptr::slice_from_raw_parts(self.ptr.as_ptr() as *const Slot, self.len as usize);
             // safety: self owns one strong count on raw
@@ -1113,7 +1250,7 @@ impl Clone for Properties {
             Self {
                 ptr: self.ptr,
                 len: self.len,
-                cap: SHARED_CAP,
+                cap: self.cap,
             }
         } else {
             Self::from_vec(self.to_vec())
@@ -1135,7 +1272,10 @@ impl Properties {
     fn from_vec(vec: Vec<Slot>) -> Self {
         let len = vec.len();
         let cap = vec.capacity();
-        assert!(cap < SHARED_CAP as usize, "object property count overflow");
+        assert!(
+            cap < SHARED_PRIMITIVE_CAP as usize,
+            "object property count overflow"
+        );
         let mut vec = std::mem::ManuallyDrop::new(vec);
         let ptr = std::ptr::NonNull::new(vec.as_mut_ptr()).expect("vec pointer is non-null");
         Self {
@@ -1145,20 +1285,27 @@ impl Properties {
         }
     }
 
-    fn from_shared(shared: Rc<[Slot]>) -> Self {
+    fn from_shared(shared: Rc<[Slot]>, all_primitive: bool) -> Self {
         let len = shared.len();
-        assert!(len < SHARED_CAP as usize, "shared property count overflow");
+        assert!(
+            len < SHARED_PRIMITIVE_CAP as usize,
+            "shared property count overflow"
+        );
         let raw = Rc::into_raw(shared);
         let ptr = std::ptr::NonNull::new(raw as *mut Slot).expect("rc pointer is non-null");
         Self {
             ptr,
             len: len as u32,
-            cap: SHARED_CAP,
+            cap: if all_primitive {
+                SHARED_PRIMITIVE_CAP
+            } else {
+                SHARED_CAP
+            },
         }
     }
 
     fn make_owned(&mut self) {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let owned = self.to_vec();
             *self = Self::from_vec(owned);
         }
@@ -1201,7 +1348,7 @@ impl Properties {
 
     #[inline(always)]
     fn push(&mut self, slot: Slot) {
-        if self.cap != SHARED_CAP && self.len < self.cap {
+        if self.cap < SHARED_PRIMITIVE_CAP && self.len < self.cap {
             // safety: owned buffer with spare capacity at self.len
             unsafe {
                 self.ptr.as_ptr().add(self.len as usize).write(slot);
@@ -1226,24 +1373,26 @@ impl Properties {
         self.with_vec(|vec| vec.remove(index))
     }
 
-    fn share(&mut self) -> Rc<[Slot]> {
-        if self.cap == SHARED_CAP {
+    fn share(&mut self) -> (Rc<[Slot]>, bool) {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let raw =
                 std::ptr::slice_from_raw_parts(self.ptr.as_ptr() as *const Slot, self.len as usize);
+            let all_primitive = self.cap == SHARED_PRIMITIVE_CAP;
             // safety: self owns one strong count; bump before handing out a clone
             unsafe {
                 Rc::increment_strong_count(raw);
-                Rc::from_raw(raw)
+                (Rc::from_raw(raw), all_primitive)
             }
         } else {
             let shared: Rc<[Slot]> = Rc::from(&**self);
-            *self = Self::from_shared(shared.clone());
-            shared
+            let all_primitive = shared.iter().all(slot_is_gc_leaf);
+            *self = Self::from_shared(shared.clone(), all_primitive);
+            (shared, all_primitive)
         }
     }
 
     fn capacity(&self) -> usize {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             self.len as usize
         } else {
             self.cap as usize
@@ -1255,6 +1404,7 @@ impl Properties {
 pub(super) struct ObjectTemplate {
     shape: Rc<Shape>,
     properties: Rc<[Slot]>,
+    all_primitive: bool,
 }
 
 impl ObjectTemplate {
@@ -1468,7 +1618,8 @@ impl JsObject {
             return None;
         }
         let mask = key_bloom_mask(key);
-        if let Some(index) = self.shape.position_with_mask(key, mask) {
+        let mut hash32 = 0u32;
+        if let Some(index) = self.shape.position_with_mask_hash(key, mask, &mut hash32) {
             return match self.properties.get(index)? {
                 Slot::Data(value) => Some(value.resolve()),
                 Slot::Accessor(_) => None,
@@ -1487,7 +1638,10 @@ impl JsObject {
             if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
                 return None;
             }
-            if let Some(index) = borrowed.shape.position_with_mask(key, mask) {
+            if let Some(index) = borrowed
+                .shape
+                .position_with_mask_hash(key, mask, &mut hash32)
+            {
                 return match borrowed.properties.get(index)? {
                     Slot::Data(value) => Some(value.resolve()),
                     Slot::Accessor(_) => None,
@@ -1761,9 +1915,60 @@ impl JsObject {
         !self.shape.has_integer_key
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(super) fn regexp_split_intact_fast(
+        &self,
+        heap: &super::heap::Heap,
+        expected_shape: u32,
+        slot_idx: usize,
+        expected_fn: ObjectWeak,
+    ) -> bool {
+        if self.shape_id == expected_shape {
+            return matches!(
+                self.properties.get(slot_idx),
+                Some(Slot::Data(Value::Object(method_obj))) if expected_fn.matches(method_obj)
+            );
+        }
+        self.regexp_split_intact(heap)
+    }
+
+    #[inline(always)]
+    pub(super) fn string_split_intact_fast(
+        &self,
+        heap: &super::heap::Heap,
+        expected_shape: u32,
+        slot_idx: usize,
+        expected_fn: ObjectWeak,
+    ) -> bool {
+        if self.shape_id == expected_shape {
+            return matches!(
+                self.properties.get(slot_idx),
+                Some(Slot::Data(Value::Object(method_obj))) if expected_fn.matches(method_obj)
+            );
+        }
+        self.string_split_intact(heap)
+    }
+
+    #[inline(always)]
+    pub(super) fn array_pop_intact_fast(
+        &self,
+        heap: &super::heap::Heap,
+        expected_shape: u32,
+        slot_idx: usize,
+        expected_fn: ObjectWeak,
+    ) -> bool {
+        if self.shape_id == expected_shape {
+            return matches!(
+                self.properties.get(slot_idx),
+                Some(Slot::Data(Value::Object(method_obj))) if expected_fn.matches(method_obj)
+            );
+        }
+        self.array_pop_intact(heap)
+    }
+
+    #[inline(always)]
     pub(super) fn shape_id(&self) -> u32 {
-        self.shape.id
+        self.shape_id
     }
 
     #[inline]
@@ -1846,7 +2051,8 @@ impl JsObject {
             return Err(value);
         }
         let mask = key_bloom_mask(key);
-        if let Some(index) = self.shape.position_with_mask(key, mask) {
+        let mut hash32 = 0u32;
+        if let Some(index) = self.shape.position_with_mask_hash(key, mask, &mut hash32) {
             let attrs = self.shape.attrs[index];
             if (attrs & ATTR_ACCESSOR) != 0 || (attrs & ATTR_WRITABLE) == 0 {
                 return Err(value);
@@ -1879,7 +2085,10 @@ impl JsObject {
             if borrowed.prototype.is_some()
                 || borrowed.orphan
                 || !matches!(borrowed.class, ObjectClass::Ordinary)
-                || borrowed.shape.position_with_mask(key, mask).is_some()
+                || borrowed
+                    .shape
+                    .position_with_mask_hash(key, mask, &mut hash32)
+                    .is_some()
             {
                 return Err(value);
             }
@@ -2577,10 +2786,11 @@ impl JsObject {
         if self.shape.own {
             return None;
         }
-        let shared = self.properties.share();
+        let (shared, all_primitive) = self.properties.share();
         Some(ObjectTemplate {
             shape: self.shape.clone(),
             properties: shared,
+            all_primitive,
         })
     }
 
@@ -2592,7 +2802,10 @@ impl JsObject {
         let jit_flags = class_jit_flags(&class);
         Self {
             shape: template.shape.clone(),
-            properties: Properties::from_shared(template.properties.clone()),
+            properties: Properties::from_shared(
+                template.properties.clone(),
+                template.all_primitive,
+            ),
             prototype,
             shape_id: template.shape.id,
             jit_flags,
@@ -2706,6 +2919,11 @@ impl JsObject {
             self.shape_id = 0;
         }
         Rc::get_mut(&mut self.shape).expect("an own shape has no other holder")
+    }
+
+    #[inline]
+    pub(super) fn slot_position(&self, key: &str) -> Option<usize> {
+        self.shape.position(key)
     }
 
     #[inline(always)]

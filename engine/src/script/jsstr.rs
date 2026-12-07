@@ -6,11 +6,23 @@ use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::ptr::NonNull;
 
+const ASCII_UNKNOWN: u32 = 0;
+const ASCII_YES: u32 = 1;
+const ASCII_NO: u32 = 2;
+
 #[repr(C)]
 struct Header {
-    count: Cell<usize>,
+    count: Cell<u32>,
+    flags: Cell<u32>,
     len: usize,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Header>() == 16);
+    assert!(std::mem::offset_of!(Header, count) == 0);
+    assert!(std::mem::offset_of!(Header, flags) == 4);
+    assert!(std::mem::offset_of!(Header, len) == 8);
+};
 
 pub(crate) struct JsStr(NonNull<Header>);
 
@@ -68,16 +80,43 @@ impl Drop for StrPool {
 
 thread_local! {
     static STR_POOL: UnsafeCell<StrPool> = const { UnsafeCell::new(StrPool::new()) };
-    static EMPTY: JsStr = JsStr::alloc_bytes("");
+    static EMPTY: JsStr = JsStr::alloc_bytes("", ASCII_YES);
+    static ASCII_CHARS: [JsStr; 128] = std::array::from_fn(|byte| {
+        let buf = [byte as u8];
+        // safety: byte < 128 is always valid ascii utf-8
+        let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+        JsStr::alloc_bytes(s, ASCII_YES)
+    });
 }
 
 impl JsStr {
     #[inline]
     pub(crate) fn new(text: &str) -> Self {
-        if text.is_empty() {
+        let len = text.len();
+        if len == 0 {
             return EMPTY.with(JsStr::clone);
         }
-        Self::alloc_bytes(text)
+        if len == 1 {
+            let b = text.as_bytes()[0];
+            if b < 128 {
+                return ASCII_CHARS.with(|table| table[b as usize].clone());
+            }
+        }
+        Self::alloc_bytes(text, ASCII_UNKNOWN)
+    }
+
+    #[inline]
+    pub(crate) fn new_ascii(text: &str) -> Self {
+        debug_assert!(text.is_ascii());
+        let len = text.len();
+        if len == 0 {
+            return EMPTY.with(JsStr::clone);
+        }
+        if len == 1 {
+            let b = text.as_bytes()[0];
+            return ASCII_CHARS.with(|table| table[b as usize].clone());
+        }
+        Self::alloc_bytes(text, ASCII_YES)
     }
 
     fn alloc_raw(len: usize) -> *mut u8 {
@@ -107,7 +146,7 @@ impl JsStr {
         }
     }
 
-    fn alloc_bytes(text: &str) -> Self {
+    fn alloc_bytes(text: &str, flags: u32) -> Self {
         let len = text.len();
         // safety: the layout is never zero-sized, as it holds the header; the header and the
         // bytes are written before anything reads them
@@ -116,6 +155,7 @@ impl JsStr {
             let header = NonNull::new_unchecked(raw.cast::<Header>());
             header.as_ptr().write(Header {
                 count: Cell::new(1),
+                flags: Cell::new(flags),
                 len,
             });
             std::ptr::copy_nonoverlapping(text.as_ptr(), raw.add(DATA_OFFSET), len);
@@ -124,10 +164,30 @@ impl JsStr {
     }
 
     #[inline]
-    pub(crate) fn concat(a: &str, b: &str) -> Self {
+    pub(crate) fn concat_js(a: &Self, b: &Self) -> Self {
+        let flags = if a.header().flags.get() == ASCII_YES && b.header().flags.get() == ASCII_YES {
+            ASCII_YES
+        } else {
+            ASCII_UNKNOWN
+        };
+        Self::concat_with_flags(a, b, flags)
+    }
+
+    #[inline]
+    fn concat_with_flags(a: &str, b: &str, flags: u32) -> Self {
         let len = a.len() + b.len();
         if len == 0 {
             return EMPTY.with(JsStr::clone);
+        }
+        if len == 1 {
+            let byte = if a.is_empty() {
+                b.as_bytes()[0]
+            } else {
+                a.as_bytes()[0]
+            };
+            if byte < 128 {
+                return ASCII_CHARS.with(|table| table[byte as usize].clone());
+            }
         }
         // safety: raw has DATA_OFFSET + len bytes and both slices are valid utf-8
         unsafe {
@@ -135,11 +195,40 @@ impl JsStr {
             let header = NonNull::new_unchecked(raw.cast::<Header>());
             header.as_ptr().write(Header {
                 count: Cell::new(1),
+                flags: Cell::new(flags),
                 len,
             });
             std::ptr::copy_nonoverlapping(a.as_ptr(), raw.add(DATA_OFFSET), a.len());
             std::ptr::copy_nonoverlapping(b.as_ptr(), raw.add(DATA_OFFSET + a.len()), b.len());
             Self(header)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ascii_fast(&self) -> bool {
+        let flags = self.header().flags.get();
+        if flags != ASCII_UNKNOWN {
+            return flags == ASCII_YES;
+        }
+        self.compute_is_ascii_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_is_ascii_slow(&self) -> bool {
+        let ascii = self.as_str().is_ascii();
+        self.header()
+            .flags
+            .set(if ascii { ASCII_YES } else { ASCII_NO });
+        ascii
+    }
+
+    #[inline(always)]
+    pub(crate) fn utf16_len(&self) -> usize {
+        if self.is_ascii_fast() {
+            self.header().len
+        } else {
+            super::strings::utf16_length(self.as_str())
         }
     }
 
