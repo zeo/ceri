@@ -3519,9 +3519,7 @@ impl ScriptRuntime {
             }
             Value::String(text) => {
                 if cache.is_string_length() {
-                    Some(IcGetHit::Value(Value::Number(
-                        super::strings::utf16_length(text) as f64,
-                    )))
+                    Some(IcGetHit::Value(Value::Number(text.utf16_len() as f64)))
                 } else {
                     JsObject::ic_string_get_fast(heap, &self.intrinsics.string_prototype, cache)
                         .map(IcGetHit::Value)

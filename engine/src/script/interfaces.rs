@@ -723,6 +723,20 @@ static INTERFACES: &[Interface] = &[
         members: &[("content", ReadOnly)],
     },
     Interface {
+        name: "HTMLIFrameElement",
+        parent: "HTMLElement",
+        members: &[
+            ("src", Url("src")),
+            ("name", Attr("name")),
+            ("width", Attr("width")),
+            ("height", Attr("height")),
+            ("allow", Attr("allow")),
+            ("sandbox", Attr("sandbox")),
+            ("contentWindow", ReadOnly),
+            ("contentDocument", ReadOnly),
+        ],
+    },
+    Interface {
         name: "HTMLAnchorElement",
         parent: "HTMLElement",
         members: &[
@@ -1117,6 +1131,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "details" => "HTMLDetailsElement",
                 "dialog" => "HTMLDialogElement",
                 "template" => "HTMLTemplateElement",
+                "iframe" => "HTMLIFrameElement",
                 "a" => "HTMLAnchorElement",
                 "img" => "HTMLImageElement",
                 "video" => "HTMLVideoElement",
@@ -1770,6 +1785,9 @@ impl ScriptRuntime {
                 }
             }
             ("sheet", Access::Get) => self.style_sheet_of(node),
+            ("contentWindow", Access::Get) | ("contentDocument", Access::Get) if !on_document => {
+                Value::Null
+            }
             ("fonts", Access::Get) if on_document => self.font_set(),
             ("requestFullscreen", Access::Call) => self.request_fullscreen(node)?,
             ("exitFullscreen", Access::Call) if on_document => {

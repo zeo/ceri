@@ -85,6 +85,10 @@ enum Property {
     Ascii,
     AsciiHexDigit,
     Emoji,
+    EmojiModifier,
+    EmojiComponent,
+    EmojiModifierBase,
+    RegionalIndicator,
     Han,
 }
 
@@ -347,6 +351,8 @@ fn property_ranges(property: Property, negated: bool) -> Vec<(u32, u32)> {
         Property::Ascii => vec![(0, 0x7f)],
         Property::AsciiHexDigit => ascii_hex_ranges(),
         Property::Any => vec![(0, 0x10ffff)],
+        Property::RegionalIndicator => vec![(0x1f1e6, 0x1f1ff)],
+        Property::EmojiModifier => vec![(0x1f3fb, 0x1f3ff)],
         Property::WhiteSpace => space_ranges(),
         _ => {
             let mut out = Vec::new();
@@ -1292,7 +1298,13 @@ impl<'a> Parser<'a> {
             "Any" => Ok(Property::Any),
             "ASCII" => Ok(Property::Ascii),
             "ASCII_Hex_Digit" | "AHex" => Ok(Property::AsciiHexDigit),
-            "Emoji" | "Extended_Pictographic" | "Emoji_Presentation" => Ok(Property::Emoji),
+            "Emoji" | "Extended_Pictographic" | "ExtPict" | "Emoji_Presentation" | "EPres" => {
+                Ok(Property::Emoji)
+            }
+            "Regional_Indicator" | "RI" => Ok(Property::RegionalIndicator),
+            "Emoji_Modifier" | "EMod" => Ok(Property::EmojiModifier),
+            "Emoji_Component" | "EComp" => Ok(Property::EmojiComponent),
+            "Emoji_Modifier_Base" | "EBase" => Ok(Property::EmojiModifierBase),
             "Script=Han" | "sc=Han" | "Script_Extensions=Han" | "scx=Han" => Ok(Property::Han),
             _ => Err(syntax(format!("Invalid property name {name}"))),
         }
@@ -2731,6 +2743,22 @@ fn has_property(property: Property, value: u32) -> bool {
         Property::Ascii => value < 128,
         Property::AsciiHexDigit => matches!(value, 0x30..=0x39 | 0x41..=0x46 | 0x61..=0x66),
         Property::Emoji => is_emoji_base(value),
+        Property::EmojiModifier => matches!(value, 0x1f3fb..=0x1f3ff),
+        Property::EmojiComponent => matches!(
+            value,
+            0x0023
+                | 0x002a
+                | 0x0030..=0x0039
+                | 0x200d
+                | 0x20e3
+                | 0xfe0f
+                | 0x1f1e6..=0x1f1ff
+                | 0x1f3fb..=0x1f3ff
+                | 0x1f9b0..=0x1f9b3
+                | 0xe0020..=0xe007f
+        ),
+        Property::EmojiModifierBase => is_emoji_base(value),
+        Property::RegionalIndicator => matches!(value, 0x1f1e6..=0x1f1ff),
         Property::Han => is_han(value),
     }
 }
@@ -2924,5 +2952,24 @@ mod tests {
                 .expect("named lookbehind succeeds");
             assert!(m2.is_some());
         }
+    }
+
+    #[test]
+    fn unicode_emoji_and_regional_indicator_properties() {
+        assert_eq!(
+            whole(r"^\p{RI}{2}$", "u", "\u{1F1FA}\u{1F1F8}"),
+            Some("\u{1F1FA}\u{1F1F8}".to_string())
+        );
+        assert_eq!(
+            whole(r"^\p{Regional_Indicator}+$", "u", "\u{1F1EC}\u{1F1E7}"),
+            Some("\u{1F1EC}\u{1F1E7}".to_string())
+        );
+        assert_eq!(whole(r"\p{RI}", "u", "abc"), None);
+        assert_eq!(
+            whole(r"\p{EMod}", "u", "x\u{1F3FB}y"),
+            Some("\u{1F3FB}".to_string())
+        );
+        assert!(Regex::new(r"\p{Emoji_Component}", Flags::parse("u").unwrap()).is_ok());
+        assert!(Regex::new(r"\p{Emoji_Modifier_Base}", Flags::parse("u").unwrap()).is_ok());
     }
 }

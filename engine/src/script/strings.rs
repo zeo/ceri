@@ -207,13 +207,27 @@ pub(super) fn unit_at(text: &str, index: usize) -> Option<Value> {
         .map(|unit| Value::String(String::from_utf16_lossy(&[unit]).into()))
 }
 
+// the one-unit string at a UTF-16 index on a cached JsStr
+pub(super) fn unit_at_js(text: &JsStr, index: usize) -> Option<Value> {
+    if text.is_ascii_cached() {
+        return text
+            .get(index..index + 1)
+            .map(|unit| Value::String(unit.into()));
+    }
+    text.with_utf16_units(|code_units| {
+        code_units
+            .get(index)
+            .map(|&unit| Value::String(String::from_utf16_lossy(&[unit]).into()))
+    })
+}
+
 pub(super) fn from_units(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
 }
 
 // the substring between two UTF-16 offsets as a JsStr without double-allocating on ASCII
 fn utf16_slice_js(text: &JsStr, start: usize, end: usize) -> JsStr {
-    if text.is_ascii() {
+    if text.is_ascii_cached() {
         let end = end.min(text.len());
         let start = start.min(end);
         if start == 0 && end == text.len() {
@@ -221,10 +235,11 @@ fn utf16_slice_js(text: &JsStr, start: usize, end: usize) -> JsStr {
         }
         return JsStr::new(&text[start..end]);
     }
-    let units = units(text);
-    let end = end.min(units.len());
-    let start = start.min(end);
-    from_units(&units[start..end]).into()
+    text.with_utf16_units(|code_units| {
+        let end = end.min(code_units.len());
+        let start = start.min(end);
+        from_units(&code_units[start..end]).into()
+    })
 }
 
 // the substring between two UTF-16 offsets
@@ -622,7 +637,7 @@ impl ScriptRuntime {
             )));
         }
         let search_str = self.arg_js_str(arguments.first())?;
-        if text.is_ascii() && search_str.is_ascii() {
+        if text.is_ascii_cached() && search_str.is_ascii_cached() {
             let length = text.len();
             let hay: &str = &text;
             let needle: &str = &search_str;
@@ -678,46 +693,54 @@ impl ScriptRuntime {
             });
         }
         let search = units(&search_str);
-        let haystack = units(&text);
-        let length = haystack.len();
-        Ok(match method {
-            M::Includes | M::IndexOf => {
-                let from = self.string_integer(arguments.get(1), 0.0)?;
-                let from = from.clamp(0.0, length as f64) as usize;
-                let found = find_units(&haystack, &search, from);
-                if matches!(method, M::Includes) {
-                    Value::Bool(found.is_some())
-                } else {
-                    Value::Number(found.map_or(-1.0, |index| index as f64))
-                }
-            }
-            M::LastIndexOf => {
-                let from = match arguments.get(1) {
-                    None | Some(Value::Undefined) => length as f64,
-                    Some(position) => {
-                        let number = self.coerce_number(position.clone())?;
-                        if number.is_nan() {
-                            length as f64
-                        } else {
-                            number.trunc()
-                        }
+        let length = text.utf16_len();
+        let from_num = if matches!(method, M::LastIndexOf) {
+            Some(match arguments.get(1) {
+                None | Some(Value::Undefined) => length as f64,
+                Some(position) => {
+                    let number = self.coerce_number(position.clone())?;
+                    if number.is_nan() {
+                        length as f64
+                    } else {
+                        number.trunc()
                     }
-                };
-                let from = from.clamp(0.0, length as f64) as usize;
-                Value::Number(
-                    rfind_units(&haystack, &search, from).map_or(-1.0, |index| index as f64),
-                )
-            }
-            M::StartsWith => {
-                let from = self.string_integer(arguments.get(1), 0.0)?;
-                let start = from.clamp(0.0, length as f64) as usize;
-                Value::Bool(haystack[start..].starts_with(&search))
-            }
-            _ => {
-                let end = self.string_integer(arguments.get(1), length as f64)?;
-                let end = end.clamp(0.0, length as f64) as usize;
-                Value::Bool(haystack[..end].ends_with(&search))
-            }
+                }
+            })
+        } else {
+            None
+        };
+        let pos_arg = match method {
+            M::Includes | M::IndexOf | M::StartsWith => Some(self.string_integer(arguments.get(1), 0.0)?),
+            M::EndsWith => Some(self.string_integer(arguments.get(1), length as f64)?),
+            M::LastIndexOf => None,
+            _ => unreachable!(),
+        };
+        text.with_utf16_units(|haystack| {
+            Ok(match method {
+                M::Includes | M::IndexOf => {
+                    let from = pos_arg.unwrap_or(0.0).clamp(0.0, length as f64) as usize;
+                    let found = find_units(haystack, &search, from);
+                    if matches!(method, M::Includes) {
+                        Value::Bool(found.is_some())
+                    } else {
+                        Value::Number(found.map_or(-1.0, |index| index as f64))
+                    }
+                }
+                M::LastIndexOf => {
+                    let from = from_num.unwrap_or(length as f64).clamp(0.0, length as f64) as usize;
+                    Value::Number(
+                        rfind_units(haystack, &search, from).map_or(-1.0, |index| index as f64),
+                    )
+                }
+                M::StartsWith => {
+                    let start = pos_arg.unwrap_or(0.0).clamp(0.0, length as f64) as usize;
+                    Value::Bool(haystack[start..].starts_with(&search))
+                }
+                _ => {
+                    let end = pos_arg.unwrap_or(length as f64).clamp(0.0, length as f64) as usize;
+                    Value::Bool(haystack[..end].ends_with(&search))
+                }
+            })
         })
     }
 
@@ -819,7 +842,7 @@ impl ScriptRuntime {
         Ok(match method {
             M::PadStart | M::PadEnd => {
                 let target = self.string_integer(arguments.first(), 0.0)?;
-                let length = utf16_length(&text);
+                let length = text.utf16_len();
                 let filler = match arguments.get(1) {
                     None | Some(Value::Undefined) => vec![u16::from(b' ')],
                     Some(filler) => units(&self.coerce_string(filler.clone())?),
@@ -848,13 +871,13 @@ impl ScriptRuntime {
                     return Err(self
                         .range_error(format!("Invalid count value: {}", number_to_string(count))));
                 }
-                if (count as usize).saturating_mul(utf16_length(&text)) > MAX_RUNTIME_STRING_UNITS {
+                if (count as usize).saturating_mul(text.utf16_len()) > MAX_RUNTIME_STRING_UNITS {
                     return Err(self.range_error("Invalid string length"));
                 }
                 Value::String(text.repeat(count as usize).into())
             }
             M::Slice | M::Substring | M::Substr => {
-                let length = utf16_length(&text) as f64;
+                let length = text.utf16_len() as f64;
                 let start = self.string_integer(arguments.first(), 0.0)?;
                 let (start, end) = match method {
                     M::Slice => {
@@ -910,12 +933,8 @@ impl ScriptRuntime {
         let text = self.this_js_str(this, method)?;
         Ok(match method {
             M::At | M::CharAt | M::CharCodeAt | M::CodePointAt => {
-                let ascii = text.is_ascii();
-                let length = if ascii {
-                    text.len()
-                } else {
-                    utf16_length(&text)
-                };
+                let length = text.utf16_len();
+                let ascii = length == text.len();
                 let index = self.string_integer(arguments.first(), 0.0)?;
                 let index = if matches!(method, M::At) && index < 0.0 {
                     length as f64 + index
@@ -938,8 +957,7 @@ impl ScriptRuntime {
                         _ => Value::String(JsStr::new(&text[index..index + 1])),
                     });
                 }
-                let code_units = units(&text);
-                match method {
+                text.with_utf16_units(|code_units| match method {
                     M::CharCodeAt => Value::Number(f64::from(code_units[index])),
                     M::CodePointAt => {
                         let unit = code_units[index];
@@ -954,7 +972,7 @@ impl ScriptRuntime {
                         Value::Number(f64::from(point))
                     }
                     _ => Value::String(from_units(&code_units[index..index + 1]).into()),
-                }
+                })
             }
             M::Concat => {
                 if arguments.is_empty() {
@@ -1296,5 +1314,25 @@ mod tests {
         assert_eq!(utf16_length("a\u{1f600}b"), 4);
         assert_eq!(utf16_slice("a\u{1f600}b", 1, 3), "\u{1f600}");
         assert_eq!(utf16_slice("hello", 1, 3), "el");
+    }
+
+    #[test]
+    fn cached_utf16_length_and_units_handle_large_non_ascii_strings() {
+        let ascii = JsStr::new(&"a".repeat(100));
+        assert_eq!(ascii.utf16_len(), 100);
+        assert!(ascii.is_ascii_cached());
+
+        let wide = JsStr::new(&format!("{}\u{1f600}tail", "x".repeat(80)));
+        assert_eq!(wide.utf16_len(), 86);
+        assert!(!wide.is_ascii_cached());
+        assert_eq!(
+            wide.with_utf16_units(|u| u.len()),
+            86
+        );
+        assert_eq!(utf16_slice_js(&wide, 80, 82).as_str(), "\u{1f600}");
+        assert_eq!(
+            unit_at_js(&wide, 82).map(|v| v.string_value()),
+            Some("t".to_string())
+        );
     }
 }

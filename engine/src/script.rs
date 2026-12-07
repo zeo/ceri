@@ -1271,6 +1271,7 @@ pub struct ScriptRuntime {
     printing: bool,
     display: Option<Display>,
     screen_object: RefCell<Option<Value>>,
+    navigator_overrides: HashMap<String, Value>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
     // document.cookie's name, value and expiry time, kept for the page's lifetime
     cookies: Vec<(String, String, Option<f64>)>,
@@ -2583,6 +2584,7 @@ impl ScriptRuntime {
             printing: false,
             display: None,
             screen_object: RefCell::new(None),
+            navigator_overrides: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
             cookies: Vec::new(),
@@ -5712,6 +5714,9 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn member_navigator(&self, property: &str) -> Value {
+        if let Some(value) = self.navigator_overrides.get(property) {
+            return value.clone();
+        }
         match property {
             "clipboard" => Value::Clipboard,
             "language" => Value::String(self.locale.as_str().into()),
@@ -6660,10 +6665,9 @@ impl ScriptRuntime {
             }
             Value::Document if property == "textContent" => true,
             Value::Element(handle) => match property {
-                "nodeValue" | "data" if self.is_text_node(&handle) => {
-                    self.set_text_node_data(&handle, value_string)?
-                }
-                "textContent" if self.is_text_node(&handle) => {
+                "nodeValue" | "data" | "textContent"
+                    if self.document.borrow().character_data(handle.id).is_some() =>
+                {
                     self.set_text_node_data(&handle, value_string)?
                 }
                 "textContent" => self.set_element_text_content(&handle, value_string)?,
@@ -6811,6 +6815,11 @@ impl ScriptRuntime {
                         .insert(property.to_string(), value);
                     true
                 }
+            }
+            Value::Navigator => {
+                self.navigator_overrides
+                    .insert(property.to_string(), value);
+                true
             }
             _ => false,
         };
@@ -10145,10 +10154,10 @@ impl ScriptRuntime {
             Builtin::HistoryPushState => {
                 let state = arguments.first().cloned().unwrap_or(Value::Null);
                 let state = self.json_text(&state)?;
-                let reference = arguments
-                    .get(2)
-                    .map(Value::string_value)
-                    .unwrap_or_default();
+                let reference = match arguments.get(2).map(Value::resolve) {
+                    None | Some(Value::Undefined | Value::Null) => String::new(),
+                    Some(value) => self.coerce_string(value)?,
+                };
                 self.apply_history_state_locally(&reference, &state)?;
                 let index = self.history.borrow().index;
                 self.history.borrow_mut().length = index.saturating_add(2);
@@ -10158,10 +10167,10 @@ impl ScriptRuntime {
             Builtin::HistoryReplaceState => {
                 let state = arguments.first().cloned().unwrap_or(Value::Null);
                 let state = self.json_text(&state)?;
-                let reference = arguments
-                    .get(2)
-                    .map(Value::string_value)
-                    .unwrap_or_default();
+                let reference = match arguments.get(2).map(Value::resolve) {
+                    None | Some(Value::Undefined | Value::Null) => String::new(),
+                    Some(value) => self.coerce_string(value)?,
+                };
                 self.apply_history_state_locally(&reference, &state)?;
                 self.queue_navigation(NavigationRequest::ReplaceState { reference, state });
                 Ok(Value::Undefined)
@@ -12514,7 +12523,14 @@ impl ScriptRuntime {
     // goes to the window's unhandledrejection listeners and then, unless one cancels it, to
     // the console
     fn report_unhandled_rejections(&mut self) {
-        for promise in self.rejections.take() {
+        let pending = self.rejections.take();
+        if pending.is_empty() {
+            return;
+        }
+        let root_base = self.temp_roots.len();
+        self.temp_roots
+            .extend(pending.iter().cloned().map(Value::Promise));
+        for promise in pending {
             let reason = match &*promise.borrow() {
                 PromiseData {
                     outcome: PromiseOutcome::Rejected(reason),
@@ -12537,6 +12553,7 @@ impl ScriptRuntime {
                 self.push_log(format!("Uncaught (in promise) {text}"));
             }
         }
+        self.temp_roots.truncate(root_base);
     }
 
     fn drain_microtasks(&mut self) -> Result<(), ScriptError> {
@@ -19315,6 +19332,7 @@ impl ScriptRuntime {
             printing: _,
             display: _,
             screen_object: _,
+            navigator_overrides: _,
             scroll_offsets: _,
             cookies: _,
             viewport: _,
@@ -19558,6 +19576,9 @@ impl ScriptRuntime {
         tracer.trace_value(&self.custom_registry);
         if let Some(screen) = &*self.screen_object.borrow() {
             tracer.trace_value(screen);
+        }
+        for value in self.navigator_overrides.values() {
+            tracer.trace_value(value);
         }
         for (object, gl) in self.webgl_contexts.values() {
             tracer.mark_object(object.clone());
@@ -28742,6 +28763,69 @@ mod tests {
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
             Some("1|true|theme-color|#111|app.ceri.invalid")
+        );
+    }
+
+    #[test]
+    fn wave3_dom_and_web_api_regressions() {
+        let doc = document(r#"<iframe id="frame"></iframe><!--seed--><p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r##"
+                const frame = document.getElementById("frame");
+                const params = new URLSearchParams("a=1&b=2&c=3");
+                const deleted = [];
+                params.forEach((_, k, p) => {
+                    deleted.push(k);
+                    p.delete(k);
+                });
+                const comment = frame.nextSibling;
+                comment.data = "updated";
+                navigator.sendBeacon = () => "ok";
+                const measure = performance.measure("boot", "navigationStart");
+                history.replaceState(null, "", undefined);
+                history.pushState(null, "", null);
+                let rejectedCount = 0;
+                window.addEventListener("unhandledrejection", (ev) => {
+                    rejectedCount += 1;
+                    // allocate to exercise GC while multiple unhandled rejections drain
+                    for (let i = 0; i < 64; i++) ({ idx: i, msg: String(ev.reason) });
+                });
+                Promise.reject(new Error("r1"));
+                Promise.reject(new Error("r2"));
+                const parts = new Intl.NumberFormat("en-US")
+                    .formatToParts(12345.6)
+                    .map((x) => `${x.type}:${x.value}`)
+                    .join(",");
+                document.getElementById("out").textContent = [
+                    frame instanceof HTMLIFrameElement,
+                    frame instanceof HTMLElement,
+                    frame.contentWindow === null,
+                    frame.contentDocument === null,
+                    deleted.join(","),
+                    params.toString(),
+                    comment.data,
+                    navigator.sendBeacon("/p"),
+                    typeof measure.duration,
+                    location.pathname,
+                    parts,
+                ].join("|");
+                "##,
+            )
+            .expect("wave 3 script regressions should pass");
+        runtime.advance_time(10).expect("microtasks and rejections should drain");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("true|true|true|true|a,c|b=2|updated|ok|number|/|integer:12,group:,,integer:345,decimal:.,fraction:6")
+        );
+        runtime
+            .execute(r#"document.getElementById("out").textContent = String(rejectedCount);"#)
+            .expect("rejectedCount should read back");
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("2")
         );
     }
 }

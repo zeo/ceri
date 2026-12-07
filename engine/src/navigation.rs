@@ -4995,8 +4995,13 @@ impl Browser {
                 policies.inline(Directive::ScriptElem, text, element)
             }
             ScriptSource::External(reference) | ScriptSource::ExternalModule(reference) => {
-                let url = base.resolve(reference)?;
-                policies.url(Directive::ScriptElem, &url.to_string(), element)
+                let trimmed = reference.trim();
+                if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                    policies.url(Directive::ScriptElem, trimmed, element)
+                } else {
+                    let url = base.resolve(reference)?;
+                    policies.url(Directive::ScriptElem, &url.to_string(), element)
+                }
             }
         };
         if !runtime.permits(check) {
@@ -5005,16 +5010,23 @@ impl Browser {
         let ran = match source {
             ScriptSource::Inline(source) => runtime.execute_reporting(source),
             ScriptSource::External(reference) => {
-                let url = base.resolve(reference)?;
-                let resource = self.load_subresource(&url)?;
+                let (label, resource) = if let Some((mime_type, body)) =
+                    crate::image::decode_data_url(reference.trim())
+                {
+                    ("data:".to_string(), Resource::new(mime_type, body))
+                } else {
+                    let url = base.resolve(reference)?;
+                    let resource = self.load_subresource(&url)?;
+                    (url.path().to_string(), resource)
+                };
                 if !is_javascript(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {
-                        path: url.path().to_string(),
+                        path: label,
                         mime_type: resource.mime_type,
                     });
                 }
                 let source = String::from_utf8(resource.body)
-                    .map_err(|_| NavigationError::InvalidUtf8(url.path().to_string()))?;
+                    .map_err(|_| NavigationError::InvalidUtf8(label))?;
                 runtime.execute_reporting(&source)
             }
             ScriptSource::ImportMap(source) => {
@@ -5025,11 +5037,15 @@ impl Browser {
                 runtime.execute_module_reporting(source, base.clone(), module_loader)
             }
             ScriptSource::ExternalModule(reference) => {
-                let url = base.resolve(reference)?;
-                let LoadedResource {
-                    url: loaded_url,
-                    resource,
-                } = self.load_subresource_with_url(&url)?;
+                let (loaded_url, resource) = if let Some((mime_type, body)) =
+                    crate::image::decode_data_url(reference.trim())
+                {
+                    (base.clone(), Resource::new(mime_type, body))
+                } else {
+                    let url = base.resolve(reference)?;
+                    let LoadedResource { url, resource } = self.load_subresource_with_url(&url)?;
+                    (url, resource)
+                };
                 if !is_javascript(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {
                         path: loaded_url.path().to_string(),
@@ -14720,6 +14736,40 @@ A</div>
         assert!(doc.find_element_by_id("fallback").is_none());
     }
 
+    #[test]
+    fn external_data_script_executes_without_scheme_error() {
+        struct DataScriptPage;
+        impl ResourceProvider for DataScriptPage {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = r#"<!doctype html><html><body>
+                    <p id="out"></p>
+                    <script src="data:text/javascript,window.__a%3D'percent'"></script>
+                    <script src="data:text/javascript;base64,d2luZG93Ll9fYiA9ICdiYXNlNjQnOw=="></script>
+                    <script>document.getElementById('out').textContent = window.__a + '|' + window.__b;</script>
+                </body></html>"#;
+                Ok(Some(Resource::new("text/html", html.as_bytes().to_vec())))
+            }
+        }
+
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(DataScriptPage))
+                .with_web_mode(true);
+        browser.set_viewport(
+            Size {
+                width: 400.0,
+                height: 200.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://example.com/")
+            .expect("navigate should succeed");
+        let logs = browser.take_console_logs();
+        assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
+        let out = browser.evaluate_script("document.getElementById('out').textContent");
+        assert_eq!(out.as_deref(), Ok("percent|base64"));
+    }
+
     #[cfg(feature = "native-http")]
     #[test]
     #[ignore]
@@ -14824,12 +14874,22 @@ A</div>
             width: 1280.0,
             height: 720.0,
         };
+        let only = std::env::var("CERI_TARGET").ok();
         for target in [
             "https://www.google.com/",
             "https://github.com/",
             "https://en.wikipedia.org/wiki/Rust_(programming_language)",
             "https://developer.mozilla.org/en-US/docs/Web/HTML",
+            "https://old.reddit.com/",
+            "https://react.dev/",
+            "https://nextjs.org/",
+            "https://linear.app/",
         ] {
+            if let Some(ref f) = only
+                && !target.contains(f.as_str())
+            {
+                continue;
+            }
             let mut browser =
                 Browser::with_resource_provider(ResourceBundle::default(), provider.clone())
                     .with_web_mode(true);
@@ -14841,12 +14901,14 @@ A</div>
             assert!(lay.is_ok(), "{target} layout failed: {lay:?}");
             let painted = browser.paint(viewport);
             assert!(painted.is_ok(), "{target} paint failed: {painted:?}");
+            let canvas = painted.unwrap();
             let logs = browser.take_console_logs();
             let errs: Vec<_> = logs.iter().filter(|(l, _)| l == "error").collect();
             let metrics = browser.frame_metrics_json();
             eprintln!(
-                "LIVE {target}: final={:?} metrics={metrics} logs={} errors={}",
+                "LIVE {target}: final={:?} metrics={metrics} non_bg={} logs={} errors={}",
                 browser.current_url_string(),
+                canvas.non_background_pixels(),
                 logs.len(),
                 errs.len()
             );

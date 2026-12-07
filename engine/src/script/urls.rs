@@ -608,8 +608,12 @@ impl ScriptRuntime {
                 }
                 let this_argument = argument(&arguments, 1);
                 let mut index = 0;
-                // the list is read live, so entries the callback appends are visited too
-                while let Some((name, value)) = params.borrow().pairs.get(index).cloned() {
+                // drop the RefCell guard before calling js so callbacks can mutate params
+                loop {
+                    let entry = params.borrow().pairs.get(index).cloned();
+                    let Some((name, value)) = entry else {
+                        break;
+                    };
                     self.call_function(
                         callback.clone(),
                         this_argument.clone(),

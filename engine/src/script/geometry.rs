@@ -493,6 +493,33 @@ fn is_flex_or_grid_parent(
         })
 }
 
+fn is_navigation_timing_mark(name: &str) -> bool {
+    matches!(
+        name,
+        "navigationStart"
+            | "unloadEventStart"
+            | "unloadEventEnd"
+            | "redirectStart"
+            | "redirectEnd"
+            | "fetchStart"
+            | "domainLookupStart"
+            | "domainLookupEnd"
+            | "connectStart"
+            | "connectEnd"
+            | "secureConnectionStart"
+            | "requestStart"
+            | "responseStart"
+            | "responseEnd"
+            | "domLoading"
+            | "domInteractive"
+            | "domContentLoadedEventStart"
+            | "domContentLoadedEventEnd"
+            | "domComplete"
+            | "loadEventStart"
+            | "loadEventEnd"
+    )
+}
+
 impl ScriptRuntime {
     pub(crate) fn set_layout_inputs(&mut self, inputs: Rc<RefCell<LayoutInputs>>) {
         self.layout_inputs = Some(inputs);
@@ -1920,6 +1947,7 @@ impl ScriptRuntime {
                     .find(|entry| entry.kind == "mark" && entry.name == name)
                 {
                     Some(entry) => Ok(Some(entry.start)),
+                    None if is_navigation_timing_mark(&name) => Ok(Some(0.0)),
                     None => Err(self.throw_value(dom_exception(
                         "SyntaxError",
                         &format!("The mark '{name}' does not exist."),

@@ -1213,11 +1213,11 @@ impl ScriptRuntime {
             Value::Window => self.window_get(key),
             Value::String(text) => {
                 if key == "length" {
-                    return Ok(Value::Number(super::strings::utf16_length(text) as f64));
+                    return Ok(Value::Number(text.utf16_len() as f64));
                 }
                 if let Some(index) = array_index(key) {
                     return Ok(
-                        super::strings::unit_at(text, index as usize).unwrap_or(Value::Undefined)
+                        super::strings::unit_at_js(text, index as usize).unwrap_or(Value::Undefined)
                     );
                 }
                 self.host_get(value, key)
@@ -4405,10 +4405,10 @@ fn exotic_own(object: &JsObject, key: &str) -> Option<Value> {
     match &object.class {
         ObjectClass::String(text) => {
             if key == "length" {
-                return Some(Value::Number(super::strings::utf16_length(text) as f64));
+                return Some(Value::Number(text.utf16_len() as f64));
             }
             let index = array_index(key)?;
-            super::strings::unit_at(text, index as usize)
+            super::strings::unit_at_js(text, index as usize)
         }
         _ => None,
     }

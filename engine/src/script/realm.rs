@@ -2337,6 +2337,14 @@ fn init_intl_and_hosts(
                 2,
             ),
         }
+        if name == "NumberFormat" {
+            build.method(
+                &prototype,
+                "formatToParts",
+                Native::Intl(Rc::new(I::FormatNumberToParts)),
+                1,
+            );
+        }
         if name == "DateTimeFormat" {
             build.method(
                 &prototype,

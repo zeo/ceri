@@ -415,6 +415,24 @@ enum LineStrut {
     Resolved(f32, f32),
 }
 
+#[derive(Clone, Copy)]
+enum InlineBreakKind {
+    // break right before `frag_idx`
+    BetweenFragments,
+    // `frag_idx` starts with a merged leading space to strip on the wrapped line
+    StripLeadingSpace,
+    // `frag_idx` is a standalone space fragment to drop on line break
+    DropSpaceFrag,
+    // `frag_idx` ends with an appended space of width `f32` to trim before breaking
+    TrimTrailingSpace(f32),
+}
+
+#[derive(Clone, Copy)]
+struct InlineBreak {
+    frag_idx: usize,
+    kind: InlineBreakKind,
+}
+
 struct InlineLine {
     y: f32,
     used: f32,
@@ -441,6 +459,8 @@ struct InlineLine {
     ellipsis: bool,
     // buffered breakable items when text-wrap-style is balance or pretty
     balance: Option<Box<BalanceBuffer>>,
+    // latest soft break opportunity on this line for inline tokens spanning element edges
+    last_break: Option<InlineBreak>,
     fragments: Vec<InlineFragment>,
     // inline-block and replaced boxes already placed by a flushed line
     placed: Vec<LayoutBox>,
@@ -3928,6 +3948,7 @@ fn layout_document_children(
                 bidi: None,
                 ellipsis: false,
                 balance: None,
+                last_break: None,
                 fragments: Vec::new(),
                 placed: Vec::new(),
             };
@@ -8405,6 +8426,7 @@ fn layout_element_with_gutter(
         bidi: None,
         ellipsis,
         balance,
+        last_break: None,
         y: content_y,
         used: 0.0,
         height: line_height,
@@ -10039,6 +10061,7 @@ fn layout_text_item(
         bidi: None,
         ellipsis: false,
         balance,
+        last_break: None,
         fragments: Vec::new(),
         placed: Vec::new(),
     };
@@ -14128,6 +14151,7 @@ fn layout_multicol_element(
         bidi: None,
         ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
         balance: None,
+        last_break: None,
         y: 0.0,
         used: 0.0,
         height: line_height,
@@ -23936,16 +23960,30 @@ impl TextPlacer {
         let active_visible = active_visible_owned.as_deref().unwrap_or(visible);
 
         if self.context.text.wrap
-            && active_breakable
             && line.has_content()
             && line.overflows(line.used + space_width + active_width, content_width)
         {
-            flush_line(line, text, content_x, content_width, self.context.align);
-            // the space that broke the line is not drawn at the start of the next
-            space_width = 0.0;
+            if active_breakable {
+                flush_line(line, text, content_x, content_width, self.context.align);
+                // the space that broke the line is not drawn at the start of the next
+                space_width = 0.0;
+            } else if flush_at_last_break(
+                line,
+                text,
+                content_x,
+                content_width,
+                self.context.align,
+            ) {
+                // moving the unbreakable chain to the next line keeps leading punctuation attached
+            }
         }
+        let mut recorded_break: Option<InlineBreak> = None;
         if space_width > 0.0 && after_opening {
             let space_level = self.space_level_at(active_offset, line);
+            let prev_idx = line
+                .fragments
+                .iter()
+                .rposition(|f| f.edge.is_none() && f.atomic.is_none());
             let same_level = line.text_before_edges().map(|previous| {
                 if self.levels.is_none() || previous.level == space_level {
                     previous.text.push(' ');
@@ -23970,6 +24008,16 @@ impl TextPlacer {
             if let Some((merged, split_props)) = same_level {
                 if merged {
                     line.used += space_width;
+                    if let Some(idx) = prev_idx
+                        && self.context.text.wrap
+                        && active_breakable
+                        && line.has_content()
+                    {
+                        recorded_break = Some(InlineBreak {
+                            frag_idx: idx,
+                            kind: InlineBreakKind::TrimTrailingSpace(space_width),
+                        });
+                    }
                 } else if let Some((
                     prev_font,
                     prev_stack,
@@ -23986,6 +24034,12 @@ impl TextPlacer {
                         .iter()
                         .rposition(|f| f.edge.is_none())
                         .map_or(line.fragments.len(), |i| i + 1);
+                    if self.context.text.wrap && active_breakable && line.has_content() {
+                        recorded_break = Some(InlineBreak {
+                            frag_idx: insert_at,
+                            kind: InlineBreakKind::DropSpaceFrag,
+                        });
+                    }
                     line.used += space_width;
                     line.fragments.insert(
                         insert_at,
@@ -24068,6 +24122,12 @@ impl TextPlacer {
         }
         if self.levels.is_some() {
             if space_width > 0.0 {
+                if self.context.text.wrap && active_breakable && line.has_content() {
+                    recorded_break = Some(InlineBreak {
+                        frag_idx: line.fragments.len(),
+                        kind: InlineBreakKind::DropSpaceFrag,
+                    });
+                }
                 let space_level = self.space_level_at(active_offset, line);
                 self.push_at_level(
                     " ".to_string(),
@@ -24077,6 +24137,11 @@ impl TextPlacer {
                     space_level,
                     line,
                 );
+            } else if self.context.text.wrap && active_breakable && line.has_content() {
+                recorded_break.get_or_insert(InlineBreak {
+                    frag_idx: line.fragments.len(),
+                    kind: InlineBreakKind::BetweenFragments,
+                });
             }
             self.push_segmented(
                 active_visible,
@@ -24085,7 +24150,23 @@ impl TextPlacer {
                 active_source_len,
                 line,
             );
+            if let Some(brk) = recorded_break {
+                line.last_break = Some(brk);
+            }
             return;
+        }
+        if space_width > 0.0 {
+            if self.context.text.wrap && active_breakable && line.has_content() {
+                recorded_break = Some(InlineBreak {
+                    frag_idx: line.fragments.len(),
+                    kind: InlineBreakKind::StripLeadingSpace,
+                });
+            }
+        } else if self.context.text.wrap && active_breakable && line.has_content() {
+            recorded_break.get_or_insert(InlineBreak {
+                frag_idx: line.fragments.len(),
+                kind: InlineBreakKind::BetweenFragments,
+            });
         }
         let shown = if space_width > 0.0 {
             format!(" {active_visible}")
@@ -24098,6 +24179,9 @@ impl TextPlacer {
             active_width
         };
         self.push(shown, width, active_offset, active_source_len, line);
+        if let Some(brk) = recorded_break {
+            line.last_break = Some(brk);
+        }
     }
 
     fn space_level_at(&self, offset: usize, line: &InlineLine) -> u8 {
@@ -24784,6 +24868,89 @@ fn flush_balanced_paragraph(
     line.balance = Some(buf);
 }
 
+fn flush_at_last_break(
+    line: &mut InlineLine,
+    text: &mut Vec<TextRun>,
+    content_x: f32,
+    content_width: f32,
+    align: TextAlign,
+) -> bool {
+    let Some(InlineBreak { frag_idx, kind }) = line.last_break.take() else {
+        return false;
+    };
+    if frag_idx >= line.fragments.len() {
+        return false;
+    }
+    let mut split_idx = match kind {
+        InlineBreakKind::BetweenFragments | InlineBreakKind::StripLeadingSpace => frag_idx,
+        InlineBreakKind::DropSpaceFrag | InlineBreakKind::TrimTrailingSpace(_) => frag_idx + 1,
+    };
+    if matches!(
+        kind,
+        InlineBreakKind::DropSpaceFrag | InlineBreakKind::TrimTrailingSpace(_)
+    ) {
+        while split_idx < line.fragments.len()
+            && matches!(line.fragments[split_idx].edge, Some((_, false)))
+        {
+            split_idx += 1;
+        }
+    }
+    let prefix_check_end = if matches!(kind, InlineBreakKind::DropSpaceFrag) {
+        frag_idx
+    } else {
+        split_idx
+    };
+    if !line.fragments[..prefix_check_end]
+        .iter()
+        .any(|f| f.edge.is_none())
+    {
+        return false;
+    }
+    let mut carried = line.fragments.split_off(split_idx);
+    match kind {
+        InlineBreakKind::BetweenFragments => {}
+        InlineBreakKind::StripLeadingSpace => {
+            if let Some(first) = carried.first_mut()
+                && first.text.starts_with(' ')
+            {
+                first.text.remove(0);
+                first.width = measure_text(
+                    &first.text,
+                    first.font_stack,
+                    first.font_size,
+                    first.font,
+                    first.letter_spacing,
+                );
+            }
+        }
+        InlineBreakKind::DropSpaceFrag => {
+            line.fragments.remove(frag_idx);
+        }
+        InlineBreakKind::TrimTrailingSpace(space_w) => {
+            let prev = &mut line.fragments[frag_idx];
+            if prev.text.ends_with(' ') {
+                prev.text.pop();
+                prev.width = (prev.width - space_w).max(0.0);
+            }
+        }
+    }
+    line.used = line.fragments.iter().map(|f| f.width).sum();
+    line.height = line
+        .fragments
+        .iter()
+        .filter(|f| f.edge.is_none())
+        .fold(0.0_f32, |height, f| height.max(f.line_height));
+    flush_line(line, text, content_x, content_width, align);
+    line.fragments = carried;
+    line.used = line.fragments.iter().map(|f| f.width).sum();
+    line.height = line
+        .fragments
+        .iter()
+        .filter(|f| f.edge.is_none())
+        .fold(0.0_f32, |height, f| height.max(f.line_height));
+    true
+}
+
 fn flush_line(
     line: &mut InlineLine,
     text: &mut Vec<TextRun>,
@@ -24951,6 +25118,7 @@ fn flush_line_inner(
     line.y += height.max(0.0);
     line.used = 0.0;
     line.height = 0.0;
+    line.last_break = None;
     line.fit_to_floats(content_x, content_width);
 }
 
@@ -29388,6 +29556,7 @@ mod tests {
             bidi: None,
             ellipsis: false,
             balance: None,
+            last_break: None,
             fragments: Vec::new(),
             placed: Vec::new(),
         };
@@ -30825,5 +30994,47 @@ mod tests {
         let p = find_box_by_node(&result.root, doc.find_element_by_id("p").unwrap())
             .expect("p box should exist");
         assert_eq!(p.text[0].color, Color::opaque(255, 0, 0));
+    }
+
+    #[test]
+    fn inline_wrap_keeps_opening_punctuation_with_child_inline() {
+        let doc = Document::parse_markup(
+            r#"<body style="margin: 0;"><p id="p" style="width: 140px; font-size: 16px;">Scripting (<a id="link" href="/js">JavaScript</a>) runs.</p></body>"#,
+        )
+        .expect("document should parse");
+        let sheet = Stylesheet::parse("").expect("empty stylesheet should parse");
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let p = find_box_by_node(&result.root, doc.find_element_by_id("p").unwrap())
+            .expect("p box should exist");
+        let link_runs: Vec<_> = p
+            .text
+            .iter()
+            .filter(|run| run.text.contains("JavaScript"))
+            .collect();
+        assert_eq!(link_runs.len(), 1);
+        assert!(
+            link_runs[0].x + link_runs[0].width <= 140.5,
+            "link overflowed container: x={} w={}",
+            link_runs[0].x,
+            link_runs[0].width
+        );
+        let open_paren = p
+            .text
+            .iter()
+            .find(|run| run.text == "(")
+            .expect("opening paren should wrap to the next line with the link");
+        assert!(
+            (open_paren.y - link_runs[0].y).abs() < 0.01,
+            "paren y={} link y={}",
+            open_paren.y,
+            link_runs[0].y
+        );
     }
 }

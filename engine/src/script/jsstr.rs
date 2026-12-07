@@ -66,9 +66,25 @@ impl Drop for StrPool {
     }
 }
 
+#[derive(Default)]
+struct CachedWideStr {
+    ptr: usize,
+    utf16_len: usize,
+    units: Option<Vec<u16>>,
+}
+
 thread_local! {
     static STR_POOL: UnsafeCell<StrPool> = const { UnsafeCell::new(StrPool::new()) };
     static EMPTY: JsStr = JsStr::alloc_bytes("");
+    // 4-slot cache for strings > SMALL64_CAP so Header stays 16 bytes (JIT offsets 0/8/16)
+    static STR_CACHE: std::cell::RefCell<[CachedWideStr; 4]> = const {
+        std::cell::RefCell::new([
+            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
+            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
+            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
+            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
+        ])
+    };
 }
 
 impl JsStr {
@@ -164,6 +180,82 @@ impl JsStr {
         left.0 == right.0
     }
 
+    #[inline]
+    pub(crate) fn utf16_len(&self) -> usize {
+        let s = self.as_str();
+        if s.len() <= SMALL64_CAP {
+            return if s.is_ascii() {
+                s.len()
+            } else {
+                s.encode_utf16().count()
+            };
+        }
+        let key = self.0.as_ptr() as usize;
+        STR_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(pos) = cache.iter().position(|e| e.ptr == key) {
+                let len = cache[pos].utf16_len;
+                if pos != 0 {
+                    cache.swap(0, pos);
+                }
+                return len;
+            }
+            let computed = if s.is_ascii() {
+                s.len()
+            } else {
+                s.encode_utf16().count()
+            };
+            cache.rotate_right(1);
+            cache[0] = CachedWideStr {
+                ptr: key,
+                utf16_len: computed,
+                units: None,
+            };
+            computed
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ascii_cached(&self) -> bool {
+        let len = self.header().len;
+        if len <= SMALL64_CAP {
+            return self.as_str().is_ascii();
+        }
+        self.utf16_len() == len
+    }
+
+    pub(crate) fn with_utf16_units<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
+        if self.header().len <= SMALL64_CAP {
+            let units: Vec<u16> = self.as_str().encode_utf16().collect();
+            return f(&units);
+        }
+        let key = self.0.as_ptr() as usize;
+        STR_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let pos = if let Some(pos) = cache.iter().position(|e| e.ptr == key) {
+                if pos != 0 {
+                    cache.swap(0, pos);
+                }
+                0
+            } else {
+                let units: Vec<u16> = self.as_str().encode_utf16().collect();
+                cache.rotate_right(1);
+                cache[0] = CachedWideStr {
+                    ptr: key,
+                    utf16_len: units.len(),
+                    units: Some(units),
+                };
+                0
+            };
+            if cache[pos].units.is_none() {
+                let units: Vec<u16> = self.as_str().encode_utf16().collect();
+                cache[pos].utf16_len = units.len();
+                cache[pos].units = Some(units);
+            }
+            f(cache[pos].units.as_deref().expect("units populated"))
+        })
+    }
+
     #[inline(always)]
     #[cfg(all(
         target_arch = "x86_64",
@@ -210,6 +302,14 @@ impl JsStr {
             }
         }
         let (layout, _) = layout_for(len);
+        let _ = STR_CACHE.try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            for entry in &mut *cache {
+                if entry.ptr == ptr as usize {
+                    *entry = CachedWideStr::default();
+                }
+            }
+        });
         // safety: this was the last handle, and the layout matches allocation
         unsafe { dealloc(ptr, layout) }
     }

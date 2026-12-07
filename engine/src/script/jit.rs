@@ -1623,11 +1623,7 @@ extern "sysv64" fn helper_str_len_leaf(recv: *const Value, out: *mut Value, repl
         let Value::String(text) = &*recv else {
             return 0;
         };
-        let len = if text.is_ascii() {
-            text.len()
-        } else {
-            super::strings::utf16_length(text)
-        };
+        let len = text.utf16_len();
         if replace != 0 {
             let old = std::mem::replace(&mut *out, Value::Number(len as f64));
             old.fast_drop();

@@ -341,6 +341,7 @@ pub(super) enum IntlMethod {
     ListFormat,
     ListFormatToParts,
     FormatDateToParts,
+    FormatNumberToParts,
     GetCanonicalLocales,
     SupportedLocalesOf,
     // getters that hand back a bound format or compare function
@@ -363,30 +364,43 @@ pub(super) enum IntlState {
     List(Rc<ListOptions>),
 }
 
-fn group(integer: &str, separator: &str) -> String {
-    let mut grouped = String::with_capacity(integer.len() + integer.len() / 3);
-    for (index, character) in integer.chars().enumerate() {
-        if index > 0 && (integer.len() - index).is_multiple_of(3) {
-            grouped.push_str(separator);
-        }
-        grouped.push(character);
+fn push_grouped_integer(
+    integer: &str,
+    separator: &str,
+    parts: &mut Vec<(&'static str, String)>,
+) {
+    let mut start = 0;
+    let first_len = integer.len() % 3;
+    if first_len > 0 {
+        parts.push(("integer", integer[..first_len].to_string()));
+        start = first_len;
     }
-    grouped
+    while start < integer.len() {
+        if start > 0 {
+            parts.push(("group", separator.to_string()));
+        }
+        parts.push(("integer", integer[start..start + 3].to_string()));
+        start += 3;
+    }
 }
 
-pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
+pub(super) fn format_number_parts(
+    options: &NumberOptions,
+    value: f64,
+) -> Vec<(&'static str, String)> {
     let language = language(&options.locale);
     let (group_separator, decimal, currency_after) = separators(language);
     if value.is_nan() {
-        return "NaN".to_string();
+        return vec![("nan", "NaN".to_string())];
     }
     let scaled = if matches!(options.style, NumberStyle::Percent) {
         value * 100.0
     } else {
         value
     };
-    let body = if scaled.is_infinite() {
-        "∞".to_string()
+    let mut body_parts = Vec::new();
+    if scaled.is_infinite() {
+        body_parts.push(("infinity", "∞".to_string()));
     } else {
         let fixed = to_fixed(scaled.abs(), options.maximum_fraction);
         let (integer, fraction) = fixed.split_once('.').unwrap_or((&fixed, ""));
@@ -395,36 +409,62 @@ pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
             fraction.pop();
         }
         let integer = format!("{integer:0>width$}", width = options.minimum_integer);
-        let integer = if options.grouping {
-            group(&integer, group_separator)
+        if options.grouping {
+            push_grouped_integer(&integer, group_separator, &mut body_parts);
         } else {
-            integer
-        };
-        if fraction.is_empty() {
-            integer
-        } else {
-            format!("{integer}{decimal}{fraction}")
+            body_parts.push(("integer", integer));
         }
-    };
-    let negative = scaled < 0.0
-        || (scaled == 0.0 && scaled.is_sign_negative() && body.bytes().any(|byte| byte != b'0'));
-    let sign = if negative { "-" } else { "" };
-    match &options.style {
-        NumberStyle::Decimal => format!("{sign}{body}"),
-        NumberStyle::Percent => match language {
-            Language::English | Language::Japanese | Language::Chinese => format!("{sign}{body}%"),
-            Language::French => format!("{sign}{body}\u{202f}%"),
-            _ => format!("{sign}{body}\u{a0}%"),
-        },
-        NumberStyle::Currency(code) => {
-            let (symbol, _) = currency_symbol(code);
-            if currency_after {
-                format!("{sign}{body}\u{a0}{symbol}")
-            } else {
-                format!("{sign}{symbol}{body}")
-            }
+        if !fraction.is_empty() {
+            body_parts.push(("decimal", decimal.to_string()));
+            body_parts.push(("fraction", fraction));
         }
     }
+    let has_nonzero = body_parts
+        .iter()
+        .any(|(_, part)| part.bytes().any(|byte| byte != b'0'));
+    let negative = scaled < 0.0 || (scaled == 0.0 && scaled.is_sign_negative() && has_nonzero);
+    let mut parts = Vec::with_capacity(body_parts.len() + 3);
+    if negative {
+        parts.push(("minusSign", "-".to_string()));
+    }
+    if let NumberStyle::Currency(code) = &options.style
+        && !currency_after
+    {
+        let (symbol, _) = currency_symbol(code);
+        parts.push(("currency", symbol.to_string()));
+    }
+    parts.extend(body_parts);
+    match &options.style {
+        NumberStyle::Decimal => {}
+        NumberStyle::Percent => match language {
+            Language::English | Language::Japanese | Language::Chinese => {
+                parts.push(("percentSign", "%".to_string()));
+            }
+            Language::French => {
+                parts.push(("literal", "\u{202f}".to_string()));
+                parts.push(("percentSign", "%".to_string()));
+            }
+            _ => {
+                parts.push(("literal", "\u{a0}".to_string()));
+                parts.push(("percentSign", "%".to_string()));
+            }
+        },
+        NumberStyle::Currency(code) if currency_after => {
+            let (symbol, _) = currency_symbol(code);
+            parts.push(("literal", "\u{a0}".to_string()));
+            parts.push(("currency", symbol.to_string()));
+        }
+        NumberStyle::Currency(_) => {}
+    }
+    parts
+}
+
+pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
+    let mut text = String::new();
+    for (_, part) in format_number_parts(options, value) {
+        text.push_str(&part);
+    }
+    text
 }
 
 fn plural_category(options: &PluralOptions, value: f64) -> &'static str {
@@ -1018,6 +1058,24 @@ impl ScriptRuntime {
                 let number = self.coerce_number(first)?;
                 Ok(Value::String(format_number(&options, number).into()))
             }
+            M::FormatNumberToParts => {
+                let state = self.intl_state(&this)?;
+                let IntlState::Number(options) = &*state else {
+                    return Err(self.type_error("formatToParts is not available on this object"));
+                };
+                let options = options.clone();
+                let number = self.coerce_number(first)?;
+                let parts = format_number_parts(&options, number)
+                    .into_iter()
+                    .map(|(kind, value)| {
+                        self.object_from_entries(vec![
+                            ("type".to_string(), Value::String(kind.into())),
+                            ("value".to_string(), Value::String(value.into())),
+                        ])
+                    })
+                    .collect();
+                Ok(Self::new_array(parts))
+            }
             M::FormatDate(options) => Ok(Value::String(
                 self.format_date_with(&options, &first)?.into(),
             )),
@@ -1254,6 +1312,30 @@ mod tests {
         assert_eq!(
             format_number(&options("en-US", NumberStyle::Percent, 0, 0), 0.256),
             "26%"
+        );
+        assert_eq!(
+            format_number_parts(&options("en-US", NumberStyle::Decimal, 0, 2), 12345.6),
+            vec![
+                ("integer", "12".to_string()),
+                ("group", ",".to_string()),
+                ("integer", "345".to_string()),
+                ("decimal", ".".to_string()),
+                ("fraction", "6".to_string()),
+            ]
+        );
+        assert_eq!(
+            format_number_parts(
+                &options("de-DE", NumberStyle::Currency("EUR".to_string()), 2, 2),
+                -9.5
+            ),
+            vec![
+                ("minusSign", "-".to_string()),
+                ("integer", "9".to_string()),
+                ("decimal", ",".to_string()),
+                ("fraction", "50".to_string()),
+                ("literal", "\u{a0}".to_string()),
+                ("currency", "€".to_string()),
+            ]
         );
     }
 

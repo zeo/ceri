@@ -21045,7 +21045,7 @@ legend { padding-left: 2px; padding-right: 2px }
 iframe { border: 2px inset }
 video { object-fit: contain }
 audio:not([controls]) { display: none }
-dialog:not([open]), input[type="hidden" i], datalist, template { display: none }
+dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]) { display: none }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: white; color: black }
 dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); user-select: text; visibility: visible; overlay: auto }
 dialog:modal::backdrop { display: block; position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.1) }
@@ -29329,5 +29329,36 @@ mod tests {
 
         let shadow_span = sheet.style_for(document_context(&doc, span, &state));
         assert_eq!(shadow_span.color, Color::opaque(1, 2, 3));
+    }
+
+    #[test]
+    fn hidden_attribute_hides_replaced_inputs_and_controls() {
+        let sheet = Stylesheet::parse("").expect("empty stylesheet should parse");
+        let mut hidden_file = Element::new("input");
+        hidden_file.attrs.insert("type".to_string(), "file".to_string());
+        hidden_file.attrs.insert("hidden".to_string(), String::new());
+        let style = style_within(
+            &sheet,
+            &hidden_file,
+            &[],
+            16.0,
+            Color::BLACK,
+            FontWeight::NORMAL,
+        );
+        assert_eq!(style.display, Display::None);
+
+        let mut until_found = Element::new("div");
+        until_found
+            .attrs
+            .insert("hidden".to_string(), "UNTIL-FOUND".to_string());
+        let until_style = style_within(
+            &sheet,
+            &until_found,
+            &[],
+            16.0,
+            Color::BLACK,
+            FontWeight::NORMAL,
+        );
+        assert_ne!(until_style.display, Display::None);
     }
 }
