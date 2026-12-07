@@ -5126,6 +5126,130 @@ mod tests {
         assert!((scroll_offset_y(&host) - 240.0).abs() < 1e-3);
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn take_host_log_delta(host: &EngineHost, seen: &mut usize) -> String {
+        let doc = host.browser().document().expect("document");
+        let doc = doc.borrow();
+        let node = doc.find_element_by_id("log").expect("log node");
+        let full = doc.element_text_content(node).unwrap_or_default();
+        let delta = full[*seen..].to_string();
+        *seen = full.len();
+        delta
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn cdp_dispatch_mouse_ok(host: &mut EngineHost, params: Json) {
+        let msg = json!({
+            "id": 1,
+            "method": "Input.dispatchMouseEvent",
+            "params": params,
+        })
+        .to_string();
+        let reply = host
+            .automation_call(&msg)
+            .expect("dispatchMouseEvent should be handled");
+        reply.answer.expect("dispatchMouseEvent should succeed");
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_mouse_modifier_clicks(
+        host: &mut EngineHost,
+        seen: &mut usize,
+        live_shift: KeyModifiers,
+    ) {
+        // test alt(1), ctrl(2), meta(4), shift(8), and ctrl+shift(10) clicks
+        for (bits, expected) in [
+            (1u64, "1000"),
+            (2, "0100"),
+            (4, "0010"),
+            (8, "0001"),
+            (10, "0101"),
+        ] {
+            cdp_dispatch_mouse_ok(
+                host,
+                json!({ "type": "mousePressed", "x": 20, "y": 20, "button": "left", "clickCount": 1, "modifiers": bits }),
+            );
+            cdp_dispatch_mouse_ok(
+                host,
+                json!({ "type": "mouseReleased", "x": 20, "y": 20, "button": "left", "clickCount": 1, "modifiers": bits }),
+            );
+            let logged = take_host_log_delta(host, seen);
+            assert_eq!(
+                logged,
+                format!(
+                    "pointerdown:{expected};mousedown:{expected};pointerup:{expected};mouseup:{expected};click:{expected};"
+                ),
+                "unexpected click log for modifiers={bits}"
+            );
+            // live modifier state must be restored after every cdp call
+            assert_eq!(host.browser().pointer_modifiers(), live_shift);
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_mouse_move_wheel_and_recovery(
+        host: &mut EngineHost,
+        seen: &mut usize,
+        live_shift: KeyModifiers,
+    ) {
+        // modified mouse move
+        cdp_dispatch_mouse_ok(
+            host,
+            json!({ "type": "mouseMoved", "x": 25, "y": 25, "modifiers": 3 }),
+        );
+        assert_eq!(
+            take_host_log_delta(host, seen),
+            "pointermove:1100;mousemove:1100;"
+        );
+        assert_eq!(host.browser().pointer_modifiers(), live_shift);
+
+        // ctrl+wheel fires wheel event and preventdefault suppresses scrolling
+        cdp_dispatch_mouse_ok(
+            host,
+            json!({ "type": "mouseWheel", "x": 20, "y": 20, "deltaX": 5, "deltaY": 60, "modifiers": 2 }),
+        );
+        assert_eq!(take_host_log_delta(host, seen), "wheel:0100:5,60;");
+        assert_eq!(scroll_offset_y(host), 0.0);
+        assert_eq!(host.browser().pointer_modifiers(), live_shift);
+
+        // shift+wheel fires wheel event and scrolls when not prevented
+        cdp_dispatch_mouse_ok(
+            host,
+            json!({ "type": "mouseWheel", "x": 20, "y": 20, "deltaX": 0, "deltaY": 40, "modifiers": 8 }),
+        );
+        assert_eq!(take_host_log_delta(host, seen), "wheel:0001:0,40;");
+        assert!((scroll_offset_y(host) - 40.0).abs() < 1e-3);
+
+        // float-encoded json modifiers (e.g. 15.0) must decode identically to integers
+        cdp_dispatch_mouse_ok(
+            host,
+            json!({ "type": "mouseMoved", "x": 30, "y": 30, "modifiers": 15.0 }),
+        );
+        assert_eq!(
+            take_host_log_delta(host, seen),
+            "pointermove:1111;mousemove:1111;"
+        );
+        assert_eq!(host.browser().pointer_modifiers(), live_shift);
+
+        // malformed cdp mouse press (missing button) must restore live modifiers on error
+        let bad = json!({
+            "id": 99,
+            "method": "Input.dispatchMouseEvent",
+            "params": { "type": "mousePressed", "x": 20, "y": 20, "modifiers": 15 },
+        })
+        .to_string();
+        let bad_reply = host
+            .automation_call(&bad)
+            .expect("bad dispatchMouseEvent should still reply");
+        assert!(bad_reply.answer.is_err());
+        assert_eq!(host.browser().pointer_modifiers(), live_shift);
+
+        // subsequent live window click still sees preserved live shift modifier
+        host.input(InputEvent::Click { x: 20.0, y: 20.0 })
+            .expect("live click should succeed");
+        assert_eq!(take_host_log_delta(host, seen), "click:0001;");
+    }
+
     #[test]
     fn cdp_dispatch_mouse_event_plumbs_modifiers_and_preserves_live_state() {
         let browser = Browser::new(bundle(
@@ -5159,28 +5283,6 @@ mod tests {
             .expect("modifier test page should load");
 
         let mut seen = 0usize;
-        let mut take_log = |host: &EngineHost| -> String {
-            let doc = host.browser().document().expect("document");
-            let doc = doc.borrow();
-            let node = doc.find_element_by_id("log").expect("log node");
-            let full = doc.element_text_content(node).unwrap_or_default();
-            let delta = full[seen..].to_string();
-            seen = full.len();
-            delta
-        };
-        let cdp_mouse = |host: &mut EngineHost, params: Json| {
-            let msg = json!({
-                "id": 1,
-                "method": "Input.dispatchMouseEvent",
-                "params": params,
-            })
-            .to_string();
-            let reply = host
-                .automation_call(&msg)
-                .expect("dispatchMouseEvent should be handled");
-            reply.answer.expect("dispatchMouseEvent should succeed");
-        };
-
         // live window holds shift before any cdp call
         let live_shift = KeyModifiers {
             shift: true,
@@ -5189,84 +5291,8 @@ mod tests {
         host.input(InputEvent::ModifiersChanged(live_shift))
             .expect("live shift should apply");
 
-        // test alt(1), ctrl(2), meta(4), shift(8), and ctrl+shift(10) clicks
-        for (bits, expected) in [
-            (1u64, "1000"),
-            (2, "0100"),
-            (4, "0010"),
-            (8, "0001"),
-            (10, "0101"),
-        ] {
-            cdp_mouse(
-                &mut host,
-                json!({ "type": "mousePressed", "x": 20, "y": 20, "button": "left", "clickCount": 1, "modifiers": bits }),
-            );
-            cdp_mouse(
-                &mut host,
-                json!({ "type": "mouseReleased", "x": 20, "y": 20, "button": "left", "clickCount": 1, "modifiers": bits }),
-            );
-            let logged = take_log(&host);
-            assert_eq!(
-                logged,
-                format!(
-                    "pointerdown:{expected};mousedown:{expected};pointerup:{expected};mouseup:{expected};click:{expected};"
-                ),
-                "unexpected click log for modifiers={bits}"
-            );
-            // live modifier state must be restored after every cdp call
-            assert_eq!(host.browser().pointer_modifiers(), live_shift);
-        }
-
-        // modified mouse move
-        cdp_mouse(
-            &mut host,
-            json!({ "type": "mouseMoved", "x": 25, "y": 25, "modifiers": 3 }),
-        );
-        assert_eq!(take_log(&host), "pointermove:1100;mousemove:1100;");
-        assert_eq!(host.browser().pointer_modifiers(), live_shift);
-
-        // ctrl+wheel fires wheel event and preventdefault suppresses scrolling
-        cdp_mouse(
-            &mut host,
-            json!({ "type": "mouseWheel", "x": 20, "y": 20, "deltaX": 5, "deltaY": 60, "modifiers": 2 }),
-        );
-        assert_eq!(take_log(&host), "wheel:0100:5,60;");
-        assert_eq!(scroll_offset_y(&host), 0.0);
-        assert_eq!(host.browser().pointer_modifiers(), live_shift);
-
-        // shift+wheel fires wheel event and scrolls when not prevented
-        cdp_mouse(
-            &mut host,
-            json!({ "type": "mouseWheel", "x": 20, "y": 20, "deltaX": 0, "deltaY": 40, "modifiers": 8 }),
-        );
-        assert_eq!(take_log(&host), "wheel:0001:0,40;");
-        assert!((scroll_offset_y(&host) - 40.0).abs() < 1e-3);
-
-        // float-encoded json modifiers (e.g. 15.0) must decode identically to integers
-        cdp_mouse(
-            &mut host,
-            json!({ "type": "mouseMoved", "x": 30, "y": 30, "modifiers": 15.0 }),
-        );
-        assert_eq!(take_log(&host), "pointermove:1111;mousemove:1111;");
-        assert_eq!(host.browser().pointer_modifiers(), live_shift);
-
-        // malformed cdp mouse press (missing button) must restore live modifiers on error
-        let bad = json!({
-            "id": 99,
-            "method": "Input.dispatchMouseEvent",
-            "params": { "type": "mousePressed", "x": 20, "y": 20, "modifiers": 15 },
-        })
-        .to_string();
-        let bad_reply = host
-            .automation_call(&bad)
-            .expect("bad dispatchMouseEvent should still reply");
-        assert!(bad_reply.answer.is_err());
-        assert_eq!(host.browser().pointer_modifiers(), live_shift);
-
-        // subsequent live window click still sees preserved live shift modifier
-        host.input(InputEvent::Click { x: 20.0, y: 20.0 })
-            .expect("live click should succeed");
-        assert_eq!(take_log(&host), "click:0001;");
+        assert_cdp_mouse_modifier_clicks(&mut host, &mut seen, live_shift);
+        assert_cdp_mouse_move_wheel_and_recovery(&mut host, &mut seen, live_shift);
     }
 
     #[test]

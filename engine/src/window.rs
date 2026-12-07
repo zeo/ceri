@@ -366,6 +366,30 @@ impl Output {
         height: NonZeroU32,
         revision_id: Option<u64>,
     ) -> Result<(), String> {
+        self.present_gpu_texture_damage(
+            device,
+            texture,
+            background,
+            width,
+            height,
+            revision_id,
+            None,
+        )
+    }
+
+    // presents a host-gpu texture with optional dirty-rect damage tracking on software/shm paths
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    fn present_gpu_texture_damage(
+        &mut self,
+        device: &crate::host::GpuDevice,
+        texture: crate::host::GpuTexture,
+        background: [u8; 3],
+        width: NonZeroU32,
+        height: NonZeroU32,
+        revision_id: Option<u64>,
+        damage: Option<&(u64, Vec<[u32; 4]>)>,
+    ) -> Result<(), String> {
         match self {
             #[cfg(target_os = "windows")]
             Self::Composition(presenter) => {
@@ -378,13 +402,19 @@ impl Output {
             Self::Layered(layered) => layered.present_gpu_texture(device, texture, width, height),
             Self::Software(surface, state, _) => {
                 let size = (width.get(), height.get());
-                state.invalidate_history();
+                let tex_size = (texture.width(), texture.height());
+                if let Some(id) = revision_id
+                    && state.is_same_frame(id, size)
+                {
+                    return Ok(());
+                }
                 if state.surface_size != Some(size) {
                     if let Err(error) = surface.resize(width, height) {
                         state.invalidate_all();
                         return Err(format!("window surface resize failed: {error}"));
                     }
                     state.surface_size = Some(size);
+                    state.invalidate_history();
                 }
                 let mut buffer = match surface.buffer_mut() {
                     Ok(buffer) => buffer,
@@ -393,12 +423,51 @@ impl Output {
                         return Err(format!("window surface buffer failed: {error}"));
                     }
                 };
-                blit_gpu_texture_to_xrgb(device, texture, size, background, &mut buffer)?;
-                buffer
-                    .present()
-                    .map_err(|error| format!("window surface present failed: {error}"))?;
-                if let Some(id) = revision_id {
-                    state.record(id, size, vec![[0, 0, size.0, size.1]]);
+                if let Some(id) = revision_id
+                    && damage.is_some()
+                {
+                    let (copy_boxes, present_boxes) =
+                        state.plan_damage(id, damage, tex_size, buffer.age(), size);
+                    for &rect in &copy_boxes {
+                        blit_gpu_texture_region_to_xrgb(
+                            device,
+                            texture,
+                            size,
+                            rect,
+                            background,
+                            &mut buffer,
+                        )?;
+                    }
+                    let mut rects = Vec::with_capacity(present_boxes.len());
+                    for &[left, top, right, bottom] in &present_boxes {
+                        if let (Some(columns), Some(rows)) =
+                            (NonZeroU32::new(right - left), NonZeroU32::new(bottom - top))
+                        {
+                            rects.push(softbuffer::Rect {
+                                x: left,
+                                y: top,
+                                width: columns,
+                                height: rows,
+                            });
+                        }
+                    }
+                    if !rects.is_empty() {
+                        buffer
+                            .present_with_damage(&rects)
+                            .map_err(|error| format!("window surface present failed: {error}"))?;
+                        state.record(id, size, present_boxes);
+                    } else {
+                        state.advance_revision(id, size);
+                    }
+                } else {
+                    state.invalidate_history();
+                    blit_gpu_texture_to_xrgb(device, texture, size, background, &mut buffer)?;
+                    buffer
+                        .present()
+                        .map_err(|error| format!("window surface present failed: {error}"))?;
+                    if let Some(id) = revision_id {
+                        state.record(id, size, vec![[0, 0, size.0, size.1]]);
+                    }
                 }
                 Ok(())
             }
@@ -1460,6 +1529,7 @@ struct AppWindow {
     window: Option<Rc<Window>>,
     handle: Option<NativeHandle>,
     cursor: (f32, f32),
+    cursor_inside: bool,
     // buttons the page saw go down and not yet up
     pressed: Vec<PointerButton>,
     // the resize edge under the pointer of a window without decorations
@@ -1576,6 +1646,7 @@ where
             a11y: None,
             handle: None,
             cursor: (0.0, 0.0),
+            cursor_inside: true,
             pressed: Vec::new(),
             edge: None,
             normal: None,
@@ -2082,6 +2153,15 @@ impl AppWindow {
                     let scheme = self.window_color_scheme();
                     self.apply_preferences(scheme);
                 } else {
+                    if self.edge.take().is_some() {
+                        self.show_cursor();
+                    }
+                    // release stuck buttons on focus loss so linux wayland/x11 drags never wedge
+                    let (x, y) = self.cursor;
+                    let held = std::mem::take(&mut self.pressed);
+                    for button in held {
+                        self.submit(InputEvent::PointerUp { x, y, button });
+                    }
                     self.submit(InputEvent::Blur);
                 }
                 self.publish();
@@ -2104,20 +2184,38 @@ impl AppWindow {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                self.hovering = false;
-                self.dropped.push(path);
+                if self.hovering {
+                    self.hovering = false;
+                    self.deliver("window:file-hover", r#"{"over":false}"#);
+                }
+                record_dropped_path(&mut self.dropped, path);
             }
             // an off-display window reads as covered, and a run wants its page live
             WindowEvent::Occluded(occluded) if !background_mode() => {
                 self.show_page(!occluded);
                 self.publish();
             }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor_inside = true;
+                self.show_cursor();
+            }
             WindowEvent::CursorLeft { .. } => {
-                if self.edge.take().is_some() {
+                self.cursor_inside = false;
+                let had_edge = self.edge.take().is_some();
+                if had_edge || self.applied_cursor == Some(crate::css::Cursor::None) {
                     self.show_cursor();
                 }
             }
             WindowEvent::Resized(size) => {
+                if self.edge.is_some()
+                    && self
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.is_maximized() || w.fullscreen().is_some())
+                {
+                    self.edge = None;
+                    self.show_cursor();
+                }
                 // a minimized window reports no size, or on windows its caption's size, and its
                 // page keeps the one it had, as in chromium, instead of laying out again twice
                 let sized = size.width > 0 && size.height > 0 && !self.minimized();
@@ -2169,15 +2267,24 @@ impl AppWindow {
                 self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if !position.x.is_finite() || !position.y.is_finite() {
+                    return;
+                }
+                let reentered = !self.cursor_inside;
+                self.cursor_inside = true;
                 let edge = self.resize_edge(position.x, position.y);
-                if edge != self.edge {
+                if edge != self.edge || reentered {
                     self.edge = edge;
                     self.show_cursor();
                 }
                 if edge.is_some() {
                     return;
                 }
-                let scale = f64::from(self.scale);
+                let scale = if self.scale.is_finite() && self.scale > 0.0 {
+                    f64::from(self.scale)
+                } else {
+                    1.0
+                };
                 self.cursor = ((position.x / scale) as f32, (position.y / scale) as f32);
                 self.submit(InputEvent::PointerMove {
                     x: self.cursor.0,
@@ -2197,7 +2304,14 @@ impl AppWindow {
                         });
                     }
                     MouseScrollDelta::PixelDelta(position) => {
-                        let scale = f64::from(self.scale);
+                        if !position.x.is_finite() || !position.y.is_finite() {
+                            return;
+                        }
+                        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+                            f64::from(self.scale)
+                        } else {
+                            1.0
+                        };
                         self.submit(InputEvent::Scroll {
                             x,
                             y,
@@ -2504,21 +2618,14 @@ impl AppWindow {
         self.show_cursor();
     }
 
-    // a resize edge's arrows win over the page's cursor
+    // a resize edge's arrows win over the page's cursor; leaving the window restores visibility
     fn show_cursor(&self) {
         let Some(window) = &self.window else {
             return;
         };
         let page = self.applied_cursor.unwrap_or_default();
-        let icon = match self.edge {
-            Some(ResizeDirection::North | ResizeDirection::South) => CursorIcon::NsResize,
-            Some(ResizeDirection::East | ResizeDirection::West) => CursorIcon::EwResize,
-            Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
-            Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
-            // the engine's names are the css keywords, which the platform cursor set shares
-            None => page.name().parse::<CursorIcon>().unwrap_or_default(),
-        };
-        window.set_cursor_visible(self.edge.is_some() || page != crate::css::Cursor::None);
+        let (icon, visible) = resolve_cursor(page, self.edge, self.cursor_inside);
+        window.set_cursor_visible(visible);
         window.set_cursor(icon);
     }
 
@@ -2550,6 +2657,9 @@ impl AppWindow {
             // as on a native caption, a window that keeps its size does not maximize
             RegionPress::ToggleMaximize if self.config.resizable => {
                 window.set_maximized(!window.is_maximized());
+                if self.edge.take().is_some() {
+                    self.show_cursor();
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(output) = &mut self.output
                     && let Err(error) = output.sync_layered()
@@ -2567,6 +2677,9 @@ impl AppWindow {
             return;
         }
         self.page_fullscreen = frame.fullscreen;
+        if frame.fullscreen && self.edge.take().is_some() {
+            self.show_cursor();
+        }
         if let Some(window) = &self.window
             && !background_mode()
         {
@@ -3628,11 +3741,66 @@ fn damage_boxes(
     damage_boxes_from_damage(damage.as_ref(), shown, can_reuse, size, size)
 }
 
-// blits a host-gpu rgba8 or bgra8 texture into a software xrgb framebuffer with background padding
-pub fn blit_gpu_texture_to_xrgb(
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxGpuPresentPath {
+    WaylandDmabufZeroCopy,
+    WaylandEglSurface,
+    VulkanSwapchain,
+    X11EglSurface,
+    SoftwareShmDamage,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn select_linux_gpu_present_path(
+    caps: &crate::host::GpuLinuxSurfaceCaps,
+    handle: Option<NativeHandle>,
+    format: crate::host::GpuTextureFormat,
+    sample_count: u32,
+) -> Result<LinuxGpuPresentPath, String> {
+    if sample_count != 1 {
+        return Err("linux gpu presentation requires a single-sampled texture".to_string());
+    }
+    if !matches!(
+        format,
+        crate::host::GpuTextureFormat::Rgba8Unorm | crate::host::GpuTextureFormat::Bgra8Unorm
+    ) {
+        return Err(format!(
+            "linux gpu presentation requires Rgba8Unorm or Bgra8Unorm, got {format:?}"
+        ));
+    }
+    let path = match handle {
+        Some(NativeHandle::Wayland { .. }) => {
+            if caps.supports_wayland_dmabuf_zero_copy() {
+                LinuxGpuPresentPath::WaylandDmabufZeroCopy
+            } else if caps.supports_vulkan_present() {
+                LinuxGpuPresentPath::VulkanSwapchain
+            } else if caps.supports_wayland_egl() {
+                LinuxGpuPresentPath::WaylandEglSurface
+            } else {
+                LinuxGpuPresentPath::SoftwareShmDamage
+            }
+        }
+        Some(NativeHandle::Xlib { .. } | NativeHandle::Xcb { .. }) => {
+            if caps.supports_vulkan_present() {
+                LinuxGpuPresentPath::VulkanSwapchain
+            } else if caps.supports_x11_egl() {
+                LinuxGpuPresentPath::X11EglSurface
+            } else {
+                LinuxGpuPresentPath::SoftwareShmDamage
+            }
+        }
+        _ => LinuxGpuPresentPath::SoftwareShmDamage,
+    };
+    Ok(path)
+}
+
+// blits a clipped dirty rect from a host-gpu rgba8 or bgra8 texture into an xrgb framebuffer
+fn blit_gpu_texture_region_to_xrgb(
     device: &crate::host::GpuDevice,
     texture: crate::host::GpuTexture,
     dst_size: (u32, u32),
+    dirty_rect: [u32; 4],
     background: [u8; 3],
     dst: &mut [u32],
 ) -> Result<(), String> {
@@ -3641,7 +3809,7 @@ pub fn blit_gpu_texture_to_xrgb(
         crate::host::GpuTextureFormat::Bgra8Unorm => true,
         other => {
             return Err(format!(
-                "blit_gpu_texture_to_xrgb requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
+                "blit_gpu_texture_region_to_xrgb requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
             ));
         }
     };
@@ -3656,38 +3824,60 @@ pub fn blit_gpu_texture_to_xrgb(
             dst.len()
         ));
     }
+    let Some([left, top, right, bottom]) = clip_box(dirty_rect, dst_size) else {
+        return Ok(());
+    };
     let pixels = device.read_texture(texture)?;
     let src_w = texture.width() as usize;
     let src_h = texture.height() as usize;
-    let copy_w = src_w.min(dst_w);
-    let copy_h = src_h.min(dst_h);
     let fill =
         u32::from(background[0]) << 16 | u32::from(background[1]) << 8 | u32::from(background[2]);
     let src_stride = src_w * 4;
-    for y in 0..dst_h {
-        let row_dst = &mut dst[y * dst_w..(y + 1) * dst_w];
-        if y < copy_h {
-            let row_src = &pixels[y * src_stride..y * src_stride + copy_w * 4];
+    let (left, top, right, bottom) = (left as usize, top as usize, right as usize, bottom as usize);
+    for y in top..bottom {
+        let row_dst = &mut dst[y * dst_w + left..y * dst_w + right];
+        if y < src_h && left < src_w {
+            let copy_end = right.min(src_w);
+            let copy_len = copy_end - left;
+            let row_src = &pixels[y * src_stride + left * 4..y * src_stride + copy_end * 4];
             if !is_bgra {
-                rgba_to_xrgb_span(row_src, &mut row_dst[..copy_w]);
+                rgba_to_xrgb_span(row_src, &mut row_dst[..copy_len]);
             } else {
                 for (px, out) in row_src
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .zip(&mut row_dst[..copy_w])
+                    .zip(&mut row_dst[..copy_len])
                 {
                     *out = u32::from(px[2]) << 16 | u32::from(px[1]) << 8 | u32::from(px[0]);
                 }
             }
-            if copy_w < dst_w {
-                row_dst[copy_w..].fill(fill);
+            if copy_len < row_dst.len() {
+                row_dst[copy_len..].fill(fill);
             }
         } else {
             row_dst.fill(fill);
         }
     }
     Ok(())
+}
+
+// blits a host-gpu rgba8 or bgra8 texture into a software xrgb framebuffer with background padding
+pub fn blit_gpu_texture_to_xrgb(
+    device: &crate::host::GpuDevice,
+    texture: crate::host::GpuTexture,
+    dst_size: (u32, u32),
+    background: [u8; 3],
+    dst: &mut [u32],
+) -> Result<(), String> {
+    blit_gpu_texture_region_to_xrgb(
+        device,
+        texture,
+        dst_size,
+        [0, 0, dst_size.0, dst_size.1],
+        background,
+        dst,
+    )
 }
 
 // blits a host-gpu rgba8 or bgra8 texture into a premultiplied bgra layered-window dib buffer
@@ -3997,6 +4187,71 @@ fn composite_planes(
             }
         }
     }
+}
+
+fn resolve_cursor(
+    page: crate::css::Cursor,
+    edge: Option<ResizeDirection>,
+    cursor_inside: bool,
+) -> (CursorIcon, bool) {
+    if !cursor_inside {
+        return (CursorIcon::Default, true);
+    }
+    if let Some(direction) = edge {
+        let icon = match direction {
+            ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+            ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+            ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+            ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+        };
+        return (icon, true);
+    }
+    use crate::css::Cursor;
+    let icon = match page {
+        Cursor::Auto | Cursor::Default | Cursor::None => CursorIcon::Default,
+        Cursor::ContextMenu => CursorIcon::ContextMenu,
+        Cursor::Help => CursorIcon::Help,
+        Cursor::Pointer => CursorIcon::Pointer,
+        Cursor::Progress => CursorIcon::Progress,
+        Cursor::Wait => CursorIcon::Wait,
+        Cursor::Cell => CursorIcon::Cell,
+        Cursor::Crosshair => CursorIcon::Crosshair,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::VerticalText => CursorIcon::VerticalText,
+        Cursor::Alias => CursorIcon::Alias,
+        Cursor::Copy => CursorIcon::Copy,
+        Cursor::Move => CursorIcon::Move,
+        Cursor::NoDrop => CursorIcon::NoDrop,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::Grabbing => CursorIcon::Grabbing,
+        Cursor::EResize => CursorIcon::EResize,
+        Cursor::NResize => CursorIcon::NResize,
+        Cursor::NeResize => CursorIcon::NeResize,
+        Cursor::NwResize => CursorIcon::NwResize,
+        Cursor::SResize => CursorIcon::SResize,
+        Cursor::SeResize => CursorIcon::SeResize,
+        Cursor::SwResize => CursorIcon::SwResize,
+        Cursor::WResize => CursorIcon::WResize,
+        Cursor::EwResize => CursorIcon::EwResize,
+        Cursor::NsResize => CursorIcon::NsResize,
+        Cursor::NeswResize => CursorIcon::NeswResize,
+        Cursor::NwseResize => CursorIcon::NwseResize,
+        Cursor::ColResize => CursorIcon::ColResize,
+        Cursor::RowResize => CursorIcon::RowResize,
+        Cursor::AllScroll => CursorIcon::AllScroll,
+        Cursor::ZoomIn => CursorIcon::ZoomIn,
+        Cursor::ZoomOut => CursorIcon::ZoomOut,
+    };
+    (icon, page != Cursor::None)
+}
+
+// ignores empty paths and deduplicates repeated entries within one compositor drop burst
+fn record_dropped_path(dropped: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.as_os_str().is_empty() || dropped.iter().any(|existing| existing == &path) {
+        return;
+    }
+    dropped.push(path);
 }
 
 fn drop_payload(paths: &[PathBuf]) -> String {
@@ -5305,5 +5560,167 @@ mod geometry_tests {
             }
             prev_scale = scale;
         }
+    }
+
+    #[test]
+    fn linux_gpu_present_path_selection_and_partial_region_blit_handle_all_edge_cases() {
+        use crate::host::{
+            GpuAdapterOptions, GpuLinuxSurfaceCaps, GpuTextureDescriptor, GpuTextureDimension,
+            GpuTextureFormat, GpuTextureUsage, HostGpu,
+        };
+
+        let wl = Some(super::NativeHandle::Wayland { surface: 1 });
+        let x11 = Some(super::NativeHandle::Xlib { window: 2 });
+        let xcb = Some(super::NativeHandle::Xcb { window: 3 });
+
+        // multisampled and non-color formats are rejected upfront
+        let full_caps = GpuLinuxSurfaceCaps {
+            egl: true,
+            opengl: true,
+            vulkan: true,
+            wayland_egl: true,
+            gbm_dmabuf: true,
+            dmabuf_import: true,
+            dmabuf_export: true,
+            egl_platform_wayland: true,
+            egl_platform_x11: true,
+            egl_platform_gbm: true,
+            vaapi: true,
+            render_nodes: vec!["/dev/dri/renderD128".to_string()],
+        };
+        assert!(
+            super::select_linux_gpu_present_path(&full_caps, wl, GpuTextureFormat::Rgba8Unorm, 4,)
+                .is_err()
+        );
+        assert!(
+            super::select_linux_gpu_present_path(&full_caps, wl, GpuTextureFormat::Depth24Plus, 1,)
+                .is_err()
+        );
+        assert_eq!(
+            super::select_linux_gpu_present_path(&full_caps, wl, GpuTextureFormat::Rgba8Unorm, 1)
+                .unwrap(),
+            super::LinuxGpuPresentPath::WaylandDmabufZeroCopy
+        );
+        assert_eq!(
+            super::select_linux_gpu_present_path(&full_caps, x11, GpuTextureFormat::Bgra8Unorm, 1)
+                .unwrap(),
+            super::LinuxGpuPresentPath::VulkanSwapchain
+        );
+
+        let egl_only = GpuLinuxSurfaceCaps {
+            egl: true,
+            wayland_egl: true,
+            egl_platform_x11: true,
+            ..GpuLinuxSurfaceCaps::default()
+        };
+        assert_eq!(
+            super::select_linux_gpu_present_path(&egl_only, wl, GpuTextureFormat::Rgba8Unorm, 1)
+                .unwrap(),
+            super::LinuxGpuPresentPath::WaylandEglSurface
+        );
+        assert_eq!(
+            super::select_linux_gpu_present_path(&egl_only, xcb, GpuTextureFormat::Rgba8Unorm, 1)
+                .unwrap(),
+            super::LinuxGpuPresentPath::X11EglSurface
+        );
+        assert_eq!(
+            super::select_linux_gpu_present_path(
+                &GpuLinuxSurfaceCaps::default(),
+                wl,
+                GpuTextureFormat::Rgba8Unorm,
+                1,
+            )
+            .unwrap(),
+            super::LinuxGpuPresentPath::SoftwareShmDamage
+        );
+
+        // partial dirty-rect gpu blit updates only the dirty region and leaves neighbors untouched
+        let adapter =
+            HostGpu::request_adapter(&GpuAdapterOptions::software()).expect("software adapter");
+        let (device, queue) = adapter.request_device().expect("software device");
+        let tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("region-rgba".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("tex");
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let at = (y * 4 + x) * 4;
+                pixels[at..at + 4].copy_from_slice(&[(x * 50) as u8, (y * 60) as u8, 200, 255]);
+            }
+        }
+        queue.write_texture(tex, &pixels, 16).expect("write tex");
+        let mut dst = vec![0x00aa_bbccu32; 5 * 5];
+        super::blit_gpu_texture_region_to_xrgb(
+            &device,
+            tex,
+            (5, 5),
+            [1, 1, 5, 3],
+            [9, 8, 7],
+            &mut dst,
+        )
+        .expect("partial blit");
+        // untouched pixel outside dirty rect
+        assert_eq!(dst[0], 0x00aa_bbcc);
+        // inside dirty rect & texture bounds: (x=1,y=1) => rgb(50,60,200)
+        assert_eq!(dst[5 + 1], (50 << 16) | (60 << 8) | 200);
+        // inside dirty rect past texture width (x=4,y=1) => background fill [9,8,7]
+        assert_eq!(dst[5 + 4], (9 << 16) | (8 << 8) | 7);
+        // untouched bottom row
+        assert_eq!(dst[4 * 5 + 2], 0x00aa_bbcc);
+    }
+
+    #[test]
+    fn cursor_resolution_and_dropped_path_dedup_handle_edge_cases() {
+        use crate::css::Cursor;
+        use winit::window::{CursorIcon, ResizeDirection};
+
+        // leaving the window always restores a visible default cursor even when page set cursor:none
+        assert_eq!(
+            super::resolve_cursor(Cursor::None, None, false),
+            (CursorIcon::Default, true)
+        );
+        assert_eq!(
+            super::resolve_cursor(Cursor::None, None, true),
+            (CursorIcon::Default, false)
+        );
+        // resize edge arrows override hidden or custom page cursors while inside the window
+        assert_eq!(
+            super::resolve_cursor(Cursor::None, Some(ResizeDirection::NorthEast), true),
+            (CursorIcon::NeswResize, true)
+        );
+        assert_eq!(
+            super::resolve_cursor(Cursor::Pointer, Some(ResizeDirection::West), true),
+            (CursorIcon::EwResize, true)
+        );
+        assert_eq!(
+            super::resolve_cursor(Cursor::Grabbing, None, true),
+            (CursorIcon::Grabbing, true)
+        );
+        assert_eq!(
+            super::resolve_cursor(Cursor::ZoomIn, None, true),
+            (CursorIcon::ZoomIn, true)
+        );
+
+        // dropped path batching skips empty paths and deduplicates repeats while keeping order
+        let mut dropped = Vec::new();
+        super::record_dropped_path(&mut dropped, std::path::PathBuf::new());
+        super::record_dropped_path(&mut dropped, std::path::PathBuf::from("/tmp/a.png"));
+        super::record_dropped_path(&mut dropped, std::path::PathBuf::from("/tmp/b.png"));
+        super::record_dropped_path(&mut dropped, std::path::PathBuf::from("/tmp/a.png"));
+        assert_eq!(
+            dropped,
+            vec![
+                std::path::PathBuf::from("/tmp/a.png"),
+                std::path::PathBuf::from("/tmp/b.png"),
+            ]
+        );
     }
 }

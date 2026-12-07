@@ -1031,94 +1031,97 @@ impl Presenter {
             ));
         }
         if let Some(shared) = device.export_shared_d3d11_texture(texture)? {
-            let surface = (shared.width.max(1), shared.height.max(1));
-            self.show_planes(&[])?;
-            if surface != self.size {
-                if let Some(nv12) = self.nv12.as_mut() {
-                    nv12.rtv_cache = None;
+            // cross-adapter shared handles (e.g. hardware gpu texture on a warp presenter) fall
+            // back cleanly to cpu upload rather than failing the present
+            let opened_shared: Option<ID3D11Texture2D> =
+                self.device.cast::<ID3D11Device1>().ok().and_then(|dev1| {
+                    // safety: shared handle is owned by `shared` for the full scope of this call
+                    unsafe { dev1.OpenSharedResource1(HANDLE(shared.raw_handle() as *mut _)) }.ok()
+                });
+            if let Some(shared_tex) = opened_shared {
+                let surface = (shared.width.max(1), shared.height.max(1));
+                self.show_planes(&[])?;
+                if surface != self.size {
+                    if let Some(nv12) = self.nv12.as_mut() {
+                        nv12.rtv_cache = None;
+                    }
+                    self.frame = None;
+                    self.shown = None;
+                    self.presented = false;
+                    self.last_boxes.clear();
+                    self.last_overlay_boxes.clear();
+                    // safety: no back buffer reference is held across resize
+                    unsafe {
+                        self.swapchain.ResizeBuffers(
+                            BUFFER_COUNT,
+                            surface.0,
+                            surface.1,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            self.swapchain_flags,
+                        )
+                    }
+                    .map_err(|error| format!("the swapchain could not resize: {error}"))?;
+                    self.size = surface;
                 }
-                self.frame = None;
-                self.shown = None;
-                self.presented = false;
-                self.last_boxes.clear();
-                self.last_overlay_boxes.clear();
-                // safety: no back buffer reference is held across resize
+                let frame = match &self.frame {
+                    Some(frame) => frame.clone(),
+                    None => {
+                        let frame = self.frame_texture(surface)?;
+                        self.frame = Some(frame.clone());
+                        frame
+                    }
+                };
+                let mutex: IDXGIKeyedMutex = shared_tex
+                    .cast()
+                    .map_err(failed("shared host gpu texture missing keyed mutex"))?;
+                // safety: keyed mutex key 0 serializes producer gpu copy and presenter srv blit
                 unsafe {
-                    self.swapchain.ResizeBuffers(
-                        BUFFER_COUNT,
-                        surface.0,
-                        surface.1,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        self.swapchain_flags,
-                    )
+                    mutex
+                        .AcquireSync(0, 1000)
+                        .map_err(failed("shared host gpu texture AcquireSync failed"))?;
                 }
-                .map_err(|error| format!("the swapchain could not resize: {error}"))?;
-                self.size = surface;
-            }
-            let frame = match &self.frame {
-                Some(frame) => frame.clone(),
-                None => {
-                    let frame = self.frame_texture(surface)?;
-                    self.frame = Some(frame.clone());
-                    frame
+                let blitted = self
+                    .bgra_blit
+                    .get_or_insert_with(|| Box::new(BgraBlitPipeline::default()))
+                    .blit(
+                        &self.device,
+                        &self.context,
+                        &shared_tex,
+                        &frame,
+                        surface,
+                        (1.0, 1.0),
+                    );
+                // safety: always release key 0 before propagating any blit error
+                unsafe {
+                    let _ = mutex.ReleaseSync(0);
                 }
-            };
-            // safety: shared handle is owned by `shared` for the full scope of this call
-            let shared_tex: ID3D11Texture2D = unsafe {
-                self.device
-                    .cast::<ID3D11Device1>()
-                    .map_err(failed("ID3D11Device1 unavailable for shared gpu texture"))?
-                    .OpenSharedResource1(HANDLE(shared.raw_handle() as *mut _))
-                    .map_err(failed("OpenSharedResource1 failed for host gpu texture"))?
-            };
-            let mutex: IDXGIKeyedMutex = shared_tex
-                .cast()
-                .map_err(failed("shared host gpu texture missing keyed mutex"))?;
-            // safety: keyed mutex key 0 serializes producer gpu copy and presenter srv blit
-            unsafe {
-                mutex
-                    .AcquireSync(0, 1000)
-                    .map_err(failed("shared host gpu texture AcquireSync failed"))?;
+                blitted?;
+                let buffer: ID3D11Texture2D = unsafe {
+                    self.swapchain
+                        .GetBuffer(0)
+                        .map_err(|error| format!("no back buffer: {error}"))?
+                };
+                self.pace_attached_present();
+                let params = DXGI_PRESENT_PARAMETERS::default();
+                // safety: frame and backbuffer share identical surface dimensions and format
+                unsafe {
+                    self.context.CopyResource(&buffer, &frame);
+                    drop(buffer);
+                    self.swapchain
+                        .Present1(1, DXGI_PRESENT(0), &params)
+                        .ok()
+                        .map_err(|error| {
+                            format!("the gpu frame could not be presented: {error}")
+                        })?;
+                }
+                self.presented = true;
+                self.shown = revision_id;
+                self.last_boxes = vec![[0, 0, surface.0, surface.1]];
+                self.last_overlay_boxes.clear();
+                self.last_plan_counts = (0, 1, 0);
+                self.zero_copy_gpu_presents = self.zero_copy_gpu_presents.saturating_add(1);
+                return Ok(GpuPresentPath::D3d11ZeroCopySrv);
             }
-            let blitted = self
-                .bgra_blit
-                .get_or_insert_with(|| Box::new(BgraBlitPipeline::default()))
-                .blit(
-                    &self.device,
-                    &self.context,
-                    &shared_tex,
-                    &frame,
-                    surface,
-                    (1.0, 1.0),
-                );
-            // safety: always release key 0 before propagating any blit error
-            unsafe {
-                let _ = mutex.ReleaseSync(0);
-            }
-            blitted?;
-            let buffer: ID3D11Texture2D = unsafe {
-                self.swapchain
-                    .GetBuffer(0)
-                    .map_err(|error| format!("no back buffer: {error}"))?
-            };
-            self.pace_attached_present();
-            let params = DXGI_PRESENT_PARAMETERS::default();
-            // safety: frame and backbuffer share identical surface dimensions and format
-            unsafe {
-                self.context.CopyResource(&buffer, &frame);
-                drop(buffer);
-                self.swapchain
-                    .Present1(1, DXGI_PRESENT(0), &params)
-                    .ok()
-                    .map_err(|error| format!("the gpu frame could not be presented: {error}"))?;
-            }
-            self.presented = true;
-            self.shown = revision_id;
-            self.last_boxes = vec![[0, 0, surface.0, surface.1]];
-            self.last_overlay_boxes.clear();
-            self.last_plan_counts = (0, 1, 0);
-            self.zero_copy_gpu_presents = self.zero_copy_gpu_presents.saturating_add(1);
-            return Ok(GpuPresentPath::D3d11ZeroCopySrv);
         }
 
         let mut pixels = device.read_texture(texture)?;
@@ -6652,5 +6655,39 @@ mod tests {
             &sw_bgra[sw_at..sw_at + 4]
         );
         assert_eq!(sw_bgra[sw_at + 3], 255);
+
+        // multisampled and depth textures are rejected cleanly without mutating presenter state
+        let msaa_rt = sw_dev
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("msaa rt");
+        assert!(
+            presenter
+                .present_gpu_texture(&sw_dev, msaa_rt, None)
+                .is_err()
+        );
+        let depth_rt = sw_dev
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Depth24Plus,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("depth rt");
+        assert!(
+            presenter
+                .present_gpu_texture(&sw_dev, depth_rt, None)
+                .is_err()
+        );
     }
 }

@@ -7,7 +7,7 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use crate::audio::{AudioOutput, AudioRender, WaveFormat, wave_format};
+use crate::audio::{AudioGraph, AudioOutput, AudioRender, WaveFormat, wave_format};
 use crate::bridge::Waker;
 use crate::video::{MediaDecoder, MediaSource};
 
@@ -431,6 +431,16 @@ impl Sound {
         state.ended = false;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_graph(&self, graph: Option<Arc<Mutex<AudioGraph>>>) {
+        self.render.set_graph(graph);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn graph(&self) -> Option<Arc<Mutex<AudioGraph>>> {
+        self.render.graph()
+    }
+
     // speakers open while the element plays and follow its clock while that runs; the clock
     // is its position, the clock time it started from and its rate, and time where it is now
     pub(crate) fn follow(
@@ -458,6 +468,9 @@ impl Sound {
                 rate
             }
         };
+        if output_rate > 0 {
+            self.render.set_sample_rate(output_rate);
+        }
         let mut state = self.shared.lock();
         state.output_rate = output_rate;
         state.gain = gain;
@@ -949,5 +962,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(matches!(missing.lock().opened, Some(Err(_))));
+    }
+
+    #[test]
+    fn sound_routes_media_playback_through_attached_audio_graph() {
+        use crate::audio::{DynamicsCompressorNode, DynamicsCompressorParams, StereoPannerNode};
+
+        struct DummyOutput(u32);
+        impl AudioOutput for DummyOutput {
+            fn sample_rate(&self) -> u32 {
+                self.0
+            }
+        }
+
+        // build a stereo pcm wave with positive samples on both channels so hard-left fold sums
+        let mut data = Vec::new();
+        for frame in 0..8000u16 {
+            let l = ((frame % 500) as i16 + 4000).clamp(0, i16::MAX);
+            let r = ((frame % 500) as i16 + 8000).clamp(0, i16::MAX);
+            data.extend_from_slice(&l.to_le_bytes());
+            data.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&(8000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&[4, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        let mut sound = Sound::open(None, bytes(wav), None);
+        for _ in 0..500 {
+            if sound.lock().ready(0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(sound.lock().ready(0));
+
+        let mut graph = AudioGraph::new();
+        graph.push_panner(StereoPannerNode::new(-1.0));
+        graph.push_compressor(DynamicsCompressorNode::new(
+            DynamicsCompressorParams::default(),
+            8000,
+        ));
+        let graph = Arc::new(Mutex::new(graph));
+        sound.set_graph(Some(graph.clone()));
+        assert!(sound.graph().is_some());
+
+        sound.follow(true, Some((0.0, 0, 1.0)), 0.0, 1.0, false, |rate, _| {
+            Box::new(DummyOutput(rate))
+        });
+        let mut out = vec![0.0f32; 256 * 2];
+        sound.render.render(&mut out, 2);
+        // hard-left pan collapses right channel to zero while keeping non-zero left audio
+        assert!(out.iter().skip(1).step_by(2).all(|&s| s.abs() < 1e-6));
+        assert!(out.iter().step_by(2).any(|&s| s.abs() > 1e-4));
+        sound.set_graph(None);
+        assert!(sound.graph().is_none());
     }
 }

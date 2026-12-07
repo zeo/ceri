@@ -44,8 +44,16 @@ impl ClipboardProvider for DesktopClipboard {
 // red and alpha rows from the bottom up, as most programs that paste read them
 #[cfg(any(target_os = "windows", test))]
 fn dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut dib = Vec::with_capacity(40 + rgba.len());
-    let size = width as usize * height as usize * 4;
+    let Some(size) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if size == 0 || rgba.len() < size {
+        return Vec::new();
+    }
+    let mut dib = Vec::with_capacity(40 + size);
     for value in [40, width, height] {
         dib.extend_from_slice(&value.to_le_bytes());
     }
@@ -55,12 +63,26 @@ fn dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     dib.extend_from_slice(&(size as u32).to_le_bytes());
     dib.extend_from_slice(&[0; 16]);
     let stride = width as usize * 4;
-    for row in rgba.chunks_exact(stride.max(1)).rev() {
+    for row in rgba[..size].chunks_exact(stride).rev() {
         for pixel in row.as_chunks::<4>().0 {
             dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
     }
     dib
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_bitfield_channel(word: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (word & mask) >> shift;
+    ((u64::from(raw) * 255 + u64::from(max_val) / 2) / u64::from(max_val)) as u8
 }
 
 // the size and RGBA pixels of a device independent bitmap as the clipboard packs one: a
@@ -69,6 +91,7 @@ fn dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 #[cfg(any(target_os = "windows", test))]
 fn dib_pixels(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let long = |at: usize| Some(i32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
+    let dword = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
     let header = usize::try_from(long(0)?).ok().filter(|size| *size >= 40)?;
     let (width, height) = (long(4)?, long(8)?);
     let bits = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?);
@@ -87,6 +110,15 @@ fn dib_pixels(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     } else {
         0
     };
+    let bitfield_masks = if compression == 3 && bits == 32 {
+        let r = dword(40)?;
+        let g = dword(44)?;
+        let b = dword(48)?;
+        let a = if header >= 56 { dword(52)? } else { 0 };
+        (r != 0 && g != 0 && b != 0).then_some((r, g, b, a))
+    } else {
+        None
+    };
     let palette = usize::try_from(long(32)?).ok()?.checked_mul(4)?;
     let each = usize::from(bits / 8);
     let stride = (columns * each + 3) & !3;
@@ -97,8 +129,24 @@ fn dib_pixels(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let source = if height > 0 { rows - 1 - row } else { row };
         let line = &packed[source * stride..][..columns * each];
         for pixel in line.chunks_exact(each) {
-            let alpha = if each == 4 { pixel[3] } else { 255 };
-            rgba.extend([pixel[2], pixel[1], pixel[0], alpha]);
+            if let Some((r_mask, g_mask, b_mask, a_mask)) = bitfield_masks {
+                let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                let alpha = if a_mask != 0 {
+                    extract_bitfield_channel(word, a_mask)
+                } else {
+                    let used = r_mask | g_mask | b_mask;
+                    if used == 0x00ff_ffff { pixel[3] } else { 255 }
+                };
+                rgba.extend([
+                    extract_bitfield_channel(word, r_mask),
+                    extract_bitfield_channel(word, g_mask),
+                    extract_bitfield_channel(word, b_mask),
+                    alpha,
+                ]);
+            } else {
+                let alpha = if each == 4 { pixel[3] } else { 255 };
+                rgba.extend([pixel[2], pixel[1], pixel[0], alpha]);
+            }
         }
     }
     // thirty two bits with no alpha anywhere is a solid picture, as most screenshots are
@@ -108,6 +156,15 @@ fn dib_pixels(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     Some((columns as u32, rows as u32, rgba))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn decode_utf16_bounded(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
 }
 
 // the operating system's time zone rules, so script Date objects show local time
@@ -371,10 +428,17 @@ mod platform {
 
     impl Clipboard {
         fn open() -> Result<Self, String> {
-            // SAFETY: no clipboard handle is held across the call, and the guard closes it
-            unsafe { OpenClipboard(None) }
-                .map_err(|_| "the system clipboard is in use by another window".to_string())?;
-            Ok(Self)
+            // brief bounded retry absorbs transient locks from clipboard managers or rdp
+            for attempt in 0..6 {
+                // SAFETY: no clipboard handle is held across the call, and the guard closes it
+                if unsafe { OpenClipboard(None) }.is_ok() {
+                    return Ok(Self);
+                }
+                if attempt + 1 < 6 {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+            }
+            Err("the system clipboard is in use by another window".to_string())
         }
     }
 
@@ -398,23 +462,21 @@ mod platform {
             return Ok(String::new());
         };
         let memory = HGLOBAL(handle.0);
-        // SAFETY: the handle came from the clipboard, so it names global memory
-        let pointer = unsafe { GlobalLock(memory) } as *const u16;
-        if pointer.is_null() {
-            return Err("the clipboard text could not be locked".to_string());
-        }
-        let mut units = Vec::new();
-        // SAFETY: clipboard unicode text is a null terminated UTF-16 sequence
-        unsafe {
-            let mut cursor = pointer;
-            while *cursor != 0 && units.len() < 1 << 22 {
-                units.push(*cursor);
-                cursor = cursor.add(1);
+        // safety: handle came from the clipboard so global size bounds the locked u16 slice
+        let text = unsafe {
+            let byte_len = GlobalSize(memory);
+            let max_units = (byte_len / 2).min(1 << 22);
+            let pointer = GlobalLock(memory) as *const u16;
+            if pointer.is_null() {
+                return Err("the clipboard text could not be locked".to_string());
             }
+            let slice = std::slice::from_raw_parts(pointer, max_units);
+            let decoded = super::decode_utf16_bounded(slice);
             // the lock count reaching zero reports as a failure with no error set
             let _ = GlobalUnlock(memory);
-        }
-        Ok(String::from_utf16_lossy(&units))
+            decoded
+        };
+        Ok(text)
     }
 
     // a picture as a PNG file: the one an app put there under that name, or the bitmap
@@ -640,16 +702,34 @@ mod platform {
     #[cfg(all(unix, not(target_os = "macos")))]
     fn with_connection<T>(
         clipboard: &super::DesktopClipboard,
-        action: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+        mut action: impl FnMut(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
     ) -> Result<T, String> {
         let mut connection = clipboard.connection.borrow_mut();
-        let connection = match &mut *connection {
-            Some(connection) => connection,
-            None => {
-                connection.insert(arboard::Clipboard::new().map_err(|error| error.to_string())?)
+        let mut reconnected = false;
+        for attempt in 0..4 {
+            let conn = match &mut *connection {
+                Some(conn) => conn,
+                None => {
+                    connection.insert(arboard::Clipboard::new().map_err(|error| error.to_string())?)
+                }
+            };
+            match action(conn) {
+                Ok(value) => return Ok(value),
+                Err(arboard::Error::ClipboardOccupied) if attempt + 1 < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                Err(error) if !reconnected => {
+                    // drop stale x11/wayland clipboard handle once in case the daemon restarted
+                    *connection = None;
+                    reconnected = true;
+                    if attempt + 1 >= 4 {
+                        return Err(error.to_string());
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
             }
-        };
-        action(connection).map_err(|error| error.to_string())
+        }
+        Err("clipboard operation exhausted retries".to_string())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -724,6 +804,33 @@ mod tests {
         let written = super::dib_from_rgba(2, 2, &rgba);
         assert_eq!(written.len(), 40 + 16);
         assert_eq!(super::dib_pixels(&written), Some((2, 2, rgba.to_vec())));
+        // bi_bitfields with swapped red/blue masks extracts rgb channels accurately
+        let mut rgba_bf = vec![0_u8; 40];
+        rgba_bf[0] = 40;
+        rgba_bf[4] = 1;
+        rgba_bf[8..12].copy_from_slice(&(-1_i32).to_le_bytes());
+        rgba_bf[14] = 32;
+        rgba_bf[16] = 3;
+        rgba_bf.extend_from_slice(&0x0000_00ff_u32.to_le_bytes()); // red in low byte
+        rgba_bf.extend_from_slice(&0x0000_ff00_u32.to_le_bytes()); // green in byte 1
+        rgba_bf.extend_from_slice(&0x00ff_0000_u32.to_le_bytes()); // blue in byte 2
+        rgba_bf.extend([42, 84, 126, 200]);
+        assert_eq!(
+            super::dib_pixels(&rgba_bf),
+            Some((1, 1, vec![42, 84, 126, 200]))
+        );
+        // zero dimensions or short buffers return empty instead of panicking
+        assert!(super::dib_from_rgba(0, 4, &[]).is_empty());
+        assert!(super::dib_from_rgba(2, 2, &[0; 4]).is_empty());
+        // bounded utf-16 decoding stops at first nul and safely handles unterminated buffers
+        assert_eq!(
+            super::decode_utf16_bounded(&[b'h' as u16, b'i' as u16, 0, b'x' as u16]),
+            "hi"
+        );
+        assert_eq!(
+            super::decode_utf16_bounded(&[b'o' as u16, b'k' as u16]),
+            "ok"
+        );
     }
 
     #[test]

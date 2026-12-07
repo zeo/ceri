@@ -47,9 +47,66 @@ impl GpuAdapterOptions {
 pub struct GpuLinuxSurfaceCaps {
     pub egl: bool,
     pub opengl: bool,
+    pub vulkan: bool,
+    pub wayland_egl: bool,
     pub gbm_dmabuf: bool,
+    pub dmabuf_import: bool,
+    pub dmabuf_export: bool,
+    pub egl_platform_wayland: bool,
+    pub egl_platform_x11: bool,
+    pub egl_platform_gbm: bool,
     pub vaapi: bool,
     pub render_nodes: Vec<String>,
+}
+
+impl GpuLinuxSurfaceCaps {
+    pub fn supports_wayland_dmabuf_zero_copy(&self) -> bool {
+        self.gbm_dmabuf
+            && self.egl
+            && self.dmabuf_import
+            && self.dmabuf_export
+            && self.egl_platform_gbm
+    }
+
+    pub fn supports_wayland_egl(&self) -> bool {
+        self.egl && (self.wayland_egl || self.egl_platform_wayland)
+    }
+
+    pub fn supports_x11_egl(&self) -> bool {
+        self.egl && (self.opengl || self.egl_platform_x11)
+    }
+
+    pub fn supports_vulkan_present(&self) -> bool {
+        self.vulkan && !self.render_nodes.is_empty()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LinuxEglExtensions {
+    dmabuf_import: bool,
+    dmabuf_export: bool,
+    platform_wayland: bool,
+    platform_x11: bool,
+    platform_gbm: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_egl_extensions(extensions: &str) -> LinuxEglExtensions {
+    let mut parsed = LinuxEglExtensions::default();
+    for token in extensions.split_ascii_whitespace() {
+        match token {
+            "EGL_EXT_image_dma_buf_import" => parsed.dmabuf_import = true,
+            "EGL_MESA_image_dma_buf_export" => parsed.dmabuf_export = true,
+            "EGL_KHR_platform_wayland" | "EGL_EXT_platform_wayland" => {
+                parsed.platform_wayland = true
+            }
+            "EGL_KHR_platform_x11" | "EGL_EXT_platform_x11" => parsed.platform_x11 = true,
+            "EGL_MESA_platform_gbm" | "EGL_KHR_platform_gbm" => parsed.platform_gbm = true,
+            _ => {}
+        }
+    }
+    parsed
 }
 
 #[cfg(all(target_os = "windows", feature = "windowed"))]
@@ -8670,21 +8727,52 @@ impl HostGpu {
     pub fn probe_linux_surface_caps() -> GpuLinuxSurfaceCaps {
         #[cfg(target_os = "linux")]
         {
-            use std::ffi::{c_char, c_int, c_void};
+            use std::ffi::{CStr, c_char, c_int, c_void};
             const RTLD_NOW: c_int = 2;
+            const EGL_EXTENSIONS: c_int = 0x3055;
+            type EglQueryStringFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
             unsafe extern "C" {
                 fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
             }
-            let has_lib = |name: &std::ffi::CStr| {
+            let open_lib = |name: &CStr| -> *mut c_void {
                 // safety: dlopen probes optional shared graphics libraries without unloading them
-                unsafe { !dlopen(name.as_ptr(), RTLD_NOW).is_null() }
+                unsafe { dlopen(name.as_ptr(), RTLD_NOW) }
+            };
+            let egl_handle = open_lib(c"libEGL.so.1");
+            let egl = !egl_handle.is_null();
+            let egl_exts = if egl {
+                // safety: egl query string with null display is headless-safe per egl 1.5
+                unsafe {
+                    let sym = dlsym(egl_handle, c"eglQueryString".as_ptr());
+                    if sym.is_null() {
+                        LinuxEglExtensions::default()
+                    } else {
+                        let query: EglQueryStringFn = std::mem::transmute(sym);
+                        let raw = query(std::ptr::null_mut(), EGL_EXTENSIONS);
+                        if raw.is_null() {
+                            LinuxEglExtensions::default()
+                        } else {
+                            parse_egl_extensions(&CStr::from_ptr(raw).to_string_lossy())
+                        }
+                    }
+                }
+            } else {
+                LinuxEglExtensions::default()
             };
             let render_nodes = enumerate_linux_render_nodes_in(std::path::Path::new("/dev/dri"));
             GpuLinuxSurfaceCaps {
-                egl: has_lib(c"libEGL.so.1"),
-                opengl: has_lib(c"libGL.so.1"),
-                gbm_dmabuf: has_lib(c"libgbm.so.1") && !render_nodes.is_empty(),
-                vaapi: has_lib(c"libva.so.2") && has_lib(c"libva-drm.so.2"),
+                egl,
+                opengl: !open_lib(c"libGL.so.1").is_null(),
+                vulkan: !open_lib(c"libvulkan.so.1").is_null(),
+                wayland_egl: !open_lib(c"libwayland-egl.so.1").is_null(),
+                gbm_dmabuf: !open_lib(c"libgbm.so.1").is_null() && !render_nodes.is_empty(),
+                dmabuf_import: egl_exts.dmabuf_import,
+                dmabuf_export: egl_exts.dmabuf_export,
+                egl_platform_wayland: egl_exts.platform_wayland,
+                egl_platform_x11: egl_exts.platform_x11,
+                egl_platform_gbm: egl_exts.platform_gbm,
+                vaapi: !open_lib(c"libva.so.2").is_null() && !open_lib(c"libva-drm.so.2").is_null(),
                 render_nodes,
             }
         }
@@ -11334,10 +11422,41 @@ mod tests {
         {
             if caps.render_nodes.is_empty() {
                 assert!(!caps.gbm_dmabuf);
+                assert!(!caps.supports_vulkan_present());
             }
             for node in &caps.render_nodes {
                 assert!(node.contains("renderD"), "unexpected node {node}");
             }
         }
+
+        // exact egl client extension token parsing avoids substring false positives
+        let spoofed = parse_egl_extensions(
+            "EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_platform_wayland_extra",
+        );
+        assert_eq!(spoofed, LinuxEglExtensions::default());
+        let full = parse_egl_extensions(
+            "EGL_EXT_client_extensions EGL_EXT_image_dma_buf_import EGL_MESA_image_dma_buf_export EGL_KHR_platform_wayland EGL_EXT_platform_x11 EGL_MESA_platform_gbm",
+        );
+        assert!(full.dmabuf_import && full.dmabuf_export);
+        assert!(full.platform_wayland && full.platform_x11 && full.platform_gbm);
+
+        let full_caps = GpuLinuxSurfaceCaps {
+            egl: true,
+            opengl: false,
+            vulkan: true,
+            wayland_egl: false,
+            gbm_dmabuf: true,
+            dmabuf_import: full.dmabuf_import,
+            dmabuf_export: full.dmabuf_export,
+            egl_platform_wayland: full.platform_wayland,
+            egl_platform_x11: full.platform_x11,
+            egl_platform_gbm: full.platform_gbm,
+            vaapi: false,
+            render_nodes: vec!["/dev/dri/renderD128".to_string()],
+        };
+        assert!(full_caps.supports_wayland_dmabuf_zero_copy());
+        assert!(full_caps.supports_wayland_egl());
+        assert!(full_caps.supports_x11_egl());
+        assert!(full_caps.supports_vulkan_present());
     }
 }

@@ -1322,6 +1322,15 @@ impl WireA11yNode {
             .iter()
             .any(|child| child.contains_text(needle))
     }
+
+    pub fn find_by_role_and_name(&self, role: &str, name: &str) -> Option<&WireA11yNode> {
+        if self.role == role && self.name == name {
+            return Some(self);
+        }
+        self.children
+            .iter()
+            .find_map(|child| child.find_by_role_and_name(role, name))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3502,30 +3511,136 @@ impl SandboxedRenderer {
     }
 
     pub fn accessibility_tree(&mut self) -> Result<Option<WireA11yNode>, String> {
+        self.accessibility_tree_inner(None).map(|(_, tree)| tree)
+    }
+
+    pub fn accessibility_tree_at_epoch(
+        &mut self,
+        expected_epoch: u64,
+    ) -> Result<(u64, Option<WireA11yNode>), String> {
+        self.accessibility_tree_inner(Some(expected_epoch))
+    }
+
+    fn accessibility_tree_inner(
+        &mut self,
+        expected_epoch: Option<u64>,
+    ) -> Result<(u64, Option<WireA11yNode>), String> {
+        if let Some(expected) = expected_epoch
+            && self.epoch != expected
+        {
+            return Err(format!(
+                "stale renderer epoch {expected}, current epoch is {}",
+                self.epoch
+            ));
+        }
         if let Some(recovery) = &self.recovery {
-            return Ok(recovery.accessibility_tree.clone());
+            return Ok((self.epoch, recovery.accessibility_tree.clone()));
         }
         loop {
+            let epoch = self.epoch;
             let request_id = self.next_id();
             match self.send_and_recv_json(&HostMessage::AccessibilityTree { request_id }) {
                 Ok(WorkerMessage::AccessibilityTree {
                     request_id: reply_id,
                     tree,
-                }) if reply_id == request_id => return Ok(tree),
+                }) if reply_id == request_id => return Ok((epoch, tree)),
                 Ok(other) => {
-                    if !self.handle_crash(format!("unexpected a11y reply: {other:?}")) {
-                        return Ok(self
-                            .recovery
-                            .as_ref()
-                            .and_then(|r| r.accessibility_tree.clone()));
+                    let recovered = self.handle_crash(format!("unexpected a11y reply: {other:?}"));
+                    if expected_epoch.is_some() {
+                        return Err(format!(
+                            "renderer epoch {epoch} fenced after a11y protocol failure"
+                        ));
+                    }
+                    if !recovered {
+                        return Ok((
+                            self.epoch,
+                            self.recovery
+                                .as_ref()
+                                .and_then(|r| r.accessibility_tree.clone()),
+                        ));
                     }
                 }
                 Err(error) => {
-                    if !self.handle_crash(error.to_string()) {
-                        return Ok(self
-                            .recovery
-                            .as_ref()
-                            .and_then(|r| r.accessibility_tree.clone()));
+                    let recovered = self.handle_crash(error.to_string());
+                    if expected_epoch.is_some() {
+                        return Err(format!(
+                            "renderer epoch {epoch} fenced after a11y disconnect: {error}"
+                        ));
+                    }
+                    if !recovered {
+                        return Ok((
+                            self.epoch,
+                            self.recovery
+                                .as_ref()
+                                .and_then(|r| r.accessibility_tree.clone()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn perform_accessibility_action(&mut self, action: WireA11yAction) -> Result<bool, String> {
+        self.perform_accessibility_action_inner(action, None)
+            .map(|(_, handled)| handled)
+    }
+
+    pub fn perform_accessibility_action_at_epoch(
+        &mut self,
+        expected_epoch: u64,
+        action: WireA11yAction,
+    ) -> Result<(u64, bool), String> {
+        self.perform_accessibility_action_inner(action, Some(expected_epoch))
+    }
+
+    fn perform_accessibility_action_inner(
+        &mut self,
+        action: WireA11yAction,
+        expected_epoch: Option<u64>,
+    ) -> Result<(u64, bool), String> {
+        if let Some(expected) = expected_epoch
+            && self.epoch != expected
+        {
+            return Err(format!(
+                "stale renderer epoch {expected}, current epoch is {}",
+                self.epoch
+            ));
+        }
+        if self.recovery.is_some() {
+            return Err("renderer is in recovery mode".to_string());
+        }
+        loop {
+            let epoch = self.epoch;
+            let request_id = self.next_id();
+            match self.send_and_recv_json(&HostMessage::AccessibilityAction {
+                request_id,
+                action: action.clone(),
+            }) {
+                Ok(WorkerMessage::AccessibilityActionAck {
+                    request_id: reply_id,
+                    handled,
+                    error,
+                }) if reply_id == request_id => {
+                    if let Some(detail) = error {
+                        return Err(detail);
+                    }
+                    return Ok((epoch, handled));
+                }
+                Ok(other) => {
+                    let recovered =
+                        self.handle_crash(format!("unexpected a11y action reply: {other:?}"));
+                    if expected_epoch.is_some() || !recovered {
+                        return Err(format!(
+                            "renderer epoch {epoch} fenced after a11y action protocol failure"
+                        ));
+                    }
+                }
+                Err(error) => {
+                    let recovered = self.handle_crash(error.to_string());
+                    if expected_epoch.is_some() || !recovered {
+                        return Err(format!(
+                            "renderer epoch {epoch} fenced after a11y action disconnect: {error}"
+                        ));
                     }
                 }
             }
@@ -4889,6 +5004,51 @@ impl SandboxedRendererPool {
             .get_mut(label)
             .ok_or_else(|| format!("unknown window '{label}'"))?;
         window.print_pdf_at_epoch(expected_epoch, options)
+    }
+
+    pub fn accessibility_tree(&mut self, label: &str) -> Result<Option<WireA11yNode>, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.accessibility_tree()
+    }
+
+    pub fn accessibility_tree_at_epoch(
+        &mut self,
+        label: &str,
+        expected_epoch: u64,
+    ) -> Result<(u64, Option<WireA11yNode>), String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.accessibility_tree_at_epoch(expected_epoch)
+    }
+
+    pub fn perform_accessibility_action(
+        &mut self,
+        label: &str,
+        action: WireA11yAction,
+    ) -> Result<bool, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.perform_accessibility_action(action)
+    }
+
+    pub fn perform_accessibility_action_at_epoch(
+        &mut self,
+        label: &str,
+        expected_epoch: u64,
+        action: WireA11yAction,
+    ) -> Result<(u64, bool), String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.perform_accessibility_action_at_epoch(expected_epoch, action)
     }
 
     pub fn check_all_alive(&mut self) -> Vec<(String, CrashReport)> {
@@ -7082,5 +7242,265 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         assert!(renderer.is_in_recovery());
         assert_eq!(renderer.crashes().len(), 1);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn make_pool_gpu_request(multiplier: u32, bias: u32, inputs: [u32; 4]) -> GpuComputeIpcRequest {
+        let wgsl = format!(
+            "@group(0) @binding(0) var<storage, read> src: array<u32>;\n\
+             @group(0) @binding(1) var<storage, read_write> dst: array<u32>;\n\
+             @group(0) @binding(2) var<uniform> cfg: vec4<u32>;\n\
+             @compute @workgroup_size(4)\n\
+             fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{\n\
+                 let i = gid.x;\n\
+                 dst[i] = src[i] * cfg.x + {bias}u;\n\
+             }}"
+        );
+        let mut input = Vec::with_capacity(16);
+        for v in inputs {
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut uniform = Vec::with_capacity(16);
+        for v in [multiplier, 0, 0, 0] {
+            uniform.extend_from_slice(&v.to_le_bytes());
+        }
+        GpuComputeIpcRequest {
+            wgsl,
+            entry_point: "main".into(),
+            workgroups: [1, 1, 1],
+            input,
+            uniform: Some(uniform),
+            output_bytes: 16,
+            prefer_software: true,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn decode_u32_words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_a11y_actions_isolated(pool: &mut SandboxedRendererPool) {
+        let (ep_a, tree_a) = pool
+            .accessibility_tree_at_epoch("a11y", 1)
+            .expect("a11y tree");
+        assert_eq!(ep_a, 1);
+        let root_a = tree_a.expect("a11y root");
+        assert!(root_a.contains_text("A11Y-READY"));
+        assert!(!root_a.contains_text("GPU-WIN"));
+        assert!(!root_a.contains_text("VIDEO-WIN"));
+
+        let btn = root_a
+            .find_by_role_and_name("button", "Trigger Alert")
+            .expect("a11y button");
+        let input = root_a
+            .find_by_role_and_name("textbox", "Status Note")
+            .expect("a11y textbox");
+
+        let (ep_act, handled) = pool
+            .perform_accessibility_action_at_epoch("a11y", 1, WireA11yAction::Invoke(btn.raw_id))
+            .expect("invoke a11y button");
+        assert_eq!(ep_act, 1);
+        assert!(handled);
+
+        let (_, set_ok) = pool
+            .perform_accessibility_action_at_epoch(
+                "a11y",
+                1,
+                WireA11yAction::SetValue(input.raw_id, "isolated-note".to_string()),
+            )
+            .expect("set textbox value");
+        assert!(set_ok);
+
+        let (_, updated) = pool
+            .accessibility_tree_at_epoch("a11y", 1)
+            .expect("updated a11y tree");
+        let updated = updated.expect("updated root");
+        assert!(updated.contains_text("ALERT-FIRED-1"));
+        assert!(updated.contains_text("NOTE:isolated-note"));
+
+        // sibling windows must not see a11y mutations
+        let (_, video_tree) = pool
+            .accessibility_tree_at_epoch("video", 1)
+            .expect("video a11y tree");
+        let video_root = video_tree.expect("video root");
+        assert!(video_root.contains_text("VIDEO-WIN"));
+        assert!(!video_root.contains_text("ALERT-FIRED-1"));
+        assert!(!video_root.contains_text("NOTE:isolated-note"));
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_video_and_gpu_interleaved(pool: &mut SandboxedRendererPool) {
+        let req_gpu = make_pool_gpu_request(3, 5, [2, 4, 6, 8]);
+        let req_video = make_pool_gpu_request(10, 1, [1, 2, 3, 4]);
+        let req_a11y = make_pool_gpu_request(2, 9, [5, 6, 7, 8]);
+
+        for round in 0..3u32 {
+            let r_gpu = pool
+                .run_gpu_compute_at_epoch("gpu", 1, &req_gpu)
+                .expect("gpu compute");
+            let r_vid = pool
+                .run_gpu_compute_at_epoch("video", 1, &req_video)
+                .expect("video win gpu compute");
+            let r_a11y = pool
+                .run_gpu_compute_at_epoch("a11y", 1, &req_a11y)
+                .expect("a11y win gpu compute");
+            assert_eq!(decode_u32_words(&r_gpu.output), vec![11, 17, 23, 29]);
+            assert_eq!(decode_u32_words(&r_vid.output), vec![11, 21, 31, 41]);
+            assert_eq!(decode_u32_words(&r_a11y.output), vec![19, 21, 23, 25]);
+
+            let probe = VideoDecodeIpcRequest {
+                codec: if round % 2 == 0 {
+                    "avc1.42001E".into()
+                } else {
+                    "unknown.stress.codec".into()
+                },
+                coded_width: Some(64),
+                coded_height: Some(64),
+                description: None,
+                chunk_data: Vec::new(),
+                timestamp_us: i64::from(round) * 33_333,
+                duration_us: Some(33_333),
+                keyframe: true,
+            };
+            let reply = pool
+                .decode_video_chunk_at_epoch("video", 1, &probe)
+                .expect("video probe");
+            assert_eq!(reply.epoch, 1);
+            if round % 2 == 1 {
+                assert!(!reply.supported);
+            }
+        }
+    }
+
+    #[test]
+    fn sandboxed_pool_multi_window_video_webgpu_a11y_isolation_stress() {
+        let gpu_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>GPU-WIN</title><h1>GPU-WIN</h1>".to_vec(),
+        ));
+        let video_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>VIDEO-WIN</title><h1>VIDEO-WIN</h1>".to_vec(),
+        ));
+        let a11y_broker: Arc<dyn HostResourceBroker> = Arc::new(
+            MapBroker::new().insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<title>A11Y-WIN</title>
+            <p id="status" role="status" aria-live="polite">A11Y-READY</p>
+            <p id="mirror"></p>
+            <button id="go">Trigger Alert</button>
+            <input id="note" type="text" aria-label="Status Note" value="">
+            <script>
+                let count = 0;
+                document.getElementById("go").addEventListener("click", () => {
+                    count += 1;
+                    document.getElementById("status").textContent = "ALERT-FIRED-" + count;
+                });
+                document.getElementById("note").addEventListener("input", (e) => {
+                    document.getElementById("mirror").textContent = "NOTE:" + e.target.value;
+                });
+            </script>"#
+                    .to_vec(),
+            ),
+        );
+
+        let mut pool = SandboxedRendererPool::with_max_windows(3);
+        for (label, max_restarts, focused, broker) in [
+            ("gpu", 1u8, true, gpu_broker),
+            ("video", 1u8, false, video_broker),
+            ("a11y", 1u8, false, a11y_broker),
+        ] {
+            let mut cfg = test_worker_config(Size {
+                width: 240.0,
+                height: 160.0,
+            });
+            cfg.window_label = label.into();
+            cfg.max_restarts = max_restarts;
+            cfg.focused = focused;
+            pool.open_window(cfg, broker, RendererBridges::default())
+                .expect("open window");
+            assert!(
+                pool.window_mut(label)
+                    .unwrap()
+                    .navigate("https://app.ceri.invalid/")
+                    .expect("navigate")
+                    .ok
+            );
+        }
+
+        assert_pool_video_and_gpu_interleaved(&mut pool);
+        assert_pool_a11y_actions_isolated(&mut pool);
+
+        // crash gpu window mid-flight: fenced a11y and gpu calls fail cleanly, siblings stay at epoch 1
+        pool.window_mut("gpu")
+            .unwrap()
+            .terminate_child()
+            .expect("kill gpu worker");
+        let fenced_a11y = pool
+            .accessibility_tree_at_epoch("gpu", 1)
+            .expect_err("fenced a11y must detect crash");
+        assert!(fenced_a11y.contains("fenced"));
+        assert_eq!(pool.window_epoch("gpu"), Some(2));
+        assert_eq!(pool.window_epoch("video"), Some(1));
+        assert_eq!(pool.window_epoch("a11y"), Some(1));
+
+        // unfenced gpu compute recovers on epoch 2 while a11y and video keep original dom state
+        let recovered_gpu = pool
+            .run_gpu_compute("gpu", &make_pool_gpu_request(5, 2, [1, 2, 3, 4]))
+            .expect("gpu recovers on epoch 2");
+        assert_eq!(recovered_gpu.epoch, 2);
+        assert_eq!(decode_u32_words(&recovered_gpu.output), vec![7, 12, 17, 22]);
+
+        // exhausting max_restarts puts only gpu into engine-owned recovery page; siblings unaffected
+        pool.window_mut("gpu")
+            .unwrap()
+            .terminate_child()
+            .expect("kill gpu worker second time");
+        let recovery_tree = pool
+            .accessibility_tree("gpu")
+            .expect("recovery a11y tree")
+            .expect("recovery root");
+        assert!(pool.window("gpu").unwrap().is_in_recovery());
+        assert!(recovery_tree.contains_text("2 crash(es)"));
+
+        // sibling a11y window still holds its live dom mutations at epoch 1
+        let (ep_after, a11y_after) = pool
+            .accessibility_tree_at_epoch("a11y", 1)
+            .expect("sibling a11y intact");
+        assert_eq!(ep_after, 1);
+        let a11y_after = a11y_after.expect("sibling a11y root");
+        assert!(a11y_after.contains_text("ALERT-FIRED-1"));
+        assert!(a11y_after.contains_text("NOTE:isolated-note"));
+
+        // sibling video window still handles epoch-1 video probes cleanly
+        let video_after = pool
+            .decode_video_chunk_at_epoch(
+                "video",
+                1,
+                &VideoDecodeIpcRequest {
+                    codec: "avc1.42001E".into(),
+                    coded_width: Some(64),
+                    coded_height: Some(64),
+                    description: None,
+                    chunk_data: Vec::new(),
+                    timestamp_us: 0,
+                    duration_us: None,
+                    keyframe: true,
+                },
+            )
+            .expect("sibling video intact");
+        assert_eq!(video_after.epoch, 1);
+
+        pool.shutdown_all();
     }
 }

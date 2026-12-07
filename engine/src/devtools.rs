@@ -1154,6 +1154,233 @@ mod tests {
         assert!(!list.contains(&format!("/devtools/page/{id}\"")), "{list}");
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_accessibility_tree(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        assert!(call(socket, 1, "Accessibility.enable", json!({}))["result"].is_object());
+        let full = call(socket, 2, "Accessibility.getFullAXTree", json!({}));
+        let nodes = full["result"]["nodes"].as_array().expect("AX nodes array");
+        assert!(!nodes.is_empty());
+        assert_eq!(nodes[0]["role"]["value"], "RootWebArea");
+        assert_eq!(nodes[0]["name"]["value"], "CDP Fidelity");
+        assert!(nodes[0]["frameId"].is_string());
+
+        let shallow = call(
+            socket,
+            3,
+            "Accessibility.getFullAXTree",
+            json!({ "depth": 0 }),
+        );
+        assert_eq!(shallow["result"]["nodes"].as_array().unwrap().len(), 1);
+
+        let root_node = call(socket, 4, "Accessibility.getRootAXNode", json!({}));
+        let root_id = root_node["result"]["node"]["nodeId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(root_node["result"]["node"]["role"]["value"], "RootWebArea");
+
+        let children = call(
+            socket,
+            5,
+            "Accessibility.getChildAXNodes",
+            json!({ "id": root_id }),
+        );
+        assert!(!children["result"]["nodes"].as_array().unwrap().is_empty());
+
+        let button_query = call(
+            socket,
+            6,
+            "Accessibility.queryAXTree",
+            json!({ "role": "button", "accessibleName": "Launch" }),
+        );
+        let buttons = button_query["result"]["nodes"].as_array().unwrap();
+        assert_eq!(buttons.len(), 1, "{button_query}");
+        let button_ax_id = buttons[0]["nodeId"].as_str().unwrap().to_string();
+
+        let partial = call(
+            socket,
+            7,
+            "Accessibility.getPartialAXTree",
+            json!({ "nodeId": button_ax_id, "fetchRelatives": true }),
+        );
+        assert!(
+            partial["result"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["nodeId"] == button_ax_id)
+        );
+
+        let heading_query = call(
+            socket,
+            8,
+            "Accessibility.queryAXTree",
+            json!({ "role": "heading" }),
+        );
+        let headings = heading_query["result"]["nodes"].as_array().unwrap();
+        assert_eq!(headings.len(), 1);
+        assert!(
+            headings[0]["properties"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "level" && p["value"]["value"] == 1)
+        );
+
+        let bad_frame = call(
+            socket,
+            9,
+            "Accessibility.getFullAXTree",
+            json!({ "frameId": "missing-frame" }),
+        );
+        assert_eq!(bad_frame["error"]["code"], -32000);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_dom_and_runtime_await(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) -> (f64, f64) {
+        let doc = call(socket, 10, "DOM.getDocument", json!({ "depth": 1 }));
+        let doc_id = doc["result"]["root"]["nodeId"].as_u64().unwrap();
+        let found = call(
+            socket,
+            11,
+            "DOM.querySelector",
+            json!({ "nodeId": doc_id, "selector": "#go" }),
+        );
+        let go_node_id = found["result"]["nodeId"].as_u64().unwrap();
+        assert!(go_node_id > 0);
+        let box_model = call(
+            socket,
+            12,
+            "DOM.getBoxModel",
+            json!({ "nodeId": go_node_id }),
+        );
+        let model = &box_model["result"]["model"];
+        assert!(model["width"].as_i64().unwrap() >= 120, "{box_model}");
+        assert!(model["height"].as_i64().unwrap() >= 36, "{box_model}");
+        let border = model["border"].as_array().unwrap();
+        let click_x = (border[0].as_f64().unwrap() + border[2].as_f64().unwrap()) * 0.5;
+        let click_y = (border[1].as_f64().unwrap() + border[5].as_f64().unwrap()) * 0.5;
+
+        let immediate = call(
+            socket,
+            13,
+            "Runtime.evaluate",
+            json!({ "expression": "Promise.resolve(21 * 2)", "awaitPromise": true }),
+        );
+        assert_eq!(immediate["result"]["result"]["value"], 42.0);
+
+        let delayed = call(
+            socket,
+            14,
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise(r => setTimeout(() => r({ ok: true, n: 9 }), 20))",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        );
+        assert_eq!(
+            delayed["result"]["result"]["value"],
+            json!({ "ok": true, "n": 9 })
+        );
+
+        let rejected = call(
+            socket,
+            15,
+            "Runtime.evaluate",
+            json!({ "expression": "Promise.reject(new Error('fail-async'))", "awaitPromise": true }),
+        );
+        assert!(rejected["result"]["exceptionDetails"].is_object());
+        (click_x, click_y)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_input_fidelity(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+        click_x: f64,
+        click_y: f64,
+    ) {
+        // click count 0 on release suppresses synthetic click while buttons and modifiers propagate
+        call(
+            socket,
+            16,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": click_x, "y": click_y, "buttons": 1, "modifiers": 1 }),
+        );
+        call(
+            socket,
+            17,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 2, "modifiers": 8 }),
+        );
+        call(
+            socket,
+            18,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 2, "modifiers": 8 }),
+        );
+        call(
+            socket,
+            19,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1 }),
+        );
+        call(
+            socket,
+            20,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 0 }),
+        );
+
+        // virtual key fallback resolves enter and ctrl+a must not insert stray text
+        call(
+            socket,
+            21,
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('field').focus()" }),
+        );
+        call(
+            socket,
+            22,
+            "Input.dispatchKeyEvent",
+            json!({ "type": "keyDown", "windowsVirtualKeyCode": 13 }),
+        );
+        call(
+            socket,
+            23,
+            "Input.dispatchKeyEvent",
+            json!({ "type": "keyDown", "key": "a", "code": "KeyA", "text": "a", "modifiers": 2 }),
+        );
+
+        let inspect = call(
+            socket,
+            24,
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ log: document.getElementById('log').textContent, val: document.getElementById('field').value })",
+                "returnByValue": true,
+            }),
+        );
+        let value = &inspect["result"]["result"]["value"];
+        let log_text = value["log"].as_str().unwrap();
+        assert!(log_text.contains("move:1:1;"), "{log_text}");
+        assert!(log_text.contains("click:2:1;dbl:2;"), "{log_text}");
+        assert!(
+            !log_text.contains("click:1:"),
+            "clickCount:0 must suppress click: {log_text}"
+        );
+        assert!(log_text.contains("key:Enter:Enter:0;"), "{log_text}");
+        assert!(log_text.contains("key:a:KeyA:1;"), "{log_text}");
+        assert_eq!(value["val"], "abc", "ctrl+a must not insert 'a'");
+    }
+
     #[test]
     fn accessibility_dom_runtime_await_and_input_fidelity_over_cdp() {
         let _guard = lock(&TEST_LOCK);
@@ -1208,211 +1435,9 @@ mod tests {
             recv_reply(socket, id, None)
         };
 
-        assert!(call(&mut socket, 1, "Accessibility.enable", json!({}))["result"].is_object());
-        let full = call(&mut socket, 2, "Accessibility.getFullAXTree", json!({}));
-        let nodes = full["result"]["nodes"].as_array().expect("AX nodes array");
-        assert!(!nodes.is_empty());
-        assert_eq!(nodes[0]["role"]["value"], "RootWebArea");
-        assert_eq!(nodes[0]["name"]["value"], "CDP Fidelity");
-        assert!(nodes[0]["frameId"].is_string());
-
-        let shallow = call(
-            &mut socket,
-            3,
-            "Accessibility.getFullAXTree",
-            json!({ "depth": 0 }),
-        );
-        assert_eq!(shallow["result"]["nodes"].as_array().unwrap().len(), 1);
-
-        let root_node = call(&mut socket, 4, "Accessibility.getRootAXNode", json!({}));
-        let root_id = root_node["result"]["node"]["nodeId"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(root_node["result"]["node"]["role"]["value"], "RootWebArea");
-
-        let children = call(
-            &mut socket,
-            5,
-            "Accessibility.getChildAXNodes",
-            json!({ "id": root_id }),
-        );
-        assert!(!children["result"]["nodes"].as_array().unwrap().is_empty());
-
-        let button_query = call(
-            &mut socket,
-            6,
-            "Accessibility.queryAXTree",
-            json!({ "role": "button", "accessibleName": "Launch" }),
-        );
-        let buttons = button_query["result"]["nodes"].as_array().unwrap();
-        assert_eq!(buttons.len(), 1, "{button_query}");
-        let button_ax_id = buttons[0]["nodeId"].as_str().unwrap().to_string();
-
-        let partial = call(
-            &mut socket,
-            7,
-            "Accessibility.getPartialAXTree",
-            json!({ "nodeId": button_ax_id, "fetchRelatives": true }),
-        );
-        assert!(
-            partial["result"]["nodes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|n| n["nodeId"] == button_ax_id)
-        );
-
-        let heading_query = call(
-            &mut socket,
-            8,
-            "Accessibility.queryAXTree",
-            json!({ "role": "heading" }),
-        );
-        let headings = heading_query["result"]["nodes"].as_array().unwrap();
-        assert_eq!(headings.len(), 1);
-        assert!(
-            headings[0]["properties"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["name"] == "level" && p["value"]["value"] == 1)
-        );
-
-        let bad_frame = call(
-            &mut socket,
-            9,
-            "Accessibility.getFullAXTree",
-            json!({ "frameId": "missing-frame" }),
-        );
-        assert_eq!(bad_frame["error"]["code"], -32000);
-
-        let doc = call(&mut socket, 10, "DOM.getDocument", json!({ "depth": 1 }));
-        let doc_id = doc["result"]["root"]["nodeId"].as_u64().unwrap();
-        let found = call(
-            &mut socket,
-            11,
-            "DOM.querySelector",
-            json!({ "nodeId": doc_id, "selector": "#go" }),
-        );
-        let go_node_id = found["result"]["nodeId"].as_u64().unwrap();
-        assert!(go_node_id > 0);
-        let box_model = call(
-            &mut socket,
-            12,
-            "DOM.getBoxModel",
-            json!({ "nodeId": go_node_id }),
-        );
-        let model = &box_model["result"]["model"];
-        assert!(model["width"].as_i64().unwrap() >= 120, "{box_model}");
-        assert!(model["height"].as_i64().unwrap() >= 36, "{box_model}");
-        let border = model["border"].as_array().unwrap();
-        let click_x = (border[0].as_f64().unwrap() + border[2].as_f64().unwrap()) * 0.5;
-        let click_y = (border[1].as_f64().unwrap() + border[5].as_f64().unwrap()) * 0.5;
-
-        let immediate = call(
-            &mut socket,
-            13,
-            "Runtime.evaluate",
-            json!({ "expression": "Promise.resolve(21 * 2)", "awaitPromise": true }),
-        );
-        assert_eq!(immediate["result"]["result"]["value"], 42.0);
-
-        let delayed = call(
-            &mut socket,
-            14,
-            "Runtime.evaluate",
-            json!({
-                "expression": "new Promise(r => setTimeout(() => r({ ok: true, n: 9 }), 20))",
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-        );
-        assert_eq!(
-            delayed["result"]["result"]["value"],
-            json!({ "ok": true, "n": 9 })
-        );
-
-        let rejected = call(
-            &mut socket,
-            15,
-            "Runtime.evaluate",
-            json!({ "expression": "Promise.reject(new Error('fail-async'))", "awaitPromise": true }),
-        );
-        assert!(rejected["result"]["exceptionDetails"].is_object());
-
-        // click count 0 on release suppresses synthetic click while buttons and modifiers propagate
-        call(
-            &mut socket,
-            16,
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseMoved", "x": click_x, "y": click_y, "buttons": 1, "modifiers": 1 }),
-        );
-        call(
-            &mut socket,
-            17,
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 2, "modifiers": 8 }),
-        );
-        call(
-            &mut socket,
-            18,
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 2, "modifiers": 8 }),
-        );
-        call(
-            &mut socket,
-            19,
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1 }),
-        );
-        call(
-            &mut socket,
-            20,
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 0 }),
-        );
-
-        // virtual key fallback resolves enter and ctrl+a must not insert stray text
-        call(
-            &mut socket,
-            21,
-            "Runtime.evaluate",
-            json!({ "expression": "document.getElementById('field').focus()" }),
-        );
-        call(
-            &mut socket,
-            22,
-            "Input.dispatchKeyEvent",
-            json!({ "type": "keyDown", "windowsVirtualKeyCode": 13 }),
-        );
-        call(
-            &mut socket,
-            23,
-            "Input.dispatchKeyEvent",
-            json!({ "type": "keyDown", "key": "a", "code": "KeyA", "text": "a", "modifiers": 2 }),
-        );
-
-        let inspect = call(
-            &mut socket,
-            24,
-            "Runtime.evaluate",
-            json!({
-                "expression": "({ log: document.getElementById('log').textContent, val: document.getElementById('field').value })",
-                "returnByValue": true,
-            }),
-        );
-        let value = &inspect["result"]["result"]["value"];
-        let log_text = value["log"].as_str().unwrap();
-        assert!(log_text.contains("move:1:1;"), "{log_text}");
-        assert!(log_text.contains("click:2:1;dbl:2;"), "{log_text}");
-        assert!(
-            !log_text.contains("click:1:"),
-            "clickCount:0 must suppress click: {log_text}"
-        );
-        assert!(log_text.contains("key:Enter:Enter:0;"), "{log_text}");
-        assert!(log_text.contains("key:a:KeyA:1;"), "{log_text}");
-        assert_eq!(value["val"], "abc", "ctrl+a must not insert 'a'");
+        assert_cdp_accessibility_tree(&mut socket, &call);
+        let (click_x, click_y) = assert_cdp_dom_and_runtime_await(&mut socket, &call);
+        assert_cdp_input_fidelity(&mut socket, &call, click_x, click_y);
 
         let _ = socket.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
         worker.shutdown();
@@ -1843,6 +1868,208 @@ mod tests {
         assert_eq!(bad_scale["error"]["code"], -32602);
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_device_metrics_override(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        // verify Emulation.setDeviceMetricsOverride and clearDeviceMetricsOverride
+        let set_emul = call(
+            socket,
+            5,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": 320,
+                "height": 480,
+                "deviceScaleFactor": 2.0,
+                "mobile": true,
+            }),
+        );
+        assert!(set_emul["result"].is_object(), "{set_emul}");
+
+        let emul_state = call(
+            socket,
+            6,
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, mq: window.matchMedia('(max-width: 390px)').matches, sw: window.screen.width })",
+                "returnByValue": true,
+            }),
+        );
+        let ev = &emul_state["result"]["result"]["value"];
+        assert_eq!(ev["w"], 320.0);
+        assert_eq!(ev["h"], 480.0);
+        assert_eq!(ev["dpr"], 2.0);
+        assert_eq!(ev["mq"], true);
+        assert_eq!(ev["sw"], 320.0);
+
+        let metrics = call(socket, 7, "Page.getLayoutMetrics", json!({}));
+        assert_eq!(metrics["result"]["cssLayoutViewport"]["clientWidth"], 320.0);
+        assert_eq!(
+            metrics["result"]["cssLayoutViewport"]["clientHeight"],
+            480.0
+        );
+        assert_eq!(metrics["result"]["layoutViewport"]["clientWidth"], 640.0);
+        assert_eq!(metrics["result"]["layoutViewport"]["clientHeight"], 960.0);
+
+        let emul_shot = call(
+            socket,
+            8,
+            "Page.captureScreenshot",
+            json!({ "format": "png" }),
+        );
+        let emul_png =
+            crate::image::decode_base64(emul_shot["result"]["data"].as_str().unwrap()).unwrap();
+        let (shot_w, shot_h, _) = crate::image::decode_rgba(&emul_png).unwrap();
+        assert_eq!((shot_w, shot_h), (640, 960));
+
+        // keep Emulation.setEmulatedMedia routing to inspector.rs untouched
+        let media_emul = call(
+            socket,
+            9,
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-color-scheme", "value": "dark" }] }),
+        );
+        assert!(media_emul["result"].is_object(), "{media_emul}");
+
+        let cleared = call(
+            socket,
+            10,
+            "Emulation.clearDeviceMetricsOverride",
+            json!({}),
+        );
+        assert!(cleared["result"].is_object(), "{cleared}");
+        let restored = call(
+            socket,
+            11,
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, mq: window.matchMedia('(max-width: 390px)').matches })",
+                "returnByValue": true,
+            }),
+        );
+        let rv = &restored["result"]["result"]["value"];
+        assert_eq!(rv["w"], 400.0);
+        assert_eq!(rv["h"], 300.0);
+        assert_eq!(rv["dpr"], 1.0);
+        assert_eq!(rv["mq"], false);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_touch_dispatch(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        // verify Input.dispatchTouchEvent for tap, multi-touch, cancel, and preventDefault
+        assert!(
+            call(
+                socket,
+                12,
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": true }),
+            )["result"]
+                .is_object()
+        );
+        // tap on #pad (y = 24..104, x = 0..160)
+        call(
+            socket,
+            13,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [{ "x": 40, "y": 50, "id": 1, "radiusX": 4, "force": 0.5 }],
+                "modifiers": 8,
+            }),
+        );
+        call(
+            socket,
+            14,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchMove",
+                "touchPoints": [{ "x": 42, "y": 52, "id": 1, "radiusX": 4, "force": 0.5 }],
+            }),
+        );
+        call(
+            socket,
+            15,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchEnd", "touchPoints": [] }),
+        );
+        // 2-finger start then lift 1 finger (passing remaining touch) then touchCancel
+        call(
+            socket,
+            16,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [
+                    { "x": 30, "y": 50, "id": 10 },
+                    { "x": 70, "y": 60, "id": 11 },
+                ],
+            }),
+        );
+        call(
+            socket,
+            17,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchEnd",
+                "touchPoints": [{ "x": 30, "y": 50, "id": 10 }],
+            }),
+        );
+        call(
+            socket,
+            18,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchCancel", "touchPoints": [] }),
+        );
+        // tap on #cancel-pad (y = 104..144) calls preventDefault() -> suppresses synthetic click
+        call(
+            socket,
+            19,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [{ "x": 40, "y": 120, "id": 20 }],
+            }),
+        );
+        call(
+            socket,
+            20,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchEnd", "touchPoints": [] }),
+        );
+        // touchStart with empty touchPoints returns -32602
+        let bad_touch = call(
+            socket,
+            21,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchStart", "touchPoints": [] }),
+        );
+        assert_eq!(bad_touch["error"]["code"], -32602);
+
+        let touch_log = call(
+            socket,
+            22,
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('log').textContent", "returnByValue": true }),
+        );
+        let text = touch_log["result"]["result"]["value"].as_str().unwrap();
+        assert!(text.contains("ts:1:1:1:40,50:4:0.5:1;"), "{text}");
+        assert!(text.contains("tm:1:42,52;"), "{text}");
+        assert!(text.contains("te:0:1:1;"), "{text}");
+        assert!(text.contains("click:pad;"), "{text}");
+        assert!(text.contains("ts:2:2:2:30,50:"), "{text}");
+        assert!(text.contains("te:1:1:1;"), "{text}");
+        assert!(text.contains("tc:0:1:0;"), "{text}");
+        assert!(text.contains("ts:prevent;"), "{text}");
+        assert!(
+            !text.contains("click:prevent;"),
+            "preventDefault on touchstart must suppress synthetic click: {text}"
+        );
+    }
+
     #[test]
     fn print_to_pdf_touch_dispatch_and_device_metrics_override_over_cdp() {
         let _guard = lock(&TEST_LOCK);
@@ -1919,196 +2146,8 @@ mod tests {
         };
 
         assert_cdp_print_to_pdf(&mut socket, &call);
-
-        // verify Emulation.setDeviceMetricsOverride and clearDeviceMetricsOverride
-        let set_emul = call(
-            &mut socket,
-            5,
-            "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": 320,
-                "height": 480,
-                "deviceScaleFactor": 2.0,
-                "mobile": true,
-            }),
-        );
-        assert!(set_emul["result"].is_object(), "{set_emul}");
-
-        let emul_state = call(
-            &mut socket,
-            6,
-            "Runtime.evaluate",
-            json!({
-                "expression": "({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, mq: window.matchMedia('(max-width: 390px)').matches, sw: window.screen.width })",
-                "returnByValue": true,
-            }),
-        );
-        let ev = &emul_state["result"]["result"]["value"];
-        assert_eq!(ev["w"], 320.0);
-        assert_eq!(ev["h"], 480.0);
-        assert_eq!(ev["dpr"], 2.0);
-        assert_eq!(ev["mq"], true);
-        assert_eq!(ev["sw"], 320.0);
-
-        let metrics = call(&mut socket, 7, "Page.getLayoutMetrics", json!({}));
-        assert_eq!(metrics["result"]["cssLayoutViewport"]["clientWidth"], 320.0);
-        assert_eq!(
-            metrics["result"]["cssLayoutViewport"]["clientHeight"],
-            480.0
-        );
-        assert_eq!(metrics["result"]["layoutViewport"]["clientWidth"], 640.0);
-        assert_eq!(metrics["result"]["layoutViewport"]["clientHeight"], 960.0);
-
-        let emul_shot = call(
-            &mut socket,
-            8,
-            "Page.captureScreenshot",
-            json!({ "format": "png" }),
-        );
-        let emul_png =
-            crate::image::decode_base64(emul_shot["result"]["data"].as_str().unwrap()).unwrap();
-        let (shot_w, shot_h, _) = crate::image::decode_rgba(&emul_png).unwrap();
-        assert_eq!((shot_w, shot_h), (640, 960));
-
-        // keep Emulation.setEmulatedMedia routing to inspector.rs untouched
-        let media_emul = call(
-            &mut socket,
-            9,
-            "Emulation.setEmulatedMedia",
-            json!({ "features": [{ "name": "prefers-color-scheme", "value": "dark" }] }),
-        );
-        assert!(media_emul["result"].is_object(), "{media_emul}");
-
-        let cleared = call(
-            &mut socket,
-            10,
-            "Emulation.clearDeviceMetricsOverride",
-            json!({}),
-        );
-        assert!(cleared["result"].is_object(), "{cleared}");
-        let restored = call(
-            &mut socket,
-            11,
-            "Runtime.evaluate",
-            json!({
-                "expression": "({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, mq: window.matchMedia('(max-width: 390px)').matches })",
-                "returnByValue": true,
-            }),
-        );
-        let rv = &restored["result"]["result"]["value"];
-        assert_eq!(rv["w"], 400.0);
-        assert_eq!(rv["h"], 300.0);
-        assert_eq!(rv["dpr"], 1.0);
-        assert_eq!(rv["mq"], false);
-
-        // verify Input.dispatchTouchEvent for tap, multi-touch, cancel, and preventDefault
-        assert!(
-            call(
-                &mut socket,
-                12,
-                "Emulation.setTouchEmulationEnabled",
-                json!({ "enabled": true }),
-            )["result"]
-                .is_object()
-        );
-        // tap on #pad (y = 24..104, x = 0..160)
-        call(
-            &mut socket,
-            13,
-            "Input.dispatchTouchEvent",
-            json!({
-                "type": "touchStart",
-                "touchPoints": [{ "x": 40, "y": 50, "id": 1, "radiusX": 4, "force": 0.5 }],
-                "modifiers": 8,
-            }),
-        );
-        call(
-            &mut socket,
-            14,
-            "Input.dispatchTouchEvent",
-            json!({
-                "type": "touchMove",
-                "touchPoints": [{ "x": 42, "y": 52, "id": 1, "radiusX": 4, "force": 0.5 }],
-            }),
-        );
-        call(
-            &mut socket,
-            15,
-            "Input.dispatchTouchEvent",
-            json!({ "type": "touchEnd", "touchPoints": [] }),
-        );
-        // 2-finger start then lift 1 finger (passing remaining touch) then touchCancel
-        call(
-            &mut socket,
-            16,
-            "Input.dispatchTouchEvent",
-            json!({
-                "type": "touchStart",
-                "touchPoints": [
-                    { "x": 30, "y": 50, "id": 10 },
-                    { "x": 70, "y": 60, "id": 11 },
-                ],
-            }),
-        );
-        call(
-            &mut socket,
-            17,
-            "Input.dispatchTouchEvent",
-            json!({
-                "type": "touchEnd",
-                "touchPoints": [{ "x": 30, "y": 50, "id": 10 }],
-            }),
-        );
-        call(
-            &mut socket,
-            18,
-            "Input.dispatchTouchEvent",
-            json!({ "type": "touchCancel", "touchPoints": [] }),
-        );
-        // tap on #cancel-pad (y = 104..144) calls preventDefault() -> suppresses synthetic click
-        call(
-            &mut socket,
-            19,
-            "Input.dispatchTouchEvent",
-            json!({
-                "type": "touchStart",
-                "touchPoints": [{ "x": 40, "y": 120, "id": 20 }],
-            }),
-        );
-        call(
-            &mut socket,
-            20,
-            "Input.dispatchTouchEvent",
-            json!({ "type": "touchEnd", "touchPoints": [] }),
-        );
-        // touchStart with empty touchPoints returns -32602
-        let bad_touch = call(
-            &mut socket,
-            21,
-            "Input.dispatchTouchEvent",
-            json!({ "type": "touchStart", "touchPoints": [] }),
-        );
-        assert_eq!(bad_touch["error"]["code"], -32602);
-
-        let touch_log = call(
-            &mut socket,
-            22,
-            "Runtime.evaluate",
-            json!({ "expression": "document.getElementById('log').textContent", "returnByValue": true }),
-        );
-        let text = touch_log["result"]["result"]["value"].as_str().unwrap();
-        assert!(text.contains("ts:1:1:1:40,50:4:0.5:1;"), "{text}");
-        assert!(text.contains("tm:1:42,52;"), "{text}");
-        assert!(text.contains("te:0:1:1;"), "{text}");
-        assert!(text.contains("click:pad;"), "{text}");
-        assert!(text.contains("ts:2:2:2:30,50:"), "{text}");
-        assert!(text.contains("te:1:1:1;"), "{text}");
-        assert!(text.contains("tc:0:1:0;"), "{text}");
-        assert!(text.contains("ts:prevent;"), "{text}");
-        assert!(
-            !text.contains("click:prevent;"),
-            "preventDefault on touchstart must suppress synthetic click: {text}"
-        );
+        assert_cdp_device_metrics_override(&mut socket, &call);
+        assert_cdp_touch_dispatch(&mut socket, &call);
 
         drop(socket);
         worker.shutdown();

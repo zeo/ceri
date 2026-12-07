@@ -1,7 +1,7 @@
 // the sound of a page's audio contexts: voices script started, mixed on a device thread that
 // pulls frames, so a busy script thread never starves the speakers
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -896,10 +896,793 @@ fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
+pub const RENDER_QUANTUM_FRAMES: usize = 128;
+const MAX_DELAY_LIMIT_SECS: f32 = 180.0;
+
+#[derive(Clone, Debug)]
+pub struct StereoPannerNode {
+    current: f32,
+    target: f32,
+    remaining_frames: u32,
+}
+
+impl Default for StereoPannerNode {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+impl StereoPannerNode {
+    pub fn new(pan: f32) -> Self {
+        let clamped = if pan.is_finite() {
+            pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            current: clamped,
+            target: clamped,
+            remaining_frames: 0,
+        }
+    }
+
+    pub fn pan(&self) -> f32 {
+        self.current
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    pub fn set_pan(&mut self, pan: f32) {
+        if pan.is_finite() {
+            let clamped = pan.clamp(-1.0, 1.0);
+            self.current = clamped;
+            self.target = clamped;
+            self.remaining_frames = 0;
+        }
+    }
+
+    pub fn ramp_to(&mut self, target: f32, frames: u32) {
+        if !target.is_finite() {
+            return;
+        }
+        let clamped = target.clamp(-1.0, 1.0);
+        if frames == 0 {
+            self.set_pan(clamped);
+        } else {
+            self.target = clamped;
+            self.remaining_frames = frames;
+        }
+    }
+
+    fn advance_pan(&mut self) -> f32 {
+        if self.remaining_frames > 0 {
+            let step = (self.target - self.current) / self.remaining_frames as f32;
+            self.current = (self.current + step).clamp(-1.0, 1.0);
+            self.remaining_frames -= 1;
+            if self.remaining_frames == 0 {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
+
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize) {
+        if channels < 2 || buffer.is_empty() {
+            return;
+        }
+        // w3c equal-power stereo panning preserves center passthrough and folds opposite side
+        for frame in buffer.chunks_exact_mut(channels) {
+            let pan = self.advance_pan();
+            let (in_l, in_r) = (f64::from(frame[0]), f64::from(frame[1]));
+            if pan <= 0.0 {
+                let x = f64::from(pan + 1.0);
+                let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
+                frame[0] = (in_l + in_r * gain_l) as f32;
+                frame[1] = (in_r * gain_r) as f32;
+            } else {
+                let x = f64::from(pan);
+                let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
+                frame[0] = (in_l * gain_l) as f32;
+                frame[1] = (in_r + in_l * gain_r) as f32;
+            }
+        }
+    }
+
+    pub fn process_mono_to_stereo(&mut self, mono: &[f32], stereo_out: &mut [f32]) {
+        let frames = mono.len().min(stereo_out.len() / 2);
+        for (idx, &sample) in mono.iter().take(frames).enumerate() {
+            let pan = self.advance_pan();
+            let x = f64::from(pan + 1.0) * 0.5;
+            let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
+            let s = f64::from(sample);
+            stereo_out[idx * 2] = (s * gain_l) as f32;
+            stereo_out[idx * 2 + 1] = (s * gain_r) as f32;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DelayNode {
+    max_delay_secs: f32,
+    current_delay_secs: f32,
+    target_delay_secs: f32,
+    remaining_frames: u32,
+    sample_rate: u32,
+    channels: usize,
+    // per-channel circular delay line sized to max_samples + 2 for fractional interpolation
+    lines: Vec<Vec<f32>>,
+    write_pos: usize,
+}
+
+impl Default for DelayNode {
+    fn default() -> Self {
+        Self::new(1.0, 0.0, 48_000)
+    }
+}
+
+impl DelayNode {
+    pub fn new(max_delay_secs: f32, delay_secs: f32, sample_rate: u32) -> Self {
+        let max_delay = if max_delay_secs.is_finite() && max_delay_secs > 0.0 {
+            max_delay_secs.min(MAX_DELAY_LIMIT_SECS)
+        } else {
+            1.0
+        };
+        let delay = if delay_secs.is_finite() {
+            delay_secs.clamp(0.0, max_delay)
+        } else {
+            0.0
+        };
+        Self {
+            max_delay_secs: max_delay,
+            current_delay_secs: delay,
+            target_delay_secs: delay,
+            remaining_frames: 0,
+            sample_rate: sample_rate.max(1),
+            channels: 0,
+            lines: Vec::new(),
+            write_pos: 0,
+        }
+    }
+
+    pub fn max_delay_secs(&self) -> f32 {
+        self.max_delay_secs
+    }
+
+    pub fn delay_secs(&self) -> f32 {
+        self.current_delay_secs
+    }
+
+    pub fn set_delay(&mut self, delay_secs: f32) {
+        if delay_secs.is_finite() {
+            let clamped = delay_secs.clamp(0.0, self.max_delay_secs);
+            self.current_delay_secs = clamped;
+            self.target_delay_secs = clamped;
+            self.remaining_frames = 0;
+        }
+    }
+
+    pub fn ramp_to(&mut self, target_delay_secs: f32, frames: u32) {
+        if !target_delay_secs.is_finite() {
+            return;
+        }
+        let clamped = target_delay_secs.clamp(0.0, self.max_delay_secs);
+        if frames == 0 {
+            self.set_delay(clamped);
+        } else {
+            self.target_delay_secs = clamped;
+            self.remaining_frames = frames;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for line in &mut self.lines {
+            line.fill(0.0);
+        }
+        self.write_pos = 0;
+    }
+
+    fn ensure_lines(&mut self, channels: usize, sample_rate: u32) {
+        let rate = sample_rate.max(1);
+        let needed = (f64::from(self.max_delay_secs) * f64::from(rate)).ceil() as usize + 2;
+        let line_len = needed.max(2);
+        if self.channels != channels
+            || self.sample_rate != rate
+            || self.lines.first().is_none_or(|line| line.len() != line_len)
+        {
+            self.channels = channels;
+            self.sample_rate = rate;
+            self.lines = vec![vec![0.0; line_len]; channels];
+            self.write_pos = 0;
+        }
+    }
+
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        self.ensure_lines(channels, sample_rate);
+        let line_len = self.lines[0].len();
+        let max_delay_samples = (line_len - 2) as f64;
+        let rate = f64::from(self.sample_rate);
+        for frame in buffer.chunks_exact_mut(channels) {
+            if self.remaining_frames > 0 {
+                let step = (self.target_delay_secs - self.current_delay_secs)
+                    / self.remaining_frames as f32;
+                self.current_delay_secs =
+                    (self.current_delay_secs + step).clamp(0.0, self.max_delay_secs);
+                self.remaining_frames -= 1;
+                if self.remaining_frames == 0 {
+                    self.current_delay_secs = self.target_delay_secs;
+                }
+            }
+            let delay_samples =
+                (f64::from(self.current_delay_secs) * rate).clamp(0.0, max_delay_samples);
+            let whole = delay_samples.floor() as usize;
+            let frac = (delay_samples - whole as f64) as f32;
+            let write = self.write_pos;
+            let read_a = (write + line_len - whole) % line_len;
+            let read_b = (write + line_len - (whole + 1)) % line_len;
+            for (sample, line) in frame.iter_mut().zip(self.lines.iter_mut()) {
+                line[write] = *sample;
+                let a = line[read_a];
+                let b = line[read_b];
+                *sample = a + (b - a) * frac;
+            }
+            self.write_pos = (write + 1) % line_len;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicsCompressorParams {
+    pub threshold_db: f32,
+    pub knee_db: f32,
+    pub ratio: f32,
+    pub attack_secs: f32,
+    pub release_secs: f32,
+}
+
+impl Default for DynamicsCompressorParams {
+    fn default() -> Self {
+        Self {
+            threshold_db: -24.0,
+            knee_db: 30.0,
+            ratio: 12.0,
+            attack_secs: 0.003,
+            release_secs: 0.25,
+        }
+    }
+}
+
+impl DynamicsCompressorParams {
+    fn clamped(self) -> Self {
+        let clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            threshold_db: clamp(self.threshold_db, -100.0, 0.0, -24.0),
+            knee_db: clamp(self.knee_db, 0.0, 40.0, 30.0),
+            ratio: clamp(self.ratio, 1.0, 20.0, 12.0),
+            attack_secs: clamp(self.attack_secs, 0.0, 1.0, 0.003),
+            release_secs: clamp(self.release_secs, 0.0, 1.0, 0.25),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DynamicsCompressorNode {
+    params: DynamicsCompressorParams,
+    sample_rate: u32,
+    attack_coeff: f64,
+    release_coeff: f64,
+    // smoothed gain reduction in decibels (<= 0.0)
+    reduction_db: f64,
+}
+
+impl Default for DynamicsCompressorNode {
+    fn default() -> Self {
+        Self::new(DynamicsCompressorParams::default(), 48_000)
+    }
+}
+
+impl DynamicsCompressorNode {
+    pub fn new(params: DynamicsCompressorParams, sample_rate: u32) -> Self {
+        let params = params.clamped();
+        let rate = sample_rate.max(1);
+        let (attack_coeff, release_coeff) = compressor_ballistics(params, rate);
+        Self {
+            params,
+            sample_rate: rate,
+            attack_coeff,
+            release_coeff,
+            reduction_db: 0.0,
+        }
+    }
+
+    pub fn params(&self) -> DynamicsCompressorParams {
+        self.params
+    }
+
+    pub fn set_params(&mut self, params: DynamicsCompressorParams) {
+        let clamped = params.clamped();
+        if self.params != clamped {
+            self.params = clamped;
+            let (attack, release) = compressor_ballistics(clamped, self.sample_rate);
+            self.attack_coeff = attack;
+            self.release_coeff = release;
+        }
+    }
+
+    pub fn reduction_db(&self) -> f32 {
+        self.reduction_db as f32
+    }
+
+    pub fn reset(&mut self) {
+        self.reduction_db = 0.0;
+    }
+
+    pub fn static_reduction_db(&self, input_db: f32) -> f32 {
+        compressor_gain_reduction_db(f64::from(input_db), self.params) as f32
+    }
+
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        let rate = sample_rate.max(1);
+        if self.sample_rate != rate {
+            self.sample_rate = rate;
+            let (attack, release) = compressor_ballistics(self.params, rate);
+            self.attack_coeff = attack;
+            self.release_coeff = release;
+        }
+        for frame in buffer.chunks_exact_mut(channels) {
+            let mut peak = 0.0f32;
+            for &sample in frame.iter() {
+                let mag = sample.abs();
+                if mag > peak {
+                    peak = mag;
+                }
+            }
+            let target_reduction = if peak <= 1e-10 {
+                0.0
+            } else {
+                let level_db = 20.0 * f64::from(peak).log10();
+                compressor_gain_reduction_db(level_db, self.params)
+            };
+            // lower reduction_db means stronger attenuation, so attack tracks downward movement
+            let coeff = if target_reduction < self.reduction_db {
+                self.attack_coeff
+            } else {
+                self.release_coeff
+            };
+            let next = coeff * self.reduction_db + (1.0 - coeff) * target_reduction;
+            self.reduction_db = if next.abs() < 1e-12 { 0.0 } else { next };
+            let gain = if self.reduction_db == 0.0 {
+                1.0f32
+            } else {
+                10.0_f64.powf(self.reduction_db / 20.0) as f32
+            };
+            for sample in frame.iter_mut() {
+                *sample *= gain;
+            }
+        }
+    }
+}
+
+fn compressor_ballistics(params: DynamicsCompressorParams, sample_rate: u32) -> (f64, f64) {
+    let rate = f64::from(sample_rate.max(1));
+    let coeff = |secs: f32| {
+        if secs <= 0.0 {
+            0.0
+        } else {
+            (-1.0 / (f64::from(secs) * rate)).exp()
+        }
+    };
+    (coeff(params.attack_secs), coeff(params.release_secs))
+}
+
+fn compressor_gain_reduction_db(level_db: f64, params: DynamicsCompressorParams) -> f64 {
+    let threshold = f64::from(params.threshold_db);
+    let knee = f64::from(params.knee_db);
+    let ratio = f64::from(params.ratio).max(1.0);
+    if !level_db.is_finite() || level_db <= threshold || ratio <= 1.0 {
+        return 0.0;
+    }
+    let excess = level_db - threshold;
+    if knee > 0.0 && excess < knee {
+        // c1-continuous quadratic soft knee transitioning slope smoothly from 1 to 1/ratio
+        ((1.0 / ratio) - 1.0) * excess * excess / (2.0 * knee)
+    } else {
+        let out_db = threshold + 0.5 * knee + (level_db - (threshold + 0.5 * knee)) / ratio;
+        (out_db - level_db).min(0.0)
+    }
+}
+
+// lock-free single-producer single-consumer sample ring backed by relaxed atomic bit slots
+// synchronized via acquire/release on head and tail so audio threads never block or allocate
+struct AudioRingShared {
+    slots: Box<[AtomicU32]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    overflows: AtomicU64,
+    underruns: AtomicU64,
+}
+
+pub struct AudioRingProducer {
+    shared: Arc<AudioRingShared>,
+}
+
+pub struct AudioRingConsumer {
+    shared: Arc<AudioRingShared>,
+}
+
+fn new_audio_ring_buffer(min_capacity_samples: usize) -> (AudioRingProducer, AudioRingConsumer) {
+    let cap = min_capacity_samples.clamp(2, 1 << 22).next_power_of_two();
+    let slots = (0..cap).map(|_| AtomicU32::new(0)).collect::<Vec<_>>();
+    let shared = Arc::new(AudioRingShared {
+        slots: slots.into_boxed_slice(),
+        mask: cap - 1,
+        head: AtomicUsize::new(0),
+        tail: AtomicUsize::new(0),
+        overflows: AtomicU64::new(0),
+        underruns: AtomicU64::new(0),
+    });
+    (
+        AudioRingProducer {
+            shared: shared.clone(),
+        },
+        AudioRingConsumer { shared },
+    )
+}
+
+impl AudioRingProducer {
+    pub fn capacity(&self) -> usize {
+        self.shared.slots.len()
+    }
+
+    pub fn available_write(&self) -> usize {
+        let head = self.shared.head.load(Ordering::Acquire);
+        let tail = self.shared.tail.load(Ordering::Relaxed);
+        self.capacity().saturating_sub(tail.wrapping_sub(head))
+    }
+
+    pub fn overflows(&self) -> u64 {
+        self.shared.overflows.load(Ordering::Relaxed)
+    }
+
+    pub fn push_slice(&mut self, samples: &[f32]) -> usize {
+        let head = self.shared.head.load(Ordering::Acquire);
+        let tail = self.shared.tail.load(Ordering::Relaxed);
+        let free = self.capacity().saturating_sub(tail.wrapping_sub(head));
+        let count = samples.len().min(free);
+        if count < samples.len() {
+            self.shared
+                .overflows
+                .fetch_add((samples.len() - count) as u64, Ordering::Relaxed);
+        }
+        let mask = self.shared.mask;
+        for (i, &sample) in samples.iter().take(count).enumerate() {
+            self.shared.slots[tail.wrapping_add(i) & mask]
+                .store(sample.to_bits(), Ordering::Relaxed);
+        }
+        self.shared
+            .tail
+            .store(tail.wrapping_add(count), Ordering::Release);
+        count
+    }
+}
+
+impl AudioRingConsumer {
+    pub fn capacity(&self) -> usize {
+        self.shared.slots.len()
+    }
+
+    pub fn available_read(&self) -> usize {
+        let tail = self.shared.tail.load(Ordering::Acquire);
+        let head = self.shared.head.load(Ordering::Relaxed);
+        tail.wrapping_sub(head)
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
+    }
+
+    pub fn pop_slice(&mut self, out: &mut [f32]) -> usize {
+        let tail = self.shared.tail.load(Ordering::Acquire);
+        let head = self.shared.head.load(Ordering::Relaxed);
+        let available = tail.wrapping_sub(head);
+        let count = out.len().min(available);
+        if count < out.len() {
+            self.shared
+                .underruns
+                .fetch_add((out.len() - count) as u64, Ordering::Relaxed);
+        }
+        let mask = self.shared.mask;
+        for (i, slot) in out.iter_mut().take(count).enumerate() {
+            let bits = self.shared.slots[head.wrapping_add(i) & mask].load(Ordering::Relaxed);
+            *slot = f32::from_bits(bits);
+        }
+        self.shared
+            .head
+            .store(head.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    pub fn mix_add_interleaved(&mut self, out: &mut [f32], gain: f32) -> usize {
+        let tail = self.shared.tail.load(Ordering::Acquire);
+        let head = self.shared.head.load(Ordering::Relaxed);
+        let available = tail.wrapping_sub(head);
+        let count = out.len().min(available);
+        if count < out.len() {
+            self.shared
+                .underruns
+                .fetch_add((out.len() - count) as u64, Ordering::Relaxed);
+        }
+        let mask = self.shared.mask;
+        let g = if gain.is_finite() { gain } else { 0.0 };
+        for (i, slot) in out.iter_mut().take(count).enumerate() {
+            let bits = self.shared.slots[head.wrapping_add(i) & mask].load(Ordering::Relaxed);
+            *slot += f32::from_bits(bits) * g;
+        }
+        self.shared
+            .head
+            .store(head.wrapping_add(count), Ordering::Release);
+        count
+    }
+}
+
+pub trait AudioWorkletProcessor: Send {
+    fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], sample_rate: u32) -> bool;
+}
+
+// processes arbitrary host callbacks in w3c 128-frame planar render quanta without steady-state
+// allocations and optionally streams output to a lock-free ring tap
+pub struct AudioWorkletNode {
+    processor: Box<dyn AudioWorkletProcessor>,
+    active: bool,
+    channels: usize,
+    in_planes: Vec<[f32; RENDER_QUANTUM_FRAMES]>,
+    out_planes: Vec<[f32; RENDER_QUANTUM_FRAMES]>,
+    in_fill: usize,
+    out_ready: Vec<f32>,
+    out_read_pos: usize,
+    tap: Option<AudioRingProducer>,
+}
+
+impl AudioWorkletNode {
+    pub fn new(processor: Box<dyn AudioWorkletProcessor>) -> Self {
+        Self {
+            processor,
+            active: true,
+            channels: 0,
+            in_planes: Vec::new(),
+            out_planes: Vec::new(),
+            in_fill: 0,
+            out_ready: Vec::new(),
+            out_read_pos: 0,
+            tap: None,
+        }
+    }
+
+    pub fn with_output_tap(mut self, tap: AudioRingProducer) -> Self {
+        self.tap = Some(tap);
+        self
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn ensure_channels(&mut self, channels: usize) {
+        if self.channels != channels {
+            self.channels = channels;
+            self.in_planes = vec![[0.0; RENDER_QUANTUM_FRAMES]; channels];
+            self.out_planes = vec![[0.0; RENDER_QUANTUM_FRAMES]; channels];
+            self.in_fill = 0;
+            self.out_ready.clear();
+            self.out_read_pos = 0;
+        }
+    }
+
+    fn run_quantum(&mut self, sample_rate: u32) {
+        for plane in &mut self.out_planes {
+            plane.fill(0.0);
+        }
+        let in_refs: Vec<&[f32]> = self.in_planes.iter().map(|p| p.as_slice()).collect();
+        let mut out_refs: Vec<&mut [f32]> = self
+            .out_planes
+            .iter_mut()
+            .map(|p| p.as_mut_slice())
+            .collect();
+        self.active = self.processor.process(&in_refs, &mut out_refs, sample_rate);
+        if self.out_read_pos >= self.out_ready.len() {
+            self.out_ready.clear();
+            self.out_read_pos = 0;
+        }
+        let start = self.out_ready.len();
+        self.out_ready
+            .reserve(RENDER_QUANTUM_FRAMES * self.channels);
+        for frame in 0..RENDER_QUANTUM_FRAMES {
+            for ch in 0..self.channels {
+                self.out_ready.push(self.out_planes[ch][frame]);
+            }
+        }
+        if let Some(tap) = self.tap.as_mut() {
+            tap.push_slice(&self.out_ready[start..]);
+        }
+    }
+
+    fn run_quantum_in_place(&mut self, block: &mut [f32], channels: usize, sample_rate: u32) {
+        for (frame_idx, frame) in block.chunks_exact(channels).enumerate() {
+            for (ch, &sample) in frame.iter().enumerate() {
+                self.in_planes[ch][frame_idx] = sample;
+            }
+        }
+        for plane in &mut self.out_planes {
+            plane.fill(0.0);
+        }
+        let in_refs: Vec<&[f32]> = self.in_planes.iter().map(|p| p.as_slice()).collect();
+        let mut out_refs: Vec<&mut [f32]> = self
+            .out_planes
+            .iter_mut()
+            .map(|p| p.as_mut_slice())
+            .collect();
+        self.active = self.processor.process(&in_refs, &mut out_refs, sample_rate);
+        for (frame_idx, frame) in block.chunks_exact_mut(channels).enumerate() {
+            for (ch, slot) in frame.iter_mut().enumerate() {
+                *slot = self.out_planes[ch][frame_idx];
+            }
+        }
+        if let Some(tap) = self.tap.as_mut() {
+            tap.push_slice(block);
+        }
+    }
+
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        if !self.active && self.out_read_pos >= self.out_ready.len() {
+            return;
+        }
+        self.ensure_channels(channels);
+        let rate = sample_rate.max(1);
+        let quantum_samples = RENDER_QUANTUM_FRAMES * channels;
+        // zero-latency fast path when host callbacks align to 128-frame w3c render quanta
+        if self.active
+            && self.in_fill == 0
+            && self.out_read_pos >= self.out_ready.len()
+            && buffer.len().is_multiple_of(quantum_samples)
+        {
+            for block in buffer.chunks_exact_mut(quantum_samples) {
+                if !self.active {
+                    break;
+                }
+                self.run_quantum_in_place(block, channels, rate);
+            }
+            return;
+        }
+        for frame in buffer.chunks_exact_mut(channels) {
+            if self.active {
+                for (ch, &sample) in frame.iter().enumerate() {
+                    self.in_planes[ch][self.in_fill] = sample;
+                }
+                self.in_fill += 1;
+                if self.in_fill == RENDER_QUANTUM_FRAMES {
+                    self.in_fill = 0;
+                    self.run_quantum(rate);
+                }
+            }
+            if self.out_read_pos + channels <= self.out_ready.len() {
+                frame.copy_from_slice(
+                    &self.out_ready[self.out_read_pos..self.out_read_pos + channels],
+                );
+                self.out_read_pos += channels;
+            } else if self.active {
+                frame.fill(0.0);
+            }
+        }
+        if self.out_read_pos >= self.out_ready.len() {
+            self.out_ready.clear();
+            self.out_read_pos = 0;
+        } else if self.out_read_pos > RENDER_QUANTUM_FRAMES * channels * 2 {
+            self.out_ready.drain(..self.out_read_pos);
+            self.out_read_pos = 0;
+        }
+    }
+}
+
+struct WorkletTrack {
+    consumer: AudioRingConsumer,
+    gain: f32,
+    muted: bool,
+}
+
+#[derive(Default)]
+pub struct AudioWorkletMixer {
+    tracks: Vec<WorkletTrack>,
+}
+
+impl AudioWorkletMixer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_track(&mut self, consumer: AudioRingConsumer, gain: f32) -> usize {
+        let idx = self.tracks.len();
+        self.tracks.push(WorkletTrack {
+            consumer,
+            gain: if gain.is_finite() { gain } else { 1.0 },
+            muted: false,
+        });
+        idx
+    }
+
+    pub fn set_track_gain(&mut self, index: usize, gain: f32) {
+        if let Some(track) = self.tracks.get_mut(index)
+            && gain.is_finite()
+        {
+            track.gain = gain;
+        }
+    }
+
+    pub fn set_track_muted(&mut self, index: usize, muted: bool) {
+        if let Some(track) = self.tracks.get_mut(index) {
+            track.muted = muted;
+        }
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn total_underruns(&self) -> u64 {
+        self.tracks.iter().map(|t| t.consumer.underruns()).sum()
+    }
+
+    pub fn mix_interleaved(&mut self, buffer: &mut [f32], channels: usize) {
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        let aligned = (buffer.len() / channels) * channels;
+        let out = &mut buffer[..aligned];
+        for track in &mut self.tracks {
+            if track.muted {
+                // drain muted track so its ring never stalls the producer thread
+                let mut skip = track.consumer.available_read().min(aligned);
+                let mut discard = [0.0f32; 256];
+                while skip > 0 {
+                    let step = skip.min(discard.len());
+                    let read = track.consumer.pop_slice(&mut discard[..step]);
+                    if read == 0 {
+                        break;
+                    }
+                    skip -= read;
+                }
+            } else {
+                track.consumer.mix_add_interleaved(out, track.gain);
+            }
+        }
+    }
+}
+
 pub enum AudioGraphNode {
     Gain(GainStage),
     Biquad(BiquadFilter),
     Analyser(Arc<Mutex<AnalyserTap>>),
+    Delay(DelayNode),
+    StereoPanner(StereoPannerNode),
+    DynamicsCompressor(DynamicsCompressorNode),
+    Worklet(AudioWorkletNode),
+    WorkletMixer(AudioWorkletMixer),
 }
 
 #[derive(Default)]
@@ -911,6 +1694,10 @@ pub struct AudioGraph {
 impl AudioGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn ring_buffer(min_capacity_samples: usize) -> (AudioRingProducer, AudioRingConsumer) {
+        new_audio_ring_buffer(min_capacity_samples)
     }
 
     pub fn push_gain(&mut self, gain: GainStage) -> usize {
@@ -928,6 +1715,37 @@ impl AudioGraph {
     pub fn push_analyser(&mut self, tap: Arc<Mutex<AnalyserTap>>) -> usize {
         let idx = self.nodes.len();
         self.nodes.push(AudioGraphNode::Analyser(tap));
+        idx
+    }
+
+    pub fn push_delay(&mut self, delay: DelayNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(AudioGraphNode::Delay(delay));
+        idx
+    }
+
+    pub fn push_panner(&mut self, panner: StereoPannerNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(AudioGraphNode::StereoPanner(panner));
+        idx
+    }
+
+    pub fn push_compressor(&mut self, compressor: DynamicsCompressorNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes
+            .push(AudioGraphNode::DynamicsCompressor(compressor));
+        idx
+    }
+
+    pub fn push_worklet(&mut self, worklet: AudioWorkletNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(AudioGraphNode::Worklet(worklet));
+        idx
+    }
+
+    pub fn push_worklet_mixer(&mut self, mixer: AudioWorkletMixer) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(AudioGraphNode::WorkletMixer(mixer));
         idx
     }
 
@@ -962,6 +1780,19 @@ impl AudioGraph {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push_interleaved(buffer, channels);
                 }
+                AudioGraphNode::Delay(delay) => {
+                    delay.process_interleaved(buffer, channels, sample_rate)
+                }
+                AudioGraphNode::StereoPanner(panner) => {
+                    panner.process_interleaved(buffer, channels)
+                }
+                AudioGraphNode::DynamicsCompressor(comp) => {
+                    comp.process_interleaved(buffer, channels, sample_rate)
+                }
+                AudioGraphNode::Worklet(worklet) => {
+                    worklet.process_interleaved(buffer, channels, sample_rate)
+                }
+                AudioGraphNode::WorkletMixer(mixer) => mixer.mix_interleaved(buffer, channels),
             }
         }
         self.master_gain.process_interleaved(buffer, channels);
@@ -1324,5 +2155,318 @@ mod tests {
             (tail_rms / tap_rms - 0.8).abs() < 0.05,
             "expected master gain ratio ~0.8, got tail={tail_rms} tap={tap_rms}"
         );
+    }
+
+    #[test]
+    fn stereo_panner_follows_w3c_equal_power_curves_and_ramps() {
+        // center stereo pan passes channels through unchanged
+        let mut center = StereoPannerNode::new(0.0);
+        let mut buf = vec![0.8f32, -0.4, 0.25, 0.75];
+        center.process_interleaved(&mut buf, 2);
+        assert!((buf[0] - 0.8).abs() < 1e-6);
+        assert!((buf[1] + 0.4).abs() < 1e-6);
+        assert!((buf[2] - 0.25).abs() < 1e-6);
+        assert!((buf[3] - 0.75).abs() < 1e-6);
+
+        // hard left folds right into left and mutes right; hard right folds left into right
+        let mut left = StereoPannerNode::new(-1.0);
+        let mut lbuf = vec![0.3f32, 0.5];
+        left.process_interleaved(&mut lbuf, 2);
+        assert!((lbuf[0] - 0.8).abs() < 1e-6);
+        assert!(lbuf[1].abs() < 1e-6);
+
+        let mut right = StereoPannerNode::new(1.0);
+        let mut rbuf = vec![0.3f32, 0.5];
+        right.process_interleaved(&mut rbuf, 2);
+        assert!(rbuf[0].abs() < 1e-6);
+        assert!((rbuf[1] - 0.8).abs() < 1e-6);
+
+        // mono-to-stereo equal power holds l^2 + r^2 == 1 at every pan angle
+        for pan in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+            let mut p = StereoPannerNode::new(pan);
+            let mut stereo = [0.0f32; 2];
+            p.process_mono_to_stereo(&[1.0], &mut stereo);
+            let power = stereo[0] * stereo[0] + stereo[1] * stereo[1];
+            assert!(
+                (power - 1.0).abs() < 1e-5,
+                "pan={pan} broke equal power: {stereo:?} power={power}"
+            );
+        }
+
+        // smooth linear pan ramp lands accurately on target
+        let mut ramped = StereoPannerNode::new(-1.0);
+        ramped.ramp_to(1.0, 10);
+        let mut ramp_buf = [1.0f32, 0.0].repeat(10);
+        ramped.process_interleaved(&mut ramp_buf, 2);
+        assert!((ramped.pan() - 1.0).abs() < 1e-6);
+        assert!(ramp_buf[18].abs() < 1e-5 && (ramp_buf[19] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn delay_node_handles_integer_fractional_and_ramped_delays() {
+        let rate = 1000u32;
+        // 5 ms delay at 1000 hz = exactly 5 samples
+        let mut delay = DelayNode::new(0.1, 0.005, rate);
+        let mut impulse = vec![0.0f32; 16 * 2];
+        impulse[0] = 1.0;
+        impulse[1] = -0.5;
+        delay.process_interleaved(&mut impulse, 2, rate);
+        for frame in 0..16 {
+            let expected = if frame == 5 { (1.0, -0.5) } else { (0.0, 0.0) };
+            assert!(
+                (impulse[frame * 2] - expected.0).abs() < 1e-6
+                    && (impulse[frame * 2 + 1] - expected.1).abs() < 1e-6,
+                "frame {frame} mismatch: {:?}",
+                &impulse[frame * 2..frame * 2 + 2]
+            );
+        }
+
+        // 2.5-sample fractional delay linearly interpolates across samples 2 and 3
+        delay.reset();
+        delay.set_delay(0.0025);
+        let mut frac = vec![0.0f32; 8];
+        frac[0] = 1.0;
+        delay.process_interleaved(&mut frac, 1, rate);
+        assert!((frac[2] - 0.5).abs() < 1e-5 && (frac[3] - 0.5).abs() < 1e-5);
+
+        // ramping delay time clamps cleanly to max_delay_secs
+        delay.ramp_to(5.0, 4);
+        let mut ramp = vec![0.0f32; 4];
+        delay.process_interleaved(&mut ramp, 1, rate);
+        assert!((delay.delay_secs() - delay.max_delay_secs()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dynamics_compressor_attenuates_peaks_with_soft_knee_and_recovers() {
+        let rate = 48_000u32;
+        let params = DynamicsCompressorParams {
+            threshold_db: -20.0,
+            knee_db: 12.0,
+            ratio: 8.0,
+            attack_secs: 0.002,
+            release_secs: 0.05,
+        };
+        let mut comp = DynamicsCompressorNode::new(params, rate);
+
+        // static curve: unity below threshold, smooth soft knee, stronger reduction above knee
+        assert_eq!(comp.static_reduction_db(-30.0), 0.0);
+        let mid_knee = comp.static_reduction_db(-14.0);
+        let above_knee = comp.static_reduction_db(0.0);
+        assert!(mid_knee < 0.0 && above_knee < mid_knee - 5.0);
+
+        // quiet signal below -20 db passes untouched with zero gain reduction
+        let mut quiet: Vec<f32> = sine_interleaved(440.0, rate, 2048, 2)
+            .into_iter()
+            .map(|s| s * 0.05)
+            .collect();
+        let quiet_in_rms = rms_of(&quiet);
+        comp.process_interleaved(&mut quiet, 2, rate);
+        let quiet_out_rms = rms_of(&quiet);
+        assert!((quiet_out_rms - quiet_in_rms).abs() < 1e-4);
+        assert!(comp.reduction_db().abs() < 1e-3);
+
+        // loud full-scale tone engages compression and reports negative reduction_db
+        let mut loud = sine_interleaved(440.0, rate, 4096, 2);
+        let loud_in_rms = rms_of(&loud[4096..]);
+        comp.process_interleaved(&mut loud, 2, rate);
+        let loud_out_rms = rms_of(&loud[4096..]);
+        assert!(
+            loud_out_rms < loud_in_rms * 0.55,
+            "expected loud compression, in={loud_in_rms} out={loud_out_rms}"
+        );
+        assert!(comp.reduction_db() < -6.0, "got {}", comp.reduction_db());
+
+        // silence tail releases gain reduction back toward 0 db
+        let mut silence = vec![0.0f32; 24_000 * 2];
+        comp.process_interleaved(&mut silence, 2, rate);
+        assert!(
+            comp.reduction_db() > -0.5,
+            "expected release recovery near 0 db, got {}",
+            comp.reduction_db()
+        );
+    }
+
+    #[test]
+    fn lock_free_ring_buffer_worklet_processor_and_mixer_stream_without_loss() {
+        struct InvertAndScale {
+            scale: f32,
+            quanta_seen: usize,
+            retire_after: usize,
+        }
+        impl AudioWorkletProcessor for InvertAndScale {
+            fn process(
+                &mut self,
+                inputs: &[&[f32]],
+                outputs: &mut [&mut [f32]],
+                _sample_rate: u32,
+            ) -> bool {
+                self.quanta_seen += 1;
+                for (inp, out) in inputs.iter().zip(outputs.iter_mut()) {
+                    assert_eq!(inp.len(), RENDER_QUANTUM_FRAMES);
+                    assert_eq!(out.len(), RENDER_QUANTUM_FRAMES);
+                    for (dst, &src) in out.iter_mut().zip(inp.iter()) {
+                        *dst = -src * self.scale;
+                    }
+                }
+                self.quanta_seen < self.retire_after
+            }
+        }
+
+        // concurrent cross-thread lock-free spsc transfer verifies zero sample corruption
+        let (mut tx, mut rx) = AudioGraph::ring_buffer(256);
+        let total_samples = 16_384usize;
+        let producer = std::thread::spawn(move || {
+            let mut sent = 0usize;
+            while sent < total_samples {
+                let batch: Vec<f32> = (sent..(sent + 19).min(total_samples))
+                    .map(|i| i as f32 * 0.25)
+                    .collect();
+                let mut off = 0;
+                while off < batch.len() {
+                    let pushed = tx.push_slice(&batch[off..]);
+                    if pushed == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        off += pushed;
+                    }
+                }
+                sent += batch.len();
+            }
+        });
+        let mut received = Vec::with_capacity(total_samples);
+        let mut chunk = [0.0f32; 37];
+        while received.len() < total_samples {
+            let n = rx.pop_slice(&mut chunk);
+            if n == 0 {
+                std::thread::yield_now();
+            } else {
+                received.extend_from_slice(&chunk[..n]);
+            }
+        }
+        producer.join().expect("producer thread");
+        assert_eq!(received.len(), total_samples);
+        assert!((received[0] - 0.0).abs() < 1e-6);
+        assert!((received[1234] - 1234.0 * 0.25).abs() < 1e-6);
+        assert!((received[total_samples - 1] - (total_samples - 1) as f32 * 0.25).abs() < 1e-6);
+
+        // aligned 128-frame host blocks process in-place with zero latency
+        let mut aligned_worklet = AudioWorkletNode::new(Box::new(InvertAndScale {
+            scale: 0.5,
+            quanta_seen: 0,
+            retire_after: 2,
+        }));
+        let mut aligned_block = vec![0.4f32; RENDER_QUANTUM_FRAMES * 2 * 2];
+        aligned_worklet.process_interleaved(&mut aligned_block, 2, 48_000);
+        assert!(aligned_block.iter().all(|&s| (s + 0.2).abs() < 1e-5));
+        assert!(!aligned_worklet.is_active());
+
+        // audioworklet node processes non-128 host blocks cleanly and taps output lock-free
+        let (tap_tx, mut tap_rx) = AudioGraph::ring_buffer(2048);
+        let mut worklet = AudioWorkletNode::new(Box::new(InvertAndScale {
+            scale: 0.5,
+            quanta_seen: 0,
+            retire_after: 4,
+        }))
+        .with_output_tap(tap_tx);
+
+        // feed 512 stereo frames across awkward chunk sizes (60, 100, 150, 202)
+        let mut produced = Vec::new();
+        for frames in [60usize, 100, 150, 202] {
+            let mut block = vec![0.4f32; frames * 2];
+            worklet.process_interleaved(&mut block, 2, 48_000);
+            produced.extend_from_slice(&block);
+        }
+        assert!(
+            !worklet.is_active(),
+            "processor should retire after 4 quanta"
+        );
+        let mut tapped = vec![0.0f32; 4 * RENDER_QUANTUM_FRAMES * 2];
+        assert_eq!(tap_rx.pop_slice(&mut tapped), tapped.len());
+        assert!(tapped.iter().all(|&s| (s + 0.2).abs() < 1e-5));
+        // once the initial 128-frame latency clears, inline output matches -0.2
+        assert!(produced[256..].iter().all(|&s| (s + 0.2).abs() < 1e-5));
+
+        // worklet mixer blends multiple lock-free feeds and tracks underruns & mute drain
+        let (mut p1, c1) = AudioGraph::ring_buffer(256);
+        let (mut p2, c2) = AudioGraph::ring_buffer(256);
+        assert_eq!(p1.push_slice(&[0.5f32; 16]), 16);
+        assert_eq!(p2.push_slice(&[0.25f32; 8]), 8);
+        let mut mixer = AudioWorkletMixer::new();
+        let t1 = mixer.add_track(c1, 1.0);
+        let t2 = mixer.add_track(c2, 2.0);
+        assert_eq!(mixer.track_count(), 2);
+        let mut mix_out = vec![0.0f32; 16];
+        mixer.mix_interleaved(&mut mix_out, 2);
+        // first 8 samples have track 1 (0.5) + track 2 (0.25 * 2.0) = 1.0; last 8 have track 1 only
+        assert!(mix_out[..8].iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        assert!(mix_out[8..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert_eq!(mixer.total_underruns(), 8);
+        mixer.set_track_muted(t1, true);
+        mixer.set_track_gain(t2, 0.5);
+        assert_eq!(p1.push_slice(&[1.0f32; 8]), 8);
+        assert_eq!(p2.push_slice(&[0.4f32; 8]), 8);
+        let mut mix2 = vec![0.0f32; 8];
+        mixer.mix_interleaved(&mut mix2, 2);
+        assert!(mix2.iter().all(|&s| (s - 0.2).abs() < 1e-6));
+        assert_eq!(p1.available_write(), p1.capacity());
+    }
+
+    #[test]
+    fn audio_render_full_dsp_chain_delay_panner_compressor_and_worklet_mixer() {
+        let rate = 48_000u32;
+        let frames = 2048usize;
+        let render = AudioRender::default();
+        render.set_sample_rate(rate);
+        render.set_running(true);
+
+        let voice_buf: Arc<[f32]> = (0..frames)
+            .map(|n| (n as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.9)
+            .collect();
+        render.play(Voice {
+            id: 10,
+            channels: vec![voice_buf],
+            start: 0,
+            stop: None,
+            position: 0.0,
+            end: frames as f64,
+            looped: None,
+            step: 1.0,
+            gain: 1.0,
+        });
+
+        let (mut worklet_tx, worklet_rx) = AudioGraph::ring_buffer(frames * 2);
+        assert_eq!(worklet_tx.push_slice(&vec![0.1f32; frames * 2]), frames * 2);
+        let mut mixer = AudioWorkletMixer::new();
+        mixer.add_track(worklet_rx, 0.5);
+
+        let mut graph = AudioGraph::new();
+        graph.push_delay(DelayNode::new(0.1, 0.002, rate));
+        graph.push_panner(StereoPannerNode::new(1.0));
+        graph.push_worklet_mixer(mixer);
+        graph.push_compressor(DynamicsCompressorNode::new(
+            DynamicsCompressorParams {
+                threshold_db: -18.0,
+                knee_db: 12.0,
+                ratio: 8.0,
+                attack_secs: 0.002,
+                release_secs: 0.1,
+            },
+            rate,
+        ));
+        let graph = Arc::new(Mutex::new(graph));
+        render.set_graph(Some(graph.clone()));
+
+        let mut out = vec![0.0f32; frames * 2];
+        render.render(&mut out, 2);
+
+        // right channel carries hard-panned voice + worklet bed; left channel has only worklet bed
+        let left_tail: Vec<f32> = out[512 * 2..].iter().step_by(2).copied().collect();
+        let right_tail: Vec<f32> = out[512 * 2 + 1..].iter().step_by(2).copied().collect();
+        assert!(rms_of(&right_tail) > rms_of(&left_tail) * 3.0);
+        let guard = graph.lock().unwrap();
+        let AudioGraphNode::DynamicsCompressor(comp) = &guard.nodes()[3] else {
+            panic!("expected compressor node");
+        };
+        assert!(comp.reduction_db() < -3.0, "got {}", comp.reduction_db());
     }
 }
