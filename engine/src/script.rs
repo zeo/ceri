@@ -86,7 +86,9 @@ mod urls;
 mod viewtransitions;
 mod vm;
 mod wasm_api;
+mod webcodecs;
 mod webgl;
+mod webgpu;
 mod websocket;
 mod xhr;
 mod xpath;
@@ -781,6 +783,7 @@ enum Builtin {
     WindowAlert,
     WindowConfirm,
     WindowPrompt,
+    WindowPrint,
     WindowOpen,
     WindowGetSelection,
     ClipboardReadText,
@@ -1257,6 +1260,9 @@ pub struct ScriptRuntime {
     file_picker: Option<Rc<dyn FilePicker>>,
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
     script_dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
+    print_handler: Option<Rc<dyn Fn()>>,
+    print_requests: u32,
+    printing: bool,
     display: Option<Display>,
     screen_object: RefCell<Option<Value>>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -1327,6 +1333,7 @@ pub struct ScriptRuntime {
     next_async_eval_order: u64,
     crypto_keys: HashMap<usize, CryptoKeyData>,
     wasm_state: wasm_api::WasmRuntimeState,
+    test262_module_source: Option<ObjectHandle>,
     // one import.meta object per module, so what a module stores on it stays there
     import_metas: HashMap<String, ObjectHandle>,
     workers: Vec<WorkerHandle>,
@@ -1638,6 +1645,7 @@ pub(crate) struct ModuleNamespace {
     values: BTreeMap<String, Value>,
     object: Rc<RefCell<Option<Value>>>,
     deferred_object: Rc<RefCell<Option<Value>>>,
+    module_source: Option<Value>,
 }
 
 impl ModuleNamespace {
@@ -1647,6 +1655,7 @@ impl ModuleNamespace {
             values,
             object: Rc::new(RefCell::new(None)),
             deferred_object: Rc::new(RefCell::new(None)),
+            module_source: None,
         }
     }
 }
@@ -2373,6 +2382,7 @@ impl ScriptRuntime {
             ("scrollTo", Value::builtin(Builtin::WindowScrollTo)),
             ("scroll", Value::builtin(Builtin::WindowScrollTo)),
             ("scrollBy", Value::builtin(Builtin::WindowScrollBy)),
+            ("print", Value::builtin(Builtin::WindowPrint)),
         ] {
             values.values.insert(name.to_string(), value);
         }
@@ -2527,6 +2537,9 @@ impl ScriptRuntime {
             file_picker: None,
             clipboard_provider: None,
             script_dialogs: None,
+            print_handler: None,
+            print_requests: 0,
+            printing: false,
             display: None,
             screen_object: RefCell::new(None),
             bridge: None,
@@ -2580,6 +2593,7 @@ impl ScriptRuntime {
             next_async_eval_order: 0,
             crypto_keys: HashMap::default(),
             wasm_state: wasm_api::WasmRuntimeState::default(),
+            test262_module_source: None,
             import_metas: HashMap::default(),
             workers: Vec::new(),
             worker_sender: None,
@@ -3153,6 +3167,11 @@ impl ScriptRuntime {
     // exposes a multi-realm host object ($262) for ECMAScript conformance suites
     pub fn install_test262_host(&mut self) {
         let _heap = heap::enter(self.heap_id);
+        let source_obj = new_object(JsObject::with_prototype(
+            Some(self.intrinsics.wasm.abstract_module_source_proto.clone()),
+            ObjectClass::Ordinary,
+        ));
+        self.test262_module_source = Some(source_obj);
         let host = self.build_host_realm_object(0, Value::Window);
         self.global
             .borrow_mut()
@@ -3311,6 +3330,12 @@ impl ScriptRuntime {
         host.define(
             "agent".to_string(),
             object::Property::data(Value::Object(agent)),
+        );
+        host.define(
+            "AbstractModuleSource".to_string(),
+            object::Property::data(Value::Object(
+                intrinsics.wasm.abstract_module_source.clone(),
+            )),
         );
         Value::Object(object::new_object(host))
     }
@@ -3486,6 +3511,14 @@ impl ScriptRuntime {
         dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
     ) {
         self.script_dialogs = dialogs;
+    }
+
+    pub fn set_print_handler(&mut self, handler: Option<Rc<dyn Fn()>>) {
+        self.print_handler = handler;
+    }
+
+    pub fn take_print_requests(&mut self) -> u32 {
+        std::mem::take(&mut self.print_requests)
     }
 
     // a page script that throws or fails to parse is reported as uncaught, as browsers do,
@@ -5459,6 +5492,14 @@ impl ScriptRuntime {
             "open" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowOpen)),
             "confirm" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowConfirm)),
             "prompt" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowPrompt)),
+            "print" if self.worker_sender.is_none() => Ok(self
+                .global
+                .borrow()
+                .get("print")
+                .unwrap_or_else(|| Value::builtin(Builtin::WindowPrint))),
+            "onbeforeprint" | "onafterprint" if self.worker_sender.is_none() => {
+                Ok(self.global.borrow().get(property).unwrap_or(Value::Null))
+            }
             // a top-level window is its own self, top and parent, with no frames in it
             "self" | "window" | "frames" => Ok(Value::Window),
             "top" | "parent" if self.worker_sender.is_none() => Ok(Value::Window),
@@ -5554,7 +5595,7 @@ impl ScriptRuntime {
                 .service_workers
                 .clone()
                 .map_or(Value::Undefined, Value::Object),
-            "gpu" => Value::Object(self.intrinsics.navigator_apis.gpu.clone()),
+            "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
             "userActivation" => {
                 Value::Object(self.intrinsics.navigator_apis.user_activation.clone())
             }
@@ -6761,6 +6802,7 @@ impl ScriptRuntime {
             );
             runtime.worker_sender = Some(event_sender.clone());
             runtime.worker_script_type = Some(worker_type);
+            runtime.global.borrow_mut().values.remove("print");
             runtime
                 .global
                 .borrow_mut()
@@ -9223,6 +9265,7 @@ impl ScriptRuntime {
             | Builtin::WindowAlert
             | Builtin::WindowConfirm
             | Builtin::WindowPrompt
+            | Builtin::WindowPrint
             | Builtin::LocationAssign
             | Builtin::LocationReplace
             | Builtin::LocationReload
@@ -9852,6 +9895,32 @@ impl ScriptRuntime {
                         Value::Undefined
                     }
                 })
+            }
+            Builtin::WindowPrint => {
+                if self.worker_sender.is_some() || self.printing {
+                    return Ok(Value::Undefined);
+                }
+                self.printing = true;
+                let before = self.fire(
+                    ListenerTarget::Window,
+                    "beforeprint",
+                    HostEventFields::default(),
+                );
+                if before.is_ok() {
+                    self.print_requests = self.print_requests.saturating_add(1);
+                    if let Some(handler) = self.print_handler.clone() {
+                        handler();
+                    }
+                }
+                let after = self.fire(
+                    ListenerTarget::Window,
+                    "afterprint",
+                    HostEventFields::default(),
+                );
+                self.printing = false;
+                before?;
+                after?;
+                Ok(Value::Undefined)
             }
             Builtin::LocationAssign => {
                 let reference = arguments
@@ -18856,6 +18925,9 @@ impl ScriptRuntime {
             file_picker: _,
             clipboard_provider: _,
             script_dialogs: _,
+            print_handler: _,
+            print_requests: _,
+            printing: _,
             display: _,
             screen_object: _,
             scroll_offsets: _,
@@ -18908,6 +18980,7 @@ impl ScriptRuntime {
             next_async_eval_order: _,
             crypto_keys: _,
             wasm_state: _,
+            test262_module_source: _,
             import_metas: _,
             workers: _,
             worker_sender: _,
@@ -19147,6 +19220,12 @@ impl ScriptRuntime {
             if let Some(object) = namespace.deferred_object.borrow().as_ref() {
                 tracer.trace_value(object);
             }
+            if let Some(source) = &namespace.module_source {
+                tracer.trace_value(source);
+            }
+        }
+        if let Some(source) = &self.test262_module_source {
+            tracer.mark_object(source.clone());
         }
         for module in self.cyclic_modules.values() {
             module.trace(tracer);

@@ -29,6 +29,29 @@ impl DomMember {
     }
 
     #[inline]
+    pub(super) fn is_leaf_hot(self) -> bool {
+        matches!(
+            (self.entry.0, self.access),
+            (
+                "setAttribute" | "removeAttribute" | "getAttribute",
+                Access::Call
+            ) | (
+                "firstChild"
+                    | "lastChild"
+                    | "nextSibling"
+                    | "previousSibling"
+                    | "parentNode"
+                    | "nodeType"
+                    | "nodeName"
+                    | "style"
+                    | "className"
+                    | "data",
+                Access::Get
+            )
+        )
+    }
+
+    #[inline]
     pub(super) fn is_hot(self) -> bool {
         matches!(
             (self.entry.0, self.access),

@@ -31,9 +31,6 @@ pub(super) enum NavFunction {
     RegisterWorker,
     GetRegistration,
     GetRegistrations,
-    // nor WebGPU: no adapter is a valid answer to requestAdapter
-    RequestAdapter,
-    PreferredCanvasFormat,
     // a granted lock's callback runs
     GrantLock(Rc<LockRequest>),
     // the promise a lock's callback handed back settled, and the lock goes
@@ -103,7 +100,6 @@ pub(super) struct NavigatorInterfaces {
     permission_status: ObjectHandle,
     pub(super) media_devices: ObjectHandle,
     pub(super) service_workers: ObjectHandle,
-    pub(super) gpu: ObjectHandle,
 }
 
 use std::cell::Cell;
@@ -202,31 +198,13 @@ pub(super) fn create(
         NavFunction::GetRegistrations,
         0,
     );
-    let gpu_prototype = plain(object_prototype, "GPU");
-    method(
-        &gpu_prototype,
-        "requestAdapter",
-        NavFunction::RequestAdapter,
-        0,
-    );
-    method(
-        &gpu_prototype,
-        "getPreferredCanvasFormat",
-        NavFunction::PreferredCanvasFormat,
-        0,
-    );
     for (prototype, name) in [
         (&media_devices, "MediaDevices"),
         (&service_workers, "ServiceWorkerContainer"),
-        (&gpu_prototype, "GPU"),
     ] {
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, prototype);
         globals.push((name, Value::Object(constructor)));
     }
-    let gpu = new_object(JsObject::with_prototype(
-        Some(gpu_prototype),
-        ObjectClass::Ordinary,
-    ));
     NavigatorInterfaces {
         permissions,
         storage,
@@ -235,7 +213,6 @@ pub(super) fn create(
         permission_status,
         media_devices,
         service_workers,
-        gpu,
     }
 }
 
@@ -531,8 +508,6 @@ impl ScriptRuntime {
             NavFunction::GetRegistrations => Ok(Value::Promise(
                 self.fulfilled_promise(Self::new_array(Vec::new())),
             )),
-            NavFunction::RequestAdapter => Ok(Value::Promise(self.fulfilled_promise(Value::Null))),
-            NavFunction::PreferredCanvasFormat => Ok(Value::String("bgra8unorm".into())),
             NavFunction::LocksQuery => {
                 let queue = self.lock_queue.borrow().clone();
                 let (held, pending): (Vec<_>, Vec<_>) =
@@ -734,7 +709,7 @@ mod tests {
                     await navigator.mediaDevices.getUserMedia({}).catch((error) => seen.push(error.name));
                     seen.push(navigator.serviceWorker.controller, (await navigator.serviceWorker.getRegistrations()).length);
                     await navigator.serviceWorker.register("/sw.js").catch((error) => seen.push(error.name));
-                    seen.push(navigator.gpu instanceof GPU, await navigator.gpu.requestAdapter(), navigator.gpu.getPreferredCanvasFormat());
+                    seen.push(navigator.gpu instanceof GPU, (await navigator.gpu.requestAdapter()) instanceof GPUAdapter, navigator.gpu.getPreferredCanvasFormat());
                     seen.push(new DOMQuad() instanceof DOMQuad);
                     document.getElementById("out").textContent = seen.join("|");
                 })();
@@ -745,7 +720,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some(
-                "true|true|0|NotAllowedError|TypeError||0|NotSupportedError|true||bgra8unorm|true"
+                "true|true|0|NotAllowedError|TypeError||0|NotSupportedError|true|true|bgra8unorm|true"
             )
         );
     }

@@ -99,6 +99,7 @@ struct ModuleRecord {
     // each specifier this module requested, in source order, with kind, deferred flag, and key
     dependencies: Vec<(String, ast::ImportKind, bool, String)>,
     evaluated: bool,
+    module_source: Option<Value>,
 }
 
 impl ModuleRecord {
@@ -184,9 +185,12 @@ impl ScriptRuntime {
             self.link(&mut graph)?;
             let keys = graph.order.clone();
             for current in &keys {
-                let namespace = graph.namespaces.remove(current).unwrap_or_else(|| {
+                let mut namespace = graph.namespaces.remove(current).unwrap_or_else(|| {
                     ModuleNamespace::with_key(current.as_str(), BTreeMap::new())
                 });
+                if let Some(record) = graph.records.get(current) {
+                    namespace.module_source = record.module_source.clone();
+                }
                 self.module_cache.insert(current.clone(), namespace);
             }
             for current in &keys {
@@ -710,6 +714,14 @@ impl ScriptRuntime {
             let Some(base_url) = pending.base_url.clone() else {
                 return Err(runtime_error("dynamic import requires a document URL"));
             };
+            if pending.source_phase
+                && pending.specifier == "<module source>"
+                && let Some(src_obj) = self.test262_module_source.clone()
+            {
+                let mut ns = ModuleNamespace::with_key("source:<module source>", BTreeMap::new());
+                ns.module_source = Some(Value::Object(src_obj));
+                return Ok((ns, Vec::new()));
+            }
             let specifier_val = Value::String(pending.specifier.clone().into());
             let normalized = pending.type_attribute.clone().map(|kind| {
                 let with_obj = self.object_from_entries(vec![("type".to_string(), kind)]);
@@ -735,6 +747,12 @@ impl ScriptRuntime {
                 self.settle_promise(&pending.result, PromiseOutcome::Rejected(reason));
             }
             Ok((namespace, eval_promises)) => {
+                if pending.source_phase
+                    && let Some(src_val) = namespace.module_source.clone()
+                {
+                    self.settle_promise(&pending.result, PromiseOutcome::Fulfilled(src_val));
+                    return Ok(Value::Undefined);
+                }
                 let mut waiting = Vec::new();
                 for promise in eval_promises {
                     let outcome = promise.borrow().outcome.clone();
@@ -862,6 +880,7 @@ impl ScriptRuntime {
                 locals,
                 dependencies: Vec::new(),
                 evaluated: true,
+                module_source: None,
             },
         );
         Ok(())
@@ -904,6 +923,9 @@ impl ScriptRuntime {
                 Some((from, kind, false, ast::ImportBinding::Namespace(_))) => {
                     module.namespace_exports.push((from, kind, exported))
                 }
+                Some((from, kind, _, ast::ImportBinding::Source(_))) => {
+                    module.source_exports.push((from, kind, exported))
+                }
                 _ => exports.push((exported, slot)),
             }
         }
@@ -940,9 +962,41 @@ impl ScriptRuntime {
                 locals,
                 dependencies: Vec::new(),
                 evaluated: false,
+                module_source: None,
             },
         );
         for (specifier, kind, deferred) in requested {
+            if &*specifier == "<module source>"
+                && let Some(src_obj) = self.test262_module_source.clone()
+            {
+                let dependency = "source:<module source>".to_string();
+                if let Some(record) = graph.records.get_mut(&key) {
+                    record.dependencies.push((
+                        specifier.to_string(),
+                        kind.clone(),
+                        deferred,
+                        dependency.clone(),
+                    ));
+                }
+                if !graph.records.contains_key(&dependency)
+                    && !self.module_cache.contains_key(&dependency)
+                {
+                    graph.order.push(dependency.clone());
+                    graph.records.insert(
+                        dependency,
+                        ModuleRecord {
+                            url: url.clone(),
+                            module: None,
+                            scope: None,
+                            locals: BTreeMap::new(),
+                            dependencies: Vec::new(),
+                            evaluated: true,
+                            module_source: Some(Value::Object(src_obj)),
+                        },
+                    );
+                }
+                continue;
+            }
             let mapped = self.import_map.resolve(&specifier, &url);
             let target_ref = mapped.as_deref().unwrap_or(&specifier);
             let (dependency_url, bytes) = loader.load_module_bytes(&url, target_ref, &kind)?;
@@ -1022,6 +1076,26 @@ impl ScriptRuntime {
                 return ExportResolution::NotFound;
             }
         }
+        for (from, kind, alias) in &module.source_exports {
+            if &**alias == name {
+                let Some(source) = record.dependency(from, kind) else {
+                    return ExportResolution::NotFound;
+                };
+                if let Some(src_val) = graph
+                    .records
+                    .get(source)
+                    .and_then(|r| r.module_source.clone())
+                    .or_else(|| {
+                        self.module_cache
+                            .get(source)
+                            .and_then(|ns| ns.module_source.clone())
+                    })
+                {
+                    return ExportResolution::Found(src_val);
+                }
+                return ExportResolution::NotFound;
+            }
+        }
         if name == "default" {
             return ExportResolution::NotFound;
         }
@@ -1074,6 +1148,12 @@ impl ScriptRuntime {
             names.extend(
                 module
                     .namespace_exports
+                    .iter()
+                    .map(|(_, _, alias)| alias.to_string()),
+            );
+            names.extend(
+                module
+                    .source_exports
                     .iter()
                     .map(|(_, _, alias)| alias.to_string()),
             );
@@ -1206,6 +1286,25 @@ impl ScriptRuntime {
                                         self.deferred_namespace_object(&ns)
                                     } else {
                                         self.namespace_object(&ns)
+                                    }
+                                }
+                            }
+                            ast::ImportBinding::Source(_) => {
+                                match graph
+                                    .records
+                                    .get(&source)
+                                    .and_then(|r| r.module_source.clone())
+                                    .or_else(|| {
+                                        self.module_cache
+                                            .get(&source)
+                                            .and_then(|ns| ns.module_source.clone())
+                                    }) {
+                                    Some(src_val) => src_val,
+                                    None => {
+                                        return Err(self.throw_error(
+                                            "SyntaxError",
+                                            "source text modules do not have a source phase representation",
+                                        ));
                                     }
                                 }
                             }

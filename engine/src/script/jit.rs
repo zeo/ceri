@@ -115,6 +115,12 @@ pub(super) struct FastFrame {
     callee_regs: *mut Value,
     caller_next_pc: u32,
     caller_max_pushes: u32,
+    saved_scope_ptrs: [*mut Value; 2],
+    saved_scope_lens: [usize; 2],
+    saved_cached_scope_raw: u64,
+    saved_cached_scope_depth: u8,
+    scope_restore_count: u8,
+    _pad: [u8; 22],
 }
 
 impl FastFrame {
@@ -128,11 +134,17 @@ impl FastFrame {
             callee_regs: std::ptr::null_mut(),
             caller_next_pc: 0,
             caller_max_pushes: 0,
+            saved_scope_ptrs: [std::ptr::null_mut(); 2],
+            saved_scope_lens: [0; 2],
+            saved_cached_scope_raw: 0,
+            saved_cached_scope_depth: 0,
+            scope_restore_count: 0,
+            _pad: [0; 22],
         }
     }
 }
 
-const _: () = assert!(std::mem::size_of::<FastFrame>() == 64);
+const _: () = assert!(std::mem::size_of::<FastFrame>() == 128);
 
 const OFF_FF_CALLEE_THIS: i32 = offset_of!(FastFrame, callee_this) as i32;
 const OFF_FF_CALLER_RET_TARGET: i32 = offset_of!(FastFrame, caller_return_target) as i32;
@@ -142,6 +154,13 @@ const OFF_FF_CALLER_THIS_PTR: i32 = offset_of!(FastFrame, caller_this_ptr) as i3
 const OFF_FF_CALLEE_REGS: i32 = offset_of!(FastFrame, callee_regs) as i32;
 const OFF_FF_CALLER_NEXT_PC: i32 = offset_of!(FastFrame, caller_next_pc) as i32;
 const OFF_FF_CALLER_MAX_PUSHES: i32 = offset_of!(FastFrame, caller_max_pushes) as i32;
+const OFF_FF_SAVED_SCOPE_PTR0: i32 = offset_of!(FastFrame, saved_scope_ptrs) as i32;
+const OFF_FF_SAVED_SCOPE_PTR1: i32 = OFF_FF_SAVED_SCOPE_PTR0 + 8;
+const OFF_FF_SAVED_SCOPE_LEN0: i32 = offset_of!(FastFrame, saved_scope_lens) as i32;
+const OFF_FF_SAVED_SCOPE_LEN1: i32 = OFF_FF_SAVED_SCOPE_LEN0 + 8;
+const OFF_FF_SAVED_CACHED_SCOPE_RAW: i32 = offset_of!(FastFrame, saved_cached_scope_raw) as i32;
+const OFF_FF_SAVED_CACHED_SCOPE_DEPTH: i32 = offset_of!(FastFrame, saved_cached_scope_depth) as i32;
+const OFF_FF_SCOPE_RESTORE: i32 = offset_of!(FastFrame, scope_restore_count) as i32;
 
 const CALL_IC_EMPTY: u8 = 0;
 const CALL_IC_FAST_JS: u8 = 1;
@@ -155,6 +174,8 @@ struct CallIc {
     callee_handle: u64,
     target_ptr: *const u8,
     scope_raw: u64,
+    scope_ptr0: *mut Value,
+    scope_len0: usize,
     reg_count: u16,
     max_pushes: u16,
     max_scope_depth: u8,
@@ -169,6 +190,8 @@ impl CallIc {
         callee_handle: 0,
         target_ptr: std::ptr::null(),
         scope_raw: 0,
+        scope_ptr0: std::ptr::null_mut(),
+        scope_len0: 0,
         reg_count: 0,
         max_pushes: 0,
         max_scope_depth: 0,
@@ -179,6 +202,8 @@ impl CallIc {
     };
 }
 
+const _: () = assert!(std::mem::size_of::<CallIc>() == 64);
+
 #[inline(always)]
 fn copy_value_bits(val: &Value) -> [u64; 2] {
     debug_assert!(val.is_copy());
@@ -188,6 +213,8 @@ fn copy_value_bits(val: &Value) -> [u64; 2] {
 const OFF_CALL_IC_HANDLE: i32 = offset_of!(CallIc, callee_handle) as i32;
 const OFF_CALL_IC_TARGET_PTR: i32 = offset_of!(CallIc, target_ptr) as i32;
 const OFF_CALL_IC_SCOPE_RAW: i32 = offset_of!(CallIc, scope_raw) as i32;
+const OFF_CALL_IC_SCOPE_PTR0: i32 = offset_of!(CallIc, scope_ptr0) as i32;
+const OFF_CALL_IC_SCOPE_LEN0: i32 = offset_of!(CallIc, scope_len0) as i32;
 const OFF_CALL_IC_REG_COUNT: i32 = offset_of!(CallIc, reg_count) as i32;
 const OFF_CALL_IC_MAX_PUSHES: i32 = offset_of!(CallIc, max_pushes) as i32;
 const OFF_CALL_IC_MAX_SCOPE_DEPTH: i32 = offset_of!(CallIc, max_scope_depth) as i32;
@@ -1834,8 +1861,58 @@ extern "sysv64" fn helper_define_field(
     }
 }
 
+#[inline(always)]
+unsafe fn fast_frame_closure<'a>(heap: &'a Heap, ff: &FastFrame) -> Option<&'a Rc<Closure>> {
+    unsafe {
+        let callee_val = &*ff.callee_regs.sub(1);
+        match callee_val {
+            Value::Object(obj) => {
+                let borrowed = heap.object_ref(obj)?;
+                match &borrowed.class {
+                    ObjectClass::Function(closure) => Some(closure),
+                    ObjectClass::Bound(bound) => match &bound.target {
+                        Value::Object(target_h) => match &heap.object_ref(target_h)?.class {
+                            ObjectClass::Function(closure) => Some(closure),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 extern "sysv64" fn helper_closure(run: *mut JitRun, child_idx: u32, out: *mut Value) {
     unsafe {
+        let ctx = &(*run).ctx;
+        if ctx.fast_depth > 0 {
+            let heap = &*ctx.heap;
+            let ff = &*ctx.fast_frames.add(ctx.fast_depth as usize - 1);
+            if let Some(closure) = fast_frame_closure(heap, ff) {
+                let child = closure
+                    .code
+                    .children
+                    .get_unchecked(child_idx as usize)
+                    .clone();
+                let scope = if child.captures_nothing {
+                    None
+                } else {
+                    closure.scope.clone()
+                };
+                let home = if child.kind == super::ast::FunctionKind::Arrow {
+                    closure.home()
+                } else {
+                    None
+                };
+                let lexical_this = child.uses_lexical_this.then(|| ff.callee_this.clone());
+                let val = (*ctx.rt).jit_make_closure_from(heap, child, scope, home, lexical_this);
+                std::ptr::write(out, val);
+                return;
+            }
+        }
         ensure_materialized(run);
         let ctx = &(*run).ctx;
         let val = (*ctx.rt).jit_make_closure(&*ctx.heap, ctx.top, child_idx);
@@ -3428,6 +3505,54 @@ unsafe fn try_fast_leaf_string(
 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline(never))]
+unsafe fn try_fast_leaf_dom(
+    ctx: &mut JitCtx,
+    member: super::interfaces::DomMember,
+    call: LeafCall,
+) -> bool {
+    let LeafCall {
+        count: count_usize,
+        arg_start,
+        return_base,
+        ..
+    } = call;
+    unsafe {
+        if count_usize > 4 || !(*ctx.rt).custom_definitions.is_empty() || !member.is_leaf_hot() {
+            return false;
+        }
+        let stack_ptr = ctx.stack_ptr;
+        if !matches!(&*stack_ptr.add(return_base), Value::Element(_)) {
+            return false;
+        }
+        let mut args = [
+            Value::Undefined,
+            Value::Undefined,
+            Value::Undefined,
+            Value::Undefined,
+        ];
+        for (i, slot) in args.iter_mut().take(count_usize).enumerate() {
+            *slot = std::ptr::read(stack_ptr.add(arg_start + i));
+        }
+        let this = std::ptr::read(stack_ptr.add(return_base));
+        let outcome = (*ctx.rt).call_dom_hot(member, &this, &args[..count_usize]);
+        for slot in &mut args[..count_usize] {
+            std::mem::replace(slot, Value::Undefined).fast_drop();
+        }
+        std::mem::forget(args);
+        this.fast_drop();
+        match outcome {
+            Ok(Some(value)) => {
+                std::ptr::write(stack_ptr.add(return_base), value);
+                ctx.sp = stack_ptr.add(return_base + 1);
+                true
+            }
+            _ => unreachable!("is_leaf_hot DOM members are infallible on Value::Element"),
+        }
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 unsafe fn try_fast_leaf_native(
     ctx: &mut JitCtx,
     heap: &Heap,
@@ -3482,6 +3607,7 @@ unsafe fn try_fast_leaf_native(
                 try_fast_leaf_collection(ctx, heap, *col_m, call)
             }
             Native::String(method) if is_method => try_fast_leaf_string(ctx, *method, call),
+            Native::Dom(member) if is_method => try_fast_leaf_dom(ctx, *member, call),
             _ => false,
         }
     }
@@ -3886,8 +4012,11 @@ unsafe fn helper_call_scoped(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
 unsafe fn populate_call_ic_js(
+    heap: &Heap,
     call_ic: *mut CallIc,
     callee_handle: u64,
     entry_target: *const u8,
@@ -3928,11 +4057,22 @@ unsafe fn populate_call_ic_js(
     } else {
         return;
     };
+    let (scope_ptr0, scope_len0) = if closure.code.max_scope_depth == 1
+        && let Some(s0) = closure.scope.as_ref()
+        && let Some((ptr0, len0, _)) = unsafe { heap.scope_slots_fast(s0) }
+        && !ptr0.is_null()
+    {
+        (ptr0, len0)
+    } else {
+        (std::ptr::null_mut(), 0)
+    };
     unsafe {
         let ic = &mut *call_ic;
         ic.callee_handle = callee_handle;
         ic.target_ptr = entry_target;
         ic.scope_raw = scope_raw(&closure.scope);
+        ic.scope_ptr0 = scope_ptr0;
+        ic.scope_len0 = scope_len0;
         ic.reg_count = closure.code.registers;
         ic.max_pushes = closure.code.max_pushes as u16;
         ic.max_scope_depth = closure.code.max_scope_depth;
@@ -3942,7 +4082,82 @@ unsafe fn populate_call_ic_js(
     }
 }
 
-#[inline(always)]
+#[derive(Clone, Copy)]
+enum FastScopeSwitch {
+    Same,
+    Switch1 {
+        raw: u64,
+        ptr0: *mut Value,
+        len0: usize,
+    },
+    Switch2 {
+        raw: u64,
+        ptr0: *mut Value,
+        len0: usize,
+        ptr1: *mut Value,
+        len1: usize,
+    },
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
+unsafe fn resolve_fast_scope(
+    ctx: &JitCtx,
+    heap: &Heap,
+    closure: &Closure,
+) -> Option<FastScopeSwitch> {
+    let max_scope_depth = closure.code.max_scope_depth;
+    if max_scope_depth == 0 {
+        return Some(FastScopeSwitch::Same);
+    }
+    let new_scope_raw = scope_raw(&closure.scope);
+    if new_scope_raw == 0 {
+        return None;
+    }
+    if ctx.cached_scope_raw == new_scope_raw && ctx.cached_scope_depth >= max_scope_depth {
+        return Some(FastScopeSwitch::Same);
+    }
+    if max_scope_depth == 1 {
+        let s0 = closure.scope.as_ref()?;
+        let (ptr0, len0, _) = unsafe { heap.scope_slots_fast(s0)? };
+        if ptr0.is_null() {
+            return None;
+        }
+        return Some(FastScopeSwitch::Switch1 {
+            raw: new_scope_raw,
+            ptr0,
+            len0,
+        });
+    }
+    if max_scope_depth == 2 {
+        let s0 = closure.scope.as_ref()?;
+        let (ptr0, len0, parent) = unsafe { heap.scope_slots_fast(s0)? };
+        if ptr0.is_null() {
+            return None;
+        }
+        let (ptr1, len1) = match parent.as_ref() {
+            Some(s1) => {
+                let (p1, l1, _) = unsafe { heap.scope_slots_fast(s1)? };
+                if p1.is_null() {
+                    return None;
+                }
+                (p1, l1)
+            }
+            None => (std::ptr::null_mut(), 0),
+        };
+        return Some(FastScopeSwitch::Switch2 {
+            raw: new_scope_raw,
+            ptr0,
+            len0,
+            ptr1,
+            len1,
+        });
+    }
+    None
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn push_fast_frame_rust(
     ctx: &mut JitCtx,
@@ -3956,6 +4171,7 @@ unsafe fn push_fast_frame_rust(
     this: Value,
     next_pc: usize,
     return_target: *const u8,
+    scope_switch: FastScopeSwitch,
 ) -> u32 {
     unsafe {
         let stack_ptr = ctx.stack_ptr;
@@ -3981,6 +4197,43 @@ unsafe fn push_fast_frame_rust(
         ff.callee_regs = stack_ptr.add(arg_start);
         ff.caller_next_pc = next_pc as u32;
         ff.caller_max_pushes = ctx.max_pushes as u32;
+        match scope_switch {
+            FastScopeSwitch::Same => {
+                ff.scope_restore_count = 0;
+            }
+            FastScopeSwitch::Switch1 { raw, ptr0, len0 } => {
+                ff.saved_scope_ptrs[0] = ctx.scope_ptrs[0];
+                ff.saved_scope_lens[0] = ctx.scope_lens[0];
+                ff.saved_cached_scope_raw = ctx.cached_scope_raw;
+                ff.saved_cached_scope_depth = ctx.cached_scope_depth;
+                ff.scope_restore_count = 1;
+                ctx.scope_ptrs[0] = ptr0;
+                ctx.scope_lens[0] = len0;
+                ctx.cached_scope_raw = raw;
+                ctx.cached_scope_depth = 1;
+            }
+            FastScopeSwitch::Switch2 {
+                raw,
+                ptr0,
+                len0,
+                ptr1,
+                len1,
+            } => {
+                ff.saved_scope_ptrs[0] = ctx.scope_ptrs[0];
+                ff.saved_scope_lens[0] = ctx.scope_lens[0];
+                ff.saved_scope_ptrs[1] = ctx.scope_ptrs[1];
+                ff.saved_scope_lens[1] = ctx.scope_lens[1];
+                ff.saved_cached_scope_raw = ctx.cached_scope_raw;
+                ff.saved_cached_scope_depth = ctx.cached_scope_depth;
+                ff.scope_restore_count = 2;
+                ctx.scope_ptrs[0] = ptr0;
+                ctx.scope_lens[0] = len0;
+                ctx.scope_ptrs[1] = ptr1;
+                ctx.scope_lens[1] = len1;
+                ctx.cached_scope_raw = raw;
+                ctx.cached_scope_depth = 2;
+            }
+        }
         ctx.max_pushes = max_pushes;
         ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
         ctx.sp = stack_ptr.add(new_len);
@@ -4005,6 +4258,16 @@ unsafe fn pop_fast_frame_after_leaf(ctx: &mut JitCtx) -> u32 {
             cur = cur.add(1);
         }
         std::ptr::replace(&mut ff.callee_this, Value::Undefined).fast_drop();
+        if ff.scope_restore_count != 0 {
+            ctx.scope_ptrs[0] = ff.saved_scope_ptrs[0];
+            ctx.scope_lens[0] = ff.saved_scope_lens[0];
+            if ff.scope_restore_count > 1 {
+                ctx.scope_ptrs[1] = ff.saved_scope_ptrs[1];
+                ctx.scope_lens[1] = ff.saved_scope_lens[1];
+            }
+            ctx.cached_scope_raw = ff.saved_cached_scope_raw;
+            ctx.cached_scope_depth = ff.saved_cached_scope_depth;
+        }
         std::ptr::write(ff.caller_return_base, ret_val);
         ctx.sp = ff.caller_return_base.add(1);
         ctx.regs = ff.caller_regs;
@@ -4060,6 +4323,7 @@ unsafe fn helper_call_bound(
                             Value::Window
                         };
                         populate_call_ic_js(
+                            heap,
                             call_ic,
                             callee_bits,
                             entry_target,
@@ -4070,17 +4334,11 @@ unsafe fn helper_call_bound(
                         );
                         let reg_count = closure.code.registers as usize;
                         let max_pushes = closure.code.max_pushes as usize;
-                        let max_scope_depth = closure.code.max_scope_depth;
-                        let new_scope_raw = scope_raw(&closure.scope);
-                        let scope_ok = max_scope_depth == 0
-                            || (new_scope_raw != 0
-                                && ctx.cached_scope_raw == new_scope_raw
-                                && ctx.cached_scope_depth >= max_scope_depth);
                         let cap_slots = (ctx.stack_end as usize - stack_ptr as usize)
                             / std::mem::size_of::<Value>();
                         if ctx.fast_depth < ctx.fast_limit
-                            && scope_ok
                             && arg_start + reg_count + max_pushes <= cap_slots
+                            && let Some(scope_switch) = resolve_fast_scope(ctx, heap, closure)
                         {
                             if is_method {
                                 let old =
@@ -4099,6 +4357,7 @@ unsafe fn helper_call_bound(
                                 this,
                                 next_pc,
                                 return_target,
+                                scope_switch,
                             );
                         }
                         Some((
@@ -4287,6 +4546,7 @@ extern "sysv64" fn helper_call(
                                 let entry_target = jit.target(closure.code.entry);
                                 if fast_call == 1 {
                                     populate_call_ic_js(
+                                        heap,
                                         call_ic,
                                         obj.raw_bits(),
                                         entry_target,
@@ -4295,6 +4555,51 @@ extern "sysv64" fn helper_call(
                                         is_method,
                                         None,
                                     );
+                                    let reg_count = closure.code.registers as usize;
+                                    let max_pushes = closure.code.max_pushes as usize;
+                                    let arg_start = (arg_start_ptr as usize - stack_ptr as usize)
+                                        / std::mem::size_of::<Value>();
+                                    let cap_slots = (ctx.stack_end as usize - stack_ptr as usize)
+                                        / std::mem::size_of::<Value>();
+                                    if ctx.fast_depth < ctx.fast_limit
+                                        && arg_start + reg_count + max_pushes <= cap_slots
+                                        && let Some(scope_switch) =
+                                            resolve_fast_scope(ctx, heap, closure)
+                                    {
+                                        let return_base = arg_start - 1 - usize::from(is_method);
+                                        let raw_this = if is_method {
+                                            std::ptr::replace(
+                                                stack_ptr.add(return_base),
+                                                Value::Undefined,
+                                            )
+                                        } else {
+                                            Value::Undefined
+                                        };
+                                        let this = if closure.code.uses_lexical_this {
+                                            raw_this.fast_drop();
+                                            closure.lexical_this().unwrap_or(Value::Undefined)
+                                        } else if closure.code.strict_or_arrow
+                                            || !matches!(raw_this, Value::Undefined | Value::Null)
+                                        {
+                                            raw_this
+                                        } else {
+                                            Value::Window
+                                        };
+                                        return push_fast_frame_rust(
+                                            ctx,
+                                            arg_start,
+                                            return_base,
+                                            count_usize,
+                                            closure.code.param_slots.len(),
+                                            reg_count,
+                                            max_pushes,
+                                            entry_target,
+                                            this,
+                                            next_pc,
+                                            return_target,
+                                            scope_switch,
+                                        );
+                                    }
                                 }
                                 (fast_call, entry_target, closure.clone())
                             } else {
@@ -5464,17 +5769,11 @@ extern "sysv64" fn helper_ic_getter(
         if fast_call == 1 {
             let reg_count = closure.code.registers as usize;
             let max_pushes = closure.code.max_pushes as usize;
-            let max_scope_depth = closure.code.max_scope_depth;
-            let new_scope_raw = scope_raw(&closure.scope);
-            let scope_ok = max_scope_depth == 0
-                || (new_scope_raw != 0
-                    && ctx.cached_scope_raw == new_scope_raw
-                    && ctx.cached_scope_depth >= max_scope_depth);
             let cap_slots =
                 (ctx.stack_end as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
             if ctx.fast_depth < ctx.fast_limit
-                && scope_ok
                 && arg_start + reg_count + max_pushes <= cap_slots
+                && let Some(scope_switch) = resolve_fast_scope(ctx, heap, closure)
             {
                 let this_val = if closure.code.uses_lexical_this {
                     closure.lexical_this().unwrap_or(Value::Undefined)
@@ -5498,6 +5797,7 @@ extern "sysv64" fn helper_ic_getter(
                     this_val,
                     next_pc,
                     return_target,
+                    scope_switch,
                 );
             }
         }
@@ -5732,6 +6032,7 @@ struct Compiler<'a> {
     epilogue: usize,
     dispatch_next: usize,
     return_entry: usize,
+    call_commit_tail: usize,
     code_has_cleanup: bool,
     call_ics: Box<[std::cell::UnsafeCell<CallIc>]>,
     call_ic_next: usize,
@@ -5820,6 +6121,7 @@ impl<'a> Compiler<'a> {
         let epilogue = asm.label();
         let dispatch_next = asm.label();
         let return_entry = asm.label();
+        let call_commit_tail = asm.label();
         let mut call_ic_count = 0usize;
         let mut code_has_cleanup = false;
         for op in &code.ops {
@@ -5844,6 +6146,7 @@ impl<'a> Compiler<'a> {
             epilogue,
             dispatch_next,
             return_entry,
+            call_commit_tail,
             code_has_cleanup,
             call_ics,
             call_ic_next: 0,
@@ -5878,6 +6181,9 @@ impl<'a> Compiler<'a> {
         let fast_drop_done = self.asm.label();
         let fast_drop_this = self.asm.label();
         let fast_this_done = self.asm.label();
+        let fast_restore_scope = self.asm.label();
+        let fast_restore_meta = self.asm.label();
+        let fast_scope_done = self.asm.label();
 
         self.asm.bind(self.return_entry);
         self.asm.cmp_m32_imm(R_CTX, OFF_CTX_FAST_DEPTH, 0);
@@ -5940,12 +6246,16 @@ impl<'a> Compiler<'a> {
         self.asm.sub_ri(RAX, 1);
         self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
         self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 6);
+        self.asm.shl_ri(RAX, 7);
         self.asm.add_rr(R11, RAX);
         self.asm
             .cmp_m8_imm(R11, OFF_FF_CALLEE_THIS, VALUE_TAG_ARRAY_ITER);
         self.asm.jcc(CC_A, fast_drop_this);
         self.asm.bind(fast_this_done);
+        self.asm.movzx_r_m8(RCX, R11, OFF_FF_SCOPE_RESTORE);
+        self.asm.test_r32(RCX, RCX);
+        self.asm.jcc(CC_NE, fast_restore_scope);
+        self.asm.bind(fast_scope_done);
         self.asm.mov_r_mem(RDX, R11, OFF_FF_CALLER_RET_BASE);
         self.asm.movdqu_load(XMM0, R_SP, -VAL_SIZE);
         self.asm.movdqu_store(RDX, 0, XMM0);
@@ -5969,12 +6279,88 @@ impl<'a> Compiler<'a> {
             .call_abs(helper_drop_in_place as *const () as usize);
         self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
         self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 6);
+        self.asm.shl_ri(RAX, 7);
         self.asm.add_rr(R11, RAX);
         // keep dropped fast_frame slot initialized so drop of rt.fast_frames cannot double-free
         self.asm
             .mov_m8_imm(R11, OFF_FF_CALLEE_THIS, VALUE_TAG_UNDEFINED);
         self.asm.jmp(fast_this_done);
+
+        self.asm.bind(fast_restore_scope);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_PTR0);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_LEN0);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
+        self.asm.cmp_r8_imm(RCX, 1);
+        self.asm.jcc(CC_E, fast_restore_meta);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_PTR1);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS + 8, RAX);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_LEN1);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS + 8, RAX);
+        self.asm.bind(fast_restore_meta);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_CACHED_SCOPE_RAW);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
+        self.asm
+            .movzx_r_m8(RAX, R11, OFF_FF_SAVED_CACHED_SCOPE_DEPTH);
+        self.asm.mov_m8_r(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, RAX);
+        self.asm.jmp(fast_scope_done);
+
+        if !self.call_ics.is_empty() {
+            // shared fast-frame commit tail across all call sites in this function
+            self.asm.bind(self.call_commit_tail);
+            self.asm.mov_mem_r(RDI, OFF_FF_CALLER_REGS, R_REGS);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_THIS_PTR);
+            self.asm.mov_mem_r(RDI, OFF_FF_CALLER_THIS_PTR, RAX);
+            self.asm.mov_mem_r(RDI, OFF_FF_CALLEE_REGS, R10);
+            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_MAX_PUSHES);
+            self.asm.mov_mem32_r(RDI, OFF_FF_CALLER_MAX_PUSHES, RAX);
+            self.asm.mov_m8_r(RDI, OFF_FF_SCOPE_RESTORE, RSI);
+
+            let scope_commit_done = self.asm.label();
+            self.asm.test_r32(RSI, RSI);
+            self.asm.jcc(CC_E, scope_commit_done);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS);
+            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR0, RAX);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
+            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN0, RAX);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
+            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_RAW, RAX);
+            self.asm.movzx_r_m8(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
+            self.asm.mov_m8_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_DEPTH, RAX);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR0);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN0);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
+            self.asm.mov_m8_imm(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, 1);
+            self.asm.bind(scope_commit_done);
+
+            // off_ff_callee_this == 0 so rdi points directly to callee_this
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RDI);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
+            self.asm.sub_rr(RAX, RDX);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
+            self.asm.shr_ri(RDX, 4);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RDX);
+
+            let fill_loop = self.asm.label();
+            let fill_done = self.asm.label();
+            self.asm.cmp_r_r(R_SP, R11);
+            self.asm.jcc(CC_AE, fill_done);
+            self.asm.bind(fill_loop);
+            self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_UNDEFINED);
+            self.asm.add_ri(R_SP, VAL_SIZE);
+            self.asm.cmp_r_r(R_SP, R11);
+            self.asm.jcc(CC_B, fill_loop);
+            self.asm.bind(fill_done);
+
+            self.asm.mov_rr(R_REGS, R10);
+            self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
+            self.asm.mov_rr(R_SP, R11);
+            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
+            self.asm.jmp_r(RAX);
+        }
 
         // direct JIT-to-JIT tail jump: reloads sp/regs and jumps to next_target
         self.asm.bind(self.dispatch_next);
@@ -8466,152 +8852,13 @@ impl<'a> Compiler<'a> {
                 self.emit_mono_ic_set(ic_ptr, R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE, true, miss);
             }
             Op::Call(count) | Op::CallMethod(count) => {
-                let is_method = matches!(op, Op::CallMethod(_));
-                let call_ic_ptr = self.call_ics[self.call_ic_next].get();
-                self.call_ic_next += 1;
-                let check_native = self.asm.label();
-                let slow_call = self.asm.label();
-                self.stubs.push(Stub::CallSlow {
-                    check_native,
-                    slow_call,
-                    count: count as u32,
-                    method: u32::from(is_method),
+                self.emit_call_op(
+                    op_pc,
                     next_pc,
-                    call_ic_ptr,
-                    cont: next_label,
-                });
-                self.emit_safepoint_inline(op_pc, op_pc, false);
-                let callee_off = -((count as i32 + 1) * VAL_SIZE);
-                self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
-                self.asm.jcc(CC_NE, slow_call);
-                self.asm.mov_ri64(R9, call_ic_ptr as u64);
-                self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
-                self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-                self.asm.jcc(CC_NE, slow_call);
-                self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
-                self.asm.jcc(CC_NE, check_native);
-
-                // pure x86-64 inline fast-frame call (zero rust call, zero rc clone)
-                let scope_ok = self.asm.label();
-                self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-                self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_FAST_LIMIT);
-                self.asm.jcc(CC_AE, slow_call);
-                self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
-                self.asm.test_r32(RDX, RDX);
-                self.asm.jcc(CC_E, scope_ok);
-                self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-                self.asm.jcc(CC_A, slow_call);
-                self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
-                self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-                self.asm.jcc(CC_NE, slow_call);
-                self.asm.bind(scope_ok);
-
-                self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
-                self.asm.shl_ri(R8, 4);
-                self.asm.lea_mem(R10, R_SP, -(count as i32 * VAL_SIZE));
-                self.asm.lea_sib(R11, R10, R8, 0, 0);
-                self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
-                self.asm.shl_ri(RDX, 4);
-                self.asm.lea_sib(RCX, R11, RDX, 0, 0);
-                self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
-                self.asm.jcc(CC_A, slow_call);
-
-                let this_off = -((count as i32 + 2) * VAL_SIZE);
-                if is_method {
-                    let check_bound_recv = self.asm.label();
-                    let this_ready = self.asm.label();
-                    self.asm
-                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-                    self.asm.jcc(CC_NE, check_bound_recv);
-                    self.asm
-                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
-                    self.asm.jcc(CC_NE, this_ready);
-                    self.asm.movzx_r_m8(RCX, R_SP, this_off);
-                    self.asm.cmp_r8_imm(RCX, VALUE_TAG_UNDEFINED);
-                    self.asm.jcc(CC_E, slow_call);
-                    self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-                    self.asm.jcc(CC_E, slow_call);
-                    self.asm.jmp(this_ready);
-                    self.asm.bind(check_bound_recv);
-                    self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
-                    self.asm.jcc(CC_A, slow_call);
-                    self.asm.bind(this_ready);
-                }
-
-                // commit point: push 64-byte fast frame onto ctx.fast_frames
-                self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
-                self.asm.mov_rr(RCX, RAX);
-                self.asm.shl_ri(RCX, 6);
-                self.asm.add_rr(RDI, RCX);
-                self.asm.add_ri(RAX, 1);
-                self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
-                if is_method {
-                    let load_stack_this = self.asm.label();
-                    let this_stored = self.asm.label();
-                    self.asm
-                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-                    self.asm.jcc(CC_E, load_stack_this);
-                    self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
-                    self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-                    self.asm.jmp(this_stored);
-                    self.asm.bind(load_stack_this);
-                    self.asm.movdqu_load(XMM0, R_SP, this_off);
-                    self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-                    self.asm.bind(this_stored);
-                    self.asm.mov_m8_imm(R_SP, this_off, VALUE_TAG_UNDEFINED);
-                    self.asm.lea_mem(RCX, R_SP, this_off);
-                } else {
-                    let load_undef_this = self.asm.label();
-                    let this_stored = self.asm.label();
-                    self.asm
-                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-                    self.asm.jcc(CC_E, load_undef_this);
-                    self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
-                    self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-                    self.asm.jmp(this_stored);
-                    self.asm.bind(load_undef_this);
-                    self.asm
-                        .mov_m8_imm(RDI, OFF_FF_CALLEE_THIS, VALUE_TAG_UNDEFINED);
-                    self.asm.bind(this_stored);
-                    self.asm.lea_mem(RCX, R_SP, callee_off);
-                }
-                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_BASE, RCX);
-                self.asm.lea_rip_label(RAX, next_label);
-                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_TARGET, RAX);
-                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_REGS, R_REGS);
-                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_THIS_PTR);
-                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_THIS_PTR, RAX);
-                self.asm.mov_mem_r(RDI, OFF_FF_CALLEE_REGS, R10);
-                self.asm
-                    .mov_m32_imm(RDI, OFF_FF_CALLER_NEXT_PC, next_pc as i32);
-                self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_MAX_PUSHES);
-                self.asm.mov_mem32_r(RDI, OFF_FF_CALLER_MAX_PUSHES, RAX);
-
-                // off_ff_callee_this == 0 so rdi points directly to callee_this
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RDI);
-                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
-                self.asm.sub_rr(RAX, RDX);
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
-                self.asm.shr_ri(RDX, 4);
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RDX);
-
-                let fill_loop = self.asm.label();
-                let fill_done = self.asm.label();
-                self.asm.cmp_r_r(R_SP, R11);
-                self.asm.jcc(CC_AE, fill_done);
-                self.asm.bind(fill_loop);
-                self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_UNDEFINED);
-                self.asm.add_ri(R_SP, VAL_SIZE);
-                self.asm.cmp_r_r(R_SP, R11);
-                self.asm.jcc(CC_B, fill_loop);
-                self.asm.bind(fill_done);
-
-                self.asm.mov_rr(R_REGS, R10);
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
-                self.asm.mov_rr(R_SP, R11);
-                self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
-                self.asm.jmp_r(RAX);
-                self.block_start = next_pc;
+                    next_label,
+                    count as u32,
+                    matches!(op, Op::CallMethod(_)),
+                );
             }
             Op::TailCallMethod(count) => {
                 self.emit_safepoint_inline(op_pc, op_pc, false);
@@ -8632,6 +8879,140 @@ impl<'a> Compiler<'a> {
                 self.emit_step_op_call(op_pc, false);
             }
         }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_call_op(
+        &mut self,
+        op_pc: usize,
+        next_pc: usize,
+        next_label: usize,
+        count: u32,
+        is_method: bool,
+    ) {
+        let call_ic_ptr = self.call_ics[self.call_ic_next].get();
+        self.call_ic_next += 1;
+        let check_native = self.asm.label();
+        let slow_call = self.asm.label();
+        self.stubs.push(Stub::CallSlow {
+            check_native,
+            slow_call,
+            count,
+            method: u32::from(is_method),
+            next_pc,
+            call_ic_ptr,
+            cont: next_label,
+        });
+        self.emit_safepoint_inline(op_pc, op_pc, false);
+        let callee_off = -((count as i32 + 1) * VAL_SIZE);
+        self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
+        self.asm.jcc(CC_NE, slow_call);
+        self.asm.mov_ri64(R9, call_ic_ptr as u64);
+        self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_NE, slow_call);
+        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
+        self.asm.jcc(CC_NE, check_native);
+
+        // pure x86-64 inline fast-frame call (zero rust call, zero rc clone)
+        let scope_ok = self.asm.label();
+        let check_scope1 = self.asm.label();
+        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
+        self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_FAST_LIMIT);
+        self.asm.jcc(CC_AE, slow_call);
+        self.asm.mov_ri32(RSI, 0);
+        self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
+        self.asm.test_r32(RDX, RDX);
+        self.asm.jcc(CC_E, scope_ok);
+        self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
+        self.asm.jcc(CC_A, check_scope1);
+        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
+        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
+        self.asm.jcc(CC_E, scope_ok);
+        self.asm.bind(check_scope1);
+        self.asm.cmp_r8_imm(RDX, 1);
+        self.asm.jcc(CC_NE, slow_call);
+        self.asm.cmp_m64_imm(R9, OFF_CALL_IC_SCOPE_PTR0, 0);
+        self.asm.jcc(CC_E, slow_call);
+        self.asm.mov_ri32(RSI, 1);
+        self.asm.bind(scope_ok);
+
+        self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
+        self.asm.shl_ri(R8, 4);
+        self.asm.lea_mem(R10, R_SP, -(count as i32 * VAL_SIZE));
+        self.asm.lea_sib(R11, R10, R8, 0, 0);
+        self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
+        self.asm.shl_ri(RDX, 4);
+        self.asm.lea_sib(RCX, R11, RDX, 0, 0);
+        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
+        self.asm.jcc(CC_A, slow_call);
+
+        let this_off = -((count as i32 + 2) * VAL_SIZE);
+        if is_method {
+            let check_bound_recv = self.asm.label();
+            let this_ready = self.asm.label();
+            self.asm
+                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+            self.asm.jcc(CC_NE, check_bound_recv);
+            self.asm
+                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
+            self.asm.jcc(CC_NE, this_ready);
+            self.asm.movzx_r_m8(RCX, R_SP, this_off);
+            self.asm.cmp_r8_imm(RCX, VALUE_TAG_UNDEFINED);
+            self.asm.jcc(CC_E, slow_call);
+            self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
+            self.asm.jcc(CC_E, slow_call);
+            self.asm.jmp(this_ready);
+            self.asm.bind(check_bound_recv);
+            self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
+            self.asm.jcc(CC_A, slow_call);
+            self.asm.bind(this_ready);
+        }
+
+        // commit point: push 128-byte fast frame onto ctx.fast_frames
+        self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
+        self.asm.mov_rr(RCX, RAX);
+        self.asm.shl_ri(RCX, 7);
+        self.asm.add_rr(RDI, RCX);
+        self.asm.add_ri(RAX, 1);
+        self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
+        if is_method {
+            let load_stack_this = self.asm.label();
+            let this_stored = self.asm.label();
+            self.asm
+                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+            self.asm.jcc(CC_E, load_stack_this);
+            self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
+            self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+            self.asm.jmp(this_stored);
+            self.asm.bind(load_stack_this);
+            self.asm.movdqu_load(XMM0, R_SP, this_off);
+            self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+            self.asm.bind(this_stored);
+            self.asm.mov_m8_imm(R_SP, this_off, VALUE_TAG_UNDEFINED);
+            self.asm.lea_mem(RCX, R_SP, this_off);
+        } else {
+            let load_undef_this = self.asm.label();
+            let this_stored = self.asm.label();
+            self.asm
+                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+            self.asm.jcc(CC_E, load_undef_this);
+            self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
+            self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+            self.asm.jmp(this_stored);
+            self.asm.bind(load_undef_this);
+            self.asm
+                .mov_m8_imm(RDI, OFF_FF_CALLEE_THIS, VALUE_TAG_UNDEFINED);
+            self.asm.bind(this_stored);
+            self.asm.lea_mem(RCX, R_SP, callee_off);
+        }
+        self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_BASE, RCX);
+        self.asm.lea_rip_label(RAX, next_label);
+        self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_TARGET, RAX);
+        self.asm
+            .mov_m32_imm(RDI, OFF_FF_CALLER_NEXT_PC, next_pc as i32);
+        self.asm.jmp(self.call_commit_tail);
+        self.block_start = next_pc;
     }
 
     fn emit_stubs(&mut self) {
@@ -10576,5 +10957,89 @@ mod tests {
             out,
             "3240|1295|35|5880|2450|165|2286|hello_34:w:34|boom:prefix_0|15:prefix_0|20:prefix_0|unwind:prefix_0|46,48,50,52|435"
         );
+    }
+
+    #[test]
+    fn jit_cross_scope_fast_frames_zero_mat_closures_and_leaf_dom() {
+        let out = run_js(
+            r#"
+            "use strict";
+            let modFactor = 3;
+            function createSignal(initial) {
+                let value = initial;
+                const read = () => value;
+                const write = (v) => { value = v; return value; };
+                return [read, write];
+            }
+            function makeComponent(base) {
+                const [count, setCount] = createSignal(base);
+                // depth-2 closure capturing both component scope and module scope
+                const scaled = (k) => count() * modFactor + base + k;
+                // depth-1 closure creating child closures without losing fast frames
+                const makePair = (n) => {
+                    const f = (x) => count() + x;
+                    return f(n) + scaled(1);
+                };
+                return { count, setCount, scaled, makePair };
+            }
+            const c1 = makeComponent(2);
+            const c2 = makeComponent(5);
+            const readers = [c1.count, c2.count];
+            const scalers = [c1.scaled, c2.scaled];
+            const el = document.getElementById("out");
+            const child = document.createElement("span");
+            const txt = document.createTextNode("hi");
+            child.appendChild(txt);
+            el.appendChild(child);
+            const firstChildGet = Object.getOwnPropertyDescriptor(Node.prototype, "firstChild").get;
+            const dataGet = Object.getOwnPropertyDescriptor(CharacterData.prototype, "data").get;
+
+            let sum = 0;
+            let domSum = 0;
+            for (let i = 0; i < 40; i++) {
+                c1.setCount(i);
+                c2.setCount(i + 1);
+                // monomorphic depth-1 call ic scope switch + nested depth-2 + closure alloc
+                sum += c1.count() + c2.count() + c1.scaled(2) + c2.makePair(3);
+                // polymorphic cross-scope calls through helper_call fast-frame path
+                sum += readers[i & 1]() + scalers[i & 1](1);
+                // function.prototype.call targeting cross-scope closure
+                sum += c1.scaled.call(null, 4);
+                // leaf dom methods/getters inside fast frames
+                child.setAttribute("data-i", String(i));
+                if (child.getAttribute("data-i") === String(i)) domSum += 1;
+                const fc = firstChildGet.call(child);
+                if (fc === txt && dataGet.call(fc) === "hi") domSum += 2;
+                child.removeAttribute("data-i");
+                if (child.getAttribute("data-i") === null) domSum += 4;
+            }
+            // materialization mid-nested cross-scope fast frames
+            let matErr = "";
+            function boomInScope(n) {
+                if (n <= 0) throw new Error("nested:" + c1.count() + ":" + c2.scaled(0));
+                return c1.count() + boomInScope(n - 1);
+            }
+            try { boomInScope(5); } catch (e) { matErr = e.message; }
+            el.textContent = sum + "|" + domSum + "|" + matErr + "|" + c1.count() + ":" + c2.count();
+            "#,
+        )
+        .expect("cross-scope fast frames and leaf dom");
+        let mut expected = 0i64;
+        for i in 0..40i64 {
+            let c1 = i;
+            let c2 = i + 1;
+            let c1_scaled_2 = c1 * 3 + 2 + 2;
+            let c2_make_pair_3 = (c2 + 3) + (c2 * 3 + 5 + 1);
+            let poly_read = if (i & 1) == 0 { c1 } else { c2 };
+            let poly_scale = if (i & 1) == 0 {
+                c1 * 3 + 2 + 1
+            } else {
+                c2 * 3 + 5 + 1
+            };
+            let call_scaled = c1 * 3 + 2 + 4;
+            expected +=
+                c1 + c2 + c1_scaled_2 + c2_make_pair_3 + poly_read + poly_scale + call_scaled;
+        }
+        assert_eq!(out, format!("{expected}|280|nested:39:125|39:40"));
     }
 }

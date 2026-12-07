@@ -427,6 +427,7 @@ pub(super) struct ClassNode {
 pub(super) enum ImportBinding {
     Named { imported: Name, local: Name },
     Namespace(Name),
+    Source(Name),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]

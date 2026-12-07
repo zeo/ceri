@@ -375,13 +375,20 @@ impl<T> Slab<T> {
             let base = *ptr;
             let base_index = (chunk_idx << CHUNK_SHIFT) as u32;
             let free_mark = free_list.len();
+            free_list.reserve(CHUNK_SIZE);
+            let mut free_ptr = unsafe { free_list.as_mut_ptr().add(free_mark) };
+            let mut free_added = 0usize;
             let mut survivors = 0usize;
             let mut max_gen = chunk_gen[chunk_idx];
             for offset in 0..CHUNK_SIZE {
                 let entry = unsafe { &*base.add(offset) };
                 let meta = entry.meta.get();
                 if (meta & META_ALIVE) == 0 {
-                    free_list.push(base_index + offset as u32);
+                    unsafe {
+                        free_ptr.write(base_index + offset as u32);
+                        free_ptr = free_ptr.add(1);
+                    }
+                    free_added += 1;
                     continue;
                 }
                 if (meta & (META_MARKED | META_PINNED)) != 0 {
@@ -397,12 +404,15 @@ impl<T> Slab<T> {
                     }
                     max_gen = max_gen.max(next_gen);
                     entry.meta.set(next_gen);
-                    free_list.push(base_index + offset as u32);
+                    unsafe {
+                        free_ptr.write(base_index + offset as u32);
+                        free_ptr = free_ptr.add(1);
+                    }
+                    free_added += 1;
                     swept += 1;
                 }
             }
             if survivors == 0 {
-                free_list.truncate(free_mark);
                 let slice_ptr = std::ptr::slice_from_raw_parts_mut(base, CHUNK_SIZE);
                 drop(unsafe { Box::from_raw(slice_ptr) });
                 *ptr = std::ptr::null_mut();
@@ -412,6 +422,9 @@ impl<T> Slab<T> {
                 }
                 chunk_gen[chunk_idx] = next_chunk_gen;
             } else {
+                unsafe {
+                    free_list.set_len(free_mark + free_added);
+                }
                 total_live += survivors;
             }
         }
@@ -1180,6 +1193,7 @@ pub(super) struct Tracer {
     scope_chunks_len: usize,
     object_proto_raw: u64,
     function_proto_raw: u64,
+    last_marked_proto_raw: u64,
     last_marked_scope_raw: u64,
     objects: Vec<*const Entry<JsObject>>,
     arrays: Vec<*const Entry<ArrayData>>,
@@ -1249,6 +1263,7 @@ impl Tracer {
             scope_chunks_len: scope_len,
             object_proto_raw,
             function_proto_raw,
+            last_marked_proto_raw: 0,
             last_marked_scope_raw: 0,
             objects: Vec::with_capacity(obj_cap),
             arrays: Vec::with_capacity(arr_cap),
@@ -1661,6 +1676,7 @@ impl Tracer {
             | Builtin::WindowAlert
             | Builtin::WindowConfirm
             | Builtin::WindowPrompt
+            | Builtin::WindowPrint
             | Builtin::WindowOpen
             | Builtin::WindowGetSelection
             | Builtin::ClipboardReadText
@@ -1948,6 +1964,8 @@ impl Tracer {
             Native::Nav(func) => func.trace(self),
             Native::PerfDeliver(observer) => observer.trace(self),
             Native::Wasm(member) => member.trace(self),
+            Native::WebGpu(member) => member.trace(self),
+            Native::WebCodecs(member) => member.trace(self),
             _ => {}
         }
     }
@@ -1974,7 +1992,11 @@ impl Tracer {
         }
         if let Some(prototype) = object.own_prototype() {
             let bits = prototype.0.get();
-            if bits != self.object_proto_raw && bits != self.function_proto_raw {
+            if bits != self.object_proto_raw
+                && bits != self.function_proto_raw
+                && bits != self.last_marked_proto_raw
+            {
+                self.last_marked_proto_raw = bits;
                 self.mark_object_bits(bits);
             }
         }
@@ -2035,6 +2057,8 @@ impl Tracer {
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
             ObjectClass::WebGl(gl) => gl.trace(self),
             ObjectClass::Wasm(wasm_obj) => wasm_obj.trace(self),
+            ObjectClass::WebGpu(gpu_obj) => gpu_obj.trace(self),
+            ObjectClass::WebCodecs(wc_obj) => wc_obj.trace(self),
             ObjectClass::PerfObserver(observer) => observer.trace(self),
             ObjectClass::PerfEntries(entries) => {
                 for entry in entries.iter() {
@@ -2113,64 +2137,61 @@ impl Tracer {
             let mut progressed = false;
             while let Some(entry) = self.objects.pop() {
                 progressed = true;
-                // safety: active_borrows == 0 during GC and chunks do not move during marking
-                if let Some(object) = unsafe { (*(*entry).value.get()).as_ref() } {
-                    self.trace_jsobject(object);
-                }
+                // safety: marked entries stay alive and chunks do not move during marking
+                let object = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
+                self.trace_jsobject(object);
             }
             while let Some(entry) = self.arrays.pop() {
                 progressed = true;
-                // safety: active_borrows == 0 during GC and chunks do not move during marking
-                if let Some(array) = unsafe { (*(*entry).value.get()).as_ref() } {
-                    for value in array.values.as_slice() {
-                        let raw_ptr = value as *const Value as *const u8;
-                        let tag = unsafe { *raw_ptr };
-                        if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
-                            continue;
-                        }
-                        if tag == VALUE_TAG_OBJECT {
-                            self.mark_object_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
-                            continue;
-                        }
-                        if tag == VALUE_TAG_ARRAY {
-                            self.mark_array_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
-                            continue;
-                        }
-                        self.trace_value(value);
+                // safety: marked entries stay alive and chunks do not move during marking
+                let array = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
+                for value in array.values.as_slice() {
+                    let raw_ptr = value as *const Value as *const u8;
+                    let tag = unsafe { *raw_ptr };
+                    if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                        continue;
                     }
-                    if let Some(extra) = &array.extra {
-                        for (_, property) in &extra.properties {
-                            self.trace_slot(&property.slot);
-                        }
-                        if let Some(Some(prototype)) = &extra.prototype {
-                            self.mark_object(prototype.clone());
-                        }
+                    if tag == VALUE_TAG_OBJECT {
+                        self.mark_object_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
+                        continue;
+                    }
+                    if tag == VALUE_TAG_ARRAY {
+                        self.mark_array_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
+                        continue;
+                    }
+                    self.trace_value(value);
+                }
+                if let Some(extra) = &array.extra {
+                    for (_, property) in &extra.properties {
+                        self.trace_slot(&property.slot);
+                    }
+                    if let Some(Some(prototype)) = &extra.prototype {
+                        self.mark_object(prototype.clone());
                     }
                 }
             }
             while let Some(entry) = self.scopes.pop() {
                 progressed = true;
-                // safety: active_borrows == 0 during GC and chunks do not move during marking
-                if let Some(scope) = unsafe { (*(*entry).value.get()).as_ref() } {
-                    for value in &scope.slots {
-                        let raw_ptr = value as *const Value as *const u8;
-                        let tag = unsafe { *raw_ptr };
-                        if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
-                            continue;
-                        }
-                        if tag == VALUE_TAG_OBJECT {
-                            self.mark_object_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
-                            continue;
-                        }
-                        if tag == VALUE_TAG_ARRAY {
-                            self.mark_array_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
-                            continue;
-                        }
-                        self.trace_value(value);
+                // safety: marked entries stay alive and chunks do not move during marking
+                let scope = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
+                for value in &scope.slots {
+                    let raw_ptr = value as *const Value as *const u8;
+                    let tag = unsafe { *raw_ptr };
+                    if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                        continue;
                     }
-                    if let Some(parent) = &scope.parent {
-                        self.mark_scope_bits(parent.0.get());
+                    if tag == VALUE_TAG_OBJECT {
+                        self.mark_object_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
+                        continue;
                     }
+                    if tag == VALUE_TAG_ARRAY {
+                        self.mark_array_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
+                        continue;
+                    }
+                    self.trace_value(value);
+                }
+                if let Some(parent) = &scope.parent {
+                    self.mark_scope_bits(parent.0.get());
                 }
             }
             if !progressed {

@@ -6535,6 +6535,43 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
+    pub(super) fn jit_make_closure_from(
+        &mut self,
+        heap: &super::heap::Heap,
+        child: Rc<Code>,
+        scope: Option<ScopeRef>,
+        home: Option<ObjectHandle>,
+        lexical_this: Option<Value>,
+    ) -> Value {
+        let fast_template = (!child.is_generator
+            && !child.is_async
+            && matches!(child.kind, FunctionKind::Arrow | FunctionKind::Method))
+        .then(|| child.function_template.get())
+        .flatten();
+        let closure = Rc::new(Closure::new(child.clone(), scope));
+        if let Some(home) = home {
+            closure.set_home_object(home);
+        }
+        if let Some(this) = lexical_this {
+            closure.set_lexical_this(this);
+        }
+        if let Some(template) = fast_template {
+            let handle = heap.alloc_object_fast(JsObject::from_template(
+                template,
+                Some(self.intrinsics.function_prototype.clone()),
+                ObjectClass::Function(closure),
+            ));
+            self.tag_object_realm(&handle);
+            return Value::Object(handle);
+        }
+        self.function_object(closure)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[inline]
     pub(super) fn jit_make_closure(
         &mut self,
         heap: &super::heap::Heap,
@@ -6554,29 +6591,8 @@ impl ScriptRuntime {
         } else {
             None
         };
-        let fast_template = (!child.is_generator
-            && !child.is_async
-            && matches!(child.kind, FunctionKind::Arrow | FunctionKind::Method))
-        .then(|| child.function_template.get())
-        .flatten();
         let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
-        let closure = Rc::new(Closure::new(child.clone(), scope));
-        if let Some(home) = home {
-            closure.set_home_object(home);
-        }
-        if let Some(this) = lexical_this {
-            closure.set_lexical_this(this);
-        }
-        if let Some(template) = fast_template {
-            let handle = heap.alloc_object_fast(JsObject::from_template(
-                template,
-                Some(self.intrinsics.function_prototype.clone()),
-                ObjectClass::Function(closure),
-            ));
-            self.tag_object_realm(&handle);
-            return Value::Object(handle);
-        }
-        self.function_object(closure)
+        self.jit_make_closure_from(heap, child, scope, home, lexical_this)
     }
 
     #[cfg(all(

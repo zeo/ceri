@@ -100,6 +100,34 @@ impl std::hash::Hasher for KeyHasher {
 }
 
 #[inline(always)]
+unsafe fn bytes_eq_same_len(a: *const u8, b: *const u8, len: usize) -> bool {
+    unsafe {
+        if a == b || len == 0 {
+            return true;
+        }
+        if len <= 8 {
+            if len >= 4 {
+                return std::ptr::read_unaligned(a as *const u32)
+                    == std::ptr::read_unaligned(b as *const u32)
+                    && std::ptr::read_unaligned(a.add(len - 4) as *const u32)
+                        == std::ptr::read_unaligned(b.add(len - 4) as *const u32);
+            }
+            if len >= 2 {
+                return std::ptr::read_unaligned(a as *const u16)
+                    == std::ptr::read_unaligned(b as *const u16)
+                    && *a.add(len - 1) == *b.add(len - 1);
+            }
+            return *a == *b;
+        }
+        if std::ptr::read_unaligned(a as *const u64) != std::ptr::read_unaligned(b as *const u64) {
+            return false;
+        }
+        std::slice::from_raw_parts(a.add(8), len - 8)
+            == std::slice::from_raw_parts(b.add(8), len - 8)
+    }
+}
+
+#[inline(always)]
 fn key_bloom_mask(key: &str) -> u64 {
     let bytes = key.as_bytes();
     let len = bytes.len();
@@ -340,6 +368,8 @@ pub(super) enum ObjectClass {
     // what an iterator helper such as map or take hands back
     IteratorHelper(Rc<RefCell<super::iterator_helpers::HelperState>>),
     Wasm(Rc<super::wasm_api::WasmObject>),
+    WebGpu(Rc<super::webgpu::WebGpuObject>),
+    WebCodecs(Rc<super::webcodecs::WebCodecsObject>),
 }
 
 type AttrTransitions = Vec<(Rc<str>, u8, Weak<Shape>)>;
@@ -493,7 +523,9 @@ impl Shape {
                 let key_ptr = key_bytes.as_ptr();
                 for (i, name) in self.keys.iter().enumerate() {
                     let nb = name.as_bytes();
-                    if nb.len() == key_len && (nb.as_ptr() == key_ptr || nb == key_bytes) {
+                    if nb.len() == key_len
+                        && unsafe { bytes_eq_same_len(nb.as_ptr(), key_ptr, key_len) }
+                    {
                         return Some(i);
                     }
                 }

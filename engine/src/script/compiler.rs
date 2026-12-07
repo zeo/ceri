@@ -946,6 +946,7 @@ pub(super) struct ModuleCode {
     pub(super) reexports: Vec<(Name, ImportKind, Name, Name)>,
     pub(super) star_exports: Vec<(Name, ImportKind)>,
     pub(super) namespace_exports: Vec<(Name, ImportKind, Name)>,
+    pub(super) source_exports: Vec<(Name, ImportKind, Name)>,
     pub(super) hoisted_functions: Vec<(u16, u32)>,
     pub(super) lexical_slots: Vec<u16>,
     pub(super) has_tla: bool,
@@ -1591,7 +1592,8 @@ impl Compiler {
                     for binding in &import.bindings {
                         let local = match binding {
                             ImportBinding::Named { local, .. }
-                            | ImportBinding::Namespace(local) => local.clone(),
+                            | ImportBinding::Namespace(local)
+                            | ImportBinding::Source(local) => local.clone(),
                         };
                         let slot = self.declare(&local, BindingKind::Import);
                         bindings.push((binding.clone(), slot));
@@ -1729,6 +1731,7 @@ impl Compiler {
             reexports,
             star_exports,
             namespace_exports,
+            source_exports: Vec::new(),
             hoisted_functions,
             lexical_slots,
             has_tla,

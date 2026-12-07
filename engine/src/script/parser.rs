@@ -3495,10 +3495,7 @@ impl<'a> Parser<'a> {
                             deferred: false,
                         });
                     }
-                    bindings.push(ImportBinding::Named {
-                        imported: "default".into(),
-                        local: "from".into(),
-                    });
+                    bindings.push(ImportBinding::Source("from".into()));
                     self.expect_word("from")?;
                     let (specifier, kind) = self.parse_module_specifier()?;
                     self.consume_semicolon()?;
@@ -3510,10 +3507,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 let source_local = self.parse_declared_identifier()?;
-                bindings.push(ImportBinding::Named {
-                    imported: "default".into(),
-                    local: source_local,
-                });
+                bindings.push(ImportBinding::Source(source_local));
                 self.expect_word("from")?;
                 let (specifier, kind) = self.parse_module_specifier()?;
                 self.consume_semicolon()?;
@@ -3844,9 +3838,9 @@ fn validate_module(items: &[ModuleItem]) -> Result<(), ScriptError> {
             ModuleItem::Import(import) => {
                 for binding in &import.bindings {
                     let local = match binding {
-                        ImportBinding::Named { local, .. } | ImportBinding::Namespace(local) => {
-                            local.clone()
-                        }
+                        ImportBinding::Named { local, .. }
+                        | ImportBinding::Namespace(local)
+                        | ImportBinding::Source(local) => local.clone(),
                     };
                     push_lex(&mut lex_names, local)?;
                 }

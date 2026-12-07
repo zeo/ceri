@@ -4406,3 +4406,729 @@ fn streams_compression_formats_validation_and_url_can_parse() {
         "ABEND:0|HI5!|gzip:true:true:true|deflate:true:true:true|deflate-raw:true:true:true|part1-part2|true:true|true,true,false,false,false,TypeError,TypeError"
     );
 }
+
+#[test]
+fn webgpu_compute_indirect_storage_texture_and_buffer_lifecycle() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const out = [];
+              out.push(
+                navigator.gpu instanceof GPU,
+                GPUBufferUsage.STORAGE === 0x80,
+                GPUTextureUsage.STORAGE_BINDING === 0x08,
+                GPUMapMode.READ === 1 && GPUMapMode.WRITE === 2,
+                GPUShaderStage.COMPUTE === 4
+              );
+
+              async function runCompute(opts) {
+                const adapter = await navigator.gpu.requestAdapter(opts);
+                const device = await adapter.requestDevice({ label: "comp-dev" });
+                const info = adapter.info;
+                const okTypes = (adapter instanceof GPUAdapter)
+                  && (info instanceof GPUAdapterInfo)
+                  && (device instanceof GPUDevice)
+                  && (device.queue instanceof GPUQueue)
+                  && device.label === "comp-dev"
+                  && device.limits.maxBufferSize > 0;
+
+                // mapped upload + uniform + compute dispatch + indirect dispatch
+                const inBuf = device.createBuffer({
+                  size: 16,
+                  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                  mappedAtCreation: true,
+                });
+                const initRange = inBuf.getMappedRange();
+                new Uint32Array(initRange).set([3, 5, 7, 11]);
+                inBuf.unmap();
+                const detachedInit = initRange.byteLength === 0 && inBuf.mapState === "unmapped";
+
+                const uniBuf = device.createBuffer({
+                  size: 16,
+                  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                });
+                device.queue.writeBuffer(uniBuf, 0, new Uint32Array([10, 0, 0, 0]));
+
+                const outBuf = device.createBuffer({
+                  size: 16,
+                  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+                });
+                const readBuf = device.createBuffer({
+                  size: 16,
+                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                });
+                const indirectBuf = device.createBuffer({
+                  size: 12,
+                  usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+                });
+                device.queue.writeBuffer(indirectBuf, 0, new Uint32Array([1, 1, 1]));
+
+                const module = device.createShaderModule({
+                  code: `
+                    @group(0) @binding(0) var<storage, read> src: array<u32>;
+                    @group(0) @binding(1) var<uniform> factor: vec4<u32>;
+                    @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+                    @compute @workgroup_size(4, 1, 1)
+                    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                      dst[gid.x] = src[gid.x] * factor.x + gid.x;
+                    }
+                  `,
+                });
+                const compInfo = await module.getCompilationInfo();
+                const bgl = device.createBindGroupLayout({
+                  entries: [
+                    { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+                    { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+                    { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+                  ],
+                });
+                const pl = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+                const pipe = await device.createComputePipelineAsync({
+                  layout: pl,
+                  compute: { module, entryPoint: "main" },
+                });
+                const bg = device.createBindGroup({
+                  layout: bgl,
+                  entries: [
+                    { binding: 0, resource: { buffer: inBuf } },
+                    { binding: 1, resource: { buffer: uniBuf } },
+                    { binding: 2, resource: { buffer: outBuf } },
+                  ],
+                });
+                const enc = device.createCommandEncoder({ label: "enc" });
+                const pass = enc.beginComputePass();
+                pass.setPipeline(pipe);
+                pass.setBindGroup(0, bg);
+                pass.dispatchWorkgroupsIndirect(indirectBuf, 0);
+                pass.end();
+                enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, 16);
+                device.queue.submit([enc.finish()]);
+                await device.queue.onSubmittedWorkDone();
+
+                const mapPromise = readBuf.mapAsync(GPUMapMode.READ);
+                const sawPending = readBuf.mapState === "pending";
+                await mapPromise;
+                const sawMapped = readBuf.mapState === "mapped";
+                const mapped = readBuf.getMappedRange();
+                const values = Array.from(new Uint32Array(mapped)).join(",");
+                readBuf.unmap();
+                const detachedRead = mapped.byteLength === 0 && readBuf.mapState === "unmapped";
+
+                // storage texture compute write + readback
+                const dstTex = device.createTexture({
+                  size: [4, 2],
+                  format: "rgba8unorm",
+                  usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+                });
+                const texShader = device.createShaderModule({
+                  code: `
+                    @group(0) @binding(0) var out_tex: texture_storage_2d<rgba8unorm, write>;
+                    @compute @workgroup_size(4, 2, 1)
+                    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                      textureStore(out_tex, vec2<u32>(gid.x, gid.y), vec4<f32>(1.0, 0.0, 0.25, 1.0));
+                    }
+                  `,
+                });
+                const texPipe = device.createComputePipeline({
+                  layout: "auto",
+                  compute: { module: texShader, entryPoint: "main" },
+                });
+                const texBg = device.createBindGroup({
+                  layout: texPipe.getBindGroupLayout(0),
+                  entries: [{ binding: 0, resource: dstTex.createView() }],
+                });
+                const texRb = device.createBuffer({
+                  size: 4 * 2 * 4,
+                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                });
+                const enc2 = device.createCommandEncoder();
+                const cp2 = enc2.beginComputePass();
+                cp2.setPipeline(texPipe);
+                cp2.setBindGroup(0, texBg);
+                cp2.dispatchWorkgroups(1, 1, 1);
+                cp2.end();
+                enc2.copyTextureToBuffer({ texture: dstTex }, { buffer: texRb, bytesPerRow: 16 }, [4, 2]);
+                device.queue.submit([enc2.finish()]);
+                await texRb.mapAsync(GPUMapMode.READ);
+                const px = Array.from(new Uint8Array(texRb.getMappedRange()).slice(0, 4)).join(",");
+                texRb.unmap();
+
+                // error scope + device destroy / lost
+                device.pushErrorScope("validation");
+                let caughtBadMap = false;
+                try {
+                  await outBuf.mapAsync(GPUMapMode.READ);
+                } catch (e) {
+                  caughtBadMap = e.name === "OperationError";
+                }
+                const err = await device.popErrorScope();
+                const lostPromise = device.lost;
+                device.destroy();
+                const lostInfo = await lostPromise;
+
+                return [
+                  okTypes,
+                  detachedInit,
+                  compInfo.messages.length === 0,
+                  sawPending,
+                  sawMapped,
+                  values,
+                  detachedRead,
+                  px,
+                  caughtBadMap,
+                  err !== null && err.message.length > 0,
+                  lostInfo.reason,
+                ].join(":");
+              }
+
+              out.push(await runCompute({}));
+              out.push(await runCompute({ powerPreference: "software" }));
+              console.log(out.join("|"));
+            })();
+            "#,
+        )
+        .expect("webgpu compute script executes");
+    runtime.advance_time(1000).expect("webgpu microtasks drain");
+    let expected_run =
+        "true:true:true:true:true:30,51,72,113:true:255,0,64,255:true:true:destroyed";
+    assert_eq!(
+        runtime.logs().join("\n"),
+        format!("true|true|true|true|true|{expected_run}|{expected_run}")
+    );
+}
+
+#[test]
+fn webgpu_render_to_texture_depth_sampler_and_msaa4() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              async function runRender(opts) {
+              const adapter = await navigator.gpu.requestAdapter(opts);
+              const device = await adapter.requestDevice();
+
+              async function readCenterPixel(tex, w, h) {
+                const rb = device.createBuffer({
+                  size: w * h * 4,
+                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                });
+                const enc = device.createCommandEncoder();
+                enc.copyTextureToBuffer({ texture: tex }, { buffer: rb, bytesPerRow: w * 4 }, [w, h]);
+                device.queue.submit([enc.finish()]);
+                await rb.mapAsync(GPUMapMode.READ);
+                const data = new Uint8Array(rb.getMappedRange());
+                const off = ((Math.floor(h / 2) * w) + Math.floor(w / 2)) * 4;
+                const px = [data[off], data[off + 1], data[off + 2], data[off + 3]].join(",");
+                rb.unmap();
+                rb.destroy();
+                return px;
+              }
+
+              // 1. solid uniform wgsl render pass
+              const solidTex = device.createTexture({
+                size: [4, 4],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+              });
+              const solidShader = device.createShaderModule({
+                code: `
+                  @group(0) @binding(0) var<uniform> color: vec4<f32>;
+                  @vertex fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }
+                  @fragment fn fs_main() -> @location(0) vec4<f32> {
+                    return color;
+                  }
+                `,
+              });
+              const colorBuf = device.createBuffer({
+                size: 16,
+                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+              });
+              device.queue.writeBuffer(colorBuf, 0, new Float32Array([0.0, 1.0, 0.0, 1.0]));
+              const solidPipe = device.createRenderPipeline({
+                layout: "auto",
+                vertex: { module: solidShader, entryPoint: "vs_main" },
+                fragment: { module: solidShader, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] },
+              });
+              const solidBg = device.createBindGroup({
+                layout: solidPipe.getBindGroupLayout(0),
+                entries: [{ binding: 0, resource: { buffer: colorBuf } }],
+              });
+              const enc1 = device.createCommandEncoder();
+              const rp1 = enc1.beginRenderPass({
+                colorAttachments: [{
+                  view: solidTex.createView(),
+                  loadOp: "clear",
+                  clearValue: { r: 0, g: 0, b: 0, a: 1 },
+                  storeOp: "store",
+                }],
+              });
+              rp1.setPipeline(solidPipe);
+              rp1.setBindGroup(0, solidBg);
+              rp1.draw(3);
+              rp1.end();
+              device.queue.submit([enc1.finish()]);
+              const p1 = await readCenterPixel(solidTex, 4, 4);
+
+              // 2. 3d vertex-colored triangles with depth test + msaa 4x resolve
+              const msaaTex = device.createTexture({
+                size: [8, 8],
+                sampleCount: 4,
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+              });
+              const depthTex = device.createTexture({
+                size: [8, 8],
+                sampleCount: 4,
+                format: "depth24plus",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+              });
+              const resolveTex = device.createTexture({
+                size: [8, 8],
+                sampleCount: 1,
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+              });
+              const v3Shader = device.createShaderModule({
+                code: `
+                  @vertex fn vs_main(@location(0) pos: vec3<f32>, @location(1) col: vec4<f32>) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(pos, 1.0);
+                  }
+                  @fragment fn fs_main() -> @location(0) vec4<f32> {
+                    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+                  }
+                `,
+              });
+              const v3Pipe = await device.createRenderPipelineAsync({
+                layout: "auto",
+                vertex: { module: v3Shader, entryPoint: "vs_main" },
+                fragment: { module: v3Shader, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] },
+                depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+                multisample: { count: 4 },
+              });
+              // near red fullscreen triangle (z=0.2) then far blue fullscreen triangle (z=0.8)
+              const verts = new Float32Array([
+                -1, -1, 0.2, 1, 0, 0, 1,
+                 3, -1, 0.2, 1, 0, 0, 1,
+                -1,  3, 0.2, 1, 0, 0, 1,
+                -1, -1, 0.8, 0, 0, 1, 1,
+                 3, -1, 0.8, 0, 0, 1, 1,
+                -1,  3, 0.8, 0, 0, 1, 1,
+              ]);
+              const vbuf = device.createBuffer({
+                size: verts.byteLength,
+                usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+              });
+              device.queue.writeBuffer(vbuf, 0, verts);
+              const enc2 = device.createCommandEncoder();
+              const rp2 = enc2.beginRenderPass({
+                colorAttachments: [{
+                  view: msaaTex.createView(),
+                  resolveTarget: resolveTex.createView(),
+                  loadOp: "clear",
+                  clearValue: [0, 0, 0, 1],
+                  storeOp: "discard",
+                }],
+                depthStencilAttachment: {
+                  view: depthTex.createView(),
+                  depthLoadOp: "clear",
+                  depthClearValue: 1.0,
+                  depthStoreOp: "store",
+                },
+              });
+              rp2.setPipeline(v3Pipe);
+              rp2.setVertexBuffer(0, vbuf);
+              rp2.draw(6);
+              rp2.end();
+              device.queue.submit([enc2.finish()]);
+              const p2 = await readCenterPixel(resolveTex, 8, 8);
+
+              // 3. textured quad with sampler
+              const srcTex = device.createTexture({
+                size: [2, 2],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+              });
+              device.queue.writeTexture(
+                { texture: srcTex },
+                new Uint8Array([
+                  10, 20, 200, 255,  10, 20, 200, 255,
+                  10, 20, 200, 255,  10, 20, 200, 255,
+                ]),
+                { bytesPerRow: 8 },
+                [2, 2]
+              );
+              const sampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+              const outQuad = device.createTexture({
+                size: [4, 4],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+              });
+              const quadShader = device.createShaderModule({
+                code: `
+                  @group(0) @binding(0) var t: texture_2d<f32>;
+                  @group(0) @binding(1) var s: sampler;
+                  @vertex fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }
+                  @fragment fn fs_main() -> @location(0) vec4<f32> {
+                    return textureSample(t, s, vec2<f32>(0.5, 0.5));
+                  }
+                `,
+              });
+              const quadPipe = device.createRenderPipeline({
+                layout: "auto",
+                vertex: { module: quadShader, entryPoint: "vs_main" },
+                fragment: { module: quadShader, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] },
+              });
+              const quadBg = device.createBindGroup({
+                layout: quadPipe.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: srcTex.createView() },
+                  { binding: 1, resource: sampler },
+                ],
+              });
+              const enc3 = device.createCommandEncoder();
+              const rp3 = enc3.beginRenderPass({
+                colorAttachments: [{
+                  view: outQuad.createView(),
+                  loadOp: "clear",
+                  clearValue: [0, 0, 0, 1],
+                  storeOp: "store",
+                }],
+              });
+              rp3.setPipeline(quadPipe);
+              rp3.setBindGroup(0, quadBg);
+              rp3.draw(6);
+              rp3.end();
+              device.queue.submit([enc3.finish()]);
+              const p3 = await readCenterPixel(outQuad, 4, 4);
+
+              return [p1, p2, p3].join("|");
+              }
+              const r1 = await runRender({});
+              const r2 = await runRender({ powerPreference: "software" });
+              console.log(r1 + "||" + r2);
+            })();
+            "#,
+        )
+        .expect("webgpu render script executes");
+    runtime
+        .advance_time(1000)
+        .expect("webgpu render microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "0,255,0,255|255,0,0,255|10,20,200,255||0,255,0,255|255,0,0,255|10,20,200,255"
+    );
+}
+
+#[test]
+fn webcodecs_video_audio_roundtrip_and_lifecycle() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const out = [];
+              const veSup = await VideoEncoder.isConfigSupported({ codec: "avc1.42e01e", width: 4, height: 2 });
+              const veBad = await VideoEncoder.isConfigSupported({ codec: "bogus", width: 4, height: 2 });
+              const vdSup = await VideoDecoder.isConfigSupported({ codec: "avc1.42e01e", codedWidth: 4, codedHeight: 2 });
+              const aeSup = await AudioEncoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+              const adSup = await AudioDecoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+              out.push([veSup.supported, veBad.supported, vdSup.supported, aeSup.supported, adSup.supported].join(","));
+
+              // video encode -> decode round-trip
+              const srcPixels = new Uint8Array([
+                255, 10, 20, 255,   30, 240, 40, 255,   50, 60, 230, 255,   200, 150, 100, 255,
+                11, 22, 33, 255,    44, 55, 66, 255,    77, 88, 99, 255,    110, 120, 130, 255,
+              ]);
+              const frame = new VideoFrame(srcPixels, {
+                format: "RGBA",
+                codedWidth: 4,
+                codedHeight: 2,
+                timestamp: 1000,
+                duration: 33333,
+              });
+              const cloneFrame = frame.clone();
+              const bgraOut = new Uint8Array(frame.allocationSize());
+              const layout = await frame.copyTo(bgraOut, { format: "BGRA" });
+              const bgraOk = bgraOut[0] === 20 && bgraOut[1] === 10 && bgraOut[2] === 255 && layout[0].stride === 16;
+
+              const encodedChunks = [];
+              let decConfig = null;
+              const errors = [];
+              const venc = new VideoEncoder({
+                output(chunk, meta) {
+                  encodedChunks.push(chunk);
+                  if (meta && meta.decoderConfig) decConfig = meta.decoderConfig;
+                },
+                error(err) {
+                  errors.push(err.name);
+                },
+              });
+              const st0 = venc.state;
+              venc.configure({ codec: "avc1.42e01e", width: 4, height: 2, bitrate: 200000, framerate: 30 });
+              const st1 = venc.state;
+              venc.encode(frame, { keyFrame: true });
+              venc.encode(cloneFrame, { keyFrame: false });
+              frame.close();
+              cloneFrame.close();
+              let closedCloneErr = "";
+              try { frame.clone(); } catch (e) { closedCloneErr = e.name; }
+              await venc.flush();
+              venc.reset();
+              const stReset = venc.state;
+              venc.close();
+              const stClosed = venc.state;
+
+              // copy encoded chunk bytes and round-trip through constructor
+              const copied = new Uint8Array(encodedChunks[0].byteLength);
+              encodedChunks[0].copyTo(copied);
+              const rebuiltChunk = new EncodedVideoChunk({
+                type: encodedChunks[0].type,
+                timestamp: encodedChunks[0].timestamp,
+                duration: encodedChunks[0].duration,
+                data: copied,
+              });
+
+              const decodedFrames = [];
+              const vdec = new VideoDecoder({
+                output(f) { decodedFrames.push(f); },
+                error(e) { errors.push(e.name); },
+              });
+              vdec.configure(decConfig);
+              vdec.decode(rebuiltChunk);
+              vdec.decode(encodedChunks[1]);
+              await vdec.flush();
+              const decBuf = new Uint8Array(decodedFrames[0].allocationSize());
+              await decodedFrames[0].copyTo(decBuf);
+              let pxMatch = decBuf.length === srcPixels.length;
+              for (let i = 0; i < srcPixels.length; i++) {
+                if (decBuf[i] !== srcPixels[i]) pxMatch = false;
+              }
+              const vSummary = [
+                bgraOk,
+                st0,
+                st1,
+                stReset,
+                stClosed,
+                closedCloneErr,
+                encodedChunks.length,
+                encodedChunks[0].type,
+                encodedChunks[1].type,
+                decodedFrames.length,
+                decodedFrames[0].timestamp,
+                decodedFrames[0].duration,
+                pxMatch,
+              ].join(":");
+              decodedFrames.forEach((f) => f.close());
+              vdec.close();
+              out.push(vSummary);
+
+              // audio encode -> decode round-trip
+              const pcm = new Float32Array([0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0]);
+              const audioIn = new AudioData({
+                format: "f32",
+                sampleRate: 48000,
+                numberOfFrames: 4,
+                numberOfChannels: 2,
+                timestamp: 5000,
+                data: pcm,
+              });
+              const audioCopy = new Float32Array(8);
+              audioIn.copyTo(audioCopy, { planeIndex: 0 });
+              const audioChunks = [];
+              let aDecCfg = null;
+              const aenc = new AudioEncoder({
+                output(chunk, meta) {
+                  audioChunks.push(chunk);
+                  if (meta && meta.decoderConfig) aDecCfg = meta.decoderConfig;
+                },
+                error(e) { errors.push(e.name); },
+              });
+              aenc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 });
+              aenc.encode(audioIn);
+              audioIn.close();
+              await aenc.flush();
+              aenc.close();
+
+              const decodedAudio = [];
+              const adec = new AudioDecoder({
+                output(d) { decodedAudio.push(d); },
+                error(e) { errors.push(e.name); },
+              });
+              adec.configure(aDecCfg);
+              adec.decode(audioChunks[0]);
+              await adec.flush();
+              const outPcm = new Float32Array(8);
+              decodedAudio[0].copyTo(outPcm, { planeIndex: 0 });
+              let pcmMatch = true;
+              for (let i = 0; i < pcm.length; i++) {
+                if (outPcm[i] !== pcm[i] || audioCopy[i] !== pcm[i]) pcmMatch = false;
+              }
+              out.push([
+                audioChunks.length,
+                decodedAudio.length,
+                decodedAudio[0].sampleRate,
+                decodedAudio[0].numberOfChannels,
+                decodedAudio[0].numberOfFrames,
+                decodedAudio[0].timestamp,
+                pcmMatch,
+                errors.length,
+              ].join(":"));
+              decodedAudio.forEach((d) => d.close());
+              adec.close();
+
+              console.log(out.join("|"));
+            })();
+            "#,
+        )
+        .expect("webcodecs roundtrip executes");
+    runtime
+        .advance_time(1000)
+        .expect("webcodecs microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true,false,true,true,true|true:unconfigured:configured:unconfigured:closed:InvalidStateError:2:key:delta:2:1000:33333:true|1:1:48000:2:4:5000:true:0"
+    );
+}
+
+#[test]
+fn webcodecs_image_decoder_bmp_and_animated_gif() {
+    // 2-frame 2x1 gif89a: frame 0 red (100ms), frame 1 blue (200ms), netscape loop 3 (4 plays)
+    let mut gif = Vec::new();
+    gif.extend_from_slice(b"GIF89a");
+    gif.extend_from_slice(&2u16.to_le_bytes());
+    gif.extend_from_slice(&1u16.to_le_bytes());
+    gif.push(0x80);
+    gif.push(0);
+    gif.push(0);
+    gif.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+    gif.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+    gif.extend_from_slice(b"NETSCAPE2.0");
+    gif.extend_from_slice(&[0x03, 0x01, 0x03, 0x00, 0x00]);
+    gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x08, 10, 0, 0, 0]);
+    gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0x00]);
+    gif.extend_from_slice(&[2, 2, 0x04, 0x14, 0x00]);
+    gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04, 20, 0, 0, 0]);
+    gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0x00]);
+    gif.extend_from_slice(&[2, 2, 0x4C, 0x14, 0x00]);
+    gif.push(0x3B);
+    let gif_csv = gif
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(&format!(
+            r#"
+            (async () => {{
+              const sup = [
+                await ImageDecoder.isTypeSupported("image/png"),
+                await ImageDecoder.isTypeSupported("image/gif"),
+                await ImageDecoder.isTypeSupported("image/webp"),
+                await ImageDecoder.isTypeSupported("image/jpeg"),
+                await ImageDecoder.isTypeSupported("image/bmp"),
+                await ImageDecoder.isTypeSupported("image/unknown"),
+              ].join(",");
+
+              const dec = new ImageDecoder({{
+                type: "image/gif",
+                data: new Uint8Array([{gif_csv}]),
+                preferAnimation: true,
+              }});
+              await dec.completed;
+              await dec.tracks.ready;
+              const track = dec.tracks.selectedTrack;
+              const r0 = await dec.decode({{ frameIndex: 0 }});
+              const r1 = await dec.decode({{ frameIndex: 1 }});
+              const b0 = new Uint8Array(r0.image.allocationSize());
+              const b1 = new Uint8Array(r1.image.allocationSize());
+              await r0.image.copyTo(b0);
+              await r1.image.copyTo(b1);
+              dec.reset();
+              const r0Again = await dec.decode({{ frameIndex: 0 }});
+              const b0Again = new Uint8Array(r0Again.image.allocationSize());
+              await r0Again.image.copyTo(b0Again);
+              const meta = [
+                dec.type,
+                dec.complete,
+                dec.tracks.length,
+                track.animated,
+                track.frameCount,
+                track.repetitionCount,
+                r0.image.timestamp + ":" + r0.image.duration,
+                r1.image.timestamp + ":" + r1.image.duration,
+                Array.from(b0).slice(0, 4).join(","),
+                Array.from(b1).slice(0, 4).join(","),
+                Array.from(b0Again).slice(0, 4).join(","),
+              ].join("|");
+              r0.image.close();
+              r1.image.close();
+              r0Again.image.close();
+              dec.close();
+              let afterClose = "";
+              try {{ await dec.decode(); }} catch (e) {{ afterClose = e.name; }}
+              console.log(sup + "||" + meta + "||" + afterClose);
+            }})();
+            "#
+        ))
+        .expect("image decoder script executes");
+    runtime
+        .advance_time(1000)
+        .expect("image decoder microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true,true,true,true,true,false||image/gif|true|1|true|2|4|0:100000|100000:200000|255,0,0,255|0,0,255,255|255,0,0,255||InvalidStateError"
+    );
+}
+
+#[test]
+fn window_print_events_host_handler_and_reentrancy() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    let events = Rc::new(RefCell::new(Vec::<String>::new()));
+    let events_cb = events.clone();
+    runtime.set_print_handler(Some(Rc::new(move || {
+        events_cb.borrow_mut().push("host".to_string());
+    })));
+    runtime
+        .execute(
+            r#"
+            const log = [];
+            log.push("init:" + (window.onbeforeprint === null) + ":" + (window.onafterprint === null));
+            window.onbeforeprint = () => {
+              log.push("onbefore");
+              // reentrant call must be ignored
+              window.print();
+            };
+            window.addEventListener("beforeprint", () => log.push("listen-before"));
+            window.onafterprint = () => log.push("onafter");
+            window.addEventListener("afterprint", () => log.push("listen-after"));
+            window.print();
+            print();
+            // shadowing var print keeps test262 prelude semantics intact
+            var print = function (x) { log.push("shadow:" + x); };
+            print("ok");
+            console.log(log.join("|"));
+            "#,
+        )
+        .expect("window.print script executes");
+    assert_eq!(runtime.take_print_requests(), 2);
+    assert_eq!(runtime.take_print_requests(), 0);
+    assert_eq!(events.borrow().as_slice(), &["host", "host"]);
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "init:true:true|onbefore|listen-before|onafter|listen-after|onbefore|listen-before|onafter|listen-after|shadow:ok"
+    );
+}

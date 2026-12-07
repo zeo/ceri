@@ -10,7 +10,7 @@ use crate::image::Image;
 use crate::layout::ImageLayer;
 use crate::sound::Sound;
 use crate::video::{
-    MediaBytes, MediaDecoder, MediaInfo, MediaSource, Picture, Track, VideoSurface,
+    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, Track, VideoSurface,
 };
 
 const NETWORK_EMPTY: u8 = 0;
@@ -27,8 +27,9 @@ const TIME_UPDATE_INTERVAL: u64 = 250;
 
 #[derive(Default)]
 pub(super) struct MediaState {
-    decoder: Option<Arc<dyn MediaDecoder>>,
-    waker: Option<crate::bridge::Waker>,
+    pub(super) decoder: Option<Arc<dyn MediaDecoder>>,
+    pub(super) encoder: Option<Arc<dyn MediaEncoder>>,
+    pub(super) waker: Option<crate::bridge::Waker>,
     elements: HashMap<NodeId, MediaElement>,
     // set when a connected media element leaves the document so detached trees collect promptly
     reap_detached: bool,
@@ -449,6 +450,10 @@ impl ScriptRuntime {
     ) {
         self.media.decoder = decoder;
         self.media.waker = waker;
+    }
+
+    pub fn set_media_encoder(&mut self, encoder: Option<Arc<dyn MediaEncoder>>) {
+        self.media.encoder = encoder;
     }
 
     // new Audio(src): an audio element that preloads, loading src when one is given

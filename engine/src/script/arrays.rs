@@ -1538,6 +1538,76 @@ impl ScriptRuntime {
         }
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn jit_reduce_element(
+        session: &mut super::jit::JitCallbackSession<'_>,
+        heap_ptr: *const super::heap::Heap,
+        this: &Value,
+        values: &[Value],
+        index: usize,
+    ) -> Result<Option<Value>, ScriptError> {
+        let value = if let Value::Array(array) = this {
+            match unsafe { (&*heap_ptr).array_ref(array) } {
+                Some(data) => data
+                    .values
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(Value::Uninitialized),
+                None => array
+                    .borrow()
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(Value::Uninitialized),
+            }
+        } else {
+            Self::element(this, values, index).unwrap_or(Value::Uninitialized)
+        };
+        if matches!(value, Value::Uninitialized) {
+            if !session.with_runtime(|rt| rt.holds(this, &index.to_string())) {
+                return Ok(None);
+            }
+            return session
+                .with_runtime(|rt| rt.get_index(this, Value::Number(index as f64)))
+                .map(Some);
+        }
+        Ok(Some(value))
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn jit_reduce_invoke(
+        session: &mut super::jit::JitCallbackSession<'_>,
+        param_count: usize,
+        prev: Value,
+        value: Value,
+        index: usize,
+        object: &Value,
+    ) -> Result<Value, ScriptError> {
+        match param_count {
+            0 => {
+                prev.fast_drop();
+                value.fast_drop();
+                session.call0()
+            }
+            1 => {
+                value.fast_drop();
+                session.call1(prev)
+            }
+            2 => session.call2(prev, value),
+            3 => session.call3(prev, value, Value::Number(index as f64)),
+            _ => session.call4(prev, value, Value::Number(index as f64), object.clone()),
+        }
+    }
+
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_array_reduce_slice(
@@ -1609,50 +1679,20 @@ impl ScriptRuntime {
                     while step < length {
                         let index = if forward { step } else { length - 1 - step };
                         step += 1;
-                        let mut value = if let Value::Array(array) = &this {
-                            match unsafe { (&*heap_ptr).array_ref(array) } {
-                                Some(data) => data
-                                    .values
-                                    .get(index)
-                                    .cloned()
-                                    .unwrap_or(Value::Uninitialized),
-                                None => array
-                                    .borrow()
-                                    .get(index)
-                                    .cloned()
-                                    .unwrap_or(Value::Uninitialized),
-                            }
-                        } else {
-                            Self::element(&this, &values, index).unwrap_or(Value::Uninitialized)
+                        let Some(value) =
+                            Self::jit_reduce_element(session, heap_ptr, &this, &values, index)?
+                        else {
+                            continue;
                         };
-                        if matches!(value, Value::Uninitialized) {
-                            if !session.with_runtime(|rt| rt.holds(&this, &index.to_string())) {
-                                continue;
-                            }
-                            value = session.with_runtime(|rt| {
-                                rt.get_index(&this, Value::Number(index as f64))
-                            })?;
-                        }
                         let prev = std::mem::replace(&mut accumulator, Value::Undefined);
-                        accumulator = match param_count {
-                            0 => {
-                                prev.fast_drop();
-                                value.fast_drop();
-                                session.call0()?
-                            }
-                            1 => {
-                                value.fast_drop();
-                                session.call1(prev)?
-                            }
-                            2 => session.call2(prev, value)?,
-                            3 => session.call3(prev, value, Value::Number(index as f64))?,
-                            _ => session.call4(
-                                prev,
-                                value,
-                                Value::Number(index as f64),
-                                object.clone(),
-                            )?,
-                        };
+                        accumulator = Self::jit_reduce_invoke(
+                            session,
+                            param_count,
+                            prev,
+                            value,
+                            index,
+                            &object,
+                        )?;
                     }
                     Ok(())
                 },

@@ -247,6 +247,8 @@ pub(super) enum Native {
     // an audio context announcing that it resumed, suspended or closed
     AudioStateChange(u32),
     Wasm(super::wasm_api::WasmMember),
+    WebGpu(super::webgpu::WebGpuMember),
+    WebCodecs(super::webcodecs::WebCodecsMember),
     HostCreateRealm,
     HostEvalScript(u16),
     HostDetachArrayBuffer,
@@ -340,6 +342,7 @@ impl Native {
                 if matches!(**function, super::promises::PromiseFunction::Constructor))
             || matches!(self, Native::Stream(function) if function.is_constructor())
             || matches!(self, Native::Wasm(member) if member.is_constructor())
+            || matches!(self, Native::WebCodecs(member) if member.is_constructor())
     }
 }
 
@@ -479,6 +482,8 @@ pub(super) struct Intrinsics {
     pub(super) urls: super::urls::UrlInterfaces,
     pub(super) audio: super::audio::AudioInterfaces,
     pub(super) wasm: super::wasm_api::WasmInterfaces,
+    pub(super) webgpu: super::webgpu::WebGpuInterfaces,
+    pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
 }
 
 fn plain(prototype: &ObjectHandle) -> ObjectHandle {
@@ -617,7 +622,10 @@ impl Intrinsics {
                 return Some(theirs.clone());
             }
         }
-        self.wasm.matching_prototype(proto, &other.wasm)
+        self.wasm
+            .matching_prototype(proto, &other.wasm)
+            .or_else(|| self.webgpu.matching_prototype(proto, &other.webgpu))
+            .or_else(|| self.webcodecs.matching_prototype(proto, &other.webcodecs))
     }
 
     pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
@@ -679,6 +687,8 @@ impl Intrinsics {
         out.extend(self.typed_prototypes.iter().cloned());
         out.extend(self.typed_constructors.iter().cloned());
         self.wasm.collect_roots(out);
+        self.webgpu.collect_roots(out);
+        self.webcodecs.collect_roots(out);
     }
 }
 
@@ -910,6 +920,8 @@ struct PlatformWebApiIntrinsics {
     urls: super::urls::UrlInterfaces,
     audio: super::audio::AudioInterfaces,
     wasm: super::wasm_api::WasmInterfaces,
+    webgpu: super::webgpu::WebGpuInterfaces,
+    webcodecs: super::webcodecs::WebCodecsInterfaces,
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -2519,6 +2531,8 @@ fn init_platform_web_apis(
     let urls = super::urls::create(build, object_prototype, globals);
     let audio = super::audio::create(build, event_target_prototype, object_prototype, globals);
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
+    let webgpu = super::webgpu::create(build, object_prototype, globals);
+    let webcodecs = super::webcodecs::create(build, object_prototype, globals);
     Box::new(PlatformWebApiIntrinsics {
         navigator_apis,
         streams,
@@ -2529,6 +2543,8 @@ fn init_platform_web_apis(
         urls,
         audio,
         wasm,
+        webgpu,
+        webcodecs,
     })
 }
 
@@ -2707,6 +2723,8 @@ fn create_intrinsics_inner(
         urls: platform.urls,
         audio: platform.audio,
         wasm: platform.wasm,
+        webgpu: platform.webgpu,
+        webcodecs: platform.webcodecs,
     };
     let tracked = build
         .tracked
@@ -4018,6 +4036,8 @@ impl ScriptRuntime {
             Native::Audio(member) => self.call_audio(*member, this, arguments),
             Native::AudioStateChange(id) => self.deliver_audio_state(*id),
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
+            Native::WebGpu(member) => self.call_webgpu(member, this, arguments),
+            Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
             Native::FetchAbort(id) => self.abort_fetch(*id),
             Native::Source(member) => self.call_source(*member, this),
             Native::SourceReconnect(id) => self.reconnect_source(*id),
@@ -6195,6 +6215,7 @@ impl ScriptRuntime {
             }
             Native::AudioConstructor(class) => self.construct_audio(class, arguments, new_target),
             Native::Wasm(member) => self.construct_wasm(&member, arguments, new_target),
+            Native::WebCodecs(member) => self.construct_webcodecs(&member, arguments, new_target),
             Native::Codec(method) => {
                 self.call_codec(method, Value::Undefined, arguments, Some(new_target))
             }

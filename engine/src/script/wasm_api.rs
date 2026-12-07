@@ -44,6 +44,8 @@ impl Drop for ActiveRuntimeGuard {
 
 pub(super) struct WasmInterfaces {
     pub(super) namespace: ObjectHandle,
+    pub(super) abstract_module_source: ObjectHandle,
+    pub(super) abstract_module_source_proto: ObjectHandle,
     pub(super) module: ObjectHandle,
     pub(super) instance: ObjectHandle,
     pub(super) memory: ObjectHandle,
@@ -58,6 +60,8 @@ impl WasmInterfaces {
     pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
         out.extend([
             self.namespace.clone(),
+            self.abstract_module_source.clone(),
+            self.abstract_module_source_proto.clone(),
             self.module.clone(),
             self.instance.clone(),
             self.memory.clone(),
@@ -76,6 +80,11 @@ impl WasmInterfaces {
     ) -> Option<ObjectHandle> {
         let pairs = [
             (&self.namespace, &other.namespace),
+            (&self.abstract_module_source, &other.abstract_module_source),
+            (
+                &self.abstract_module_source_proto,
+                &other.abstract_module_source_proto,
+            ),
             (&self.module, &other.module),
             (&self.instance, &other.instance),
             (&self.memory, &other.memory),
@@ -501,7 +510,14 @@ pub(super) fn create(
     add_ns_fn("compile", WasmMember::Compile, 1);
     add_ns_fn("instantiate", WasmMember::Instantiate, 1);
 
-    let module = plain(object_prototype);
+    let abstract_module_source_proto = plain(object_prototype);
+    let abstract_module_source = build.constructor(
+        Native::IllegalConstructor,
+        "AbstractModuleSource",
+        0,
+        &abstract_module_source_proto,
+    );
+    let module = plain(&abstract_module_source_proto);
     define_prop(
         &module,
         "@@toStringTag",
@@ -516,6 +532,9 @@ pub(super) fn create(
         1,
         &module,
     );
+    module_ctor
+        .borrow_mut()
+        .set_prototype(Some(abstract_module_source.clone()));
     for (name, member, len) in [
         ("exports", WasmMember::ModuleExports, 1),
         ("imports", WasmMember::ModuleImports, 1),
@@ -692,6 +711,8 @@ pub(super) fn create(
     globals.push(("WebAssembly", Value::Object(namespace.clone())));
     WasmInterfaces {
         namespace,
+        abstract_module_source,
+        abstract_module_source_proto,
         module,
         instance,
         memory,
