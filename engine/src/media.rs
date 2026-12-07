@@ -570,7 +570,8 @@ mod tests {
         assert!(matches(
             "only screen and ((prefers-reduced-motion: no-preference) and (pointer: fine))"
         ));
-        assert!(supports("(display: flex) and (not (display: contents))"));
+        assert!(supports("(display: flex) and (not (display: ruby))"));
+        assert!(supports("(display: contents)"));
         assert!(!supports("(colour: red)"));
         assert!(supports("selector(a > b) or (display: nonsense)"));
         assert!(supports(

@@ -12181,7 +12181,7 @@ A</div>
                 @media screen and (min-width: 100px) { @media (orientation: landscape) { #media { color: rgb(0, 128, 0) } } }
                 @media print, (max-width: 50px) { #media2 { color: rgb(255, 0, 0) } }
                 @media not print and (width >= 300px) { #media2 { width: 10px } }
-                @supports (display: grid) and (not (display: contents)) { #supports { color: rgb(0, 128, 0) } }
+                @supports (display: grid) and (display: contents) and (not (display: ruby)) { #supports { color: rgb(0, 128, 0) } }
                 @supports selector(:has(a)) or (display: nonsense) { #supports { width: 20px } }
                 .card { color: rgb(255, 0, 0); & .title { color: rgb(0, 128, 0) } &.wide { width: 30px } @media (min-width: 1px) { background-color: rgb(0, 0, 255) } }
                 #calc { width: calc((100px - 2 * 10px) / 4 + 1px) }
@@ -14695,6 +14695,31 @@ A</div>
         browser.set_muted(false);
     }
 
+    #[test]
+    fn noscript_content_is_raw_text_when_scripting_is_enabled() {
+        let resources = bundle(
+            r#"<noscript><style>div,p{display:none}</style><div id="fallback">no-js</div></noscript>
+            <div id="shown" style="width: 120px; height: 30px;">visible</div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        let viewport = Size {
+            width: 400.0,
+            height: 200.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let layout = browser.layout(viewport).expect("layout should succeed");
+        let doc = browser.document().expect("document");
+        let doc = doc.borrow();
+        let shown = doc.find_element_by_id("shown").expect("shown div");
+        let shown_box = find_node_box(&layout.root, shown).expect("shown box should lay out");
+        assert_eq!(shown_box.rect.width, 120.0);
+        assert_eq!(shown_box.rect.height, 30.0);
+        assert!(doc.find_element_by_id("fallback").is_none());
+    }
+
     #[cfg(feature = "native-http")]
     #[test]
     #[ignore]
@@ -14805,29 +14830,27 @@ A</div>
             "https://en.wikipedia.org/wiki/Rust_(programming_language)",
             "https://developer.mozilla.org/en-US/docs/Web/HTML",
         ] {
-            eprintln!("=== START {target} ===");
-            let t0 = std::time::Instant::now();
             let mut browser =
                 Browser::with_resource_provider(ResourceBundle::default(), provider.clone())
                     .with_web_mode(true);
             browser.set_viewport(viewport, 1.0);
             let nav = browser.navigate(target);
-            eprintln!("  navigate finished in {:?}: {:?}", t0.elapsed(), nav);
             assert!(nav.is_ok(), "{target} navigate failed: {nav:?}");
-            let t1 = std::time::Instant::now();
-            let adv = browser.advance_time(50);
-            eprintln!("  advance_time(50) finished in {:?}: {:?}", t1.elapsed(), adv);
-            let t2 = std::time::Instant::now();
+            let _ = browser.advance_time(50);
             let lay = browser.layout(viewport);
-            eprintln!("  layout finished in {:?}: ok={}", t2.elapsed(), lay.is_ok());
-            let t3 = std::time::Instant::now();
+            assert!(lay.is_ok(), "{target} layout failed: {lay:?}");
             let painted = browser.paint(viewport);
-            eprintln!("  paint finished in {:?}: ok={}", t3.elapsed(), painted.is_ok());
             assert!(painted.is_ok(), "{target} paint failed: {painted:?}");
             let logs = browser.take_console_logs();
+            let errs: Vec<_> = logs.iter().filter(|(l, _)| l == "error").collect();
             let metrics = browser.frame_metrics_json();
-            eprintln!("LIVE {target}: final={:?} metrics={metrics} logs={}", browser.current_url_string(), logs.len());
-            for (lvl, msg) in logs.iter().take(12) {
+            eprintln!(
+                "LIVE {target}: final={:?} metrics={metrics} logs={} errors={}",
+                browser.current_url_string(),
+                logs.len(),
+                errs.len()
+            );
+            for (lvl, msg) in errs.iter().take(12) {
                 eprintln!("  [{lvl}] {msg}");
             }
         }

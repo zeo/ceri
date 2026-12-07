@@ -15,6 +15,7 @@ pub enum Display {
     Flex,
     Grid,
     Inline,
+    Contents,
     // laid out as a block, then placed on the line like a word
     InlineBlock,
     // a flex or grid container that sits on the line like an inline-block
@@ -44,6 +45,7 @@ impl Display {
             Self::Flex => "flex",
             Self::Grid => "grid",
             Self::Inline => "inline",
+            Self::Contents => "contents",
             Self::InlineBlock => "inline-block",
             Self::InlineFlex => "inline-flex",
             Self::InlineGrid => "inline-grid",
@@ -5524,6 +5526,7 @@ pub struct Stylesheet {
     has_custom_properties: bool,
     has_transitions: bool,
     has_animations: bool,
+    has_custom_animations: bool,
     has_container_queries: bool,
     has_auto_content_visibility: bool,
     has_logical_properties: bool,
@@ -8051,6 +8054,12 @@ impl Stylesheet {
                             || declaration.property == "animation-name"
                     })
             });
+        let has_custom_animations = has_animations
+            && keyframes.iter().any(|kf| {
+                kf.stops
+                    .iter()
+                    .any(|stop| stop.declarations.iter().any(|d| d.property.starts_with("--")))
+            });
         let has_container_queries = rules.iter().any(|rule| {
             rule.conditions
                 .iter()
@@ -8114,6 +8123,7 @@ impl Stylesheet {
             has_custom_properties,
             has_transitions,
             has_animations,
+            has_custom_animations,
             has_container_queries,
             has_auto_content_visibility,
             has_logical_properties,
@@ -9387,7 +9397,11 @@ impl Stylesheet {
                     .insert(name.to_string(), val);
             }
         }
-        if self.has_animations || has_active_scroll_timelines() {
+        if (self.has_custom_animations || (self.has_animations && has_active_scroll_timelines()))
+            && document
+                .element(node)
+                .is_some_and(|el| self.may_animate_element(document, node, el, state))
+        {
             let cascaded = self.cascaded_values(document, node, None, state);
             if cascaded.contains_key("animation") || cascaded.contains_key("animation-name") {
                 let non_auto_timeline = cascaded.get("animation-timeline").is_some_and(|tl| {
@@ -9470,7 +9484,7 @@ impl Stylesheet {
     ) -> Option<String> {
         if state.reduced_motion
             || (state.transitions.is_empty()
-                && !self.has_animations
+                && !self.has_custom_animations
                 && state.script_animations.is_empty())
         {
             return None;
@@ -10478,7 +10492,7 @@ impl Stylesheet {
             && (self.has_registered_properties || document.has_registered_properties())
             && (!state.transitions.is_empty()
                 || self.has_starting_style
-                || self.has_animations
+                || self.has_custom_animations
                 || !state.script_animations.is_empty()
                 || has_active_scroll_timelines())
         {
@@ -11362,11 +11376,13 @@ impl Stylesheet {
         type ContextStamp = (u64, u64, u64, u8, Option<NodeId>, u32, u32, ColorScheme);
         struct WritingContextCache {
             stamp: ContextStamp,
+            containers: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
             entries: HashMap<NodeId, (WritingMode, bool)>,
         }
         thread_local! {
             static WRITING_CONTEXTS: RefCell<WritingContextCache> = RefCell::new(WritingContextCache {
                 stamp: (0, 0, 0, 0, None, 0, 0, ColorScheme::Light),
+                containers: Shared::default(),
                 entries: HashMap::default(),
             });
         }
@@ -11418,7 +11434,6 @@ impl Stylesheet {
                 }
             }
         }
-        let use_cache = state.container_sizes.is_empty();
         let stamp = (
             document.identity(),
             document.change_stamp(),
@@ -11429,11 +11444,12 @@ impl Stylesheet {
             state.viewport_height.to_bits(),
             state.color_scheme,
         );
-        if use_cache {
+        {
             let hit = WRITING_CONTEXTS.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                if cache.stamp != stamp {
+                if cache.stamp != stamp || cache.containers != state.container_sizes {
                     cache.stamp = stamp;
+                    cache.containers = state.container_sizes.clone();
                     cache.entries.clear();
                     return None;
                 }
@@ -11456,12 +11472,11 @@ impl Stylesheet {
             } else {
                 0
             };
-            let has_shadow = document.has_shadow_roots();
             while let Some(ancestor) = current {
                 if mode.is_some() && rtl.is_some() {
                     break;
                 }
-                if use_cache {
+                {
                     let anc_hit = WRITING_CONTEXTS
                         .with(|cache| cache.borrow().entries.get(&ancestor).copied());
                     if let Some((anc_mode, anc_rtl)) = anc_hit {
@@ -11470,7 +11485,7 @@ impl Stylesheet {
                         break;
                     }
                 }
-                if has_shadow {
+                if is_shadow_participant(document, ancestor) {
                     let anc_cascade = self.cascaded_values(document, ancestor, None, state);
                     apply_cascade(&anc_cascade, document, ancestor, state, &mut mode, &mut rtl);
                     current = document.parent_element(ancestor);
@@ -11539,11 +11554,9 @@ impl Stylesheet {
                 rtl.unwrap_or(false),
             )
         };
-        if use_cache {
-            WRITING_CONTEXTS.with(|cache| {
-                cache.borrow_mut().entries.insert(node, result);
-            });
-        }
+        WRITING_CONTEXTS.with(|cache| {
+            cache.borrow_mut().entries.insert(node, result);
+        });
         result
     }
     pub(crate) fn declared_values(&self, context: StyleContext<'_>) -> BTreeMap<String, String> {
@@ -12681,7 +12694,7 @@ impl Stylesheet {
         let has_inline =
             pseudo.is_none() && !document.style_blocked(node) && element.attr("style").is_some();
         let has_svg_hints = element.namespace == Namespace::Svg && pseudo.is_none();
-        if !document.has_shadow_roots() && !has_inline && !has_svg_hints {
+        if !is_shadow_participant(document, node) && !has_inline && !has_svg_hints {
             return with_user_agent_sheet(|ua| {
                 let target = CascadeTarget {
                     element,
@@ -13077,7 +13090,7 @@ impl Stylesheet {
         state: &StyleState,
         values: &mut BorrowedCascade<'a>,
     ) {
-        if document.has_shadow_roots() {
+        if is_shadow_participant(document, node) {
             self.fill_shadow_cascade_borrowed(ua, element, document, node, pseudo, state, values);
             return;
         }
@@ -13166,6 +13179,14 @@ fn push_rule_declarations<'a>(
 }
 
 // compares declarations across shadow encapsulation contexts per css cascading 4
+#[inline]
+fn is_shadow_participant(document: &Document, node: NodeId) -> bool {
+    document.has_shadow_roots()
+        && (document.shadow_root(node).is_some()
+            || document.assigned_slot(node).is_some()
+            || document.shadow_host(document.tree_root(node)).is_some())
+}
+
 fn shadow_declaration_wins(
     candidate: (u32, Specificity, usize),
     current: (u32, Specificity, usize),
@@ -21120,6 +21141,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "flex" => Display::Flex,
                 "grid" => Display::Grid,
                 "inline" => Display::Inline,
+                "contents" => Display::Contents,
                 "inline-block" => Display::InlineBlock,
                 "inline-flex" => Display::InlineFlex,
                 "inline-grid" => Display::InlineGrid,
@@ -28302,7 +28324,7 @@ mod tests {
     #[test]
     fn recovering_parse_keeps_valid_rules_and_reports_the_rest() {
         let (stylesheet, dropped) = Stylesheet::parse_recovering(
-            r#"p::nonsense { color: red; } .card { color: red; } @supports (display: grid) { p { color: red } } @supports (display: contents) { p { color: blue } } p { color: } @font-palette-values --x { } .last { color: blue; }"#,
+            r#"p::nonsense { color: red; } .card { color: red; } @supports (display: grid) { p { color: red } } @supports (display: ruby) { p { color: blue } } p { color: } @font-palette-values --x { } .last { color: blue; }"#,
         );
         assert_eq!(
             stylesheet
@@ -29250,5 +29272,62 @@ mod tests {
             false,
         );
         check_cascade_and_truncation();
+    }
+
+    #[test]
+    fn shadow_roots_preserve_light_dom_cascade_and_writing_context_with_containers() {
+        let sheet = Stylesheet::parse(
+            r#"
+            @property --tone { syntax: "<color>"; inherits: true; initial-value: rgb(0, 0, 0); }
+            @keyframes spin { from { opacity: 0; } to { opacity: 1; } }
+            .cq { container-type: inline-size; width: 300px; }
+            .rtl { direction: rtl; }
+            .card { margin-inline-start: 10px; }
+            @container (min-width: 100px) { .card { color: rgb(0, 128, 0); } }
+            "#,
+        )
+        .expect("stylesheet should parse");
+        assert!(!sheet.has_custom_animations);
+
+        let mut doc = Document::parse_markup(
+            r#"<div id="host"></div><div class="cq rtl"><div class="card" id="card">hi</div></div>"#,
+        )
+        .expect("document should parse");
+        let host = doc.find_element_by_id("host").expect("host");
+        let shadow = doc.attach_shadow(host, true).expect("shadow root");
+        let style_el = doc.create_element("style");
+        let style_txt = doc.create_text("span { color: rgb(1, 2, 3); }");
+        doc.append_child(style_el, style_txt).expect("append");
+        doc.append_child(shadow, style_el).expect("append");
+        let span = doc.create_element("span");
+        doc.append_child(shadow, span).expect("append");
+
+        let card = doc.find_element_by_id("card").expect("card");
+        let mut state = StyleState::default();
+        let id1 = sheet.cascade_identity(document_context(&doc, card, &state));
+        assert_eq!(id1.value("margin-right", None).as_deref(), Some("10px"));
+        let (comp1, _) = sheet.computed_style(&doc, card, &state).expect("computed");
+        assert!(comp1.rtl);
+        assert_eq!(comp1.margin.right, Length::Px(10.0));
+
+        state.container_sizes.make_mut().insert(
+            doc.find_element_by_id("card")
+                .and_then(|c| doc.parent_element(c))
+                .unwrap(),
+            crate::media::ContainerSize {
+                width: 300.0,
+                height: 100.0,
+                both_axes: false,
+                name: None,
+            },
+        );
+        let id2 = sheet.cascade_identity(document_context(&doc, card, &state));
+        assert_eq!(id2.value("margin-right", None).as_deref(), Some("10px"));
+        let (comp2, _) = sheet.computed_style(&doc, card, &state).expect("computed");
+        assert!(comp2.rtl);
+        assert_eq!(comp2.color, Color::opaque(0, 128, 0));
+
+        let shadow_span = sheet.style_for(document_context(&doc, span, &state));
+        assert_eq!(shadow_span.color, Color::opaque(1, 2, 3));
     }
 }

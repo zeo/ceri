@@ -3614,7 +3614,12 @@ impl ScriptRuntime {
                 }
                 return Ok(());
             }
-            _ => return Err(self.type_error("Object.defineProperty called on non-object")),
+            other => match self.wrapper_object(other) {
+                Some(object) => object,
+                None => {
+                    return Err(self.type_error("Object.defineProperty called on non-object"));
+                }
+            },
         };
         let is_deferred_ns = match &object.borrow().class {
             ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),

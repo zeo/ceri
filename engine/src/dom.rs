@@ -3699,7 +3699,7 @@ pub(crate) fn split_utf16(value: &str, offset: usize) -> (String, String) {
 fn is_raw_text_element(name: &str) -> bool {
     matches!(
         name,
-        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+        "style" | "script" | "noscript" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
     )
 }
 
@@ -4335,7 +4335,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
                 attrs,
                 self_closing,
             });
-            if !self_closing && matches!(name.as_str(), "script" | "style") {
+            if !self_closing && matches!(name.as_str(), "script" | "style" | "noscript") {
                 let rest = &source[end + 1..];
                 let marker = format!("</{name}");
                 let lower = rest.to_ascii_lowercase();

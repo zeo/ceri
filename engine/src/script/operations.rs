@@ -2753,13 +2753,12 @@ impl ScriptRuntime {
     }
 
     pub(super) fn get_private(&mut self, object: &Value, key: &str) -> Result<Value, ScriptError> {
-        let slot = match object {
-            Value::Object(handle) => handle
+        let slot = self.backing_object(object).and_then(|handle| {
+            handle
                 .borrow()
                 .property(key)
-                .map(|property| property.slot.clone()),
-            _ => None,
-        };
+                .map(|property| property.slot.clone())
+        });
         match slot {
             Some(Slot::Data(value)) => Ok(value),
             Some(Slot::Accessor(accessors)) => match accessors.get {
@@ -2782,7 +2781,7 @@ impl ScriptRuntime {
         key: &str,
         value: Value,
     ) -> Result<(), ScriptError> {
-        let Value::Object(handle) = object else {
+        let Some(handle) = self.backing_object(object) else {
             return Err(self.type_error(format!(
                 "Cannot write private member {} to an object whose class did not declare it",
                 display_key(key)

@@ -1724,6 +1724,7 @@ struct HistoryData {
     state: Value,
     length: usize,
     index: usize,
+    overrides: HashMap<String, Value>,
 }
 
 // starts the localStorage of a storage directory that has none yet with what another browser
@@ -2450,6 +2451,7 @@ impl ScriptRuntime {
             state: Value::Null,
             length: 0,
             index: 0,
+            overrides: HashMap::default(),
         }));
         Self::init_global_window_bindings(
             &global,
@@ -5981,9 +5983,13 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn member_history(history: &HistoryHandle, property: &str) -> Result<Value, ScriptError> {
+        let borrow = history.borrow();
+        if let Some(value) = borrow.overrides.get(property) {
+            return Ok(value.clone());
+        }
         match property {
-            "state" => Ok(history.borrow().state.clone()),
-            "length" => Ok(Value::Number(history.borrow().length as f64)),
+            "state" => Ok(borrow.state.clone()),
+            "length" => Ok(Value::Number(borrow.length as f64)),
             "scrollRestoration" => Ok(Value::String("auto".into())),
             "pushState" => Ok(Value::builtin(Builtin::HistoryPushState)),
             "replaceState" => Ok(Value::builtin(Builtin::HistoryReplaceState)),
@@ -6652,6 +6658,7 @@ impl ScriptRuntime {
                 set_array_element(&array, index, value)?;
                 true
             }
+            Value::Document if property == "textContent" => true,
             Value::Element(handle) => match property {
                 "nodeValue" | "data" if self.is_text_node(&handle) => {
                     self.set_text_node_data(&handle, value_string)?
@@ -6793,6 +6800,17 @@ impl ScriptRuntime {
                 };
                 assign_indexed_db_callback_value(target, property, value)?;
                 true
+            }
+            Value::History(history) => {
+                if matches!(property, "state" | "length") {
+                    false
+                } else {
+                    history
+                        .borrow_mut()
+                        .overrides
+                        .insert(property.to_string(), value);
+                    true
+                }
             }
             _ => false,
         };
@@ -8549,7 +8567,24 @@ impl ScriptRuntime {
         node: NodeId,
         text: String,
     ) -> Result<bool, ScriptError> {
-        if self.document.borrow().element(node).is_none() {
+        let (is_character_data, can_have_children, is_document) = {
+            let document = self.document.borrow();
+            (
+                document.character_data(node).is_some(),
+                matches!(
+                    document.kind(node),
+                    Some(crate::dom::NodeKind::Element(_) | crate::dom::NodeKind::Fragment)
+                ),
+                matches!(document.kind(node), Some(crate::dom::NodeKind::Document)),
+            )
+        };
+        if is_character_data {
+            return self.replace_text_node_data_at(node, text);
+        }
+        if is_document {
+            return Ok(true);
+        }
+        if !can_have_children {
             return Ok(false);
         }
         let text = (!text.is_empty()).then(|| self.document.borrow_mut().create_text(text));
@@ -28587,6 +28622,127 @@ mod tests {
             .execute("missingValue;")
             .expect_err("unknown name should fail");
         assert!(error.message.contains("is not defined"));
+    }
+
+    #[test]
+    fn nested_for_of_outward_continue_and_break_preserve_outer_iterator() {
+        let doc = document(r#"<div id="out"></div>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                outer: for (const a of [1, 2, 3]) {
+                    for (const b of [10, 20]) {
+                        if (a === 1 && b === 10) continue outer;
+                        if (a === 3 && b === 20) break outer;
+                        seen.push(a * 100 + b);
+                    }
+                    seen.push("end:" + a);
+                }
+                document.getElementById("out").textContent = seen.join(",");
+                "#,
+            )
+            .expect("nested for..of with outward labels should succeed");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("210,220,end:2,310")
+        );
+    }
+
+    #[test]
+    fn custom_element_fields_and_define_property_work_on_dom_wrappers() {
+        let doc = document(r#"<x-card id="c"></x-card><div id="out"></div>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r#"
+                class XCard extends HTMLElement {
+                    label = "ok";
+                    #secret = 42;
+                    read() {
+                        return `${this.label}:${this.#secret}:${#secret in this}`;
+                    }
+                }
+                customElements.define("x-card", XCard);
+                const card = document.getElementById("c");
+                Object.defineProperty(card, "extra", { value: "yes", configurable: true });
+                document.getElementById("out").textContent = `${card.read()}:${card.extra}`;
+                "#,
+            )
+            .expect("custom element fields and Object.defineProperty should succeed");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("ok:42:true:yes")
+        );
+    }
+
+    #[test]
+    fn text_content_setter_updates_fragment_comment_document_and_shadow_root() {
+        let doc = document(r#"<div id="host"></div><div id="out"></div>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r#"
+                const frag = document.createDocumentFragment();
+                frag.appendChild(document.createElement("span"));
+                frag.textContent = "frag";
+                const comment = document.createComment("old");
+                comment.textContent = "new";
+                const shadow = document.getElementById("host").attachShadow({ mode: "open" });
+                shadow.appendChild(document.createElement("b"));
+                shadow.textContent = "shadow";
+                document.textContent = "ignored";
+                document.getElementById("out").textContent = [
+                    frag.textContent,
+                    comment.textContent,
+                    shadow.textContent,
+                    Boolean(document.documentElement),
+                ].join("|");
+                "#,
+            )
+            .expect("textContent assignment should succeed on all node kinds");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("frag|new|shadow|true")
+        );
+    }
+
+    #[test]
+    fn history_methods_writable_meta_element_and_document_domain() {
+        let doc = document(r#"<div id="out"></div>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r##"
+                const orig = history.replaceState;
+                let called = 0;
+                history.replaceState = function(...args) {
+                    called += 1;
+                    return orig.apply(history, args);
+                };
+                history.replaceState(null, "", "/next");
+                const meta = document.createElement("meta");
+                meta.name = "theme-color";
+                meta.content = "#111";
+                document.getElementById("out").textContent = [
+                    called,
+                    meta instanceof HTMLMetaElement,
+                    meta.getAttribute("name"),
+                    meta.getAttribute("content"),
+                    document.domain,
+                ].join("|");
+                "##,
+            )
+            .expect("history.replaceState, HTMLMetaElement, and document.domain should work");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("1|true|theme-color|#111|app.ceri.invalid")
+        );
     }
 }
 

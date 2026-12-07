@@ -1637,7 +1637,11 @@ impl Tracer {
             Value::Promise(promise) => self.trace_promise(promise),
             Value::History(history) => {
                 if self.visit_rc(history) {
-                    self.trace_value(&history.borrow().state);
+                    let history = history.borrow();
+                    self.trace_value(&history.state);
+                    for value in history.overrides.values() {
+                        self.trace_value(value);
+                    }
                 }
             }
             Value::AbortController(ctrl) => self.trace_abort_signal(&ctrl.borrow().signal),

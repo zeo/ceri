@@ -1671,7 +1671,7 @@ impl ScriptRuntime {
         field: &FieldDefinition,
         target: &Value,
     ) -> Result<(), ScriptError> {
-        let Value::Object(object) = target else {
+        let Some(object) = self.backing_object(target) else {
             return Err(self.type_error("fields need an object"));
         };
         match &field.kind {
@@ -1720,7 +1720,7 @@ impl ScriptRuntime {
                         self.type_error("Cannot add private member to non-extensible object")
                     );
                 }
-                self.merge_accessor(object, &field.key, Some(getter.clone()), None, false)?;
+                self.merge_accessor(&object, &field.key, Some(getter.clone()), None, false)?;
             }
             FieldKind::Setter(setter) => {
                 if field.private && !object.borrow().extensible {
@@ -1728,7 +1728,7 @@ impl ScriptRuntime {
                         self.type_error("Cannot add private member to non-extensible object")
                     );
                 }
-                self.merge_accessor(object, &field.key, None, Some(setter.clone()), false)?;
+                self.merge_accessor(&object, &field.key, None, Some(setter.clone()), false)?;
             }
             FieldKind::StaticBlock(block) => {
                 self.call_function(block.clone(), target.clone(), Vec::new())?;
@@ -9575,7 +9575,7 @@ impl ScriptRuntime {
             Op::HasPrivate => {
                 let object = self.pop();
                 let key = self.pop().property_key();
-                let Value::Object(object) = object else {
+                let Some(object) = self.backing_object(&object) else {
                     return Err(self.type_error("private brand checks need an object"));
                 };
                 let has = object.borrow().contains_key(&key);

@@ -448,6 +448,7 @@ static INTERFACES: &[Interface] = &[
             ("activeElement", ReadOnly),
             ("defaultView", ReadOnly),
             ("readyState", ReadOnly),
+            ("domain", ReadWrite),
             ("visibilityState", ReadOnly),
             ("hidden", ReadOnly),
             ("styleSheets", ReadOnly),
@@ -835,6 +836,15 @@ static INTERFACES: &[Interface] = &[
         members: &[("sheet", ReadOnly), ("media", Attr("media"))],
     },
     Interface {
+        name: "HTMLMetaElement",
+        parent: "HTMLElement",
+        members: &[
+            ("name", Attr("name")),
+            ("content", Attr("content")),
+            ("httpEquiv", Attr("http-equiv")),
+        ],
+    },
+    Interface {
         name: "HTMLDivElement",
         parent: "HTMLElement",
         members: &[],
@@ -1115,6 +1125,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "script" => "HTMLScriptElement",
                 "link" => "HTMLLinkElement",
                 "style" => "HTMLStyleElement",
+                "meta" => "HTMLMetaElement",
                 "div" => "HTMLDivElement",
                 "span" => "HTMLSpanElement",
                 "p" => "HTMLParagraphElement",
@@ -1238,6 +1249,13 @@ impl ScriptRuntime {
             Value::Bytes(bytes) => Some(self.buffer_object(bytes)),
             Value::Document => Some(self.node_handle(self.document_node()).object.clone()),
             _ => None,
+        }
+    }
+
+    pub(super) fn backing_object(&self, value: &Value) -> Option<ObjectHandle> {
+        match value {
+            Value::Object(object) => Some(object.clone()),
+            other => self.wrapper_object(other),
         }
     }
 
@@ -1903,6 +1921,13 @@ impl ScriptRuntime {
             }
             ("defaultView", Access::Get) => Value::Window,
             ("readyState", Access::Get) => Value::String("complete".into()),
+            ("domain", Access::Get) => {
+                let loc = self.location.borrow();
+                let host = loc.host();
+                let hostname = host.split_once(':').map_or(host, |(h, _)| h);
+                Value::String(hostname.into())
+            }
+            ("domain", Access::Set) => Value::Undefined,
             ("visibilityState", Access::Get) => {
                 Value::String(if self.visible { "visible" } else { "hidden" }.into())
             }

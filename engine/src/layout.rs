@@ -1362,7 +1362,7 @@ fn push_flat_children<'a>(
                     let slot_style = stylesheet.style_for_rc(slot.style_context(parent, state));
                     match slot_style.display {
                         Display::None => continue,
-                        Display::Inline => {
+                        Display::Inline | Display::Contents => {
                             let slot_font = slot_style
                                 .font_size
                                 .resolve(parent.font_size, parent.font_size)
@@ -1391,6 +1391,47 @@ fn push_flat_children<'a>(
 }
 
 const NO_GENERATED_CONTENT: [Option<String>; 2] = [None, None];
+
+fn for_each_display_child<'a>(
+    node: Subject<'a>,
+    generated: &'a [Option<String>; 2],
+    stylesheet: &Stylesheet,
+    parent: &ParentStyle,
+    state: &StyleState,
+    depth: usize,
+    visit: &mut impl FnMut(Child<'a>, Option<(Rc<Style>, bool)>, &ParentStyle),
+) {
+    node.for_each_child(generated, stylesheet, parent, state, |child| match child {
+        Child::Text(text_node, value) => visit(Child::Text(text_node, value), None, parent),
+        Child::Element(el) => {
+            let before_style = crate::css::moment_reports();
+            let el_style = stylesheet.style_for_rc(el.style_context(parent, state));
+            let el_momentary = crate::css::moment_reports() != before_style;
+            if el_style.display == Display::None {
+                return;
+            }
+            if el_style.display == Display::Contents && depth < 32 {
+                let el_font = el_style
+                    .font_size
+                    .resolve(parent.font_size, parent.font_size)
+                    .unwrap_or(parent.font_size)
+                    .max(0.0);
+                let el_parent = parent.child(&el_style, el_font, el_style.opacity * parent.opacity);
+                for_each_display_child(
+                    el,
+                    &NO_GENERATED_CONTENT,
+                    stylesheet,
+                    &el_parent,
+                    state,
+                    depth + 1,
+                    visit,
+                );
+                return;
+            }
+            visit(Child::Element(el), Some((el_style, el_momentary)), parent);
+        }
+    });
+}
 
 fn resolve_shadows(
     shadows: Option<crate::css::ShadowList>,
@@ -8645,7 +8686,18 @@ fn layout_element_with_gutter(
             || generated[1]
                 .as_deref()
                 .is_some_and(crate::dom::text_has_bidi_trigger));
-    let mut visit_child = |child, bidi_tail: Option<&[Child<'_>]>| {
+    let mut visit_child = |child,
+                           pre_style: Option<(Rc<Style>, bool)>,
+                           effective_parent: &ParentStyle,
+                           bidi_tail: Option<&[Child<'_>]>| {
+        let effective_context = InlineContext {
+            font_size: effective_parent.font_size,
+            color: effective_parent.color,
+            weight: effective_parent.weight,
+            text: *effective_parent.text,
+            opacity: effective_parent.opacity,
+            ..inline_context
+        };
         match child {
             Child::Text(text_node, value) if own_children => {
                 if let Some(tail) = bidi_tail
@@ -8656,7 +8708,7 @@ fn layout_element_with_gutter(
                         tail,
                         node,
                         style,
-                        &child_parent,
+                        effective_parent,
                         stylesheet,
                         style_state,
                     );
@@ -8675,15 +8727,18 @@ fn layout_element_with_gutter(
                     node: text_node,
                     offset: 0,
                 };
-                append_inline_text(value, inline_context, source, &mut text, &mut line)
+                append_inline_text(value, effective_context, source, &mut text, &mut line)
             }
             Child::Text(..) => {}
             Child::Element(_) if !own_children => {}
             Child::Element(child) => {
-                let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                let child_momentary = crate::css::moment_reports() != before_style;
+                let (child_style, child_momentary) = pre_style.unwrap_or_else(|| {
+                    let before_style = crate::css::moment_reports();
+                    let child_style = stylesheet
+                        .style_for_rc(child.style_context(effective_parent, style_state));
+                    let child_momentary = crate::css::moment_reports() != before_style;
+                    (child_style, child_momentary)
+                });
                 if child_style.display == Display::None {
                     return;
                 }
@@ -8699,8 +8754,8 @@ fn layout_element_with_gutter(
                     place_float(
                         InlineElementInput {
                             node: child,
-                            parent: child_parent.clone(),
-                            context: inline_context,
+                            parent: effective_parent.clone(),
+                            context: effective_context,
                             stylesheet,
                             style_state,
                             viewport,
@@ -8793,7 +8848,7 @@ fn layout_element_with_gutter(
                         size_override: (None, None),
                         floats: Some(float_area.clone()),
                         list_ordinal,
-                        parent: child_parent.clone(),
+                        parent: effective_parent.clone(),
                         context: LayoutContext {
                             viewport,
                             containing_block: descendant_block,
@@ -8837,7 +8892,7 @@ fn layout_element_with_gutter(
                             tail,
                             node,
                             style,
-                            &child_parent,
+                            effective_parent,
                             stylesheet,
                             style_state,
                         );
@@ -8850,8 +8905,8 @@ fn layout_element_with_gutter(
                     append_inline_element(
                         InlineElementInput {
                             node: child,
-                            parent: child_parent.clone(),
-                            context: inline_context,
+                            parent: effective_parent.clone(),
+                            context: effective_context,
                             stylesheet,
                             style_state,
                             viewport,
@@ -8867,19 +8922,40 @@ fn layout_element_with_gutter(
     };
     if own_children {
         if doc_may_bidi {
-            let raw_children = node.children(&generated, stylesheet, &child_parent, style_state);
-            let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
-            for (child_idx, child) in raw_children.iter().copied().enumerate() {
-                visit_child(child, block_may_bidi.then_some(&raw_children[child_idx..]));
-            }
-        } else {
-            node.for_each_child(
+            let mut entries = Vec::new();
+            for_each_display_child(
+                node,
                 &generated,
                 stylesheet,
                 &child_parent,
                 style_state,
-                |child| {
-                    visit_child(child, None);
+                0,
+                &mut |child, pre_style, effective_parent| {
+                    entries.push((child, pre_style, effective_parent.clone()));
+                },
+            );
+            let raw_children: Vec<Child<'_>> =
+                entries.iter().map(|(child, _, _)| *child).collect();
+            let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
+            for (child_idx, (child, pre_style, effective_parent)) in entries.into_iter().enumerate()
+            {
+                visit_child(
+                    child,
+                    pre_style,
+                    &effective_parent,
+                    block_may_bidi.then_some(&raw_children[child_idx..]),
+                );
+            }
+        } else {
+            for_each_display_child(
+                node,
+                &generated,
+                stylesheet,
+                &child_parent,
+                style_state,
+                0,
+                &mut |child, pre_style, effective_parent| {
+                    visit_child(child, pre_style, effective_parent, None);
                 },
             );
         }
@@ -10572,12 +10648,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         })
         .clone()
     };
-    node.for_each_child(
+    for_each_display_child(
+        node,
         &generated,
         stylesheet,
         &child_parent,
         style_state,
-        |child| match child {
+        0,
+        &mut |child, pre_style, _| match child {
             Child::Text(text_node, value) => {
                 if run.is_empty() {
                     if let Some(first) = pending_text.take() {
@@ -10591,13 +10669,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 }
             }
             Child::Element(child) => {
-                let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                let child_momentary = crate::css::moment_reports() != before_style;
-                if child_style.display == Display::None {
-                    return;
-                }
+                let (child_style, child_momentary) = pre_style.expect("display child style");
                 if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
                     has_text_item = true;
                     items.push(build_flex_item(
@@ -11446,12 +11518,14 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         })
         .clone()
     };
-    node.for_each_child(
+    for_each_display_child(
+        node,
         &generated,
         stylesheet,
         &child_parent,
         style_state,
-        |child| match child {
+        0,
+        &mut |child, pre_style, _| match child {
             Child::Text(text_node, value) => {
                 if run.is_empty() {
                     if let Some(first) = pending_text.take() {
@@ -11465,13 +11539,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 }
             }
             Child::Element(child) => {
-                let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                let child_momentary = crate::css::moment_reports() != before_style;
-                if child_style.display == Display::None {
-                    return;
-                }
+                let (child_style, child_momentary) = pre_style.expect("display child style");
                 if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
                     has_text_item = true;
                     items.push(build_grid_item(
@@ -14983,21 +15051,17 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut sources = Vec::new();
     let mut positioned = Vec::new();
     let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
-    node.for_each_child(
+    for_each_display_child(
+        node,
         &generated,
         stylesheet,
         &child_parent,
         style_state,
-        |child| match child {
+        0,
+        &mut |child, pre_style, _| match child {
             Child::Text(text_node, value) => run.push((text_node, value)),
             Child::Element(child) => {
-                let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                let child_momentary = crate::css::moment_reports() != before_style;
-                if child_style.display == Display::None {
-                    return;
-                }
+                let (child_style, child_momentary) = pre_style.expect("display child style");
                 if run.iter().any(|(_, value)| !value.trim().is_empty()) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
                 }
@@ -20579,11 +20643,15 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             text.space_collapse,
             SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
         );
-    let children = node.children(
+    let mut children = Vec::new();
+    for_each_display_child(
+        node,
         &NO_GENERATED_CONTENT,
         stylesheet,
         &child_parent,
         style_state,
+        0,
+        &mut |child, _, _| children.push(child),
     );
     // a grid with columns of its own is as wide as they are: each the length it names, or
     // the widest of the items that land in it, taken in turn
@@ -23014,6 +23082,39 @@ fn append_inline_element(
         align: context.align,
         raise,
     };
+    if style.display == Display::Contents {
+        let generated = node.generated_content(stylesheet, style_state);
+        node.for_each_child(
+            &generated,
+            stylesheet,
+            &child_parent,
+            style_state,
+            |child| match child {
+                Child::Text(text_node, value) => {
+                    let source = InlineSource {
+                        node: text_node,
+                        offset: 0,
+                    };
+                    append_inline_text(value, child_context, source, text, line)
+                }
+                Child::Element(child) => append_inline_element(
+                    InlineElementInput {
+                        node: child,
+                        parent: child_parent.clone(),
+                        context: child_context,
+                        stylesheet,
+                        style_state,
+                        viewport,
+                        containing_block,
+                        track_viewport,
+                    },
+                    text,
+                    line,
+                ),
+            },
+        );
+        return;
+    }
     let margin = resolve_margins(style.margin, context.content_width, font_size);
     let padding = resolve_edges(style.padding, context.content_width, font_size);
     let border = used_border(&style);
@@ -25790,7 +25891,7 @@ fn patch_motion(
 fn root_font_size(
     document: &Document,
     stylesheet: &Stylesheet,
-    viewport: Size,
+    _viewport: Size,
     style_state: &StyleState,
 ) -> f32 {
     const INITIAL_FONT_SIZE: f32 = 16.0;
@@ -25809,7 +25910,7 @@ fn root_font_size(
             style_state,
         ))
         .font_size
-        .resolve(viewport.width, INITIAL_FONT_SIZE)
+        .resolve(INITIAL_FONT_SIZE, INITIAL_FONT_SIZE)
         .filter(|size| size.is_finite() && *size > 0.0)
         .unwrap_or(INITIAL_FONT_SIZE)
 }
@@ -30650,5 +30751,79 @@ mod tests {
                 && gray[0] < 100,
             "gray={gray:?}"
         );
+    }
+
+    #[test]
+    fn root_font_size_percent_resolves_against_initial_font_size() {
+        let doc = Document::parse_markup(
+            r#"<html style="font-size: 100%;"><body style="margin: 0;"><div id="box" style="width: 10rem; height: 2rem;"></div></body></html>"#,
+        )
+        .expect("document should parse");
+        let sheet = Stylesheet::parse("").expect("empty stylesheet should parse");
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 1280.0,
+                height: 720.0,
+            },
+        );
+        let box_id = doc.find_element_by_id("box").expect("box should exist");
+        let boxes = result.find_node_boxes(box_id);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes[0].rect.width - 160.0).abs() < 0.01);
+        assert!((boxes[0].rect.height - 32.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn display_contents_unwraps_children_in_grid_flex_and_inline() {
+        let doc = Document::parse_markup(
+            r#"<body style="margin: 0;">
+                <div class="grid">
+                    <div class="wrap">
+                        <div id="g1" style="height: 20px;">a</div>
+                        <div id="g2" style="height: 20px;">b</div>
+                    </div>
+                </div>
+                <div class="flex">
+                    <div class="wrap">
+                        <div id="f1" style="width: 40px; height: 20px;">a</div>
+                        <div id="f2" style="width: 50px; height: 20px;">b</div>
+                    </div>
+                </div>
+                <p id="p"><span class="wrap" style="color: rgb(255, 0, 0);">hi</span></p>
+            </body>"#,
+        )
+        .expect("document should parse");
+        let sheet = Stylesheet::parse(
+            ".grid { display: grid; grid-template-columns: 100px 120px; width: 220px; }
+             .flex { display: flex; width: 200px; }
+             .wrap { display: contents; }",
+        )
+        .expect("stylesheet should parse");
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let g1 = result.find_node_boxes(doc.find_element_by_id("g1").unwrap());
+        let g2 = result.find_node_boxes(doc.find_element_by_id("g2").unwrap());
+        assert_eq!(g1[0].rect.x, 0.0);
+        assert_eq!(g1[0].rect.width, 100.0);
+        assert_eq!(g2[0].rect.x, 100.0);
+        assert_eq!(g2[0].rect.width, 120.0);
+
+        let f1 = result.find_node_boxes(doc.find_element_by_id("f1").unwrap());
+        let f2 = result.find_node_boxes(doc.find_element_by_id("f2").unwrap());
+        assert_eq!(f1[0].rect.x, 0.0);
+        assert_eq!(f2[0].rect.x, 40.0);
+        assert_eq!(f1[0].rect.y, f2[0].rect.y);
+
+        let p = find_box_by_node(&result.root, doc.find_element_by_id("p").unwrap())
+            .expect("p box should exist");
+        assert_eq!(p.text[0].color, Color::opaque(255, 0, 0));
     }
 }

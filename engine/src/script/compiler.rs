@@ -3171,15 +3171,19 @@ impl Compiler {
         for at in target.continues {
             self.state().patch(at, continue_at);
         }
-        for (at, label, is_continue) in target.outward {
-            self.patch_here(at);
-            if close {
-                self.emit(Op::PopHandler);
-                self.emit(Op::IterClose);
-            } else {
-                self.emit(Op::Pop);
+        if !target.outward.is_empty() {
+            let skip_outward = self.emit(Op::Jump(0));
+            for (at, label, is_continue) in target.outward {
+                self.patch_here(at);
+                if close {
+                    self.emit(Op::PopHandler);
+                    self.emit(Op::IterClose);
+                } else {
+                    self.emit(Op::Pop);
+                }
+                self.compile_exit(label.as_ref(), is_continue)?;
             }
-            self.compile_exit(label.as_ref(), is_continue)?;
+            self.patch_here(skip_outward);
         }
         Ok(())
     }
