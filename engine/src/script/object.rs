@@ -524,7 +524,7 @@ pub(super) struct Shape {
     pub(super) id: u32,
     // 2-bit bloom filter over shape keys to reject property misses without probing keys or index
     key_bloom: u64,
-    keys: Vec<Rc<str>>,
+    pub(super) keys: Vec<Rc<str>>,
     attrs: Vec<u8>,
     // built once a shape grows past a handful of keys
     index: Option<ShapeIndex>,
@@ -546,7 +546,7 @@ pub(super) struct Shape {
     has_integer_key: bool,
     // lazily cached spec-ordered own string keys for immutable shared shapes
     string_keys_cache: std::cell::OnceCell<Box<[super::jsstr::JsStr]>>,
-    enum_keys_cache: std::cell::OnceCell<Box<[super::jsstr::JsStr]>>,
+    enum_keys_cache: std::cell::OnceCell<Rc<[super::jsstr::JsStr]>>,
 }
 
 fn next_shape_id() -> u32 {
@@ -1407,17 +1407,9 @@ impl Properties {
     }
 
     #[inline(always)]
-    fn from_array4(heap: &super::heap::Heap, slots: [Slot; 4]) -> Self {
+    pub(super) unsafe fn fill4(heap: &super::heap::Heap, fill: impl FnOnce(*mut Slot)) -> Self {
         let ptr = heap.pop_prop_slot4();
-        let [s0, s1, s2, s3] = slots;
-        // safety: ptr points to an uninitialized buffer of capacity 4
-        unsafe {
-            let base = ptr.as_ptr();
-            base.write(s0);
-            base.add(1).write(s1);
-            base.add(2).write(s2);
-            base.add(3).write(s3);
-        }
+        fill(ptr.as_ptr());
         Self {
             ptr,
             len: 4,
@@ -1492,7 +1484,7 @@ impl Properties {
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [Slot] {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [Slot] {
         self.make_owned();
         // safety: now uniquely owned with len initialized Slot elements
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
@@ -1633,7 +1625,7 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
 #[repr(C)]
 #[derive(Clone)]
 pub(super) struct JsObject {
-    shape: Rc<Shape>,
+    pub(super) shape: Rc<Shape>,
     // the values of the shape's keys, in the same order
     pub(super) properties: Properties,
     pub(super) prototype: Option<ObjectHandle>,
@@ -1740,17 +1732,16 @@ impl JsObject {
     }
 
     #[inline]
-    pub(super) fn from_shape_array4(
-        heap: &super::heap::Heap,
+    pub(super) fn from_shape_filled4(
         shape: Rc<Shape>,
-        slots: [Slot; 4],
+        properties: Properties,
         prototype: Option<ObjectHandle>,
     ) -> Self {
         debug_assert_eq!(shape.keys.len(), 4);
         let shape_id = shape.id;
         Self {
             shape,
-            properties: Properties::from_array4(heap, slots),
+            properties,
             prototype,
             shape_id,
             jit_flags: JIT_FLAG_ORDINARY,
@@ -2567,7 +2558,7 @@ impl JsObject {
                         if length == self.properties.capacity() {
                             let doubled = (length * 2).max(4);
                             let wanted = self.shape.longest.get().clamp(length + 1, doubled);
-                            self.properties.reserve_exact(wanted - length);
+                            self.properties.reserve_exact_in(heap, wanted - length);
                         }
                         self.properties.push(Slot::Data(value));
                         return Ok(());
@@ -3117,6 +3108,45 @@ impl JsObject {
         }
     }
 
+    #[inline]
+    pub(super) fn from_template_with_slot(
+        heap: &super::heap::Heap,
+        template: &ObjectTemplate,
+        prototype: Option<ObjectHandle>,
+        class: ObjectClass,
+        slot_index: usize,
+        value: Value,
+    ) -> Self {
+        let count = template.properties.len();
+        debug_assert!(count <= 4 && slot_index < count);
+        let ptr = heap.pop_prop_slot4();
+        let base = ptr.as_ptr();
+        for (i, slot) in template.properties.iter().enumerate() {
+            let written = if i == slot_index {
+                Slot::Data(value.clone())
+            } else {
+                slot.clone()
+            };
+            unsafe { base.add(i).write(written) };
+        }
+        drop(value);
+        let jit_flags = class_jit_flags(&class);
+        Self {
+            shape: template.shape.clone(),
+            properties: Properties {
+                ptr,
+                len: count as u32,
+                cap: 4,
+            },
+            prototype,
+            shape_id: template.shape.id,
+            jit_flags,
+            orphan: false,
+            extensible: true,
+            class,
+        }
+    }
+
     // whether the object's own keys are these, in this order
     pub(super) fn has_keys<'a>(&self, keys: impl ExactSizeIterator<Item = &'a str>) -> bool {
         keys.len() == self.shape.keys.len()
@@ -3611,7 +3641,7 @@ impl JsObject {
             let cached = self
                 .shape
                 .enum_keys_cache
-                .get_or_init(|| self.build_string_jsstr_keys(true).into_boxed_slice());
+                .get_or_init(|| Rc::from(self.build_string_jsstr_keys(true)));
             return cached
                 .iter()
                 .map(|key| Value::String(key.clone()))
@@ -3624,18 +3654,18 @@ impl JsObject {
     }
 
     // own enumerable string keys as JsStrs in spec order, cached on shared shapes
-    pub(super) fn own_enumerable_jsstr_keys(&self) -> Vec<super::jsstr::JsStr> {
+    pub(super) fn own_enumerable_jsstr_rc(&self) -> Rc<[super::jsstr::JsStr]> {
         if !self.shape.has_enumerable {
-            return Vec::new();
+            return Rc::from([]);
         }
         if !self.shape.own {
-            let cached = self
+            return self
                 .shape
                 .enum_keys_cache
-                .get_or_init(|| self.build_string_jsstr_keys(true).into_boxed_slice());
-            return cached.to_vec();
+                .get_or_init(|| Rc::from(self.build_string_jsstr_keys(true)))
+                .clone();
         }
-        self.build_string_jsstr_keys(true)
+        Rc::from(self.build_string_jsstr_keys(true))
     }
 
     // own property keys in spec order: integer keys ascending, then strings in insertion order

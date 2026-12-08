@@ -305,7 +305,7 @@ impl ScriptRuntime {
     }
 
     // checks whether pattern is an unmodified RegExp whose @@split resolves to the intrinsic
-    fn intrinsic_regexp_split(
+    pub(super) fn intrinsic_regexp_split(
         &self,
         heap: &super::heap::Heap,
         pattern: &Value,
@@ -490,8 +490,21 @@ impl ScriptRuntime {
                     .call_regexp_replace_slice(pattern, this, repl)
                     .map(Some);
             }
+            let text = self.this_js_str(this, method)?;
+            let fast_res = match rx_method {
+                super::regexp::RegExpMethod::Match => {
+                    self.regexp_match_str(heap, pattern, &text)?
+                }
+                super::regexp::RegExpMethod::Search => {
+                    self.regexp_search_str(heap, pattern, &text)?
+                }
+                _ => None,
+            };
+            if let Some(res) = fast_res {
+                return Ok(Some(res));
+            }
             let mut forwarded = Vec::with_capacity(arguments.len());
-            forwarded.push(this.clone());
+            forwarded.push(Value::String(text));
             forwarded.extend(arguments.iter().skip(1).cloned());
             return self
                 .call_regexp(rx_method, pattern.clone(), forwarded, None)
@@ -534,6 +547,40 @@ impl ScriptRuntime {
         Ok(None)
     }
 
+    pub(super) fn try_string_replace_ascii(
+        method: StringMethod,
+        text: &JsStr,
+        search_str: &JsStr,
+        rep_str: &JsStr,
+    ) -> Option<JsStr> {
+        if !(text.is_ascii_fast()
+            && search_str.is_ascii_fast()
+            && rep_str.is_ascii_fast()
+            && !search_str.is_empty()
+            && !rep_str.contains('$'))
+        {
+            return None;
+        }
+        let hay: &str = text;
+        let needle: &str = search_str;
+        Some(if matches!(method, StringMethod::Replace) {
+            match hay.find(needle) {
+                None => text.clone(),
+                Some(pos) => {
+                    let mut out = String::with_capacity(hay.len() - needle.len() + rep_str.len());
+                    out.push_str(&hay[..pos]);
+                    out.push_str(rep_str);
+                    out.push_str(&hay[pos + needle.len()..]);
+                    JsStr::new_ascii(&out)
+                }
+            }
+        } else if !hay.contains(needle) {
+            text.clone()
+        } else {
+            JsStr::new_ascii(&hay.replace(needle, rep_str))
+        })
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_string_replace(
         &mut self,
@@ -549,31 +596,10 @@ impl ScriptRuntime {
             replacement
         } else {
             let rep_str = self.coerce_js_str(replacement)?;
-            if text.is_ascii_fast()
-                && search_str.is_ascii_fast()
-                && rep_str.is_ascii_fast()
-                && !search_str.is_empty()
-                && !rep_str.contains('$')
+            if let Some(replaced) =
+                Self::try_string_replace_ascii(method, &text, &search_str, &rep_str)
             {
-                let hay: &str = &text;
-                let needle: &str = &search_str;
-                return Ok(if matches!(method, M::Replace) {
-                    match hay.find(needle) {
-                        None => Value::String(text),
-                        Some(pos) => {
-                            let mut out =
-                                String::with_capacity(hay.len() - needle.len() + rep_str.len());
-                            out.push_str(&hay[..pos]);
-                            out.push_str(&rep_str);
-                            out.push_str(&hay[pos + needle.len()..]);
-                            Value::String(out.into())
-                        }
-                    }
-                } else if !hay.contains(needle) {
-                    Value::String(text)
-                } else {
-                    Value::String(hay.replace(needle, &rep_str).into())
-                });
+                return Ok(Value::String(replaced));
             }
             Value::String(rep_str)
         };
@@ -731,6 +757,38 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn split_ascii_parts(text: &JsStr, sep_str: &JsStr, limit: usize) -> Vec<Value> {
+        if sep_str.is_empty() {
+            return text
+                .as_bytes()
+                .iter()
+                .take(limit)
+                .enumerate()
+                .map(|(i, _)| Value::String(JsStr::new_ascii(&text[i..i + 1])))
+                .collect();
+        }
+        let mut parts = Vec::new();
+        let hay: &str = text;
+        let needle: &str = sep_str;
+        let mut last = 0;
+        while let Some(off) = hay[last..].find(needle) {
+            let pos = last + off;
+            parts.push(Value::String(JsStr::new_ascii(&hay[last..pos])));
+            if parts.len() == limit {
+                break;
+            }
+            last = pos + needle.len();
+        }
+        if parts.len() < limit {
+            if last == 0 {
+                parts.push(Value::String(text.clone()));
+            } else {
+                parts.push(Value::String(JsStr::new_ascii(&hay[last..])));
+            }
+        }
+        parts
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_string_split(
         &mut self,
@@ -754,35 +812,7 @@ impl ScriptRuntime {
             None => vec![Value::String(text)],
             Some(sep_str) => {
                 if text.is_ascii() && sep_str.is_ascii() {
-                    if sep_str.is_empty() {
-                        text.as_bytes()
-                            .iter()
-                            .take(limit)
-                            .enumerate()
-                            .map(|(i, _)| Value::String(JsStr::new(&text[i..i + 1])))
-                            .collect()
-                    } else {
-                        let mut parts = Vec::new();
-                        let hay: &str = &text;
-                        let needle: &str = &sep_str;
-                        let mut last = 0;
-                        while let Some(off) = hay[last..].find(needle) {
-                            let pos = last + off;
-                            parts.push(Value::String(JsStr::new(&hay[last..pos])));
-                            if parts.len() == limit {
-                                break;
-                            }
-                            last = pos + needle.len();
-                        }
-                        if parts.len() < limit {
-                            if last == 0 {
-                                parts.push(Value::String(text));
-                            } else {
-                                parts.push(Value::String(JsStr::new(&hay[last..])));
-                            }
-                        }
-                        parts
-                    }
+                    Self::split_ascii_parts(&text, &sep_str, limit)
                 } else {
                     let separator = sep_str.to_utf16();
                     let subject = text.to_utf16();

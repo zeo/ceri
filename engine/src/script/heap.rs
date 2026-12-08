@@ -24,7 +24,7 @@ const META_ALIVE: u32 = 1 << 24;
 const META_MARKED: u32 = 1 << 25;
 const META_PINNED: u32 = 1 << 26;
 
-const MINIMUM_THRESHOLD: usize = 393_216;
+const MINIMUM_THRESHOLD: usize = 3_145_728;
 
 #[derive(Debug)]
 pub(super) struct BorrowError;
@@ -358,10 +358,6 @@ impl<T> Slab<T> {
         }
     }
 
-    fn sweep(&self) -> usize {
-        self.sweep_with(|_| {})
-    }
-
     fn sweep_with(&self, mut on_dead: impl FnMut(&mut T)) -> usize {
         if self.active_borrows.get() != 0 {
             return 0;
@@ -470,6 +466,8 @@ pub(super) struct Heap {
     slot_pool: UnsafeCell<[Vec<Vec<Value>>; 4]>,
     // recycled 4-slot JsObject property buffers avoiding mimalloc churn on descriptors and small objects
     prop_slot4_pool: UnsafeCell<Vec<*mut super::object::Slot>>,
+    // recycled 4-slot ArrayVec buffers avoiding mimalloc churn on small array literals and rest args
+    array4_pool: UnsafeCell<Vec<*mut Value>>,
     error_stacks: UnsafeCell<HashMap<NonZeroU64, JsStr>>,
     #[cfg(all(
         target_arch = "x86_64",
@@ -502,6 +500,11 @@ impl Drop for Heap {
             // safety: every pooled pointer came from Vec::<Slot>::with_capacity(4)
             drop(unsafe { Vec::from_raw_parts(ptr, 0, 4) });
         }
+        let apool = self.array4_pool.get_mut();
+        for ptr in apool.drain(..) {
+            // safety: every pooled pointer came from Vec::<Value>::with_capacity(4)
+            drop(unsafe { Vec::from_raw_parts(ptr, 0, 4) });
+        }
     }
 }
 
@@ -516,6 +519,7 @@ impl Heap {
             gc_threshold: Cell::new(MINIMUM_THRESHOLD),
             slot_pool: UnsafeCell::new([const { Vec::new() }; 4]),
             prop_slot4_pool: UnsafeCell::new(Vec::new()),
+            array4_pool: UnsafeCell::new(Vec::new()),
             error_stacks: UnsafeCell::new(HashMap::default()),
             #[cfg(all(
                 target_arch = "x86_64",
@@ -538,11 +542,37 @@ impl Heap {
 
     #[inline(always)]
     pub(super) fn recycle_prop_slot4(&self, ptr: *mut super::object::Slot) -> bool {
-        const PROP_SLOT4_POOL_CAP: usize = 512;
+        const PROP_SLOT4_POOL_CAP: usize = 65536;
         let pool = unsafe { &mut *self.prop_slot4_pool.get() };
         if pool.len() < PROP_SLOT4_POOL_CAP {
             if pool.capacity() == 0 {
                 pool.reserve_exact(PROP_SLOT4_POOL_CAP);
+            }
+            pool.push(ptr);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn pop_array4(&self) -> std::ptr::NonNull<Value> {
+        let pool = unsafe { &mut *self.array4_pool.get() };
+        if let Some(ptr) = pool.pop() {
+            // safety: pooled pointers are non-null allocations of capacity 4
+            return unsafe { std::ptr::NonNull::new_unchecked(ptr) };
+        }
+        let mut vec = std::mem::ManuallyDrop::new(Vec::<Value>::with_capacity(4));
+        std::ptr::NonNull::new(vec.as_mut_ptr()).expect("vec pointer is non-null")
+    }
+
+    #[inline(always)]
+    pub(super) fn recycle_array4(&self, ptr: *mut Value) -> bool {
+        const ARRAY4_POOL_CAP: usize = 32768;
+        let pool = unsafe { &mut *self.array4_pool.get() };
+        if pool.len() < ARRAY4_POOL_CAP {
+            if pool.capacity() == 0 {
+                pool.reserve_exact(ARRAY4_POOL_CAP);
             }
             pool.push(ptr);
             true
@@ -670,7 +700,7 @@ impl Heap {
             && cap >= expected
         {
             let pool = unsafe { &mut (*self.slot_pool.get())[bucket] };
-            if pool.len() < 128 {
+            if pool.len() < 4096 {
                 pool.push(slots);
             }
         }
@@ -2367,8 +2397,12 @@ impl ScriptRuntime {
         let cleared = heap
             .objects
             .sweep_with(|obj| obj.properties.recycle_into(heap))
-            + heap.arrays.sweep()
-            + heap.scopes.sweep();
+            + heap
+                .arrays
+                .sweep_with(|array| array.values.recycle_into(heap))
+            + heap
+                .scopes
+                .sweep_with(|scope| heap.recycle_scope_slots(std::mem::take(&mut scope.slots)));
         let stacks = unsafe { &mut *heap.error_stacks.get() };
         if !stacks.is_empty() {
             stacks.retain(|&raw, _| {

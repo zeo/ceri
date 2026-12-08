@@ -121,38 +121,23 @@ impl ScriptRuntime {
         self.regexp_with_prototype(pattern, flags, prototype)
     }
 
-    fn regexp_with_prototype(
+    pub(super) fn regexp_with_prototype(
         &mut self,
         pattern: &JsStr,
         flags: &str,
         prototype: object::ObjectHandle,
     ) -> Result<Value, ScriptError> {
         let regex = self.compiled_pattern(pattern, flags)?;
-        fn last_index() -> Property {
-            Property {
-                slot: Slot::Data(Value::Number(0.0)),
-                enumerable: false,
-                writable: true,
-                configurable: false,
-            }
-        }
-        thread_local! {
-            // keeps the shape of a fresh RegExp alive, so a literal run in a loop shares it
-            // instead of growing one per object once the last RegExp of it is gone
-            static TEMPLATE: JsObject = {
-                let mut template = JsObject::with_prototype(None, ObjectClass::Ordinary);
-                template.define("lastIndex".to_string(), last_index());
-                template
-            };
-        }
-        let mut object =
-            TEMPLATE.with(|template| JsObject::with_shape_of(template, vec![last_index()]));
-        object.set_prototype(Some(prototype));
-        object.set_class(ObjectClass::RegExp(Rc::new(RegExpData {
-            source: pattern.clone(),
-            regex,
-        })));
-        Ok(Value::Object(new_object(object)))
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let object = JsObject::from_template(
+            &self.intrinsics.regexp_template,
+            Some(prototype),
+            ObjectClass::RegExp(Rc::new(RegExpData {
+                source: pattern.clone(),
+                regex,
+            })),
+        );
+        Ok(Value::Object(heap.alloc_object_fast(object)))
     }
 
     fn regexp_data(
@@ -318,7 +303,7 @@ impl ScriptRuntime {
     }
 
     #[inline]
-    fn regexp_flags_and_exec_intact(&self, heap: &super::heap::Heap) -> bool {
+    pub(super) fn regexp_flags_and_exec_intact(&self, heap: &super::heap::Heap) -> bool {
         let Some(proto) = (unsafe { heap.object_ref(&self.intrinsics.regexp_prototype) }) else {
             return false;
         };
@@ -572,6 +557,13 @@ impl ScriptRuntime {
                 if let Some(data) = self.plain_regexp_data(heap, &this)
                     && self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec)
                 {
+                    if text.is_ascii_fast()
+                        && !data.regex.flags.sticky
+                        && !data.regex.flags.global
+                        && let Some(fast) = data.regex.ascii_fast()
+                    {
+                        return Ok(Value::Bool(fast.find_next(text.as_bytes(), 0).is_some()));
+                    }
                     let subject = text.to_utf16();
                     let found = self.exec_raw(&this, &data, &subject)?;
                     return Ok(Value::Bool(found.is_some()));
@@ -656,6 +648,121 @@ impl ScriptRuntime {
         self.regexp_with_prototype(&source, &flags_str, prototype)
     }
 
+    pub(super) fn regexp_search_str(
+        &mut self,
+        heap: &super::heap::Heap,
+        rx: &Value,
+        text: &JsStr,
+    ) -> Result<Option<Value>, ScriptError> {
+        let Some(data) = self.plain_regexp_data(heap, rx) else {
+            return Ok(None);
+        };
+        if !self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec) {
+            return Ok(None);
+        }
+        let Value::Object(obj) = rx else {
+            return Ok(None);
+        };
+        let writable_li = unsafe { heap.object_ref(obj) }
+            .and_then(|o| o.plain_writable_last_index())
+            .is_some();
+        if !writable_li {
+            return Ok(None);
+        }
+        if text.is_ascii_fast()
+            && !data.regex.flags.sticky
+            && let Some(fast) = data.regex.ascii_fast()
+        {
+            return Ok(Some(Value::Number(
+                fast.find_next(text.as_bytes(), 0)
+                    .map_or(-1.0, |(s, _)| s as f64),
+            )));
+        }
+        let subject = text.to_utf16();
+        let found = data
+            .regex
+            .find(&subject, 0, data.regex.flags.sticky)
+            .map_err(|message| self.range_error(message))?;
+        Ok(Some(Value::Number(found.map_or(-1.0, |m| {
+            m.captures[0].map_or(0, |(s, _)| s) as f64
+        }))))
+    }
+
+    pub(super) fn regexp_match_str(
+        &mut self,
+        heap: &super::heap::Heap,
+        rx: &Value,
+        text: &JsStr,
+    ) -> Result<Option<Value>, ScriptError> {
+        let Some(data) = self.plain_regexp_data(heap, rx) else {
+            return Ok(None);
+        };
+        if !self.regexp_flags_and_exec_intact(heap) {
+            return Ok(None);
+        }
+        if data.regex.flags.global
+            && text.is_ascii_fast()
+            && !data.regex.flags.sticky
+            && let Some(fast) = data.regex.ascii_fast()
+        {
+            let bytes = text.as_bytes();
+            self.set_last_index(rx, 0)?;
+            let mut results = Vec::new();
+            let mut pos = 0usize;
+            while pos <= bytes.len()
+                && let Some((start, end)) = fast.find_next(bytes, pos)
+            {
+                let slice = unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) };
+                results.push(Value::String(JsStr::new_ascii(slice)));
+                if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    return Err(self.range_error("match results exceed the deterministic limit"));
+                }
+                pos = if end > start { end } else { start + 1 };
+            }
+            return Ok(Some(if results.is_empty() {
+                Value::Null
+            } else {
+                Self::new_array(results)
+            }));
+        }
+        let subject = text.to_utf16();
+        if !data.regex.flags.global {
+            let found = self.exec_raw(rx, &data, &subject)?;
+            return Ok(Some(match found {
+                Some(found) => self.match_array(&data, &subject, text, &found),
+                None => Value::Null,
+            }));
+        }
+        let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
+        self.set_last_index(rx, 0)?;
+        let mut results = Vec::new();
+        let mut pos = 0usize;
+        while pos <= subject.len() {
+            let found = data
+                .regex
+                .find(&subject, pos, data.regex.flags.sticky)
+                .map_err(|message| self.range_error(message))?;
+            let Some(found) = found else {
+                break;
+            };
+            let (start, end) = found.captures[0].unwrap_or((pos, pos));
+            results.push(Value::String(JsStr::from_utf16(&subject[start..end])));
+            if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                return Err(self.range_error("match results exceed the deterministic limit"));
+            }
+            pos = if start == end {
+                advance(&subject, end, full_unicode)
+            } else {
+                end
+            };
+        }
+        Ok(Some(if results.is_empty() {
+            Value::Null
+        } else {
+            Self::new_array(results)
+        }))
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_regexp_search(
         &mut self,
@@ -667,19 +774,8 @@ impl ScriptRuntime {
         }
         let text = self.coerce_js_str(argument(arguments, 0))?;
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        if let Some(data) = self.plain_regexp_data(heap, &this)
-            && self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec)
-            && let Value::Object(obj) = &this
-            && obj.borrow().plain_writable_last_index().is_some()
-        {
-            let subject = text.to_utf16();
-            let found = data
-                .regex
-                .find(&subject, 0, data.regex.flags.sticky)
-                .map_err(|message| self.range_error(message))?;
-            return Ok(Value::Number(
-                found.map_or(-1.0, |m| m.captures[0].map_or(0, |(s, _)| s) as f64),
-            ));
+        if let Some(res) = self.regexp_search_str(heap, &this, &text)? {
+            return Ok(res);
         }
         let previous = self.get_property(&this, "lastIndex")?;
         if !super::operations::same_value(&previous, &Value::Number(0.0)) {
@@ -708,46 +804,8 @@ impl ScriptRuntime {
         }
         let text = self.coerce_js_str(argument(arguments, 0))?;
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        if let Some(data) = self.plain_regexp_data(heap, &this)
-            && self.regexp_flags_and_exec_intact(heap)
-        {
-            let subject = text.to_utf16();
-            if !data.regex.flags.global {
-                let found = self.exec_raw(&this, &data, &subject)?;
-                return Ok(match found {
-                    Some(found) => self.match_array(&data, &subject, &text, &found),
-                    None => Value::Null,
-                });
-            }
-            let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
-            self.set_last_index(&this, 0)?;
-            let mut results = Vec::new();
-            let mut pos = 0usize;
-            while pos <= subject.len() {
-                let found = data
-                    .regex
-                    .find(&subject, pos, data.regex.flags.sticky)
-                    .map_err(|message| self.range_error(message))?;
-                let Some(found) = found else {
-                    break;
-                };
-                let (start, end) = found.captures[0].unwrap_or((pos, pos));
-                results.push(Value::String(JsStr::from_utf16(&subject[start..end])));
-                if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                    return Err(self.range_error("match results exceed the deterministic limit"));
-                }
-                pos = if start == end {
-                    advance(&subject, end, full_unicode)
-                } else {
-                    end
-                };
-            }
-            self.set_last_index(&this, 0)?;
-            return Ok(if results.is_empty() {
-                Value::Null
-            } else {
-                Self::new_array(results)
-            });
+        if let Some(res) = self.regexp_match_str(heap, &this, &text)? {
+            return Ok(res);
         }
         let flags_val = self.get_property(&this, "flags")?;
         let flags_str = self.coerce_string(flags_val)?;

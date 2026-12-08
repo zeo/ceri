@@ -1255,15 +1255,28 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         use ArrayMethod as M;
         let name = ARRAY_METHODS[method as usize].0;
-        let is_sparse_array = matches!(&this, Value::Array(array) if array.borrow().is_sparse());
+        let is_sparse_array = if let Value::Array(array) = &this {
+            let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+            match unsafe { heap.array_ref(array) } {
+                Some(data) => data.is_sparse(),
+                None => array.borrow().is_sparse(),
+            }
+        } else {
+            false
+        };
         if matches!(method, M::Sort) {
             if !matches!(this, Value::Array(_)) || is_sparse_array {
                 return self.mutate_array_like(method, this, arguments.to_vec(), name);
             }
-            if let Value::Array(array) = &this
-                && let Some(refusal) = array_method_refusal(method, &array.borrow(), arguments)
-            {
-                return Err(self.type_error(refusal));
+            if let Value::Array(array) = &this {
+                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+                let refusal = match unsafe { heap.array_ref(array) } {
+                    Some(data) => array_method_refusal(method, data, arguments),
+                    None => array_method_refusal(method, &array.borrow(), arguments),
+                };
+                if let Some(refusal) = refusal {
+                    return Err(self.type_error(refusal));
+                }
             }
         }
         match method {

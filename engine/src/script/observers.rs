@@ -507,6 +507,7 @@ impl ScriptRuntime {
             .observers
             .values()
             .any(|record| record.kind == ObserverKind::Mutation && !record.observations.is_empty());
+        self.observing_mutations = observing;
         self.document.borrow_mut().observe_mutations(observing);
         Ok(Value::Undefined)
     }

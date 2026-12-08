@@ -28,7 +28,7 @@ pub(super) enum VmIterator {
         index: usize,
     },
     Keys {
-        keys: Vec<JsStr>,
+        keys: Rc<[JsStr]>,
         index: usize,
         object: Value,
         cached_shape_id: u32,
@@ -117,6 +117,25 @@ pub(super) fn number_to_string(value: f64) -> String {
     }
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    // fast base-10 formatting for exact integers within the non-exponential spec range
+    if value.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&value)
+    {
+        let n = value as i64;
+        let mut buf = [0u8; 24];
+        let mut pos = buf.len();
+        let mut mag = n.unsigned_abs();
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if n < 0 {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        // safety: buf[pos..] contains only ASCII '-' and '0'..='9'
+        return unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned();
     }
     if value < 0.0 {
         return format!("-{}", number_to_string(-value));
@@ -2343,6 +2362,9 @@ impl ScriptRuntime {
                 object.string_value()
             )));
         }
+        if let Value::String(s) = key {
+            return self.get_property_tail(object, &s);
+        }
         let key = self.coerce_key(key)?;
         self.get_property_tail(object, &key)
     }
@@ -3097,7 +3119,7 @@ impl ScriptRuntime {
                 } else {
                     0
                 };
-                let keys: Vec<JsStr> = if let ObjectClass::String(text) = &borrowed.class {
+                let keys: Rc<[JsStr]> = if let ObjectClass::String(text) = &borrowed.class {
                     let mut keys: Vec<JsStr> = (0..super::strings::utf16_length(text))
                         .map(|index| JsStr::from(index.to_string()))
                         .collect();
@@ -3106,9 +3128,9 @@ impl ScriptRuntime {
                             keys.push(JsStr::new(key));
                         }
                     });
-                    keys
+                    Rc::from(keys)
                 } else {
-                    borrowed.own_enumerable_jsstr_keys()
+                    borrowed.own_enumerable_jsstr_rc()
                 };
                 drop(borrowed);
                 return Ok(VmIterator::Keys {
@@ -3119,11 +3141,12 @@ impl ScriptRuntime {
                 });
             }
         }
-        let keys: Vec<JsStr> = self
+        let keys: Rc<[JsStr]> = self
             .for_in_keys(&value)?
             .into_iter()
             .map(JsStr::from)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Ok(VmIterator::Keys {
             keys,
             index: 0,

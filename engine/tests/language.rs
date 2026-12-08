@@ -7272,3 +7272,511 @@ fn webgpu_mrt_stencil_and_3d_textures_across_adapters() {
         );
     }
 }
+
+#[test]
+fn view_transition_suppress_ua_anim_and_inherit_timing() {
+    // animation: none suppresses ua fade/morph duration across inherited pseudos
+    let html_none = r#"
+    <style>
+      :root { view-transition-name: none; }
+      #box { width: 40px; height: 40px; background: #0a0; view-transition-name: card; }
+      ::view-transition-group(card) { animation: none; }
+    </style><div id="box"></div><script>
+      const box = document.getElementById("box");
+      const vt = document.startViewTransition(() => { box.style.width = "80px"; });
+      vt.finished.then(() => console.log("suppressed-finished"));
+    </script>"#;
+    let mut bundle = ceri_engine::ResourceBundle::default();
+    bundle
+        .insert(
+            "/none.html",
+            "text/html; charset=utf-8",
+            html_none.as_bytes().to_vec(),
+        )
+        .expect("insert");
+    let mut browser = ceri_engine::Browser::new(bundle);
+    browser
+        .navigate("https://app.ceri.invalid/none.html")
+        .expect("navigate");
+    browser.advance_time(16).expect("activate");
+    assert_eq!(
+        browser
+            .document()
+            .expect("doc")
+            .borrow()
+            .view_transition_phase_name(),
+        "finished"
+    );
+    assert_eq!(browser.console_logs(), &["suppressed-finished"]);
+
+    // animation-name: none on old suppresses old while group and new still crossfade
+    let html_name_only = r#"
+    <style>
+      #box { width: 40px; height: 40px; background: #0a0; view-transition-name: card; }
+      ::view-transition-old(card) { animation-name: none; }
+    </style><div id="box"></div><script>
+      const box = document.getElementById("box");
+      document.startViewTransition(() => { box.style.width = "80px"; });
+    </script>"#;
+    let mut bundle2 = ceri_engine::ResourceBundle::default();
+    bundle2
+        .insert(
+            "/name.html",
+            "text/html; charset=utf-8",
+            html_name_only.as_bytes().to_vec(),
+        )
+        .expect("insert");
+    let mut browser2 = ceri_engine::Browser::new(bundle2);
+    browser2
+        .navigate("https://app.ceri.invalid/name.html")
+        .expect("navigate");
+    browser2.advance_time(16).expect("activate");
+    assert_eq!(
+        browser2
+            .document()
+            .expect("doc")
+            .borrow()
+            .view_transition_phase_name(),
+        "animating"
+    );
+    browser2.advance_time(260).expect("finish");
+    assert_eq!(
+        browser2
+            .document()
+            .expect("doc")
+            .borrow()
+            .view_transition_phase_name(),
+        "finished"
+    );
+}
+
+#[test]
+fn es2025_stdlib_iterator_set_promise_try_and_error_is_error() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.install_test262_host();
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              // iterator helpers: lazy chain, flatMap inner/outer close, early exit, and errors
+              const closed = [];
+              const outerIter = {
+                i: 0,
+                [Symbol.iterator]() { return this; },
+                next() {
+                  this.i++;
+                  return this.i <= 5 ? { value: this.i, done: false } : { value: undefined, done: true };
+                },
+                return() {
+                  closed.push("outer");
+                  return {};
+                },
+              };
+              const innerClosed = [];
+              const seq = Iterator.from(outerIter)
+                .drop(1)
+                .map((x) => x * 10)
+                .filter((x) => x >= 20)
+                .flatMap((x) => ({
+                  idx: 0,
+                  [Symbol.iterator]() { return this; },
+                  next() {
+                    this.idx++;
+                    return this.idx <= 2 ? { value: x + this.idx, done: false } : { value: undefined, done: true };
+                  },
+                  return() {
+                    innerClosed.push(x);
+                    return {};
+                  },
+                }))
+                .take(3);
+              const taken = seq.toArray();
+
+              // helper .return() closes active inner iterator and still closes outer on abrupt inner return
+              const abruptOuterClosed = [];
+              const badFlat = Iterator.from({
+                next() { return { value: 1, done: false }; },
+                return() { abruptOuterClosed.push("outer-closed"); return {}; },
+              }).flatMap(() => ({
+                next() { return { value: 9, done: false }; },
+                return() { throw new RangeError("inner-boom"); },
+              }));
+              badFlat.next();
+              let innerReturnErr = "";
+              try { badFlat.return(); } catch (e) { innerReturnErr = e.name + ":" + e.message; }
+
+              // non-object .return() result rejects per ecma-262 IteratorClose
+              let badCloseErr = "";
+              try {
+                Iterator.from({
+                  next() { return { value: 1, done: false }; },
+                  return() { return 42; },
+                }).take(1).toArray();
+              } catch (e) { badCloseErr = e.name; }
+
+              // aggregate consumers and short-circuiting
+              const visited = [];
+              const sum = Iterator.from([1, 2, 3, 4]).reduce((a, b) => a + b, 10);
+              Iterator.from("ab").forEach((ch, idx) => visited.push(ch + idx));
+              let someClosed = false;
+              const hasTwo = Iterator.from({
+                i: 0,
+                next() { return { value: ++this.i, done: false }; },
+                return() { someClosed = true; return {}; },
+              }).some((v) => v === 2);
+              let everyClosed = false;
+              const allSmall = Iterator.from({
+                i: 0,
+                next() { return { value: ++this.i, done: false }; },
+                return() { everyClosed = true; return {}; },
+              }).every((v) => v < 3);
+              const found = Iterator.from([5, 7, 9]).find((v) => v > 6);
+              let negTakeErr = "";
+              try { Iterator.from([1]).take(-1); } catch (e) { negTakeErr = e.name; }
+              const fracNegZeroTake = Iterator.from([1, 2]).take(-0.5).toArray();
+              const negZeroDrop = Iterator.from([8, 9]).drop(-0).toArray();
+
+              // es2025 set methods including custom set-like records, early close, and -0 normalization
+              const sA = new Set([1, 2, -0]);
+              const sB = new Set([2, 3]);
+              const setLikeClosed = [];
+              const setLike = {
+                size: 3,
+                has(v) { return v === 1 || v === 2 || v === 9; },
+                keys() {
+                  let idx = 0;
+                  const vals = [1, 2, 9];
+                  return {
+                    next() { return idx < vals.length ? { value: vals[idx++], done: false } : { done: true }; },
+                    return() { setLikeClosed.push("closed"); return {}; },
+                  };
+                },
+              };
+              const u = [...sA.union(sB)];
+              const inter = [...sA.intersection(setLike)];
+              const diff = [...sA.difference(sB)];
+              const sym = [...sA.symmetricDifference(sB)];
+              const subTrue = sA.isSubsetOf(new Set([0, 1, 2, 4]));
+              const supTrue = new Set([1, 2, 3]).isSupersetOf(sB);
+              const supFalseEarly = new Set([1, 2]).isSupersetOf({
+                size: 2,
+                has() { return false; },
+                keys() {
+                  let step = 0;
+                  return {
+                    next() { return step++ === 0 ? { value: 99, done: false } : { value: 100, done: false }; },
+                    return() { setLikeClosed.push("sup-early"); return {}; },
+                  };
+                },
+              });
+              const disjFalse = new Set([1, 2, 3, 4]).isDisjointFrom(setLike);
+              const zeroCheck = sA.union(new Set([+0])).size === 3 && Object.is([...sA.union(new Set())][2], 0);
+
+              // promise.try with sync value, forwarded args, sync throw, and subclass
+              class CustomPromise extends Promise {}
+              const trySync = await Promise.try((a, b) => a + b, 19, 23);
+              let tryThrowMsg = "";
+              await Promise.try((tag) => { throw new TypeError(tag); }, "try-fail").catch((e) => {
+                tryThrowMsg = e.name + ":" + e.message;
+              });
+              const subTry = CustomPromise.try(() => 7);
+
+              // error.isError on builtins, subclasses, DOMException, synthetic objects, and cross-realm
+              class SubError extends TypeError {}
+              const fake = Object.create(Error.prototype);
+              const realmCtor = $262.createRealm().global.Error;
+              const crossErr = new realmCtor("x");
+
+              console.log([
+                taken.join(",") === "21,22,31",
+                closed.join(",") === "outer" && innerClosed.join(",") === "30",
+                abruptOuterClosed.join(",") === "outer-closed" && innerReturnErr === "RangeError:inner-boom",
+                badCloseErr === "TypeError",
+                sum === 20 && visited.join(",") === "a0,b1",
+                someClosed && hasTwo && everyClosed && !allSmall && found === 7,
+                negTakeErr === "RangeError" && fracNegZeroTake.length === 0 && negZeroDrop.join(",") === "8,9",
+                u.join(",") === "1,2,0,3" && inter.join(",") === "1,2" && diff.join(",") === "1,0",
+                sym.join(",") === "1,0,3" && subTrue && supTrue && !supFalseEarly && !disjFalse && zeroCheck,
+                setLikeClosed.join(",") === "sup-early,closed",
+                trySync === 42 && tryThrowMsg === "TypeError:try-fail" && (subTry instanceof CustomPromise),
+                Error.isError(new Error("a")) && Error.isError(new SubError("b")),
+                Error.isError(new DOMException("c", "AbortError")) && Error.isError(crossErr),
+                !Error.isError(fake) && !Error.isError({ name: "Error", message: "fake" }) && !Error.isError(null),
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("es2025 script");
+    runtime.advance_time(30).expect("settle promises");
+    assert_eq!(
+        runtime.logs(),
+        &["true|true|true|true|true|true|true|true|true|true|true|true|true|true"]
+    );
+}
+
+#[test]
+fn subtle_crypto_ecdsa_ecdh_p384_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+              const b64u = (hexStr) => btoa(String.fromCharCode(...fromHex(hexStr))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+              // rfc 6979 appendix a.2.6 p-384 sha-384 vector
+              const privJwk = {
+                kty: "EC",
+                crv: "P-384",
+                alg: "ES384",
+                x: b64u("EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13"),
+                y: b64u("8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720"),
+                d: b64u("6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5"),
+                ext: true,
+              };
+              const ecPriv = await crypto.subtle.importKey("jwk", privJwk, { name: "ECDSA", namedCurve: "P-384" }, true, ["sign"]);
+              const pkcs8 = await crypto.subtle.exportKey("pkcs8", ecPriv);
+              const ecPrivRe = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "ECDSA", namedCurve: "P-384" }, true, ["sign"]);
+              const sigSample = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, ecPrivRe, new TextEncoder().encode("sample"));
+              const sigTest = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, ecPrivRe, new TextEncoder().encode("test"));
+
+              const pubRawBytes = fromHex(
+                "04"
+                + "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13"
+                + "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720"
+              );
+              const ecPub = await crypto.subtle.importKey("raw", pubRawBytes, { name: "ECDSA", namedCurve: "P-384" }, true, ["verify"]);
+              const spki = await crypto.subtle.exportKey("spki", ecPub);
+              const ecPubRe = await crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-384" }, true, ["verify"]);
+              const pubRawOut = await crypto.subtle.exportKey("raw", ecPubRe);
+              const pubJwkOut = await crypto.subtle.exportKey("jwk", ecPubRe);
+
+              const vSample = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, ecPubRe, sigSample, new TextEncoder().encode("sample"));
+              const badSig = new Uint8Array(sigSample).slice();
+              badSig[0] ^= 1;
+              const vBad = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, ecPubRe, badSig, new TextEncoder().encode("sample"));
+
+              // keygen + sha-256 and sha-512 ecdsa roundtrips
+              const genEcdsa = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
+              const sig256 = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, genEcdsa.privateKey, new TextEncoder().encode("p384-256"));
+              const ver256 = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, genEcdsa.publicKey, sig256, new TextEncoder().encode("p384-256"));
+              const sig512 = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-512" }, genEcdsa.privateKey, new TextEncoder().encode("p384-512"));
+              const ver512 = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-512" }, genEcdsa.publicKey, sig512, new TextEncoder().encode("p384-512"));
+
+              // jwk mismatch rejection
+              let badAlgErr = "";
+              try {
+                await crypto.subtle.importKey("jwk", { ...privJwk, alg: "ES256" }, { name: "ECDSA", namedCurve: "P-384" }, false, ["sign"]);
+              } catch (e) { badAlgErr = e.name; }
+
+              // rfc 5903 section 8.2 ecdh p-384 vector + deriveKey + bounds checks
+              const ecdhI = await crypto.subtle.importKey("jwk", {
+                kty: "EC",
+                crv: "P-384",
+                x: b64u("667842D7D180AC2CDE6F74F37551F55755C7645C20EF73E31634FE72B4C55EE6DE3AC808ACB4BDB4C88732AEE95F41AA"),
+                y: b64u("9482ED1FC0EEB9CAFC4984625CCFC23F65032149E0E144ADA024181535A0F38EEB9FCFF3C2C947DAE69B4C634573A81C"),
+                d: b64u("099F3C7034D4A2C699884D73A375A67F7624EF7C6B3C0F160647B67414DCE655E35B538041E649EE3FAEF896783AB194"),
+                ext: true,
+              }, { name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits", "deriveKey"]);
+              const ecdhRPub = await crypto.subtle.importKey("raw", fromHex(
+                "04"
+                + "E558DBEF53EECDE3D3FCCFC1AEA08A89A987475D12FD950D83CFA41732BC509D0D1AC43A0336DEF96FDA41D0774A3571"
+                + "DCFBEC7AACF3196472169E838430367F66EEBE3C6E70C416DD5F0C68759DD1FFF83FA40142209DFF5EAAD96DB9E6386C"
+              ), { name: "ECDH", namedCurve: "P-384" }, true, []);
+              const sharedFull = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: ecdhRPub }, ecdhI, 384));
+              const sharedNull = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: ecdhRPub }, ecdhI, null));
+              let overBitsErr = "";
+              try {
+                await crypto.subtle.deriveBits({ name: "ECDH", public: ecdhRPub }, ecdhI, 385);
+              } catch (e) { overBitsErr = e.name; }
+
+              const ka = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits", "deriveKey"]);
+              const kb = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits", "deriveKey"]);
+              const aesA = await crypto.subtle.deriveKey({ name: "ECDH", public: kb.publicKey }, ka.privateKey, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+              const aesB = await crypto.subtle.deriveKey({ name: "ECDH", public: ka.publicKey }, kb.privateKey, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+              const iv = new Uint8Array(12);
+              const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesA, new TextEncoder().encode("ecdh-p384"));
+              const pt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesB, ct));
+
+              console.log([
+                toHex(sigSample) === "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8",
+                toHex(sigTest) === "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023dbddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5",
+                new Uint8Array(pubRawOut).length === 97 && pubJwkOut.crv === "P-384" && vSample && !vBad,
+                ver256 && ver512 && badAlgErr === "DataError",
+                sharedFull === "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746",
+                sharedNull === sharedFull && overBitsErr === "OperationError" && pt === "ecdh-p384",
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle p384 script");
+    runtime
+        .advance_time(30)
+        .expect("subtle p384 promises settle");
+    assert_eq!(runtime.logs(), &["true|true|true|true|true|true"]);
+}
+
+#[test]
+fn web_audio_biquad_frequency_response_and_panner_listener() {
+    struct CaptureDevice(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
+    struct DummyOut;
+    impl ceri_engine::AudioOutput for DummyOut {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+    impl ceri_engine::AudioDevice for CaptureDevice {
+        fn open(
+            &self,
+            _rate: Option<u32>,
+            render: ceri_engine::AudioRender,
+        ) -> Result<Box<dyn ceri_engine::AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(DummyOut))
+        }
+    }
+
+    let renders = Rc::new(RefCell::new(Vec::new()));
+    let document = Document::parse("<p></p>").expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(Rc::new(CaptureDevice(renders.clone()))));
+    runtime
+        .execute(
+            r#"
+            const ctx = new AudioContext({ sampleRate: 48000 });
+            const bq = ctx.createBiquadFilter();
+            bq.type = "lowpass";
+            bq.frequency.value = 1000;
+            // webaudio lowpass/highpass Q is specified in dB, so -3.01dB yields sqrt(0.5) at cutoff
+            bq.Q.value = 20 * Math.log10(Math.SQRT1_2);
+            const freqs = new Float32Array([-1, 0, 1000, 10000, 24000, 24001, NaN, Infinity]);
+            const mags = new Float32Array(freqs.length);
+            const phases = new Float32Array(freqs.length);
+            bq.getFrequencyResponse(freqs, mags, phases);
+
+            bq.type = "highpass";
+            const hpM = new Float32Array(3);
+            const hpP = new Float32Array(3);
+            bq.getFrequencyResponse(new Float32Array([100, 1000, 10000]), hpM, hpP);
+
+            bq.type = "peaking";
+            bq.Q.value = 2;
+            bq.gain.value = 6;
+            const pkM = new Float32Array(2);
+            const pkP = new Float32Array(2);
+            bq.getFrequencyResponse(new Float32Array([10, 1000]), pkM, pkP);
+
+            let mismatchErr = "";
+            try {
+              bq.getFrequencyResponse(new Float32Array(2), new Float32Array(3), new Float32Array(2));
+            } catch (e) { mismatchErr = e.name; }
+
+            // constant 1.0 stereo buffer routed through spatial PannerNode
+            const buf = ctx.createBuffer(2, 128, 48000);
+            buf.getChannelData(0).fill(0.5);
+            buf.getChannelData(1).fill(0.5);
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop = true;
+
+            const panner = new PannerNode(ctx, {
+              panningModel: "equalpower",
+              distanceModel: "inverse",
+              refDistance: 1,
+              maxDistance: 100,
+              rolloffFactor: 1,
+              coneInnerAngle: 60,
+              coneOuterAngle: 120,
+              coneOuterGain: 0.25,
+            });
+            src.connect(panner);
+            panner.connect(ctx.destination);
+            src.start(0);
+
+            // initially listener at (0,0,0) fwd=(0,0,-1) up=(0,1,0); place source directly right at x=+2 (dist=2 -> gain=0.5)
+            panner.setPosition(2, 0, 0);
+            panner.setOrientation(-1, 0, 0);
+
+            let enumErr = "";
+            let rangeErr = "";
+            let coneErr = "";
+            try { panner.panningModel = "bad"; } catch (e) { enumErr = e.name; }
+            try { panner.refDistance = -1; } catch (e) { rangeErr = e.name; }
+            try { panner.coneOuterGain = 1.5; } catch (e) { coneErr = e.name; }
+
+            globalThis.__testPanner = panner;
+            globalThis.__testCtx = ctx;
+
+            console.log([
+              Number.isNaN(mags[0]) && Number.isNaN(phases[0]),
+              Math.abs(mags[1] - 1.0) < 1e-4 && Math.abs(mags[2] - Math.SQRT1_2) < 0.02,
+              mags[3] < 0.05 && Number.isNaN(mags[5]) && Number.isNaN(mags[6]) && Number.isNaN(mags[7]),
+              Number.isNaN(phases[5]) && !Number.isNaN(mags[4]),
+              hpM[0] < 0.1 && Math.abs(hpM[1] - Math.SQRT1_2) < 0.02 && hpM[2] > 0.98,
+              Math.abs(pkM[0] - 1.0) < 0.02 && pkM[1] > 1.9,
+              mismatchErr === "InvalidAccessError",
+              panner instanceof PannerNode && panner instanceof AudioNode && ctx.listener instanceof AudioListener,
+              enumErr === "TypeError" && rangeErr === "RangeError" && coneErr === "InvalidStateError",
+            ].join("|"));
+            "#,
+        )
+        .expect("webaudio filter and panner script");
+
+    assert_eq!(
+        runtime.logs(),
+        &["true|true|true|true|true|true|true|true|true"]
+    );
+
+    let captured = renders.borrow().clone();
+    assert_eq!(captured.len(), 1);
+    let mut pcm = vec![0.0f32; 128 * 2];
+    captured[0].render(&mut pcm, 2);
+    // right-only at dist=2 inverse (atten=0.5): left ~ 0, right ~ (0.5+0.5)*0.5 = 0.5
+    assert!(pcm[0].abs() < 1e-3, "right-pan L={}", pcm[0]);
+    assert!((pcm[1] - 0.5).abs() < 1e-3, "right-pan R={}", pcm[1]);
+
+    // rotate listener forward to face (0,0,+1) with up (0,1,0): listener right becomes (-1,0,0),
+    // so source at (+2,0,0) flips to listener left, and point cone away (orient +1,0,0) applies coneOuterGain 0.25
+    runtime
+        .execute(
+            r#"
+            __testCtx.listener.setOrientation(0, 0, 1, 0, 1, 0);
+            __testPanner.setOrientation(1, 0, 0);
+            __testPanner.panningModel = "HRTF";
+            "#,
+        )
+        .expect("rotate listener and cone");
+    pcm.fill(0.0);
+    captured[0].render(&mut pcm, 2);
+    // atten = 0.5 (dist) * 0.25 (cone) * 0.96 (HRTF edge bias) = 0.12
+    assert!((pcm[0] - 0.12).abs() < 1e-3, "left-pan+cone L={}", pcm[0]);
+    assert!(pcm[1].abs() < 1e-3, "left-pan+cone R={}", pcm[1]);
+
+    // linear distance model at halfway (ref=1, max=11, dist=6 -> 0.5), centered directly ahead
+    runtime
+        .execute(
+            r#"
+            __testPanner.panningModel = "equalpower";
+            __testPanner.distanceModel = "linear";
+            __testPanner.refDistance = 1;
+            __testPanner.maxDistance = 11;
+            __testPanner.rolloffFactor = 1;
+            __testPanner.coneInnerAngle = 360;
+            __testCtx.listener.setOrientation(0, 0, -1, 0, 1, 0);
+            __testPanner.setPosition(0, 0, -6);
+            "#,
+        )
+        .expect("linear center distance");
+    pcm.fill(0.0);
+    captured[0].render(&mut pcm, 2);
+    // center passthrough (in_l=0.5, in_r=0.5) * 0.5 = 0.25 per channel
+    assert!((pcm[0] - 0.25).abs() < 1e-3, "linear-center L={}", pcm[0]);
+    assert!((pcm[1] - 0.25).abs() < 1e-3, "linear-center R={}", pcm[1]);
+}

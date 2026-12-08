@@ -463,6 +463,8 @@ pub(super) struct Code {
     pub(super) object_shapes: Box<[ObjectShapeEntry]>,
     // what each closure of this code starts as, when it has no prototype of its own
     pub(super) function_template: std::cell::OnceCell<super::object::ObjectTemplate>,
+    // cached immutable Closure wrapper reused when no scope, home, or lexical this is captured
+    pub(super) shared_closure: std::cell::OnceCell<Rc<super::vm::Closure>>,
     // where a run starts: past the prologue slots no arrow needed, which would only be stepped over
     pub(super) entry: usize,
     // conservative stack slots needed above current top for one forward pass without backward jumps
@@ -2159,6 +2161,7 @@ impl Compiler {
             split_regex_cache,
             object_shapes,
             function_template: std::cell::OnceCell::new(),
+            shared_closure: std::cell::OnceCell::new(),
         }
     }
 

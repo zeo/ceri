@@ -66,6 +66,7 @@ mod observers;
 mod offscreen;
 mod operations;
 mod p256;
+mod p384;
 mod parser;
 mod path2d;
 mod pattern;
@@ -192,6 +193,44 @@ impl ArrayVec {
             ptr,
             len: md.len(),
             cap: md.capacity(),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn from_raw_up_to4(heap: &heap::Heap, src: *const Value, count: usize) -> Self {
+        debug_assert!(count <= 4);
+        if count == 0 {
+            return Self::new();
+        }
+        let ptr = heap.pop_array4();
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, ptr.as_ptr(), count);
+        }
+        Self {
+            ptr,
+            len: count,
+            cap: 4,
+        }
+    }
+
+    #[inline(always)]
+    fn recycle_into(&mut self, heap: &heap::Heap) {
+        if self.cap != 4 {
+            return;
+        }
+        let ptr = self.ptr.as_ptr();
+        let len = self.len;
+        unsafe {
+            for i in 0..len {
+                let slot = ptr.add(i);
+                if !(*slot).is_copy() {
+                    std::ptr::read(slot).fast_drop();
+                }
+            }
+        }
+        self.len = 0;
+        if heap.recycle_array4(ptr) {
+            self.cap = 0;
         }
     }
 
@@ -507,6 +546,16 @@ impl From<Vec<Value>> for ArrayData {
     }
 }
 
+impl From<ArrayVec> for ArrayData {
+    #[inline(always)]
+    fn from(values: ArrayVec) -> Self {
+        ArrayData {
+            values,
+            extra: None,
+        }
+    }
+}
+
 impl FromIterator<Value> for ArrayData {
     fn from_iter<T: IntoIterator<Item = Value>>(values: T) -> Self {
         values.into_iter().collect::<Vec<_>>().into()
@@ -702,7 +751,6 @@ const VALUE_TAG_OBJECT: u8 = 5;
 const VALUE_TAG_ARRAY: u8 = 6;
 const VALUE_TAG_ARRAY_ITER: u8 = 7;
 const VALUE_TAG_STRING: u8 = 8;
-#[cfg(test)]
 const VALUE_TAG_SYMBOL: u8 = 9;
 const VALUE_TAG_ELEMENT: u8 = 10;
 const VALUE_TAG_BINDING: u8 = 65;
@@ -1324,6 +1372,7 @@ pub struct ScriptRuntime {
     hovered_node: Option<NodeId>,
     // a press since the last cancel script was allowed to refuse
     history_activation: bool,
+    observing_mutations: bool,
     custom_definitions: Vec<custom::Definition>,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
@@ -2599,6 +2648,7 @@ impl ScriptRuntime {
             popover_toggles: HashMap::default(),
             hovered_node: None,
             history_activation: false,
+            observing_mutations: false,
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
             construction_stack: Vec::new(),
@@ -12186,7 +12236,7 @@ impl ScriptRuntime {
         if self.nested_runs == 0
             && self.gc_inhibit == 0
             && (heap::gc_due(self.heap_id)
-                || heap::allocs_since_gc(self.heap_id) >= 131_072
+                || heap::allocs_since_gc(self.heap_id) >= 3_145_728
                 || (self.has_weak_refs.get() && heap::allocs_since_gc(self.heap_id) > 0))
         {
             let cleared = self.collect_garbage();
@@ -18872,6 +18922,7 @@ impl ScriptRuntime {
             popover_toggles: _,
             hovered_node: _,
             history_activation: _,
+            observing_mutations: _,
             custom_definitions: _,
             custom_states: _,
             construction_stack: _,

@@ -134,6 +134,14 @@ pub(super) struct Closure {
     meta: std::cell::Cell<*mut ClosureMeta>,
 }
 
+impl std::fmt::Debug for Closure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Closure")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Closure {
     fn drop(&mut self) {
         let ptr = *self.meta.get_mut();
@@ -151,6 +159,36 @@ impl Closure {
             scope,
             meta: std::cell::Cell::new(std::ptr::null_mut()),
         }
+    }
+
+    #[inline]
+    pub(super) fn from_parts(
+        code: Rc<Code>,
+        scope: Option<ScopeRef>,
+        home: Option<ObjectHandle>,
+        lexical_this: Option<Value>,
+    ) -> Rc<Self> {
+        if scope.is_none()
+            && home.is_none()
+            && lexical_this.is_none()
+            && !matches!(
+                code.kind,
+                FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
+            )
+        {
+            return code
+                .shared_closure
+                .get_or_init(|| Rc::new(Self::new(code.clone(), None)))
+                .clone();
+        }
+        let closure = Rc::new(Self::new(code, scope));
+        if let Some(home) = home {
+            closure.set_home_object(home);
+        }
+        if let Some(this) = lexical_this {
+            closure.set_lexical_this(this);
+        }
+        closure
     }
 
     fn with_meta_mut<R>(&self, body: impl FnOnce(&mut ClosureMeta) -> R) -> R {
@@ -829,6 +867,15 @@ impl ScriptRuntime {
 
     // the function object around a closure, with length, name and a prototype where one applies
     pub(super) fn function_object(&self, closure: Rc<Closure>) -> Value {
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        self.function_object_in(heap, closure)
+    }
+
+    pub(super) fn function_object_in(
+        &self,
+        heap: &super::heap::Heap,
+        closure: Rc<Closure>,
+    ) -> Value {
         let code = closure.code.clone();
         let prototype = if code.is_async && !code.is_generator {
             self.intrinsics.async_function_prototype.clone()
@@ -850,7 +897,7 @@ impl ScriptRuntime {
         let own_prototype = code.is_generator || (constructible && !code.is_async);
         // the closures of one arrow or method share their length and name until one changes
         if !own_prototype && let Some(template) = code.function_template.get() {
-            let handle = new_object(JsObject::from_template(
+            let handle = heap.alloc_object_fast(JsObject::from_template(
                 template,
                 Some(prototype),
                 ObjectClass::Function(closure),
@@ -858,11 +905,72 @@ impl ScriptRuntime {
             self.tag_object_realm(&handle);
             return Value::Object(handle);
         }
+        if !code.is_generator && constructible && !code.is_async {
+            let template = code.function_template.get_or_init(|| {
+                let mut seed =
+                    JsObject::with_prototype(Some(prototype.clone()), ObjectClass::Ordinary);
+                seed.reserve(3);
+                seed.define_key(
+                    "length",
+                    Property {
+                        slot: Slot::Data(Value::Number(f64::from(code.length))),
+                        enumerable: false,
+                        writable: false,
+                        configurable: true,
+                    },
+                );
+                seed.define_key(
+                    "name",
+                    Property {
+                        slot: Slot::Data(Value::String(code.name.clone())),
+                        enumerable: false,
+                        writable: false,
+                        configurable: true,
+                    },
+                );
+                seed.define_key(
+                    "prototype",
+                    Property {
+                        slot: Slot::Data(Value::Undefined),
+                        enumerable: false,
+                        writable: !matches!(
+                            code.kind,
+                            FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
+                        ),
+                        configurable: false,
+                    },
+                );
+                seed.template().expect("function template")
+            });
+            let handle = heap.alloc_object_fast(JsObject::from_template_with_slot(
+                heap,
+                template,
+                Some(prototype),
+                ObjectClass::Function(closure),
+                2,
+                Value::Undefined,
+            ));
+            self.tag_object_realm(&handle);
+            let proto = heap.alloc_object_fast(JsObject::from_template_with_slot(
+                heap,
+                &self.intrinsics.ctor_proto_template,
+                Some(self.intrinsics.object_prototype.clone()),
+                ObjectClass::Ordinary,
+                0,
+                Value::Object(handle.clone()),
+            ));
+            if let Some(obj) = unsafe { heap.object_mut(&handle) } {
+                obj.properties.as_mut_slice()[2] = Slot::Data(Value::Object(proto));
+            } else {
+                handle.borrow_mut().properties.as_mut_slice()[2] = Slot::Data(Value::Object(proto));
+            }
+            return Value::Object(handle);
+        }
         let mut object = JsObject::with_prototype(Some(prototype), ObjectClass::Function(closure));
         // length, name, and a prototype for what can be constructed or is a generator
         object.reserve(2 + usize::from(own_prototype));
-        object.define(
-            "length".to_string(),
+        object.define_key(
+            "length",
             Property {
                 slot: Slot::Data(Value::Number(f64::from(code.length))),
                 enumerable: false,
@@ -870,10 +978,10 @@ impl ScriptRuntime {
                 configurable: true,
             },
         );
-        object.define(
-            "name".to_string(),
+        object.define_key(
+            "name",
             Property {
-                slot: Slot::Data(Value::String(code.name.to_string().into())),
+                slot: Slot::Data(Value::String(code.name.clone())),
                 enumerable: false,
                 writable: false,
                 configurable: true,
@@ -882,7 +990,7 @@ impl ScriptRuntime {
         if !own_prototype && let Some(template) = object.template() {
             let _ = code.function_template.set(template);
         }
-        let handle = new_object(object);
+        let handle = heap.alloc_object_fast(object);
         self.tag_object_realm(&handle);
         if code.is_generator {
             let proto = if code.is_async {
@@ -890,37 +998,16 @@ impl ScriptRuntime {
             } else {
                 &self.intrinsics.generator_prototype
             };
-            let instance_proto = new_object(JsObject::with_prototype(
+            let instance_proto = heap.alloc_object_fast(JsObject::with_prototype(
                 Some(proto.clone()),
                 ObjectClass::Ordinary,
             ));
-            handle.borrow_mut().define(
-                "prototype".to_string(),
+            handle.borrow_mut().define_key(
+                "prototype",
                 Property {
                     slot: Slot::Data(Value::Object(instance_proto)),
                     enumerable: false,
                     writable: true,
-                    configurable: false,
-                },
-            );
-        } else if constructible && !code.is_async {
-            let proto = new_object(JsObject::with_prototype(
-                Some(self.intrinsics.object_prototype.clone()),
-                ObjectClass::Ordinary,
-            ));
-            proto.borrow_mut().define(
-                "constructor".to_string(),
-                Property::hidden(Value::Object(handle.clone())),
-            );
-            handle.borrow_mut().define(
-                "prototype".to_string(),
-                Property {
-                    slot: Slot::Data(Value::Object(proto)),
-                    enumerable: false,
-                    writable: !matches!(
-                        code.kind,
-                        FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
-                    ),
                     configurable: false,
                 },
             );
@@ -3619,9 +3706,6 @@ impl ScriptRuntime {
                     return Ok(());
                 }
                 if protos_clean && idx == len && len < MAX_RUNTIME_ARRAY_LENGTH {
-                    if len < 2 && data.values.capacity() <= len {
-                        data.values.reserve_exact(1);
-                    }
                     data.values.push(value);
                     return Ok(());
                 }
@@ -6000,13 +6084,7 @@ impl ScriptRuntime {
             None
         };
         let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
-        let closure = Rc::new(Closure::new(child, scope));
-        if let Some(home) = home {
-            closure.set_home_object(home);
-        }
-        if let Some(this) = lexical_this {
-            closure.set_lexical_this(this);
-        }
+        let closure = Closure::from_parts(child, scope, home, lexical_this);
         let function = self.function_object(closure);
         self.vm_stack.push(function);
     }
@@ -6479,9 +6557,6 @@ impl ScriptRuntime {
                     return Ok(());
                 }
                 if idx == len && len < MAX_RUNTIME_ARRAY_LENGTH && self.array_protos_clean(heap) {
-                    if len < 2 && data.values.capacity() <= len {
-                        data.values.reserve_exact(1);
-                    }
                     data.values.push(value);
                     return Ok(());
                 }
@@ -6667,19 +6742,14 @@ impl ScriptRuntime {
         home: Option<ObjectHandle>,
         lexical_this: Option<Value>,
     ) -> Value {
-        let fast_template = (!child.is_generator
+        if !child.is_generator
             && !child.is_async
-            && matches!(child.kind, FunctionKind::Arrow | FunctionKind::Method))
-        .then(|| child.function_template.get())
-        .flatten();
-        let closure = Rc::new(Closure::new(child.clone(), scope));
-        if let Some(home) = home {
-            closure.set_home_object(home);
-        }
-        if let Some(this) = lexical_this {
-            closure.set_lexical_this(this);
-        }
-        if let Some(template) = fast_template {
+            && matches!(child.kind, FunctionKind::Arrow | FunctionKind::Method)
+            && child.function_template.get().is_some()
+        {
+            let code = Rc::clone(&child);
+            let closure = Closure::from_parts(child, scope, home, lexical_this);
+            let template = code.function_template.get().expect("checked");
             let handle = heap.alloc_object_fast(JsObject::from_template(
                 template,
                 Some(self.intrinsics.function_prototype.clone()),
@@ -6688,7 +6758,8 @@ impl ScriptRuntime {
             self.tag_object_realm(&handle);
             return Value::Object(handle);
         }
-        self.function_object(closure)
+        let closure = Closure::from_parts(child, scope, home, lexical_this);
+        self.function_object_in(heap, closure)
     }
 
     #[cfg(all(
@@ -7875,13 +7946,7 @@ impl ScriptRuntime {
                     None
                 };
                 let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
-                let closure = Rc::new(Closure::new(child, scope));
-                if let Some(home) = home {
-                    closure.set_home_object(home);
-                }
-                if let Some(this) = lexical_this {
-                    closure.set_lexical_this(this);
-                }
+                let closure = Closure::from_parts(child, scope, home, lexical_this);
                 let function = self.function_object(closure);
                 self.vm_stack.push(function);
             }

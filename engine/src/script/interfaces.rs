@@ -63,7 +63,11 @@ impl DomMember {
                     | "appendChild"
                     | "removeChild"
                     | "cloneNode"
-                    | "importNode",
+                    | "importNode"
+                    | "createElement"
+                    | "createElementNS"
+                    | "createTextNode"
+                    | "createComment",
                 Access::Call
             ) | (
                 "firstChild"
@@ -1282,6 +1286,54 @@ impl ScriptRuntime {
         result
     }
 
+    #[inline]
+    fn create_dom_node_fast(&mut self, member: DomMember, arguments: &[Value]) -> Option<Value> {
+        if !self.custom_definitions.is_empty() {
+            return None;
+        }
+        let created = match member.name() {
+            "createElement" => {
+                let Some(Value::String(name)) = arguments.first() else {
+                    return None;
+                };
+                self.document.borrow_mut().create_element(name.as_str())
+            }
+            "createElementNS" => {
+                let namespace = match arguments.first() {
+                    None | Some(Value::Null | Value::Undefined) => None,
+                    Some(Value::String(uri)) => Namespace::from_uri(uri.as_str()),
+                    Some(_) => return None,
+                };
+                let Some(Value::String(qualified)) = arguments.get(1) else {
+                    return None;
+                };
+                let local = qualified
+                    .split_once(':')
+                    .map_or(qualified.as_str(), |(_, local)| local);
+                match namespace {
+                    Some(ns) => self.document.borrow_mut().create_element_ns(ns, local),
+                    None => self.document.borrow_mut().create_element(local),
+                }
+            }
+            "createTextNode" => {
+                let text = match arguments.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => return None,
+                };
+                self.document.borrow_mut().create_text(text)
+            }
+            "createComment" => {
+                let text = match arguments.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => return None,
+                };
+                self.document.borrow_mut().create_comment(text)
+            }
+            _ => return None,
+        };
+        Some(self.node_value(created))
+    }
+
     // infallible, non-reentrant leaf path for hot DOM calls used directly by JIT leaf_call_dom;
     // returns None without mutating state whenever validation or JS reentrancy may be needed
     pub(super) fn call_dom_leaf_hot(
@@ -1307,6 +1359,11 @@ impl ScriptRuntime {
                 self.load_images_in(copy);
                 Some(self.node_value(copy))
             }
+            (
+                Value::Document,
+                "createElement" | "createElementNS" | "createTextNode" | "createComment",
+                Access::Call,
+            ) => self.create_dom_node_fast(member, arguments),
             (Value::Document, "importNode", Access::Call) => {
                 let Some(Value::Element(handle)) = arguments.first().map(Value::resolve) else {
                     return None;
@@ -1416,21 +1473,88 @@ impl ScriptRuntime {
         this: &Value,
         arguments: &[Value],
     ) -> Result<Option<Value>, ScriptError> {
+        #[inline(always)]
+        fn value_to_attr_string(value: &Value) -> String {
+            match value.resolve() {
+                Value::String(s) => s.as_str().to_owned(),
+                Value::Number(n) => super::operations::number_to_string(n),
+                Value::Bool(b) => if b { "true" } else { "false" }.to_owned(),
+                Value::Undefined => "undefined".to_owned(),
+                Value::Null => "null".to_owned(),
+                other => other.string_value(),
+            }
+        }
         let name = member.name();
         match (this, name, member.access) {
             (Value::Element(handle), "setAttribute", Access::Call) => {
+                if self.custom_definitions.is_empty()
+                    && !self.observing_mutations
+                    && let (Some(Value::String(attr_s)), Some(val_arg)) =
+                        (arguments.first(), arguments.get(1))
+                    && !attr_s.as_bytes().iter().any(u8::is_ascii_uppercase)
+                    && !matches!(
+                        attr_s.as_str(),
+                        "src"
+                            | "style"
+                            | "value"
+                            | "width"
+                            | "height"
+                            | "checked"
+                            | "selected"
+                            | "multiple"
+                    )
+                {
+                    let mut int_buf = [0u8; 24];
+                    let val_str = match val_arg {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Bool(b) => Some(if *b { "true" } else { "false" }),
+                        Value::Undefined => Some("undefined"),
+                        Value::Null => Some("null"),
+                        Value::Number(n)
+                            if n.is_finite()
+                                && n.fract() == 0.0
+                                && n.abs() <= 9_007_199_254_740_991.0 =>
+                        {
+                            let n = *n as i64;
+                            if n == 0 {
+                                Some("0")
+                            } else {
+                                let neg = n < 0;
+                                let mut v = n.unsigned_abs();
+                                let mut i = int_buf.len();
+                                while v > 0 {
+                                    i -= 1;
+                                    int_buf[i] = b'0' + (v % 10) as u8;
+                                    v /= 10;
+                                }
+                                if neg {
+                                    i -= 1;
+                                    int_buf[i] = b'-';
+                                }
+                                std::str::from_utf8(&int_buf[i..]).ok()
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(expected) = val_str
+                        && self.document.borrow().attribute(handle.id, attr_s.as_str())
+                            == Some(expected)
+                    {
+                        return Ok(Some(Value::Undefined));
+                    }
+                }
                 let name_owned;
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = other.string_value();
+                        name_owned = value_to_attr_string(other);
                         &name_owned
                     }
                     None => "",
                 };
                 let value = match arguments.get(1) {
-                    Some(Value::String(s)) => s.to_string(),
-                    Some(other) => other.string_value(),
+                    Some(Value::String(s)) => s.as_str().to_owned(),
+                    Some(other) => value_to_attr_string(other),
                     None => String::new(),
                 };
                 self.set_element_attribute(handle, attr, value);
@@ -1441,7 +1565,7 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = other.string_value();
+                        name_owned = value_to_attr_string(other);
                         &name_owned
                     }
                     None => "",
@@ -1454,7 +1578,7 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = other.string_value();
+                        name_owned = value_to_attr_string(other);
                         &name_owned
                     }
                     None => "",
@@ -1507,6 +1631,11 @@ impl ScriptRuntime {
                 self.load_images_in(copy);
                 Ok(Some(self.node_value(copy)))
             }
+            (
+                Value::Document,
+                "createElement" | "createElementNS" | "createTextNode" | "createComment",
+                Access::Call,
+            ) => Ok(self.create_dom_node_fast(member, arguments)),
             (Value::Document, "importNode", Access::Call) => {
                 let node = match arguments.first().map(Value::resolve) {
                     Some(Value::Element(handle)) => handle.id,
@@ -2397,21 +2526,32 @@ impl ScriptRuntime {
                 }
             }
             ("createElementNS", Access::Call) => {
+                let ns_owned;
                 let namespace = match first {
                     Value::Null | Value::Undefined => None,
-                    uri => Namespace::from_uri(&self.coerce_string(uri.clone())?),
+                    Value::String(uri) => Namespace::from_uri(uri.as_str()),
+                    uri => {
+                        ns_owned = self.coerce_string(uri.clone())?;
+                        Namespace::from_uri(&ns_owned)
+                    }
                 };
-                let qualified = self.coerce_string(second.clone())?;
+                let qual_owned;
+                let qualified: &str = match second {
+                    Value::String(q) => q.as_str(),
+                    other => {
+                        qual_owned = self.coerce_string(other.clone())?;
+                        &qual_owned
+                    }
+                };
                 let local = qualified
                     .split_once(':')
-                    .map_or(qualified.as_str(), |(_, local)| local)
-                    .to_string();
+                    .map_or(qualified, |(_, local)| local);
                 let created = match namespace {
                     Some(namespace) => self
                         .document
                         .borrow_mut()
-                        .create_element_ns(namespace, &local),
-                    None => self.document.borrow_mut().create_element(&local),
+                        .create_element_ns(namespace, local),
+                    None => self.document.borrow_mut().create_element(local),
                 };
                 self.node_value(created)
             }

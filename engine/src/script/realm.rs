@@ -399,6 +399,8 @@ pub(super) struct Intrinsics {
     pub(super) array_pop_fn: super::object::ObjectWeak,
     pub(super) data_descriptor_shape: Rc<super::object::Shape>,
     pub(super) accessor_descriptor_shape: Rc<super::object::Shape>,
+    pub(super) regexp_template: super::object::ObjectTemplate,
+    pub(super) ctor_proto_template: super::object::ObjectTemplate,
     pub(super) function_prototype: ObjectHandle,
     pub(super) async_function_prototype: ObjectHandle,
     pub(super) generator_function_prototype: ObjectHandle,
@@ -2686,6 +2688,23 @@ fn create_intrinsics_inner(
         super::object::Shape::from_keys(&["value", "writable", "enumerable", "configurable"]);
     let accessor_descriptor_shape =
         super::object::Shape::from_keys(&["get", "set", "enumerable", "configurable"]);
+    let mut regexp_seed = JsObject::with_prototype(None, ObjectClass::Ordinary);
+    regexp_seed.define(
+        "lastIndex".to_string(),
+        Property {
+            slot: Slot::Data(Value::Number(0.0)),
+            enumerable: false,
+            writable: true,
+            configurable: false,
+        },
+    );
+    let regexp_template = regexp_seed.template().expect("regexp template");
+    let mut ctor_proto_seed = JsObject::with_prototype(None, ObjectClass::Ordinary);
+    ctor_proto_seed.define(
+        "constructor".to_string(),
+        Property::hidden(Value::Undefined),
+    );
+    let ctor_proto_template = ctor_proto_seed.template().expect("ctor proto template");
     let intrinsics = Intrinsics {
         object_prototype,
         object_proto_shape,
@@ -2699,6 +2718,8 @@ fn create_intrinsics_inner(
         array_pop_fn,
         data_descriptor_shape,
         accessor_descriptor_shape,
+        regexp_template,
+        ctor_proto_template,
         function_prototype,
         async_function_prototype: iter_arr.async_function_prototype,
         generator_function_prototype: iter_arr.generator_function_prototype,
@@ -3012,30 +3033,38 @@ impl ScriptRuntime {
         heap: &super::heap::Heap,
         property: super::object::PropertyRef<'_>,
     ) -> Value {
-        let (shape, slots) = match property.slot {
-            Slot::Data(value) => (
-                self.intrinsics.data_descriptor_shape.clone(),
-                [
-                    Slot::Data(value.resolve()),
-                    Slot::Data(Value::Bool(property.writable)),
-                    Slot::Data(Value::Bool(property.enumerable)),
-                    Slot::Data(Value::Bool(property.configurable)),
-                ],
-            ),
-            Slot::Accessor(accessors) => (
-                self.intrinsics.accessor_descriptor_shape.clone(),
-                [
-                    Slot::Data(accessors.get.clone().unwrap_or(Value::Undefined)),
-                    Slot::Data(accessors.set.clone().unwrap_or(Value::Undefined)),
-                    Slot::Data(Value::Bool(property.enumerable)),
-                    Slot::Data(Value::Bool(property.configurable)),
-                ],
-            ),
+        let shape = match property.slot {
+            Slot::Data(_) => self.intrinsics.data_descriptor_shape.clone(),
+            Slot::Accessor(_) => self.intrinsics.accessor_descriptor_shape.clone(),
         };
-        let object = heap.alloc_object_fast(JsObject::from_shape_array4(
-            heap,
+        let props = unsafe {
+            super::object::Properties::fill4(heap, |base| match property.slot {
+                Slot::Data(value) => {
+                    base.write(Slot::Data(value.resolve()));
+                    base.add(1)
+                        .write(Slot::Data(Value::Bool(property.writable)));
+                    base.add(2)
+                        .write(Slot::Data(Value::Bool(property.enumerable)));
+                    base.add(3)
+                        .write(Slot::Data(Value::Bool(property.configurable)));
+                }
+                Slot::Accessor(accessors) => {
+                    base.write(Slot::Data(
+                        accessors.get.clone().unwrap_or(Value::Undefined),
+                    ));
+                    base.add(1).write(Slot::Data(
+                        accessors.set.clone().unwrap_or(Value::Undefined),
+                    ));
+                    base.add(2)
+                        .write(Slot::Data(Value::Bool(property.enumerable)));
+                    base.add(3)
+                        .write(Slot::Data(Value::Bool(property.configurable)));
+                }
+            })
+        };
+        let object = heap.alloc_object_fast(JsObject::from_shape_filled4(
             shape,
-            slots,
+            props,
             Some(self.intrinsics.object_prototype.clone()),
         ));
         Value::Object(object)
@@ -3910,7 +3939,21 @@ impl ScriptRuntime {
     pub(super) fn array_like_values(&mut self, value: &Value) -> Result<Vec<Value>, ScriptError> {
         match value {
             Value::Undefined | Value::Null => Ok(Vec::new()),
-            Value::Array(array) => Ok(array.borrow().to_vec()),
+            Value::Array(array) => {
+                let list = {
+                    let borrowed = array.borrow();
+                    (borrowed.extra.is_none()
+                        && !borrowed
+                            .values
+                            .iter()
+                            .any(|v| matches!(v, Value::Uninitialized)))
+                    .then(|| borrowed.to_vec())
+                };
+                match list {
+                    Some(values) => Ok(values),
+                    None => self.array_like_list(value),
+                }
+            }
             Value::Object(_) | Value::TypedArray(_) => self.array_like_list(value),
             _ => Err(self.type_error("CreateListFromArrayLike called on non-object")),
         }
@@ -4233,43 +4276,73 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn call_object_assign(
-        &mut self,
-        first: Value,
-        arguments: Vec<Value>,
-    ) -> Result<Value, ScriptError> {
-        let target = self.coerce_object(first)?;
-        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        for source in arguments.into_iter().skip(1) {
-            if matches!(source, Value::Undefined | Value::Null) {
-                continue;
-            }
-            let from = self.coerce_object(source)?;
-            if let (Value::Object(target_h), Value::Object(from_h)) = (&target, &from)
-                && !ObjectHandle::ptr_eq(target_h, from_h)
-            {
-                let fast_entries = {
-                    let target_ok = unsafe { heap.object_ref(target_h) }.is_some_and(|t| {
-                        matches!(t.class, ObjectClass::Ordinary)
-                            && t.has_no_accessors()
-                            && match t.own_prototype() {
-                                None => true,
-                                Some(p) => {
-                                    ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype)
-                                        && unsafe { heap.object_ref(p) }.is_some_and(|o| {
-                                            o.shape_id() == self.intrinsics.object_proto_shape
-                                        })
-                                }
-                            }
-                    });
-                    if target_ok {
-                        let fb = from_h.borrow();
-                        if matches!(fb.class, ObjectClass::Ordinary)
-                            && fb.has_no_indexed_keys()
-                            && fb.has_no_accessors()
+    pub(super) fn try_object_assign_plain(
+        &self,
+        heap: &super::heap::Heap,
+        target_h: &ObjectHandle,
+        sources: &[Value],
+    ) -> usize {
+        let target_ok = unsafe { heap.object_ref(target_h) }.is_some_and(|t| {
+            matches!(t.class, ObjectClass::Ordinary)
+                && !t.is_orphan()
+                && t.extensible
+                && t.has_no_accessors()
+                && match t.own_prototype() {
+                    None => true,
+                    Some(p) => {
+                        ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype)
+                            && unsafe { heap.object_ref(p) }
+                                .is_some_and(|o| o.shape_id() == self.intrinsics.object_proto_shape)
+                    }
+                }
+        });
+        if !target_ok {
+            return 0;
+        }
+        let mut done = 0usize;
+        for source in sources {
+            match source {
+                Value::Undefined | Value::Null => {
+                    done += 1;
+                    continue;
+                }
+                Value::Object(from_h) => {
+                    if ObjectHandle::ptr_eq(target_h, from_h) {
+                        let ok = unsafe { heap.object_ref(from_h) }.is_some_and(|fb| {
+                            matches!(fb.class, ObjectClass::Ordinary)
+                                && !fb.is_orphan()
+                                && fb.has_no_indexed_keys()
+                                && fb.has_no_accessors()
+                                && fb.slots().iter().all(|slot| {
+                                    matches!(
+                                        slot,
+                                        Slot::Data(v)
+                                            if !matches!(v, Value::Binding(_) | Value::ConstBinding(_))
+                                    )
+                                })
+                        });
+                        if ok {
+                            done += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let extracted = {
+                        let Some(fb) = (unsafe { heap.object_ref(from_h) }) else {
+                            break;
+                        };
+                        if !matches!(fb.class, ObjectClass::Ordinary)
+                            || fb.is_orphan()
+                            || !fb.has_no_indexed_keys()
+                            || !fb.has_no_accessors()
+                            || fb.slots().len() > 8
                         {
+                            None
+                        } else {
                             let mut ok = true;
-                            let mut list = Vec::with_capacity(fb.slots().len());
+                            let mut count = 0usize;
+                            let mut indices = [0u8; 8];
+                            let mut vals = [const { Value::Undefined }; 8];
                             for (index, (key, slot)) in
                                 fb.shape_keys().iter().zip(fb.slots()).enumerate()
                             {
@@ -4290,33 +4363,64 @@ impl ScriptRuntime {
                                     ok = false;
                                     break;
                                 }
-                                list.push((key.clone(), val.clone()));
+                                indices[count] = index as u8;
+                                vals[count] = val.clone();
+                                count += 1;
                             }
-                            ok.then_some(list)
-                        } else {
-                            None
+                            ok.then(|| (fb.shape.clone(), count, indices, vals))
                         }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(entries) = fast_entries {
-                    for (key, value) in entries {
-                        let res = target_h.borrow_mut().set_own_plain_data_or_add(
+                    };
+                    let Some((from_shape, count, indices, mut vals)) = extracted else {
+                        break;
+                    };
+                    let Some(target_obj) = (unsafe { heap.object_mut(target_h) }) else {
+                        break;
+                    };
+                    for i in 0..count {
+                        let key = &from_shape.keys[indices[i] as usize];
+                        let val = std::mem::replace(&mut vals[i], Value::Undefined);
+                        if let Err(returned) = target_obj.set_own_plain_data_or_add(
                             target_h,
                             heap,
                             &self.intrinsics.object_prototype,
                             self.intrinsics.object_proto_shape,
-                            &key,
-                            value,
-                        );
-                        if let Err(value) = res {
-                            self.set_property(&target, &key, value, true)?;
+                            key,
+                            val,
+                        ) {
+                            returned.fast_drop();
+                            for leftover in vals.iter_mut().take(count).skip(i + 1) {
+                                std::mem::replace(leftover, Value::Undefined).fast_drop();
+                            }
+                            return done;
                         }
                     }
-                    continue;
+                    done += 1;
                 }
+                _ => break,
             }
+        }
+        done
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_object_assign(
+        &mut self,
+        first: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let target = self.coerce_object(first)?;
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let mut skip = 1usize;
+        if let Value::Object(target_h) = &target
+            && arguments.len() > 1
+        {
+            skip += self.try_object_assign_plain(heap, target_h, &arguments[1..]);
+        }
+        for source in arguments.into_iter().skip(skip) {
+            if matches!(source, Value::Undefined | Value::Null) {
+                continue;
+            }
+            let from = self.coerce_object(source)?;
             let keys = self.all_own_property_keys(&from)?;
             for key in keys {
                 if let Some(prop) = self.own_property_of(&from, &key)?

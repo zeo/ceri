@@ -817,6 +817,7 @@ fn parse_named_curve(value: Option<&Value>) -> Result<&'static str, SubtleErr> {
         .unwrap_or_default();
     match curve.as_str() {
         "P-256" => Ok("P-256"),
+        "P-384" => Ok("P-384"),
         other => Err((
             "NotSupportedError",
             format!("unsupported namedCurve '{other}'"),
@@ -826,6 +827,7 @@ fn parse_named_curve(value: Option<&Value>) -> Result<&'static str, SubtleErr> {
 
 fn parse_jwk_ec_key(
     alg_name: &str,
+    named_curve: &str,
     value: Option<&Value>,
     extractable: bool,
 ) -> Result<(CryptoKeyType, Vec<u8>), SubtleErr> {
@@ -841,10 +843,10 @@ fn parse_jwk_ec_key(
         ));
     }
     let crv = obj.get("crv").map(Value::string_value).unwrap_or_default();
-    if crv != "P-256" {
+    if crv != named_curve {
         return Err((
             "DataError",
-            format!("{alg_name} JWK crv must be P-256, got {crv}"),
+            format!("{alg_name} JWK crv must be {named_curve}, got {crv}"),
         ));
     }
     if let Some(ext_val) = obj.get("ext")
@@ -856,18 +858,24 @@ fn parse_jwk_ec_key(
             "JWK ext is false for extractable key".to_string(),
         ));
     }
+    let expected_alg = if named_curve == "P-384" {
+        "ES384"
+    } else {
+        "ES256"
+    };
     if alg_name == "ECDSA"
         && let Some(alg_val) = obj.get("alg")
     {
         let alg = alg_val.string_value();
-        if alg != "ES256" {
+        if alg != expected_alg {
             return Err((
                 "DataError",
-                format!("ECDSA P-256 JWK alg {alg} does not match ES256"),
+                format!("ECDSA {named_curve} JWK alg {alg} does not match {expected_alg}"),
             ));
         }
     }
-    let decode_coord = |field: &str| -> Result<[u8; 32], SubtleErr> {
+    let coord_len = if named_curve == "P-384" { 48 } else { 32 };
+    let decode_coord = |field: &str| -> Result<Vec<u8>, SubtleErr> {
         let Some(v) = obj.get(field) else {
             return Err(("DataError", format!("{alg_name} JWK requires {field}")));
         };
@@ -877,38 +885,54 @@ fn parse_jwk_ec_key(
                 format!("{alg_name} JWK {field} is not valid base64url"),
             )
         })?;
-        if raw.len() != 32 {
+        if raw.len() != coord_len {
             return Err((
                 "DataError",
-                format!("{alg_name} JWK {field} must be 32 bytes"),
+                format!("{alg_name} JWK {field} must be {coord_len} bytes"),
             ));
         }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&raw);
-        Ok(arr)
+        Ok(raw)
     };
     let x = decode_coord("x")?;
     let y = decode_coord("y")?;
-    let mut raw_pub = [0u8; 65];
-    raw_pub[0] = 0x04;
-    raw_pub[1..33].copy_from_slice(&x);
-    raw_pub[33..65].copy_from_slice(&y);
-    let pub_pt = p256::decode_public_point(&raw_pub).map_err(|m| ("DataError", m))?;
+    let mut raw_pub = Vec::with_capacity(1 + 2 * coord_len);
+    raw_pub.push(0x04);
+    raw_pub.extend_from_slice(&x);
+    raw_pub.extend_from_slice(&y);
+    let pub_vec = if named_curve == "P-384" {
+        p384::decode_public_point(&raw_pub)
+            .map_err(|m| ("DataError", m))?
+            .to_vec()
+    } else {
+        p256::decode_public_point(&raw_pub)
+            .map_err(|m| ("DataError", m))?
+            .to_vec()
+    };
     if obj.get("d").is_some() {
         let d = decode_coord("d")?;
-        let derived = p256::public_from_private(&d).map_err(|m| ("DataError", m))?;
-        if derived != pub_pt {
+        let derived = if named_curve == "P-384" {
+            let d_arr: [u8; 48] = d.as_slice().try_into().expect("48-byte d");
+            p384::public_from_private(&d_arr)
+                .map_err(|m| ("DataError", m))?
+                .to_vec()
+        } else {
+            let d_arr: [u8; 32] = d.as_slice().try_into().expect("32-byte d");
+            p256::public_from_private(&d_arr)
+                .map_err(|m| ("DataError", m))?
+                .to_vec()
+        };
+        if derived != pub_vec {
             return Err((
                 "DataError",
                 "EC JWK public coordinates do not match private d".to_string(),
             ));
         }
-        let mut stored = Vec::with_capacity(97);
+        let mut stored = Vec::with_capacity(coord_len + pub_vec.len());
         stored.extend_from_slice(&d);
-        stored.extend_from_slice(&pub_pt);
+        stored.extend_from_slice(&pub_vec);
         Ok((CryptoKeyType::Private, stored))
     } else {
-        Ok((CryptoKeyType::Public, pub_pt.to_vec()))
+        Ok((CryptoKeyType::Public, pub_vec))
     }
 }
 
@@ -1687,38 +1711,60 @@ impl ScriptRuntime {
                     Ok(b) => b,
                     Err(m) => return self.subtle_reject("TypeError", m),
                 };
-                let pt = match p256::decode_public_point(&raw) {
-                    Ok(p) => p,
-                    Err(m) => return self.subtle_reject("DataError", m),
+                let pt = if named_curve == "P-384" {
+                    p384::decode_public_point(&raw).map(|p| p.to_vec())
+                } else {
+                    p256::decode_public_point(&raw).map(|p| p.to_vec())
                 };
-                (CryptoKeyType::Public, pt.to_vec())
+                match pt {
+                    Ok(p) => (CryptoKeyType::Public, p),
+                    Err(m) => return self.subtle_reject("DataError", m),
+                }
             }
             "spki" => {
                 let der = match subtle_buffer_bytes(arguments.get(1)) {
                     Ok(b) => b,
                     Err(m) => return self.subtle_reject("TypeError", m),
                 };
-                let pt = match p256::decode_spki(&der) {
-                    Ok(p) => p,
-                    Err(m) => return self.subtle_reject("DataError", m),
+                let pt = if named_curve == "P-384" {
+                    p384::decode_spki(&der).map(|p| p.to_vec())
+                } else {
+                    p256::decode_spki(&der).map(|p| p.to_vec())
                 };
-                (CryptoKeyType::Public, pt.to_vec())
+                match pt {
+                    Ok(p) => (CryptoKeyType::Public, p),
+                    Err(m) => return self.subtle_reject("DataError", m),
+                }
             }
             "pkcs8" => {
                 let der = match subtle_buffer_bytes(arguments.get(1)) {
                     Ok(b) => b,
                     Err(m) => return self.subtle_reject("TypeError", m),
                 };
-                let (d, pt) = match p256::decode_pkcs8(&der) {
-                    Ok(pair) => pair,
-                    Err(m) => return self.subtle_reject("DataError", m),
+                let stored = if named_curve == "P-384" {
+                    match p384::decode_pkcs8(&der) {
+                        Ok((d, pt)) => {
+                            let mut s = Vec::with_capacity(145);
+                            s.extend_from_slice(&d);
+                            s.extend_from_slice(&pt);
+                            s
+                        }
+                        Err(m) => return self.subtle_reject("DataError", m),
+                    }
+                } else {
+                    match p256::decode_pkcs8(&der) {
+                        Ok((d, pt)) => {
+                            let mut s = Vec::with_capacity(97);
+                            s.extend_from_slice(&d);
+                            s.extend_from_slice(&pt);
+                            s
+                        }
+                        Err(m) => return self.subtle_reject("DataError", m),
+                    }
                 };
-                let mut stored = Vec::with_capacity(97);
-                stored.extend_from_slice(&d);
-                stored.extend_from_slice(&pt);
                 (CryptoKeyType::Private, stored)
             }
-            "jwk" => match parse_jwk_ec_key(alg_name, arguments.get(1), extractable) {
+            "jwk" => match parse_jwk_ec_key(alg_name, named_curve, arguments.get(1), extractable) {
                 Ok(pair) => pair,
                 Err((n, m)) => return self.subtle_reject(n, m),
             },
@@ -1995,6 +2041,14 @@ impl ScriptRuntime {
                     );
                 }
                 let der = match &algorithm {
+                    CryptoKeyAlgorithm::Ecdsa { named_curve }
+                    | CryptoKeyAlgorithm::Ecdh { named_curve }
+                        if *named_curve == "P-384" && bytes.len() == 97 =>
+                    {
+                        let mut pt = [0u8; 97];
+                        pt.copy_from_slice(&bytes);
+                        p384::encode_spki(&pt)
+                    }
                     CryptoKeyAlgorithm::Ecdsa { .. } | CryptoKeyAlgorithm::Ecdh { .. }
                         if bytes.len() == 65 =>
                     {
@@ -2036,6 +2090,16 @@ impl ScriptRuntime {
                     );
                 }
                 let der = match &algorithm {
+                    CryptoKeyAlgorithm::Ecdsa { named_curve }
+                    | CryptoKeyAlgorithm::Ecdh { named_curve }
+                        if *named_curve == "P-384" && bytes.len() == 145 =>
+                    {
+                        let mut d = [0u8; 48];
+                        let mut pt = [0u8; 97];
+                        d.copy_from_slice(&bytes[..48]);
+                        pt.copy_from_slice(&bytes[48..145]);
+                        p384::encode_pkcs8(&d, &pt)
+                    }
                     CryptoKeyAlgorithm::Ecdsa { .. } | CryptoKeyAlgorithm::Ecdh { .. }
                         if bytes.len() == 97 =>
                     {
@@ -2124,13 +2188,15 @@ impl ScriptRuntime {
             }
             CryptoKeyAlgorithm::Ecdsa { named_curve }
             | CryptoKeyAlgorithm::Ecdh { named_curve } => {
+                let coord_len = if *named_curve == "P-384" { 48 } else { 32 };
+                let pub_len = 1 + 2 * coord_len;
                 let pub_slice = if key_type == CryptoKeyType::Private {
-                    &bytes[32..97]
+                    &bytes[coord_len..coord_len + pub_len]
                 } else {
-                    &bytes[..65]
+                    &bytes[..pub_len]
                 };
-                let x = subtle_base64url_encode(&pub_slice[1..33]);
-                let y = subtle_base64url_encode(&pub_slice[33..65]);
+                let x = subtle_base64url_encode(&pub_slice[1..1 + coord_len]);
+                let y = subtle_base64url_encode(&pub_slice[1 + coord_len..pub_len]);
                 let mut entries = vec![
                     ("kty".to_string(), Value::String("EC".into())),
                     ("crv".to_string(), Value::String((*named_curve).into())),
@@ -2140,7 +2206,7 @@ impl ScriptRuntime {
                     ("key_ops".to_string(), key_ops),
                 ];
                 if key_type == CryptoKeyType::Private {
-                    let d = subtle_base64url_encode(&bytes[..32]);
+                    let d = subtle_base64url_encode(&bytes[..coord_len]);
                     entries.push(("d".to_string(), Value::String(d.into())));
                 }
                 Ok(self.object_from_entries(entries))
@@ -2303,13 +2369,25 @@ impl ScriptRuntime {
                         format!("{alg_name} private key usages cannot be empty"),
                     );
                 }
-                let (d, pub_pt) = match p256::generate_keypair() {
-                    Ok(pair) => pair,
-                    Err(m) => return self.subtle_reject("OperationError", m),
+                let (pub_stored, priv_stored) = if named_curve == "P-384" {
+                    let (d, pub_pt) = match p384::generate_keypair() {
+                        Ok(pair) => pair,
+                        Err(m) => return self.subtle_reject("OperationError", m),
+                    };
+                    let mut priv_buf = Vec::with_capacity(145);
+                    priv_buf.extend_from_slice(&d);
+                    priv_buf.extend_from_slice(&pub_pt);
+                    (pub_pt.to_vec(), priv_buf)
+                } else {
+                    let (d, pub_pt) = match p256::generate_keypair() {
+                        Ok(pair) => pair,
+                        Err(m) => return self.subtle_reject("OperationError", m),
+                    };
+                    let mut priv_buf = Vec::with_capacity(97);
+                    priv_buf.extend_from_slice(&d);
+                    priv_buf.extend_from_slice(&pub_pt);
+                    (pub_pt.to_vec(), priv_buf)
                 };
-                let mut priv_stored = Vec::with_capacity(97);
-                priv_stored.extend_from_slice(&d);
-                priv_stored.extend_from_slice(&pub_pt);
                 let alg = if alg_name == "ECDSA" {
                     CryptoKeyAlgorithm::Ecdsa { named_curve }
                 } else {
@@ -2320,7 +2398,7 @@ impl ScriptRuntime {
                     true,
                     alg.clone(),
                     pub_usages,
-                    pub_pt.to_vec(),
+                    pub_stored,
                 );
                 let private_key = self.make_crypto_key(
                     CryptoKeyType::Private,
@@ -2560,10 +2638,14 @@ impl ScriptRuntime {
                 }
             }
             "ECDSA" => {
-                if key_type != CryptoKeyType::Private
-                    || !matches!(key_alg, CryptoKeyAlgorithm::Ecdsa { .. })
-                    || key_bytes.len() < 32
-                {
+                let CryptoKeyAlgorithm::Ecdsa { named_curve } = &key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "ECDSA sign requires an ECDSA private key".to_string(),
+                    );
+                };
+                let coord_len = if *named_curve == "P-384" { 48 } else { 32 };
+                if key_type != CryptoKeyType::Private || key_bytes.len() < coord_len {
                     return self.subtle_reject(
                         "InvalidAccessError",
                         "ECDSA sign requires an ECDSA private key".to_string(),
@@ -2577,9 +2659,16 @@ impl ScriptRuntime {
                     Ok(d) => d,
                     Err(m) => return self.subtle_reject("NotSupportedError", m),
                 };
-                let mut d = [0u8; 32];
-                d.copy_from_slice(&key_bytes[..32]);
-                match p256::ecdsa_sign(&d, &hash, &digest) {
+                let sig_res = if *named_curve == "P-384" {
+                    let mut d = [0u8; 48];
+                    d.copy_from_slice(&key_bytes[..48]);
+                    p384::ecdsa_sign(&d, &hash, &digest)
+                } else {
+                    let mut d = [0u8; 32];
+                    d.copy_from_slice(&key_bytes[..32]);
+                    p256::ecdsa_sign(&d, &hash, &digest).map(|s| s.to_vec())
+                };
+                match sig_res {
                     Ok(sig) => Ok(Value::Promise(self.fulfilled_promise(Value::Bytes(
                         Rc::new(RefCell::new(sig.to_vec().into())),
                     )))),
@@ -2698,10 +2787,14 @@ impl ScriptRuntime {
                 }
             }
             "ECDSA" => {
-                if key_type != CryptoKeyType::Public
-                    || !matches!(key_alg, CryptoKeyAlgorithm::Ecdsa { .. })
-                    || key_bytes.len() != 65
-                {
+                let CryptoKeyAlgorithm::Ecdsa { named_curve } = &key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "ECDSA verify requires an ECDSA public key".to_string(),
+                    );
+                };
+                let expected_pub = if *named_curve == "P-384" { 97 } else { 65 };
+                if key_type != CryptoKeyType::Public || key_bytes.len() != expected_pub {
                     return self.subtle_reject(
                         "InvalidAccessError",
                         "ECDSA verify requires an ECDSA public key".to_string(),
@@ -2715,9 +2808,15 @@ impl ScriptRuntime {
                     Ok(d) => d,
                     Err(m) => return self.subtle_reject("NotSupportedError", m),
                 };
-                let mut pt = [0u8; 65];
-                pt.copy_from_slice(&key_bytes);
-                let ok = p256::ecdsa_verify(&pt, &digest, &signature);
+                let ok = if *named_curve == "P-384" {
+                    let mut pt = [0u8; 97];
+                    pt.copy_from_slice(&key_bytes);
+                    p384::ecdsa_verify(&pt, &digest, &signature)
+                } else {
+                    let mut pt = [0u8; 65];
+                    pt.copy_from_slice(&key_bytes);
+                    p256::ecdsa_verify(&pt, &digest, &signature)
+                };
                 Ok(Value::Promise(self.fulfilled_promise(Value::Bool(ok))))
             }
             "ED25519" => {
@@ -2913,21 +3012,33 @@ impl ScriptRuntime {
         }
         if alg == "ECDH" || alg == "X25519" {
             let is_x25519 = alg == "X25519";
-            let valid_priv = if is_x25519 {
-                key.key_type == CryptoKeyType::Private
+            let (expected_pub_len, max_bits, ec_curve) = if is_x25519 {
+                let valid_priv = key.key_type == CryptoKeyType::Private
                     && matches!(key.algorithm, CryptoKeyAlgorithm::X25519)
-                    && key.bytes.len() == 64
+                    && key.bytes.len() == 64;
+                if !valid_priv {
+                    return Err((
+                        "InvalidAccessError",
+                        format!("{alg} derivation requires a matching private baseKey"),
+                    ));
+                }
+                (32usize, 256usize, "")
             } else {
-                key.key_type == CryptoKeyType::Private
-                    && matches!(key.algorithm, CryptoKeyAlgorithm::Ecdh { .. })
-                    && key.bytes.len() >= 32
+                let CryptoKeyAlgorithm::Ecdh { named_curve } = key.algorithm else {
+                    return Err((
+                        "InvalidAccessError",
+                        format!("{alg} derivation requires a matching private baseKey"),
+                    ));
+                };
+                let coord_len = if named_curve == "P-384" { 48 } else { 32 };
+                if key.key_type != CryptoKeyType::Private || key.bytes.len() < coord_len {
+                    return Err((
+                        "InvalidAccessError",
+                        format!("{alg} derivation requires a matching private baseKey"),
+                    ));
+                }
+                (1 + 2 * coord_len, coord_len * 8, named_curve)
             };
-            if !valid_priv {
-                return Err((
-                    "InvalidAccessError",
-                    format!("{alg} derivation requires a matching private baseKey"),
-                ));
-            }
             let Some(Value::Object(params_obj)) = alg_val.map(Value::resolve) else {
                 return Err(("TypeError", format!("{alg} params must be an object")));
             };
@@ -2944,7 +3055,6 @@ impl ScriptRuntime {
                     format!("{alg} params.public must be a CryptoKey"),
                 ));
             };
-            let expected_pub_len = if is_x25519 { 32 } else { 65 };
             if peer_key.key_type != CryptoKeyType::Public
                 || peer_key.algorithm != key.algorithm
                 || peer_key.bytes.len() != expected_pub_len
@@ -2954,25 +3064,37 @@ impl ScriptRuntime {
                     format!("{alg} public key must be a matching {alg} public key"),
                 ));
             }
-            let bits = out_bits.unwrap_or(256);
-            if bits > 256 {
+            let bits = out_bits.unwrap_or(max_bits);
+            if bits > max_bits {
                 return Err((
                     "OperationError",
-                    format!("{alg} derived bit length exceeds 256 bits"),
+                    format!("{alg} derived bit length exceeds {max_bits} bits"),
                 ));
             }
-            let secret = if is_x25519 {
+            let secret: Vec<u8> = if is_x25519 {
                 let mut sk = [0u8; 32];
                 let mut pk = [0u8; 32];
                 sk.copy_from_slice(&key.bytes[..32]);
                 pk.copy_from_slice(&peer_key.bytes);
-                curve25519::x25519_shared_secret(&sk, &pk).map_err(|m| ("OperationError", m))?
+                curve25519::x25519_shared_secret(&sk, &pk)
+                    .map_err(|m| ("OperationError", m))?
+                    .to_vec()
+            } else if ec_curve == "P-384" {
+                let mut d = [0u8; 48];
+                let mut pt = [0u8; 97];
+                d.copy_from_slice(&key.bytes[..48]);
+                pt.copy_from_slice(&peer_key.bytes);
+                p384::ecdh_shared_secret(&d, &pt)
+                    .map_err(|m| ("OperationError", m))?
+                    .to_vec()
             } else {
                 let mut d = [0u8; 32];
                 let mut pt = [0u8; 65];
                 d.copy_from_slice(&key.bytes[..32]);
                 pt.copy_from_slice(&peer_key.bytes);
-                p256::ecdh_shared_secret(&d, &pt).map_err(|m| ("OperationError", m))?
+                p256::ecdh_shared_secret(&d, &pt)
+                    .map_err(|m| ("OperationError", m))?
+                    .to_vec()
             };
             if bits == 0 {
                 return Ok(Vec::new());

@@ -69,7 +69,7 @@ const DATA_OFFSET: usize = std::mem::size_of::<Header>();
 const HEADER_ALIGN: usize = std::mem::align_of::<Header>();
 const SMALL32_CAP: usize = 32;
 const SMALL64_CAP: usize = 64;
-const POOL_LIMIT: usize = 128;
+const POOL_LIMIT: usize = 4096;
 
 #[inline(always)]
 fn layout_for(len: usize) -> (Layout, usize) {
@@ -129,6 +129,11 @@ thread_local! {
 }
 
 impl JsStr {
+    #[inline(always)]
+    pub(crate) fn header_addr(&self) -> u64 {
+        self.0.as_ptr() as usize as u64
+    }
+
     #[inline]
     pub(crate) fn new(text: &str) -> Self {
         let len = text.len();
@@ -225,6 +230,23 @@ impl JsStr {
         }
         if units.len() == 1 && units[0] < 128 {
             return ASCII_CHARS.with(|table| table[units[0] as usize].clone());
+        }
+        if units.iter().all(|&u| u < 128) {
+            let len = units.len();
+            unsafe {
+                let raw = Self::alloc_raw(len);
+                let header = NonNull::new_unchecked(raw.cast::<Header>());
+                header.as_ptr().write(Header {
+                    count: Cell::new(1),
+                    flags: Cell::new(ASCII_YES),
+                    len,
+                });
+                let dst = raw.add(DATA_OFFSET);
+                for (i, &unit) in units.iter().enumerate() {
+                    dst.add(i).write(unit as u8);
+                }
+                return Self(header);
+            }
         }
         if !has_unpaired_surrogate(units) {
             let text = String::from_utf16(units).expect("validated utf-16");

@@ -147,7 +147,10 @@ impl ScriptRuntime {
     fn close_iterator(&mut self, iterator: &Value) -> Result<(), ScriptError> {
         let close = self.get_property(iterator, "return")?;
         if !matches!(close, Value::Undefined | Value::Null) {
-            self.call_function(close, iterator.clone(), Vec::new())?;
+            let result = self.call_function(close, iterator.clone(), Vec::new())?;
+            if is_primitive(&result) {
+                return Err(self.type_error("Iterator return result is not an object"));
+            }
         }
         Ok(())
     }
@@ -506,8 +509,10 @@ impl ScriptRuntime {
             (state.iterator.clone(), inner, done)
         };
         if !done {
-            if let Some((inner, _)) = inner {
-                self.close_iterator(&inner)?;
+            if let Some((inner, _)) = inner
+                && let Err(err) = self.close_iterator(&inner)
+            {
+                return Err(self.fail_closing(&iterator, err));
             }
             self.close_iterator(&iterator)?;
         }
