@@ -3,8 +3,7 @@
 
 use super::object::{JsObject, ObjectClass, Property, Slot, new_object};
 use super::operations::is_callable;
-use super::pattern::{Flags, RegExpData, Regex, escape_source};
-use super::strings::{from_units, units};
+use super::pattern::{Flags, RegExpData, Regex, escape_source_js};
 use super::*;
 
 const PATTERN_CACHE_LIMIT: usize = 256;
@@ -82,70 +81,63 @@ fn advance(subject: &[u16], index: usize, unicode: bool) -> usize {
 
 impl ScriptRuntime {
     // compiles a pattern once per source and flags; literals in loops reuse the program
-    fn compiled_pattern(&mut self, pattern: &str, flags: &str) -> Result<Rc<Regex>, ScriptError> {
-        if let Some((_, regex)) = self
-            .pattern_cache
-            .get(pattern)
-            .and_then(|compiled| compiled.iter().find(|(known, _)| known == flags))
+    fn compiled_pattern(&mut self, pattern: &JsStr, flags: &str) -> Result<Rc<Regex>, ScriptError> {
+        let cacheable = !pattern.has_surrogates();
+        if cacheable
+            && let Some((_, regex)) = self
+                .pattern_cache
+                .get(pattern.as_str())
+                .and_then(|compiled| compiled.iter().find(|(known, _)| known == flags))
         {
             return Ok(regex.clone());
         }
         let parsed =
             Flags::parse(flags).map_err(|message| self.throw_error("SyntaxError", message))?;
-        let regex = Regex::new(pattern, parsed).map_err(|message| {
+        let regex = Regex::new_js(pattern, parsed).map_err(|message| {
             self.throw_error(
                 "SyntaxError",
                 format!("Invalid regular expression: /{pattern}/{flags}: {message}"),
             )
         })?;
         let regex = Rc::new(regex);
-        if self.pattern_cache.len() >= PATTERN_CACHE_LIMIT {
-            self.pattern_cache.clear();
+        if cacheable {
+            if self.pattern_cache.len() >= PATTERN_CACHE_LIMIT {
+                self.pattern_cache.clear();
+            }
+            self.pattern_cache
+                .entry(pattern.to_string())
+                .or_default()
+                .push((flags.to_string(), regex.clone()));
         }
-        self.pattern_cache
-            .entry(pattern.to_string())
-            .or_default()
-            .push((flags.to_string(), regex.clone()));
         Ok(regex)
     }
 
-    pub(super) fn new_regexp(&mut self, pattern: &str, flags: &str) -> Result<Value, ScriptError> {
+    pub(super) fn new_regexp(
+        &mut self,
+        pattern: &JsStr,
+        flags: &str,
+    ) -> Result<Value, ScriptError> {
         let prototype = self.intrinsics.regexp_prototype.clone();
         self.regexp_with_prototype(pattern, flags, prototype)
     }
 
-    fn regexp_with_prototype(
+    pub(super) fn regexp_with_prototype(
         &mut self,
-        pattern: &str,
+        pattern: &JsStr,
         flags: &str,
         prototype: object::ObjectHandle,
     ) -> Result<Value, ScriptError> {
         let regex = self.compiled_pattern(pattern, flags)?;
-        fn last_index() -> Property {
-            Property {
-                slot: Slot::Data(Value::Number(0.0)),
-                enumerable: false,
-                writable: true,
-                configurable: false,
-            }
-        }
-        thread_local! {
-            // keeps the shape of a fresh RegExp alive, so a literal run in a loop shares it
-            // instead of growing one per object once the last RegExp of it is gone
-            static TEMPLATE: JsObject = {
-                let mut template = JsObject::with_prototype(None, ObjectClass::Ordinary);
-                template.define("lastIndex".to_string(), last_index());
-                template
-            };
-        }
-        let mut object =
-            TEMPLATE.with(|template| JsObject::with_shape_of(template, vec![last_index()]));
-        object.set_prototype(Some(prototype));
-        object.set_class(ObjectClass::RegExp(Rc::new(RegExpData {
-            source: pattern.to_string(),
-            regex,
-        })));
-        Ok(Value::Object(new_object(object)))
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let object = JsObject::from_template(
+            &self.intrinsics.regexp_template,
+            Some(prototype),
+            ObjectClass::RegExp(Rc::new(RegExpData {
+                source: pattern.clone(),
+                regex,
+            })),
+        );
+        Ok(Value::Object(heap.alloc_object_fast(object)))
     }
 
     fn regexp_data(
@@ -183,10 +175,16 @@ impl ScriptRuntime {
     }
 
     fn set_last_index(&mut self, regexp: &Value, index: usize) -> Result<(), ScriptError> {
-        if let Value::Object(obj) = regexp
-            && obj.borrow_mut().set_plain_last_index(index)
-        {
-            return Ok(());
+        if let Value::Object(obj) = regexp {
+            let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+            if let Some(target) = unsafe { heap.object_mut(obj) }
+                && target.set_plain_last_index(index)
+            {
+                return Ok(());
+            }
+            if obj.borrow_mut().set_plain_last_index(index) {
+                return Ok(());
+            }
         }
         self.set_property(regexp, "lastIndex", Value::Number(index as f64), true)
     }
@@ -305,7 +303,7 @@ impl ScriptRuntime {
     }
 
     #[inline]
-    fn regexp_flags_and_exec_intact(&self, heap: &super::heap::Heap) -> bool {
+    pub(super) fn regexp_flags_and_exec_intact(&self, heap: &super::heap::Heap) -> bool {
         let Some(proto) = (unsafe { heap.object_ref(&self.intrinsics.regexp_prototype) }) else {
             return false;
         };
@@ -384,7 +382,7 @@ impl ScriptRuntime {
             return Ok(result);
         }
         let data = self.regexp_data(rx, RegExpMethod::Exec)?;
-        let subject = units(text);
+        let subject = text.to_utf16();
         let found = self.exec_raw(rx, &data, &subject)?;
         Ok(match found {
             Some(found) => self.match_array(&data, &subject, text, &found),
@@ -406,7 +404,7 @@ impl ScriptRuntime {
             let value = indices
                 .iter()
                 .find_map(|&index| captures[index])
-                .map(|(start, end)| Value::String(from_units(&subject[start..end]).into()))
+                .map(|(start, end)| Value::String(JsStr::from_utf16(&subject[start..end])))
                 .unwrap_or(Value::Undefined);
             groups.define(name.clone(), Property::data(value));
         }
@@ -418,21 +416,21 @@ impl ScriptRuntime {
         &mut self,
         data: &RegExpData,
         subject: &[u16],
-        text: &str,
+        text: &JsStr,
         found: &Found,
     ) -> Value {
         let values: Vec<Value> = found
             .captures
             .iter()
             .map(|capture| match capture {
-                Some((start, end)) => Value::String(from_units(&subject[*start..*end]).into()),
+                Some((start, end)) => Value::String(JsStr::from_utf16(&subject[*start..*end])),
                 None => Value::Undefined,
             })
             .collect();
         let array: ArrayHandle = super::heap::alloc_array(values.into());
         let start = found.captures[0].map_or(0, |(start, _)| start);
         self.set_array_expando(&array, "index", Value::Number(start as f64));
-        self.set_array_expando(&array, "input", Value::String(text.into()));
+        self.set_array_expando(&array, "input", Value::String(text.clone()));
         let groups = self.groups_object(data, subject, &found.captures);
         self.set_array_expando(&array, "groups", groups);
         if data.regex.flags.has_indices {
@@ -490,7 +488,7 @@ impl ScriptRuntime {
                 }
                 _ => {
                     let data = self.regexp_data(&this, method)?;
-                    Ok(Value::String(escape_source(&data.source).into()))
+                    Ok(Value::String(escape_source_js(&data.source)))
                 }
             },
             M::Flags => {
@@ -532,15 +530,18 @@ impl ScriptRuntime {
                     return Err(self.type_error("RegExp.prototype.toString called on non-object"));
                 }
                 let source = self.get_property(&this, "source")?;
-                let source = self.coerce_string(source)?;
+                let source = self.coerce_js_str(source)?;
                 let flags = self.get_property(&this, "flags")?;
-                let flags = self.coerce_string(flags)?;
-                Ok(Value::String(format!("/{source}/{flags}").into()))
+                let flags = self.coerce_js_str(flags)?;
+                let slash: JsStr = "/".into();
+                let left = JsStr::concat_js(&slash, &source);
+                let mid = JsStr::concat_js(&left, &slash);
+                Ok(Value::String(JsStr::concat_js(&mid, &flags)))
             }
             M::Exec => {
                 let data = self.regexp_data(&this, method)?;
-                let text = self.coerce_string(argument(&arguments, 0))?;
-                let subject = units(&text);
+                let text = self.coerce_js_str(argument(&arguments, 0))?;
+                let subject = text.to_utf16();
                 let found = self.exec_raw(&this, &data, &subject)?;
                 Ok(match found {
                     Some(found) => self.match_array(&data, &subject, &text, &found),
@@ -551,12 +552,19 @@ impl ScriptRuntime {
                 if super::operations::is_primitive(&this) {
                     return Err(self.type_error("RegExp.prototype.test called on non-object"));
                 }
-                let text: JsStr = self.coerce_string(argument(&arguments, 0))?.into();
+                let text = self.coerce_js_str(argument(&arguments, 0))?;
                 let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
                 if let Some(data) = self.plain_regexp_data(heap, &this)
                     && self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec)
                 {
-                    let subject = units(&text);
+                    if text.is_ascii_fast()
+                        && !data.regex.flags.sticky
+                        && !data.regex.flags.global
+                        && let Some(fast) = data.regex.ascii_fast()
+                    {
+                        return Ok(Value::Bool(fast.find_next(text.as_bytes(), 0).is_some()));
+                    }
+                    let subject = text.to_utf16();
                     let found = self.exec_raw(&this, &data, &subject)?;
                     return Ok(Value::Bool(found.is_some()));
                 }
@@ -611,8 +619,8 @@ impl ScriptRuntime {
                 flags
             };
             let s = match p {
-                Value::Undefined => String::new(),
-                other => self.coerce_string(other)?,
+                Value::Undefined => JsStr::default(),
+                other => self.coerce_js_str(other)?,
             };
             let fl = match f {
                 Value::Undefined => String::new(),
@@ -621,8 +629,8 @@ impl ScriptRuntime {
             (s, fl)
         } else {
             let s = match pattern {
-                Value::Undefined => String::new(),
-                other => self.coerce_string(other)?,
+                Value::Undefined => JsStr::default(),
+                other => self.coerce_js_str(other)?,
             };
             let fl = match flags {
                 Value::Undefined => String::new(),
@@ -640,6 +648,121 @@ impl ScriptRuntime {
         self.regexp_with_prototype(&source, &flags_str, prototype)
     }
 
+    pub(super) fn regexp_search_str(
+        &mut self,
+        heap: &super::heap::Heap,
+        rx: &Value,
+        text: &JsStr,
+    ) -> Result<Option<Value>, ScriptError> {
+        let Some(data) = self.plain_regexp_data(heap, rx) else {
+            return Ok(None);
+        };
+        if !self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec) {
+            return Ok(None);
+        }
+        let Value::Object(obj) = rx else {
+            return Ok(None);
+        };
+        let writable_li = unsafe { heap.object_ref(obj) }
+            .and_then(|o| o.plain_writable_last_index())
+            .is_some();
+        if !writable_li {
+            return Ok(None);
+        }
+        if text.is_ascii_fast()
+            && !data.regex.flags.sticky
+            && let Some(fast) = data.regex.ascii_fast()
+        {
+            return Ok(Some(Value::Number(
+                fast.find_next(text.as_bytes(), 0)
+                    .map_or(-1.0, |(s, _)| s as f64),
+            )));
+        }
+        let subject = text.to_utf16();
+        let found = data
+            .regex
+            .find(&subject, 0, data.regex.flags.sticky)
+            .map_err(|message| self.range_error(message))?;
+        Ok(Some(Value::Number(found.map_or(-1.0, |m| {
+            m.captures[0].map_or(0, |(s, _)| s) as f64
+        }))))
+    }
+
+    pub(super) fn regexp_match_str(
+        &mut self,
+        heap: &super::heap::Heap,
+        rx: &Value,
+        text: &JsStr,
+    ) -> Result<Option<Value>, ScriptError> {
+        let Some(data) = self.plain_regexp_data(heap, rx) else {
+            return Ok(None);
+        };
+        if !self.regexp_flags_and_exec_intact(heap) {
+            return Ok(None);
+        }
+        if data.regex.flags.global
+            && text.is_ascii_fast()
+            && !data.regex.flags.sticky
+            && let Some(fast) = data.regex.ascii_fast()
+        {
+            let bytes = text.as_bytes();
+            self.set_last_index(rx, 0)?;
+            let mut results = Vec::new();
+            let mut pos = 0usize;
+            while pos <= bytes.len()
+                && let Some((start, end)) = fast.find_next(bytes, pos)
+            {
+                let slice = unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) };
+                results.push(Value::String(JsStr::new_ascii(slice)));
+                if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    return Err(self.range_error("match results exceed the deterministic limit"));
+                }
+                pos = if end > start { end } else { start + 1 };
+            }
+            return Ok(Some(if results.is_empty() {
+                Value::Null
+            } else {
+                Self::new_array(results)
+            }));
+        }
+        let subject = text.to_utf16();
+        if !data.regex.flags.global {
+            let found = self.exec_raw(rx, &data, &subject)?;
+            return Ok(Some(match found {
+                Some(found) => self.match_array(&data, &subject, text, &found),
+                None => Value::Null,
+            }));
+        }
+        let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
+        self.set_last_index(rx, 0)?;
+        let mut results = Vec::new();
+        let mut pos = 0usize;
+        while pos <= subject.len() {
+            let found = data
+                .regex
+                .find(&subject, pos, data.regex.flags.sticky)
+                .map_err(|message| self.range_error(message))?;
+            let Some(found) = found else {
+                break;
+            };
+            let (start, end) = found.captures[0].unwrap_or((pos, pos));
+            results.push(Value::String(JsStr::from_utf16(&subject[start..end])));
+            if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                return Err(self.range_error("match results exceed the deterministic limit"));
+            }
+            pos = if start == end {
+                advance(&subject, end, full_unicode)
+            } else {
+                end
+            };
+        }
+        Ok(Some(if results.is_empty() {
+            Value::Null
+        } else {
+            Self::new_array(results)
+        }))
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_regexp_search(
         &mut self,
@@ -649,21 +772,10 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&this) {
             return Err(self.type_error("RegExp.prototype[Symbol.search] called on non-object"));
         }
-        let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+        let text = self.coerce_js_str(argument(arguments, 0))?;
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        if let Some(data) = self.plain_regexp_data(heap, &this)
-            && self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec)
-            && let Value::Object(obj) = &this
-            && obj.borrow().plain_writable_last_index().is_some()
-        {
-            let subject = units(&text);
-            let found = data
-                .regex
-                .find(&subject, 0, data.regex.flags.sticky)
-                .map_err(|message| self.range_error(message))?;
-            return Ok(Value::Number(
-                found.map_or(-1.0, |m| m.captures[0].map_or(0, |(s, _)| s) as f64),
-            ));
+        if let Some(res) = self.regexp_search_str(heap, &this, &text)? {
+            return Ok(res);
         }
         let previous = self.get_property(&this, "lastIndex")?;
         if !super::operations::same_value(&previous, &Value::Number(0.0)) {
@@ -690,48 +802,10 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&this) {
             return Err(self.type_error("RegExp.prototype[Symbol.match] called on non-object"));
         }
-        let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+        let text = self.coerce_js_str(argument(arguments, 0))?;
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        if let Some(data) = self.plain_regexp_data(heap, &this)
-            && self.regexp_flags_and_exec_intact(heap)
-        {
-            let subject = units(&text);
-            if !data.regex.flags.global {
-                let found = self.exec_raw(&this, &data, &subject)?;
-                return Ok(match found {
-                    Some(found) => self.match_array(&data, &subject, &text, &found),
-                    None => Value::Null,
-                });
-            }
-            let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
-            self.set_last_index(&this, 0)?;
-            let mut results = Vec::new();
-            let mut pos = 0usize;
-            while pos <= subject.len() {
-                let found = data
-                    .regex
-                    .find(&subject, pos, data.regex.flags.sticky)
-                    .map_err(|message| self.range_error(message))?;
-                let Some(found) = found else {
-                    break;
-                };
-                let (start, end) = found.captures[0].unwrap_or((pos, pos));
-                results.push(Value::String(from_units(&subject[start..end]).into()));
-                if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                    return Err(self.range_error("match results exceed the deterministic limit"));
-                }
-                pos = if start == end {
-                    advance(&subject, end, full_unicode)
-                } else {
-                    end
-                };
-            }
-            self.set_last_index(&this, 0)?;
-            return Ok(if results.is_empty() {
-                Value::Null
-            } else {
-                Self::new_array(results)
-            });
+        if let Some(res) = self.regexp_match_str(heap, &this, &text)? {
+            return Ok(res);
         }
         let flags_val = self.get_property(&this, "flags")?;
         let flags_str = self.coerce_string(flags_val)?;
@@ -740,7 +814,7 @@ impl ScriptRuntime {
         }
         let full_unicode = flags_str.contains('u') || flags_str.contains('v');
         self.set_last_index(&this, 0)?;
-        let subject = units(&text);
+        let subject = text.to_utf16();
         let mut results = Vec::new();
         loop {
             let result = self.regexp_exec(&this, &text)?;
@@ -752,9 +826,9 @@ impl ScriptRuntime {
                 });
             }
             let matched = self.get_property(&result, "0")?;
-            let matched_str = self.coerce_string(matched)?;
+            let matched_str = self.coerce_js_str(matched)?;
             let empty = matched_str.is_empty();
-            results.push(Value::String(matched_str.into()));
+            results.push(Value::String(matched_str));
             if empty {
                 let this_index = self.last_index(&this)?;
                 let next = advance(&subject, this_index, full_unicode);
@@ -781,7 +855,7 @@ impl ScriptRuntime {
                         self.type_error("RegExp.prototype[Symbol.matchAll] called on non-object")
                     );
                 }
-                let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+                let text = self.coerce_js_str(argument(arguments, 0))?;
                 let ctor = self.regexp_species(&this)?;
                 let flags_val = self.get_property(&this, "flags")?;
                 let flags_str = self.coerce_string(flags_val)?;
@@ -838,10 +912,10 @@ impl ScriptRuntime {
                 }
                 if global {
                     let m0 = self.get_property(&found, "0")?;
-                    let m0_str = self.coerce_string(m0)?;
+                    let m0_str = self.coerce_js_str(m0)?;
                     if m0_str.is_empty() {
                         let this_index = self.last_index(&matcher)?;
-                        let subject = units(&text);
+                        let subject = text.to_utf16();
                         let next = advance(&subject, this_index, full_unicode);
                         self.set_last_index(&matcher, next)?;
                     }
@@ -864,12 +938,26 @@ impl ScriptRuntime {
         replacement: &Value,
         callable: bool,
     ) -> Result<Value, ScriptError> {
-        let subject = units(&text);
         let flags = data.regex.flags;
         let full_unicode = flags.unicode || flags.unicode_sets;
+        if text.is_ascii_fast()
+            && !flags.sticky
+            && data.regex.names.is_empty()
+            && let Some(fast) = data.regex.ascii_fast()
+            && let Some(result) = self.call_regexp_replace_ascii_fast(
+                this,
+                fast,
+                flags.global,
+                &text,
+                replacement,
+                callable,
+            )?
+        {
+            return Ok(result);
+        }
+        let subject = text.to_utf16();
         let mut found_list = Vec::new();
         if flags.global {
-            self.set_last_index(this, 0)?;
             let mut pos = 0usize;
             while pos <= subject.len() {
                 let found = data
@@ -884,6 +972,7 @@ impl ScriptRuntime {
                     captures: found.captures,
                 });
                 if found_list.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    self.set_last_index(this, 0)?;
                     return Err(self.range_error("replace results exceed the deterministic limit"));
                 }
                 pos = if start == end {
@@ -905,7 +994,7 @@ impl ScriptRuntime {
             let Value::String(tpl_str) = replacement else {
                 unreachable!()
             };
-            let tpl = units(tpl_str);
+            let tpl = tpl_str.to_utf16();
             if !tpl.contains(&u16::from(b'$')) {
                 for found in &found_list {
                     let (start, end) = found.captures[0].unwrap_or((0, 0));
@@ -916,7 +1005,7 @@ impl ScriptRuntime {
                     }
                 }
                 output.extend_from_slice(&subject[next_source_pos..]);
-                return Ok(Value::String(from_units(&output).into()));
+                return Ok(Value::String(JsStr::from_utf16(&output)));
             }
             let has_named = !data.regex.names.is_empty();
             for found in &found_list {
@@ -947,16 +1036,16 @@ impl ScriptRuntime {
                 }
             }
             output.extend_from_slice(&subject[next_source_pos..]);
-            return Ok(Value::String(from_units(&output).into()));
+            return Ok(Value::String(JsStr::from_utf16(&output)));
         }
         let has_named = !data.regex.names.is_empty();
         for found in &found_list {
             let (start, end) = found.captures[0].unwrap_or((0, 0));
             let mut call_args = Vec::with_capacity(found.captures.len() + 3);
-            call_args.push(Value::String(from_units(&subject[start..end]).into()));
+            call_args.push(Value::String(JsStr::from_utf16(&subject[start..end])));
             for cap in found.captures.iter().skip(1) {
                 call_args.push(match cap {
-                    Some((s, e)) => Value::String(from_units(&subject[*s..*e]).into()),
+                    Some((s, e)) => Value::String(JsStr::from_utf16(&subject[*s..*e])),
                     None => Value::Undefined,
                 });
             }
@@ -966,7 +1055,7 @@ impl ScriptRuntime {
                 call_args.push(self.groups_object(data, &subject, &found.captures));
             }
             let result = self.call_function(replacement.clone(), Value::Undefined, call_args)?;
-            let replaced = units(&self.coerce_string(result)?);
+            let replaced = self.coerce_js_str(result)?.to_utf16();
             if start >= next_source_pos {
                 output.extend_from_slice(&subject[next_source_pos..start]);
                 output.extend(replaced);
@@ -974,7 +1063,189 @@ impl ScriptRuntime {
             }
         }
         output.extend_from_slice(&subject[next_source_pos..]);
-        Ok(Value::String(from_units(&output).into()))
+        Ok(Value::String(JsStr::from_utf16(&output)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_replace_ascii_fast(
+        &mut self,
+        this: &Value,
+        fast: &super::pattern::AsciiFast,
+        global: bool,
+        text: &JsStr,
+        replacement: &Value,
+        callable: bool,
+    ) -> Result<Option<Value>, ScriptError> {
+        let bytes = text.as_bytes();
+        let has_cap1 = fast.has_capture1();
+        if !callable {
+            let Value::String(tpl_str) = replacement else {
+                return Ok(None);
+            };
+            if !tpl_str.is_ascii_fast() {
+                return Ok(None);
+            }
+            let tpl = tpl_str.as_bytes();
+            let has_dollar = tpl.contains(&b'$');
+            if has_dollar {
+                // fast-path only templates whose $ escapes are $$, $&, or $1 (not followed by a digit)
+                let mut i = 0;
+                while i < tpl.len() {
+                    if tpl[i] == b'$' {
+                        match tpl.get(i + 1).copied() {
+                            Some(b'$' | b'&') => i += 2,
+                            Some(b'1')
+                                if has_cap1 && !tpl.get(i + 2).is_some_and(u8::is_ascii_digit) =>
+                            {
+                                i += 2;
+                            }
+                            None => i += 1,
+                            _ => return Ok(None),
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if global {
+                self.set_last_index(this, 0)?;
+            }
+            let Some((first_s, first_e)) = fast.find_next(bytes, 0) else {
+                return Ok(Some(Value::String(text.clone())));
+            };
+            let mut out = Vec::with_capacity(bytes.len() + tpl.len());
+            let push_tpl = |out: &mut Vec<u8>, matched: &[u8]| {
+                if !has_dollar {
+                    out.extend_from_slice(tpl);
+                    return;
+                }
+                let mut i = 0;
+                while i < tpl.len() {
+                    if tpl[i] == b'$' {
+                        match tpl.get(i + 1).copied() {
+                            Some(b'$') => {
+                                out.push(b'$');
+                                i += 2;
+                            }
+                            Some(b'&' | b'1') => {
+                                out.extend_from_slice(matched);
+                                i += 2;
+                            }
+                            _ => {
+                                out.push(b'$');
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        out.push(tpl[i]);
+                        i += 1;
+                    }
+                }
+            };
+            out.extend_from_slice(&bytes[..first_s]);
+            push_tpl(&mut out, &bytes[first_s..first_e]);
+            let mut next_pos = first_e;
+            if global {
+                let mut count = 1usize;
+                while let Some((s, e)) = fast.find_next(bytes, next_pos) {
+                    count += 1;
+                    if count > MAX_RUNTIME_ARRAY_LENGTH {
+                        return Err(
+                            self.range_error("replace results exceed the deterministic limit")
+                        );
+                    }
+                    out.extend_from_slice(&bytes[next_pos..s]);
+                    push_tpl(&mut out, &bytes[s..e]);
+                    next_pos = e;
+                }
+            }
+            out.extend_from_slice(&bytes[next_pos..]);
+            // safety: text and template are both ASCII
+            let s = unsafe { std::str::from_utf8_unchecked(&out) };
+            return Ok(Some(Value::String(JsStr::new_ascii(s))));
+        }
+        if global {
+            self.set_last_index(this, 0)?;
+        }
+        let Some((first_s, first_e)) = fast.find_next(bytes, 0) else {
+            return Ok(Some(Value::String(text.clone())));
+        };
+        let mut spans = vec![(first_s, first_e)];
+        if global {
+            let mut pos = first_e;
+            while let Some((s, e)) = fast.find_next(bytes, pos) {
+                spans.push((s, e));
+                if spans.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    return Err(self.range_error("replace results exceed the deterministic limit"));
+                }
+                pos = e;
+            }
+        }
+        let mut out_ascii: Option<Vec<u8>> = Some(Vec::with_capacity(bytes.len()));
+        let mut out_utf16: Vec<u16> = Vec::new();
+        let mut next_pos = 0usize;
+        for (start, end) in spans {
+            // safety: text is ASCII
+            let matched =
+                JsStr::new_ascii(unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) });
+            let mut call_args = Vec::with_capacity(if has_cap1 { 4 } else { 3 });
+            call_args.push(Value::String(matched.clone()));
+            if has_cap1 {
+                call_args.push(Value::String(matched));
+            }
+            call_args.push(Value::Number(start as f64));
+            call_args.push(Value::String(text.clone()));
+            let result = self.call_function(replacement.clone(), Value::Undefined, call_args)?;
+            let rep = self.coerce_js_str(result)?;
+            if let Some(buf) = out_ascii.as_mut() {
+                if rep.is_ascii_fast() {
+                    buf.extend_from_slice(&bytes[next_pos..start]);
+                    buf.extend_from_slice(rep.as_bytes());
+                } else {
+                    out_utf16.reserve(buf.len() + (start - next_pos) + rep.len());
+                    out_utf16.extend(buf.iter().map(|&b| u16::from(b)));
+                    out_utf16.extend(bytes[next_pos..start].iter().map(|&b| u16::from(b)));
+                    out_utf16.extend(rep.to_utf16());
+                    out_ascii = None;
+                }
+            } else {
+                out_utf16.extend(bytes[next_pos..start].iter().map(|&b| u16::from(b)));
+                out_utf16.extend(rep.to_utf16());
+            }
+            next_pos = end;
+        }
+        if let Some(mut buf) = out_ascii {
+            buf.extend_from_slice(&bytes[next_pos..]);
+            let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+            Ok(Some(Value::String(JsStr::new_ascii(s))))
+        } else {
+            out_utf16.extend(bytes[next_pos..].iter().map(|&b| u16::from(b)));
+            Ok(Some(Value::String(JsStr::from_utf16(&out_utf16))))
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn call_regexp_replace_slice(
+        &mut self,
+        this: &Value,
+        subject: &Value,
+        replacement: &Value,
+    ) -> Result<Value, ScriptError> {
+        let text = self.coerce_js_str(subject.clone())?;
+        let callable = is_callable(replacement);
+        let replacement = if callable {
+            replacement.clone()
+        } else {
+            Value::String(self.coerce_js_str(replacement.clone())?)
+        };
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if let Some(data) = self.plain_regexp_data(heap, this)
+            && self.regexp_flags_and_exec_intact(heap)
+        {
+            return self.call_regexp_replace_fast(this, &data, text, &replacement, callable);
+        }
+        self.call_regexp_replace(this.clone(), &[Value::String(text), replacement])
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -987,13 +1258,13 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&this) {
             return Err(self.type_error("RegExp.prototype[Symbol.replace] called on non-object"));
         }
-        let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+        let text = self.coerce_js_str(argument(arguments, 0))?;
         let replacement = argument(arguments, 1);
         let callable = is_callable(&replacement);
         let replacement = if callable {
             replacement
         } else {
-            Value::String(self.coerce_string(replacement)?.into())
+            Value::String(self.coerce_js_str(replacement)?)
         };
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
         if let Some(data) = self.plain_regexp_data(heap, &this)
@@ -1001,7 +1272,7 @@ impl ScriptRuntime {
         {
             return self.call_regexp_replace_fast(&this, &data, text, &replacement, callable);
         }
-        let subject = units(&text);
+        let subject = text.to_utf16();
         let flags_val = self.get_property(&this, "flags")?;
         let flags_str = self.coerce_string(flags_val)?;
         let global = flags_str.contains('g');
@@ -1020,7 +1291,7 @@ impl ScriptRuntime {
                 break;
             }
             let m0 = self.get_property(&result, "0")?;
-            let m0_str = self.coerce_string(m0)?;
+            let m0_str = self.coerce_js_str(m0)?;
             if m0_str.is_empty() {
                 let this_index = self.last_index(&this)?;
                 let next = advance(&subject, this_index, full_unicode);
@@ -1041,8 +1312,7 @@ impl ScriptRuntime {
                 ((len_num.min(9_007_199_254_740_991.0) as usize) - 1).min(MAX_RUNTIME_ARRAY_LENGTH)
             };
             let m0 = self.get_property(&result, "0")?;
-            let matched_str = self.coerce_string(m0)?;
-            let matched = units(&matched_str);
+            let matched = self.coerce_js_str(m0)?.to_utf16();
             let pos_val = self.get_property(&result, "index")?;
             let pos_num = self.coerce_number(pos_val)?;
             let position = if pos_num.is_nan() || pos_num <= 0.0 {
@@ -1056,7 +1326,7 @@ impl ScriptRuntime {
                 if matches!(cap, Value::Undefined) {
                     captures.push(None);
                 } else {
-                    captures.push(Some(units(&self.coerce_string(cap)?)));
+                    captures.push(Some(self.coerce_js_str(cap)?.to_utf16()));
                 }
             }
             let groups = self.get_property(&result, "groups")?;
@@ -1075,7 +1345,7 @@ impl ScriptRuntime {
             }
         }
         output.extend_from_slice(&subject[next_source_pos.min(subject.len())..]);
-        Ok(Value::String(from_units(&output).into()))
+        Ok(Value::String(JsStr::from_utf16(&output)))
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1088,10 +1358,7 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&this) {
             return Err(self.type_error("RegExp.prototype[Symbol.split] called on non-object"));
         }
-        let text: JsStr = match argument(arguments, 0) {
-            Value::String(text) => text,
-            other => self.coerce_string(other)?.into(),
-        };
+        let text = self.coerce_js_str(argument(arguments, 0))?;
         // fast path when receiver is a plain intrinsic regexp with untouched species, exec, and flags
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
         if let Some(data) = self.plain_regexp_data(heap, &this)
@@ -1124,7 +1391,7 @@ impl ScriptRuntime {
         if limit == 0 {
             return Ok(Self::new_array(Vec::new()));
         }
-        let subject = units(&text);
+        let subject = text.to_utf16();
         if subject.is_empty() {
             let z = self.regexp_exec(&splitter, &text)?;
             return Ok(if matches!(z, Value::Null) {
@@ -1148,7 +1415,7 @@ impl ScriptRuntime {
                 q = advance(&subject, q, unicode);
                 continue;
             }
-            parts.push(Value::String(from_units(&subject[p..q]).into()));
+            parts.push(Value::String(JsStr::from_utf16(&subject[p..q])));
             if parts.len() == limit {
                 return Ok(Self::new_array(parts));
             }
@@ -1169,7 +1436,7 @@ impl ScriptRuntime {
             }
             q = p;
         }
-        parts.push(Value::String(from_units(&subject[p..]).into()));
+        parts.push(Value::String(JsStr::from_utf16(&subject[p..])));
         Ok(Self::new_array(parts))
     }
 
@@ -1185,7 +1452,7 @@ impl ScriptRuntime {
         }
         // fast ASCII byte scan for single-unit/class and greedy `+` split patterns
         if let Some((split_kind, repeat)) = data.regex.ascii_split()
-            && text.is_ascii()
+            && text.is_ascii_fast()
         {
             if text.is_empty() {
                 return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(vec![
@@ -1201,7 +1468,7 @@ impl ScriptRuntime {
             return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(parts))));
         }
         let mut parts = Vec::new();
-        let subject = units(text);
+        let subject = text.to_utf16();
         let unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
         if subject.is_empty() {
             let found = data
@@ -1223,16 +1490,16 @@ impl ScriptRuntime {
                     false => data.regex.unit_match(unit) == Some(true),
                 };
                 if found {
-                    parts.push(Value::String(
-                        from_units(&subject[previous..position]).into(),
-                    ));
+                    parts.push(Value::String(JsStr::from_utf16(
+                        &subject[previous..position],
+                    )));
                     if parts.len() == limit {
                         return Ok(Self::new_array(parts));
                     }
                     previous = position + 1;
                 }
             }
-            parts.push(Value::String(from_units(&subject[previous..]).into()));
+            parts.push(Value::String(JsStr::from_utf16(&subject[previous..])));
             return Ok(Self::new_array(parts));
         }
         let mut previous = 0;
@@ -1253,15 +1520,15 @@ impl ScriptRuntime {
                 position = advance(&subject, position, unicode);
                 continue;
             }
-            parts.push(Value::String(
-                from_units(&subject[previous..position]).into(),
-            ));
+            parts.push(Value::String(JsStr::from_utf16(
+                &subject[previous..position],
+            )));
             if parts.len() == limit {
                 return Ok(Self::new_array(parts));
             }
             for capture in &found.captures[1..] {
                 parts.push(match capture {
-                    Some((start, end)) => Value::String(from_units(&subject[*start..*end]).into()),
+                    Some((start, end)) => Value::String(JsStr::from_utf16(&subject[*start..*end])),
                     None => Value::Undefined,
                 });
                 if parts.len() == limit {
@@ -1271,7 +1538,7 @@ impl ScriptRuntime {
             previous = end;
             position = end;
         }
-        parts.push(Value::String(from_units(&subject[previous..]).into()));
+        parts.push(Value::String(JsStr::from_utf16(&subject[previous..])));
         Ok(Self::new_array(parts))
     }
 

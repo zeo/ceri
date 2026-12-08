@@ -134,6 +134,14 @@ pub(super) struct Closure {
     meta: std::cell::Cell<*mut ClosureMeta>,
 }
 
+impl std::fmt::Debug for Closure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Closure")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Closure {
     fn drop(&mut self) {
         let ptr = *self.meta.get_mut();
@@ -151,6 +159,36 @@ impl Closure {
             scope,
             meta: std::cell::Cell::new(std::ptr::null_mut()),
         }
+    }
+
+    #[inline]
+    pub(super) fn from_parts(
+        code: Rc<Code>,
+        scope: Option<ScopeRef>,
+        home: Option<ObjectHandle>,
+        lexical_this: Option<Value>,
+    ) -> Rc<Self> {
+        if scope.is_none()
+            && home.is_none()
+            && lexical_this.is_none()
+            && !matches!(
+                code.kind,
+                FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
+            )
+        {
+            return code
+                .shared_closure
+                .get_or_init(|| Rc::new(Self::new(code.clone(), None)))
+                .clone();
+        }
+        let closure = Rc::new(Self::new(code, scope));
+        if let Some(home) = home {
+            closure.set_home_object(home);
+        }
+        if let Some(this) = lexical_this {
+            closure.set_lexical_this(this);
+        }
+        closure
     }
 
     fn with_meta_mut<R>(&self, body: impl FnOnce(&mut ClosureMeta) -> R) -> R {
@@ -330,13 +368,17 @@ pub(super) struct AsyncFunctionData {
 
 #[derive(Clone)]
 pub(super) struct Handler {
-    catch: u32,
-    finally: u32,
-    stack: usize,
-    scopes: u16,
-    chains: usize,
-    iters: usize,
+    pub(super) catch: u32,
+    pub(super) finally: u32,
+    pub(super) stack: usize,
+    pub(super) scopes: u16,
+    pub(super) chains: usize,
+    pub(super) iters: usize,
 }
+
+#[repr(C)]
+#[derive(Clone)]
+pub(super) struct VmIter(pub(super) ArrayHandle, pub(super) u32);
 
 #[derive(Clone)]
 pub(super) enum Pending {
@@ -853,6 +895,15 @@ impl ScriptRuntime {
 
     // the function object around a closure, with length, name and a prototype where one applies
     pub(super) fn function_object(&self, closure: Rc<Closure>) -> Value {
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        self.function_object_in(heap, closure)
+    }
+
+    pub(super) fn function_object_in(
+        &self,
+        heap: &super::heap::Heap,
+        closure: Rc<Closure>,
+    ) -> Value {
         let code = closure.code.clone();
         let prototype = if code.is_async && !code.is_generator {
             self.intrinsics.async_function_prototype.clone()
@@ -874,7 +925,7 @@ impl ScriptRuntime {
         let own_prototype = code.is_generator || (constructible && !code.is_async);
         // the closures of one arrow or method share their length and name until one changes
         if !own_prototype && let Some(template) = code.function_template.get() {
-            let handle = new_object(JsObject::from_template(
+            let handle = heap.alloc_object_fast(JsObject::from_template(
                 template,
                 Some(prototype),
                 ObjectClass::Function(closure),
@@ -882,11 +933,72 @@ impl ScriptRuntime {
             self.tag_object_realm(&handle);
             return Value::Object(handle);
         }
+        if !code.is_generator && constructible && !code.is_async {
+            let template = code.function_template.get_or_init(|| {
+                let mut seed =
+                    JsObject::with_prototype(Some(prototype.clone()), ObjectClass::Ordinary);
+                seed.reserve(3);
+                seed.define_key(
+                    "length",
+                    Property {
+                        slot: Slot::Data(Value::Number(f64::from(code.length))),
+                        enumerable: false,
+                        writable: false,
+                        configurable: true,
+                    },
+                );
+                seed.define_key(
+                    "name",
+                    Property {
+                        slot: Slot::Data(Value::String(code.name.clone())),
+                        enumerable: false,
+                        writable: false,
+                        configurable: true,
+                    },
+                );
+                seed.define_key(
+                    "prototype",
+                    Property {
+                        slot: Slot::Data(Value::Undefined),
+                        enumerable: false,
+                        writable: !matches!(
+                            code.kind,
+                            FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
+                        ),
+                        configurable: false,
+                    },
+                );
+                seed.template().expect("function template")
+            });
+            let handle = heap.alloc_object_fast(JsObject::from_template_with_slot(
+                heap,
+                template,
+                Some(prototype),
+                ObjectClass::Function(closure),
+                2,
+                Value::Undefined,
+            ));
+            self.tag_object_realm(&handle);
+            let proto = heap.alloc_object_fast(JsObject::from_template_with_slot(
+                heap,
+                &self.intrinsics.ctor_proto_template,
+                Some(self.intrinsics.object_prototype.clone()),
+                ObjectClass::Ordinary,
+                0,
+                Value::Object(handle.clone()),
+            ));
+            if let Some(obj) = unsafe { heap.object_mut(&handle) } {
+                obj.properties.as_mut_slice()[2] = Slot::Data(Value::Object(proto));
+            } else {
+                handle.borrow_mut().properties.as_mut_slice()[2] = Slot::Data(Value::Object(proto));
+            }
+            return Value::Object(handle);
+        }
         let mut object = JsObject::with_prototype(Some(prototype), ObjectClass::Function(closure));
         // length, name, and a prototype for what can be constructed or is a generator
         object.reserve(2 + usize::from(own_prototype));
-        object.define(
-            "length".to_string(),
+        object.define_key(
+            "length",
             Property {
                 slot: Slot::Data(Value::Number(f64::from(code.length))),
                 enumerable: false,
@@ -894,10 +1006,10 @@ impl ScriptRuntime {
                 configurable: true,
             },
         );
-        object.define(
-            "name".to_string(),
+        object.define_key(
+            "name",
             Property {
-                slot: Slot::Data(Value::String(code.name.to_string().into())),
+                slot: Slot::Data(Value::String(code.name.clone())),
                 enumerable: false,
                 writable: false,
                 configurable: true,
@@ -906,7 +1018,7 @@ impl ScriptRuntime {
         if !own_prototype && let Some(template) = object.template() {
             let _ = code.function_template.set(template);
         }
-        let handle = new_object(object);
+        let handle = heap.alloc_object_fast(object);
         self.tag_object_realm(&handle);
         if code.is_generator {
             let proto = if code.is_async {
@@ -914,37 +1026,16 @@ impl ScriptRuntime {
             } else {
                 &self.intrinsics.generator_prototype
             };
-            let instance_proto = new_object(JsObject::with_prototype(
+            let instance_proto = heap.alloc_object_fast(JsObject::with_prototype(
                 Some(proto.clone()),
                 ObjectClass::Ordinary,
             ));
-            handle.borrow_mut().define(
-                "prototype".to_string(),
+            handle.borrow_mut().define_key(
+                "prototype",
                 Property {
                     slot: Slot::Data(Value::Object(instance_proto)),
                     enumerable: false,
                     writable: true,
-                    configurable: false,
-                },
-            );
-        } else if constructible && !code.is_async {
-            let proto = new_object(JsObject::with_prototype(
-                Some(self.intrinsics.object_prototype.clone()),
-                ObjectClass::Ordinary,
-            ));
-            proto.borrow_mut().define(
-                "constructor".to_string(),
-                Property::hidden(Value::Object(handle.clone())),
-            );
-            handle.borrow_mut().define(
-                "prototype".to_string(),
-                Property {
-                    slot: Slot::Data(Value::Object(proto)),
-                    enumerable: false,
-                    writable: !matches!(
-                        code.kind,
-                        FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
-                    ),
                     configurable: false,
                 },
             );
@@ -1093,6 +1184,20 @@ impl ScriptRuntime {
                     );
                     old.fast_drop();
                 }
+            }
+            if let Some(rest_slot) = code.rest_slot {
+                let start = code.param_slots.len();
+                let rest = if args.len() > start {
+                    args[start..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let rest_arr = heap.alloc_array_fast(ArrayData::from(rest));
+                let old = std::mem::replace(
+                    unsafe { slots.get_unchecked_mut(rest_slot as usize) },
+                    Value::Array(rest_arr),
+                );
+                old.fast_drop();
             }
             let scope = heap.alloc_scope_fast(Scope {
                 slots,
@@ -1280,14 +1385,18 @@ impl ScriptRuntime {
         if let Value::Object(object) = &callee {
             enum CallKind {
                 Function(Rc<Closure>),
-                Bound(Box<super::object::BoundFunction>),
+                Bound(Value, Value, Vec<Value>),
                 Native(Rc<Native>),
                 Proxy(Rc<super::reflect::ProxyData>),
                 NotCallable,
             }
             let kind = match &object.borrow().class {
                 ObjectClass::Function(closure) => CallKind::Function(closure.clone()),
-                ObjectClass::Bound(bound) => CallKind::Bound(bound.clone()),
+                ObjectClass::Bound(bound) => CallKind::Bound(
+                    bound.target.clone(),
+                    bound.this.clone(),
+                    bound.arguments.clone(),
+                ),
                 ObjectClass::Native(native) => CallKind::Native(native.clone()),
                 ObjectClass::Proxy(proxy) => CallKind::Proxy(proxy.clone()),
                 _ => CallKind::NotCallable,
@@ -1371,13 +1480,7 @@ impl ScriptRuntime {
                     );
                     return Ok(Prepared::Frame(frame));
                 }
-                CallKind::Bound(bound) => {
-                    let super::object::BoundFunction {
-                        target,
-                        this,
-                        arguments: bound,
-                    } = *bound;
-                    let mut all = bound;
+                CallKind::Bound(target, this, mut all) => {
                     all.extend(arguments);
                     return self.prepare_call(target, this, all, None);
                 }
@@ -1765,34 +1868,13 @@ impl ScriptRuntime {
         setter: Option<Value>,
         enumerable: bool,
     ) -> Result<(), ScriptError> {
-        let mut obj = object.borrow_mut();
-        let (mut get, mut set) = if let Some(existing) = obj.property(key) {
-            if !existing.configurable {
-                drop(obj);
-                return Err(self.type_error(format!("Cannot redefine property: {key}")));
-            }
-            match existing.slot {
-                Slot::Accessor(accessors) => (accessors.get.clone(), accessors.set.clone()),
-                Slot::Data(_) => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        if getter.is_some() {
-            get = getter;
+        let ok = object
+            .borrow_mut()
+            .merge_accessor_fast(key, getter, setter, enumerable)
+            .is_ok();
+        if !ok {
+            return Err(self.type_error(format!("Cannot redefine property: {key}")));
         }
-        if setter.is_some() {
-            set = setter;
-        }
-        obj.define_key(
-            key,
-            Property {
-                slot: Slot::accessor(get, set),
-                enumerable,
-                writable: false,
-                configurable: true,
-            },
-        );
         Ok(())
     }
 
@@ -1866,6 +1948,19 @@ impl ScriptRuntime {
                         None => Value::Undefined,
                     };
                 }
+            }
+            if let Some(rest_slot) = code.rest_slot {
+                let start = code.param_slots.len();
+                let rest = if args.len() > start {
+                    if moves {
+                        args.split_off(start)
+                    } else {
+                        args[start..].to_vec()
+                    }
+                } else {
+                    Vec::new()
+                };
+                scope.slots[rest_slot as usize] = Self::new_array(rest);
             }
         } else {
             {
@@ -2517,7 +2612,7 @@ impl ScriptRuntime {
 
     // a direct eval runs in a frame of its own over the caller's scopes, with the
     // caller's this, new.target, function and home object
-    fn direct_eval(&mut self, source: &str) -> Result<Option<RunResult>, ScriptError> {
+    fn direct_eval(&mut self, source: &JsStr) -> Result<Option<RunResult>, ScriptError> {
         let fallback_this = self.global_this_value();
         let frame = self.frames.last_mut().expect("a frame is running");
         frame.mark_scopes_escaped();
@@ -2788,6 +2883,20 @@ impl ScriptRuntime {
                         std::mem::replace(unsafe { slots.get_unchecked_mut(*slot as usize) }, arg);
                     old.fast_drop();
                 }
+            }
+            if let Some(rest_slot) = code.rest_slot {
+                let start = code.param_slots.len();
+                let rest = if count > start {
+                    self.vm_stack.split_off(arg_start + start)
+                } else {
+                    Vec::new()
+                };
+                let rest_arr = heap.alloc_array_fast(ArrayData::from(rest));
+                let old = std::mem::replace(
+                    unsafe { slots.get_unchecked_mut(rest_slot as usize) },
+                    Value::Array(rest_arr),
+                );
+                old.fast_drop();
             }
             truncate_stack(&mut self.vm_stack, arg_start);
             reserve_headroom(&mut self.vm_stack, code.max_pushes as usize);
@@ -3561,7 +3670,7 @@ impl ScriptRuntime {
                 }
                 Some(value.clone())
             }
-            (Value::Object(obj), Value::String(key)) => {
+            (Value::Object(obj), Value::String(key) | Value::Symbol(key)) => {
                 let data = unsafe { heap.object_ref(obj)? };
                 data.own_data_or_missing(heap, key)
             }
@@ -3571,8 +3680,8 @@ impl ScriptRuntime {
                 if (idx as f64) != num || idx >= text.len() {
                     return None;
                 }
-                if idx == 0 && text.as_bytes()[0] < 0x80 || text.is_ascii() {
-                    Some(Value::String(JsStr::new(&text[idx..idx + 1])))
+                if (idx == 0 && text.as_bytes()[0] < 0x80) || text.is_ascii_fast() {
+                    Some(Value::String(JsStr::new_ascii(&text[idx..idx + 1])))
                 } else {
                     None
                 }
@@ -3583,6 +3692,7 @@ impl ScriptRuntime {
 
     #[inline(always)]
     fn try_fast_set_index(
+        &self,
         heap: &super::heap::Heap,
         object: &Value,
         key: &Value,
@@ -3612,19 +3722,23 @@ impl ScriptRuntime {
                     return Ok(());
                 }
                 if protos_clean && idx == len && len < MAX_RUNTIME_ARRAY_LENGTH {
-                    if len < 2 && data.values.capacity() <= len {
-                        data.values.reserve_exact(1);
-                    }
                     data.values.push(value);
                     return Ok(());
                 }
                 Err(value)
             }
-            (Value::Object(obj), Value::String(key)) => {
+            (Value::Object(obj), Value::String(key) | Value::Symbol(key)) => {
                 let Some(data) = (unsafe { heap.object_mut(obj) }) else {
                     return Err(value);
                 };
-                data.set_own_plain_data_or_add(obj, heap, key, value)
+                data.set_own_plain_data_or_add(
+                    obj,
+                    heap,
+                    &self.intrinsics.object_prototype,
+                    self.intrinsics.object_proto_shape,
+                    key,
+                    value,
+                )
             }
             _ => Err(value),
         }
@@ -5430,7 +5544,7 @@ impl ScriptRuntime {
                 let len = self.vm_stack.len();
                 let hit = len >= 3 && {
                     let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                    Self::try_fast_set_index(
+                    self.try_fast_set_index(
                         unsafe { &*heap_ptr },
                         unsafe { self.vm_stack.get_unchecked(len - 3) },
                         unsafe { self.vm_stack.get_unchecked(len - 2) },
@@ -5458,7 +5572,7 @@ impl ScriptRuntime {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = pop_fast(&mut self.vm_stack);
                 let object = pop_fast(&mut self.vm_stack);
-                match Self::try_fast_set_index(
+                match self.try_fast_set_index(
                     unsafe { &*heap_ptr },
                     &object,
                     &key,
@@ -5508,7 +5622,7 @@ impl ScriptRuntime {
                     unreachable!("arguments arrive as an array");
                 };
                 let iter_slot = self.vm_iters.len() as u32;
-                self.vm_iters.push((array, 0));
+                self.vm_iters.push(VmIter(array, 0));
                 *slot = Value::ArrayIter(iter_slot);
             }
             Op::GetIterator(callsite) => {
@@ -5528,7 +5642,7 @@ impl ScriptRuntime {
                 if let Some(array) = fast {
                     let len = self.vm_stack.len();
                     let iter_slot = self.vm_iters.len() as u32;
-                    self.vm_iters.push((array, 0));
+                    self.vm_iters.push(VmIter(array, 0));
                     unsafe {
                         *self.vm_stack.get_unchecked_mut(len - 1) = Value::ArrayIter(iter_slot);
                     }
@@ -5544,7 +5658,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(Value::Undefined)
@@ -5577,7 +5691,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(None)
@@ -5980,19 +6094,13 @@ impl ScriptRuntime {
             frame.mark_scopes_escaped();
             frame.scope.clone()
         };
-        let home = if child.kind == FunctionKind::Arrow {
+        let home = if child.kind == FunctionKind::Arrow && child.uses_home {
             frame.closure.as_ref().and_then(|closure| closure.home())
         } else {
             None
         };
         let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
-        let closure = Rc::new(Closure::new(child, scope));
-        if let Some(home) = home {
-            closure.set_home_object(home);
-        }
-        if let Some(this) = lexical_this {
-            closure.set_lexical_this(this);
-        }
+        let closure = Closure::from_parts(child, scope, home, lexical_this);
         let function = self.function_object(closure);
         self.vm_stack.push(function);
     }
@@ -6252,7 +6360,8 @@ impl ScriptRuntime {
         let fast = if len > 0
             && let Value::ArrayIter(iter_slot) = unsafe { self.vm_stack.get_unchecked(len - 1) }
         {
-            let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+            let VmIter(array, index) =
+                unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
             if *index == u32::MAX {
                 Some(Vec::new())
             } else if let Some(data) = unsafe { heap.array_ref(array) } {
@@ -6405,17 +6514,13 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline(always)]
-    pub(super) fn jit_ic_get_value_only(
+    pub(super) fn jit_ic_get_hit(
         &self,
         heap: &super::heap::Heap,
         receiver: &Value,
         cache: &super::object::PropIc,
-    ) -> Option<Value> {
-        match self.ic_get_value(heap, receiver, cache) {
-            Some(super::object::IcGetHit::Value(v)) => Some(v),
-            Some(super::object::IcGetHit::Missing) => Some(Value::Undefined),
-            _ => None,
-        }
+    ) -> Option<super::object::IcGetHit> {
+        self.ic_get_value(heap, receiver, cache)
     }
 
     #[cfg(all(
@@ -6437,12 +6542,57 @@ impl ScriptRuntime {
     ))]
     #[inline(always)]
     pub(super) fn jit_try_fast_set_index(
+        &self,
         heap: &super::heap::Heap,
         object: &Value,
         key: &Value,
         value: Value,
     ) -> Result<(), Value> {
-        Self::try_fast_set_index(heap, object, key, value, false)
+        match (object, key) {
+            (Value::Array(array), Value::Number(number)) => {
+                let num = *number;
+                let idx = num as usize;
+                if (idx as f64) != num || idx >= u32::MAX as usize {
+                    return Err(value);
+                }
+                let Some(data) = (unsafe { heap.array_mut(array) }) else {
+                    return Err(value);
+                };
+                if data.extra.is_some() {
+                    return Err(value);
+                }
+                let len = data.values.len();
+                if idx < len {
+                    if matches!(data.values[idx], Value::Uninitialized)
+                        && !self.array_protos_clean(heap)
+                    {
+                        return Err(value);
+                    }
+                    let old = std::mem::replace(&mut data.values[idx], value);
+                    old.fast_drop();
+                    return Ok(());
+                }
+                if idx == len && len < MAX_RUNTIME_ARRAY_LENGTH && self.array_protos_clean(heap) {
+                    data.values.push(value);
+                    return Ok(());
+                }
+                Err(value)
+            }
+            (Value::Object(obj), Value::String(key) | Value::Symbol(key)) => {
+                let Some(data) = (unsafe { heap.object_mut(obj) }) else {
+                    return Err(value);
+                };
+                data.set_own_plain_data_or_add(
+                    obj,
+                    heap,
+                    &self.intrinsics.object_prototype,
+                    self.intrinsics.object_proto_shape,
+                    key,
+                    value,
+                )
+            }
+            _ => Err(value),
+        }
     }
 
     #[cfg(all(
@@ -6478,15 +6628,15 @@ impl ScriptRuntime {
             })
             .clone();
         let count = shape.len();
-        let mut slots = Vec::with_capacity(count);
-        for i in 0..count {
-            slots.push(Slot::Data(unsafe { std::ptr::read(src.add(i)) }));
-        }
-        let object = heap.alloc_object_fast(JsObject::from_shape(
-            shape,
-            slots,
-            Some(self.intrinsics.object_prototype.clone()),
-        ));
+        let object = heap.alloc_object_fast(unsafe {
+            JsObject::from_shape_raw_values(
+                heap,
+                shape,
+                src,
+                count,
+                Some(self.intrinsics.object_prototype.clone()),
+            )
+        });
         Value::Object(object)
     }
 
@@ -6503,12 +6653,29 @@ impl ScriptRuntime {
         let Value::String(text) = &*slot else {
             return false;
         };
-        let intact = unsafe { heap.object_ref(&self.intrinsics.string_prototype) }
-            .is_some_and(|o| o.string_split_intact(heap))
-            && unsafe { heap.object_ref(&self.intrinsics.regexp_prototype) }
-                .is_some_and(|o| o.regexp_split_intact(heap))
-            && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
-                .is_some_and(|o| o.array_pop_intact(heap));
+        let intr = &self.intrinsics;
+        let intact = unsafe { heap.object_ref(&intr.string_prototype) }.is_some_and(|o| {
+            o.string_split_intact_fast(
+                heap,
+                intr.string_proto_shape,
+                intr.string_split_slot,
+                intr.string_split_fn,
+            )
+        }) && unsafe { heap.object_ref(&intr.regexp_prototype) }.is_some_and(|o| {
+            o.regexp_split_intact_fast(
+                heap,
+                intr.regexp_proto_shape,
+                intr.regexp_split_slot,
+                intr.regexp_split_fn,
+            )
+        }) && unsafe { heap.object_ref(&intr.array_prototype) }.is_some_and(|o| {
+            o.array_pop_intact_fast(
+                heap,
+                intr.array_proto_shape,
+                intr.array_pop_slot,
+                intr.array_pop_fn,
+            )
+        });
         if !intact {
             return false;
         }
@@ -6527,17 +6694,51 @@ impl ScriptRuntime {
         };
         // UTF-8 continuation bytes are >= 0x80 so ASCII delimiter bytes never split a character
         let bytes = text.as_bytes();
+        let mut i = bytes.len();
         let last_cut = match kind {
-            super::pattern::AsciiSplit::One(b0) => bytes.iter().rposition(|&b| b == b0),
+            super::pattern::AsciiSplit::One(b0) => {
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    if unsafe { *bytes.get_unchecked(i) } == b0 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
+            }
             super::pattern::AsciiSplit::Two(b0, b1) => {
-                bytes.iter().rposition(|&b| b == b0 || b == b1)
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    let b = unsafe { *bytes.get_unchecked(i) };
+                    if b == b0 || b == b1 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
             }
             super::pattern::AsciiSplit::Mask(mask) => {
-                bytes.iter().rposition(|&b| b < 128 && (mask >> b) & 1 == 1)
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    let b = unsafe { *bytes.get_unchecked(i) };
+                    if b < 128 && ((mask >> b) & 1) == 1 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
             }
         };
         if let Some(pos) = last_cut {
-            let tail = JsStr::new(&text[pos + 1..]);
+            let slice = &text[pos + 1..];
+            let tail = if text.is_ascii_fast() {
+                JsStr::new_ascii(slice)
+            } else {
+                JsStr::new(slice)
+            };
             let old = std::mem::replace(slot, Value::String(tail));
             old.fast_drop();
         }
@@ -6557,19 +6758,14 @@ impl ScriptRuntime {
         home: Option<ObjectHandle>,
         lexical_this: Option<Value>,
     ) -> Value {
-        let fast_template = (!child.is_generator
+        if !child.is_generator
             && !child.is_async
-            && matches!(child.kind, FunctionKind::Arrow | FunctionKind::Method))
-        .then(|| child.function_template.get())
-        .flatten();
-        let closure = Rc::new(Closure::new(child.clone(), scope));
-        if let Some(home) = home {
-            closure.set_home_object(home);
-        }
-        if let Some(this) = lexical_this {
-            closure.set_lexical_this(this);
-        }
-        if let Some(template) = fast_template {
+            && matches!(child.kind, FunctionKind::Arrow | FunctionKind::Method)
+            && child.function_template.get().is_some()
+        {
+            let code = Rc::clone(&child);
+            let closure = Closure::from_parts(child, scope, home, lexical_this);
+            let template = code.function_template.get().expect("checked");
             let handle = heap.alloc_object_fast(JsObject::from_template(
                 template,
                 Some(self.intrinsics.function_prototype.clone()),
@@ -6578,7 +6774,8 @@ impl ScriptRuntime {
             self.tag_object_realm(&handle);
             return Value::Object(handle);
         }
-        self.function_object(closure)
+        let closure = Closure::from_parts(child, scope, home, lexical_this);
+        self.function_object_in(heap, closure)
     }
 
     #[cfg(all(
@@ -6600,7 +6797,7 @@ impl ScriptRuntime {
             frame.mark_scopes_escaped();
             frame.scope.clone()
         };
-        let home = if child.kind == FunctionKind::Arrow {
+        let home = if child.kind == FunctionKind::Arrow && child.uses_home {
             frame.closure.as_ref().and_then(|closure| closure.home())
         } else {
             None
@@ -6614,17 +6811,26 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
-    pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<Value> {
+    pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<(Value, bool)> {
         if self.active_realm != 0 {
             return None;
         }
         let global = self.global.borrow();
         if global.lexicals.is_empty() || !global.lexicals.contains(key) {
             if let Some(value) = global.values.get(key) {
-                (!matches!(value, Value::Uninitialized)).then(|| value.resolve())
+                if matches!(value, Value::Uninitialized) {
+                    None
+                } else {
+                    let cacheable = !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
+                    Some((value.resolve(), cacheable))
+                }
             } else if let Some(prop) = global.accessors.get(key) {
                 match &prop.slot {
-                    Slot::Data(value) => Some(value.resolve()),
+                    Slot::Data(value) => {
+                        let cacheable =
+                            !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
+                        Some((value.resolve(), cacheable))
+                    }
                     Slot::Accessor(_) => None,
                 }
             } else {
@@ -6649,75 +6855,12 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
-    pub(super) fn jit_push_handler(&mut self, top: usize, sp_len: usize, catch: u32, finally: u32) {
-        let frame = unsafe { self.frames.get_unchecked(top) };
-        let stack_offset = sp_len - frame.stack_base;
-        let chains = self.vm_chains.len() - frame.chain_base as usize;
-        let iters = self.vm_iters.len() - frame.iter_base as usize;
-        self.vm_handlers.push(Handler {
-            catch,
-            finally,
-            stack: stack_offset,
-            scopes: frame.scopes,
-            chains,
-            iters,
-        });
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_pop_handler(&mut self, top: usize) {
-        let base = unsafe { self.frames.get_unchecked(top) }.handler_base as usize;
-        if self.vm_handlers.len() > base {
-            self.vm_handlers.pop();
-        }
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_completion_normal(&mut self) {
-        self.vm_pending.push(Pending::Normal);
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_chain_start(&mut self, top: usize, sp_len: usize) {
-        let offset = sp_len - unsafe { self.frames.get_unchecked(top) }.stack_base;
-        self.vm_chains.push(offset);
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_chain_end(&mut self, top: usize) {
-        let base = unsafe { self.frames.get_unchecked(top) }.chain_base as usize;
-        if self.vm_chains.len() > base {
-            self.vm_chains.pop();
-        }
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
     pub(super) fn jit_args_iter(&mut self, slot: &mut Value) {
         let Value::Array(array) = slot.clone() else {
             unreachable!("arguments arrive as an array");
         };
         let iter_slot = self.vm_iters.len() as u32;
-        self.vm_iters.push((array, 0));
+        self.vm_iters.push(VmIter(array, 0));
         *slot = Value::ArrayIter(iter_slot);
     }
 
@@ -6739,65 +6882,9 @@ impl ScriptRuntime {
         }
         let array = array.clone();
         let iter_slot = self.vm_iters.len() as u32;
-        self.vm_iters.push((array, 0));
+        self.vm_iters.push(VmIter(array, 0));
         *slot = Value::ArrayIter(iter_slot);
         true
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_iter_value_fast(
-        &mut self,
-        heap: &super::heap::Heap,
-        slot: &Value,
-    ) -> Option<Value> {
-        let Value::ArrayIter(iter_slot) = slot else {
-            return None;
-        };
-        let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-        if *index == u32::MAX {
-            return Some(Value::Undefined);
-        }
-        let data = unsafe { heap.array_ref(array)? };
-        let idx = *index as usize;
-        if let Some(val) = data.values.get(idx) {
-            *index = (idx + 1) as u32;
-            Some(val.clone().filled())
-        } else {
-            *index = u32::MAX;
-            Some(Value::Undefined)
-        }
-    }
-
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    #[inline]
-    pub(super) fn jit_iter_step_fast(
-        &mut self,
-        heap: &super::heap::Heap,
-        slot: &Value,
-    ) -> Option<Option<Value>> {
-        let Value::ArrayIter(iter_slot) = slot else {
-            return None;
-        };
-        let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-        if *index == u32::MAX {
-            return Some(None);
-        }
-        let data = unsafe { heap.array_ref(array)? };
-        let idx = *index as usize;
-        if let Some(val) = data.values.get(idx) {
-            *index = (idx + 1) as u32;
-            Some(Some(val.clone().filled()))
-        } else {
-            *index = u32::MAX;
-            Some(None)
-        }
     }
 
     #[cfg(all(
@@ -6825,7 +6912,7 @@ impl ScriptRuntime {
         let Value::ArrayIter(iter_slot) = slot else {
             return None;
         };
-        let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+        let VmIter(array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
         let rest = if *index == u32::MAX {
             Vec::new()
         } else {
@@ -7869,19 +7956,13 @@ impl ScriptRuntime {
                     frame.mark_scopes_escaped();
                     frame.scope.clone()
                 };
-                let home = if child.kind == FunctionKind::Arrow {
+                let home = if child.kind == FunctionKind::Arrow && child.uses_home {
                     frame.closure.as_ref().and_then(|closure| closure.home())
                 } else {
                     None
                 };
                 let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
-                let closure = Rc::new(Closure::new(child, scope));
-                if let Some(home) = home {
-                    closure.set_home_object(home);
-                }
-                if let Some(this) = lexical_this {
-                    closure.set_lexical_this(this);
-                }
+                let closure = Closure::from_parts(child, scope, home, lexical_this);
                 let function = self.function_object(closure);
                 self.vm_stack.push(function);
             }
@@ -7966,7 +8047,7 @@ impl ScriptRuntime {
                 let len = self.vm_stack.len();
                 let hit = len >= 3 && {
                     let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                    Self::try_fast_set_index(
+                    self.try_fast_set_index(
                         heap,
                         unsafe { self.vm_stack.get_unchecked(len - 3) },
                         unsafe { self.vm_stack.get_unchecked(len - 2) },
@@ -7998,7 +8079,7 @@ impl ScriptRuntime {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = pop_fast(&mut self.vm_stack);
                 let object = pop_fast(&mut self.vm_stack);
-                match Self::try_fast_set_index(
+                match self.try_fast_set_index(
                     heap,
                     &object,
                     &key,
@@ -8046,7 +8127,7 @@ impl ScriptRuntime {
                     unreachable!("arguments arrive as an array");
                 };
                 let iter_slot = self.vm_iters.len() as u32;
-                self.vm_iters.push((array, 0));
+                self.vm_iters.push(VmIter(array, 0));
                 *slot = Value::ArrayIter(iter_slot);
                 Ok(None)
             }
@@ -8066,7 +8147,7 @@ impl ScriptRuntime {
                 if let Some(array) = fast {
                     let len = self.vm_stack.len();
                     let iter_slot = self.vm_iters.len() as u32;
-                    self.vm_iters.push((array, 0));
+                    self.vm_iters.push(VmIter(array, 0));
                     unsafe {
                         *self.vm_stack.get_unchecked_mut(len - 1) = Value::ArrayIter(iter_slot);
                     }
@@ -8089,7 +8170,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(Value::Undefined)
@@ -8124,7 +8205,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(None)
@@ -8173,7 +8254,7 @@ impl ScriptRuntime {
                     && let Value::ArrayIter(iter_slot) =
                         unsafe { self.vm_stack.get_unchecked(len - 1) }
                 {
-                    let (array, index) =
+                    let VmIter(array, index) =
                         unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
                     if *index == u32::MAX {
                         Some(Vec::new())
@@ -8391,12 +8472,20 @@ impl ScriptRuntime {
             match &object {
                 Value::Object(handle) => {
                     if let Ok(object) = handle.try_borrow() {
-                        object.record_get_ic(&key, cache);
+                        if object.can_record_get_ic() {
+                            object.record_get_ic(&key, cache);
+                        } else {
+                            cache.note_uncacheable();
+                        }
                     }
                 }
                 Value::Element(handle) => {
                     if let Ok(object) = handle.object.try_borrow() {
-                        object.record_get_ic(&key, cache);
+                        if object.can_record_get_ic() {
+                            object.record_get_ic(&key, cache);
+                        } else {
+                            cache.note_uncacheable();
+                        }
                     }
                 }
                 Value::Array(array) => {
@@ -9283,7 +9372,7 @@ impl ScriptRuntime {
                     .map(|extra| extra.arguments.clone())
                     .unwrap_or_default();
                 let code = self.frames[top].code.clone();
-                let is_mapped = !code.strict && code.simple_params;
+                let is_mapped = !code.strict && code.simple_params && code.rest_slot.is_none();
                 let callee = is_mapped.then(|| self.frames[top].function_value(&self.vm_stack));
                 let scope = Self::scope_at(&self.frames[top], 0);
                 let mapped = if is_mapped && !code.param_slots.is_empty() && !arguments.is_empty() {
@@ -9414,20 +9503,31 @@ impl ScriptRuntime {
                 name,
             } => {
                 let function = self.pop();
-                let key = if computed {
-                    self.pop().property_key()
+                let owned_str;
+                let static_name;
+                let key: &str = if computed {
+                    owned_str = self.pop().property_key();
+                    &owned_str
                 } else {
-                    self.frames[top].code.names[name as usize].to_string()
+                    static_name = self.frames[top].code.names[name as usize].clone();
+                    &static_name
                 };
                 let Some(Value::Object(object)) = self.vm_stack.last().cloned() else {
                     return Err(runtime_error("accessor target is not an object"));
                 };
                 Self::set_home(&function, &object);
-                Self::set_function_name(&function, &key, Some(if getter { "get" } else { "set" }));
+                if computed || super::object::is_symbol_key(key) || key.starts_with(PRIVATE_PREFIX)
+                {
+                    Self::set_function_name(
+                        &function,
+                        key,
+                        Some(if getter { "get" } else { "set" }),
+                    );
+                }
                 if getter {
-                    self.merge_accessor(&object, &key, Some(function), None, true)?;
+                    self.merge_accessor(&object, key, Some(function), None, true)?;
                 } else {
-                    self.merge_accessor(&object, &key, None, Some(function), true)?;
+                    self.merge_accessor(&object, key, None, Some(function), true)?;
                 }
             }
             Op::ObjectSpread => {
@@ -9730,6 +9830,7 @@ impl ScriptRuntime {
                 // arrows and nested methods keep the home object of where they were made
                 if let Some(closure) = Self::closure_of(&function) {
                     if code.kind == FunctionKind::Arrow
+                        && code.uses_home
                         && let Some(home) = home
                     {
                         closure.set_home_object(home);
@@ -9781,17 +9882,24 @@ impl ScriptRuntime {
             }
             Op::DefineLiteralMethod { computed, name } => {
                 let function = self.pop();
-                let key = if computed {
-                    self.pop().property_key()
+                let owned_key;
+                let key: &str = if computed {
+                    owned_key = self.pop().property_key();
+                    &owned_key
                 } else {
-                    self.frames[top].code.names[name as usize].to_string()
+                    &self.frames[top].code.names[name as usize]
                 };
                 let Some(Value::Object(object)) = self.vm_stack.last().cloned() else {
                     return Err(runtime_error("method target is not an object"));
                 };
                 Self::set_home(&function, &object);
-                Self::set_function_name(&function, &key, None);
-                object.borrow_mut().define(key, Property::data(function));
+                if computed || super::object::is_symbol_key(key) || key.starts_with(PRIVATE_PREFIX)
+                {
+                    Self::set_function_name(&function, key, None);
+                }
+                object
+                    .borrow_mut()
+                    .define_key(key, Property::data(function));
             }
             Op::AddField {
                 is_static,
@@ -9994,17 +10102,33 @@ impl ScriptRuntime {
                     return Ok(());
                 }
                 let parts = self.pop_arguments(count as usize);
-                let mut text = String::new();
+                let mut resolved: Vec<JsStr> = Vec::with_capacity(parts.len());
+                let mut any_surrogate = false;
                 for part in parts {
-                    match part {
-                        Value::String(part) => text.push_str(&part),
+                    let s = match part {
+                        Value::String(part) => part,
                         Value::Symbol(_) => {
                             return Err(self.type_error("cannot convert a symbol to a string"));
                         }
-                        other => text.push_str(&self.coerce_string(other)?),
-                    }
+                        other => JsStr::from(self.coerce_string(other)?),
+                    };
+                    any_surrogate |= s.has_surrogates();
+                    resolved.push(s);
                 }
-                self.vm_stack.push(Value::String(text.into()));
+                let out = if any_surrogate {
+                    let mut units = Vec::new();
+                    for s in resolved {
+                        units.extend(s.to_utf16());
+                    }
+                    JsStr::from_utf16(&units)
+                } else {
+                    let mut text = String::new();
+                    for s in resolved {
+                        text.push_str(&s);
+                    }
+                    text.into()
+                };
+                self.vm_stack.push(Value::String(out));
             }
             Op::JumpIfFalse(target) => {
                 let value = self.pop();
@@ -10119,7 +10243,7 @@ impl ScriptRuntime {
                     unreachable!("arguments arrive as an array")
                 };
                 let iter_slot = self.vm_iters.len() as u32;
-                self.vm_iters.push((array, 0));
+                self.vm_iters.push(VmIter(array, 0));
                 self.vm_stack.push(Value::ArrayIter(iter_slot));
             }
             Op::GetAsyncIterator => {
@@ -10129,7 +10253,7 @@ impl ScriptRuntime {
             }
             Op::IterValue => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
-                    let (array, index) = &mut self.vm_iters[iter_slot as usize];
+                    let VmIter(array, index) = &mut self.vm_iters[iter_slot as usize];
                     let value = if *index == u32::MAX {
                         Value::Undefined
                     } else {
@@ -10154,7 +10278,7 @@ impl ScriptRuntime {
             }
             Op::IterRest => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
-                    let (array, index) = &mut self.vm_iters[iter_slot as usize];
+                    let VmIter(array, index) = &mut self.vm_iters[iter_slot as usize];
                     let rest = if *index == u32::MAX {
                         Vec::new()
                     } else {
@@ -10194,7 +10318,7 @@ impl ScriptRuntime {
             }
             Op::IterStep(target) => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
-                    let (array, index) = &mut self.vm_iters[iter_slot as usize];
+                    let VmIter(array, index) = &mut self.vm_iters[iter_slot as usize];
                     let next = if *index == u32::MAX {
                         None
                     } else {
@@ -10349,7 +10473,7 @@ impl ScriptRuntime {
                 let sent = self.pop();
                 if let Some(Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
                     let iter_slot = *iter_slot;
-                    let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                    let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                     let state = if index == u32::MAX {
                         VmIterator::Done
                     } else {
@@ -10399,7 +10523,7 @@ impl ScriptRuntime {
                 let sent = self.pop();
                 if let Some(Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
                     let iter_slot = *iter_slot;
-                    let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                    let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                     let state = if index == u32::MAX {
                         VmIterator::Done
                     } else {
@@ -10464,7 +10588,7 @@ impl ScriptRuntime {
                 truncate_stack(&mut self.vm_stack, frame.return_base);
                 for value in &mut saved {
                     if let Value::ArrayIter(iter_slot) = *value {
-                        let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                        let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                         let state = if index == u32::MAX {
                             VmIterator::Done
                         } else {
@@ -10704,7 +10828,9 @@ impl ScriptRuntime {
     }
 
     fn set_home(function: &Value, home: &ObjectHandle) {
-        if let Some(closure) = Self::closure_of(function) {
+        if let Some(closure) = Self::closure_of(function)
+            && closure.code.uses_home
+        {
             closure.set_home_object(home.clone());
         }
     }
@@ -10866,7 +10992,9 @@ impl ScriptRuntime {
                 configurable: false,
             },
         );
-        if let Some(closure) = Self::closure_of(&constructor) {
+        if let Some(closure) = Self::closure_of(&constructor)
+            && closure.code.uses_home
+        {
             closure.set_home_object(prototype.clone());
         }
         Ok((constructor, Value::Object(prototype)))
@@ -11346,7 +11474,7 @@ impl ScriptRuntime {
         // materialize inline array iterators before suspending so vm_iters stays LIFO
         for value in &mut saved {
             if let Value::ArrayIter(iter_slot) = *value {
-                let (array, index) = self.vm_iters[iter_slot as usize].clone();
+                let VmIter(array, index) = self.vm_iters[iter_slot as usize].clone();
                 let state = if index == u32::MAX {
                     VmIterator::Done
                 } else {

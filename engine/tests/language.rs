@@ -5875,3 +5875,1908 @@ fn image_bitmap_rejects_oversized_resize_and_extreme_crop_without_panicking() {
         "RangeError|RangeError|RangeError|RangeError|RangeError|255,0,0,255|255,255,255,255|2x2|0,0,0,0"
     );
 }
+
+#[test]
+fn web_audio_convolver_and_waveshaper_nodes_end_to_end() {
+    use ceri_engine::{AudioDevice, AudioOutput, AudioRender};
+
+    #[derive(Default)]
+    struct Pulled(RefCell<Vec<AudioRender>>);
+    struct Opened(u32);
+    impl AudioOutput for Opened {
+        fn sample_rate(&self) -> u32 {
+            self.0
+        }
+    }
+    impl AudioDevice for Pulled {
+        fn open(
+            &self,
+            sample_rate: Option<u32>,
+            render: AudioRender,
+        ) -> Result<Box<dyn AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(Opened(sample_rate.unwrap_or(48_000))))
+        }
+    }
+
+    let device = Rc::new(Pulled::default());
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(device.clone()));
+    runtime
+        .execute(
+            r#"
+            // 1. ConvolverNode: 2-sample delay impulse with normalize=false
+            const ctx1 = new AudioContext({ sampleRate: 48000 });
+            const ir = ctx1.createBuffer(1, 4, 48000);
+            ir.getChannelData(0).set([0, 0, 1, 0]);
+            const conv = new ConvolverNode(ctx1, { buffer: ir, disableNormalization: true });
+            const src1 = ctx1.createBufferSource();
+            const in1 = ctx1.createBuffer(1, 16, 48000);
+            in1.getChannelData(0).set([0.5, 0.25, 0, 0]);
+            src1.buffer = in1;
+            src1.connect(conv).connect(ctx1.destination);
+            src1.start(0);
+
+            let badRateErr = "";
+            try { conv.buffer = ctx1.createBuffer(1, 4, 44100); } catch (e) { badRateErr = e.name; }
+            let badChErr = "";
+            try { conv.buffer = ctx1.createBuffer(3, 4, 48000); } catch (e) { badChErr = e.name; }
+
+            // 2. WaveShaperNode: sign-inverting + 0.5x clamp curve
+            const ctx2 = new AudioContext({ sampleRate: 48000 });
+            const curve = new Float32Array([0.5, 0.0, -0.5]);
+            const ws = new WaveShaperNode(ctx2, { curve, oversample: "none" });
+            const src2 = ctx2.createBufferSource();
+            const in2 = ctx2.createBuffer(1, 16, 48000);
+            in2.getChannelData(0).fill(1.0);
+            src2.buffer = in2;
+            src2.connect(ws).connect(ctx2.destination);
+            src2.start(0);
+
+            let badCurveErr = "";
+            try { ws.curve = new Float32Array([1.0]); } catch (e) { badCurveErr = e.name; }
+            let badOverErr = "";
+            try { ws.oversample = "8x"; } catch (e) { badOverErr = e.name; }
+            const ws2 = ctx2.createWaveShaper();
+            ws2.oversample = "2x";
+            const ws4 = ctx2.createWaveShaper();
+            ws4.oversample = "4x";
+            const conv2 = ctx1.createConvolver();
+
+            console.log([
+              conv.normalize,
+              conv.buffer === ir,
+              conv2.normalize,
+              conv2.buffer === null,
+              badRateErr,
+              badChErr,
+              ws.oversample,
+              ws.curve.length,
+              ws2.oversample,
+              ws4.oversample,
+              badCurveErr,
+              badOverErr,
+            ].join("|"));
+            "#,
+        )
+        .expect("convolver and waveshaper script runs");
+
+    let renders = device.0.borrow().clone();
+    assert_eq!(renders.len(), 2);
+
+    let mut out1 = vec![0.0f32; 16 * 2];
+    renders[0].render(&mut out1, 2);
+    // delayed by 2 frames: frames 0,1 near 0; frame 2 = 0.5; frame 3 = 0.25
+    assert!(
+        out1[0].abs() < 1e-4 && out1[2].abs() < 1e-4,
+        "frames 0..2: {:?}",
+        &out1[..8]
+    );
+    assert!(
+        (out1[4] - 0.5).abs() < 1e-3,
+        "frame 2 expected 0.5, got {}",
+        out1[4]
+    );
+    assert!(
+        (out1[6] - 0.25).abs() < 1e-3,
+        "frame 3 expected 0.25, got {}",
+        out1[6]
+    );
+
+    let mut out2 = vec![0.0f32; 16 * 2];
+    renders[1].render(&mut out2, 2);
+    // input 1.0 maps to curve[2] = -0.5
+    assert!(
+        (out2[0] - -0.5).abs() < 1e-4,
+        "expected -0.5, got {}",
+        out2[0]
+    );
+    assert!(
+        (out2[1] - -0.5).abs() < 1e-4,
+        "expected -0.5, got {}",
+        out2[1]
+    );
+
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "false|true|true|true|NotSupportedError|NotSupportedError|none|3|2x|4x|InvalidStateError|TypeError"
+    );
+}
+
+#[test]
+fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
+    let document =
+        Document::parse(r#"<canvas id="c" width="8" height="8"></canvas>"#).expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r##"
+            const supported = [
+              MediaRecorder.isTypeSupported(""),
+              MediaRecorder.isTypeSupported("video/webm"),
+              MediaRecorder.isTypeSupported("video/webm; codecs=vp9,opus"),
+              MediaRecorder.isTypeSupported("video/mp4; codecs=avc1.42E01E"),
+              MediaRecorder.isTypeSupported("audio/wav"),
+              MediaRecorder.isTypeSupported("video/bogus"),
+              MediaRecorder.isTypeSupported("audio/webm; codecs=vp9"),
+              MediaRecorder.isTypeSupported("audio/wav; codecs=opus"),
+            ].join(",");
+
+            const canvas = document.getElementById("c");
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#ff4400";
+            ctx.fillRect(0, 0, 8, 8);
+            const vstream = canvas.captureStream(30);
+            const vtracks = vstream.getVideoTracks();
+
+            let badMimeErr = "";
+            try { new MediaRecorder(vstream, { mimeType: "video/unknown" }); } catch (e) { badMimeErr = e.name; }
+
+            // 1. WebM with timeslice, pause, resume, requestData, and stop
+            const rec = new MediaRecorder(vstream, { mimeType: "video/webm; codecs=vp9" });
+            const events = [];
+            const webmChunks = [];
+            rec.onstart = () => events.push("start:" + rec.state);
+            rec.onpause = () => events.push("pause:" + rec.state);
+            rec.onresume = () => events.push("resume:" + rec.state);
+            rec.ondataavailable = (e) => {
+              events.push("data:" + (e instanceof BlobEvent) + ":" + (e.data instanceof Blob) + ":" + (e.data.size > 0));
+              webmChunks.push(e.data);
+            };
+            rec.onstop = () => events.push("stop:" + rec.state);
+
+            let prePauseErr = "";
+            try { rec.pause(); } catch (e) { prePauseErr = e.name; }
+
+            rec.start(40);
+            globalThis.__rec = rec;
+            globalThis.__webmChunks = webmChunks;
+            globalThis.__events = events;
+            globalThis.__meta = [supported, vstream.active, vtracks.length, vtracks[0].kind, badMimeErr, prePauseErr].join("|");
+
+            // 2. MP4 H.264 recorder
+            const mp4Rec = new MediaRecorder(vstream, { mimeType: "video/mp4; codecs=avc1.42E01E" });
+            globalThis.__mp4Chunks = [];
+            mp4Rec.ondataavailable = (e) => globalThis.__mp4Chunks.push(e.data);
+            mp4Rec.start();
+            mp4Rec.stop();
+
+            // 3. WAV recorder from AudioContext.createMediaStreamDestination()
+            const actx = new AudioContext({ sampleRate: 48000 });
+            const buf = actx.createBuffer(1, 2048, 48000);
+            buf.getChannelData(0).fill(0.5);
+            const src = actx.createBufferSource();
+            src.buffer = buf;
+            const dest = actx.createMediaStreamDestination();
+            src.connect(dest);
+            src.start(0);
+            const wavRec = new MediaRecorder(dest.stream, { mimeType: "audio/wav" });
+            globalThis.__wavChunks = [];
+            wavRec.ondataavailable = (e) => globalThis.__wavChunks.push(e.data);
+            wavRec.start();
+            wavRec.stop();
+            actx.close();
+            "##,
+        )
+        .expect("media recorder setup runs");
+
+    // advance 50ms -> triggers timeslice chunk #1
+    runtime.advance_time(50).expect("timeslice tick");
+    runtime
+        .execute(
+            r#"
+            globalThis.__rec.pause();
+            globalThis.__rec.resume();
+            globalThis.__rec.requestData();
+            "#,
+        )
+        .expect("pause/resume/requestData");
+    runtime.advance_time(25).expect("post-resume tick");
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              globalThis.__rec.stop();
+              const webmBuf = new Uint8Array(await globalThis.__webmChunks[0].arrayBuffer());
+              const mp4Buf = new Uint8Array(await globalThis.__mp4Chunks[0].arrayBuffer());
+              const wavBuf = new Uint8Array(await globalThis.__wavChunks[0].arrayBuffer());
+              const toHex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join("");
+              const webmMagic = webmBuf[0] === 0x1A && webmBuf[1] === 0x45 && webmBuf[2] === 0xDF && webmBuf[3] === 0xA3;
+              const mp4Magic = String.fromCharCode(mp4Buf[4], mp4Buf[5], mp4Buf[6], mp4Buf[7]) === "ftyp";
+              const wavMagic = String.fromCharCode(wavBuf[0], wavBuf[1], wavBuf[2], wavBuf[3]) === "RIFF"
+                && String.fromCharCode(wavBuf[8], wavBuf[9], wavBuf[10], wavBuf[11]) === "WAVE";
+              console.log(globalThis.__meta);
+              console.log(globalThis.__events.join(","));
+              console.log([
+                globalThis.__webmChunks.length >= 3,
+                webmMagic,
+                mp4Magic,
+                wavMagic,
+                globalThis.__webmChunks[0].type,
+                globalThis.__wavChunks[0].type,
+              ].join("|"));
+              console.log("HEX:" + toHex(webmBuf) + "|" + toHex(mp4Buf) + "|" + toHex(wavBuf));
+            })();
+            "#,
+        )
+        .expect("verify recorded blobs");
+    runtime.advance_time(10).expect("blob promises settle");
+    assert_eq!(
+        &runtime.logs()[..3],
+        &[
+            "true,true,true,true,true,false,false,false|true|1|video|NotSupportedError|InvalidStateError",
+            "start:recording,data:true:true:true,pause:paused,resume:recording,data:true:true:true,data:true:true:true,stop:inactive",
+            "true|true|true|true|video/webm; codecs=vp9|audio/wav",
+        ]
+    );
+    let hex_line = runtime.logs()[3]
+        .strip_prefix("HEX:")
+        .expect("hex line present");
+    let parts: Vec<&str> = hex_line.split('|').collect();
+    assert_eq!(parts.len(), 3);
+    let decode_hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex byte"))
+            .collect()
+    };
+    let webm_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[0]))
+        .expect("webm blob must demux cleanly");
+    assert!(
+        !webm_demux.video_chunks.is_empty(),
+        "webm should contain recorded video chunks"
+    );
+    let mp4_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[1]))
+        .expect("mp4 blob must demux cleanly");
+    assert!(
+        !mp4_demux.video_chunks.is_empty(),
+        "mp4 should contain recorded video chunks"
+    );
+    let wav_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[2]))
+        .expect("wav blob must demux cleanly");
+    let pcm = wav_demux.pcm_audio.expect("wav should contain pcm audio");
+    assert!(
+        pcm.samples.iter().any(|&s| (s - 0.5).abs() < 0.02),
+        "wav pcm should contain AudioContext rendered 0.5 amplitude"
+    );
+}
+
+#[test]
+fn subtle_crypto_aes_gcm_hkdf_and_pbkdf2_nist_rfc_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+              // nist sp 800-38d test case 2 (aes-128-gcm)
+              const k2 = await crypto.subtle.importKey("raw", fromHex("00".repeat(16)), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct2 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: fromHex("00".repeat(12)) }, k2, fromHex("00".repeat(16)));
+              const pt2 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromHex("00".repeat(12)) }, k2, ct2);
+
+              // nist sp 800-38d test case 4 (aes-128-gcm + aad)
+              const aad = fromHex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+              const ptLong = fromHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+              const iv96 = fromHex("cafebabefacedbaddecaf888");
+              const k4 = await crypto.subtle.importKey("raw", fromHex("feffe9928665731c6d6a8f9467308308"), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct4 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k4, ptLong);
+              const pt4 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k4, ct4);
+
+              // tampered tag and tampered AAD must both fail authentication
+              const badCt = new Uint8Array(ct4).slice();
+              badCt[badCt.length - 1] ^= 0x01;
+              let tamperTagErr = "";
+              try { await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k4, badCt); } catch (e) { tamperTagErr = e.name; }
+              let tamperAadErr = "";
+              try { await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, additionalData: new Uint8Array([1]) }, k4, ct4); } catch (e) { tamperAadErr = e.name; }
+
+              // nist sp 800-38d test case 10 (aes-192-gcm + aad)
+              const k10 = await crypto.subtle.importKey("raw", fromHex("feffe9928665731c6d6a8f9467308308feffe9928665731c"), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct10 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k10, ptLong);
+
+              // nist sp 800-38d test case 16 (aes-256-gcm + aad) and test case 18 (non-96-bit 60b iv)
+              const k16 = await crypto.subtle.importKey("raw", fromHex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"), "AES-GCM", true, ["encrypt", "decrypt"]);
+              const ct16 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, additionalData: aad }, k16, ptLong);
+              const iv60 = fromHex("9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b");
+              const ct18 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv60, additionalData: aad }, k16, ptLong);
+              const pt18 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv60, additionalData: aad }, k16, ct18);
+
+              // generateKey + exportKey raw/jwk + importKey jwk + 96-bit tagLength roundtrip
+              const genKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+              const jwk = await crypto.subtle.exportKey("jwk", genKey);
+              const reimported = await crypto.subtle.importKey("jwk", jwk, "AES-GCM", false, ["encrypt", "decrypt"]);
+              const rawLen = (await crypto.subtle.exportKey("raw", genKey)).byteLength;
+              const msg = new TextEncoder().encode("hello-ceri-gcm");
+              const ct96 = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96, tagLength: 96 }, genKey, msg);
+              const pt96 = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96, tagLength: 96 }, reimported, ct96);
+              const gcmRt = new TextDecoder().decode(pt96) === "hello-ceri-gcm" && ct96.byteLength === msg.length + 12 && jwk.alg === "A256GCM" && rawLen === 32;
+
+              // rfc 5869 hkdf test cases 1 and 3
+              const ikm = fromHex("0b".repeat(22));
+              const hkdfKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits", "deriveKey"]);
+              const okm1 = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: fromHex("000102030405060708090a0b0c"), info: fromHex("f0f1f2f3f4f5f6f7f8f9") }, hkdfKey, 42 * 8);
+              const okm3 = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdfKey, 42 * 8);
+              let hkdfExtErr = "";
+              try { await crypto.subtle.importKey("raw", ikm, "HKDF", true, ["deriveBits"]); } catch (e) { hkdfExtErr = e.name; }
+              const hkdfAes = await crypto.subtle.deriveKey(
+                { name: "HKDF", hash: "SHA-256", salt: fromHex("000102030405060708090a0b0c"), info: fromHex("f0f1f2f3f4f5f6f7f8f9") },
+                hkdfKey,
+                { name: "AES-GCM", length: 256 },
+                true,
+                ["encrypt", "decrypt"],
+              );
+              const hkdfAesRaw = toHex(await crypto.subtle.exportKey("raw", hkdfAes));
+
+              // rfc 6070 pbkdf2-hmac-sha1 and rfc 7914 pbkdf2-hmac-sha256
+              const pw = new TextEncoder().encode("password");
+              const salt = new TextEncoder().encode("salt");
+              const pbKey = await crypto.subtle.importKey("raw", pw, "PBKDF2", false, ["deriveBits", "deriveKey"]);
+              const pbSha1_1 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt, iterations: 1 }, pbKey, 160));
+              const pbSha1_4096 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt, iterations: 4096 }, pbKey, 160));
+              const pbSha256_1 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 1 }, pbKey, 256));
+              const pbSha256_4096 = toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 4096 }, pbKey, 256));
+              let pbZeroIterErr = "";
+              try { await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 0 }, pbKey, 128); } catch (e) { pbZeroIterErr = e.name; }
+              const pbAes = await crypto.subtle.deriveKey(
+                { name: "PBKDF2", hash: "SHA-256", salt, iterations: 2 },
+                pbKey,
+                { name: "AES-GCM", length: 128 },
+                false,
+                ["encrypt", "decrypt"],
+              );
+              const pbCt = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv96 }, pbAes, msg);
+              const pbRt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv96 }, pbAes, pbCt)) === "hello-ceri-gcm";
+
+              console.log([
+                toHex(ct2) === "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+                toHex(pt2) === "00".repeat(16),
+                toHex(ct4) === "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47",
+                toHex(pt4) === toHex(ptLong),
+                tamperTagErr,
+                tamperAadErr,
+                toHex(ct10) === "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda27102519498e80f1478f37ba55bd6d27618c",
+                toHex(ct16) === "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b",
+                toHex(ct18) === "5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3fa44a8266ee1c8eb0c8b5d4cf5ae9f19a",
+                toHex(pt18) === toHex(ptLong),
+                gcmRt,
+              ].join("|"));
+              console.log([
+                toHex(okm1) === "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+                toHex(okm3) === "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+                hkdfAesRaw === "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf",
+                hkdfExtErr,
+                pbSha1_1 === "0c60c80f961f0e71f3a9b524af6012062fe037a6",
+                pbSha1_4096 === "4b007901b765489abead49d926f721d065a429c1",
+                pbSha256_1 === "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+                pbSha256_4096 === "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+                pbZeroIterErr,
+                pbRt,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle crypto vector test runs");
+    runtime.advance_time(10).expect("crypto promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|true|true|true|OperationError|OperationError|true|true|true|true|true",
+            "true|true|true|SyntaxError|true|true|true|true|OperationError|true",
+        ]
+    );
+}
+
+#[test]
+fn view_transition_document_lifecycle_snapshots_and_skip() {
+    let html = r#"<!doctype html><style>
+      #hero { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; background: #f00; view-transition-name: hero; }
+      #dup { position: absolute; left: 60px; top: 10px; width: 20px; height: 20px; background: #00f; }
+      ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+    </style><div id="hero"></div><div id="dup"></div><script>
+      const log = [];
+      const hero = document.getElementById("hero");
+      const vt = document.startViewTransition(() => {
+        log.push("cb");
+        hero.style.left = "110px";
+      });
+      vt.updateCallbackDone.then(() => log.push("done"));
+      vt.ready.then(() => log.push("ready"));
+      vt.finished.then(() => {
+        log.push("finished:" + (document.activeViewTransition === null));
+        setTimeout(() => {
+          const vt2 = document.startViewTransition(() => {
+            hero.style.left = "20px";
+          });
+          vt2.ready.then(() => {
+            log.push("vt2-ready");
+            vt2.skipTransition();
+          });
+          vt2.finished.then(() => {
+            log.push("vt2-finished");
+            setTimeout(() => {
+              document.getElementById("dup").style.viewTransitionName = "hero";
+              const vt3 = document.startViewTransition(() => {});
+              vt3.ready.catch((e) => log.push("dup:" + e.name));
+              vt3.finished.then(() => console.log(log.join("|")));
+            }, 50);
+          });
+        }, 50);
+      });
+    </script>"#;
+    let mut bundle = ceri_engine::ResourceBundle::default();
+    bundle
+        .insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            html.as_bytes().to_vec(),
+        )
+        .expect("insert");
+    let mut browser = ceri_engine::Browser::new(bundle);
+    browser
+        .navigate("https://app.ceri.invalid/index.html")
+        .expect("navigate");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "updating-dom");
+    }
+    // tick 1 (16ms): callback runs and activates animating snapshot phase
+    browser.advance_time(16).expect("tick 1");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "animating");
+        assert!(doc.borrow().has_active_view_transition());
+        assert!(
+            doc.borrow()
+                .view_transition_group_names()
+                .iter()
+                .any(|n| n == "hero")
+        );
+    }
+    // mid-animation at +100ms stays animating
+    browser.advance_time(100).expect("mid tick");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "animating");
+    }
+    // past 200ms finishes animation and resolves finished promise
+    browser.advance_time(150).expect("end tick");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "finished");
+        assert!(!doc.borrow().has_active_view_transition());
+    }
+    // +60ms fires vt2 timer and skips it inside vt2.ready
+    browser.advance_time(60).expect("vt2 timer");
+    browser.advance_time(16).expect("vt2 activate and skip");
+    {
+        let doc = browser.document().expect("doc");
+        assert_eq!(doc.borrow().view_transition_phase_name(), "skipped");
+    }
+    // +60ms fires vt3 duplicate-name timer and rejects ready with invalid state error
+    browser.advance_time(60).expect("vt3 timer");
+    browser.advance_time(32).expect("vt3 settle");
+    assert_eq!(
+        browser.console_logs(),
+        &["cb|done|ready|finished:true|vt2-ready|vt2-finished|dup:InvalidStateError"]
+    );
+}
+
+#[test]
+fn audio_buffer_source_detune_and_worklet_port_roundtrip() {
+    struct CaptureDevice(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
+    struct DummyOut;
+    impl ceri_engine::AudioOutput for DummyOut {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+    impl ceri_engine::AudioDevice for CaptureDevice {
+        fn open(
+            &self,
+            _rate: Option<u32>,
+            render: ceri_engine::AudioRender,
+        ) -> Result<Box<dyn ceri_engine::AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(DummyOut))
+        }
+    }
+
+    let renders = Rc::new(RefCell::new(Vec::new()));
+    let document = Document::parse("<p></p>").expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(Rc::new(CaptureDevice(renders.clone()))));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const ctx = new AudioContext({ sampleRate: 48000 });
+              const buf = ctx.createBuffer(1, 8, 48000);
+              const ch = buf.getChannelData(0);
+              for (let i = 0; i < 8; i++) ch[i] = i / 8;
+              // detune +1200 cents doubles playback rate from 1.0 to 2.0
+              const src = new AudioBufferSourceNode(ctx, {
+                buffer: buf,
+                playbackRate: 1.0,
+                detune: 1200,
+                loop: true,
+                loopStart: 0,
+                loopEnd: 4 / 48000,
+              });
+              src.connect(ctx.destination);
+              src.start(0);
+
+              const procSrc = `
+                class EchoProc extends AudioWorkletProcessor {
+                  constructor() {
+                    super();
+                    this.port.onmessage = (e) => {
+                      this.port.postMessage({ pong: e.data.ping + 1 });
+                    };
+                  }
+                  process(inputs, outputs) { return true; }
+                }
+                registerProcessor("echo-proc", EchoProc);
+              `;
+              const modUrl = URL.createObjectURL(new Blob([procSrc], { type: "application/javascript" }));
+              await ctx.audioWorklet.addModule(modUrl);
+              const node = new AudioWorkletNode(ctx, "echo-proc");
+              const reply = await new Promise((resolve) => {
+                node.port.onmessage = (e) => resolve(e.data.pong);
+                node.port.postMessage({ ping: 41 });
+              });
+              console.log([
+                src.playbackRate.value,
+                src.detune.value,
+                src.loop,
+                Math.round(src.loopEnd * 48000),
+                reply,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("audio detune + worklet port script");
+    for _ in 0..8 {
+        runtime.advance_time(20).expect("audio pump");
+        if !runtime.logs().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let captured = renders.borrow().clone();
+    assert_eq!(captured.len(), 1);
+    let mut pcm = vec![0.0f32; 4 * 2];
+    captured[0].render(&mut pcm, 2);
+    // at 2x speed with loop [0, 4): frames 0, 2, 0, 2 -> values 0.0, 0.25, 0.0, 0.25
+    assert!((pcm[0] - 0.0).abs() < 1e-3, "frame0={}", pcm[0]);
+    assert!((pcm[2] - 0.25).abs() < 1e-3, "frame1={}", pcm[2]);
+    assert!((pcm[4] - 0.0).abs() < 1e-3, "frame2={}", pcm[4]);
+    assert!((pcm[6] - 0.25).abs() < 1e-3, "frame3={}", pcm[6]);
+    assert_eq!(runtime.logs(), &["1|1200|true|4|42"]);
+}
+
+#[test]
+fn webgpu_hdr_formats_query_set_and_indirect_validation() {
+    let document =
+        Document::parse(r#"<canvas id="c" width="4" height="4"></canvas>"#).expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const adapter = await navigator.gpu.requestAdapter({ forceFallbackAdapter: true });
+              const device = await adapter.requestDevice();
+              const other = await adapter.requestDevice();
+
+              const hasTs = adapter.features.has("timestamp-query") && device.features.has("timestamp-query");
+
+              // hdr texture formats rgba16float and rgb10a2unorm on textures and canvas context
+              const canvas = document.getElementById("c");
+              const gctx = canvas.getContext("webgpu");
+              gctx.configure({ device, format: "rgba16float", alphaMode: "opaque" });
+              const texF16 = gctx.getCurrentTexture();
+              const fmtF16 = texF16.format;
+              gctx.configure({ device, format: "rgb10a2unorm", alphaMode: "opaque" });
+              const tex10 = gctx.getCurrentTexture();
+              const fmt10 = tex10.format;
+
+              // timestamp query set write, resolve, and mapped readback
+              const tsQs = device.createQuerySet({ type: "timestamp", count: 2, label: "ts" });
+              const occQs = device.createQuerySet({ type: "occlusion", count: 2, label: "occ" });
+              const resolveBuf = device.createBuffer({
+                size: 256,
+                usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+              });
+              const readBuf = device.createBuffer({
+                size: 256,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              const enc = device.createCommandEncoder();
+              enc.writeTimestamp(tsQs, 0);
+              const rp = enc.beginRenderPass({
+                colorAttachments: [{
+                  view: tex10.createView(),
+                  loadOp: "clear",
+                  clearValue: { r: 1, g: 0.5, b: 0, a: 1 },
+                  storeOp: "store",
+                }],
+                occlusionQuerySet: occQs,
+              });
+              rp.beginOcclusionQuery(0);
+              rp.endOcclusionQuery();
+              rp.end();
+              enc.writeTimestamp(tsQs, 1);
+              enc.resolveQuerySet(tsQs, 0, 2, resolveBuf, 0);
+              enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 16);
+              device.queue.submit([enc.finish()]);
+              await readBuf.mapAsync(GPUMapMode.READ);
+              const tsWords = new BigUint64Array(readBuf.getMappedRange(0, 16));
+              const tsValid = tsWords.length === 2 && tsWords[1] >= tsWords[0];
+              readBuf.unmap();
+
+              // validation errors: non-indirect buffer, misaligned offset, cross-device queryset
+              const plainBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE });
+              const indBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+              const otherQs = other.createQuerySet({ type: "timestamp", count: 1 });
+              const vEnc = device.createCommandEncoder();
+              let crossQsErr = "";
+              try { vEnc.writeTimestamp(otherQs, 0); } catch (e) { crossQsErr = e.name; }
+              const cp = vEnc.beginComputePass();
+              let noIndErr = "";
+              try { cp.dispatchWorkgroupsIndirect(plainBuf, 0); } catch (e) { noIndErr = e.name; }
+              let alignErr = "";
+              try { cp.dispatchWorkgroupsIndirect(indBuf, 2); } catch (e) { alignErr = e.name; }
+              cp.end();
+              vEnc.finish();
+
+              tsQs.destroy();
+              occQs.destroy();
+              otherQs.destroy();
+              console.log([
+                hasTs,
+                fmtF16,
+                fmt10,
+                tsQs instanceof GPUQuerySet,
+                tsQs.type,
+                tsQs.count,
+                occQs.type,
+                tsValid,
+                crossQsErr,
+                noIndErr,
+                alignErr,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("webgpu hdr/query/indirect script");
+    runtime.advance_time(20).expect("webgpu promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|rgba16float|rgb10a2unorm|true|timestamp|2|occlusion|true|OperationError|OperationError|OperationError"
+        ]
+    );
+}
+
+#[test]
+fn subtle_crypto_aes_cbc_ctr_ecdsa_ecdh_p256_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+              const b64u = (hexStr) => btoa(String.fromCharCode(...fromHex(hexStr))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+              // aes-cbc nist sp 800-38a f.2.1 + jwk roundtrip + bad padding rejection
+              const pt = fromHex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+              const cbcKey = await crypto.subtle.importKey("raw", fromHex("2b7e151628aed2a6abf7158809cf4f3c"), "AES-CBC", true, ["encrypt", "decrypt"]);
+              const cbcIv = fromHex("000102030405060708090a0b0c0d0e0f");
+              const cbcCt = await crypto.subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey, pt);
+              const cbcJwk = await crypto.subtle.exportKey("jwk", cbcKey);
+              const cbcRe = await crypto.subtle.importKey("jwk", cbcJwk, "AES-CBC", false, ["decrypt"]);
+              const cbcPt = await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcRe, cbcCt);
+              const badCbc = new Uint8Array(cbcCt).slice();
+              badCbc[badCbc.length - 1] ^= 1;
+              let cbcPadErr = "";
+              try { await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcRe, badCbc); } catch (e) { cbcPadErr = e.name; }
+
+              // aes-ctr nist sp 800-38a f.5.5 + counter overflow rejection
+              const ctrKey = await crypto.subtle.importKey("raw", fromHex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"), "AES-CTR", true, ["encrypt", "decrypt"]);
+              const ctrIv = fromHex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+              const ctrCt = await crypto.subtle.encrypt({ name: "AES-CTR", counter: ctrIv, length: 64 }, ctrKey, pt);
+              const ctrPt = await crypto.subtle.decrypt({ name: "AES-CTR", counter: ctrIv, length: 64 }, ctrKey, ctrCt);
+              const ctrJwk = await crypto.subtle.exportKey("jwk", ctrKey);
+              let ctrWrapErr = "";
+              try { await crypto.subtle.encrypt({ name: "AES-CTR", counter: ctrIv, length: 1 }, ctrKey, new Uint8Array(48)); } catch (e) { ctrWrapErr = e.name; }
+
+              // ecdsa p-256: rfc 6979 a.2.5 exact vector + spki/pkcs8/jwk/raw roundtrip
+              const rfcPrivJwk = {
+                kty: "EC",
+                crv: "P-256",
+                x: b64u("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"),
+                y: b64u("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"),
+                d: b64u("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"),
+                ext: true,
+              };
+              const rfcPriv = await crypto.subtle.importKey("jwk", rfcPrivJwk, { name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+              const pkcs8 = await crypto.subtle.exportKey("pkcs8", rfcPriv);
+              const rfcPriv2 = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+              const sigSample = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, rfcPriv2, new TextEncoder().encode("sample"));
+              const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+              const spki = await crypto.subtle.exportKey("spki", kp.publicKey);
+              const pubFromSpki = await crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
+              const rawPub = await crypto.subtle.exportKey("raw", pubFromSpki);
+              const pubFromRaw = await crypto.subtle.importKey("raw", rawPub, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+              const msg = new TextEncoder().encode("ceri-p256-message");
+              const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, kp.privateKey, msg);
+              const okVer = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, pubFromRaw, sig, msg);
+              const badSig = new Uint8Array(sig).slice();
+              badSig[0] ^= 0xff;
+              const badVer = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, pubFromRaw, badSig, msg);
+
+              // ecdh p-256 rfc 5903 vector plus alice/bob derive bits and aes-ctr key
+              const alice = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits", "deriveKey"]);
+              const bob = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits", "deriveKey"]);
+              const bitsA = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: bob.publicKey }, alice.privateKey, 256));
+              const bitsB = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: alice.publicKey }, bob.privateKey, null));
+              const bits12 = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: bob.publicKey }, alice.privateKey, 12));
+              const aesFromDh = await crypto.subtle.deriveKey(
+                { name: "ECDH", public: bob.publicKey },
+                alice.privateKey,
+                { name: "AES-CBC", length: 256 },
+                true,
+                ["encrypt", "decrypt"],
+              );
+              const dhCt = await crypto.subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, aesFromDh, msg);
+              const dhRt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, aesFromDh, dhCt)) === "ceri-p256-message";
+
+              const rfcDiJwk = {
+                kty: "EC", crv: "P-256",
+                x: b64u("dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180"),
+                y: b64u("5271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"),
+                d: b64u("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"),
+              };
+              const rfcPubRJwk = {
+                kty: "EC", crv: "P-256",
+                x: b64u("d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63"),
+                y: b64u("56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"),
+              };
+              const rfcPrivI = await crypto.subtle.importKey("jwk", rfcDiJwk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+              const rfcPubR = await crypto.subtle.importKey("jwk", rfcPubRJwk, { name: "ECDH", namedCurve: "P-256" }, true, []);
+              const rfcShared = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: rfcPubR }, rfcPrivI, 256));
+
+              console.log([
+                toHex(cbcCt).slice(0, 128) === "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7",
+                toHex(cbcPt) === toHex(pt),
+                cbcJwk.alg === "A128CBC",
+                cbcPadErr,
+                toHex(ctrCt) === "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6",
+                toHex(ctrPt) === toHex(pt),
+                ctrJwk.alg === "A256CTR",
+                ctrWrapErr,
+              ].join("|"));
+              console.log([
+                toHex(sigSample) === "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+                okVer,
+                !badVer,
+                bitsA === bitsB && bitsA.length === 64,
+                bits12.length === 2 && (bits12[1] & 0x0f) === 0,
+                dhRt,
+                rfcShared === "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de",
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle cbc/ctr/p256 test");
+    runtime.advance_time(20).expect("crypto promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|true|true|OperationError|true|true|true|OperationError",
+            "true|true|true|true|true|true|true",
+        ]
+    );
+}
+
+#[test]
+fn dynamic_import_bytes_and_text_utf8_bom_and_lossy() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut bundle = ResourceBundle::default();
+    bundle
+        .insert(
+            "/payload.bin",
+            "application/octet-stream",
+            vec![0x00, 0x7f, 0x80, 0xff],
+        )
+        .expect("insert bin");
+    bundle
+        .insert(
+            "/bom.txt",
+            "text/plain",
+            vec![0xef, 0xbb, 0xbf, b'h', b'i', 0xff],
+        )
+        .expect("insert bom");
+    let base = AppUrl::parse(&format!("{APP_ORIGIN}/index.js")).expect("base url");
+    let mut runtime = ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, base);
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const binNs = await import("./payload.bin", { with: { type: "bytes" } });
+              const bytes = binNs.default;
+              let immutableReject = false;
+              try { bytes.buffer.transfer(); } catch (e) { immutableReject = e instanceof TypeError; }
+              const txtNs = await import("./bom.txt", { with: { type: "text" } });
+              const text = txtNs.default;
+              console.log([
+                bytes instanceof Uint8Array,
+                bytes.buffer.immutable,
+                immutableReject,
+                Array.from(bytes).join(","),
+                text.length === 3,
+                text.slice(0, 2) === "hi",
+                text.charCodeAt(2) === 0xfffd,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("dynamic bytes/text script");
+    runtime.advance_time(10).expect("promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &["true|true|true|0,127,128,255|true|true|true"]
+    );
+}
+
+#[test]
+fn subtle_crypto_ed25519_x25519_rsa_pss_oaep_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+              const b64u = (hexStr) => btoa(String.fromCharCode(...fromHex(hexStr))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+              // ed25519 rfc 8032 section 7.1 test 1 (empty) and test 3 (af82)
+              const ed1Jwk = {
+                kty: "OKP",
+                crv: "Ed25519",
+                x: b64u("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+                d: b64u("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+                ext: true,
+              };
+              const ed1Priv = await crypto.subtle.importKey("jwk", ed1Jwk, "Ed25519", true, ["sign"]);
+              const ed1Pkcs8 = await crypto.subtle.exportKey("pkcs8", ed1Priv);
+              const ed1PrivRe = await crypto.subtle.importKey("pkcs8", ed1Pkcs8, { name: "Ed25519" }, false, ["sign"]);
+              const ed1Sig = await crypto.subtle.sign("Ed25519", ed1PrivRe, new Uint8Array(0));
+              const ed1PubRaw = fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+              const ed1Pub = await crypto.subtle.importKey("raw", ed1PubRaw, "Ed25519", true, ["verify"]);
+              const ed1Spki = await crypto.subtle.exportKey("spki", ed1Pub);
+              const ed1PubRe = await crypto.subtle.importKey("spki", ed1Spki, "Ed25519", true, ["verify"]);
+              const ed1Ok = await crypto.subtle.verify("Ed25519", ed1PubRe, ed1Sig, new Uint8Array(0));
+              const ed1Bad = new Uint8Array(ed1Sig).slice();
+              ed1Bad[0] ^= 1;
+              const ed1Fail = await crypto.subtle.verify("Ed25519", ed1PubRe, ed1Bad, new Uint8Array(0));
+              const ed3Priv = await crypto.subtle.importKey("jwk", {
+                kty: "OKP",
+                crv: "Ed25519",
+                x: b64u("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+                d: b64u("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"),
+                ext: true,
+              }, "Ed25519", false, ["sign"]);
+              const ed3Sig = await crypto.subtle.sign("Ed25519", ed3Priv, fromHex("af82"));
+              const edGen = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+              const edGenJwk = await crypto.subtle.exportKey("jwk", edGen.privateKey);
+              const edGenSig = await crypto.subtle.sign("Ed25519", edGen.privateKey, new TextEncoder().encode("wave13-ed25519"));
+              const edGenVer = await crypto.subtle.verify("Ed25519", edGen.publicKey, edGenSig, new TextEncoder().encode("wave13-ed25519"));
+
+              // x25519 rfc 7748 section 6.1 alice/bob + low-order rejection + deriveKey
+              const xAlicePriv = await crypto.subtle.importKey("jwk", {
+                kty: "OKP",
+                crv: "X25519",
+                x: b64u("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"),
+                d: b64u("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+                ext: true,
+              }, "X25519", true, ["deriveBits", "deriveKey"]);
+              const xBobPub = await crypto.subtle.importKey(
+                "raw",
+                fromHex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
+                "X25519",
+                true,
+                [],
+              );
+              const xBobSpki = await crypto.subtle.exportKey("spki", xBobPub);
+              const xBobPubRe = await crypto.subtle.importKey("spki", xBobSpki, "X25519", true, []);
+              const xShared = toHex(await crypto.subtle.deriveBits({ name: "X25519", public: xBobPubRe }, xAlicePriv, 256));
+              const xZeroPub = await crypto.subtle.importKey("raw", new Uint8Array(32), "X25519", true, []);
+              let xLowOrderErr = "";
+              try {
+                await crypto.subtle.deriveBits({ name: "X25519", public: xZeroPub }, xAlicePriv, 256);
+              } catch (e) {
+                xLowOrderErr = e.name;
+              }
+              const xA = await crypto.subtle.generateKey("X25519", true, ["deriveBits", "deriveKey"]);
+              const xB = await crypto.subtle.generateKey("X25519", true, ["deriveBits", "deriveKey"]);
+              const xAesA = await crypto.subtle.deriveKey({ name: "X25519", public: xB.publicKey }, xA.privateKey, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+              const xAesB = await crypto.subtle.deriveKey({ name: "X25519", public: xA.publicKey }, xB.privateKey, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+              const iv = new Uint8Array(12);
+              const xCt = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, xAesA, new TextEncoder().encode("x25519-gcm"));
+              const xPt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, xAesB, xCt));
+
+              // rsa-oaep and rsa-pss using pkcs#1 v2.1 example 1.1 1024-bit key + 1024-bit keygen
+              const rsaJwk = {
+                kty: "RSA",
+                n: b64u("a8b3b284af8eb50b387034a860f146c4919f318763cd6c5598c8ae4811a1e0abc4c7e0b082d693a5e7fced675cf4668512772c0cbc64a742c6c630f533c8cc72f62ae833c40bf25842e984bb78bdbf97c0107d55bdb662f5c4e0fab9845cb5148ef7392dd3aaff93ae1e6b667bb3d4247616d4f5ba10d4cfd226de88d39f16fb"),
+                e: b64u("010001"),
+                d: b64u("53339cfdb79fc8466a655c7316aca85c55fd8f6dd898fdaf119517ef4f52e8fd8e258df93fee180fa0e4ab29693cd83b152a553d4ac4d1812b8b9fa5af0e7f55fe7304df41570926f3311f15c4d65a732c483116ee3d3d2d0af3549ad9bf7cbfb78ad884f84d5beb04724dc7369b31def37d0cf539e9cfcdd3de653729ead5d1"),
+                p: b64u("d32737e7267ffe1341b2d5c0d150a81b586fb3132bed2f8d5262864a9cb9f30af38be448598d413a172efb802c21acf1c11c520c2f26a471dcad212eac7ca39d"),
+                q: b64u("cc8853d1d54da630fac004f471f281c7b8982d8224a490edbeb33d3e3d5cc93c4765703d1dd791642f1f116a0dd852be2419b2af72bfe9a030e860b0288b5d77"),
+                dp: b64u("0e12bf1718e9cef5599ba1c3882fe8046a90874eefce8f2ccc20e4f2741fb0a33a3848aec9c9305fbecbd2d76819967d4671acc6431e4037968db37878e695c1"),
+                dq: b64u("95297b0f95a2fa67d00707d609dfd4fc05c89dafc2ef6d6ea55bec771ea333734d9251e79082ecda866efef13c459e1a631386b7e354c899f5f112ca85d71583"),
+                qi: b64u("4f456c502493bdc0ed2ab756a3a6ed4d67352a697d4216e93212b127a63d5411ce6fa98d5dbefd73263e3728142743818166ed7dd63687dd2a8ca1d2f4fbd8e1"),
+                ext: true,
+              };
+              const oaepPriv = await crypto.subtle.importKey("jwk", rsaJwk, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["decrypt"]);
+              const oaepPub = await crypto.subtle.importKey("jwk", { kty: "RSA", n: rsaJwk.n, e: rsaJwk.e, ext: true }, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
+              const oaepSpki = await crypto.subtle.exportKey("spki", oaepPub);
+              const oaepPkcs8 = await crypto.subtle.exportKey("pkcs8", oaepPriv);
+              const oaepPubRe = await crypto.subtle.importKey("spki", oaepSpki, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
+              const oaepPrivRe = await crypto.subtle.importKey("pkcs8", oaepPkcs8, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["decrypt"]);
+              const oaepJwkOut = await crypto.subtle.exportKey("jwk", oaepPubRe);
+              let rawExportErr = "";
+              try { await crypto.subtle.exportKey("raw", oaepPubRe); } catch (e) { rawExportErr = e.name; }
+              const lbl = new TextEncoder().encode("oaep-label");
+              const oaepCt = await crypto.subtle.encrypt({ name: "RSA-OAEP", label: lbl }, oaepPubRe, new TextEncoder().encode("secret-oaep"));
+              const oaepPt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "RSA-OAEP", label: lbl }, oaepPrivRe, oaepCt));
+              let wrongLblErr = "";
+              try {
+                await crypto.subtle.decrypt({ name: "RSA-OAEP", label: new TextEncoder().encode("wrong") }, oaepPrivRe, oaepCt);
+              } catch (e) {
+                wrongLblErr = e.name;
+              }
+
+              const pssGen = await crypto.subtle.generateKey(
+                { name: "RSA-PSS", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+                true,
+                ["sign", "verify"],
+              );
+              const pssMsg = new TextEncoder().encode("wave13-rsa-pss");
+              const pssSig = await crypto.subtle.sign({ name: "RSA-PSS", saltLength: 32 }, pssGen.privateKey, pssMsg);
+              const pssOk = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 32 }, pssGen.publicKey, pssSig, pssMsg);
+              const pssBad = new Uint8Array(pssSig).slice();
+              pssBad[0] ^= 0x80;
+              const pssFail = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 32 }, pssGen.publicKey, pssBad, pssMsg);
+              const pssJwk = await crypto.subtle.exportKey("jwk", pssGen.publicKey);
+
+              console.log([
+                toHex(ed1Sig) === "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+                ed1Ok,
+                !ed1Fail,
+                toHex(ed3Sig) === "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+                edGen.publicKey.algorithm.name === "Ed25519" && edGenJwk.kty === "OKP" && edGenJwk.crv === "Ed25519" && edGenVer,
+              ].join("|"));
+              console.log([
+                xShared === "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+                xLowOrderErr,
+                xPt === "x25519-gcm",
+                oaepPubRe.algorithm.modulusLength === 1024 && oaepPubRe.algorithm.hash.name === "SHA-256",
+                oaepJwkOut.alg === "RSA-OAEP-256" && rawExportErr === "NotSupportedError",
+                oaepPt === "secret-oaep" && wrongLblErr === "OperationError",
+                pssOk && !pssFail && pssJwk.alg === "PS256" && pssGen.publicKey.algorithm.publicExponent.length === 3,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle ed25519/x25519/rsa test");
+    runtime.advance_time(20).expect("crypto promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|true|true|true|true",
+            "true|OperationError|true|true|true|true|true",
+        ]
+    );
+}
+
+#[test]
+fn webgpu_mrt_stencil_and_3d_textures_across_adapters() {
+    for mode in ["default", "software"] {
+        let document = Document::parse("<p></p>").expect("document");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let adapter_opts = if mode == "software" {
+            r#"{ powerPreference: "software" }"#
+        } else {
+            "{}"
+        };
+        let script = format!(
+            r#"
+            (async () => {{
+              const adapter = await navigator.gpu.requestAdapter({adapter_opts});
+              const device = await adapter.requestDevice();
+
+              // 1. mrt with 4 targets, mixed formats, independent blend and writeMask
+              const mkTarget = (format) => device.createTexture({{
+                size: [4, 4],
+                format,
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+              }});
+              const t0 = mkTarget("rgba8unorm");
+              const t1 = mkTarget("bgra8unorm");
+              const t2 = mkTarget("rgba8unorm");
+              const t3 = mkTarget("rgba8unorm");
+              const mrtShader = device.createShaderModule({{
+                code: `
+                  struct FragOut {{
+                    @location(0) c0: vec4<f32>,
+                    @location(1) c1: vec4<f32>,
+                    @location(2) c2: vec4<f32>,
+                    @location(3) c3: vec4<f32>,
+                  }};
+                  @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }}
+                  @fragment fn fs_mrt() -> FragOut {{
+                    return FragOut(
+                      vec4<f32>(1.0, 0.0, 0.0, 1.0),
+                      vec4<f32>(0.0, 1.0, 0.0, 1.0),
+                      vec4<f32>(1.0, 1.0, 1.0, 1.0),
+                      vec4<f32>(0.0, 0.0, 1.0, 0.5)
+                    );
+                  }}
+                `,
+              }});
+              const mrtPipe = device.createRenderPipeline({{
+                layout: "auto",
+                vertex: {{ module: mrtShader, entryPoint: "vs" }},
+                fragment: {{
+                  module: mrtShader,
+                  entryPoint: "fs_mrt",
+                  targets: [
+                    {{ format: "rgba8unorm" }},
+                    {{ format: "bgra8unorm" }},
+                    {{ format: "rgba8unorm", writeMask: GPUColorWrite.GREEN | GPUColorWrite.ALPHA }},
+                    {{ format: "rgba8unorm", blend: {{ color: {{}}, alpha: {{}} }} }},
+                  ],
+                }},
+              }});
+              let tooManyTargetsErr = "";
+              try {{
+                device.createRenderPipeline({{
+                  layout: "auto",
+                  vertex: {{ module: mrtShader, entryPoint: "vs" }},
+                  fragment: {{
+                    module: mrtShader,
+                    entryPoint: "fs_mrt",
+                    targets: [
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                    ],
+                  }},
+                }});
+              }} catch (e) {{ tooManyTargetsErr = e.name; }}
+
+              const enc = device.createCommandEncoder();
+              const pass = enc.beginRenderPass({{
+                colorAttachments: [
+                  {{ view: t0.createView(), loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }},
+                  {{ view: t1.createView(), loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }},
+                  {{ view: t2.createView(), loadOp: "clear", clearValue: [0.2, 0.0, 0.4, 1.0], storeOp: "store" }},
+                  {{ view: t3.createView(), loadOp: "clear", clearValue: [1.0, 0.0, 0.0, 1.0], storeOp: "store" }},
+                ],
+              }});
+              pass.setPipeline(mrtPipe);
+              pass.draw(3);
+              pass.end();
+
+              const readPx = async (tex) => {{
+                const buf = device.createBuffer({{ size: 256 * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }});
+                const c = device.createCommandEncoder();
+                c.copyTextureToBuffer({{ texture: tex }}, {{ buffer: buf, bytesPerRow: 256 }}, [4, 4, 1]);
+                device.queue.submit([c.finish()]);
+                await buf.mapAsync(GPUMapMode.READ);
+                const px = Array.from(new Uint8Array(buf.getMappedRange()).slice(0, 4));
+                buf.unmap();
+                buf.destroy();
+                return px;
+              }};
+              device.queue.submit([enc.finish()]);
+              const p0 = await readPx(t0);
+              const p1 = await readPx(t1);
+              const p2 = await readPx(t2);
+              const p3 = await readPx(t3);
+
+              // 2. stencil ops with depth24plus-stencil8 + setStencilReference + loadOp load
+              const sColor = mkTarget("rgba8unorm");
+              const sDs = device.createTexture({{
+                size: [4, 4],
+                format: "depth24plus-stencil8",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              const greenShader = device.createShaderModule({{
+                code: `
+                  @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }}
+                  @fragment fn fs() -> @location(0) vec4<f32> {{
+                    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+                  }}
+                `,
+              }});
+              const blueShader = device.createShaderModule({{
+                code: `
+                  @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }}
+                  @fragment fn fs() -> @location(0) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+                  }}
+                `,
+              }});
+              const writeStencilPipe = device.createRenderPipeline({{
+                layout: "auto",
+                vertex: {{ module: greenShader, entryPoint: "vs" }},
+                fragment: {{ module: greenShader, entryPoint: "fs", targets: [{{ format: "rgba8unorm", writeMask: 0 }}] }},
+                depthStencil: {{
+                  format: "depth24plus-stencil8",
+                  depthWriteEnabled: false,
+                  depthCompare: "always",
+                  stencilFront: {{ compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" }},
+                  stencilBack: {{ compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" }},
+                  stencilReadMask: 0xff,
+                  stencilWriteMask: 0xff,
+                }},
+              }});
+              const testStencilPipe = device.createRenderPipeline({{
+                layout: "auto",
+                vertex: {{ module: blueShader, entryPoint: "vs" }},
+                fragment: {{ module: blueShader, entryPoint: "fs", targets: [{{ format: "rgba8unorm" }}] }},
+                depthStencil: {{
+                  format: "depth24plus-stencil8",
+                  depthWriteEnabled: false,
+                  depthCompare: "always",
+                  stencilFront: {{ compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }},
+                  stencilBack: {{ compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }},
+                  stencilReadMask: 0x0f,
+                  stencilWriteMask: 0x00,
+                  depthBias: 2,
+                  depthBiasSlopeScale: 0.5,
+                  depthBiasClamp: 0.01,
+                }},
+              }});
+              let badBiasErr = "";
+              try {{
+                device.createRenderPipeline({{
+                  layout: "auto",
+                  vertex: {{ module: blueShader, entryPoint: "vs" }},
+                  fragment: {{ module: blueShader, entryPoint: "fs", targets: [{{ format: "rgba8unorm" }}] }},
+                  depthStencil: {{
+                    format: "depth24plus-stencil8",
+                    depthBiasSlopeScale: Number.NaN,
+                  }},
+                }});
+              }} catch (e) {{ badBiasErr = e.name; }}
+              const sEnc = device.createCommandEncoder();
+              const sp1 = sEnc.beginRenderPass({{
+                colorAttachments: [{{ view: sColor.createView(), loadOp: "clear", clearValue: [1, 0, 0, 1], storeOp: "store" }}],
+                depthStencilAttachment: {{
+                  view: sDs.createView(),
+                  depthLoadOp: "clear",
+                  depthClearValue: 1.0,
+                  depthStoreOp: "store",
+                  stencilLoadOp: "clear",
+                  stencilClearValue: 0,
+                  stencilStoreOp: "store",
+                }},
+              }});
+              sp1.setPipeline(writeStencilPipe);
+              sp1.setStencilReference(0x15);
+              sp1.draw(3);
+              sp1.end();
+              const sp2 = sEnc.beginRenderPass({{
+                colorAttachments: [{{ view: sColor.createView(), loadOp: "load", storeOp: "store" }}],
+                depthStencilAttachment: {{
+                  view: sDs.createView(),
+                  depthLoadOp: "load",
+                  depthStoreOp: "store",
+                  stencilLoadOp: "load",
+                  stencilStoreOp: "store",
+                }},
+              }});
+              sp2.setPipeline(testStencilPipe);
+              sp2.setStencilReference(0x06);
+              sp2.draw(3);
+              sp2.end();
+              device.queue.submit([sEnc.finish()]);
+              const sMiss = await readPx(sColor);
+
+              const sEnc2 = device.createCommandEncoder();
+              const sp3 = sEnc2.beginRenderPass({{
+                colorAttachments: [{{ view: sColor.createView(), loadOp: "load", storeOp: "store" }}],
+                depthStencilAttachment: {{
+                  view: sDs.createView(),
+                  depthLoadOp: "load",
+                  depthStoreOp: "store",
+                  stencilLoadOp: "load",
+                  stencilStoreOp: "store",
+                }},
+              }});
+              sp3.setPipeline(testStencilPipe);
+              sp3.setStencilReference(0x05);
+              sp3.draw(3);
+              sp3.end();
+              device.queue.submit([sEnc2.finish()]);
+              const sHit = await readPx(sColor);
+
+              // 3. 3d textures: create, writeTexture slices/mips, copyTextureToTexture, compute texture_3d
+              let bad3dAtt = "";
+              try {{
+                device.createTexture({{
+                  size: [4, 4, 4],
+                  dimension: "3d",
+                  format: "rgba8unorm",
+                  usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                }});
+              }} catch (e) {{ bad3dAtt = e.name; }}
+              let bad3dDepth = "";
+              try {{
+                device.createTexture({{
+                  size: [4, 4, 4],
+                  dimension: "3d",
+                  format: "depth32float",
+                  usage: GPUTextureUsage.TEXTURE_BINDING,
+                }});
+              }} catch (e) {{ bad3dDepth = e.name; }}
+
+              const vol = device.createTexture({{
+                size: [4, 4, 4],
+                dimension: "3d",
+                mipLevelCount: 3,
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+              }});
+              const volCopy = device.createTexture({{
+                size: [4, 4, 4],
+                dimension: "3d",
+                mipLevelCount: 3,
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+              }});
+              const sliceCols = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+              for (let z = 0; z < 4; z++) {{
+                const data = new Uint8Array(4 * 4 * 4);
+                for (let i = 0; i < 16; i++) data.set(sliceCols[z], i * 4);
+                device.queue.writeTexture({{ texture: vol, mipLevel: 0, origin: [0, 0, z] }}, data, {{ bytesPerRow: 16 }}, [4, 4, 1]);
+              }}
+              const mip1 = new Uint8Array(2 * 2 * 4);
+              for (let i = 0; i < 4; i++) mip1.set([40, 80, 120, 255], i * 4);
+              device.queue.writeTexture({{ texture: vol, mipLevel: 1, origin: [0, 0, 1] }}, mip1, {{ bytesPerRow: 8 }}, [2, 2, 1]);
+
+              const cEnc = device.createCommandEncoder();
+              cEnc.copyTextureToTexture({{ texture: vol, mipLevel: 0 }}, {{ texture: volCopy, mipLevel: 0 }}, [4, 4, 4]);
+              cEnc.copyTextureToTexture({{ texture: vol, mipLevel: 1 }}, {{ texture: volCopy, mipLevel: 1 }}, [2, 2, 2]);
+              const samp = device.createSampler({{ minFilter: "nearest", magFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", addressModeW: "repeat" }});
+              const outBuf = device.createBuffer({{ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }});
+              const readBuf = device.createBuffer({{ size: 32, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }});
+              const csMod = device.createShaderModule({{
+                code: `
+                  @group(0) @binding(0) var vol: texture_3d<f32>;
+                  @group(0) @binding(1) var samp: sampler;
+                  @group(0) @binding(2) var<storage, read_write> out: array<u32>;
+                  @compute @workgroup_size(1)
+                  fn main() {{
+                    let d0 = textureDimensions(vol);
+                    let d1 = textureDimensions(vol, 1u);
+                    let loaded = textureLoad(vol, vec3<u32>(1u, 1u, 2u), 0u);
+                    let wrapped = textureSampleLevel(vol, samp, vec3<f32>(0.5, 0.5, 1.375), 0.0);
+                    out[0u] = d0.x;
+                    out[1u] = d0.y;
+                    out[2u] = d0.z;
+                    out[3u] = d1.z;
+                    out[4u] = u32(loaded.b * 255.0 + 0.5);
+                    out[5u] = u32(wrapped.g * 255.0 + 0.5);
+                  }}
+                `,
+              }});
+              const csPipe = device.createComputePipeline({{ layout: "auto", compute: {{ module: csMod, entryPoint: "main" }} }});
+              const csBg = device.createBindGroup({{
+                layout: csPipe.getBindGroupLayout(0),
+                entries: [
+                  {{ binding: 0, resource: volCopy.createView() }},
+                  {{ binding: 1, resource: samp }},
+                  {{ binding: 2, resource: {{ buffer: outBuf }} }},
+                ],
+              }});
+              const cp = cEnc.beginComputePass();
+              cp.setPipeline(csPipe);
+              cp.setBindGroup(0, csBg);
+              cp.dispatchWorkgroups(1);
+              cp.end();
+              cEnc.copyBufferToBuffer(outBuf, 0, readBuf, 0, 32);
+              device.queue.submit([cEnc.finish()]);
+              await readBuf.mapAsync(GPUMapMode.READ);
+              const meta = Array.from(new Uint32Array(readBuf.getMappedRange()).slice(0, 6));
+              readBuf.unmap();
+
+              console.log([
+                GPUColorWrite.ALL === 15,
+                tooManyTargetsErr,
+                p0.join(",") === "255,0,0,255",
+                p1.join(",") === "0,255,0,255",
+                p2[0] > 40 && p2[0] < 60 && p2[1] === 255 && p2[2] > 95 && p2[2] < 110 && p2[3] === 255,
+                p3[0] > 120 && p3[0] < 136 && p3[2] > 120 && p3[2] < 136,
+                sMiss.join(",") === "255,0,0,255",
+                sHit.join(",") === "0,0,255,255",
+                badBiasErr,
+                bad3dAtt,
+                bad3dDepth,
+                vol.dimension === "3d" && vol.depthOrArrayLayers === 4 && vol.mipLevelCount === 3,
+                meta.join(",") === "4,4,4,2,255,255",
+              ].join("|"));
+            }})();
+            "#
+        );
+        runtime
+            .execute(&script)
+            .expect("webgpu mrt/stencil/3d script");
+        runtime.advance_time(30).expect("webgpu promises settle");
+        assert_eq!(
+            runtime.logs(),
+            &[
+                "true|OperationError|true|true|true|true|true|true|OperationError|OperationError|OperationError|true|true"
+            ],
+            "webgpu mrt/stencil/3d mismatch on adapter mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn view_transition_suppress_ua_anim_and_inherit_timing() {
+    // animation: none suppresses ua fade/morph duration across inherited pseudos
+    let html_none = r#"
+    <style>
+      :root { view-transition-name: none; }
+      #box { width: 40px; height: 40px; background: #0a0; view-transition-name: card; }
+      ::view-transition-group(card) { animation: none; }
+    </style><div id="box"></div><script>
+      const box = document.getElementById("box");
+      const vt = document.startViewTransition(() => { box.style.width = "80px"; });
+      vt.finished.then(() => console.log("suppressed-finished"));
+    </script>"#;
+    let mut bundle = ceri_engine::ResourceBundle::default();
+    bundle
+        .insert(
+            "/none.html",
+            "text/html; charset=utf-8",
+            html_none.as_bytes().to_vec(),
+        )
+        .expect("insert");
+    let mut browser = ceri_engine::Browser::new(bundle);
+    browser
+        .navigate("https://app.ceri.invalid/none.html")
+        .expect("navigate");
+    browser.advance_time(16).expect("activate");
+    assert_eq!(
+        browser
+            .document()
+            .expect("doc")
+            .borrow()
+            .view_transition_phase_name(),
+        "finished"
+    );
+    assert_eq!(browser.console_logs(), &["suppressed-finished"]);
+
+    // animation-name: none on old suppresses old while group and new still crossfade
+    let html_name_only = r#"
+    <style>
+      #box { width: 40px; height: 40px; background: #0a0; view-transition-name: card; }
+      ::view-transition-old(card) { animation-name: none; }
+    </style><div id="box"></div><script>
+      const box = document.getElementById("box");
+      document.startViewTransition(() => { box.style.width = "80px"; });
+    </script>"#;
+    let mut bundle2 = ceri_engine::ResourceBundle::default();
+    bundle2
+        .insert(
+            "/name.html",
+            "text/html; charset=utf-8",
+            html_name_only.as_bytes().to_vec(),
+        )
+        .expect("insert");
+    let mut browser2 = ceri_engine::Browser::new(bundle2);
+    browser2
+        .navigate("https://app.ceri.invalid/name.html")
+        .expect("navigate");
+    browser2.advance_time(16).expect("activate");
+    assert_eq!(
+        browser2
+            .document()
+            .expect("doc")
+            .borrow()
+            .view_transition_phase_name(),
+        "animating"
+    );
+    browser2.advance_time(260).expect("finish");
+    assert_eq!(
+        browser2
+            .document()
+            .expect("doc")
+            .borrow()
+            .view_transition_phase_name(),
+        "finished"
+    );
+}
+
+#[test]
+fn es2025_stdlib_iterator_set_promise_try_and_error_is_error() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.install_test262_host();
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              // iterator helpers: lazy chain, flatMap inner/outer close, early exit, and errors
+              const closed = [];
+              const outerIter = {
+                i: 0,
+                [Symbol.iterator]() { return this; },
+                next() {
+                  this.i++;
+                  return this.i <= 5 ? { value: this.i, done: false } : { value: undefined, done: true };
+                },
+                return() {
+                  closed.push("outer");
+                  return {};
+                },
+              };
+              const innerClosed = [];
+              const seq = Iterator.from(outerIter)
+                .drop(1)
+                .map((x) => x * 10)
+                .filter((x) => x >= 20)
+                .flatMap((x) => ({
+                  idx: 0,
+                  [Symbol.iterator]() { return this; },
+                  next() {
+                    this.idx++;
+                    return this.idx <= 2 ? { value: x + this.idx, done: false } : { value: undefined, done: true };
+                  },
+                  return() {
+                    innerClosed.push(x);
+                    return {};
+                  },
+                }))
+                .take(3);
+              const taken = seq.toArray();
+
+              // helper .return() closes active inner iterator and still closes outer on abrupt inner return
+              const abruptOuterClosed = [];
+              const badFlat = Iterator.from({
+                next() { return { value: 1, done: false }; },
+                return() { abruptOuterClosed.push("outer-closed"); return {}; },
+              }).flatMap(() => ({
+                next() { return { value: 9, done: false }; },
+                return() { throw new RangeError("inner-boom"); },
+              }));
+              badFlat.next();
+              let innerReturnErr = "";
+              try { badFlat.return(); } catch (e) { innerReturnErr = e.name + ":" + e.message; }
+
+              // non-object .return() result rejects per ecma-262 IteratorClose
+              let badCloseErr = "";
+              try {
+                Iterator.from({
+                  next() { return { value: 1, done: false }; },
+                  return() { return 42; },
+                }).take(1).toArray();
+              } catch (e) { badCloseErr = e.name; }
+
+              // aggregate consumers and short-circuiting
+              const visited = [];
+              const sum = Iterator.from([1, 2, 3, 4]).reduce((a, b) => a + b, 10);
+              Iterator.from("ab").forEach((ch, idx) => visited.push(ch + idx));
+              let someClosed = false;
+              const hasTwo = Iterator.from({
+                i: 0,
+                next() { return { value: ++this.i, done: false }; },
+                return() { someClosed = true; return {}; },
+              }).some((v) => v === 2);
+              let everyClosed = false;
+              const allSmall = Iterator.from({
+                i: 0,
+                next() { return { value: ++this.i, done: false }; },
+                return() { everyClosed = true; return {}; },
+              }).every((v) => v < 3);
+              const found = Iterator.from([5, 7, 9]).find((v) => v > 6);
+              let negTakeErr = "";
+              try { Iterator.from([1]).take(-1); } catch (e) { negTakeErr = e.name; }
+              const fracNegZeroTake = Iterator.from([1, 2]).take(-0.5).toArray();
+              const negZeroDrop = Iterator.from([8, 9]).drop(-0).toArray();
+
+              // es2025 set methods including custom set-like records, early close, and -0 normalization
+              const sA = new Set([1, 2, -0]);
+              const sB = new Set([2, 3]);
+              const setLikeClosed = [];
+              const setLike = {
+                size: 3,
+                has(v) { return v === 1 || v === 2 || v === 9; },
+                keys() {
+                  let idx = 0;
+                  const vals = [1, 2, 9];
+                  return {
+                    next() { return idx < vals.length ? { value: vals[idx++], done: false } : { done: true }; },
+                    return() { setLikeClosed.push("closed"); return {}; },
+                  };
+                },
+              };
+              const u = [...sA.union(sB)];
+              const inter = [...sA.intersection(setLike)];
+              const diff = [...sA.difference(sB)];
+              const sym = [...sA.symmetricDifference(sB)];
+              const subTrue = sA.isSubsetOf(new Set([0, 1, 2, 4]));
+              const supTrue = new Set([1, 2, 3]).isSupersetOf(sB);
+              const supFalseEarly = new Set([1, 2]).isSupersetOf({
+                size: 2,
+                has() { return false; },
+                keys() {
+                  let step = 0;
+                  return {
+                    next() { return step++ === 0 ? { value: 99, done: false } : { value: 100, done: false }; },
+                    return() { setLikeClosed.push("sup-early"); return {}; },
+                  };
+                },
+              });
+              const disjFalse = new Set([1, 2, 3, 4]).isDisjointFrom(setLike);
+              const zeroCheck = sA.union(new Set([+0])).size === 3 && Object.is([...sA.union(new Set())][2], 0);
+
+              // promise.try with sync value, forwarded args, sync throw, and subclass
+              class CustomPromise extends Promise {}
+              const trySync = await Promise.try((a, b) => a + b, 19, 23);
+              let tryThrowMsg = "";
+              await Promise.try((tag) => { throw new TypeError(tag); }, "try-fail").catch((e) => {
+                tryThrowMsg = e.name + ":" + e.message;
+              });
+              const subTry = CustomPromise.try(() => 7);
+
+              // error.isError on builtins, subclasses, DOMException, synthetic objects, and cross-realm
+              class SubError extends TypeError {}
+              const fake = Object.create(Error.prototype);
+              const realmCtor = $262.createRealm().global.Error;
+              const crossErr = new realmCtor("x");
+
+              console.log([
+                taken.join(",") === "21,22,31",
+                closed.join(",") === "outer" && innerClosed.join(",") === "30",
+                abruptOuterClosed.join(",") === "outer-closed" && innerReturnErr === "RangeError:inner-boom",
+                badCloseErr === "TypeError",
+                sum === 20 && visited.join(",") === "a0,b1",
+                someClosed && hasTwo && everyClosed && !allSmall && found === 7,
+                negTakeErr === "RangeError" && fracNegZeroTake.length === 0 && negZeroDrop.join(",") === "8,9",
+                u.join(",") === "1,2,0,3" && inter.join(",") === "1,2" && diff.join(",") === "1,0",
+                sym.join(",") === "1,0,3" && subTrue && supTrue && !supFalseEarly && !disjFalse && zeroCheck,
+                setLikeClosed.join(",") === "sup-early,closed",
+                trySync === 42 && tryThrowMsg === "TypeError:try-fail" && (subTry instanceof CustomPromise),
+                Error.isError(new Error("a")) && Error.isError(new SubError("b")),
+                Error.isError(new DOMException("c", "AbortError")) && Error.isError(crossErr),
+                !Error.isError(fake) && !Error.isError({ name: "Error", message: "fake" }) && !Error.isError(null),
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("es2025 script");
+    runtime.advance_time(30).expect("settle promises");
+    assert_eq!(
+        runtime.logs(),
+        &["true|true|true|true|true|true|true|true|true|true|true|true|true|true"]
+    );
+}
+
+#[test]
+fn subtle_crypto_ecdsa_ecdh_p384_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+              const b64u = (hexStr) => btoa(String.fromCharCode(...fromHex(hexStr))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+              // rfc 6979 appendix a.2.6 p-384 sha-384 vector
+              const privJwk = {
+                kty: "EC",
+                crv: "P-384",
+                alg: "ES384",
+                x: b64u("EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13"),
+                y: b64u("8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720"),
+                d: b64u("6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5"),
+                ext: true,
+              };
+              const ecPriv = await crypto.subtle.importKey("jwk", privJwk, { name: "ECDSA", namedCurve: "P-384" }, true, ["sign"]);
+              const pkcs8 = await crypto.subtle.exportKey("pkcs8", ecPriv);
+              const ecPrivRe = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "ECDSA", namedCurve: "P-384" }, true, ["sign"]);
+              const sigSample = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, ecPrivRe, new TextEncoder().encode("sample"));
+              const sigTest = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, ecPrivRe, new TextEncoder().encode("test"));
+
+              const pubRawBytes = fromHex(
+                "04"
+                + "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13"
+                + "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720"
+              );
+              const ecPub = await crypto.subtle.importKey("raw", pubRawBytes, { name: "ECDSA", namedCurve: "P-384" }, true, ["verify"]);
+              const spki = await crypto.subtle.exportKey("spki", ecPub);
+              const ecPubRe = await crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-384" }, true, ["verify"]);
+              const pubRawOut = await crypto.subtle.exportKey("raw", ecPubRe);
+              const pubJwkOut = await crypto.subtle.exportKey("jwk", ecPubRe);
+
+              const vSample = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, ecPubRe, sigSample, new TextEncoder().encode("sample"));
+              const badSig = new Uint8Array(sigSample).slice();
+              badSig[0] ^= 1;
+              const vBad = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-384" }, ecPubRe, badSig, new TextEncoder().encode("sample"));
+
+              // keygen + sha-256 and sha-512 ecdsa roundtrips
+              const genEcdsa = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
+              const sig256 = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, genEcdsa.privateKey, new TextEncoder().encode("p384-256"));
+              const ver256 = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, genEcdsa.publicKey, sig256, new TextEncoder().encode("p384-256"));
+              const sig512 = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-512" }, genEcdsa.privateKey, new TextEncoder().encode("p384-512"));
+              const ver512 = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-512" }, genEcdsa.publicKey, sig512, new TextEncoder().encode("p384-512"));
+
+              // jwk mismatch rejection
+              let badAlgErr = "";
+              try {
+                await crypto.subtle.importKey("jwk", { ...privJwk, alg: "ES256" }, { name: "ECDSA", namedCurve: "P-384" }, false, ["sign"]);
+              } catch (e) { badAlgErr = e.name; }
+
+              // rfc 5903 section 8.2 ecdh p-384 vector + deriveKey + bounds checks
+              const ecdhI = await crypto.subtle.importKey("jwk", {
+                kty: "EC",
+                crv: "P-384",
+                x: b64u("667842D7D180AC2CDE6F74F37551F55755C7645C20EF73E31634FE72B4C55EE6DE3AC808ACB4BDB4C88732AEE95F41AA"),
+                y: b64u("9482ED1FC0EEB9CAFC4984625CCFC23F65032149E0E144ADA024181535A0F38EEB9FCFF3C2C947DAE69B4C634573A81C"),
+                d: b64u("099F3C7034D4A2C699884D73A375A67F7624EF7C6B3C0F160647B67414DCE655E35B538041E649EE3FAEF896783AB194"),
+                ext: true,
+              }, { name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits", "deriveKey"]);
+              const ecdhRPub = await crypto.subtle.importKey("raw", fromHex(
+                "04"
+                + "E558DBEF53EECDE3D3FCCFC1AEA08A89A987475D12FD950D83CFA41732BC509D0D1AC43A0336DEF96FDA41D0774A3571"
+                + "DCFBEC7AACF3196472169E838430367F66EEBE3C6E70C416DD5F0C68759DD1FFF83FA40142209DFF5EAAD96DB9E6386C"
+              ), { name: "ECDH", namedCurve: "P-384" }, true, []);
+              const sharedFull = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: ecdhRPub }, ecdhI, 384));
+              const sharedNull = toHex(await crypto.subtle.deriveBits({ name: "ECDH", public: ecdhRPub }, ecdhI, null));
+              let overBitsErr = "";
+              try {
+                await crypto.subtle.deriveBits({ name: "ECDH", public: ecdhRPub }, ecdhI, 385);
+              } catch (e) { overBitsErr = e.name; }
+
+              const ka = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits", "deriveKey"]);
+              const kb = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, true, ["deriveBits", "deriveKey"]);
+              const aesA = await crypto.subtle.deriveKey({ name: "ECDH", public: kb.publicKey }, ka.privateKey, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+              const aesB = await crypto.subtle.deriveKey({ name: "ECDH", public: ka.publicKey }, kb.privateKey, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+              const iv = new Uint8Array(12);
+              const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesA, new TextEncoder().encode("ecdh-p384"));
+              const pt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesB, ct));
+
+              console.log([
+                toHex(sigSample) === "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8",
+                toHex(sigTest) === "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023dbddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5",
+                new Uint8Array(pubRawOut).length === 97 && pubJwkOut.crv === "P-384" && vSample && !vBad,
+                ver256 && ver512 && badAlgErr === "DataError",
+                sharedFull === "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746",
+                sharedNull === sharedFull && overBitsErr === "OperationError" && pt === "ecdh-p384",
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle p384 script");
+    runtime
+        .advance_time(30)
+        .expect("subtle p384 promises settle");
+    assert_eq!(runtime.logs(), &["true|true|true|true|true|true"]);
+}
+
+#[test]
+fn web_audio_biquad_frequency_response_and_panner_listener() {
+    struct CaptureDevice(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
+    struct DummyOut;
+    impl ceri_engine::AudioOutput for DummyOut {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+    impl ceri_engine::AudioDevice for CaptureDevice {
+        fn open(
+            &self,
+            _rate: Option<u32>,
+            render: ceri_engine::AudioRender,
+        ) -> Result<Box<dyn ceri_engine::AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(DummyOut))
+        }
+    }
+
+    let renders = Rc::new(RefCell::new(Vec::new()));
+    let document = Document::parse("<p></p>").expect("doc");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(Rc::new(CaptureDevice(renders.clone()))));
+    runtime
+        .execute(
+            r#"
+            const ctx = new AudioContext({ sampleRate: 48000 });
+            const bq = ctx.createBiquadFilter();
+            bq.type = "lowpass";
+            bq.frequency.value = 1000;
+            // webaudio lowpass/highpass Q is specified in dB, so -3.01dB yields sqrt(0.5) at cutoff
+            bq.Q.value = 20 * Math.log10(Math.SQRT1_2);
+            const freqs = new Float32Array([-1, 0, 1000, 10000, 24000, 24001, NaN, Infinity]);
+            const mags = new Float32Array(freqs.length);
+            const phases = new Float32Array(freqs.length);
+            bq.getFrequencyResponse(freqs, mags, phases);
+
+            bq.type = "highpass";
+            const hpM = new Float32Array(3);
+            const hpP = new Float32Array(3);
+            bq.getFrequencyResponse(new Float32Array([100, 1000, 10000]), hpM, hpP);
+
+            bq.type = "peaking";
+            bq.Q.value = 2;
+            bq.gain.value = 6;
+            const pkM = new Float32Array(2);
+            const pkP = new Float32Array(2);
+            bq.getFrequencyResponse(new Float32Array([10, 1000]), pkM, pkP);
+
+            let mismatchErr = "";
+            try {
+              bq.getFrequencyResponse(new Float32Array(2), new Float32Array(3), new Float32Array(2));
+            } catch (e) { mismatchErr = e.name; }
+
+            // constant 1.0 stereo buffer routed through spatial PannerNode
+            const buf = ctx.createBuffer(2, 128, 48000);
+            buf.getChannelData(0).fill(0.5);
+            buf.getChannelData(1).fill(0.5);
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop = true;
+
+            const panner = new PannerNode(ctx, {
+              panningModel: "equalpower",
+              distanceModel: "inverse",
+              refDistance: 1,
+              maxDistance: 100,
+              rolloffFactor: 1,
+              coneInnerAngle: 60,
+              coneOuterAngle: 120,
+              coneOuterGain: 0.25,
+            });
+            src.connect(panner);
+            panner.connect(ctx.destination);
+            src.start(0);
+
+            // initially listener at (0,0,0) fwd=(0,0,-1) up=(0,1,0); place source directly right at x=+2 (dist=2 -> gain=0.5)
+            panner.setPosition(2, 0, 0);
+            panner.setOrientation(-1, 0, 0);
+
+            let enumErr = "";
+            let rangeErr = "";
+            let coneErr = "";
+            try { panner.panningModel = "bad"; } catch (e) { enumErr = e.name; }
+            try { panner.refDistance = -1; } catch (e) { rangeErr = e.name; }
+            try { panner.coneOuterGain = 1.5; } catch (e) { coneErr = e.name; }
+
+            globalThis.__testPanner = panner;
+            globalThis.__testCtx = ctx;
+
+            console.log([
+              Number.isNaN(mags[0]) && Number.isNaN(phases[0]),
+              Math.abs(mags[1] - 1.0) < 1e-4 && Math.abs(mags[2] - Math.SQRT1_2) < 0.02,
+              mags[3] < 0.05 && Number.isNaN(mags[5]) && Number.isNaN(mags[6]) && Number.isNaN(mags[7]),
+              Number.isNaN(phases[5]) && !Number.isNaN(mags[4]),
+              hpM[0] < 0.1 && Math.abs(hpM[1] - Math.SQRT1_2) < 0.02 && hpM[2] > 0.98,
+              Math.abs(pkM[0] - 1.0) < 0.02 && pkM[1] > 1.9,
+              mismatchErr === "InvalidAccessError",
+              panner instanceof PannerNode && panner instanceof AudioNode && ctx.listener instanceof AudioListener,
+              enumErr === "TypeError" && rangeErr === "RangeError" && coneErr === "InvalidStateError",
+            ].join("|"));
+            "#,
+        )
+        .expect("webaudio filter and panner script");
+
+    assert_eq!(
+        runtime.logs(),
+        &["true|true|true|true|true|true|true|true|true"]
+    );
+
+    let captured = renders.borrow().clone();
+    assert_eq!(captured.len(), 1);
+    let mut pcm = vec![0.0f32; 128 * 2];
+    captured[0].render(&mut pcm, 2);
+    // right-only at dist=2 inverse (atten=0.5): left ~ 0, right ~ (0.5+0.5)*0.5 = 0.5
+    assert!(pcm[0].abs() < 1e-3, "right-pan L={}", pcm[0]);
+    assert!((pcm[1] - 0.5).abs() < 1e-3, "right-pan R={}", pcm[1]);
+
+    // rotate listener forward to face (0,0,+1) with up (0,1,0): listener right becomes (-1,0,0),
+    // so source at (+2,0,0) flips to listener left, and point cone away (orient +1,0,0) applies coneOuterGain 0.25
+    runtime
+        .execute(
+            r#"
+            __testCtx.listener.setOrientation(0, 0, 1, 0, 1, 0);
+            __testPanner.setOrientation(1, 0, 0);
+            __testPanner.panningModel = "HRTF";
+            "#,
+        )
+        .expect("rotate listener and cone");
+    pcm.fill(0.0);
+    captured[0].render(&mut pcm, 2);
+    // atten = 0.5 (dist) * 0.25 (cone) * 0.96 (HRTF edge bias) = 0.12
+    assert!((pcm[0] - 0.12).abs() < 1e-3, "left-pan+cone L={}", pcm[0]);
+    assert!(pcm[1].abs() < 1e-3, "left-pan+cone R={}", pcm[1]);
+
+    // linear distance model at halfway (ref=1, max=11, dist=6 -> 0.5), centered directly ahead
+    runtime
+        .execute(
+            r#"
+            __testPanner.panningModel = "equalpower";
+            __testPanner.distanceModel = "linear";
+            __testPanner.refDistance = 1;
+            __testPanner.maxDistance = 11;
+            __testPanner.rolloffFactor = 1;
+            __testPanner.coneInnerAngle = 360;
+            __testCtx.listener.setOrientation(0, 0, -1, 0, 1, 0);
+            __testPanner.setPosition(0, 0, -6);
+            "#,
+        )
+        .expect("linear center distance");
+    pcm.fill(0.0);
+    captured[0].render(&mut pcm, 2);
+    // center passthrough (in_l=0.5, in_r=0.5) * 0.5 = 0.25 per channel
+    assert!((pcm[0] - 0.25).abs() < 1e-3, "linear-center L={}", pcm[0]);
+    assert!((pcm[1] - 0.25).abs() < 1e-3, "linear-center R={}", pcm[1]);
+}

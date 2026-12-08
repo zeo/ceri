@@ -113,9 +113,14 @@ pub(crate) fn parse(value: &str) -> Option<Vec<Filter<Length>>> {
 }
 
 fn parse_amount(value: &str) -> Option<f32> {
-    let amount = match value.strip_suffix('%') {
+    let trimmed = value.trim();
+    let amount = match trimmed.strip_suffix('%') {
         Some(percent) => percent.trim().parse::<f32>().ok()? / 100.0,
-        None => value.parse::<f32>().ok()?,
+        None => trimmed
+            .parse::<f32>()
+            .ok()
+            .or_else(|| crate::css::math::eval_number(trimmed))
+            .or_else(|| crate::css::math::eval_percentage(trimmed).map(|pct| pct / 100.0))?,
     };
     (amount.is_finite() && amount >= 0.0).then_some(amount)
 }

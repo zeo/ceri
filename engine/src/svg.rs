@@ -423,6 +423,8 @@ pub(crate) struct Presentation {
     pub(crate) stroke_opacity: f32,
     // vector-effect: non-scaling-stroke, which is not inherited
     pub(crate) non_scaling_stroke: bool,
+    // false when no svg property has diverged from default, short-circuiting html style equality
+    custom: bool,
     // interned handle for rare svg properties (0 means all defaults)
     extras: u32,
 }
@@ -430,6 +432,9 @@ pub(crate) struct Presentation {
 impl PartialEq for Presentation {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        if !self.custom && !other.custom {
+            return true;
+        }
         self.fill == other.fill
             && self.stroke == other.stroke
             && self.stroke_width == other.stroke_width
@@ -485,6 +490,7 @@ impl Default for Presentation {
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             non_scaling_stroke: false,
+            custom: false,
             extras: 0,
         }
     }
@@ -515,11 +521,17 @@ impl Presentation {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn is_default(&self) -> bool {
+        !self.custom
+    }
+
     #[inline(never)]
     fn update_extras(&mut self, edit: impl FnOnce(&mut SvgExtras)) {
         let mut extras = self.extras();
         edit(&mut extras);
         self.extras = intern_extras(extras);
+        self.custom = true;
     }
 
     #[inline]
@@ -576,6 +588,9 @@ impl Presentation {
     // copies inherited svg properties while resetting non-inherited ones
     #[inline]
     pub(crate) fn inherited(self) -> Self {
+        if !self.custom {
+            return self;
+        }
         let extras = if self.extras == 0 {
             0
         } else {
@@ -744,11 +759,15 @@ pub(crate) fn apply_property(
                 presentation.update_extras(|extras| extras.dominant_baseline = baseline);
             }
         }
-        _ => {}
+        _ => return,
     }
+    presentation.custom = true;
 }
 
 pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentation, property: &str) {
+    if !presentation.custom && !from.custom {
+        return;
+    }
     match property {
         "fill" => presentation.fill = from.fill,
         "stroke" => presentation.stroke = from.stroke,
@@ -804,8 +823,9 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
                 _ => {}
             });
         }
-        _ => {}
+        _ => return,
     }
+    presentation.custom |= from.custom;
 }
 
 fn parse_dasharray(value: &str) -> Option<u32> {
@@ -1030,21 +1050,23 @@ fn rotation(degrees: f32) -> Affine {
 // a CSS transform on an svg child turns about its user space origin, as transform-box
 // view-box and the svg transform-origin of 0 0 do
 fn local_transform(element: &Element, style: &Style, font_size: f32) -> Affine {
-    if let Some(list) = style.transform {
-        let origin = (
-            style
-                .transform_origin
-                .0
-                .resolve(0.0, font_size)
-                .unwrap_or(0.0),
-            style
-                .transform_origin
-                .1
-                .resolve(0.0, font_size)
-                .unwrap_or(0.0),
-        );
-        let m = list.matrix(0.0, 0.0, font_size).about(origin.0, origin.1).0;
-        return [m[0], m[1], m[4], m[5], m[12], m[13]];
+    if style.has_transform() {
+        let zero = crate::layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+        if let Some(matrix) = crate::transform::compose_element_transform(
+            style,
+            zero,
+            crate::transform::MotionContainerBox::from_rect(zero),
+            font_size,
+        ) {
+            let m = matrix.0;
+            return [m[0], m[1], m[4], m[5], m[12], m[13]];
+        }
+        return IDENTITY;
     }
     element
         .attr("transform")
@@ -1969,6 +1991,48 @@ pub(crate) struct ForeignObjectItem {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MaskScene {
+    pub(crate) alpha_mode: bool,
+    pub(crate) mask_units_bbox: bool,
+    pub(crate) content_units_bbox: bool,
+    // [x, y, width, height] in objectBoundingBox fractions or userSpaceOnUse px
+    pub(crate) region: [f32; 4],
+    items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SvgMaskSource {
+    Empty,
+    Svg {
+        alpha_mode: bool,
+        region: Option<(Extent, Affine)>,
+        items: Vec<Item>,
+    },
+    Css(crate::css::BackgroundLayer),
+    DataImage(std::sync::Arc<Image>, crate::css::BackgroundLayer),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SvgMaskLayer {
+    source: SvgMaskSource,
+    mode: crate::css::MaskMode,
+    composite: crate::css::MaskComposite,
+    clip: crate::css::MaskBox,
+    origin: crate::css::MaskBox,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CssMaskItem {
+    layers: Vec<SvgMaskLayer>,
+    fill_bbox: Option<Extent>,
+    stroke_bbox: Option<Extent>,
+    view_box: (f32, f32),
+    user_to_scene: Affine,
+    font_size: f32,
+    children: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Item {
     Shape(Shape),
     // children composited together, then faded as one
@@ -1985,6 +2049,8 @@ enum Item {
         mask: Vec<Item>,
         children: Vec<Item>,
     },
+    // children masked by css masking level 1 layer stack
+    CssMask(Box<CssMaskItem>),
     // children filtered through an svg <filter> primitive graph
     Filter {
         primitives: Vec<FilterPrimitive>,
@@ -2333,7 +2399,8 @@ fn render(
             (extras.marker_start, extras.marker_mid, extras.marker_end),
         )
     };
-    let has_effects = filter_url != 0 || clip_path_url != 0 || mask_url != 0;
+    let has_css_masks = style.masks.is_some();
+    let has_effects = filter_url != 0 || clip_path_url != 0 || mask_url != 0 || has_css_masks;
     let needs_own = has_effects || style.opacity < 1.0;
     let outlines_start = walk.outlines.len();
     let mut own = Vec::new();
@@ -2537,7 +2604,18 @@ fn render(
                 children: own,
             }];
         }
-        if mask_url != 0
+        if has_css_masks
+            && let Some(ref own_text) = own_text
+            && let Some(masked) = build_css_mask(
+                walk,
+                frame,
+                bbox,
+                (&style, own_text, font_size),
+                own.clone(),
+            )
+        {
+            own = vec![masked];
+        } else if mask_url != 0
             && let Some(ref own_text) = own_text
             && let Some(masked) = build_mask(
                 walk,
@@ -3279,10 +3357,12 @@ fn render_use(
                     let extras = symbol_style.svg.extras();
                     (extras.filter_url, extras.clip_path_url, extras.mask_url)
                 };
+                let has_css_masks = symbol_style.masks.is_some();
                 let clip_viewport = symbol_style.overflow.clips();
                 let needs_own = filter_url != 0
                     || clip_path_url != 0
                     || mask_url != 0
+                    || has_css_masks
                     || symbol_style.opacity < 1.0
                     || clip_viewport;
                 let mut own = Vec::new();
@@ -3313,7 +3393,11 @@ fn render_use(
                             children: own,
                         }];
                     }
-                    let bbox = if filter_url != 0 || clip_path_url != 0 || mask_url != 0 {
+                    let bbox = if filter_url != 0
+                        || clip_path_url != 0
+                        || mask_url != 0
+                        || has_css_masks
+                    {
                         invert(sym_frame.transform).and_then(|into| {
                             walk.outlines[outlines_start..].iter().fold(
                                 None,
@@ -3355,7 +3439,17 @@ fn render_use(
                             children: own,
                         }];
                     }
-                    if mask_url != 0
+                    if has_css_masks
+                        && let Some(masked) = build_css_mask(
+                            walk,
+                            sym_frame,
+                            bbox,
+                            (&symbol_style, &sym_text, font_size),
+                            own.clone(),
+                        )
+                    {
+                        own = vec![masked];
+                    } else if mask_url != 0
                         && let Some(masked) = build_mask(
                             walk,
                             mask_url,
@@ -4119,14 +4213,15 @@ fn parse_box_region(
     }
 }
 
-fn build_mask(
+type MaskParts = (bool, Option<(Extent, Affine)>, Vec<Item>);
+
+fn build_mask_parts(
     walk: &mut Walk<'_>,
     handle: u32,
     frame: Frame,
     local_bbox: Option<Extent>,
     parent_style: (&Style, &SharedText, f32),
-    children: Vec<Item>,
-) -> Option<Item> {
+) -> Option<MaskParts> {
     let id = ref_name(handle)?;
     note_reference_read();
     let mask_node = walk.document.find_element_by_id(&id)?;
@@ -4164,12 +4259,301 @@ fn build_mask(
         &mut mask_items,
     );
     walk.using.pop();
+    Some((mask_style.svg.extras().mask_type_alpha, region, mask_items))
+}
+
+fn build_mask(
+    walk: &mut Walk<'_>,
+    handle: u32,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    parent_style: (&Style, &SharedText, f32),
+    children: Vec<Item>,
+) -> Option<Item> {
+    let (alpha_mode, region, mask) =
+        build_mask_parts(walk, handle, frame, local_bbox, parent_style)?;
     Some(Item::Mask {
-        alpha_mode: mask_style.svg.extras().mask_type_alpha,
+        alpha_mode,
         region,
-        mask: mask_items,
+        mask,
         children,
     })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn build_css_mask(
+    walk: &mut Walk<'_>,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    parent_style: (&Style, &SharedText, f32),
+    children: Vec<Item>,
+) -> Option<Item> {
+    let css_layers = parent_style.0.mask_layers();
+    if css_layers.is_empty() {
+        return None;
+    }
+    let stroke_pad = if parent_style.0.svg.stroke != Paint::None {
+        parent_style
+            .0
+            .svg
+            .stroke_width
+            .resolve(frame.size.0, parent_style.2)
+            .unwrap_or(1.0)
+            .max(0.0)
+            * 0.5
+    } else {
+        0.0
+    };
+    let stroke_bbox = local_bbox.map(|[x0, y0, x1, y1]| {
+        [
+            x0 - stroke_pad,
+            y0 - stroke_pad,
+            x1 + stroke_pad,
+            y1 + stroke_pad,
+        ]
+    });
+    let mut layers = Vec::with_capacity(css_layers.len());
+    for layer in css_layers {
+        let mode = layer.mode;
+        let composite = layer.composite;
+        let clip = layer.clip;
+        let origin = layer.origin;
+        let source = match &layer.image {
+            crate::css::LayerImage::None | crate::css::LayerImage::SvgMaskScene(_) => {
+                SvgMaskSource::Empty
+            }
+            crate::css::LayerImage::SvgMask(handle) => {
+                if let Some((alpha_mode, region, items)) =
+                    build_mask_parts(walk, *handle, frame, local_bbox, parent_style)
+                {
+                    SvgMaskSource::Svg {
+                        alpha_mode,
+                        region,
+                        items,
+                    }
+                } else {
+                    SvgMaskSource::Empty
+                }
+            }
+            crate::css::LayerImage::Gradient(_) => SvgMaskSource::Css(layer),
+            crate::css::LayerImage::Url(src) => {
+                if let Some(url) = crate::image::image_source_url(*src)
+                    && let Some((mime, bytes)) = crate::image::decode_data_url(&url)
+                    && let Ok(img) = crate::image::decode_image(&bytes, &mime)
+                {
+                    SvgMaskSource::DataImage(std::sync::Arc::new(img), layer)
+                } else {
+                    SvgMaskSource::Empty
+                }
+            }
+        };
+        layers.push(SvgMaskLayer {
+            source,
+            mode,
+            composite,
+            clip,
+            origin,
+        });
+    }
+    Some(Item::CssMask(Box::new(CssMaskItem {
+        layers,
+        fill_bbox: local_bbox,
+        stroke_bbox,
+        view_box: frame.size,
+        user_to_scene: frame.transform,
+        font_size: parent_style.2,
+        children,
+    })))
+}
+
+// builds an svg <mask id="..."> scene referenced from an html box via url(#id)
+#[cfg_attr(debug_assertions, inline(never))]
+pub(crate) fn build_html_mask(
+    document: &Document,
+    handle: u32,
+    box_size: (f32, f32),
+    parent_style: (&Style, &SharedText, f32),
+    style_of: StyleOfRc<'_>,
+) -> Option<MaskScene> {
+    let id = ref_name(handle)?;
+    note_reference_read();
+    let mask_node = document.find_element_by_id(&id)?;
+    let mask_el = document
+        .element(mask_node)
+        .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("mask"))?;
+    let (mask_style, mask_font) =
+        style_of(mask_node, parent_style.0, parent_style.1, parent_style.2);
+    let mask_text = parent_style.1.child(&mask_style);
+    let mask_units_bbox = !svg_attr(mask_el, "maskUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("userSpaceOnUse"));
+    let content_units_bbox = svg_attr(mask_el, "maskContentUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"));
+    let coord = |name: &str, reference: f32, def_bbox: f32, def_user: f32| {
+        svg_attr(mask_el, name)
+            .and_then(|v| parse_unit_coord(v, mask_units_bbox, reference, mask_font))
+            .unwrap_or(if mask_units_bbox { def_bbox } else { def_user })
+    };
+    let region = if mask_units_bbox {
+        [
+            coord("x", 1.0, -0.1, -0.1),
+            coord("y", 1.0, -0.1, -0.1),
+            coord("width", 1.0, 1.2, 1.2),
+            coord("height", 1.0, 1.2, 1.2),
+        ]
+    } else {
+        let (vw, vh) = box_size;
+        [
+            coord("x", vw, -0.1, -0.1 * vw),
+            coord("y", vh, -0.1, -0.1 * vh),
+            coord("width", vw, 1.2, 1.2 * vw),
+            coord("height", vh, 1.2, 1.2 * vh),
+        ]
+    };
+    let mut walk = Walk {
+        document,
+        style_of,
+        foreign_layout: None,
+        budget: MAX_SCENE_ELEMENTS,
+        using: vec![mask_node],
+        patterns: Vec::new(),
+        markers: Vec::new(),
+        extents: Vec::new(),
+        frames: Vec::new(),
+        outlines: Vec::new(),
+        foreign_objects: Vec::new(),
+        use_owner: None,
+    };
+    let mask_frame = Frame {
+        transform: IDENTITY,
+        size: if content_units_bbox {
+            (1.0, 1.0)
+        } else {
+            box_size
+        },
+        depth: 1,
+    };
+    let mut items = Vec::new();
+    render_children(
+        &mut walk,
+        mask_node,
+        (&mask_style, &mask_text, mask_font),
+        mask_frame,
+        &mut items,
+    );
+    Some(MaskScene {
+        alpha_mode: mask_style.svg.extras().mask_type_alpha,
+        mask_units_bbox,
+        content_units_bbox,
+        region,
+        items,
+    })
+}
+
+// rasterizes a built html svg <mask> scene into straight rgba device pixels over [left, top, w, h]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(crate) fn rasterize_mask_scene(
+    scene: &MaskScene,
+    origin_rect: crate::layout::Rect,
+    bounds: (u32, u32, u32, u32),
+    scale: f32,
+) -> Image {
+    let (left, top, width, height) = bounds;
+    let mut out = Image::new(width, height);
+    if width == 0 || height == 0 {
+        return out;
+    }
+    let content_xform = if scene.content_units_bbox {
+        [
+            origin_rect.width * scale,
+            0.0,
+            0.0,
+            origin_rect.height * scale,
+            origin_rect.x * scale - left as f32,
+            origin_rect.y * scale - top as f32,
+        ]
+    } else {
+        [
+            scale,
+            0.0,
+            0.0,
+            scale,
+            origin_rect.x * scale - left as f32,
+            origin_rect.y * scale - top as f32,
+        ]
+    };
+    paint_items(&scene.items, &mut out, content_xform, 1.0, 0);
+    // clip to maskUnits region (default -10%..110% of the reference box)
+    let [rx, ry, rw, rh] = scene.region;
+    let (reg_x0, reg_y0, reg_x1, reg_y1) = if scene.mask_units_bbox {
+        (
+            origin_rect.x + rx * origin_rect.width,
+            origin_rect.y + ry * origin_rect.height,
+            origin_rect.x + (rx + rw) * origin_rect.width,
+            origin_rect.y + (ry + rh) * origin_rect.height,
+        )
+    } else {
+        (
+            origin_rect.x + rx,
+            origin_rect.y + ry,
+            origin_rect.x + rx + rw,
+            origin_rect.y + ry + rh,
+        )
+    };
+    let dev_x0 = reg_x0 * scale - left as f32;
+    let dev_y0 = reg_y0 * scale - top as f32;
+    let dev_x1 = reg_x1 * scale - left as f32;
+    let dev_y1 = reg_y1 * scale - top as f32;
+    let w = width as usize;
+    for row in 0..height as usize {
+        let py = row as f32 + 0.5;
+        let row_out = py < dev_y0 || py > dev_y1;
+        let start = row * w;
+        if row_out {
+            out.pixels[start..start + w].fill(Color::transparent());
+            continue;
+        }
+        for col in 0..w {
+            let px = col as f32 + 0.5;
+            if px < dev_x0 || px > dev_x1 {
+                out.pixels[start + col] = Color::transparent();
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn combine_mask_alpha(
+    acc: &mut [f32],
+    src: &[f32],
+    first: bool,
+    composite: crate::css::MaskComposite,
+) {
+    if first {
+        acc.copy_from_slice(src);
+        return;
+    }
+    match composite {
+        crate::css::MaskComposite::Add => {
+            for (d, &s) in acc.iter_mut().zip(src) {
+                *d = (s + *d * (1.0 - s)).clamp(0.0, 1.0);
+            }
+        }
+        crate::css::MaskComposite::Subtract => {
+            for (d, &s) in acc.iter_mut().zip(src) {
+                *d = (s * (1.0 - *d)).clamp(0.0, 1.0);
+            }
+        }
+        crate::css::MaskComposite::Intersect => {
+            for (d, &s) in acc.iter_mut().zip(src) {
+                *d = (s * *d).clamp(0.0, 1.0);
+            }
+        }
+        crate::css::MaskComposite::Exclude => {
+            for (d, &s) in acc.iter_mut().zip(src) {
+                *d = (s * (1.0 - *d) + *d * (1.0 - s)).clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 fn parse_filter_color(element: &Element, style: &Style) -> Color {
@@ -4615,6 +4999,12 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
                     }
                 }
             }
+            Item::CssMask(cm) if layers >= MAX_LAYERS => {
+                paint_items(&cm.children, image, transform, fade, layers);
+            }
+            Item::CssMask(cm) => {
+                paint_css_mask(cm, image, transform, fade, layers);
+            }
             Item::Filter { children, .. } if layers >= MAX_LAYERS => {
                 paint_items(children, image, transform, fade, layers);
             }
@@ -4643,6 +5033,131 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
             Item::ForeignObject(fo) => {
                 paint_foreign_object(fo, image, transform, fade);
             }
+        }
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_css_mask(
+    cm: &CssMaskItem,
+    image: &mut Image,
+    transform: Affine,
+    fade: f32,
+    layers: usize,
+) {
+    let pixel_count = image.width as usize * image.height as usize;
+    if pixel_count == 0 || fade <= 0.0 {
+        return;
+    }
+    let mut content = Image::new(image.width, image.height);
+    paint_items(&cm.children, &mut content, transform, 1.0, layers + 1);
+    let mut acc = vec![0.0_f32; pixel_count];
+    let full = multiply(transform, cm.user_to_scene);
+    let width = image.width as usize;
+    let svg_box = |kind: crate::css::MaskBox| -> Option<Extent> {
+        match kind {
+            crate::css::MaskBox::FillBox
+            | crate::css::MaskBox::ContentBox
+            | crate::css::MaskBox::PaddingBox => cm.fill_bbox,
+            crate::css::MaskBox::StrokeBox | crate::css::MaskBox::BorderBox => {
+                cm.stroke_bbox.or(cm.fill_bbox)
+            }
+            crate::css::MaskBox::ViewBox => Some([0.0, 0.0, cm.view_box.0, cm.view_box.1]),
+            crate::css::MaskBox::NoClip => None,
+        }
+    };
+    for (rev_idx, layer) in cm.layers.iter().rev().enumerate() {
+        let src = match &layer.source {
+            SvgMaskSource::Empty => vec![0.0_f32; pixel_count],
+            SvgMaskSource::Svg {
+                alpha_mode,
+                region,
+                items,
+            } => {
+                let mut mask_img = Image::new(image.width, image.height);
+                paint_items(items, &mut mask_img, transform, 1.0, layers + 1);
+                let use_alpha = match layer.mode {
+                    crate::css::MaskMode::Alpha => true,
+                    crate::css::MaskMode::Luminance => false,
+                    crate::css::MaskMode::MatchSource => *alpha_mode,
+                };
+                let region_inv = region.and_then(|(ext, xform)| {
+                    invert(multiply(transform, xform)).map(|inv| (ext, inv))
+                });
+                let mut cov = vec![0.0_f32; pixel_count];
+                for (index, m) in mask_img.pixels.iter().enumerate() {
+                    if m.alpha == 0 {
+                        continue;
+                    }
+                    if let Some((ext, inv)) = region_inv {
+                        let x = (index % width) as f32 + 0.5;
+                        let y = (index / width) as f32 + 0.5;
+                        let p = map(inv, (x, y));
+                        if p.0 < ext[0] || p.0 > ext[2] || p.1 < ext[1] || p.1 > ext[3] {
+                            continue;
+                        }
+                    }
+                    let ma = f32::from(m.alpha) / 255.0;
+                    cov[index] = if use_alpha {
+                        ma
+                    } else {
+                        let lum = (0.2126 * f32::from(m.red)
+                            + 0.7152 * f32::from(m.green)
+                            + 0.0722 * f32::from(m.blue))
+                            / 255.0;
+                        (lum * ma).clamp(0.0, 1.0)
+                    };
+                }
+                cov
+            }
+            SvgMaskSource::Css(bg_layer) => {
+                let origin =
+                    svg_box(layer.origin).unwrap_or([0.0, 0.0, cm.view_box.0, cm.view_box.1]);
+                let clip = if layer.clip == crate::css::MaskBox::NoClip {
+                    None
+                } else {
+                    svg_box(layer.clip)
+                };
+                crate::paint::rasterize_css_mask_layer_for_svg(
+                    bg_layer,
+                    None,
+                    origin,
+                    clip,
+                    full,
+                    (image.width, image.height),
+                    cm.font_size,
+                )
+            }
+            SvgMaskSource::DataImage(img, bg_layer) => {
+                let origin =
+                    svg_box(layer.origin).unwrap_or([0.0, 0.0, cm.view_box.0, cm.view_box.1]);
+                let clip = if layer.clip == crate::css::MaskBox::NoClip {
+                    None
+                } else {
+                    svg_box(layer.clip)
+                };
+                crate::paint::rasterize_css_mask_layer_for_svg(
+                    bg_layer,
+                    Some(img.as_ref()),
+                    origin,
+                    clip,
+                    full,
+                    (image.width, image.height),
+                    cm.font_size,
+                )
+            }
+        };
+        combine_mask_alpha(&mut acc, &src, rev_idx == 0, layer.composite);
+    }
+    for (index, color) in content.pixels.iter().enumerate() {
+        if color.alpha == 0 {
+            continue;
+        }
+        let factor = acc[index];
+        if factor > 0.0 {
+            let x = (index % width) as i32;
+            let y = (index / width) as i32;
+            image.blend_pixel(x, y, color.scale_alpha(fade * factor));
         }
     }
 }

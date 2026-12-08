@@ -102,14 +102,20 @@ pub(crate) fn id_bloom_mask(id: &str) -> u64 {
 }
 
 #[inline]
-pub(crate) fn attr_bloom_mask(name: &str) -> u64 {
+pub(crate) const fn attr_bloom_mask(name: &str) -> u64 {
+    let bytes = name.as_bytes();
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ 0xd6e8_feb8_6659_fd93;
-    for &byte in name.as_bytes() {
-        hash ^= u64::from(byte.to_ascii_lowercase());
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i].to_ascii_lowercase() as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
     }
     (1_u64 << (hash & 63)) | (1_u64 << ((hash >> 6) & 63))
 }
+
+const CLASS_ATTR_BLOOM: u64 = attr_bloom_mask("class");
+const ID_ATTR_BLOOM: u64 = attr_bloom_mask("id");
 
 // cached byte ranges of whitespace-separated tokens inside the "class" attribute value
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -238,8 +244,19 @@ impl Attributes {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn get(&self, name: &str) -> Option<&String> {
+        if name == "class" {
+            return self
+                .class_index
+                .map(|i| &self.entries[i.get() as usize - 1].1);
+        }
+        if name == "id" {
+            return self.id_index.map(|i| &self.entries[i.get() as usize - 1].1);
+        }
+        if (self.attr_bloom & attr_bloom_mask(name)) == 0 {
+            return None;
+        }
         self.entries
             .iter()
             .find(|(key, _)| key == name)
@@ -255,13 +272,37 @@ impl Attributes {
     pub fn insert(&mut self, name: String, value: String) -> Option<String> {
         let is_class = name == "class";
         let is_id = !is_class && name == "id";
-        let (index, replaced) = match self.entries.iter_mut().position(|(key, _)| *key == name) {
+        let mut mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            0u64
+        };
+        let existing = if self.entries.is_empty() {
+            None
+        } else if is_class {
+            self.class_index.map(|i| i.get() as usize - 1)
+        } else if is_id {
+            self.id_index.map(|i| i.get() as usize - 1)
+        } else {
+            mask = attr_bloom_mask(&name);
+            if (self.attr_bloom & mask) == 0 {
+                None
+            } else {
+                self.entries.iter().position(|(key, _)| *key == name)
+            }
+        };
+        let (index, replaced) = match existing {
             Some(index) => (
                 index,
                 Some(std::mem::replace(&mut self.entries[index].1, value)),
             ),
             None => {
-                self.attr_bloom |= attr_bloom_mask(&name);
+                if mask == 0 {
+                    mask = attr_bloom_mask(&name);
+                }
+                self.attr_bloom |= mask;
                 let index = self.entries.len();
                 self.entries.push((name, value));
                 (index, None)
@@ -279,12 +320,26 @@ impl Attributes {
     pub(crate) fn insert_str(&mut self, name: &str, value: String) -> Option<String> {
         let is_class = name == "class";
         let is_id = !is_class && name == "id";
-        let existing = if is_class {
+        let mut mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            0u64
+        };
+        let existing = if self.entries.is_empty() {
+            None
+        } else if is_class {
             self.class_index.map(|i| i.get() as usize - 1)
         } else if is_id {
             self.id_index.map(|i| i.get() as usize - 1)
         } else {
-            self.entries.iter().position(|(key, _)| key == name)
+            mask = attr_bloom_mask(name);
+            if (self.attr_bloom & mask) == 0 {
+                None
+            } else {
+                self.entries.iter().position(|(key, _)| key == name)
+            }
         };
         let (index, replaced) = match existing {
             Some(index) => (
@@ -292,7 +347,10 @@ impl Attributes {
                 Some(std::mem::replace(&mut self.entries[index].1, value)),
             ),
             None => {
-                self.attr_bloom |= attr_bloom_mask(name);
+                if mask == 0 {
+                    mask = attr_bloom_mask(name);
+                }
+                self.attr_bloom |= mask;
                 let index = self.entries.len();
                 self.entries.push((name.to_string(), value));
                 (index, None)
@@ -311,7 +369,14 @@ impl Attributes {
         if !self.contains_key(&name) {
             let is_class = name == "class";
             let is_id = !is_class && name == "id";
-            self.attr_bloom |= attr_bloom_mask(&name);
+            let mask = if is_class {
+                CLASS_ATTR_BLOOM
+            } else if is_id {
+                ID_ATTR_BLOOM
+            } else {
+                attr_bloom_mask(&name)
+            };
+            self.attr_bloom |= mask;
             let index = self.entries.len();
             self.entries.push((name, value));
             if is_class {
@@ -322,8 +387,77 @@ impl Attributes {
         }
     }
 
+    // updates or inserts in one lookup; returns None when the value already matches
+    pub(crate) fn set_if_changed(
+        &mut self,
+        name: &str,
+        value: String,
+    ) -> Option<(Option<String>, usize)> {
+        let is_class = name == "class";
+        let is_id = !is_class && name == "id";
+        let mut mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            0u64
+        };
+        let existing = if self.entries.is_empty() {
+            None
+        } else if is_class {
+            self.class_index.map(|i| i.get() as usize - 1)
+        } else if is_id {
+            self.id_index.map(|i| i.get() as usize - 1)
+        } else {
+            mask = attr_bloom_mask(name);
+            if (self.attr_bloom & mask) == 0 {
+                None
+            } else {
+                self.entries.iter().position(|(key, _)| key == name)
+            }
+        };
+        let (index, replaced) = match existing {
+            Some(index) => {
+                if self.entries[index].1 == value {
+                    return None;
+                }
+                (
+                    index,
+                    Some(std::mem::replace(&mut self.entries[index].1, value)),
+                )
+            }
+            None => {
+                if mask == 0 {
+                    mask = attr_bloom_mask(name);
+                }
+                self.attr_bloom |= mask;
+                let index = self.entries.len();
+                self.entries.push((name.to_string(), value));
+                (index, None)
+            }
+        };
+        if is_class {
+            self.rebuild_class_cache(index);
+        } else if is_id {
+            self.id_index = std::num::NonZeroU32::new((index + 1) as u32);
+        }
+        Some((replaced, index))
+    }
+
     pub fn remove(&mut self, name: &str) -> Option<String> {
-        let index = self.entries.iter().position(|(key, _)| key == name)?;
+        if self.entries.is_empty() {
+            return None;
+        }
+        let index = if name == "class" {
+            self.class_index?.get() as usize - 1
+        } else if name == "id" {
+            self.id_index?.get() as usize - 1
+        } else {
+            if (self.attr_bloom & attr_bloom_mask(name)) == 0 {
+                return None;
+            }
+            self.entries.iter().position(|(key, _)| key == name)?
+        };
         let removed = self.entries.remove(index).1;
         let mut bloom = 0u64;
         for (key, _) in &self.entries {
@@ -645,6 +779,8 @@ pub struct Document {
     has_bidi_content: bool,
     // true once any element carries an inline scroll/view timeline declaration
     has_inline_scroll_timeline: bool,
+    // true once any <q> element is created in the document, avoiding quote walks otherwise
+    has_quote_element: bool,
     // custom properties registered via register_property (CSS.registerProperty)
     registered_properties: Vec<crate::css::PropertyRegistration>,
     // active view transition snapshot state machine, boxed to keep document compact
@@ -680,12 +816,45 @@ pub struct ViewTransitionCapture {
     pub snapshot: Option<ViewTransitionSnapshot>,
 }
 
+impl ViewTransitionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::CapturingOld => "capturing-old",
+            Self::UpdatingDom => "updating-dom",
+            Self::Animating => "animating",
+            Self::Finished => "finished",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewTransitionStatus {
+    pub id: u64,
+    pub phase: ViewTransitionPhase,
+    pub started_at: u64,
+    pub duration_ms: u64,
+    pub elapsed_ms: u64,
+    pub progress: f32,
+    pub group_names: Vec<String>,
+    pub types: Vec<String>,
+}
+
+impl ViewTransitionStatus {
+    pub fn phase_name(&self) -> &'static str {
+        self.phase.as_str()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ViewTransitionSession {
     pub id: u64,
     pub phase: ViewTransitionPhase,
     pub started_at: u64,
     pub default_duration: u64,
+    pub effective_duration: u64,
+    pub types: Vec<String>,
     pub ordered_names: Vec<String>,
     pub old_captures: HashMap<String, ViewTransitionCapture>,
     pub new_captures: HashMap<String, ViewTransitionCapture>,
@@ -842,6 +1011,7 @@ impl Document {
             has_inline_content_visibility: false,
             has_bidi_content: false,
             has_inline_scroll_timeline: false,
+            has_quote_element: false,
             registered_properties: Vec::new(),
             view_transition: None,
             next_view_transition_id: 1,
@@ -990,6 +1160,11 @@ impl Document {
                 .is_some_and(style_mentions_scroll_timeline)
         {
             self.has_inline_scroll_timeline = true;
+        }
+        if !self.has_quote_element
+            && matches!(&kind, NodeKind::Element(element) if element.name == "q")
+        {
+            self.has_quote_element = true;
         }
         if !self.has_bidi_content {
             match &kind {
@@ -1209,6 +1384,12 @@ impl Document {
         self.version
     }
 
+    fn bump_view_transition_versions(&mut self) {
+        self.version = self.version.saturating_add(1);
+        self.selector_version = self.selector_version.saturating_add(1);
+        self.rules_version = self.rules_version.saturating_add(1);
+    }
+
     pub fn start_view_transition(&mut self, clock_ms: u64) -> u64 {
         let id = self.next_view_transition_id;
         self.next_view_transition_id = self.next_view_transition_id.saturating_add(1);
@@ -1217,12 +1398,48 @@ impl Document {
             phase: ViewTransitionPhase::CapturingOld,
             started_at: clock_ms,
             default_duration: 250,
+            effective_duration: 250,
+            types: Vec::new(),
             ordered_names: Vec::new(),
             old_captures: HashMap::default(),
             new_captures: HashMap::default(),
         }));
-        self.version = self.version.saturating_add(1);
+        self.bump_view_transition_versions();
         id
+    }
+
+    // begins a dynamic view transition by capturing the old state in one step,
+    // superseding any prior in-flight transition cleanly
+    pub fn begin_view_transition(
+        &mut self,
+        clock_ms: u64,
+        old_captures: Vec<ViewTransitionCapture>,
+    ) -> Result<u64, &'static str> {
+        self.begin_view_transition_with_types(clock_ms, Vec::new(), old_captures)
+    }
+
+    pub fn begin_view_transition_with_types(
+        &mut self,
+        clock_ms: u64,
+        types: Vec<String>,
+        old_captures: Vec<ViewTransitionCapture>,
+    ) -> Result<u64, &'static str> {
+        if self.view_transition.as_deref().is_some_and(|session| {
+            matches!(
+                session.phase,
+                ViewTransitionPhase::CapturingOld
+                    | ViewTransitionPhase::UpdatingDom
+                    | ViewTransitionPhase::Animating
+            )
+        }) {
+            self.skip_view_transition();
+        }
+        let id = self.start_view_transition(clock_ms);
+        if let Some(session) = self.view_transition.as_deref_mut() {
+            session.types = types;
+        }
+        self.capture_view_transition_old(old_captures)?;
+        Ok(id)
     }
 
     pub fn capture_view_transition_old(
@@ -1248,7 +1465,7 @@ impl Document {
         session.old_captures = map;
         session.ordered_names = order;
         session.phase = ViewTransitionPhase::UpdatingDom;
-        self.version = self.version.saturating_add(1);
+        self.bump_view_transition_versions();
         Ok(())
     }
 
@@ -1256,6 +1473,15 @@ impl Document {
         &mut self,
         captures: Vec<ViewTransitionCapture>,
         clock_ms: u64,
+    ) -> Result<(), &'static str> {
+        self.activate_view_transition_new_state(captures, clock_ms, None)
+    }
+
+    pub fn activate_view_transition_new_state(
+        &mut self,
+        captures: Vec<ViewTransitionCapture>,
+        clock_ms: u64,
+        duration_ms: Option<u64>,
     ) -> Result<(), &'static str> {
         let Some(session) = self.view_transition.as_deref_mut() else {
             return Err("no active view transition");
@@ -1281,9 +1507,18 @@ impl Document {
         session.new_captures = map;
         session.ordered_names.extend(new_order);
         session.started_at = clock_ms;
+        if let Some(duration) = duration_ms {
+            session.effective_duration = duration;
+        }
         session.phase = ViewTransitionPhase::Animating;
-        self.version = self.version.saturating_add(1);
+        self.bump_view_transition_versions();
         Ok(())
+    }
+
+    pub fn set_view_transition_duration(&mut self, duration_ms: u64) {
+        if let Some(session) = self.view_transition.as_deref_mut() {
+            session.effective_duration = duration_ms;
+        }
     }
 
     pub fn advance_view_transition(&mut self, clock_ms: u64, max_duration_ms: u64) -> bool {
@@ -1294,7 +1529,7 @@ impl Document {
             return false;
         }
         let duration = if max_duration_ms == 0 {
-            session.default_duration
+            session.effective_duration
         } else {
             max_duration_ms
         };
@@ -1303,10 +1538,16 @@ impl Document {
             session.old_captures.clear();
             session.new_captures.clear();
             session.ordered_names.clear();
-            self.version = self.version.saturating_add(1);
+            session.types.clear();
+            self.bump_view_transition_versions();
             return false;
         }
         true
+    }
+
+    pub fn poll_view_transition(&mut self, clock_ms: u64) -> ViewTransitionPhase {
+        let _ = self.advance_view_transition(clock_ms, 0);
+        self.view_transition_phase()
     }
 
     pub fn skip_view_transition(&mut self) {
@@ -1315,12 +1556,17 @@ impl Document {
             session.old_captures.clear();
             session.new_captures.clear();
             session.ordered_names.clear();
-            self.version = self.version.saturating_add(1);
+            session.types.clear();
+            self.bump_view_transition_versions();
         }
     }
 
     pub fn view_transition(&self) -> Option<&ViewTransitionSession> {
         self.view_transition.as_deref()
+    }
+
+    pub fn view_transition_id(&self) -> Option<u64> {
+        self.view_transition.as_deref().map(|session| session.id)
     }
 
     pub fn view_transition_phase(&self) -> ViewTransitionPhase {
@@ -1333,15 +1579,73 @@ impl Document {
         self.view_transition_phase() == ViewTransitionPhase::Animating
     }
 
-    pub fn view_transition_phase_name(&self) -> &'static str {
-        match self.view_transition_phase() {
-            ViewTransitionPhase::Idle => "idle",
-            ViewTransitionPhase::CapturingOld => "capturing-old",
-            ViewTransitionPhase::UpdatingDom => "updating-dom",
-            ViewTransitionPhase::Animating => "animating",
-            ViewTransitionPhase::Finished => "finished",
-            ViewTransitionPhase::Skipped => "skipped",
+    pub fn is_view_transition_in_flight(&self) -> bool {
+        matches!(
+            self.view_transition_phase(),
+            ViewTransitionPhase::CapturingOld
+                | ViewTransitionPhase::UpdatingDom
+                | ViewTransitionPhase::Animating
+        )
+    }
+
+    pub fn view_transition_types(&self) -> &[String] {
+        self.view_transition
+            .as_deref()
+            .map_or(&[], |session| session.types.as_slice())
+    }
+
+    pub fn has_view_transition_type(&self, kind: &str) -> bool {
+        self.view_transition_types().iter().any(|t| t == kind)
+    }
+
+    pub fn view_transition_progress(&self, clock_ms: u64) -> f32 {
+        let Some(session) = self.view_transition.as_deref() else {
+            return 0.0;
+        };
+        match session.phase {
+            ViewTransitionPhase::Animating => {
+                let elapsed = clock_ms.saturating_sub(session.started_at);
+                if session.effective_duration == 0 {
+                    1.0
+                } else {
+                    (elapsed as f32 / session.effective_duration as f32).clamp(0.0, 1.0)
+                }
+            }
+            ViewTransitionPhase::Finished => 1.0,
+            ViewTransitionPhase::Idle
+            | ViewTransitionPhase::CapturingOld
+            | ViewTransitionPhase::UpdatingDom
+            | ViewTransitionPhase::Skipped => 0.0,
         }
+    }
+
+    pub fn view_transition_status(&self, clock_ms: u64) -> Option<ViewTransitionStatus> {
+        let session = self.view_transition.as_deref()?;
+        let elapsed_ms = if session.phase == ViewTransitionPhase::Animating {
+            clock_ms.saturating_sub(session.started_at)
+        } else if session.phase == ViewTransitionPhase::Finished {
+            session.effective_duration
+        } else {
+            0
+        };
+        Some(ViewTransitionStatus {
+            id: session.id,
+            phase: session.phase,
+            started_at: session.started_at,
+            duration_ms: session.effective_duration,
+            elapsed_ms,
+            progress: self.view_transition_progress(clock_ms),
+            group_names: session.ordered_names.clone(),
+            types: session.types.clone(),
+        })
+    }
+
+    pub fn view_transition_phase_name(&self) -> &'static str {
+        self.view_transition_phase().as_str()
+    }
+
+    pub fn poll_view_transition_phase_name(&mut self, clock_ms: u64) -> &'static str {
+        self.poll_view_transition(clock_ms).as_str()
     }
 
     pub fn view_transition_group_names(&self) -> Vec<String> {
@@ -1383,6 +1687,11 @@ impl Document {
     #[inline]
     pub(crate) fn has_inline_scroll_timeline(&self) -> bool {
         self.has_inline_scroll_timeline
+    }
+
+    #[inline]
+    pub(crate) fn has_quote_element(&self) -> bool {
+        self.has_quote_element
     }
 
     pub fn register_property(
@@ -1793,6 +2102,25 @@ impl Document {
             })
             .filter_map(|(_, element)| element.attr("content").map(str::to_string))
             .collect()
+    }
+
+    // document color-scheme hint from the first <meta name="color-scheme"> in head
+    pub(crate) fn meta_color_scheme(&self) -> Option<&str> {
+        let root = self.document_element()?;
+        let head = self
+            .element_children(root)
+            .find(|&child| self.element(child).is_some_and(|el| el.name == "head"))
+            .unwrap_or(root);
+        self.element_children(head)
+            .filter_map(|child| self.element(child))
+            .filter(|el| {
+                el.name == "meta"
+                    && el
+                        .attr("name")
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case("color-scheme"))
+            })
+            .filter_map(|el| el.attr("content").map(str::trim))
+            .find(|value| !value.is_empty())
     }
 
     pub fn track_range(&mut self, range: &SharedRange) {
@@ -2623,7 +2951,8 @@ impl Document {
         };
         let key_ref: &str = &key;
         if self.mutations.is_none() && self.element_changes.is_none() {
-            let unblocked = key_ref == "style" && self.blocked_styles.remove(&id);
+            let is_style = key_ref == "style";
+            let unblocked = is_style && self.blocked_styles.remove(&id);
             let NodeKind::Element(element) = &mut self.slots[id.index()]
                 .node
                 .as_mut()
@@ -2632,36 +2961,40 @@ impl Document {
             else {
                 return false;
             };
-            if unblocked {
+            let (old, index) = if unblocked {
                 element.attrs.remove("style");
-            }
-            if !unblocked && element.attr(key_ref) == Some(value.as_str()) {
-                return true;
-            }
-            let old = element.attrs.insert_str(key_ref, value);
+                element
+                    .attrs
+                    .set_if_changed(key_ref, value)
+                    .expect("removed style must insert")
+            } else {
+                let Some(updated) = element.attrs.set_if_changed(key_ref, value) else {
+                    return true;
+                };
+                updated
+            };
             let attr_name = key_ref;
-            let new_value = element.attr(attr_name);
-            let custom_style = attr_name == "style"
+            let new_str = element.attrs.entries[index].1.as_str();
+            let custom_style = is_style
                 && (unblocked
                     || old.as_deref().is_some_and(|v| v.contains("--"))
-                    || new_value.is_some_and(|v| v.contains("--")));
-            let mentions_cv = attr_name == "style"
+                    || new_str.contains("--"));
+            let mentions_cv = is_style
                 && !self.has_inline_content_visibility
-                && new_value.is_some_and(style_mentions_content_visibility);
-            let mentions_timeline = attr_name == "style"
+                && style_mentions_content_visibility(new_str);
+            let mentions_timeline = is_style
                 && !self.has_inline_scroll_timeline
-                && new_value.is_some_and(style_mentions_scroll_timeline);
+                && style_mentions_scroll_timeline(new_str);
             let mentions_bidi = !self.has_bidi_content
-                && ((attr_name == "dir" && new_value.is_some())
-                    || (attr_name == "style" && new_value.is_some_and(style_mentions_bidi)));
-            let changed = (attr_name != "style")
-                .then(|| attribute_change(attr_name, old.as_deref(), new_value));
+                && (attr_name == "dir" || (is_style && style_mentions_bidi(new_str)));
+            let changed =
+                (!is_style).then(|| attribute_change(attr_name, old.as_deref(), Some(new_str)));
             self.version += 1;
             self.mark_written(id);
             if mentions_bidi {
                 self.has_bidi_content = true;
             }
-            if attr_name == "style" {
+            if is_style {
                 self.inline_style_version = next_stamp();
                 if mentions_cv {
                     self.has_inline_content_visibility = true;
@@ -2679,9 +3012,8 @@ impl Document {
             }
             return true;
         }
-        let owned_name = key.into_owned();
-        self.edit_element(id, &owned_name.clone(), |element| {
-            element.attrs.insert(owned_name, value);
+        self.edit_element(id, key_ref, |element| {
+            element.attrs.insert_str(key_ref, value);
         })
         .is_some()
     }
@@ -3404,9 +3736,9 @@ impl Element {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn attr(&self, name: &str) -> Option<&str> {
-        if self.attrs.is_empty() {
+        if (self.attrs.attr_bloom & attr_bloom_mask(name)) == 0 {
             return None;
         }
         if let Some(value) = self.attrs.get(name) {
@@ -4154,6 +4486,17 @@ impl TreeBuilder {
             }
             "dd" | "dt" => {
                 if let Some(index) = self.in_scope(document, &["dd", "dt"], &["dl"]) {
+                    self.stack.truncate(index);
+                }
+            }
+            "rb" | "rtc" => {
+                if let Some(index) = self.in_scope(document, &["rb", "rt", "rtc", "rp"], &["ruby"])
+                {
+                    self.stack.truncate(index);
+                }
+            }
+            "rp" | "rt" => {
+                if let Some(index) = self.in_scope(document, &["rb", "rt", "rp"], &["ruby"]) {
                     self.stack.truncate(index);
                 }
             }

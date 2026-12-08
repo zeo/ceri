@@ -255,6 +255,7 @@ pub(super) enum Native {
     Wasm(super::wasm_api::WasmMember),
     WebGpu(super::webgpu::WebGpuMember),
     WebCodecs(super::webcodecs::WebCodecsMember),
+    MediaRecorder(super::mediarecorder::MediaRecorderMember),
     ImageBitmapWidth,
     ImageBitmapHeight,
     ImageBitmapClose,
@@ -353,6 +354,7 @@ impl Native {
             || matches!(self, Native::Stream(function) if function.is_constructor())
             || matches!(self, Native::Wasm(member) if member.is_constructor())
             || matches!(self, Native::WebCodecs(member) if member.is_constructor())
+            || matches!(self, Native::MediaRecorder(member) if member.is_constructor())
     }
 }
 
@@ -401,8 +403,17 @@ pub(super) struct Intrinsics {
     pub(super) object_prototype: ObjectHandle,
     pub(super) object_proto_shape: u32,
     pub(super) array_proto_shape: u32,
+    pub(super) string_proto_shape: u32,
+    pub(super) string_split_slot: usize,
+    pub(super) string_split_fn: super::object::ObjectWeak,
+    pub(super) regexp_split_slot: usize,
+    pub(super) regexp_split_fn: super::object::ObjectWeak,
+    pub(super) array_pop_slot: usize,
+    pub(super) array_pop_fn: super::object::ObjectWeak,
     pub(super) data_descriptor_shape: Rc<super::object::Shape>,
     pub(super) accessor_descriptor_shape: Rc<super::object::Shape>,
+    pub(super) regexp_template: super::object::ObjectTemplate,
+    pub(super) ctor_proto_template: super::object::ObjectTemplate,
     pub(super) function_prototype: ObjectHandle,
     pub(super) async_function_prototype: ObjectHandle,
     pub(super) generator_function_prototype: ObjectHandle,
@@ -502,6 +513,7 @@ pub(super) struct Intrinsics {
     pub(super) wasm: super::wasm_api::WasmInterfaces,
     pub(super) webgpu: super::webgpu::WebGpuInterfaces,
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
+    pub(super) media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
 fn plain(prototype: &ObjectHandle) -> ObjectHandle {
@@ -644,6 +656,10 @@ impl Intrinsics {
             .matching_prototype(proto, &other.wasm)
             .or_else(|| self.webgpu.matching_prototype(proto, &other.webgpu))
             .or_else(|| self.webcodecs.matching_prototype(proto, &other.webcodecs))
+            .or_else(|| {
+                self.media_recorder
+                    .matching_prototype(proto, &other.media_recorder)
+            })
     }
 
     pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
@@ -707,6 +723,7 @@ impl Intrinsics {
         self.wasm.collect_roots(out);
         self.webgpu.collect_roots(out);
         self.webcodecs.collect_roots(out);
+        self.media_recorder.collect_roots(out);
     }
 }
 
@@ -941,6 +958,7 @@ struct PlatformWebApiIntrinsics {
     wasm: super::wasm_api::WasmInterfaces,
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
+    media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -2588,6 +2606,7 @@ fn init_platform_web_apis(
     object_prototype: &ObjectHandle,
     async_iterator_prototype: &ObjectHandle,
     event_target_prototype: &ObjectHandle,
+    event_prototype: &ObjectHandle,
     error_prototype: &ObjectHandle,
     error: &ObjectHandle,
     hosts: &HashMap<&'static str, ObjectHandle>,
@@ -2628,6 +2647,8 @@ fn init_platform_web_apis(
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs = super::webcodecs::create(build, object_prototype, globals);
+    let media_recorder =
+        super::mediarecorder::create(build, event_target_prototype, event_prototype, globals);
     Box::new(PlatformWebApiIntrinsics {
         navigator_apis,
         streams,
@@ -2641,6 +2662,7 @@ fn init_platform_web_apis(
         wasm,
         webgpu,
         webcodecs,
+        media_recorder,
     })
 }
 
@@ -2701,11 +2723,13 @@ fn create_intrinsics_inner(
         &mut globals,
     );
     let event_target_prototype = dom_web.dom.prototype("EventTarget");
+    let event_prototype = dom_web.events.prototype("Event");
     let platform = init_platform_web_apis(
         &build,
         &object_prototype,
         &iter_arr.async_iterator_prototype,
         &event_target_prototype,
+        &event_prototype,
         &prim.error_prototype,
         &prim.error,
         &intl.hosts,
@@ -2713,18 +2737,73 @@ fn create_intrinsics_inner(
     );
     let object_proto_shape = object_prototype.borrow().shape_id();
     let array_proto_shape = iter_arr.array_prototype.borrow().shape_id();
+    let string_proto_shape = prim.string_prototype.borrow().shape_id();
     let regexp_proto_shape = prom_re.regexp_prototype.borrow().shape_id();
     let regexp_ctor_shape = prom_re.regexp_constructor.borrow().shape_id();
+    let (string_split_slot, string_split_fn) = {
+        let obj = prim.string_prototype.borrow();
+        let slot = obj
+            .slot_position("split")
+            .expect("String.prototype.split slot");
+        match obj.slot_ref("split") {
+            Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
+            _ => unreachable!("String.prototype.split installed"),
+        }
+    };
+    let (regexp_split_slot, regexp_split_fn) = {
+        let obj = prom_re.regexp_prototype.borrow();
+        let slot = obj
+            .slot_position("@@split")
+            .expect("RegExp.prototype[@@split] slot");
+        match obj.slot_ref("@@split") {
+            Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
+            _ => unreachable!("RegExp.prototype[@@split] installed"),
+        }
+    };
+    let (array_pop_slot, array_pop_fn) = {
+        let obj = iter_arr.array_prototype.borrow();
+        let slot = obj.slot_position("pop").expect("Array.prototype.pop slot");
+        match obj.slot_ref("pop") {
+            Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
+            _ => unreachable!("Array.prototype.pop installed"),
+        }
+    };
     let data_descriptor_shape =
         super::object::Shape::from_keys(&["value", "writable", "enumerable", "configurable"]);
     let accessor_descriptor_shape =
         super::object::Shape::from_keys(&["get", "set", "enumerable", "configurable"]);
+    let mut regexp_seed = JsObject::with_prototype(None, ObjectClass::Ordinary);
+    regexp_seed.define(
+        "lastIndex".to_string(),
+        Property {
+            slot: Slot::Data(Value::Number(0.0)),
+            enumerable: false,
+            writable: true,
+            configurable: false,
+        },
+    );
+    let regexp_template = regexp_seed.template().expect("regexp template");
+    let mut ctor_proto_seed = JsObject::with_prototype(None, ObjectClass::Ordinary);
+    ctor_proto_seed.define(
+        "constructor".to_string(),
+        Property::hidden(Value::Undefined),
+    );
+    let ctor_proto_template = ctor_proto_seed.template().expect("ctor proto template");
     let intrinsics = Intrinsics {
         object_prototype,
         object_proto_shape,
         array_proto_shape,
+        string_proto_shape,
+        string_split_slot,
+        string_split_fn,
+        regexp_split_slot,
+        regexp_split_fn,
+        array_pop_slot,
+        array_pop_fn,
         data_descriptor_shape,
         accessor_descriptor_shape,
+        regexp_template,
+        ctor_proto_template,
         function_prototype,
         async_function_prototype: iter_arr.async_function_prototype,
         generator_function_prototype: iter_arr.generator_function_prototype,
@@ -2822,6 +2901,7 @@ fn create_intrinsics_inner(
         wasm: platform.wasm,
         webgpu: platform.webgpu,
         webcodecs: platform.webcodecs,
+        media_recorder: platform.media_recorder,
     };
     let tracked = build
         .tracked
@@ -2861,7 +2941,7 @@ impl ScriptRuntime {
     }
 
     // an indirect eval: its source runs as sloppy global code
-    fn evaluate_indirect(&mut self, source: &str) -> Result<Value, ScriptError> {
+    fn evaluate_indirect(&mut self, source: &JsStr) -> Result<Value, ScriptError> {
         let (code, scope) = self.instantiate_eval(source, false, EvalContext::default(), None)?;
         self.run_eval_code(code, scope)
     }
@@ -2873,12 +2953,12 @@ impl ScriptRuntime {
     // names it lacks
     pub(super) fn instantiate_eval(
         &mut self,
-        source: &str,
+        source: &JsStr,
         strict: bool,
         context: EvalContext,
         scope: Option<ScopeRef>,
     ) -> Result<(Rc<Code>, ScopeRef), ScriptError> {
-        let script = super::parser::parse_eval(source, strict, context)
+        let script = super::parser::parse_eval_js(source, strict, context)
             .map_err(|error| self.throw_error("SyntaxError", error.message))?;
         let mut chain = Vec::new();
         let mut walk = scope.clone();
@@ -3038,29 +3118,38 @@ impl ScriptRuntime {
         heap: &super::heap::Heap,
         property: super::object::PropertyRef<'_>,
     ) -> Value {
-        let (shape, slots) = match property.slot {
-            Slot::Data(value) => (
-                self.intrinsics.data_descriptor_shape.clone(),
-                vec![
-                    Slot::Data(value.resolve()),
-                    Slot::Data(Value::Bool(property.writable)),
-                    Slot::Data(Value::Bool(property.enumerable)),
-                    Slot::Data(Value::Bool(property.configurable)),
-                ],
-            ),
-            Slot::Accessor(accessors) => (
-                self.intrinsics.accessor_descriptor_shape.clone(),
-                vec![
-                    Slot::Data(accessors.get.clone().unwrap_or(Value::Undefined)),
-                    Slot::Data(accessors.set.clone().unwrap_or(Value::Undefined)),
-                    Slot::Data(Value::Bool(property.enumerable)),
-                    Slot::Data(Value::Bool(property.configurable)),
-                ],
-            ),
+        let shape = match property.slot {
+            Slot::Data(_) => self.intrinsics.data_descriptor_shape.clone(),
+            Slot::Accessor(_) => self.intrinsics.accessor_descriptor_shape.clone(),
         };
-        let object = heap.alloc_object_fast(JsObject::from_shape(
+        let props = unsafe {
+            super::object::Properties::fill4(heap, |base| match property.slot {
+                Slot::Data(value) => {
+                    base.write(Slot::Data(value.resolve()));
+                    base.add(1)
+                        .write(Slot::Data(Value::Bool(property.writable)));
+                    base.add(2)
+                        .write(Slot::Data(Value::Bool(property.enumerable)));
+                    base.add(3)
+                        .write(Slot::Data(Value::Bool(property.configurable)));
+                }
+                Slot::Accessor(accessors) => {
+                    base.write(Slot::Data(
+                        accessors.get.clone().unwrap_or(Value::Undefined),
+                    ));
+                    base.add(1).write(Slot::Data(
+                        accessors.set.clone().unwrap_or(Value::Undefined),
+                    ));
+                    base.add(2)
+                        .write(Slot::Data(Value::Bool(property.enumerable)));
+                    base.add(3)
+                        .write(Slot::Data(Value::Bool(property.configurable)));
+                }
+            })
+        };
+        let object = heap.alloc_object_fast(JsObject::from_shape_filled4(
             shape,
-            slots,
+            props,
             Some(self.intrinsics.object_prototype.clone()),
         ));
         Value::Object(object)
@@ -3458,6 +3547,25 @@ impl ScriptRuntime {
     ) -> Result<(Property, [bool; 6]), ScriptError> {
         if is_primitive(value) {
             return Err(self.type_error("Property description must be an object"));
+        }
+        if let Value::Object(desc_h) = value {
+            let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+            if let Some(desc_obj) = unsafe { heap.object_ref(desc_h) }
+                && matches!(desc_obj.class, ObjectClass::Ordinary)
+                && !desc_obj.is_orphan()
+            {
+                let proto_clean = match &desc_obj.prototype {
+                    None => true,
+                    Some(p) => {
+                        ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype)
+                            && unsafe { heap.object_ref(p) }
+                                .is_some_and(|o| o.shape_id == self.intrinsics.object_proto_shape)
+                    }
+                };
+                if proto_clean && let Some(parsed) = desc_obj.extract_plain_descriptor(heap) {
+                    return Ok(parsed);
+                }
+            }
         }
         let mut present = [false; 6];
         let mut read =
@@ -3921,7 +4029,21 @@ impl ScriptRuntime {
     pub(super) fn array_like_values(&mut self, value: &Value) -> Result<Vec<Value>, ScriptError> {
         match value {
             Value::Undefined | Value::Null => Ok(Vec::new()),
-            Value::Array(array) => Ok(array.borrow().to_vec()),
+            Value::Array(array) => {
+                let list = {
+                    let borrowed = array.borrow();
+                    (borrowed.extra.is_none()
+                        && !borrowed
+                            .values
+                            .iter()
+                            .any(|v| matches!(v, Value::Uninitialized)))
+                    .then(|| borrowed.to_vec())
+                };
+                match list {
+                    Some(values) => Ok(values),
+                    None => self.array_like_list(value),
+                }
+            }
             Value::Object(_) | Value::TypedArray(_) => self.array_like_list(value),
             _ => Err(self.type_error("CreateListFromArrayLike called on non-object")),
         }
@@ -4144,6 +4266,7 @@ impl ScriptRuntime {
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::WebGpu(member) => self.call_webgpu(member, this, arguments),
             Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
+            Native::MediaRecorder(member) => self.call_media_recorder(*member, this, arguments),
             Native::ImageBitmapWidth | Native::ImageBitmapHeight | Native::ImageBitmapClose => {
                 self.call_image_bitmap(native, this)
             }
@@ -4246,43 +4369,73 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn call_object_assign(
-        &mut self,
-        first: Value,
-        arguments: Vec<Value>,
-    ) -> Result<Value, ScriptError> {
-        let target = self.coerce_object(first)?;
-        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        for source in arguments.into_iter().skip(1) {
-            if matches!(source, Value::Undefined | Value::Null) {
-                continue;
-            }
-            let from = self.coerce_object(source)?;
-            if let (Value::Object(target_h), Value::Object(from_h)) = (&target, &from)
-                && !ObjectHandle::ptr_eq(target_h, from_h)
-            {
-                let fast_entries = {
-                    let target_ok = unsafe { heap.object_ref(target_h) }.is_some_and(|t| {
-                        matches!(t.class, ObjectClass::Ordinary)
-                            && t.has_no_accessors()
-                            && match t.own_prototype() {
-                                None => true,
-                                Some(p) => {
-                                    ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype)
-                                        && unsafe { heap.object_ref(p) }.is_some_and(|o| {
-                                            o.shape_id() == self.intrinsics.object_proto_shape
-                                        })
-                                }
-                            }
-                    });
-                    if target_ok {
-                        let fb = from_h.borrow();
-                        if matches!(fb.class, ObjectClass::Ordinary)
-                            && fb.has_no_indexed_keys()
-                            && fb.has_no_accessors()
+    pub(super) fn try_object_assign_plain(
+        &self,
+        heap: &super::heap::Heap,
+        target_h: &ObjectHandle,
+        sources: &[Value],
+    ) -> usize {
+        let target_ok = unsafe { heap.object_ref(target_h) }.is_some_and(|t| {
+            matches!(t.class, ObjectClass::Ordinary)
+                && !t.is_orphan()
+                && t.extensible
+                && t.has_no_accessors()
+                && match t.own_prototype() {
+                    None => true,
+                    Some(p) => {
+                        ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype)
+                            && unsafe { heap.object_ref(p) }
+                                .is_some_and(|o| o.shape_id() == self.intrinsics.object_proto_shape)
+                    }
+                }
+        });
+        if !target_ok {
+            return 0;
+        }
+        let mut done = 0usize;
+        for source in sources {
+            match source {
+                Value::Undefined | Value::Null => {
+                    done += 1;
+                    continue;
+                }
+                Value::Object(from_h) => {
+                    if ObjectHandle::ptr_eq(target_h, from_h) {
+                        let ok = unsafe { heap.object_ref(from_h) }.is_some_and(|fb| {
+                            matches!(fb.class, ObjectClass::Ordinary)
+                                && !fb.is_orphan()
+                                && fb.has_no_indexed_keys()
+                                && fb.has_no_accessors()
+                                && fb.slots().iter().all(|slot| {
+                                    matches!(
+                                        slot,
+                                        Slot::Data(v)
+                                            if !matches!(v, Value::Binding(_) | Value::ConstBinding(_))
+                                    )
+                                })
+                        });
+                        if ok {
+                            done += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let extracted = {
+                        let Some(fb) = (unsafe { heap.object_ref(from_h) }) else {
+                            break;
+                        };
+                        if !matches!(fb.class, ObjectClass::Ordinary)
+                            || fb.is_orphan()
+                            || !fb.has_no_indexed_keys()
+                            || !fb.has_no_accessors()
+                            || fb.slots().len() > 8
                         {
+                            None
+                        } else {
                             let mut ok = true;
-                            let mut list = Vec::with_capacity(fb.slots().len());
+                            let mut count = 0usize;
+                            let mut indices = [0u8; 8];
+                            let mut vals = [const { Value::Undefined }; 8];
                             for (index, (key, slot)) in
                                 fb.shape_keys().iter().zip(fb.slots()).enumerate()
                             {
@@ -4303,28 +4456,64 @@ impl ScriptRuntime {
                                     ok = false;
                                     break;
                                 }
-                                list.push((key.clone(), val.clone()));
+                                indices[count] = index as u8;
+                                vals[count] = val.clone();
+                                count += 1;
                             }
-                            ok.then_some(list)
-                        } else {
-                            None
+                            ok.then(|| (fb.shape.clone(), count, indices, vals))
                         }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(entries) = fast_entries {
-                    for (key, value) in entries {
-                        let res = target_h
-                            .borrow_mut()
-                            .set_own_plain_data_or_add(target_h, heap, &key, value);
-                        if let Err(value) = res {
-                            self.set_property(&target, &key, value, true)?;
+                    };
+                    let Some((from_shape, count, indices, mut vals)) = extracted else {
+                        break;
+                    };
+                    let Some(target_obj) = (unsafe { heap.object_mut(target_h) }) else {
+                        break;
+                    };
+                    for i in 0..count {
+                        let key = &from_shape.keys[indices[i] as usize];
+                        let val = std::mem::replace(&mut vals[i], Value::Undefined);
+                        if let Err(returned) = target_obj.set_own_plain_data_or_add(
+                            target_h,
+                            heap,
+                            &self.intrinsics.object_prototype,
+                            self.intrinsics.object_proto_shape,
+                            key,
+                            val,
+                        ) {
+                            returned.fast_drop();
+                            for leftover in vals.iter_mut().take(count).skip(i + 1) {
+                                std::mem::replace(leftover, Value::Undefined).fast_drop();
+                            }
+                            return done;
                         }
                     }
-                    continue;
+                    done += 1;
                 }
+                _ => break,
             }
+        }
+        done
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_object_assign(
+        &mut self,
+        first: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let target = self.coerce_object(first)?;
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let mut skip = 1usize;
+        if let Value::Object(target_h) = &target
+            && arguments.len() > 1
+        {
+            skip += self.try_object_assign_plain(heap, target_h, &arguments[1..]);
+        }
+        for source in arguments.into_iter().skip(skip) {
+            if matches!(source, Value::Undefined | Value::Null) {
+                continue;
+            }
+            let from = self.coerce_object(source)?;
             let keys = self.all_own_property_keys(&from)?;
             for key in keys {
                 if let Some(prop) = self.own_property_of(&from, &key)?
@@ -5068,7 +5257,7 @@ impl ScriptRuntime {
                 let Value::String(text) = first.resolve() else {
                     return Err(self.type_error("RegExp.escape requires a string"));
                 };
-                Ok(Value::String(regexp_escape(&text).into()))
+                Ok(Value::String(regexp_escape_js(&text).into()))
             }
             Native::ErrorStackGet => {
                 if is_primitive(&this) {
@@ -5674,7 +5863,7 @@ impl ScriptRuntime {
                 for value in arguments {
                     units.push(to_uint32_from(self.coerce_number(value)?) as u16);
                 }
-                Ok(Value::String(String::from_utf16_lossy(&units).into()))
+                Ok(Value::String(JsStr::from_utf16(&units)))
             }
             Native::ArrayConstructor => {
                 self.construct_native(Native::ArrayConstructor, arguments, Value::Undefined, None)
@@ -6334,6 +6523,9 @@ impl ScriptRuntime {
             Native::VttCueConstructor => self.construct_vtt_cue(arguments, new_target),
             Native::Wasm(member) => self.construct_wasm(&member, arguments, new_target),
             Native::WebCodecs(member) => self.construct_webcodecs(&member, arguments, new_target),
+            Native::MediaRecorder(member) => {
+                self.construct_media_recorder(member, arguments, new_target)
+            }
             Native::Codec(method) => {
                 self.call_codec(method, Value::Undefined, arguments, Some(new_target))
             }
@@ -6676,11 +6868,9 @@ pub(super) fn builtin_own_property(builtin: &Builtin, key: &str) -> Option<Prope
     })
 }
 
-fn string_own_property(text: &str, key: &str) -> Option<Property> {
+fn string_own_property(text: &JsStr, key: &str) -> Option<Property> {
     if key == "length" {
-        return Some(fixed(Value::Number(
-            super::strings::utf16_length(text) as f64
-        )));
+        return Some(fixed(Value::Number(text.utf16_len() as f64)));
     }
     let index = array_index(key)?;
     super::strings::unit_at(text, index as usize).map(|unit| Property {
@@ -6736,37 +6926,73 @@ fn number_to_radix(value: f64, radix: u32) -> String {
     text
 }
 
+fn regexp_escape_char(index: usize, character: char, escaped: &mut String) {
+    let code = u32::from(character);
+    let hex = || {
+        if code <= 0xff {
+            format!("\\x{code:02x}")
+        } else {
+            format!("\\u{code:04x}")
+        }
+    };
+    let piece = match character {
+        _ if index == 0 && character.is_ascii_alphanumeric() => hex(),
+        _ if "^$\\.*+?()[]{}|/".contains(character) => format!("\\{character}"),
+        '\t' => "\\t".to_string(),
+        '\n' => "\\n".to_string(),
+        '\u{b}' => "\\v".to_string(),
+        '\u{c}' => "\\f".to_string(),
+        '\r' => "\\r".to_string(),
+        _ if ",-=<>#&!%:;@~'`\"".contains(character)
+            || character.is_whitespace()
+            || character == '\u{feff}' =>
+        {
+            hex()
+        }
+        _ => character.to_string(),
+    };
+    escaped.push_str(&piece);
+}
+
+pub(super) fn regexp_escape_js(text: &JsStr) -> String {
+    let Some(units) = text.surrogate_units() else {
+        return regexp_escape(text);
+    };
+    let mut escaped = String::with_capacity(units.len() * 6);
+    let mut i = 0;
+    let mut cp_idx = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xd800..0xdc00).contains(&u)
+            && let Some(&low) = units.get(i + 1)
+            && (0xdc00..0xe000).contains(&low)
+        {
+            let cp = 0x10000 + ((u32::from(u) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
+            if let Some(ch) = char::from_u32(cp) {
+                regexp_escape_char(cp_idx, ch, &mut escaped);
+            }
+            i += 2;
+        } else if (0xd800..0xe000).contains(&u) {
+            escaped.push_str(&format!("\\u{u:04x}"));
+            i += 1;
+        } else {
+            if let Some(ch) = char::from_u32(u32::from(u)) {
+                regexp_escape_char(cp_idx, ch, &mut escaped);
+            }
+            i += 1;
+        }
+        cp_idx += 1;
+    }
+    escaped
+}
+
 // a string as a pattern that matches it exactly: syntax characters take a backslash, and a
 // leading letter or digit, punctuators and white space are written as escapes, so the result
 // can follow anything in a larger pattern
 pub(super) fn regexp_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len() * 2);
     for (index, character) in text.chars().enumerate() {
-        let code = u32::from(character);
-        let hex = || {
-            if code <= 0xff {
-                format!("\\x{code:02x}")
-            } else {
-                format!("\\u{code:04x}")
-            }
-        };
-        let piece = match character {
-            _ if index == 0 && character.is_ascii_alphanumeric() => hex(),
-            _ if "^$\\.*+?()[]{}|/".contains(character) => format!("\\{character}"),
-            '\t' => "\\t".to_string(),
-            '\n' => "\\n".to_string(),
-            '\u{b}' => "\\v".to_string(),
-            '\u{c}' => "\\f".to_string(),
-            '\r' => "\\r".to_string(),
-            _ if ",-=<>#&!%:;@~'`\"".contains(character)
-                || character.is_whitespace()
-                || character == '\u{feff}' =>
-            {
-                hex()
-            }
-            _ => character.to_string(),
-        };
-        escaped.push_str(&piece);
+        regexp_escape_char(index, character, &mut escaped);
     }
     escaped
 }

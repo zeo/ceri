@@ -4,7 +4,7 @@ use ceri_engine::{
     A11yNode, AccessibilityAction, AccessibilitySnapshot, LivePoliteness, SharedAccessibility,
     Toggle, WindowAccessibility,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -457,6 +457,7 @@ impl AxTree {
         fallback_title: &str,
     ) -> Self {
         let mut elements = BTreeMap::new();
+        let mut seen_ids = BTreeSet::new();
         let mut order = Vec::with_capacity(snapshot.nodes.len());
         let title = if snapshot.title.is_empty() {
             fallback_title.to_string()
@@ -466,11 +467,23 @@ impl AxTree {
         for (index, node) in snapshot.nodes.iter().enumerate() {
             let is_root = index == 0;
             let raw_id = node.node.raw();
-            let parent_id = node.parent.map(|parent| snapshot.nodes[parent].node.raw());
+            if !seen_ids.insert(raw_id) {
+                continue;
+            }
+            let parent_id = node
+                .parent
+                .and_then(|parent| {
+                    (parent != index)
+                        .then(|| snapshot.nodes.get(parent))
+                        .flatten()
+                })
+                .map(|n| n.node.raw());
             let child_ids = snapshot
                 .children_of(index)
                 .into_iter()
-                .map(|child| snapshot.nodes[child].node.raw())
+                .filter(|&child| child != index)
+                .filter_map(|child| snapshot.nodes.get(child).map(|n| n.node.raw()))
+                .filter(|&cid| cid != raw_id)
                 .collect();
             let mapping = map_role(&node.role, is_root, node.password);
             let value = if let Some(toggle) = node.toggle {
@@ -550,7 +563,8 @@ impl AxTree {
         let focused_id = snapshot
             .focused
             .and_then(|idx| snapshot.nodes.get(idx))
-            .map(|node| node.node.raw());
+            .map(|node| node.node.raw())
+            .filter(|id| elements.contains_key(id));
         Self {
             root_id,
             focused_id,
@@ -591,18 +605,35 @@ impl AxTree {
         self.focused_id.and_then(|id| self.elements.get(&id))
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn hit_test(&self, point: AxPoint) -> Option<&AxElement> {
         let root_id = self.root_id?;
-        fn walk(tree: &AxTree, id: u64, point: AxPoint) -> Option<&AxElement> {
-            let elem = tree.elements.get(&id)?;
-            for &child in elem.child_ids.iter().rev() {
-                if let Some(hit) = walk(tree, child, point) {
-                    return Some(hit);
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return self.elements.get(&root_id);
+        }
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![(root_id, false)];
+        while let Some((id, checked_children)) = stack.pop() {
+            let Some(elem) = self.elements.get(&id) else {
+                continue;
+            };
+            if checked_children {
+                if elem.visible && elem.frame.contains(point) {
+                    return Some(elem);
+                }
+                continue;
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            stack.push((id, true));
+            for &child in &elem.child_ids {
+                if child != id && !visited.contains(&child) {
+                    stack.push((child, false));
                 }
             }
-            (elem.visible && elem.frame.contains(point)).then_some(elem)
         }
-        walk(self, root_id, point).or_else(|| self.elements.get(&root_id))
+        self.elements.get(&root_id)
     }
 }
 
@@ -638,14 +669,15 @@ impl AxNotification {
     }
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
 pub fn diff_trees(prev: Option<&AxTree>, next: &AxTree) -> Vec<AxNotification> {
     let mut events = Vec::new();
-    let Some(root_id) = next.root_id else {
+    let Some(root_id) = next.root_id.filter(|id| next.elements.contains_key(id)) else {
         return events;
     };
     let Some(prev) = prev else {
         events.push(AxNotification::simple(AX_LAYOUT_CHANGED, root_id));
-        if let Some(focused) = next.focused_id {
+        if let Some(focused) = next.focused_id.filter(|id| next.elements.contains_key(id)) {
             events.push(AxNotification::simple(
                 AX_FOCUSED_UI_ELEMENT_CHANGED,
                 focused,
@@ -672,7 +704,7 @@ pub fn diff_trees(prev: Option<&AxTree>, next: &AxTree) -> Vec<AxNotification> {
         events.push(AxNotification::simple(AX_TITLE_CHANGED, root_id));
     }
     if prev.focused_id != next.focused_id
-        && let Some(focused) = next.focused_id
+        && let Some(focused) = next.focused_id.filter(|id| next.elements.contains_key(id))
     {
         events.push(AxNotification::simple(
             AX_FOCUSED_UI_ELEMENT_CHANGED,
@@ -851,7 +883,10 @@ impl MacAccessibilityBridge {
         let Some(index) = snapshot.index_of(raw_id) else {
             return false;
         };
-        let Some(engine_action) = action_to_engine(action, &snapshot.nodes[index]) else {
+        let Some(node) = snapshot.nodes.get(index) else {
+            return false;
+        };
+        let Some(engine_action) = action_to_engine(action, node) else {
             return false;
         };
         shared.send_action(engine_action)
@@ -868,7 +903,9 @@ impl MacAccessibilityBridge {
         let Some(index) = snapshot.index_of(raw_id) else {
             return false;
         };
-        let node = &snapshot.nodes[index];
+        let Some(node) = snapshot.nodes.get(index) else {
+            return false;
+        };
         if node.disabled || node.read_only {
             return false;
         }
@@ -886,7 +923,9 @@ impl MacAccessibilityBridge {
         let Some(index) = snapshot.index_of(raw_id) else {
             return false;
         };
-        let node = &snapshot.nodes[index];
+        let Some(node) = snapshot.nodes.get(index) else {
+            return false;
+        };
         if node.disabled || !node.focusable {
             return false;
         }
@@ -2174,5 +2213,128 @@ mod tests {
         // repeated sync without mutations emits zero announcements
         assert!(bridge.sync_and_notify().is_empty());
         worker.shutdown();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn mutate_ax_fuzz_snapshot(base: &AccessibilitySnapshot, seed: u64) -> AccessibilitySnapshot {
+        let mut s = seed ^ 0xA5A5_5A5A_1234_5678;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut snap = base.clone();
+        if seed.is_multiple_of(50) {
+            snap.nodes.clear();
+            snap.focused = Some(1);
+            return snap;
+        }
+        if (seed % 80) == 1 {
+            // deep chain > 2000 nodes verifies iterative hit_test without stack overflow
+            let proto = snap.nodes[0].clone();
+            snap.nodes.clear();
+            for i in 0..2200usize {
+                let mut node = proto.clone();
+                node.node = base.nodes[i % base.nodes.len()].node;
+                node.parent = i.checked_sub(1);
+                node.first_child = (i + 1 < 2200).then_some(i + 1);
+                node.last_child = node.first_child;
+                node.prev_sibling = None;
+                node.next_sibling = None;
+                node.bounds = Some([0.0, 0.0, 200.0, 200.0]);
+                node.visible = true;
+                snap.nodes.push(node);
+            }
+        }
+        let n = snap.nodes.len();
+        if (seed % 29) == 2 && n >= 2 {
+            let dup = snap.nodes[0].node;
+            let slot = (next_u64() as usize) % n;
+            snap.nodes[slot].node = dup;
+        }
+        let ops = 1 + ((next_u64() as usize) % 6);
+        for _ in 0..ops {
+            let idx = (next_u64() as usize) % n;
+            let target = match next_u64() % 6 {
+                0 => Some(n + ((next_u64() as usize) % 5)),
+                1 => Some(usize::MAX),
+                2 => Some(idx),
+                3 => None,
+                _ => Some((next_u64() as usize) % n),
+            };
+            match next_u64() % 6 {
+                0 => snap.nodes[idx].parent = target,
+                1 => snap.nodes[idx].first_child = target,
+                2 => snap.nodes[idx].last_child = target,
+                3 => snap.nodes[idx].prev_sibling = target,
+                4 => snap.nodes[idx].next_sibling = target,
+                _ => snap.focused = target,
+            }
+            if (next_u64() & 1) == 1 {
+                snap.nodes[idx].bounds = match next_u64() % 3 {
+                    0 => Some([f32::NAN, 1.0, 10.0, 10.0]),
+                    1 => Some([5.0, 5.0, f32::INFINITY, 20.0]),
+                    _ => Some([2.0, 2.0, 80.0, 40.0]),
+                };
+                snap.nodes[idx].visible = (next_u64() & 2) != 0;
+                snap.nodes[idx].value = Some(format!("v{}", next_u64() % 31));
+            }
+        }
+        snap
+    }
+
+    #[test]
+    fn fuzz_500_nsaccessibility_tree_diff_and_hit_test_never_panic() {
+        let worker = spawn_worker(
+            r#"<title>AX Fuzz</title>
+            <div id="live" role="status">Idle</div>
+            <button id="b1">One</button>
+            <input id="t1" type="text" value="init">
+            <input id="c1" type="checkbox" checked>"#,
+        );
+        let base = worker
+            .accessibility()
+            .activate_and_fetch()
+            .expect("base snapshot");
+        worker.shutdown();
+
+        let metrics = ScreenMetrics {
+            window_width: 640.0,
+            window_height: 480.0,
+            scale: 2.0,
+            ..ScreenMetrics::default()
+        };
+        let mut prev_tree = AxTree::from_snapshot(&base, metrics, "AX Fuzz");
+        for case in 0..500u64 {
+            let snap = mutate_ax_fuzz_snapshot(&base, case);
+            let _ = ceri_engine::diff_accessibility_snapshots(None, &snap);
+            let mut tree = AxTree::from_snapshot(&snap, metrics, "AX Fuzz");
+            // also inject dangling root/focused/child raw ids directly on tree
+            if case.is_multiple_of(17)
+                && let Some(first_id) = tree.order.first().copied()
+            {
+                if let Some(root) = tree.elements.get_mut(&first_id) {
+                    root.child_ids.push(0xDEAD_BEEF_CAFE_0000);
+                    root.child_ids.push(first_id);
+                }
+                tree.focused_id = Some(0xDEAD_BEEF_CAFE_1111);
+            }
+            let _ = diff_trees(None, &tree);
+            let _ = diff_trees(Some(&prev_tree), &tree);
+            let _ = tree.hit_test(AxPoint { x: 20.0, y: 20.0 });
+            let _ = tree.hit_test(AxPoint {
+                x: f64::NAN,
+                y: 20.0,
+            });
+            let _ = tree.focused();
+            if let Some(root) = tree.root() {
+                let _ = tree.children_of(root.raw_id);
+            }
+            prev_tree = tree;
+            if let Some(first) = snap.nodes.first() {
+                let _ = first.node.raw();
+            }
+        }
     }
 }

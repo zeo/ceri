@@ -895,8 +895,14 @@ fn print_pdf_capture(
         .advance_time(1000)
         .map_err(|error| error.to_string())?;
     let document = host.render_print_pages(options)?;
+    let accessibility = host.accessibility_snapshot();
     let pages = document.pages.len();
-    let written = crate::print::write_pdf(&document, &output)?;
+    let written = crate::print::write_tagged_pdf(
+        &document,
+        accessibility.as_ref(),
+        &crate::print::PdfUaOptions::default(),
+        &output,
+    )?;
     println!(
         "{} {status}, printed {pages} page(s) ({written} bytes) to {}",
         config.start_url,
@@ -1019,12 +1025,11 @@ fn capture_sandboxed(
 #[cfg_attr(debug_assertions, inline(never))]
 fn create_packaged_browser(
     assets: Arc<AssetOrigin>,
-    storage: &Path,
     allowed_origins: Vec<String>,
     files: FileScope,
     dev: Option<DevServer>,
-) -> Result<Box<Browser>, String> {
-    let browser = Browser::with_resource_provider(
+) -> Box<Browser> {
+    Box::new(Browser::with_resource_provider(
         ResourceBundle::default(),
         Rc::new(PackagedAssets {
             assets,
@@ -1032,15 +1037,20 @@ fn create_packaged_browser(
             files,
             dev,
         }),
-    )
-    .with_storage_directory(storage)
-    .map_err(|error| {
-        format!(
-            "could not open the app storage bucket {}: {error}",
-            storage.display()
-        )
-    })?;
-    Ok(Box::new(browser))
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn attach_browser_storage(browser: Box<Browser>, storage: &Path) -> Result<Box<Browser>, String> {
+    (*browser)
+        .with_storage_directory(storage)
+        .map(Box::new)
+        .map_err(|error| {
+            format!(
+                "could not open the app storage bucket {}: {error}",
+                storage.display()
+            )
+        })
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -1062,21 +1072,31 @@ fn attach_browser_devices(browser: Box<Browser>) -> Box<Browser> {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn attach_browser_policy(
+fn attach_browser_policy(browser: Box<Browser>) -> Box<Browser> {
+    Box::new(
+        (*browser)
+            .with_time_zone(Rc::new(DesktopTimeZone))
+            .with_file_picker(Rc::new(DesktopFilePicker)),
+    )
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn attach_browser_csp(
     browser: Box<Browser>,
     content_security_policy: Option<String>,
 ) -> Box<Browser> {
-    let browser = (*browser)
-        .with_time_zone(Rc::new(DesktopTimeZone))
-        .with_file_picker(Rc::new(DesktopFilePicker));
-    let browser = match content_security_policy {
-        Some(policy) => browser.with_content_security_policy(policy),
+    match content_security_policy {
+        Some(policy) => Box::new((*browser).with_content_security_policy(policy)),
         None => browser,
-    };
-    Box::new(match user_locale() {
-        Some(locale) => browser.with_locale(locale),
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn attach_browser_locale(browser: Box<Browser>) -> Box<Browser> {
+    match user_locale() {
+        Some(locale) => Box::new((*browser).with_locale(locale)),
         None => browser,
-    })
+    }
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -1091,10 +1111,13 @@ fn build_browser(
 ) -> Result<Browser, String> {
     fs::create_dir_all(&storage)
         .map_err(|error| format!("could not create {}: {error}", storage.display()))?;
-    let browser = create_packaged_browser(assets, &storage, allowed_origins, files, dev)?;
+    let browser = create_packaged_browser(assets, allowed_origins, files, dev);
+    let browser = attach_browser_storage(browser, &storage)?;
     let browser = attach_browser_runtime(browser, bridge);
     let browser = attach_browser_devices(browser);
-    let browser = attach_browser_policy(browser, content_security_policy);
+    let browser = attach_browser_policy(browser);
+    let browser = attach_browser_csp(browser, content_security_policy);
+    let browser = attach_browser_locale(browser);
     Ok(*browser)
 }
 
@@ -1559,8 +1582,8 @@ mod tests {
                 }
             </style></head><body>
                 <div class="only-screen"></div>
-                <div class="lead"></div>
-                <div class="next"></div>
+                <div class="lead"><h1 style="font-size:8px;line-height:8px">CLI Heading</h1><p style="font-size:8px;line-height:8px">CLI body</p></div>
+                <div class="next"><h2 style="font-size:8px;line-height:8px">Second Section</h2></div>
             </body></html>"#,
         )
         .expect("write index.html");
@@ -1619,5 +1642,10 @@ mod tests {
         assert!(px(0, 80, 72)[1] >= 140);
         assert_eq!(px(1, 80, 8), [255, 255, 255]);
         assert!(px(1, 80, 40)[2] >= 200);
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/MarkInfo << /Marked true >>"));
+        assert!(raw.contains("/StructTreeRoot "));
+        assert!(raw.contains("/Type /Outlines"));
+        assert!(raw.contains("/Title (CLI Heading)"));
     }
 }

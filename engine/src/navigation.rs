@@ -12270,7 +12270,7 @@ A</div>
                 @media screen and (min-width: 100px) { @media (orientation: landscape) { #media { color: rgb(0, 128, 0) } } }
                 @media print, (max-width: 50px) { #media2 { color: rgb(255, 0, 0) } }
                 @media not print and (width >= 300px) { #media2 { width: 10px } }
-                @supports (display: grid) and (display: contents) and (not (display: ruby)) { #supports { color: rgb(0, 128, 0) } }
+                @supports (display: grid) and (display: contents) and (not (display: run-in)) { #supports { color: rgb(0, 128, 0) } }
                 @supports selector(:has(a)) or (display: nonsense) { #supports { width: 20px } }
                 .card { color: rgb(255, 0, 0); & .title { color: rgb(0, 128, 0) } &.wide { width: 30px } @media (min-width: 1px) { background-color: rgb(0, 0, 255) } }
                 #calc { width: calc((100px - 2 * 10px) / 4 + 1px) }
@@ -15156,7 +15156,7 @@ A</div>
             ) -> Result<Option<ResourceResponse>, NavigationError> {
                 let html = r##"<!doctype html><html><head><style>
                     @layer properties {
-                        @supports((-webkit-hyphens:none)and(not(margin-trim:inline)))or((display:flex)and(not(display:ruby))) {
+                        @supports((-webkit-hyphens:none)and(not(margin-trim:inline)))or((display:flex)and(not(display:run-in))) {
                             * { --tw-x: 0; --tw-y: 0; }
                         }
                     }

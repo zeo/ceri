@@ -819,16 +819,22 @@ fn properties_for(
         }
         TargetPath::Node(win_id, raw_id) => {
             let (snapshot, index, frame_path) = resolve_node(state, win_id, raw_id)?;
-            let node = &snapshot.nodes[index];
+            let node = snapshot
+                .nodes
+                .get(index)
+                .ok_or_else(|| unknown_object(&format!("w{win_id}/n{raw_id}")))?;
             match iface {
                 IFACE_ACCESSIBLE => {
-                    let parent = match node.parent {
-                        Some(parent_idx) => {
-                            let parent_raw = snapshot.nodes[parent_idx].node.raw();
-                            obj_ref(bus_name, &format!("{frame_path}/n{parent_raw}"))
-                        }
-                        None => obj_ref(bus_name, &frame_path),
-                    };
+                    let parent = node
+                        .parent
+                        .and_then(|parent_idx| snapshot.nodes.get(parent_idx))
+                        .map(|parent_node| {
+                            obj_ref(
+                                bus_name,
+                                &format!("{frame_path}/n{}", parent_node.node.raw()),
+                            )
+                        })
+                        .unwrap_or_else(|| obj_ref(bus_name, &frame_path));
                     Ok(vec![
                         ("Name", Value::str(node.name.as_str())),
                         ("Description", Value::str("")),
@@ -1156,17 +1162,18 @@ fn dispatch_node_accessible(
     member: &str,
     body: &[Value],
 ) -> Option<Vec<Value>> {
-    let node = &snapshot.nodes[index];
+    let node = snapshot.nodes.get(index)?;
     Some(match member {
         "GetChildAtIndex" => {
             let idx = body.first().and_then(Value::as_i64).unwrap_or(-1);
             let child = usize::try_from(idx)
                 .ok()
                 .and_then(|pos| snapshot.child_at(index, pos))
-                .map(|c| {
+                .and_then(|c| snapshot.nodes.get(c))
+                .map(|child_node| {
                     obj_ref(
                         bus_name,
-                        &format!("{frame_path}/n{}", snapshot.nodes[c].node.raw()),
+                        &format!("{frame_path}/n{}", child_node.node.raw()),
                     )
                 })
                 .unwrap_or_else(null_ref);
@@ -1176,10 +1183,11 @@ fn dispatch_node_accessible(
             let children = snapshot
                 .children_of(index)
                 .into_iter()
-                .map(|c| {
+                .filter_map(|c| snapshot.nodes.get(c))
+                .map(|child_node| {
                     obj_ref(
                         bus_name,
-                        &format!("{frame_path}/n{}", snapshot.nodes[c].node.raw()),
+                        &format!("{frame_path}/n{}", child_node.node.raw()),
                     )
                 })
                 .collect();
@@ -1222,7 +1230,7 @@ fn dispatch_node_component(
     member: &str,
     body: &[Value],
 ) -> Option<Vec<Value>> {
-    let node = &snapshot.nodes[index];
+    let node = snapshot.nodes.get(index)?;
     Some(match member {
         "GetExtents" => {
             let coord = body.first().and_then(Value::as_i64).unwrap_or(0) as u32;
@@ -1347,7 +1355,7 @@ fn dispatch_node_text(
     member: &str,
     body: &[Value],
 ) -> Option<Vec<Value>> {
-    let node = &snapshot.nodes[index];
+    let node = snapshot.nodes.get(index)?;
     Some(match member {
         "GetText" => {
             let start = body.first().and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -1418,7 +1426,7 @@ fn dispatch_node_editable_text(
     member: &str,
     body: &[Value],
 ) -> Option<Vec<Value>> {
-    let node = &snapshot.nodes[index];
+    let node = snapshot.nodes.get(index)?;
     Some(match member {
         "SetTextContents" => {
             if !node_is_editable(snapshot, index) {
@@ -1520,7 +1528,10 @@ fn set_node_numeric_value(
     let index = snapshot
         .index_of(raw_id)
         .ok_or_else(|| unknown_object(&format!("w{win_id}/n{raw_id}")))?;
-    let node = &snapshot.nodes[index];
+    let node = snapshot
+        .nodes
+        .get(index)
+        .ok_or_else(|| unknown_object(&format!("w{win_id}/n{raw_id}")))?;
     if node.disabled || node.read_only || !node_supports_numeric_value(node) {
         return Err((
             "org.freedesktop.DBus.Error.PropertyReadOnly",
@@ -1604,13 +1615,16 @@ fn build_cache_items(bus_name: &str, state: &AdapterState) -> Value {
         };
         for (index, node) in snapshot.nodes.iter().enumerate() {
             let path = format!("{frame_path}/n{}", node.node.raw());
-            let parent = match node.parent {
-                Some(parent_idx) => obj_ref(
-                    bus_name,
-                    &format!("{frame_path}/n{}", snapshot.nodes[parent_idx].node.raw()),
-                ),
-                None => frame_ref.clone(),
-            };
+            let parent = node
+                .parent
+                .and_then(|parent_idx| snapshot.nodes.get(parent_idx))
+                .map(|parent_node| {
+                    obj_ref(
+                        bus_name,
+                        &format!("{frame_path}/n{}", parent_node.node.raw()),
+                    )
+                })
+                .unwrap_or_else(|| frame_ref.clone());
             let ifaces = node_interfaces(&snapshot, index);
             items.push(cache_item(
                 obj_ref(bus_name, &path),
@@ -1766,8 +1780,10 @@ fn frame_states() -> StateSet {
 }
 
 fn node_states(snapshot: &AccessibilitySnapshot, index: usize) -> StateSet {
-    let node = &snapshot.nodes[index];
     let mut set = StateSet::default();
+    let Some(node) = snapshot.nodes.get(index) else {
+        return set;
+    };
     if !node.disabled {
         set.set(STATE_ENABLED);
         set.set(STATE_SENSITIVE);
@@ -1837,7 +1853,9 @@ fn node_action(
 }
 
 fn node_is_editable(snapshot: &AccessibilitySnapshot, index: usize) -> bool {
-    let node = &snapshot.nodes[index];
+    let Some(node) = snapshot.nodes.get(index) else {
+        return false;
+    };
     snapshot.supports_value(index) && !node.disabled && !node.read_only
 }
 
@@ -1846,7 +1864,9 @@ fn node_supports_numeric_value(node: &A11yNode) -> bool {
 }
 
 fn node_has_text(snapshot: &AccessibilitySnapshot, index: usize) -> bool {
-    let node = &snapshot.nodes[index];
+    let Some(node) = snapshot.nodes.get(index) else {
+        return false;
+    };
     snapshot.supports_value(index)
         || !node.name.is_empty()
         || matches!(
@@ -1856,7 +1876,9 @@ fn node_has_text(snapshot: &AccessibilitySnapshot, index: usize) -> bool {
 }
 
 fn node_interfaces(snapshot: &AccessibilitySnapshot, index: usize) -> Vec<&'static str> {
-    let node = &snapshot.nodes[index];
+    let Some(node) = snapshot.nodes.get(index) else {
+        return Vec::new();
+    };
     let mut out = vec![IFACE_ACCESSIBLE, IFACE_COMPONENT];
     if index == 0 || node.role == "document" {
         out.push(IFACE_DOCUMENT);
@@ -1877,7 +1899,9 @@ fn node_interfaces(snapshot: &AccessibilitySnapshot, index: usize) -> Vec<&'stat
 }
 
 fn node_text(snapshot: &AccessibilitySnapshot, index: usize) -> String {
-    let node = &snapshot.nodes[index];
+    let Some(node) = snapshot.nodes.get(index) else {
+        return String::new();
+    };
     if node.password {
         let len = node.value.as_deref().map_or(0, |v| v.chars().count());
         return "*".repeat(len);
@@ -1996,7 +2020,9 @@ fn node_extents(
     coord: u32,
 ) -> (i32, i32, i32, i32) {
     let scale = effective_scale(window_scale, Some(snapshot));
-    let node = &snapshot.nodes[index];
+    let Some(node) = snapshot.nodes.get(index) else {
+        return (0, 0, 0, 0);
+    };
     let (rx, ry, rw, rh) = window_rel_rect(node.bounds, scale);
     match coord {
         COORD_TYPE_WINDOW => (rx, ry, rw, rh),
@@ -3150,5 +3176,173 @@ mod tests {
         worker.shutdown();
         adapter.close();
         client.close();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn mutate_atspi_fuzz_snapshot(
+        base: &AccessibilitySnapshot,
+        seed: u64,
+    ) -> AccessibilitySnapshot {
+        let mut s = seed ^ 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut snap = base.clone();
+        if seed.is_multiple_of(50) {
+            snap.nodes.clear();
+            snap.focused = Some(0);
+            return snap;
+        }
+        if (seed % 85) == 1 {
+            let proto = snap.nodes[0].clone();
+            snap.nodes.clear();
+            for i in 0..2200usize {
+                let mut node = proto.clone();
+                node.node = base.nodes[i % base.nodes.len()].node;
+                node.parent = i.checked_sub(1);
+                node.first_child = (i + 1 < 2200).then_some(i + 1);
+                node.last_child = node.first_child;
+                node.prev_sibling = None;
+                node.next_sibling = None;
+                node.bounds = Some([1.0, 1.0, 120.0, 30.0]);
+                node.visible = true;
+                snap.nodes.push(node);
+            }
+        }
+        let n = snap.nodes.len();
+        let ops = 1 + ((next_u64() as usize) % 6);
+        for _ in 0..ops {
+            let idx = (next_u64() as usize) % n;
+            let target = match next_u64() % 6 {
+                0 => Some(n + ((next_u64() as usize) % 7)),
+                1 => Some(usize::MAX),
+                2 => Some(idx),
+                3 => None,
+                _ => Some((next_u64() as usize) % n),
+            };
+            match next_u64() % 6 {
+                0 => snap.nodes[idx].parent = target,
+                1 => snap.nodes[idx].first_child = target,
+                2 => snap.nodes[idx].last_child = target,
+                3 => snap.nodes[idx].prev_sibling = target,
+                4 => snap.nodes[idx].next_sibling = target,
+                _ => snap.focused = target,
+            }
+            if (next_u64() & 1) == 1 {
+                snap.nodes[idx].bounds = match next_u64() % 3 {
+                    0 => Some([f32::NAN, 0.0, 10.0, 10.0]),
+                    1 => Some([0.0, 0.0, f32::INFINITY, 20.0]),
+                    _ => Some([4.0, 4.0, 100.0, 24.0]),
+                };
+                snap.nodes[idx].name = format!("n{}", next_u64() % 43);
+                snap.nodes[idx].value = Some(format!("v{}", next_u64() % 29));
+            }
+        }
+        snap
+    }
+
+    #[test]
+    fn fuzz_500_atspi_tree_mutations_and_cache_queries_never_panic() {
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><title>ATSPI Fuzz</title><body style="margin:0">
+                    <div id="status" role="status">Ready</div>
+                    <button id="b1">Go</button>
+                    <input id="t1" type="text" value="abc">
+                    <input id="c1" type="checkbox" checked>
+                </body>"#
+                    .to_vec(),
+            )
+            .expect("html");
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 480.0,
+                height: 320.0,
+            },
+            move || Ok(Browser::new(resources)),
+            Arc::new(|| {}),
+        )
+        .expect("spawn worker");
+        worker.navigate("https://app.ceri.invalid/").expect("nav");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if worker
+                .poll()
+                .iter()
+                .any(|e| matches!(e, ceri_engine::EngineWorkerEvent::Navigated { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shared = worker.accessibility();
+        let base = shared.activate_and_fetch().expect("base snapshot");
+        worker.shutdown();
+
+        let mut prev = (*base).clone();
+        let adapter_state = AdapterState::new("CeriFuzz".into());
+        adapter_state.lock_windows().insert(
+            1,
+            WindowEntry {
+                id: 1,
+                label: "main".into(),
+                title: "Main".into(),
+                position: (0, 0),
+                size: (480, 320),
+                scale: 1.0,
+                shared: shared.clone(),
+                last_focused: 0,
+                last_snapshot: None,
+            },
+        );
+        for case in 0..500u64 {
+            let next = mutate_atspi_fuzz_snapshot(&base, case);
+            let _ = diff_accessibility_snapshots(None, &next);
+            let _ = diff_accessibility_snapshots(Some(&prev), &next);
+            let _ = hit_test_ref(
+                ":1.0",
+                "/org/a11y/atspi/accessible/w1",
+                (0, 0),
+                1.0,
+                Some(&next),
+                10,
+                10,
+                COORD_TYPE_WINDOW,
+            );
+            let probe_max = next.nodes.len().min(6) + 2;
+            for idx in 0..probe_max {
+                let _ = node_states(&next, idx);
+                let _ = node_interfaces(&next, idx);
+                let _ = node_text(&next, idx);
+                let _ = node_extents(&next, idx, (0, 0), 1.0, COORD_TYPE_PARENT);
+                let _ = dispatch_node_accessible(
+                    ":1.0",
+                    "/org/a11y/atspi/accessible/w1",
+                    &next,
+                    idx,
+                    "GetChildren",
+                    &[],
+                );
+                let _ = dispatch_node_accessible(
+                    ":1.0",
+                    "/org/a11y/atspi/accessible/w1",
+                    &next,
+                    idx,
+                    "GetChildAtIndex",
+                    &[Value::Int32(0)],
+                );
+                let _ = dispatch_node_text((0, 0), 1.0, &next, idx, "GetText", &[]);
+            }
+            shared.publish(Some(Arc::new(next.clone())));
+            let _ = build_cache_items(":1.0", &adapter_state);
+            prev = next;
+        }
     }
 }

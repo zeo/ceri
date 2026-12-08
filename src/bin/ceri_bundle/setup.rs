@@ -64,7 +64,7 @@ enum Kind {
     Uninstall,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Header {
     kind: Kind,
     identifier: String,
@@ -74,13 +74,32 @@ struct Header {
     description: Option<String>,
     executable: String,
     files: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_date_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached_sig: Option<super::sign::DetachedSignatureEnvelope>,
+}
+
+fn resolve_source_date_epoch(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(epoch) = super::sign::parse_source_date_epoch(raw)? else {
+        return Ok(None);
+    };
+    if epoch > u64::from(u32::MAX) {
+        return Err(format!(
+            "SOURCE_DATE_EPOCH {epoch} exceeds PE 32-bit TimeDateStamp limit"
+        ));
+    }
+    Ok(Some(epoch))
 }
 
 pub(super) fn write(
     project: &Project,
     app: &Path,
     output: &Path,
+    sign_seed: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    let source_date_epoch =
+        resolve_source_date_epoch(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
     let own = std::fs::read(std::env::current_exe()?)?;
     let mut stub = without_signature(&own, signature_start(&own).unwrap_or(own.len()));
     set_subsystem(&mut stub, SUBSYSTEM_WINDOWS).ok_or("the bundler is not a PE executable")?;
@@ -89,10 +108,8 @@ pub(super) fn write(
         "aarch64" => "arm64",
         other => other,
     };
-    let setup = output.join(format!(
-        "{}_{}_{arch}-setup.exe",
-        project.name, project.version
-    ));
+    let setup_name = format!("{}_{}_{arch}-setup.exe", project.name, project.version);
+    let setup = output.join(&setup_name);
     std::fs::write(&setup, &stub)?;
 
     let icon = project.icon("ico").map(std::fs::read).transpose()?;
@@ -107,7 +124,10 @@ pub(super) fn write(
         ceri_build::resource_entries(&resources, icon.as_deref(), &project.name, &project.version);
     update_resources(&setup, &entries)
         .map_err(|error| format!("cannot give the setup its icon: {}", error.message()))?;
-    let stub = std::fs::read(&setup)?;
+    let mut stub = std::fs::read(&setup)?;
+    if let Some(epoch) = source_date_epoch {
+        set_pe_timestamp(&mut stub, epoch as u32).ok_or("the setup stub is not a PE executable")?;
+    }
 
     let header = Header {
         kind: Kind::Uninstall,
@@ -118,6 +138,8 @@ pub(super) fn write(
         description: project.description.clone(),
         executable: super::executable_name(&project.binary),
         files: Vec::new(),
+        source_date_epoch,
+        detached_sig: None,
     };
     // the uninstaller is the same stub, built and signed here so it ships signed like the setup
     let uninstaller = output.join(UNINSTALLER);
@@ -145,7 +167,11 @@ pub(super) fn write(
         files,
         ..header
     };
-    std::fs::write(&setup, [&stub[..], &pack(&header, &body)].concat())?;
+    let packed = match sign_seed {
+        Some(seed) => pack_signed(&header, &body, &setup_name, seed)?,
+        None => pack(&header, &body),
+    };
+    std::fs::write(&setup, [&stub[..], &packed].concat())?;
     project.sign(&setup)?;
     Ok(setup)
 }
@@ -174,17 +200,64 @@ fn update_resources(file: &Path, entries: &[(u16, u16, Vec<u8>)]) -> windows::co
     }
 }
 
-fn pack(header: &Header, body: &[u8]) -> Vec<u8> {
+fn canonical_pack_payload(header: &Header, body: &[u8]) -> Vec<u8> {
     let json = serde_json::to_vec(header).expect("the header is plain data");
     let mut payload = Vec::with_capacity(4 + json.len() + body.len());
     payload.extend((json.len() as u32).to_le_bytes());
     payload.extend(json);
     payload.extend_from_slice(body);
+    payload
+}
+
+fn pack(header: &Header, body: &[u8]) -> Vec<u8> {
+    let payload = canonical_pack_payload(header, body);
     let mut packed = zlib_compress(&payload);
     packed.extend((packed.len() as u64).to_le_bytes());
     packed.extend((payload.len() as u64).to_le_bytes());
     packed.extend(MAGIC);
     packed
+}
+
+// embeds an ed25519 detached signature covering the canonical unsigned setup header and body
+#[cfg_attr(debug_assertions, inline(never))]
+fn pack_signed(
+    header: &Header,
+    body: &[u8],
+    artifact_name: &str,
+    seed: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let mut unsigned = header.clone();
+    unsigned.detached_sig = None;
+    let unsigned_payload = canonical_pack_payload(&unsigned, body);
+    let (envelope, _) = super::sign::sign_artifact_bytes_with_meta(
+        artifact_name,
+        &unsigned_payload,
+        &header.identifier,
+        &header.version,
+        "windows",
+        std::env::consts::ARCH,
+        header.source_date_epoch,
+        seed,
+    )?;
+    let mut signed = unsigned;
+    signed.detached_sig = Some(envelope);
+    Ok(pack(&signed, body))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+fn verify_embedded_signature(
+    exe: &[u8],
+    expected_public_key: &[u8; 32],
+) -> Result<super::sign::VerifiedDetachedSignature, String> {
+    let (mut header, body) = unpack(exe)
+        .ok_or_else(|| "executable does not carry a packed setup payload".to_string())??;
+    let envelope = header
+        .detached_sig
+        .take()
+        .ok_or_else(|| "setup payload is missing embedded detached signature".to_string())?;
+    let unsigned_payload = canonical_pack_payload(&header, &body);
+    super::sign::verify_detached_envelope(None, &unsigned_payload, envelope, expected_public_key)
 }
 
 // the header and files a setup or uninstaller carries, when it carries any
@@ -250,6 +323,13 @@ fn validate_header(header: &Header, body_len: usize) -> Result<(), String> {
     {
         return Err(format!("invalid setup executable {:?}", header.executable));
     }
+    if header.files.len() > super::MAX_BUNDLE_FILES {
+        return Err(format!(
+            "the setup manifest lists {} files, exceeding {} limit",
+            header.files.len(),
+            super::MAX_BUNDLE_FILES
+        ));
+    }
     let mut seen = BTreeSet::new();
     let mut total: usize = 0;
     let mut exe_size: Option<u64> = None;
@@ -268,6 +348,12 @@ fn validate_header(header: &Header, body_len: usize) -> Result<(), String> {
         total = total
             .checked_add(len)
             .ok_or_else(|| "setup file length sum overflows".to_string())?;
+        if (total as u64) > super::MAX_BUNDLE_TOTAL_BYTES {
+            return Err(format!(
+                "the setup total size {total} exceeds {} byte limit",
+                super::MAX_BUNDLE_TOTAL_BYTES
+            ));
+        }
         if relative.eq_ignore_ascii_case(&header.executable) {
             exe_size = Some(*length);
         }
@@ -362,6 +448,20 @@ fn set_subsystem(exe: &mut [u8], subsystem: u16) -> Option<()> {
     let at = optional_header(exe)? + 68;
     exe.get_mut(at..at + 2)?
         .copy_from_slice(&subsystem.to_le_bytes());
+    Some(())
+}
+
+// reads or stamps the coff file header timedatestamp at pe + 8 for reproducible setup stubs
+#[cfg_attr(not(test), allow(dead_code))]
+fn pe_timestamp(exe: &[u8]) -> Option<u32> {
+    let at = optional_header(exe)?.checked_sub(16)?;
+    Some(u32::from_le_bytes(exe.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn set_pe_timestamp(exe: &mut [u8], timestamp: u32) -> Option<()> {
+    let at = optional_header(exe)?.checked_sub(16)?;
+    exe.get_mut(at..at + 4)?
+        .copy_from_slice(&timestamp.to_le_bytes());
     Some(())
 }
 
@@ -816,6 +916,8 @@ mod tests {
             description: None,
             executable: "clip.exe".into(),
             files: vec![("clip.exe".into(), 3), ("assets/a.txt".into(), 2)],
+            source_date_epoch: None,
+            detached_sig: None,
         }
     }
 
@@ -907,6 +1009,32 @@ mod tests {
         exe.extend(pack(&missing_exe, b"exeab"));
         assert!(unpack(&exe).unwrap().is_err());
 
+        // empty executable, file-count cap, bad version/exe name, and non-empty uninstaller body fail
+        let mut empty_exe = header(Kind::Setup);
+        empty_exe.files = vec![("clip.exe".into(), 0), ("assets/a.txt".into(), 5)];
+        let mut exe = image();
+        exe.extend(pack(&empty_exe, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        let mut too_many = header(Kind::Setup);
+        too_many.files = (0..=crate::MAX_BUNDLE_FILES)
+            .map(|i| (format!("f{i}.txt"), 0u64))
+            .collect();
+        too_many.files[0] = ("clip.exe".into(), 1);
+        assert!(validate_header(&too_many, 1).is_err());
+
+        let mut bad_ver = header(Kind::Setup);
+        bad_ver.version = "1.0\n0".into();
+        assert!(validate_header(&bad_ver, 5).is_err());
+
+        let mut bad_exe_name = header(Kind::Setup);
+        bad_exe_name.executable = "sub/clip.exe".into();
+        assert!(validate_header(&bad_exe_name, 5).is_err());
+
+        let mut non_empty_uninst = header(Kind::Uninstall);
+        non_empty_uninst.files.clear();
+        assert!(validate_header(&non_empty_uninst, 1).is_err());
+
         // pe signature directory extending past file end must be ignored
         let mut bad_sig = image();
         let entry = security_entry(&bad_sig).unwrap();
@@ -925,5 +1053,234 @@ mod tests {
         let capped = shortcut_description(Some(&long)).unwrap();
         assert_eq!(capped.len(), 255);
         assert!(capped.encode_utf16().count() <= MAX_SHORTCUT_DESC_UTF16);
+    }
+
+    #[test]
+    fn setup_signed_payload_verifies_offline_and_rejects_tampering() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-setup-sign-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        std::fs::write(app.join("clip.exe"), b"MZ_SETUP_BIN").unwrap();
+        std::fs::write(app.join("assets/a.txt"), b"hello-win").unwrap();
+
+        let seed = [0x99u8; 32];
+        let pub_key = crate::sign::ed25519_public_key(&seed);
+        crate::sign::sign_app_manifest(&app, "lt.rot.clip", "1.0.0", "clip.exe", &seed)
+            .expect("sign setup manifest");
+
+        let mut files = Vec::new();
+        let mut body = Vec::new();
+        for (rel, path) in crate::app_files(&app).unwrap() {
+            let data = std::fs::read(path).unwrap();
+            files.push((rel, data.len() as u64));
+            body.extend_from_slice(&data);
+        }
+        files.push((UNINSTALLER.to_string(), 4));
+        body.extend_from_slice(b"UNIN");
+
+        let mut hdr = header(Kind::Setup);
+        hdr.files = files;
+        let mut exe = image();
+        exe.extend(pack(&hdr, &body));
+
+        let (unpacked_hdr, unpacked_body) = unpack(&exe).unwrap().expect("unpack signed setup");
+        let mut entries = std::collections::BTreeMap::new();
+        let mut cursor = 0usize;
+        for (rel, len) in unpacked_hdr.files {
+            let end = cursor + len as usize;
+            if !rel.eq_ignore_ascii_case(UNINSTALLER) {
+                entries.insert(rel, unpacked_body[cursor..end].to_vec());
+            }
+            cursor = end;
+        }
+        let verified = crate::sign::verify_manifest_signature_entries(&entries, &pub_key)
+            .expect("windows setup signed manifest verifies");
+        assert_eq!(verified.manifest.files.len(), 2);
+
+        // flip one byte in packed clip.exe and confirm offline verification rejects it
+        let mut tampered = entries;
+        tampered.get_mut("clip.exe").unwrap()[0] ^= 0x80;
+        assert!(crate::sign::verify_manifest_signature_entries(&tampered, &pub_key).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_setup_signature_tamper_rejection(
+        stub: &[u8],
+        signed_hdr: &Header,
+        body: &[u8],
+        exe_path: &Path,
+        sig_path: &Path,
+        pub_key: &[u8; 32],
+    ) {
+        let wrong_pk = crate::sign::ed25519_public_key(&[0x12u8; 32]);
+        let mut signed_exe = stub.to_vec();
+        signed_exe.extend(pack(signed_hdr, body));
+        assert!(verify_embedded_signature(&signed_exe, &wrong_pk).is_err());
+
+        // unsigned setup fails embedded signature verification
+        let mut stripped_hdr = signed_hdr.clone();
+        stripped_hdr.detached_sig = None;
+        let mut unsigned_exe = stub.to_vec();
+        unsigned_exe.extend(pack(&stripped_hdr, body));
+        assert!(verify_embedded_signature(&unsigned_exe, pub_key).is_err());
+
+        // mutating body bytes without re-signing fails embedded verification
+        let mut bad_body = body.to_vec();
+        bad_body[0] ^= 0x01;
+        let mut bad_body_exe = stub.to_vec();
+        bad_body_exe.extend(pack(signed_hdr, &bad_body));
+        assert!(verify_embedded_signature(&bad_body_exe, pub_key).is_err());
+
+        // mutating header metadata (version, publisher, epoch) fails embedded verification
+        let mut bad_ver = signed_hdr.clone();
+        bad_ver.version = "9.9.9".into();
+        let mut bad_ver_exe = stub.to_vec();
+        bad_ver_exe.extend(pack(&bad_ver, body));
+        assert!(verify_embedded_signature(&bad_ver_exe, pub_key).is_err());
+
+        let mut bad_pub = signed_hdr.clone();
+        bad_pub.publisher = Some("spoofed".into());
+        let mut bad_pub_exe = stub.to_vec();
+        bad_pub_exe.extend(pack(&bad_pub, body));
+        assert!(verify_embedded_signature(&bad_pub_exe, pub_key).is_err());
+
+        let mut bad_epoch = signed_hdr.clone();
+        bad_epoch.source_date_epoch = Some(1_700_000_001);
+        let mut bad_epoch_exe = stub.to_vec();
+        bad_epoch_exe.extend(pack(&bad_epoch, body));
+        assert!(verify_embedded_signature(&bad_epoch_exe, pub_key).is_err());
+
+        // mutating setup.exe or detached .sig on disk fails offline verification
+        let orig_exe = std::fs::read(exe_path).unwrap();
+        let mut flipped = orig_exe.clone();
+        flipped[0] ^= 0x01;
+        std::fs::write(exe_path, &flipped).unwrap();
+        assert!(crate::sign::verify_artifact_signature(exe_path, sig_path, pub_key).is_err());
+        std::fs::write(exe_path, &orig_exe).unwrap();
+
+        let orig_sig = std::fs::read(sig_path).unwrap();
+        let mutated_sig = String::from_utf8(orig_sig.clone())
+            .unwrap()
+            .replace("1.0.0", "1.0.1");
+        std::fs::write(sig_path, mutated_sig).unwrap();
+        assert!(crate::sign::verify_artifact_signature(exe_path, sig_path, pub_key).is_err());
+        std::fs::write(sig_path, orig_sig).unwrap();
+        assert!(crate::sign::verify_artifact_signature(exe_path, sig_path, pub_key).is_ok());
+    }
+
+    #[test]
+    fn setup_embedded_and_detached_signatures_are_deterministic_and_reject_tampering() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ceri-setup-detached-{}-{nonce}",
+            std::process::id()
+        ));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        std::fs::write(app.join("clip.exe"), b"MZ_SETUP_DETACHED").unwrap();
+        std::fs::write(app.join("assets/a.txt"), b"deterministic-win").unwrap();
+
+        let epoch = resolve_source_date_epoch(Some("1700000000"))
+            .unwrap()
+            .unwrap();
+        assert!(resolve_source_date_epoch(Some("4294967296")).is_err());
+        assert!(resolve_source_date_epoch(Some("invalid")).is_err());
+
+        let seed = [0x84u8; 32];
+        let pub_key = crate::sign::ed25519_public_key(&seed);
+        crate::sign::sign_app_manifest(&app, "lt.rot.clip", "1.0.0", "clip.exe", &seed)
+            .expect("sign setup manifest");
+
+        let mut files = Vec::new();
+        let mut body = Vec::new();
+        for (rel, path) in crate::app_files(&app).unwrap() {
+            let data = std::fs::read(path).unwrap();
+            files.push((rel, data.len() as u64));
+            body.extend_from_slice(&data);
+        }
+        files.push((UNINSTALLER.to_string(), 4));
+        body.extend_from_slice(b"UNIN");
+
+        let mut stub = image();
+        set_subsystem(&mut stub, SUBSYSTEM_WINDOWS).unwrap();
+        set_pe_timestamp(&mut stub, epoch as u32).unwrap();
+        assert_eq!(pe_timestamp(&stub), Some(epoch as u32));
+
+        let mut hdr = header(Kind::Setup);
+        hdr.version = "1.0.0".into();
+        hdr.files = files;
+        hdr.source_date_epoch = Some(epoch);
+        let artifact_name = "clip_1.0.0_x64-setup.exe";
+
+        let packed1 = pack_signed(&hdr, &body, artifact_name, &seed).expect("pack signed 1");
+        let packed2 = pack_signed(&hdr, &body, artifact_name, &seed).expect("pack signed 2");
+        assert_eq!(
+            packed1, packed2,
+            "signed setup payload must be bit-exact reproducible"
+        );
+
+        let mut exe1 = stub.clone();
+        exe1.extend(&packed1);
+        let verified =
+            verify_embedded_signature(&exe1, &pub_key).expect("embedded setup signature verifies");
+        assert_eq!(verified.envelope.artifact, artifact_name);
+        assert_eq!(verified.envelope.source_date_epoch, Some(epoch));
+
+        // appending an authenticode security directory after the trailer preserves embedded verification
+        let mut auth_exe = exe1.clone();
+        let signed_at = auth_exe.len();
+        auth_exe.extend([0xbb; 64]);
+        let entry = security_entry(&auth_exe).unwrap();
+        auth_exe[entry..entry + 4].copy_from_slice(&(signed_at as u32).to_le_bytes());
+        auth_exe[entry + 4..entry + 8].copy_from_slice(&64_u32.to_le_bytes());
+        assert!(verify_embedded_signature(&auth_exe, &pub_key).is_ok());
+
+        // on-disk detached setup.exe.sig is deterministic and verifies offline
+        let exe_path = root.join(artifact_name);
+        std::fs::write(&exe_path, &exe1).unwrap();
+        let (sig1_path, env1) = crate::sign::sign_artifact_detached(
+            &exe_path,
+            &hdr.identifier,
+            &hdr.version,
+            Some(epoch),
+            &seed,
+        )
+        .expect("write detached setup sig 1");
+        let sig1_bytes = std::fs::read(&sig1_path).unwrap();
+        let (sig2_path, env2) = crate::sign::sign_artifact_detached(
+            &exe_path,
+            &hdr.identifier,
+            &hdr.version,
+            Some(epoch),
+            &seed,
+        )
+        .expect("write detached setup sig 2");
+        assert_eq!(env1, env2);
+        assert_eq!(sig1_bytes, std::fs::read(&sig2_path).unwrap());
+        let detached = crate::sign::verify_artifact_signature(&exe_path, &sig1_path, &pub_key)
+            .expect("detached setup.exe.sig verifies");
+        assert_eq!(detached.envelope.source_date_epoch, Some(epoch));
+
+        let (signed_hdr, _) = unpack(&exe1).unwrap().unwrap();
+        assert_setup_signature_tamper_rejection(
+            &stub,
+            &signed_hdr,
+            &body,
+            &exe_path,
+            &sig1_path,
+            &pub_key,
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

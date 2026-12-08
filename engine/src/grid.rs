@@ -303,7 +303,7 @@ impl GridPlacement {
 }
 
 pub(crate) fn parse_line(value: &str) -> Option<GridLine> {
-    let words = value.split_ascii_whitespace().collect::<Vec<_>>();
+    let words = crate::css::split_words(value);
     let (span, words) = match words.split_first() {
         Some((first, rest)) if first.eq_ignore_ascii_case("span") => (true, rest),
         _ => match words.split_last() {
@@ -317,9 +317,10 @@ pub(crate) fn parse_line(value: &str) -> Option<GridLine> {
         if word.eq_ignore_ascii_case("auto") {
             return Some(GridLine::Auto);
         }
-        match word.parse::<i32>() {
-            Ok(value) => number = Some(value),
-            Err(_) => named = Some(intern_name(word)),
+        if let Some(value) = crate::css::math::eval_integer(word) {
+            number = Some(value);
+        } else {
+            named = Some(intern_name(word));
         }
     }
     Some(match (span, named, number) {
@@ -332,11 +333,27 @@ pub(crate) fn parse_line(value: &str) -> Option<GridLine> {
     })
 }
 
+fn split_top_level_slash(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0_usize;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '/' if depth == 0 => return Some((text[..index].trim(), text[index + 1..].trim())),
+            _ => {}
+        }
+    }
+    None
+}
+
 // grid-column, grid-row: start, optionally followed by a slash and the end
 pub(crate) fn parse_placement(value: &str) -> Option<GridPlacement> {
-    let mut parts = value.splitn(2, '/');
-    let start = parse_line(parts.next()?)?;
-    let end = match parts.next() {
+    let (start_text, end_text) = match split_top_level_slash(value) {
+        Some((s, e)) => (s, Some(e)),
+        None => (value.trim(), None),
+    };
+    let start = parse_line(start_text)?;
+    let end = match end_text {
         Some(end) => parse_line(end)?,
         // a lone name places the item on both of that area's edges
         None => match start {
@@ -365,6 +382,8 @@ fn parse_breadth(value: &str) -> Option<Breadth> {
                 .and_then(|rest| rest.strip_suffix(')'))
             {
                 Breadth::FitContent(parse_length(argument)?)
+            } else if let Some(flex) = crate::css::math::eval_flex(value) {
+                Breadth::Fr(flex)
             } else {
                 match parse_length(value)? {
                     Length::Auto => Breadth::Auto,
@@ -517,10 +536,8 @@ fn parse_subgrid_track_list(mut rest: &str) -> Option<TrackList> {
                 list.subgrid_repeat = Some(SubgridNameRepeat { at: line, groups });
                 line += group_len;
             } else {
-                let count = count_lower
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&count| count > 0)?;
+                let count = crate::css::math::eval_integer(&count_lower)
+                    .filter(|&count| count > 0)? as usize;
                 for _ in 0..count.min(10_000) {
                     for group in &groups {
                         for name in group {
@@ -594,7 +611,8 @@ fn parse_track_list(value: &str) -> Option<TrackList> {
                     });
                 }
                 count => {
-                    let count = count.parse::<usize>().ok().filter(|count| *count > 0)?;
+                    let count =
+                        crate::css::math::eval_integer(count).filter(|&count| count > 0)? as usize;
                     for _ in 0..count.min(10_000) {
                         list.tracks.extend_from_slice(&repeated);
                     }

@@ -196,28 +196,33 @@ pub(super) fn utf16_length(text: &str) -> usize {
 }
 
 // the one-unit string at a UTF-16 index, as string indexing reads it
-pub(super) fn unit_at(text: &str, index: usize) -> Option<Value> {
-    if text.is_ascii() {
+pub(super) fn unit_at(text: &JsStr, index: usize) -> Option<Value> {
+    if text.is_ascii_fast() {
         return text
             .get(index..index + 1)
-            .map(|unit| Value::String(unit.into()));
+            .map(|unit| Value::String(JsStr::new_ascii(unit)));
+    }
+    if let Some(units) = text.surrogate_units() {
+        return units
+            .get(index)
+            .map(|&unit| Value::String(JsStr::from_utf16(&[unit])));
     }
     text.encode_utf16()
         .nth(index)
-        .map(|unit| Value::String(String::from_utf16_lossy(&[unit]).into()))
+        .map(|unit| Value::String(JsStr::from_utf16(&[unit])))
 }
 
 // the one-unit string at a UTF-16 index on a cached JsStr
 pub(super) fn unit_at_js(text: &JsStr, index: usize) -> Option<Value> {
-    if text.is_ascii_cached() {
+    if text.is_ascii_fast() {
         return text
             .get(index..index + 1)
-            .map(|unit| Value::String(unit.into()));
+            .map(|unit| Value::String(JsStr::new_ascii(unit)));
     }
     text.with_utf16_units(|code_units| {
         code_units
             .get(index)
-            .map(|&unit| Value::String(String::from_utf16_lossy(&[unit]).into()))
+            .map(|&unit| Value::String(JsStr::from_utf16(&[unit])))
     })
 }
 
@@ -227,18 +232,18 @@ pub(super) fn from_units(units: &[u16]) -> String {
 
 // the substring between two UTF-16 offsets as a JsStr without double-allocating on ASCII
 fn utf16_slice_js(text: &JsStr, start: usize, end: usize) -> JsStr {
-    if text.is_ascii_cached() {
+    if text.is_ascii_fast() {
         let end = end.min(text.len());
         let start = start.min(end);
         if start == 0 && end == text.len() {
             return text.clone();
         }
-        return JsStr::new(&text[start..end]);
+        return JsStr::new_ascii(&text[start..end]);
     }
     text.with_utf16_units(|code_units| {
         let end = end.min(code_units.len());
         let start = start.min(end);
-        from_units(&code_units[start..end]).into()
+        JsStr::from_utf16(&code_units[start..end])
     })
 }
 
@@ -315,7 +320,7 @@ impl ScriptRuntime {
     }
 
     // checks whether pattern is an unmodified RegExp whose @@split resolves to the intrinsic
-    fn intrinsic_regexp_split(
+    pub(super) fn intrinsic_regexp_split(
         &self,
         heap: &super::heap::Heap,
         pattern: &Value,
@@ -336,22 +341,22 @@ impl ScriptRuntime {
         groups: Value,
     ) -> Result<Vec<u16>, ScriptError> {
         if is_callable(replacement) {
-            let mut arguments = vec![Value::String(from_units(matched).into())];
+            let mut arguments = vec![Value::String(JsStr::from_utf16(matched))];
             for capture in captures {
                 arguments.push(match capture {
-                    Some(capture) => Value::String(from_units(capture).into()),
+                    Some(capture) => Value::String(JsStr::from_utf16(capture)),
                     None => Value::Undefined,
                 });
             }
             arguments.push(Value::Number(position as f64));
-            arguments.push(Value::String(from_units(subject).into()));
+            arguments.push(Value::String(JsStr::from_utf16(subject)));
             if !matches!(groups, Value::Undefined) {
                 arguments.push(groups);
             }
             let result = self.call_function(replacement.clone(), Value::Undefined, arguments)?;
-            return Ok(units(&self.coerce_string(result)?));
+            return Ok(self.coerce_js_str(result)?.to_utf16());
         }
-        let template = units(&self.coerce_string(replacement.clone())?);
+        let template = self.coerce_js_str(replacement.clone())?.to_utf16();
         let named = if matches!(groups, Value::Undefined) {
             None
         } else {
@@ -494,8 +499,27 @@ impl ScriptRuntime {
         } && self.plain_regexp_data(heap, pattern).is_some()
             && self.regexp_proto_slot_intact(heap, slot_idx, rx_method)
         {
+            if matches!(rx_method, super::regexp::RegExpMethod::Replace) {
+                let repl = arguments.get(1).unwrap_or(&Value::Undefined);
+                return self
+                    .call_regexp_replace_slice(pattern, this, repl)
+                    .map(Some);
+            }
+            let text = self.this_js_str(this, method)?;
+            let fast_res = match rx_method {
+                super::regexp::RegExpMethod::Match => {
+                    self.regexp_match_str(heap, pattern, &text)?
+                }
+                super::regexp::RegExpMethod::Search => {
+                    self.regexp_search_str(heap, pattern, &text)?
+                }
+                _ => None,
+            };
+            if let Some(res) = fast_res {
+                return Ok(Some(res));
+            }
             let mut forwarded = Vec::with_capacity(arguments.len());
-            forwarded.push(this.clone());
+            forwarded.push(Value::String(text));
             forwarded.extend(arguments.iter().skip(1).cloned());
             return self
                 .call_regexp(rx_method, pattern.clone(), forwarded, None)
@@ -538,6 +562,40 @@ impl ScriptRuntime {
         Ok(None)
     }
 
+    pub(super) fn try_string_replace_ascii(
+        method: StringMethod,
+        text: &JsStr,
+        search_str: &JsStr,
+        rep_str: &JsStr,
+    ) -> Option<JsStr> {
+        if !(text.is_ascii_fast()
+            && search_str.is_ascii_fast()
+            && rep_str.is_ascii_fast()
+            && !search_str.is_empty()
+            && !rep_str.contains('$'))
+        {
+            return None;
+        }
+        let hay: &str = text;
+        let needle: &str = search_str;
+        Some(if matches!(method, StringMethod::Replace) {
+            match hay.find(needle) {
+                None => text.clone(),
+                Some(pos) => {
+                    let mut out = String::with_capacity(hay.len() - needle.len() + rep_str.len());
+                    out.push_str(&hay[..pos]);
+                    out.push_str(rep_str);
+                    out.push_str(&hay[pos + needle.len()..]);
+                    JsStr::new_ascii(&out)
+                }
+            }
+        } else if !hay.contains(needle) {
+            text.clone()
+        } else {
+            JsStr::new_ascii(&hay.replace(needle, rep_str))
+        })
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_string_replace(
         &mut self,
@@ -552,39 +610,16 @@ impl ScriptRuntime {
         let replacement = if functional {
             replacement
         } else {
-            let rep_str: JsStr = match &replacement {
-                Value::String(s) => s.clone(),
-                other => self.coerce_string(other.clone())?.into(),
-            };
-            if text.is_ascii()
-                && search_str.is_ascii()
-                && !search_str.is_empty()
-                && !rep_str.contains('$')
+            let rep_str = self.coerce_js_str(replacement)?;
+            if let Some(replaced) =
+                Self::try_string_replace_ascii(method, &text, &search_str, &rep_str)
             {
-                let hay: &str = &text;
-                let needle: &str = &search_str;
-                return Ok(if matches!(method, M::Replace) {
-                    match hay.find(needle) {
-                        None => Value::String(text),
-                        Some(pos) => {
-                            let mut out =
-                                String::with_capacity(hay.len() - needle.len() + rep_str.len());
-                            out.push_str(&hay[..pos]);
-                            out.push_str(&rep_str);
-                            out.push_str(&hay[pos + needle.len()..]);
-                            Value::String(out.into())
-                        }
-                    }
-                } else if !hay.contains(needle) {
-                    Value::String(text)
-                } else {
-                    Value::String(hay.replace(needle, &rep_str).into())
-                });
+                return Ok(Value::String(replaced));
             }
             Value::String(rep_str)
         };
-        let search = units(&search_str);
-        let subject = units(&text);
+        let search = search_str.to_utf16();
+        let subject = text.to_utf16();
         let mut positions = Vec::new();
         match method {
             M::Replace => positions.extend(find_units(&subject, &search, 0)),
@@ -616,7 +651,7 @@ impl ScriptRuntime {
             last = position + search.len();
         }
         output.extend_from_slice(&subject[last..]);
-        Ok(Value::String(from_units(&output).into()))
+        Ok(Value::String(JsStr::from_utf16(&output)))
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -692,7 +727,7 @@ impl ScriptRuntime {
                 }
             });
         }
-        let search = units(&search_str);
+        let search = search_str.to_utf16();
         let length = text.utf16_len();
         let from_num = if matches!(method, M::LastIndexOf) {
             Some(match arguments.get(1) {
@@ -745,6 +780,38 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn split_ascii_parts(text: &JsStr, sep_str: &JsStr, limit: usize) -> Vec<Value> {
+        if sep_str.is_empty() {
+            return text
+                .as_bytes()
+                .iter()
+                .take(limit)
+                .enumerate()
+                .map(|(i, _)| Value::String(JsStr::new_ascii(&text[i..i + 1])))
+                .collect();
+        }
+        let mut parts = Vec::new();
+        let hay: &str = text;
+        let needle: &str = sep_str;
+        let mut last = 0;
+        while let Some(off) = hay[last..].find(needle) {
+            let pos = last + off;
+            parts.push(Value::String(JsStr::new_ascii(&hay[last..pos])));
+            if parts.len() == limit {
+                break;
+            }
+            last = pos + needle.len();
+        }
+        if parts.len() < limit {
+            if last == 0 {
+                parts.push(Value::String(text.clone()));
+            } else {
+                parts.push(Value::String(JsStr::new_ascii(&hay[last..])));
+            }
+        }
+        parts
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_string_split(
         &mut self,
@@ -768,56 +835,28 @@ impl ScriptRuntime {
             None => vec![Value::String(text)],
             Some(sep_str) => {
                 if text.is_ascii() && sep_str.is_ascii() {
-                    if sep_str.is_empty() {
-                        text.as_bytes()
-                            .iter()
-                            .take(limit)
-                            .enumerate()
-                            .map(|(i, _)| Value::String(JsStr::new(&text[i..i + 1])))
-                            .collect()
-                    } else {
-                        let mut parts = Vec::new();
-                        let hay: &str = &text;
-                        let needle: &str = &sep_str;
-                        let mut last = 0;
-                        while let Some(off) = hay[last..].find(needle) {
-                            let pos = last + off;
-                            parts.push(Value::String(JsStr::new(&hay[last..pos])));
-                            if parts.len() == limit {
-                                break;
-                            }
-                            last = pos + needle.len();
-                        }
-                        if parts.len() < limit {
-                            if last == 0 {
-                                parts.push(Value::String(text));
-                            } else {
-                                parts.push(Value::String(JsStr::new(&hay[last..])));
-                            }
-                        }
-                        parts
-                    }
+                    Self::split_ascii_parts(&text, &sep_str, limit)
                 } else {
-                    let separator = units(&sep_str);
-                    let subject = units(&text);
+                    let separator = sep_str.to_utf16();
+                    let subject = text.to_utf16();
                     if separator.is_empty() {
                         subject
                             .iter()
                             .take(limit)
-                            .map(|unit| Value::String(from_units(&[*unit]).into()))
+                            .map(|unit| Value::String(JsStr::from_utf16(&[*unit])))
                             .collect()
                     } else {
                         let mut parts = Vec::new();
                         let mut last = 0;
                         while let Some(position) = find_units(&subject, &separator, last) {
-                            parts.push(Value::String(from_units(&subject[last..position]).into()));
+                            parts.push(Value::String(JsStr::from_utf16(&subject[last..position])));
                             if parts.len() == limit {
                                 break;
                             }
                             last = position + separator.len();
                         }
                         if parts.len() < limit {
-                            parts.push(Value::String(from_units(&subject[last..]).into()));
+                            parts.push(Value::String(JsStr::from_utf16(&subject[last..])));
                         }
                         parts
                     }
@@ -845,7 +884,7 @@ impl ScriptRuntime {
                 let length = text.utf16_len();
                 let filler = match arguments.get(1) {
                     None | Some(Value::Undefined) => vec![u16::from(b' ')],
-                    Some(filler) => units(&self.coerce_string(filler.clone())?),
+                    Some(filler) => self.coerce_js_str(filler.clone())?.to_utf16(),
                 };
                 if target <= length as f64 || filler.is_empty() {
                     return Ok(Value::String(text));
@@ -855,15 +894,12 @@ impl ScriptRuntime {
                     return Err(self.range_error("Invalid string length"));
                 }
                 let padding: Vec<u16> = filler.iter().copied().cycle().take(needed).collect();
-                let padding = from_units(&padding);
-                Value::String(
-                    if matches!(method, M::PadStart) {
-                        format!("{padding}{text}")
-                    } else {
-                        format!("{text}{padding}")
-                    }
-                    .into(),
-                )
+                let padding = JsStr::from_utf16(&padding);
+                Value::String(if matches!(method, M::PadStart) {
+                    JsStr::concat_js(&padding, &text)
+                } else {
+                    JsStr::concat_js(&text, &padding)
+                })
             }
             M::Repeat => {
                 let count = self.string_integer(arguments.first(), 0.0)?;
@@ -874,7 +910,16 @@ impl ScriptRuntime {
                 if (count as usize).saturating_mul(text.utf16_len()) > MAX_RUNTIME_STRING_UNITS {
                     return Err(self.range_error("Invalid string length"));
                 }
-                Value::String(text.repeat(count as usize).into())
+                let count = count as usize;
+                if let Some(units) = text.surrogate_units() {
+                    let mut out = Vec::with_capacity(units.len() * count);
+                    for _ in 0..count {
+                        out.extend_from_slice(units);
+                    }
+                    Value::String(JsStr::from_utf16(&out))
+                } else {
+                    Value::String(text.repeat(count).into())
+                }
             }
             M::Slice | M::Substring | M::Substr => {
                 let length = text.utf16_len() as f64;
@@ -933,8 +978,8 @@ impl ScriptRuntime {
         let text = self.this_js_str(this, method)?;
         Ok(match method {
             M::At | M::CharAt | M::CharCodeAt | M::CodePointAt => {
-                let length = text.utf16_len();
-                let ascii = length == text.len();
+                let ascii = text.is_ascii_fast();
+                let length = if ascii { text.len() } else { text.utf16_len() };
                 let index = self.string_integer(arguments.first(), 0.0)?;
                 let index = if matches!(method, M::At) && index < 0.0 {
                     length as f64 + index
@@ -954,7 +999,7 @@ impl ScriptRuntime {
                         M::CharCodeAt | M::CodePointAt => {
                             Value::Number(f64::from(text.as_bytes()[index]))
                         }
-                        _ => Value::String(JsStr::new(&text[index..index + 1])),
+                        _ => Value::String(JsStr::new_ascii(&text[index..index + 1])),
                     });
                 }
                 text.with_utf16_units(|code_units| match method {
@@ -971,21 +1016,37 @@ impl ScriptRuntime {
                         };
                         Value::Number(f64::from(point))
                     }
-                    _ => Value::String(from_units(&code_units[index..index + 1]).into()),
+                    _ => Value::String(JsStr::from_utf16(&code_units[index..index + 1])),
                 })
             }
             M::Concat => {
                 if arguments.is_empty() {
                     return Ok(Value::String(text));
                 }
-                let mut result = text.to_string();
+                let mut parts: Vec<JsStr> = Vec::with_capacity(arguments.len() + 1);
+                let mut any_surrogate = text.has_surrogates();
+                parts.push(text);
                 for value in arguments {
-                    match value {
-                        Value::String(part) => result.push_str(part),
-                        other => result.push_str(&self.coerce_string(other.clone())?),
-                    }
+                    let part = match value {
+                        Value::String(part) => part.clone(),
+                        other => JsStr::from(self.coerce_string(other.clone())?),
+                    };
+                    any_surrogate |= part.has_surrogates();
+                    parts.push(part);
                 }
-                Value::String(result.into())
+                if any_surrogate {
+                    let mut combined = Vec::new();
+                    for part in parts {
+                        combined.extend(part.to_utf16());
+                    }
+                    Value::String(JsStr::from_utf16(&combined))
+                } else {
+                    let mut result = String::new();
+                    for part in parts {
+                        result.push_str(&part);
+                    }
+                    Value::String(result.into())
+                }
             }
             M::Includes | M::StartsWith | M::EndsWith | M::IndexOf | M::LastIndexOf => {
                 self.call_string_search(method, text, arguments)?
@@ -1003,8 +1064,14 @@ impl ScriptRuntime {
                 };
                 Value::String(crate::unicode::normalize(&text, form).into())
             }
-            M::IsWellFormed => Value::Bool(true),
-            M::ToWellFormed => Value::String(text),
+            M::IsWellFormed => Value::Bool(!text.has_surrogates()),
+            M::ToWellFormed => {
+                if text.has_surrogates() {
+                    Value::String(JsStr::new(&text))
+                } else {
+                    Value::String(text)
+                }
+            }
             M::LocaleCompare => {
                 let other = self.arg_js_str(arguments.first())?;
                 let order = locale_compare(&text, &other);
@@ -1021,8 +1088,8 @@ impl ScriptRuntime {
             M::Match | M::MatchAll | M::Search => {
                 // a string pattern becomes a regular expression, as RegExp(pattern) would
                 let pattern = match arguments.first() {
-                    None | Some(Value::Undefined) => String::new(),
-                    Some(other) => self.coerce_string(other.clone())?,
+                    None | Some(Value::Undefined) => JsStr::default(),
+                    Some(other) => self.coerce_js_str(other.clone())?,
                 };
                 let flags = if matches!(method, M::MatchAll) {
                     "g"
@@ -1093,10 +1160,28 @@ impl ScriptRuntime {
                 Value::String(format!("<{tag}{attribute}>{text}</{tag}>").into())
             }
             M::Iterator => {
-                let chars: Vec<Value> = text
-                    .chars()
-                    .map(|character| Value::String(character.to_string().into()))
-                    .collect();
+                let chars: Vec<Value> = if let Some(units) = text.surrogate_units() {
+                    let mut out = Vec::with_capacity(units.len());
+                    let mut i = 0;
+                    while i < units.len() {
+                        let u = units[i];
+                        if (0xd800..0xdc00).contains(&u)
+                            && let Some(&low) = units.get(i + 1)
+                            && (0xdc00..0xe000).contains(&low)
+                        {
+                            out.push(Value::String(JsStr::from_utf16(&[u, low])));
+                            i += 2;
+                        } else {
+                            out.push(Value::String(JsStr::from_utf16(&[u])));
+                            i += 1;
+                        }
+                    }
+                    out
+                } else {
+                    text.chars()
+                        .map(|character| Value::String(character.to_string().into()))
+                        .collect()
+                };
                 let iteration = super::object::ArrayIteration {
                     target: Self::new_array(chars),
                     index: 0,

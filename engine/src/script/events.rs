@@ -298,7 +298,7 @@ pub(super) struct EventInterfaces {
 }
 
 impl EventInterfaces {
-    fn prototype(&self, name: &str) -> ObjectHandle {
+    pub(super) fn prototype(&self, name: &str) -> ObjectHandle {
         self.prototypes
             .get(name)
             .cloned()
@@ -647,6 +647,32 @@ pub(super) struct HostEventFields {
 }
 
 impl ScriptRuntime {
+    pub(super) fn new_event_with_prototype(
+        &mut self,
+        prototype: ObjectHandle,
+        event_type: String,
+        trusted: bool,
+    ) -> Rc<EventRecord> {
+        Rc::new(EventRecord {
+            object: new_object(JsObject::with_prototype(
+                Some(prototype),
+                ObjectClass::Ordinary,
+            )),
+            interface: "Event",
+            meta: RefCell::new(EventMeta {
+                event_type,
+                bubbles: false,
+                cancelable: false,
+                initialized: true,
+            }),
+            composed: false,
+            trusted,
+            time_stamp: self.clock as f64,
+            fields: RefCell::new(HashMap::default()),
+            state: RefCell::new(DispatchState::default()),
+        })
+    }
+
     pub(super) fn new_event(
         &mut self,
         interface: &'static str,
@@ -884,6 +910,7 @@ impl ScriptRuntime {
         self.sockets.states.retain(|id, _| live.contains_key(id));
         self.notices.retain(|id| live.contains_key(id));
         self.prune_audio();
+        self.prune_media_recorder();
     }
 
     // the targets an event visits, innermost first; the window follows a connected node

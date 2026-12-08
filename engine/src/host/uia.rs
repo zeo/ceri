@@ -737,7 +737,7 @@ unsafe extern "system" fn fragment_navigate(
     let Some(snapshot) = node.state.current_snapshot() else {
         return S_OK;
     };
-    let Some((_, entry)) = node.resolve(&snapshot) else {
+    let Some((own_index, entry)) = node.resolve(&snapshot) else {
         return S_OK;
     };
     let target = match direction {
@@ -749,6 +749,7 @@ unsafe extern "system" fn fragment_navigate(
         _ => None,
     };
     if let Some(target_index) = target
+        && target_index != own_index
         && let Some(target_node) = snapshot.nodes.get(target_index)
     {
         let frag = UiaNodeBox::new_fragment(

@@ -28,7 +28,7 @@ pub(super) enum VmIterator {
         index: usize,
     },
     Keys {
-        keys: Vec<JsStr>,
+        keys: Rc<[JsStr]>,
         index: usize,
         object: Value,
         cached_shape_id: u32,
@@ -117,6 +117,25 @@ pub(super) fn number_to_string(value: f64) -> String {
     }
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    // fast base-10 formatting for exact integers within the non-exponential spec range
+    if value.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&value)
+    {
+        let n = value as i64;
+        let mut buf = [0u8; 24];
+        let mut pos = buf.len();
+        let mut mag = n.unsigned_abs();
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if n < 0 {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        // safety: buf[pos..] contains only ASCII '-' and '0'..='9'
+        return unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned();
     }
     if value < 0.0 {
         return format!("-{}", number_to_string(-value));
@@ -656,6 +675,26 @@ impl ScriptRuntime {
         }
     }
 
+    pub(super) fn coerce_js_str(&mut self, value: Value) -> Result<JsStr, ScriptError> {
+        match value {
+            Value::String(text) => Ok(text),
+            Value::Number(number) => Ok(number_to_string(number).into()),
+            Value::Undefined | Value::Uninitialized => Ok("undefined".into()),
+            Value::Null => Ok("null".into()),
+            Value::Bool(value) => Ok((if value { "true" } else { "false" }).into()),
+            Value::Symbol(_) => Err(self.type_error("Cannot convert a Symbol value to a string")),
+            Value::BigInt(value) => Ok(value.to_string_radix(10).into()),
+            Value::ClassList(handle) => Ok(self
+                .element_attribute(&handle, "class")
+                .unwrap_or_default()
+                .into()),
+            other => {
+                let primitive = self.coerce_primitive(other, Hint::String)?;
+                self.coerce_js_str(primitive)
+            }
+        }
+    }
+
     pub(super) fn coerce_string(&mut self, value: Value) -> Result<String, ScriptError> {
         match value {
             Value::String(text) => Ok(text.to_string()),
@@ -761,9 +800,15 @@ impl ScriptRuntime {
                 let left = self.coerce_primitive(left, Hint::Default)?;
                 let right = self.coerce_primitive(right, Hint::Default)?;
                 if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
-                    let mut text = self.coerce_string(left)?;
-                    text.push_str(&self.coerce_string(right)?);
-                    Value::String(text.into())
+                    let left_s = match left {
+                        Value::String(s) => s,
+                        other => JsStr::from(self.coerce_string(other)?),
+                    };
+                    let right_s = match right {
+                        Value::String(s) => s,
+                        other => JsStr::from(self.coerce_string(other)?),
+                    };
+                    Value::String(JsStr::concat_js(&left_s, &right_s))
                 } else {
                     self.numeric_binary(operator, left, right)?
                 }
@@ -820,7 +865,7 @@ impl ScriptRuntime {
             (self.coerce_primitive(left, Hint::Number)?, right)
         };
         if let (Value::String(left), Value::String(right)) = (&left, &right) {
-            return Ok(Some(left.encode_utf16().lt(right.encode_utf16())));
+            return Ok(Some(left.cmp_utf16(right) == std::cmp::Ordering::Less));
         }
         let bigint_of = |value: &Value| -> Option<Option<super::bigint::BigInt>> {
             match value {
@@ -2326,6 +2371,9 @@ impl ScriptRuntime {
                 object.string_value()
             )));
         }
+        if let Value::String(s) = key {
+            return self.get_property_tail(object, &s);
+        }
         let key = self.coerce_key(key)?;
         self.get_property_tail(object, &key)
     }
@@ -3079,7 +3127,7 @@ impl ScriptRuntime {
                 } else {
                     0
                 };
-                let keys: Vec<JsStr> = if let ObjectClass::String(text) = &borrowed.class {
+                let keys: Rc<[JsStr]> = if let ObjectClass::String(text) = &borrowed.class {
                     let mut keys: Vec<JsStr> = (0..super::strings::utf16_length(text))
                         .map(|index| JsStr::from(index.to_string()))
                         .collect();
@@ -3088,9 +3136,9 @@ impl ScriptRuntime {
                             keys.push(JsStr::new(key));
                         }
                     });
-                    keys
+                    Rc::from(keys)
                 } else {
-                    borrowed.own_enumerable_jsstr_keys()
+                    borrowed.own_enumerable_jsstr_rc()
                 };
                 drop(borrowed);
                 return Ok(VmIterator::Keys {
@@ -3101,11 +3149,12 @@ impl ScriptRuntime {
                 });
             }
         }
-        let keys: Vec<JsStr> = self
+        let keys: Rc<[JsStr]> = self
             .for_in_keys(&value)?
             .into_iter()
             .map(JsStr::from)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Ok(VmIterator::Keys {
             keys,
             index: 0,
@@ -4508,10 +4557,31 @@ fn host_iterable_values(value: &Value) -> Option<Vec<Value>> {
     Some(match value {
         Value::Array(values) => values.borrow().iter().cloned().map(Value::filled).collect(),
         Value::NodeList(nodes) => nodes.iter().cloned().map(Value::Element).collect(),
-        Value::String(string) => string
-            .chars()
-            .map(|character| Value::String(character.to_string().into()))
-            .collect(),
+        Value::String(string) => {
+            if let Some(units) = string.surrogate_units() {
+                let mut out = Vec::with_capacity(units.len());
+                let mut i = 0usize;
+                while i < units.len() {
+                    let u = units[i];
+                    if (0xd800..0xdc00).contains(&u)
+                        && let Some(&low) = units.get(i + 1)
+                        && (0xdc00..0xe000).contains(&low)
+                    {
+                        out.push(Value::String(JsStr::from_utf16(&[u, low])));
+                        i += 2;
+                    } else {
+                        out.push(Value::String(JsStr::from_utf16(&[u])));
+                        i += 1;
+                    }
+                }
+                out
+            } else {
+                string
+                    .chars()
+                    .map(|character| Value::String(character.to_string().into()))
+                    .collect()
+            }
+        }
         Value::TypedArray(array) => super::typed::elements(&array.borrow()),
         Value::Iterator(iterator) => {
             let mut iterator = iterator.borrow_mut();

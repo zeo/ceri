@@ -544,9 +544,9 @@ fn argument(arguments: &[Value], index: usize) -> Value {
 }
 
 impl ScriptRuntime {
-    // the current time: the wall clock at startup plus the page clock's progress
+    // the current time: the wall clock at startup plus simulated ticks and live wall elapsed time
     pub(super) fn now_milliseconds(&self) -> f64 {
-        self.time_origin + self.clock as f64
+        self.time_origin + self.clock as f64 + self.wall_started.elapsed().as_millis() as f64
     }
 
     fn offset_ms(&self, utc: f64) -> f64 {

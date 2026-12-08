@@ -1854,23 +1854,12 @@ where
 }
 
 impl AppWindow {
-    fn create(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        context: &mut SoftwareContext,
-        monitors: &[Monitor],
-    ) -> Option<WindowId> {
-        let background = background_mode();
-        if background {
-            disable_background_throttling();
-            // the off-display place a run opens at is no place to remember
-            self.config.geometry_path = None;
-        }
-        let config = &self.config;
-        let remembered = config
-            .geometry_path
-            .as_deref()
-            .and_then(WindowGeometry::read);
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_base_window_attributes(
+        config: &WindowConfig,
+        background: bool,
+        remembered: Option<WindowGeometry>,
+    ) -> Box<winit::window::WindowAttributes> {
         let mut attributes = Window::default_attributes()
             .with_title(config.title.clone())
             .with_min_inner_size(LogicalSize::new(
@@ -1903,6 +1892,18 @@ impl AppWindow {
         if config.always_on_top && !background {
             attributes = attributes.with_window_level(WindowLevel::AlwaysOnTop);
         }
+        Box::new(attributes)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn create_native_window(
+        config: &WindowConfig,
+        event_loop: &ActiveEventLoop,
+        monitors: &[Monitor],
+        background: bool,
+        remembered: Option<WindowGeometry>,
+    ) -> Option<Rc<Window>> {
+        let mut attributes = *Self::build_base_window_attributes(config, background, remembered);
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -1953,25 +1954,22 @@ impl AppWindow {
         {
             attributes = attributes.with_window_icon(Some(icon));
         }
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
+        match event_loop.create_window(attributes) {
+            Ok(window) => Some(Rc::new(window)),
             Err(error) => {
                 eprintln!("ceri: window creation failed: {error}");
-                return None;
+                None
             }
-        };
-        let mut output = match Output::open(
-            context,
-            &window,
-            self.config.transparent,
-            self.config.decorations,
-        ) {
-            Ok(output) => output,
-            Err(error) => {
-                eprintln!("ceri: {error}");
-                return None;
-            }
-        };
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn attach_created_window(
+        &mut self,
+        window: Rc<Window>,
+        mut output: Output,
+        remembered: Option<WindowGeometry>,
+    ) -> WindowId {
         let size = window.inner_size();
         if !self.config.transparent
             && let (Some(width), Some(height)) =
@@ -1998,6 +1996,7 @@ impl AppWindow {
             ..known
         });
         self.applied_title = Some(self.config.title.clone());
+        let id = window.id();
         self.window = Some(window);
         self.output = Some(output);
         self.announce_planes();
@@ -2010,7 +2009,41 @@ impl AppWindow {
         self.apply_preferences(scheme);
         self.publish();
         self.request_redraw();
-        self.window.as_ref().map(|window| window.id())
+        id
+    }
+
+    fn create(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        context: &mut SoftwareContext,
+        monitors: &[Monitor],
+    ) -> Option<WindowId> {
+        let background = background_mode();
+        if background {
+            disable_background_throttling();
+            // the off-display place a run opens at is no place to remember
+            self.config.geometry_path = None;
+        }
+        let remembered = self
+            .config
+            .geometry_path
+            .as_deref()
+            .and_then(WindowGeometry::read);
+        let window =
+            Self::create_native_window(&self.config, event_loop, monitors, background, remembered)?;
+        let output = match Output::open(
+            context,
+            &window,
+            self.config.transparent,
+            self.config.decorations,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("ceri: {error}");
+                return None;
+            }
+        };
+        Some(self.attach_created_window(window, output, remembered))
     }
 
     fn act(&mut self, action: WindowAction) {
@@ -3877,12 +3910,9 @@ fn select_linux_gpu_present_path(
     if sample_count != 1 {
         return Err("linux gpu presentation requires a single-sampled texture".to_string());
     }
-    if !matches!(
-        format,
-        crate::host::GpuTextureFormat::Rgba8Unorm | crate::host::GpuTextureFormat::Bgra8Unorm
-    ) {
+    if !format.is_presentable() {
         return Err(format!(
-            "linux gpu presentation requires Rgba8Unorm or Bgra8Unorm, got {format:?}"
+            "linux gpu presentation requires Rgba8Unorm, Bgra8Unorm, Rgba16Float, or Rgb10a2Unorm, got {format:?}"
         ));
     }
     let path = match handle {
@@ -3911,7 +3941,7 @@ fn select_linux_gpu_present_path(
     Ok(path)
 }
 
-// blits a clipped dirty rect from a host-gpu rgba8 or bgra8 texture into an xrgb framebuffer
+// blits a clipped dirty rect from a host-gpu sdr or hdr texture into an xrgb framebuffer
 fn blit_gpu_texture_region_to_xrgb(
     device: &crate::host::GpuDevice,
     texture: crate::host::GpuTexture,
@@ -3920,15 +3950,12 @@ fn blit_gpu_texture_region_to_xrgb(
     background: [u8; 3],
     dst: &mut [u32],
 ) -> Result<(), String> {
-    let is_bgra = match texture.format() {
-        crate::host::GpuTextureFormat::Rgba8Unorm => false,
-        crate::host::GpuTextureFormat::Bgra8Unorm => true,
-        other => {
-            return Err(format!(
-                "blit_gpu_texture_region_to_xrgb requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
-            ));
-        }
-    };
+    let format = texture.format();
+    if !format.is_presentable() {
+        return Err(format!(
+            "blit_gpu_texture_region_to_xrgb requires a presentable color format, got {format:?}"
+        ));
+    }
     let dst_w = dst_size.0 as usize;
     let dst_h = dst_size.1 as usize;
     let expected = dst_w
@@ -3946,27 +3973,65 @@ fn blit_gpu_texture_region_to_xrgb(
     let pixels = device.read_texture(texture)?;
     let src_w = texture.width() as usize;
     let src_h = texture.height() as usize;
+    let bpp = format.bytes_per_pixel() as usize;
     let fill =
         u32::from(background[0]) << 16 | u32::from(background[1]) << 8 | u32::from(background[2]);
-    let src_stride = src_w * 4;
+    let src_stride = src_w * bpp;
     let (left, top, right, bottom) = (left as usize, top as usize, right as usize, bottom as usize);
     for y in top..bottom {
         let row_dst = &mut dst[y * dst_w + left..y * dst_w + right];
         if y < src_h && left < src_w {
             let copy_end = right.min(src_w);
             let copy_len = copy_end - left;
-            let row_src = &pixels[y * src_stride + left * 4..y * src_stride + copy_end * 4];
-            if !is_bgra {
-                rgba_to_xrgb_span(row_src, &mut row_dst[..copy_len]);
-            } else {
-                for (px, out) in row_src
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(&mut row_dst[..copy_len])
-                {
-                    *out = u32::from(px[2]) << 16 | u32::from(px[1]) << 8 | u32::from(px[0]);
+            let row_src = &pixels[y * src_stride + left * bpp..y * src_stride + copy_end * bpp];
+            match format {
+                crate::host::GpuTextureFormat::Rgba8Unorm => {
+                    rgba_to_xrgb_span(row_src, &mut row_dst[..copy_len]);
                 }
+                crate::host::GpuTextureFormat::Bgra8Unorm => {
+                    for (px, out) in row_src
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(&mut row_dst[..copy_len])
+                    {
+                        *out = u32::from(px[2]) << 16 | u32::from(px[1]) << 8 | u32::from(px[0]);
+                    }
+                }
+                crate::host::GpuTextureFormat::Rgba16Float => {
+                    for (px, out) in row_src
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(&mut row_dst[..copy_len])
+                    {
+                        let c = crate::host::gpu::decode_pixel_slice(format, px);
+                        let mapped = crate::host::gpu::tone_map_rgb(
+                            [c[0], c[1], c[2]],
+                            crate::host::gpu::GpuToneMappingMode::Reinhard,
+                            12.5,
+                        );
+                        let r = (crate::host::gpu::linear_to_srgb(mapped[0]) * 255.0 + 0.5) as u8;
+                        let g = (crate::host::gpu::linear_to_srgb(mapped[1]) * 255.0 + 0.5) as u8;
+                        let b = (crate::host::gpu::linear_to_srgb(mapped[2]) * 255.0 + 0.5) as u8;
+                        *out = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+                    }
+                }
+                crate::host::GpuTextureFormat::Rgb10a2Unorm => {
+                    for (px, out) in row_src
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(&mut row_dst[..copy_len])
+                    {
+                        let c = crate::host::gpu::decode_pixel_slice(format, px);
+                        let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        *out = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+                    }
+                }
+                _ => {}
             }
             if copy_len < row_dst.len() {
                 row_dst[copy_len..].fill(fill);
@@ -6062,6 +6127,43 @@ mod geometry_tests {
         assert_eq!(dst[5 + 4], (9 << 16) | (8 << 8) | 7);
         // untouched bottom row
         assert_eq!(dst[4 * 5 + 2], 0x00aa_bbcc);
+
+        // hdr rgba16float and rgb10a2unorm textures also resolve to wayland zero-copy and tone-map to xrgb
+        assert_eq!(
+            super::select_linux_gpu_present_path(&full_caps, wl, GpuTextureFormat::Rgba16Float, 1)
+                .unwrap(),
+            super::LinuxGpuPresentPath::WaylandDmabufZeroCopy
+        );
+        let hdr_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("linux-hdr-blit".into()),
+                width: 2,
+                height: 1,
+                format: GpuTextureFormat::Rgba16Float,
+                usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .unwrap();
+        let mut hdr_bytes = [0u8; 16];
+        crate::host::gpu::encode_pixel_slice(
+            GpuTextureFormat::Rgba16Float,
+            [3.0, 0.5, 0.0, 1.0],
+            &mut hdr_bytes[0..8],
+        );
+        crate::host::gpu::encode_pixel_slice(
+            GpuTextureFormat::Rgba16Float,
+            [0.0, 2.0, 0.25, 1.0],
+            &mut hdr_bytes[8..16],
+        );
+        queue.write_texture(hdr_tex, &hdr_bytes, 16).unwrap();
+        let mut hdr_xrgb = vec![0u32; 2];
+        super::blit_gpu_texture_to_xrgb(&device, hdr_tex, (2, 1), [0, 0, 0], &mut hdr_xrgb)
+            .unwrap();
+        let r0 = (hdr_xrgb[0] >> 16) & 0xff;
+        let g0 = (hdr_xrgb[0] >> 8) & 0xff;
+        let g1 = (hdr_xrgb[1] >> 8) & 0xff;
+        assert!(r0 > g0 && g1 > 180);
     }
 
     #[test]

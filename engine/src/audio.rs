@@ -164,6 +164,10 @@ impl AudioRender {
         self.mix().muted = muted;
     }
 
+    pub fn is_running(&self) -> bool {
+        self.mix().running
+    }
+
     pub(crate) fn set_feed(&self, feed: Feed) {
         self.mix().feed = Some(feed);
     }
@@ -257,15 +261,33 @@ impl Clock {
         let thread = std::thread::Builder::new()
             .name("ceri-audio-clock".to_string())
             .spawn(move || {
-                let began = Instant::now();
+                let max_slice = (rate as usize / 10).max(1);
+                let mut began = Instant::now();
                 let mut done = 0u64;
                 let mut scratch = Vec::new();
                 while !stopped.load(Ordering::Acquire) {
+                    if !render.is_running() {
+                        // wait for set_running(true) before anchoring the wall clock so cold startup never drops frames
+                        std::thread::park_timeout(Duration::from_millis(1));
+                        began = Instant::now();
+                        done = 0;
+                        continue;
+                    }
                     std::thread::park_timeout(TICK);
+                    if !render.is_running() {
+                        began = Instant::now();
+                        done = 0;
+                        continue;
+                    }
                     let due = (began.elapsed().as_secs_f64() * f64::from(rate)) as u64;
-                    scratch.resize(2 * (due - done) as usize, 0.0);
-                    render.render(&mut scratch, 2);
-                    done = due;
+                    let mut remaining = due.saturating_sub(done) as usize;
+                    while remaining > 0 && !stopped.load(Ordering::Acquire) && render.is_running() {
+                        let take = remaining.min(max_slice);
+                        scratch.resize(2 * take, 0.0);
+                        render.render(&mut scratch, 2);
+                        done += take as u64;
+                        remaining -= take;
+                    }
                 }
             })
             .ok();
@@ -2404,6 +2426,701 @@ impl WaveShaperNode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioDeviceDirection {
+    Input,
+    Output,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceDescriptor {
+    pub id: String,
+    pub name: String,
+    pub direction: AudioDeviceDirection,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioDeviceHotplugEvent {
+    Added(AudioDeviceDescriptor),
+    Removed {
+        id: String,
+        direction: AudioDeviceDirection,
+    },
+    DefaultChanged {
+        id: Option<String>,
+        direction: AudioDeviceDirection,
+    },
+    FormatChanged {
+        id: String,
+        direction: AudioDeviceDirection,
+        sample_rate: u32,
+        channels: u16,
+    },
+}
+
+type HotplugListener = Arc<dyn Fn(&AudioDeviceHotplugEvent) + Send + Sync>;
+
+#[derive(Default)]
+struct DeviceRegistryState {
+    devices: Vec<AudioDeviceDescriptor>,
+    next_token: u64,
+    listeners: Vec<(u64, HotplugListener)>,
+}
+
+// tracks live input/output audio endpoints and emits deterministic hotplug diffs
+#[derive(Clone, Default)]
+pub struct AudioDeviceRegistry {
+    state: Arc<Mutex<DeviceRegistryState>>,
+}
+
+impl AudioDeviceRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DeviceRegistryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn devices(&self, direction: Option<AudioDeviceDirection>) -> Vec<AudioDeviceDescriptor> {
+        let state = self.lock();
+        state
+            .devices
+            .iter()
+            .filter(|d| direction.is_none_or(|dir| d.direction == dir))
+            .cloned()
+            .collect()
+    }
+
+    pub fn default_device(&self, direction: AudioDeviceDirection) -> Option<AudioDeviceDescriptor> {
+        let state = self.lock();
+        state
+            .devices
+            .iter()
+            .find(|d| d.direction == direction && d.is_default)
+            .or_else(|| state.devices.iter().find(|d| d.direction == direction))
+            .cloned()
+    }
+
+    pub fn subscribe(
+        &self,
+        listener: impl Fn(&AudioDeviceHotplugEvent) + Send + Sync + 'static,
+    ) -> u64 {
+        let mut state = self.lock();
+        state.next_token = state.next_token.wrapping_add(1).max(1);
+        let token = state.next_token;
+        state.listeners.push((token, Arc::new(listener)));
+        token
+    }
+
+    pub fn unsubscribe(&self, token: u64) -> bool {
+        let mut state = self.lock();
+        let before = state.listeners.len();
+        state.listeners.retain(|(id, _)| *id != token);
+        state.listeners.len() != before
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn reconcile_devices(
+        &self,
+        snapshot: Vec<AudioDeviceDescriptor>,
+    ) -> Vec<AudioDeviceHotplugEvent> {
+        let (events, callbacks) = {
+            let mut state = self.lock();
+            let mut events = Vec::new();
+            let default_for = |list: &[AudioDeviceDescriptor], dir: AudioDeviceDirection| {
+                list.iter()
+                    .find(|d| d.direction == dir && d.is_default)
+                    .or_else(|| list.iter().find(|d| d.direction == dir))
+                    .map(|d| d.id.clone())
+            };
+            let prev_in_def = default_for(&state.devices, AudioDeviceDirection::Input);
+            let prev_out_def = default_for(&state.devices, AudioDeviceDirection::Output);
+
+            for old in &state.devices {
+                if !snapshot
+                    .iter()
+                    .any(|cur| cur.id == old.id && cur.direction == old.direction)
+                {
+                    events.push(AudioDeviceHotplugEvent::Removed {
+                        id: old.id.clone(),
+                        direction: old.direction,
+                    });
+                }
+            }
+            for cur in &snapshot {
+                if let Some(old) = state
+                    .devices
+                    .iter()
+                    .find(|o| o.id == cur.id && o.direction == cur.direction)
+                {
+                    if old.sample_rate != cur.sample_rate || old.channels != cur.channels {
+                        events.push(AudioDeviceHotplugEvent::FormatChanged {
+                            id: cur.id.clone(),
+                            direction: cur.direction,
+                            sample_rate: cur.sample_rate,
+                            channels: cur.channels,
+                        });
+                    }
+                } else {
+                    events.push(AudioDeviceHotplugEvent::Added(cur.clone()));
+                }
+            }
+            let next_in_def = default_for(&snapshot, AudioDeviceDirection::Input);
+            let next_out_def = default_for(&snapshot, AudioDeviceDirection::Output);
+            if prev_in_def != next_in_def {
+                events.push(AudioDeviceHotplugEvent::DefaultChanged {
+                    id: next_in_def,
+                    direction: AudioDeviceDirection::Input,
+                });
+            }
+            if prev_out_def != next_out_def {
+                events.push(AudioDeviceHotplugEvent::DefaultChanged {
+                    id: next_out_def,
+                    direction: AudioDeviceDirection::Output,
+                });
+            }
+            state.devices = snapshot;
+            let callbacks: Vec<HotplugListener> =
+                state.listeners.iter().map(|(_, cb)| cb.clone()).collect();
+            (events, callbacks)
+        };
+        for event in &events {
+            for cb in &callbacks {
+                cb(event);
+            }
+        }
+        events
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioCaptureConfig {
+    pub device_id: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub ring_capacity_frames: usize,
+    pub gain: f32,
+    pub muted: bool,
+}
+
+impl Default for AudioCaptureConfig {
+    fn default() -> Self {
+        Self {
+            device_id: None,
+            sample_rate: 48_000,
+            channels: 2,
+            ring_capacity_frames: 4096,
+            gain: 1.0,
+            muted: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioCaptureTelemetry {
+    pub frames_captured: u64,
+    pub frames_read: u64,
+    pub overflow_samples: u64,
+    pub underrun_samples: u64,
+    pub peak_level: f32,
+    pub rms_level: f32,
+    pub hotplug_rebinds: u64,
+    pub active: bool,
+}
+
+struct CaptureSharedStats {
+    frames_captured: AtomicU64,
+    frames_read: AtomicU64,
+    peak_bits: AtomicU32,
+    rms_bits: AtomicU32,
+    hotplug_rebinds: AtomicU64,
+    active: AtomicBool,
+}
+
+impl Default for CaptureSharedStats {
+    fn default() -> Self {
+        Self {
+            frames_captured: AtomicU64::new(0),
+            frames_read: AtomicU64::new(0),
+            peak_bits: AtomicU32::new(0.0f32.to_bits()),
+            rms_bits: AtomicU32::new(0.0f32.to_bits()),
+            hotplug_rebinds: AtomicU64::new(0),
+            active: AtomicBool::new(true),
+        }
+    }
+}
+
+// real-time producer side of host audio capture writing interleaved pcm into a lock-free ring
+pub struct AudioCaptureFeed {
+    producer: AudioRingProducer,
+    channels: usize,
+    stats: Arc<CaptureSharedStats>,
+}
+
+impl AudioCaptureFeed {
+    pub fn push_interleaved(&mut self, samples: &[f32]) -> usize {
+        if self.channels == 0 || samples.is_empty() {
+            return 0;
+        }
+        let aligned = (samples.len() / self.channels) * self.channels;
+        if aligned == 0 {
+            return 0;
+        }
+        let slice = &samples[..aligned];
+        let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        for &s in slice {
+            let v = if s.is_finite() { s } else { 0.0 };
+            let mag = v.abs();
+            if mag > peak {
+                peak = mag;
+            }
+            sum_sq += f64::from(v) * f64::from(v);
+        }
+        let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
+        self.stats
+            .peak_bits
+            .store(peak.to_bits(), Ordering::Relaxed);
+        self.stats.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
+        let written = self.producer.push_slice(slice);
+        self.stats
+            .frames_captured
+            .fetch_add((written / self.channels) as u64, Ordering::Relaxed);
+        written
+    }
+
+    pub fn overflows(&self) -> u64 {
+        self.producer.overflows()
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.stats.active.store(active, Ordering::Release);
+    }
+}
+
+// host microphone / loopback capture stream backed by a lock-free spsc sample ring
+pub struct HostAudioCapture {
+    config: AudioCaptureConfig,
+    consumer: AudioRingConsumer,
+    stats: Arc<CaptureSharedStats>,
+}
+
+impl HostAudioCapture {
+    pub fn open(config: AudioCaptureConfig) -> Result<(Self, AudioCaptureFeed), String> {
+        if !(8_000..=384_000).contains(&config.sample_rate) {
+            return Err(format!(
+                "audio capture sample_rate {} outside 8000..=384000",
+                config.sample_rate
+            ));
+        }
+        if !(1..=8).contains(&config.channels) {
+            return Err(format!(
+                "audio capture channels {} outside 1..=8",
+                config.channels
+            ));
+        }
+        let channels = usize::from(config.channels);
+        let cap_samples = config
+            .ring_capacity_frames
+            .max(RENDER_QUANTUM_FRAMES)
+            .checked_mul(channels)
+            .ok_or_else(|| "audio capture ring capacity overflow".to_string())?;
+        let (producer, consumer) = new_audio_ring_buffer(cap_samples);
+        let stats = Arc::new(CaptureSharedStats::default());
+        let feed = AudioCaptureFeed {
+            producer,
+            channels,
+            stats: stats.clone(),
+        };
+        let capture = Self {
+            config,
+            consumer,
+            stats,
+        };
+        Ok((capture, feed))
+    }
+
+    pub fn config(&self) -> &AudioCaptureConfig {
+        &self.config
+    }
+
+    pub fn set_gain(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.config.gain = gain;
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.config.muted = muted;
+    }
+
+    pub fn available_frames(&self) -> usize {
+        self.consumer.available_read() / usize::from(self.config.channels).max(1)
+    }
+
+    pub fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        let channels = usize::from(self.config.channels).max(1);
+        let aligned = (out.len() / channels) * channels;
+        if aligned == 0 {
+            return 0;
+        }
+        let target = &mut out[..aligned];
+        let read = self.consumer.pop_slice(target);
+        if read < aligned {
+            target[read..].fill(0.0);
+        }
+        if self.config.muted {
+            target[..read].fill(0.0);
+        } else if (self.config.gain - 1.0).abs() > f32::EPSILON {
+            let g = self.config.gain;
+            for sample in &mut target[..read] {
+                *sample *= g;
+            }
+        }
+        let frames = read / channels;
+        self.stats
+            .frames_read
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        frames
+    }
+
+    pub fn handle_hotplug(&mut self, event: &AudioDeviceHotplugEvent) -> bool {
+        match event {
+            AudioDeviceHotplugEvent::Removed {
+                id,
+                direction: AudioDeviceDirection::Input,
+            } => {
+                if self.config.device_id.as_deref() == Some(id.as_str()) {
+                    // fall back to system default input when a pinned capture device disconnects
+                    self.config.device_id = None;
+                    self.stats.hotplug_rebinds.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }
+            AudioDeviceHotplugEvent::DefaultChanged {
+                id,
+                direction: AudioDeviceDirection::Input,
+            } => {
+                if self.config.device_id.is_none() {
+                    self.stats.active.store(id.is_some(), Ordering::Release);
+                    self.stats.hotplug_rebinds.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }
+            AudioDeviceHotplugEvent::FormatChanged {
+                id,
+                direction: AudioDeviceDirection::Input,
+                sample_rate,
+                channels,
+            } => {
+                let matches = self.config.device_id.as_deref().is_none_or(|d| d == id);
+                if matches && (8_000..=384_000).contains(sample_rate) && (1..=8).contains(channels)
+                {
+                    self.config.sample_rate = *sample_rate;
+                    self.config.channels = *channels;
+                    self.stats.hotplug_rebinds.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub fn telemetry(&self) -> AudioCaptureTelemetry {
+        AudioCaptureTelemetry {
+            frames_captured: self.stats.frames_captured.load(Ordering::Relaxed),
+            frames_read: self.stats.frames_read.load(Ordering::Relaxed),
+            overflow_samples: self.consumer.shared.overflows.load(Ordering::Relaxed),
+            underrun_samples: self.consumer.underruns(),
+            peak_level: f32::from_bits(self.stats.peak_bits.load(Ordering::Relaxed)),
+            rms_level: f32::from_bits(self.stats.rms_bits.load(Ordering::Relaxed)),
+            hotplug_rebinds: self.stats.hotplug_rebinds.load(Ordering::Relaxed),
+            active: self.stats.active.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn into_consumer(self) -> AudioRingConsumer {
+        self.consumer
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DriftControlConfig {
+    pub nominal_in_rate: f64,
+    pub nominal_out_rate: f64,
+    pub channels: usize,
+    pub target_fill_frames: usize,
+    pub max_drift_ppm: f64,
+    pub kp: f64,
+    pub ki: f64,
+}
+
+impl DriftControlConfig {
+    pub fn new(nominal_in_rate: u32, nominal_out_rate: u32, channels: usize) -> Self {
+        Self {
+            nominal_in_rate: f64::from(nominal_in_rate.max(1)),
+            nominal_out_rate: f64::from(nominal_out_rate.max(1)),
+            channels: channels.clamp(1, 8),
+            target_fill_frames: 512,
+            max_drift_ppm: 5_000.0,
+            kp: 40_000.0,
+            ki: 250.0,
+        }
+    }
+}
+
+// fractional cubic hermite resampler with bounded pi clock-drift control for audio worklets
+pub struct DriftSafeResampler {
+    config: DriftControlConfig,
+    nominal_ratio: f64,
+    drift_ppm: f64,
+    integral_err: f64,
+    phase: f64,
+    // buffered input frames stored as interleaved samples with a 2-frame lookbehind prefix
+    queue: Vec<f32>,
+    read_frame: usize,
+    primed: bool,
+    underruns: u64,
+}
+
+impl DriftSafeResampler {
+    pub fn new(config: DriftControlConfig) -> Result<Self, String> {
+        if !config.nominal_in_rate.is_finite()
+            || !config.nominal_out_rate.is_finite()
+            || config.nominal_in_rate <= 0.0
+            || config.nominal_out_rate <= 0.0
+        {
+            return Err("resampler rates must be finite and positive".to_string());
+        }
+        if !(1..=8).contains(&config.channels) {
+            return Err(format!(
+                "resampler channels {} outside 1..=8",
+                config.channels
+            ));
+        }
+        let channels = config.channels;
+        let nominal_ratio = config.nominal_in_rate / config.nominal_out_rate;
+        let mut queue = Vec::with_capacity(config.target_fill_frames.max(256) * 4 * channels);
+        // seed 1 lookbehind frame so index 1 aligns with input frame 0 for 4-point hermite taps
+        queue.resize(channels, 0.0);
+        Ok(Self {
+            config,
+            nominal_ratio,
+            drift_ppm: 0.0,
+            integral_err: 0.0,
+            phase: 0.0,
+            queue,
+            read_frame: 1,
+            primed: false,
+            underruns: 0,
+        })
+    }
+
+    pub fn channels(&self) -> usize {
+        self.config.channels
+    }
+
+    pub fn buffered_frames(&self) -> usize {
+        let total = self.queue.len() / self.config.channels;
+        total.saturating_sub(self.read_frame)
+    }
+
+    pub fn drift_ppm(&self) -> f64 {
+        self.drift_ppm
+    }
+
+    pub fn effective_ratio(&self) -> f64 {
+        self.nominal_ratio * (1.0 + self.drift_ppm * 1e-6)
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.underruns
+    }
+
+    pub fn push_input_interleaved(&mut self, samples: &[f32]) {
+        let ch = self.config.channels;
+        let aligned = (samples.len() / ch) * ch;
+        if aligned == 0 {
+            return;
+        }
+        if !self.primed {
+            // seed lookbehind frame with first incoming sample to avoid startup step impulse
+            self.queue[..ch].copy_from_slice(&samples[..ch]);
+            self.primed = true;
+        }
+        self.queue.extend_from_slice(&samples[..aligned]);
+    }
+
+    // adjusts fractional step ratio via bounded pi feedback so asynchronous clocks stay locked
+    pub fn update_drift_control(&mut self) -> f64 {
+        let target = self.config.target_fill_frames.max(16) as f64;
+        let fill = self.buffered_frames() as f64;
+        let err = ((fill - target) / target).clamp(-2.0, 2.0);
+        let limit = self.config.max_drift_ppm.clamp(0.0, 50_000.0);
+        if limit == 0.0 {
+            self.drift_ppm = 0.0;
+            return self.nominal_ratio;
+        }
+        let max_integral = if self.config.ki > 0.0 {
+            limit / self.config.ki
+        } else {
+            0.0
+        };
+        self.integral_err = (self.integral_err + err).clamp(-max_integral, max_integral);
+        self.drift_ppm =
+            (self.config.kp * err + self.config.ki * self.integral_err).clamp(-limit, limit);
+        self.effective_ratio()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn process_output_interleaved(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.config.channels;
+        let out_frames = out.len() / ch;
+        if out_frames == 0 {
+            return 0;
+        }
+        let step = self.effective_ratio();
+        let total_frames = self.queue.len() / ch;
+        let mut produced = 0usize;
+        for f in 0..out_frames {
+            let whole = self.phase.floor() as usize;
+            let idx = self.read_frame + whole;
+            // catmull-rom requires frames idx-1, idx, idx+1, idx+2
+            if idx + 2 >= total_frames {
+                self.underruns = self.underruns.saturating_add((out_frames - f) as u64);
+                out[f * ch..out_frames * ch].fill(0.0);
+                break;
+            }
+            let t = (self.phase - whole as f64) as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let b0 = (idx - 1) * ch;
+            let b1 = idx * ch;
+            let b2 = (idx + 1) * ch;
+            let b3 = (idx + 2) * ch;
+            let out_base = f * ch;
+            for c in 0..ch {
+                let p0 = self.queue[b0 + c];
+                let p1 = self.queue[b1 + c];
+                let p2 = self.queue[b2 + c];
+                let p3 = self.queue[b3 + c];
+                let a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+                let a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+                let a2 = -0.5 * p0 + 0.5 * p2;
+                let a3 = p1;
+                out[out_base + c] = ((a0 * t3) + (a1 * t2) + (a2 * t) + a3).clamp(-4.0, 4.0);
+            }
+            self.phase += step;
+            produced += 1;
+        }
+        let advance = self.phase.floor() as usize;
+        if advance > 0 {
+            self.read_frame += advance;
+            self.phase -= advance as f64;
+        }
+        // compact consumed prefix while keeping 1 frame before read_frame for cubic lookbehind
+        if self.read_frame > 1024 {
+            let drop_frames = self.read_frame - 1;
+            self.queue.drain(..drop_frames * ch);
+            self.read_frame = 1;
+        }
+        produced
+    }
+}
+
+// bridges an asynchronous ring-buffered capture or worklet feed into an audio graph with drift-safe resampling
+pub struct ResampledWorkletBridge {
+    consumer: AudioRingConsumer,
+    resampler: DriftSafeResampler,
+    worklet: Option<AudioWorkletNode>,
+    gain: f32,
+    pull_scratch: Vec<f32>,
+    mix_scratch: Vec<f32>,
+}
+
+impl ResampledWorkletBridge {
+    pub fn new(
+        consumer: AudioRingConsumer,
+        drift_config: DriftControlConfig,
+        worklet: Option<AudioWorkletNode>,
+    ) -> Result<Self, String> {
+        let resampler = DriftSafeResampler::new(drift_config)?;
+        Ok(Self {
+            consumer,
+            resampler,
+            worklet,
+            gain: 1.0,
+            pull_scratch: vec![0.0; 2048],
+            mix_scratch: Vec::new(),
+        })
+    }
+
+    pub fn set_gain(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.gain = gain;
+        }
+    }
+
+    pub fn resampler(&self) -> &DriftSafeResampler {
+        &self.resampler
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        let in_ch = self.resampler.channels();
+        let mut avail = self.consumer.available_read();
+        while avail >= in_ch {
+            let chunk = avail.min(self.pull_scratch.len() - (self.pull_scratch.len() % in_ch));
+            let take = (chunk / in_ch) * in_ch;
+            if take == 0 {
+                break;
+            }
+            let read = self.consumer.pop_slice(&mut self.pull_scratch[..take]);
+            if read == 0 {
+                break;
+            }
+            self.resampler
+                .push_input_interleaved(&self.pull_scratch[..read]);
+            avail = self.consumer.available_read();
+        }
+
+        let frames = buffer.len() / channels;
+        let needed = frames * in_ch;
+        self.mix_scratch.resize(needed, 0.0);
+        self.resampler
+            .process_output_interleaved(&mut self.mix_scratch[..needed]);
+        // update drift feedback on post-consumption resting fill so target_fill_frames stays centered
+        self.resampler.update_drift_control();
+        if let Some(worklet) = self.worklet.as_mut() {
+            worklet.process_interleaved(&mut self.mix_scratch[..needed], in_ch, sample_rate);
+        }
+        let g = self.gain;
+        for f in 0..frames {
+            let dst_base = f * channels;
+            let src_base = f * in_ch;
+            for c in 0..channels {
+                let sample = match (in_ch, channels) {
+                    (1, _) => self.mix_scratch[src_base],
+                    (2, 1) => 0.5 * (self.mix_scratch[src_base] + self.mix_scratch[src_base + 1]),
+                    _ if c < in_ch => self.mix_scratch[src_base + c],
+                    _ => 0.0,
+                };
+                buffer[dst_base + c] += sample * g;
+            }
+        }
+    }
+}
+
 pub enum AudioGraphNode {
     Gain(GainStage),
     Biquad(BiquadFilter),
@@ -2415,6 +3132,7 @@ pub enum AudioGraphNode {
     WaveShaper(WaveShaperNode),
     Worklet(AudioWorkletNode),
     WorkletMixer(AudioWorkletMixer),
+    ResampledWorkletBridge(ResampledWorkletBridge),
 }
 
 #[derive(Default)]
@@ -2430,6 +3148,23 @@ impl AudioGraph {
 
     pub fn ring_buffer(min_capacity_samples: usize) -> (AudioRingProducer, AudioRingConsumer) {
         new_audio_ring_buffer(min_capacity_samples)
+    }
+
+    pub fn device_registry() -> AudioDeviceRegistry {
+        AudioDeviceRegistry::new()
+    }
+
+    pub fn open_capture(
+        config: AudioCaptureConfig,
+    ) -> Result<(HostAudioCapture, AudioCaptureFeed), String> {
+        HostAudioCapture::open(config)
+    }
+
+    pub fn push_resampled_worklet_bridge(&mut self, bridge: ResampledWorkletBridge) -> usize {
+        let idx = self.nodes.len();
+        self.nodes
+            .push(AudioGraphNode::ResampledWorkletBridge(bridge));
+        idx
     }
 
     pub fn push_gain(&mut self, gain: GainStage) -> usize {
@@ -2539,6 +3274,9 @@ impl AudioGraph {
                     worklet.process_interleaved(buffer, channels, sample_rate)
                 }
                 AudioGraphNode::WorkletMixer(mixer) => mixer.mix_interleaved(buffer, channels),
+                AudioGraphNode::ResampledWorkletBridge(bridge) => {
+                    bridge.process_interleaved(buffer, channels, sample_rate)
+                }
             }
         }
         self.master_gain.process_interleaved(buffer, channels);
@@ -3381,6 +4119,239 @@ mod tests {
                 (dc[255] - 0.75).abs() < 1e-4,
                 "mode={mode:?} dc settled to {}",
                 dc[255]
+            );
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[test]
+    fn host_audio_capture_hotplug_registry_and_level_metering() {
+        assert!(
+            AudioGraph::open_capture(AudioCaptureConfig {
+                sample_rate: 0,
+                ..AudioCaptureConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            AudioGraph::open_capture(AudioCaptureConfig {
+                channels: 0,
+                ..AudioCaptureConfig::default()
+            })
+            .is_err()
+        );
+
+        let (mut capture, mut feed) = AudioGraph::open_capture(AudioCaptureConfig {
+            device_id: Some("mic-usb".to_string()),
+            sample_rate: 48_000,
+            channels: 2,
+            ring_capacity_frames: 256,
+            gain: 0.5,
+            muted: false,
+        })
+        .expect("open capture");
+
+        let tone = sine_interleaved(1000.0, 48_000, 128, 2);
+        let pushed = feed.push_interleaved(&tone);
+        assert_eq!(pushed, 256);
+        assert_eq!(capture.available_frames(), 128);
+        let stats = capture.telemetry();
+        assert_eq!(stats.frames_captured, 128);
+        assert!(stats.active);
+        assert!((stats.peak_level - 1.0).abs() < 0.02);
+        assert!((stats.rms_level - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02);
+
+        let mut out = vec![0.0f32; 256];
+        assert_eq!(capture.read_interleaved(&mut out), 128);
+        for (got, orig) in out.iter().zip(&tone) {
+            assert!((got - orig * 0.5).abs() < 1e-5);
+        }
+
+        // mute zeroes output while advancing the ring
+        capture.set_muted(true);
+        feed.push_interleaved(&tone);
+        out.fill(9.0);
+        assert_eq!(capture.read_interleaved(&mut out), 128);
+        assert!(out.iter().all(|&s| s == 0.0));
+        capture.set_muted(false);
+
+        // hotplug registry diffs added, format-changed, default-changed, and removed devices
+        let registry = AudioGraph::device_registry();
+        let seen = Arc::new(Mutex::new(Vec::<AudioDeviceHotplugEvent>::new()));
+        let seen_cb = seen.clone();
+        let token = registry.subscribe(move |ev| {
+            seen_cb.lock().unwrap().push(ev.clone());
+        });
+
+        let mic_a = AudioDeviceDescriptor {
+            id: "mic-builtin".into(),
+            name: "Built-in Mic".into(),
+            direction: AudioDeviceDirection::Input,
+            sample_rate: 48_000,
+            channels: 2,
+            is_default: true,
+        };
+        let mic_usb = AudioDeviceDescriptor {
+            id: "mic-usb".into(),
+            name: "USB Mic".into(),
+            direction: AudioDeviceDirection::Input,
+            sample_rate: 48_000,
+            channels: 2,
+            is_default: false,
+        };
+        let ev1 = registry.reconcile_devices(vec![mic_a.clone(), mic_usb.clone()]);
+        assert_eq!(ev1.len(), 3);
+        assert_eq!(
+            registry
+                .default_device(AudioDeviceDirection::Input)
+                .map(|d| d.id),
+            Some("mic-builtin".into())
+        );
+
+        // format change on pinned usb mic updates capture config
+        let mic_usb_44 = AudioDeviceDescriptor {
+            sample_rate: 44_100,
+            channels: 1,
+            ..mic_usb.clone()
+        };
+        let ev2 = registry.reconcile_devices(vec![mic_a.clone(), mic_usb_44]);
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            AudioDeviceHotplugEvent::FormatChanged {
+                id,
+                sample_rate: 44_100,
+                channels: 1,
+                ..
+            } if id == "mic-usb"
+        )));
+        for ev in &ev2 {
+            capture.handle_hotplug(ev);
+        }
+        assert_eq!(capture.config().sample_rate, 44_100);
+        assert_eq!(capture.config().channels, 1);
+
+        // removing pinned usb mic rebinds capture to follow system default
+        let ev3 = registry.reconcile_devices(vec![mic_a]);
+        for ev in &ev3 {
+            capture.handle_hotplug(ev);
+        }
+        assert_eq!(capture.config().device_id, None);
+        assert!(capture.telemetry().hotplug_rebinds >= 2);
+        assert!(registry.unsubscribe(token));
+        let before_unsub = seen.lock().unwrap().len();
+        let ev4 = registry.reconcile_devices(Vec::new());
+        assert_eq!(seen.lock().unwrap().len(), before_unsub);
+        for ev in &ev4 {
+            capture.handle_hotplug(ev);
+        }
+        assert!(!capture.telemetry().active);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[test]
+    fn audio_worklet_drift_safe_resampling_locks_clock_skew_and_preserves_tone() {
+        // verify 44.1 khz -> 48 khz cubic hermite tone fidelity with fixed nominal ratio
+        let mut fixed_cfg = DriftControlConfig::new(44_100, 48_000, 1);
+        fixed_cfg.max_drift_ppm = 0.0;
+        let mut fixed = DriftSafeResampler::new(fixed_cfg).expect("resampler");
+        let src_tone = sine_interleaved(440.0, 44_100, 4_410, 1);
+        fixed.push_input_interleaved(&src_tone);
+        let mut resampled = vec![0.0f32; 4_096];
+        let got_frames = fixed.process_output_interleaved(&mut resampled);
+        assert_eq!(got_frames, 4_096);
+        assert_eq!(fixed.underruns(), 0);
+        // compare settled interior against analytic 440 hz at 48 khz
+        let mut max_err = 0.0f32;
+        for (n, &s) in resampled.iter().enumerate().skip(128).take(3_500) {
+            let expected = (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
+            let err = (s - expected).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err < 0.005,
+            "44.1->48 khz hermite resampling error too large: {max_err}"
+        );
+
+        // sustained +800 ppm and -800 ppm clock drift through audio graph + 128-frame worklet
+        struct GainWorklet(f32);
+        impl AudioWorkletProcessor for GainWorklet {
+            fn process(
+                &mut self,
+                inputs: &[&[f32]],
+                outputs: &mut [&mut [f32]],
+                _sample_rate: u32,
+            ) -> bool {
+                for (inp, out) in inputs.iter().zip(outputs.iter_mut()) {
+                    for (dst, &src) in out.iter_mut().zip(inp.iter()) {
+                        *dst = src * self.0;
+                    }
+                }
+                true
+            }
+        }
+
+        for drift_ppm in [800.0_f64, -800.0_f64] {
+            let (mut prod, cons) = AudioGraph::ring_buffer(8_192);
+            let mut cfg = DriftControlConfig::new(48_000, 48_000, 2);
+            cfg.target_fill_frames = 512;
+            cfg.max_drift_ppm = 5_000.0;
+            let worklet = AudioWorkletNode::new(Box::new(GainWorklet(0.5)));
+            let bridge = ResampledWorkletBridge::new(cons, cfg, Some(worklet)).expect("bridge");
+            let mut graph = AudioGraph::new();
+            let node_idx = graph.push_resampled_worklet_bridge(bridge);
+
+            // prefill ring to target latency
+            let mut phase_in = 0usize;
+            let make_chunk = |start: usize, frames: usize| -> Vec<f32> {
+                let mut v = Vec::with_capacity(frames * 2);
+                for n in 0..frames {
+                    let s = ((start + n) as f32 * 500.0 * std::f32::consts::TAU / 48_000.0).sin();
+                    v.push(s);
+                    v.push(s);
+                }
+                v
+            };
+            let prefill = make_chunk(phase_in, 512);
+            phase_in += 512;
+            assert_eq!(prod.push_slice(&prefill), 1024);
+
+            // simulate 600 quanta (~1.6 seconds) where producer clock runs at 1 + drift_ppm*1e-6
+            let mut frac_prod = 0.0f64;
+            let prod_per_quantum = 128.0 * (1.0 + drift_ppm * 1e-6);
+            let mut block = vec![0.0f32; 128 * 2];
+            for _ in 0..600 {
+                frac_prod += prod_per_quantum;
+                let produce_frames = frac_prod.floor() as usize;
+                frac_prod -= produce_frames as f64;
+                let chunk = make_chunk(phase_in, produce_frames);
+                phase_in += produce_frames;
+                let pushed = prod.push_slice(&chunk);
+                assert_eq!(pushed, chunk.len(), "drift={drift_ppm} ring overflow");
+                block.fill(0.0);
+                graph.process(&mut block, 2, 48_000);
+            }
+            assert_eq!(prod.overflows(), 0);
+            let AudioGraphNode::ResampledWorkletBridge(ref b) = graph.nodes()[node_idx] else {
+                unreachable!()
+            };
+            assert_eq!(b.resampler().underruns(), 0, "drift={drift_ppm} underrun");
+            let final_fill = b.resampler().buffered_frames();
+            assert!(
+                (384..=640).contains(&final_fill),
+                "drift={drift_ppm} fill diverged to {final_fill}"
+            );
+            let tracked = b.resampler().drift_ppm();
+            assert!(
+                (tracked - drift_ppm).abs() < 150.0,
+                "drift={drift_ppm} controller tracked {tracked}"
+            );
+            // output retains half-amplitude sine energy from the worklet processor
+            let out_rms = rms_of(&block);
+            assert!(
+                (out_rms - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.08,
+                "drift={drift_ppm} unexpected output rms {out_rms}"
             );
         }
     }

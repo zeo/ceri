@@ -275,8 +275,12 @@ fn with_using(body: Vec<Stmt>) -> Vec<Stmt> {
 
 impl<'a> Parser<'a> {
     pub(super) fn new(source: &'a str) -> Self {
+        Self::from_lexer(Lexer::new(source))
+    }
+
+    pub(super) fn from_lexer(lexer: Lexer<'a>) -> Self {
         Self {
-            lexer: Lexer::new(source),
+            lexer,
             tokens: Vec::new(),
             position: 0,
             previous_end: 0,
@@ -2602,7 +2606,7 @@ impl<'a> Parser<'a> {
                     name: "SyntaxError".to_string(),
                 });
             };
-            cooked.push(text.map(Name::from));
+            cooked.push(text);
             raw.push(raw_text.into());
             if tail {
                 return Ok((cooked, raw, expressions));
@@ -2649,17 +2653,17 @@ impl<'a> Parser<'a> {
         let head = match &token.kind {
             TokenKind::Number(value) => PrimaryHead::Done(Expr::Number(*value)),
             TokenKind::BigInt(digits) => PrimaryHead::Done(Expr::BigInt(digits.clone())),
-            TokenKind::String(value) => PrimaryHead::Done(Expr::String(value.as_str().into())),
+            TokenKind::String(value) => PrimaryHead::Done(Expr::String(value.clone())),
             TokenKind::Template { .. } => PrimaryHead::Template,
             // a rewound arrow attempt can leave the rescanned literal in the buffer
             TokenKind::Regex { pattern, flags } => {
                 let pattern = pattern.clone();
                 let flags = flags.clone();
                 self.bump()?;
-                super::pattern::validate(&pattern, &flags)
+                super::pattern::validate_js(&pattern, &flags)
                     .map_err(|message| self.error_here(message))?;
                 return Ok(Expr::Regex {
-                    pattern: pattern.into(),
+                    pattern,
                     flags: flags.into(),
                 });
             }
@@ -2732,10 +2736,10 @@ impl<'a> Parser<'a> {
                 let TokenKind::Regex { pattern, flags } = self.advance()?.kind else {
                     unreachable!("the rescan returns a regular expression");
                 };
-                super::pattern::validate(&pattern, &flags)
+                super::pattern::validate_js(&pattern, &flags)
                     .map_err(|message| self.error_here(message))?;
                 Ok(Expr::Regex {
-                    pattern: pattern.into(),
+                    pattern,
                     flags: flags.into(),
                 })
             }
@@ -2812,7 +2816,7 @@ impl<'a> Parser<'a> {
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
                 KeyHead::Done(PropertyKey::Static(name.as_str().into()))
             }
-            TokenKind::String(value) => KeyHead::Done(PropertyKey::Static(value.as_str().into())),
+            TokenKind::String(value) => KeyHead::Done(PropertyKey::Static(value.clone())),
             TokenKind::Number(value) => KeyHead::Done(PropertyKey::Static(number_key(*value))),
             TokenKind::BigInt(digits) => KeyHead::Done(PropertyKey::Static(digits.clone())),
             TokenKind::PrivateName(name) if allow_private => {
@@ -3431,7 +3435,7 @@ impl<'a> Parser<'a> {
             let TokenKind::String(value) = token.kind else {
                 unreachable!()
             };
-            return Ok((value.into(), true));
+            return Ok((value, true));
         }
         Ok((self.parse_identifier_name()?, false))
     }
@@ -3447,8 +3451,9 @@ impl<'a> Parser<'a> {
         while !self.eat_punct("}")? {
             let key = match self.peek_kind()? {
                 TokenKind::String(value) => {
+                    let key = value.to_string();
                     self.advance()?;
-                    value
+                    key
                 }
                 _ => self.parse_identifier_name()?.to_string(),
             };
@@ -3466,7 +3471,7 @@ impl<'a> Parser<'a> {
                     "json" => ImportKind::Json,
                     "text" => ImportKind::Text,
                     "bytes" => ImportKind::Bytes,
-                    _ => ImportKind::Unsupported(value.into()),
+                    _ => ImportKind::Unsupported(value),
                 };
             }
             if !self.is_punct("}")? {
@@ -3480,7 +3485,7 @@ impl<'a> Parser<'a> {
         match self.advance()?.kind {
             TokenKind::String(value) => {
                 let kind = self.parse_import_attributes()?;
-                Ok((value.into(), kind))
+                Ok((value, kind))
             }
             _ => Err(self.error_here("expected a module specifier string")),
         }
@@ -4316,12 +4321,13 @@ pub(super) fn parse_script(source: &str) -> Result<Script, ScriptError> {
 
 // eval code, which a strict caller makes strict whatever its own directives say,
 // and which may use what the code around the call allows
-pub(super) fn parse_eval(
-    source: &str,
+pub(super) fn parse_eval_js(
+    source: &super::JsStr,
     strict: bool,
     context: EvalContext,
 ) -> Result<Script, ScriptError> {
-    let mut parser = Parser::new(source);
+    let lexer = Lexer::new_with_surrogates(source.as_str(), source.surrogate_byte_map());
+    let mut parser = Parser::from_lexer(lexer);
     parser.context.strict = strict;
     parser.context.allow_new_target = context.new_target;
     parser.context.allow_super_member = context.super_member;

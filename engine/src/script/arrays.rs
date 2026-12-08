@@ -326,8 +326,9 @@ impl ScriptRuntime {
                 "Array.prototype.{method} called on null or undefined"
             ))),
             Value::String(text) => Ok(text
-                .encode_utf16()
-                .map(|unit| Value::String(String::from_utf16_lossy(&[unit]).into()))
+                .to_utf16()
+                .into_iter()
+                .map(|unit| Value::String(JsStr::from_utf16(&[unit])))
                 .collect()),
             Value::Object(_) => self.array_like_list(this),
             other => {
@@ -1254,15 +1255,28 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         use ArrayMethod as M;
         let name = ARRAY_METHODS[method as usize].0;
-        let is_sparse_array = matches!(&this, Value::Array(array) if array.borrow().is_sparse());
+        let is_sparse_array = if let Value::Array(array) = &this {
+            let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+            match unsafe { heap.array_ref(array) } {
+                Some(data) => data.is_sparse(),
+                None => array.borrow().is_sparse(),
+            }
+        } else {
+            false
+        };
         if matches!(method, M::Sort) {
             if !matches!(this, Value::Array(_)) || is_sparse_array {
                 return self.mutate_array_like(method, this, arguments.to_vec(), name);
             }
-            if let Value::Array(array) = &this
-                && let Some(refusal) = array_method_refusal(method, &array.borrow(), arguments)
-            {
-                return Err(self.type_error(refusal));
+            if let Value::Array(array) = &this {
+                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+                let refusal = match unsafe { heap.array_ref(array) } {
+                    Some(data) => array_method_refusal(method, data, arguments),
+                    None => array_method_refusal(method, &array.borrow(), arguments),
+                };
+                if let Some(refusal) = refusal {
+                    return Err(self.type_error(refusal));
+                }
             }
         }
         match method {
@@ -1295,6 +1309,9 @@ impl ScriptRuntime {
                 } else {
                     Vec::new()
                 };
+                let Value::Array(array_handle) = &this else {
+                    unreachable!("checked above")
+                };
                 #[cfg(all(
                     target_arch = "x86_64",
                     any(target_os = "windows", target_os = "linux")
@@ -1311,37 +1328,29 @@ impl ScriptRuntime {
                             let heap_ptr = session.heap_ptr();
                             let keep_value = matches!(method, M::Filter | M::Find);
                             for index in 0..length {
-                                let mut value = if let Value::Array(array) = &this {
-                                    match unsafe { (&*heap_ptr).array_ref(array) } {
-                                        Some(data) => {
-                                            if index >= data.len() {
-                                                Value::Uninitialized
-                                            } else if param_count == 0
-                                                && !keep_value
-                                                && !matches!(
-                                                    data.values[index],
-                                                    Value::Uninitialized
-                                                )
-                                            {
-                                                Value::Undefined
-                                            } else {
-                                                data.values[index].clone()
-                                            }
-                                        }
-                                        None => {
-                                            let borrowed = array.borrow();
-                                            if index >= borrowed.len() {
-                                                Value::Uninitialized
-                                            } else {
-                                                borrowed[index].clone()
-                                            }
+                                let mut value = match unsafe {
+                                    (&*heap_ptr).array_ref(array_handle)
+                                } {
+                                    Some(data) => {
+                                        if index >= data.len() {
+                                            Value::Uninitialized
+                                        } else if param_count == 0
+                                            && !keep_value
+                                            && !matches!(data.values[index], Value::Uninitialized)
+                                        {
+                                            Value::Undefined
+                                        } else {
+                                            data.values[index].clone()
                                         }
                                     }
-                                } else {
-                                    if index >= Self::element_count(&this, &values) {
-                                        break;
+                                    None => {
+                                        let borrowed = array_handle.borrow();
+                                        if index >= borrowed.len() {
+                                            Value::Uninitialized
+                                        } else {
+                                            borrowed[index].clone()
+                                        }
                                     }
-                                    Self::element(&this, &values, index).unwrap_or(Value::Undefined)
                                 };
                                 if matches!(value, Value::Uninitialized) {
                                     if session
@@ -2772,7 +2781,7 @@ impl ScriptRuntime {
         let keys: Option<Vec<Vec<u16>>> = if matches!(comparator, Value::Undefined) {
             let mut keys = Vec::with_capacity(defined.len());
             for value in &defined {
-                keys.push(self.coerce_string(value.clone())?.encode_utf16().collect());
+                keys.push(self.coerce_js_str(value.clone())?.to_utf16());
             }
             Some(keys)
         } else {

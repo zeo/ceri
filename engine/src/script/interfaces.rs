@@ -63,7 +63,11 @@ impl DomMember {
                     | "appendChild"
                     | "removeChild"
                     | "cloneNode"
-                    | "importNode",
+                    | "importNode"
+                    | "createElement"
+                    | "createElementNS"
+                    | "createTextNode"
+                    | "createComment",
                 Access::Call
             ) | (
                 "firstChild"
@@ -722,6 +726,7 @@ static INTERFACES: &[Interface] = &[
             ("width", ReadWrite),
             ("height", ReadWrite),
             ("getContext", Method(1)),
+            ("captureStream", Method(0)),
             ("toDataURL", Method(0)),
             ("toBlob", Method(1)),
         ],
@@ -1362,6 +1367,186 @@ impl ScriptRuntime {
         result
     }
 
+    #[inline]
+    fn create_dom_node_fast(&mut self, member: DomMember, arguments: &[Value]) -> Option<Value> {
+        if !self.custom_definitions.is_empty() {
+            return None;
+        }
+        let created = match member.name() {
+            "createElement" => {
+                let Some(Value::String(name)) = arguments.first() else {
+                    return None;
+                };
+                self.document.borrow_mut().create_element(name.as_str())
+            }
+            "createElementNS" => {
+                let namespace = match arguments.first() {
+                    None | Some(Value::Null | Value::Undefined) => None,
+                    Some(Value::String(uri)) => Namespace::from_uri(uri.as_str()),
+                    Some(_) => return None,
+                };
+                let Some(Value::String(qualified)) = arguments.get(1) else {
+                    return None;
+                };
+                let local = qualified
+                    .split_once(':')
+                    .map_or(qualified.as_str(), |(_, local)| local);
+                match namespace {
+                    Some(ns) => self.document.borrow_mut().create_element_ns(ns, local),
+                    None => self.document.borrow_mut().create_element(local),
+                }
+            }
+            "createTextNode" => {
+                let text = match arguments.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => return None,
+                };
+                self.document.borrow_mut().create_text(text)
+            }
+            "createComment" => {
+                let text = match arguments.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => return None,
+                };
+                self.document.borrow_mut().create_comment(text)
+            }
+            _ => return None,
+        };
+        Some(self.node_value(created))
+    }
+
+    // infallible, non-reentrant leaf path for hot DOM calls used directly by JIT leaf_call_dom;
+    // returns None without mutating state whenever validation or JS reentrancy may be needed
+    pub(super) fn call_dom_leaf_hot(
+        &mut self,
+        member: DomMember,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Option<Value> {
+        if member.is_leaf_hot() {
+            if !matches!(this, Value::Element(_)) {
+                return None;
+            }
+            return match self.call_dom_hot(member, this, arguments) {
+                Ok(Some(value)) => Some(value),
+                _ => unreachable!("is_leaf_hot DOM members are infallible on Value::Element"),
+            };
+        }
+        let name = member.name();
+        match (this, name, member.access) {
+            (Value::Element(handle), "cloneNode", Access::Call) => {
+                let deep = arguments.first().is_some_and(Value::truthy);
+                let copy = self.document.borrow_mut().clone_node(handle.id, deep)?;
+                self.load_images_in(copy);
+                Some(self.node_value(copy))
+            }
+            (
+                Value::Document,
+                "createElement" | "createElementNS" | "createTextNode" | "createComment",
+                Access::Call,
+            ) => self.create_dom_node_fast(member, arguments),
+            (Value::Document, "importNode", Access::Call) => {
+                let Some(Value::Element(handle)) = arguments.first().map(Value::resolve) else {
+                    return None;
+                };
+                if self.document.borrow().shadow_host(handle.id).is_some() {
+                    return None;
+                }
+                let deep = arguments.get(1).is_some_and(Value::truthy);
+                let copy = self.document.borrow_mut().clone_node(handle.id, deep)?;
+                self.load_images_in(copy);
+                Some(self.node_value(copy))
+            }
+            (Value::Element(parent), "removeChild", Access::Call) => {
+                if self.composition.is_some() || self.focused_element.is_some() {
+                    return None;
+                }
+                let Some(Value::Element(child)) = arguments.first().map(Value::resolve) else {
+                    return None;
+                };
+                if self.document.borrow().parent(child.id) != Some(parent.id) {
+                    return None;
+                }
+                if self.document.borrow_mut().remove(child.id).is_some() {
+                    self.refresh_select_state_after_remove(parent.id);
+                }
+                Some(self.node_value(child.id))
+            }
+            (Value::Element(parent), "appendChild" | "insertBefore", Access::Call) => {
+                let Some(Value::Element(child)) = arguments.first().map(Value::resolve) else {
+                    return None;
+                };
+                let reference = if name == "appendChild" {
+                    None
+                } else {
+                    match arguments.get(1).map(Value::resolve) {
+                        None | Some(Value::Null) | Some(Value::Undefined) => None,
+                        Some(Value::Element(r)) => Some(r.id),
+                        Some(_) => return None,
+                    }
+                };
+                let (old_parent, has_select, parent_in_select) = {
+                    let doc = self.document.borrow();
+                    if doc
+                        .validate_insertion(parent.id, child.id, reference)
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    let old_parent = doc.parent(child.id);
+                    let connected = doc.is_connected(parent.id);
+                    let mut found_select = false;
+                    if let Some(el) = doc.element(child.id) {
+                        if connected && el.name == "script" {
+                            return None;
+                        }
+                        if el.name == "select" {
+                            found_select = true;
+                        }
+                    }
+                    let kids = doc.children(child.id);
+                    if !kids.is_empty() && (connected || (old_parent.is_none() && !found_select)) {
+                        let mut stack = Vec::from(kids);
+                        while let Some(cand) = stack.pop() {
+                            if let Some(el) = doc.element(cand) {
+                                if connected && el.name == "script" {
+                                    return None;
+                                }
+                                if el.name == "select" {
+                                    found_select = true;
+                                }
+                            }
+                            let sub = doc.children(cand);
+                            if !sub.is_empty() {
+                                stack.extend_from_slice(sub);
+                            }
+                        }
+                    }
+                    let in_select = old_parent.is_none()
+                        && (doc.element(parent.id).is_some_and(|el| el.name == "select")
+                            || doc.select_ancestor(parent.id).is_some());
+                    (old_parent, found_select, in_select)
+                };
+                let inserted = self
+                    .document
+                    .borrow_mut()
+                    .insert_before(parent.id, child.id, reference)
+                    .ok()?;
+                match old_parent {
+                    Some(old_parent) => self.refresh_select_state_after_move(old_parent, child.id),
+                    None if has_select || parent_in_select => {
+                        for &node in &inserted {
+                            self.refresh_select_state_after_append(parent.id, node);
+                        }
+                    }
+                    None => {}
+                }
+                Some(self.node_value(child.id))
+            }
+            _ => None,
+        }
+    }
+
     // direct fast path for the hottest DOM methods and getters, bypassing member() and call_builtin()
     pub(super) fn call_dom_hot(
         &mut self,
@@ -1369,21 +1554,88 @@ impl ScriptRuntime {
         this: &Value,
         arguments: &[Value],
     ) -> Result<Option<Value>, ScriptError> {
+        #[inline(always)]
+        fn value_to_attr_string(value: &Value) -> String {
+            match value.resolve() {
+                Value::String(s) => s.as_str().to_owned(),
+                Value::Number(n) => super::operations::number_to_string(n),
+                Value::Bool(b) => if b { "true" } else { "false" }.to_owned(),
+                Value::Undefined => "undefined".to_owned(),
+                Value::Null => "null".to_owned(),
+                other => other.string_value(),
+            }
+        }
         let name = member.name();
         match (this, name, member.access) {
             (Value::Element(handle), "setAttribute", Access::Call) => {
+                if self.custom_definitions.is_empty()
+                    && !self.observing_mutations
+                    && let (Some(Value::String(attr_s)), Some(val_arg)) =
+                        (arguments.first(), arguments.get(1))
+                    && !attr_s.as_bytes().iter().any(u8::is_ascii_uppercase)
+                    && !matches!(
+                        attr_s.as_str(),
+                        "src"
+                            | "style"
+                            | "value"
+                            | "width"
+                            | "height"
+                            | "checked"
+                            | "selected"
+                            | "multiple"
+                    )
+                {
+                    let mut int_buf = [0u8; 24];
+                    let val_str = match val_arg {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Bool(b) => Some(if *b { "true" } else { "false" }),
+                        Value::Undefined => Some("undefined"),
+                        Value::Null => Some("null"),
+                        Value::Number(n)
+                            if n.is_finite()
+                                && n.fract() == 0.0
+                                && n.abs() <= 9_007_199_254_740_991.0 =>
+                        {
+                            let n = *n as i64;
+                            if n == 0 {
+                                Some("0")
+                            } else {
+                                let neg = n < 0;
+                                let mut v = n.unsigned_abs();
+                                let mut i = int_buf.len();
+                                while v > 0 {
+                                    i -= 1;
+                                    int_buf[i] = b'0' + (v % 10) as u8;
+                                    v /= 10;
+                                }
+                                if neg {
+                                    i -= 1;
+                                    int_buf[i] = b'-';
+                                }
+                                std::str::from_utf8(&int_buf[i..]).ok()
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(expected) = val_str
+                        && self.document.borrow().attribute(handle.id, attr_s.as_str())
+                            == Some(expected)
+                    {
+                        return Ok(Some(Value::Undefined));
+                    }
+                }
                 let name_owned;
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = other.string_value();
+                        name_owned = value_to_attr_string(other);
                         &name_owned
                     }
                     None => "",
                 };
                 let value = match arguments.get(1) {
-                    Some(Value::String(s)) => s.to_string(),
-                    Some(other) => other.string_value(),
+                    Some(Value::String(s)) => s.as_str().to_owned(),
+                    Some(other) => value_to_attr_string(other),
                     None => String::new(),
                 };
                 self.set_element_attribute(handle, attr, value);
@@ -1394,7 +1646,7 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = other.string_value();
+                        name_owned = value_to_attr_string(other);
                         &name_owned
                     }
                     None => "",
@@ -1407,7 +1659,7 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = other.string_value();
+                        name_owned = value_to_attr_string(other);
                         &name_owned
                     }
                     None => "",
@@ -1460,6 +1712,11 @@ impl ScriptRuntime {
                 self.load_images_in(copy);
                 Ok(Some(self.node_value(copy)))
             }
+            (
+                Value::Document,
+                "createElement" | "createElementNS" | "createTextNode" | "createComment",
+                Access::Call,
+            ) => Ok(self.create_dom_node_fast(member, arguments)),
             (Value::Document, "importNode", Access::Call) => {
                 let node = match arguments.first().map(Value::resolve) {
                     Some(Value::Element(handle)) => handle.id,
@@ -2372,21 +2629,32 @@ impl ScriptRuntime {
                 }
             }
             ("createElementNS", Access::Call) => {
+                let ns_owned;
                 let namespace = match first {
                     Value::Null | Value::Undefined => None,
-                    uri => Namespace::from_uri(&self.coerce_string(uri.clone())?),
+                    Value::String(uri) => Namespace::from_uri(uri.as_str()),
+                    uri => {
+                        ns_owned = self.coerce_string(uri.clone())?;
+                        Namespace::from_uri(&ns_owned)
+                    }
                 };
-                let qualified = self.coerce_string(second.clone())?;
+                let qual_owned;
+                let qualified: &str = match second {
+                    Value::String(q) => q.as_str(),
+                    other => {
+                        qual_owned = self.coerce_string(other.clone())?;
+                        &qual_owned
+                    }
+                };
                 let local = qualified
                     .split_once(':')
-                    .map_or(qualified.as_str(), |(_, local)| local)
-                    .to_string();
+                    .map_or(qualified, |(_, local)| local);
                 let created = match namespace {
                     Some(namespace) => self
                         .document
                         .borrow_mut()
-                        .create_element_ns(namespace, &local),
-                    None => self.document.borrow_mut().create_element(&local),
+                        .create_element_ns(namespace, local),
+                    None => self.document.borrow_mut().create_element(local),
                 };
                 self.node_value(created)
             }

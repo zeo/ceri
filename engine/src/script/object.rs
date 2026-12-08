@@ -17,33 +17,48 @@ pub(super) const ATTR_DATA: u8 = ATTR_ENUMERABLE | ATTR_WRITABLE | ATTR_CONFIGUR
 #[derive(Clone, Copy)]
 pub(super) struct KeyHasher(u64);
 
+static KEY_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cold]
 #[inline(never)]
-fn init_key_seed(cell: &std::cell::Cell<u64>) -> u64 {
-    static PROCESS_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let seed = *PROCESS_SEED.get_or_init(|| {
-        use std::hash::{BuildHasher, Hasher};
-        std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish()
-            | 1
-    });
-    cell.set(seed);
-    seed
+fn init_key_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::Ordering;
+    let fresh = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        | 1;
+    match KEY_SEED.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => fresh,
+        Err(existing) => existing,
+    }
+}
+
+#[inline(always)]
+fn key_seed() -> u64 {
+    let s = KEY_SEED.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 { s } else { init_key_seed() }
 }
 
 impl Default for KeyHasher {
     #[inline(always)]
     fn default() -> Self {
-        thread_local! {
-            static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        }
-        let seed = SEED.with(|cell| {
-            let s = cell.get();
-            if s != 0 { s } else { init_key_seed(cell) }
-        });
-        Self(seed)
+        Self(key_seed())
     }
+}
+
+#[inline(always)]
+fn key_hash_u64(key: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = KeyHasher(key_seed());
+    h.write(key.as_bytes());
+    h.0
+}
+
+#[inline(always)]
+fn key_hash32(key: &str) -> u32 {
+    let h = key_hash_u64(key);
+    ((h >> 32) ^ h) as u32
 }
 
 impl std::hash::Hasher for KeyHasher {
@@ -114,6 +129,12 @@ unsafe fn bytes_eq_same_len(a: *const u8, b: *const u8, len: usize) -> bool {
                     && *a.add(len - 1) == *b.add(len - 1);
             }
             return *a == *b;
+        }
+        if len <= 16 {
+            return std::ptr::read_unaligned(a as *const u64)
+                == std::ptr::read_unaligned(b as *const u64)
+                && std::ptr::read_unaligned(a.add(len - 8) as *const u64)
+                    == std::ptr::read_unaligned(b.add(len - 8) as *const u64);
         }
         if std::ptr::read_unaligned(a as *const u64) != std::ptr::read_unaligned(b as *const u64) {
             return false;
@@ -373,7 +394,152 @@ pub(super) enum ObjectClass {
     ImageBitmap(super::canvas::ImageBitmapHandle),
 }
 
+#[derive(Clone)]
+struct ShapeIndex {
+    // open-addressed (hash32, key_slot) table; u32::MAX marks an empty bucket
+    entries: Vec<(u32, u32)>,
+    count: usize,
+}
+
+impl ShapeIndex {
+    fn from_keys(keys: &[Rc<str>]) -> Self {
+        let cap = (keys.len() * 2).next_power_of_two().max(16);
+        let mut idx = Self {
+            entries: vec![(0, u32::MAX); cap],
+            count: 0,
+        };
+        for (pos, key) in keys.iter().enumerate() {
+            idx.insert_hash(key_hash32(key), pos as u32);
+        }
+        idx
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &str, pos: usize) {
+        if (self.count + 1) * 4 >= self.entries.len() * 3 {
+            self.grow();
+        }
+        self.insert_hash(key_hash32(key), pos as u32);
+    }
+
+    #[inline(always)]
+    fn insert_hash(&mut self, hash32: u32, pos: u32) {
+        let mask = self.entries.len() - 1;
+        let mut slot = (hash32 as usize) & mask;
+        loop {
+            let entry = unsafe { self.entries.get_unchecked_mut(slot) };
+            if entry.1 == u32::MAX {
+                *entry = (hash32, pos);
+                self.count += 1;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.entries.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![(0, u32::MAX); new_cap];
+        for &(hash32, pos) in &self.entries {
+            if pos == u32::MAX {
+                continue;
+            }
+            let mut slot = (hash32 as usize) & mask;
+            while unsafe { next.get_unchecked(slot).1 } != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            unsafe {
+                *next.get_unchecked_mut(slot) = (hash32, pos);
+            }
+        }
+        self.entries = next;
+    }
+
+    #[inline(always)]
+    fn lookup(&self, keys: &[Rc<str>], key: &str, hash32: u32) -> Option<usize> {
+        let mask = self.entries.len() - 1;
+        let mut slot = (hash32 as usize) & mask;
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        let key_ptr = key_bytes.as_ptr();
+        loop {
+            let (entry_hash, pos) = unsafe { *self.entries.get_unchecked(slot) };
+            if pos == u32::MAX {
+                return None;
+            }
+            if entry_hash == hash32 {
+                let candidate = unsafe { keys.get_unchecked(pos as usize) };
+                let cb = candidate.as_bytes();
+                if cb.len() == key_len
+                    && unsafe { bytes_eq_same_len(cb.as_ptr(), key_ptr, key_len) }
+                {
+                    return Some(pos as usize);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
 type AttrTransitions = Vec<(Rc<str>, u8, Weak<Shape>)>;
+
+#[derive(Default)]
+enum DataTransitions {
+    #[default]
+    Empty,
+    One(Rc<str>, Weak<Shape>),
+    Small(Vec<(Rc<str>, Weak<Shape>)>),
+    Map(KeyMap<Weak<Shape>>),
+}
+
+impl DataTransitions {
+    fn prune_dead(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, weak) => {
+                if weak.strong_count() == 0 {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(entries) => {
+                entries.retain(|(_, weak)| weak.strong_count() > 0);
+                if entries.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Map(map) => {
+                map.retain(|_, weak| weak.strong_count() > 0);
+                if map.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<&Weak<Shape>> {
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        let key_ptr = key_bytes.as_ptr();
+        match self {
+            Self::Empty => None,
+            Self::One(existing, weak) => {
+                let eb = existing.as_bytes();
+                (eb.len() == key_len && unsafe { bytes_eq_same_len(eb.as_ptr(), key_ptr, key_len) })
+                    .then_some(weak)
+            }
+            Self::Small(entries) => entries.iter().find_map(|(existing, weak)| {
+                let eb = existing.as_bytes();
+                (eb.len() == key_len && unsafe { bytes_eq_same_len(eb.as_ptr(), key_ptr, key_len) })
+                    .then_some(weak)
+            }),
+            Self::Map(map) => map.get(key),
+        }
+    }
+}
 
 // the keys and attributes of an object in insertion order. objects that gained the same keys
 // with the same attributes in the same order share one, so each keeps only compact 16-byte slots
@@ -381,12 +547,12 @@ pub(super) struct Shape {
     pub(super) id: u32,
     // 2-bit bloom filter over shape keys to reject property misses without probing keys or index
     key_bloom: u64,
-    keys: Vec<Rc<str>>,
+    pub(super) keys: Vec<Rc<str>>,
     attrs: Vec<u8>,
     // built once a shape grows past a handful of keys
-    index: Option<KeyMap<usize>>,
+    index: Option<ShapeIndex>,
     // the shapes one key longer with default data attributes, while some object still has them
-    transitions: RefCell<KeyMap<Weak<Shape>>>,
+    transitions: RefCell<DataTransitions>,
     // shapes one key longer with non-default attributes (hidden, accessor, read-only)
     attr_transitions: RefCell<AttrTransitions>,
     // the shape one key shorter, kept alive so the next object to take the same keys finds
@@ -403,7 +569,7 @@ pub(super) struct Shape {
     has_integer_key: bool,
     // lazily cached spec-ordered own string keys for immutable shared shapes
     string_keys_cache: std::cell::OnceCell<Box<[super::jsstr::JsStr]>>,
-    enum_keys_cache: std::cell::OnceCell<Box<[super::jsstr::JsStr]>>,
+    enum_keys_cache: std::cell::OnceCell<Rc<[super::jsstr::JsStr]>>,
 }
 
 fn next_shape_id() -> u32 {
@@ -466,13 +632,8 @@ impl Shape {
     }
 
     pub(super) fn prune_transitions(&self) {
-        if let Ok(mut map) = self.transitions.try_borrow_mut()
-            && !map.is_empty()
-        {
-            map.retain(|_, weak| weak.strong_count() > 0);
-            if map.is_empty() {
-                map.shrink_to_fit();
-            }
+        if let Ok(mut transitions) = self.transitions.try_borrow_mut() {
+            transitions.prune_dead();
         }
         if let Ok(mut list) = self.attr_transitions.try_borrow_mut()
             && !list.is_empty()
@@ -537,13 +698,27 @@ impl Shape {
         if (self.key_bloom & mask) != mask {
             return None;
         }
-        self.position_matched(key)
+        self.position_matched(key, 0)
+    }
+
+    #[inline(always)]
+    fn position_with_mask_hash(&self, key: &str, mask: u64, hash32: &mut u32) -> Option<usize> {
+        if (self.key_bloom & mask) != mask {
+            return None;
+        }
+        if self.index.is_some() && *hash32 == 0 {
+            *hash32 = key_hash32(key);
+        }
+        self.position_matched(key, *hash32)
     }
 
     #[inline]
-    fn position_matched(&self, key: &str) -> Option<usize> {
+    fn position_matched(&self, key: &str, hash32: u32) -> Option<usize> {
         match &self.index {
-            Some(index) => index.get(key).copied(),
+            Some(index) => {
+                let h = if hash32 != 0 { hash32 } else { key_hash32(key) };
+                index.lookup(&self.keys, key, h)
+            }
             None => {
                 let key_bytes = key.as_bytes();
                 let key_len = key_bytes.len();
@@ -562,13 +737,7 @@ impl Shape {
     }
 
     fn reindex(&mut self) {
-        self.index = (self.keys.len() > INDEX_THRESHOLD).then(|| {
-            self.keys
-                .iter()
-                .enumerate()
-                .map(|(position, key)| (key.clone(), position))
-                .collect()
-        });
+        self.index = (self.keys.len() > INDEX_THRESHOLD).then(|| ShapeIndex::from_keys(&self.keys));
     }
 
     fn recompute_flags(&mut self) {
@@ -591,7 +760,7 @@ impl Shape {
             self.has_integer_key = true;
         }
         if let Some(index) = &mut self.index {
-            index.insert(key.clone(), self.keys.len());
+            index.insert(&key, self.keys.len());
         }
         self.keys.push(key);
         self.attrs.push(attrs);
@@ -602,13 +771,41 @@ impl Shape {
 
     // the shared shape with one key more, made once and found again by every object after
     fn with_key_attrs(self: &Rc<Self>, key: &str, attrs: u8) -> Rc<Self> {
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        let key_ptr = key_bytes.as_ptr();
         if attrs == ATTR_DATA {
             let mut transitions = self.transitions.borrow_mut();
-            if let Some(next) = transitions.get(key).and_then(Weak::upgrade) {
-                return next;
-            }
-            if transitions.len() >= 16 {
-                transitions.retain(|_, next| next.strong_count() > 0);
+            match &mut *transitions {
+                DataTransitions::Empty => {}
+                DataTransitions::One(existing, weak) => {
+                    let eb = existing.as_bytes();
+                    if eb.len() == key_len
+                        && unsafe { bytes_eq_same_len(eb.as_ptr(), key_ptr, key_len) }
+                        && let Some(next) = weak.upgrade()
+                    {
+                        return next;
+                    }
+                }
+                DataTransitions::Small(entries) => {
+                    for (existing, weak) in entries.iter() {
+                        let eb = existing.as_bytes();
+                        if eb.len() == key_len
+                            && unsafe { bytes_eq_same_len(eb.as_ptr(), key_ptr, key_len) }
+                            && let Some(next) = weak.upgrade()
+                        {
+                            return next;
+                        }
+                    }
+                }
+                DataTransitions::Map(map) => {
+                    if let Some(next) = map.get(key).and_then(Weak::upgrade) {
+                        return next;
+                    }
+                    if map.len() >= 16 {
+                        map.retain(|_, next| next.strong_count() > 0);
+                    }
+                }
             }
             let key: Rc<str> = Rc::from(key);
             let mut next = Shape {
@@ -629,7 +826,43 @@ impl Shape {
             };
             next.push_own(key.clone(), attrs);
             let next = Rc::new(next);
-            transitions.insert(key, Rc::downgrade(&next));
+            let weak_next = Rc::downgrade(&next);
+            match &mut *transitions {
+                DataTransitions::Empty => {
+                    *transitions = DataTransitions::One(key, weak_next);
+                }
+                DataTransitions::One(existing, existing_weak) => {
+                    if existing_weak.strong_count() == 0 || *existing == key {
+                        *existing = key;
+                        *existing_weak = weak_next;
+                    } else {
+                        let prev = std::mem::take(&mut *transitions);
+                        if let DataTransitions::One(prev_key, prev_weak) = prev {
+                            *transitions = DataTransitions::Small(vec![
+                                (prev_key, prev_weak),
+                                (key, weak_next),
+                            ]);
+                        }
+                    }
+                }
+                DataTransitions::Small(entries) => {
+                    entries.retain(|(k, w)| w.strong_count() > 0 && *k != key);
+                    if entries.len() < 6 {
+                        entries.push((key, weak_next));
+                    } else {
+                        let mut map =
+                            KeyMap::with_capacity_and_hasher(entries.len() + 2, Default::default());
+                        for (k, w) in entries.drain(..) {
+                            map.insert(k, w);
+                        }
+                        map.insert(key, weak_next);
+                        *transitions = DataTransitions::Map(map);
+                    }
+                }
+                DataTransitions::Map(map) => {
+                    map.insert(key, weak_next);
+                }
+            }
             let length = next.keys.len();
             let mut shape = Some(self);
             while let Some(ancestor) = shape {
@@ -640,8 +873,10 @@ impl Shape {
         }
         let mut transitions = self.attr_transitions.borrow_mut();
         for (existing_key, existing_attrs, weak) in transitions.iter() {
+            let eb = existing_key.as_bytes();
             if *existing_attrs == attrs
-                && &**existing_key == key
+                && eb.len() == key_len
+                && unsafe { bytes_eq_same_len(eb.as_ptr(), key_ptr, key_len) }
                 && let Some(next) = weak.upgrade()
             {
                 return next;
@@ -998,6 +1233,15 @@ impl PropIc {
         unsafe { (*self.0.get()).next >= 32 }
     }
 
+    #[inline(always)]
+    pub(super) fn note_uncacheable(&self) {
+        // safety: single-threaded vm update of eviction counter
+        unsafe {
+            let inner = &mut *self.0.get();
+            inner.next = inner.next.saturating_add(1);
+        }
+    }
+
     fn replace_or_insert(&self, matches_existing: impl Fn(&IcEntry) -> bool, entry: IcEntry) {
         // safety: single-threaded VM, never re-entered during mutation
         let inner = unsafe { &mut *self.0.get() };
@@ -1079,8 +1323,26 @@ impl std::fmt::Debug for PropIc {
     }
 }
 
-// sentinel capacity indicating ptr/len came from Rc<[Slot]>::into_raw rather than an owned Vec
+// sentinel capacities indicating ptr/len came from Rc<[Slot]>::into_raw rather than an owned Vec;
+// shared primitive capacity marks all slots as gc-leaf primitives so gc can skip scanning them
+pub(super) const SHARED_PRIMITIVE_CAP: u32 = u32::MAX - 1;
 pub(super) const SHARED_CAP: u32 = u32::MAX;
+
+#[inline]
+fn slot_is_gc_leaf(slot: &Slot) -> bool {
+    matches!(
+        slot,
+        Slot::Data(
+            Value::Undefined
+                | Value::Uninitialized
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Symbol(_)
+        )
+    )
+}
 
 // compact 16-byte slot storage: either an owned Vec<Slot> buffer or a shared Rc<[Slot]>
 // until mutated, keeping JsObject entries compact with branchless reads
@@ -1103,10 +1365,10 @@ impl Default for Properties {
 
 impl Drop for Properties {
     fn drop(&mut self) {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let raw =
                 std::ptr::slice_from_raw_parts(self.ptr.as_ptr() as *const Slot, self.len as usize);
-            // safety: SHARED_CAP entries were created from Rc::<[Slot]>::into_raw
+            // safety: shared cap entries were created from Rc::<[Slot]>::into_raw
             drop(unsafe { Rc::from_raw(raw) });
         } else if self.cap != 0 {
             let ptr = self.ptr.as_ptr();
@@ -1138,7 +1400,7 @@ impl Drop for Properties {
 
 impl Clone for Properties {
     fn clone(&self) -> Self {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let raw =
                 std::ptr::slice_from_raw_parts(self.ptr.as_ptr() as *const Slot, self.len as usize);
             // safety: self owns one strong count on raw
@@ -1146,7 +1408,7 @@ impl Clone for Properties {
             Self {
                 ptr: self.ptr,
                 len: self.len,
-                cap: SHARED_CAP,
+                cap: self.cap,
             }
         } else {
             Self::from_vec(self.to_vec())
@@ -1165,10 +1427,78 @@ impl std::ops::Deref for Properties {
 }
 
 impl Properties {
+    #[inline(always)]
+    pub(super) fn recycle_into(&mut self, heap: &super::heap::Heap) {
+        if self.cap != 4 {
+            return;
+        }
+        let ptr = self.ptr.as_ptr();
+        let len = self.len as usize;
+        // safety: owned cap-4 buffer; drop non-copy slots before recycling raw storage
+        unsafe {
+            for i in 0..len {
+                let slot = ptr.add(i);
+                let tag = *(slot as *const u8);
+                if tag <= super::VALUE_TAG_ARRAY_ITER {
+                    continue;
+                }
+                if tag == super::VALUE_TAG_STRING {
+                    if let Slot::Data(Value::String(s)) = std::ptr::read(slot) {
+                        drop(s);
+                    }
+                } else {
+                    std::ptr::drop_in_place(slot);
+                }
+            }
+        }
+        self.len = 0;
+        if heap.recycle_prop_slot4(ptr) {
+            self.cap = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn fill4(heap: &super::heap::Heap, fill: impl FnOnce(*mut Slot)) -> Self {
+        let ptr = heap.pop_prop_slot4();
+        fill(ptr.as_ptr());
+        Self {
+            ptr,
+            len: 4,
+            cap: 4,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn from_raw_values_up_to4(
+        heap: &super::heap::Heap,
+        src: *const Value,
+        count: usize,
+    ) -> Self {
+        debug_assert!(count <= 4);
+        if count == 0 {
+            return Self::default();
+        }
+        let ptr = heap.pop_prop_slot4();
+        let base = ptr.as_ptr();
+        for i in 0..count {
+            unsafe {
+                base.add(i).write(Slot::Data(std::ptr::read(src.add(i))));
+            }
+        }
+        Self {
+            ptr,
+            len: count as u32,
+            cap: 4,
+        }
+    }
+
     fn from_vec(vec: Vec<Slot>) -> Self {
         let len = vec.len();
         let cap = vec.capacity();
-        assert!(cap < SHARED_CAP as usize, "object property count overflow");
+        assert!(
+            cap < SHARED_PRIMITIVE_CAP as usize,
+            "object property count overflow"
+        );
         let mut vec = std::mem::ManuallyDrop::new(vec);
         let ptr = std::ptr::NonNull::new(vec.as_mut_ptr()).expect("vec pointer is non-null");
         Self {
@@ -1178,27 +1508,34 @@ impl Properties {
         }
     }
 
-    fn from_shared(shared: Rc<[Slot]>) -> Self {
+    fn from_shared(shared: Rc<[Slot]>, all_primitive: bool) -> Self {
         let len = shared.len();
-        assert!(len < SHARED_CAP as usize, "shared property count overflow");
+        assert!(
+            len < SHARED_PRIMITIVE_CAP as usize,
+            "shared property count overflow"
+        );
         let raw = Rc::into_raw(shared);
         let ptr = std::ptr::NonNull::new(raw as *mut Slot).expect("rc pointer is non-null");
         Self {
             ptr,
             len: len as u32,
-            cap: SHARED_CAP,
+            cap: if all_primitive {
+                SHARED_PRIMITIVE_CAP
+            } else {
+                SHARED_CAP
+            },
         }
     }
 
     fn make_owned(&mut self) {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let owned = self.to_vec();
             *self = Self::from_vec(owned);
         }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [Slot] {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [Slot] {
         self.make_owned();
         // safety: now uniquely owned with len initialized Slot elements
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
@@ -1234,7 +1571,7 @@ impl Properties {
 
     #[inline(always)]
     fn push(&mut self, slot: Slot) {
-        if self.cap != SHARED_CAP && self.len < self.cap {
+        if self.cap < SHARED_PRIMITIVE_CAP && self.len < self.cap {
             // safety: owned buffer with spare capacity at self.len
             unsafe {
                 self.ptr.as_ptr().add(self.len as usize).write(slot);
@@ -1255,28 +1592,42 @@ impl Properties {
         self.with_vec(|vec| vec.reserve_exact(additional));
     }
 
+    #[inline]
+    fn reserve_exact_in(&mut self, heap: &super::heap::Heap, additional: usize) {
+        if self.cap == 0 && additional <= 4 {
+            if additional > 0 {
+                self.ptr = heap.pop_prop_slot4();
+                self.cap = 4;
+            }
+            return;
+        }
+        self.with_vec(|vec| vec.reserve_exact(additional));
+    }
+
     fn remove(&mut self, index: usize) -> Slot {
         self.with_vec(|vec| vec.remove(index))
     }
 
-    fn share(&mut self) -> Rc<[Slot]> {
-        if self.cap == SHARED_CAP {
+    fn share(&mut self) -> (Rc<[Slot]>, bool) {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             let raw =
                 std::ptr::slice_from_raw_parts(self.ptr.as_ptr() as *const Slot, self.len as usize);
+            let all_primitive = self.cap == SHARED_PRIMITIVE_CAP;
             // safety: self owns one strong count; bump before handing out a clone
             unsafe {
                 Rc::increment_strong_count(raw);
-                Rc::from_raw(raw)
+                (Rc::from_raw(raw), all_primitive)
             }
         } else {
             let shared: Rc<[Slot]> = Rc::from(&**self);
-            *self = Self::from_shared(shared.clone());
-            shared
+            let all_primitive = shared.iter().all(slot_is_gc_leaf);
+            *self = Self::from_shared(shared.clone(), all_primitive);
+            (shared, all_primitive)
         }
     }
 
     fn capacity(&self) -> usize {
-        if self.cap == SHARED_CAP {
+        if self.cap >= SHARED_PRIMITIVE_CAP {
             self.len as usize
         } else {
             self.cap as usize
@@ -1288,6 +1639,7 @@ impl Properties {
 pub(super) struct ObjectTemplate {
     shape: Rc<Shape>,
     properties: Rc<[Slot]>,
+    all_primitive: bool,
 }
 
 impl ObjectTemplate {
@@ -1430,6 +1782,62 @@ impl JsObject {
         }
     }
 
+    #[inline]
+    pub(super) fn from_shape_filled4(
+        shape: Rc<Shape>,
+        properties: Properties,
+        prototype: Option<ObjectHandle>,
+    ) -> Self {
+        debug_assert_eq!(shape.keys.len(), 4);
+        let shape_id = shape.id;
+        Self {
+            shape,
+            properties,
+            prototype,
+            shape_id,
+            jit_flags: JIT_FLAG_ORDINARY,
+            orphan: false,
+            extensible: true,
+            class: ObjectClass::Ordinary,
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn from_shape_raw_values(
+        heap: &super::heap::Heap,
+        shape: Rc<Shape>,
+        src: *const Value,
+        count: usize,
+        prototype: Option<ObjectHandle>,
+    ) -> Self {
+        debug_assert_eq!(shape.keys.len(), count);
+        let shape_id = shape.id;
+        let properties = if count <= 4 {
+            unsafe { Properties::from_raw_values_up_to4(heap, src, count) }
+        } else {
+            let mut slots = Vec::with_capacity(count);
+            for i in 0..count {
+                slots.push(Slot::Data(unsafe { std::ptr::read(src.add(i)) }));
+            }
+            Properties::from_vec(slots)
+        };
+        Self {
+            shape,
+            properties,
+            prototype,
+            shape_id,
+            jit_flags: JIT_FLAG_ORDINARY,
+            orphan: false,
+            extensible: true,
+            class: ObjectClass::Ordinary,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_orphan(&self) -> bool {
+        self.orphan
+    }
+
     pub(super) fn from_shape_orphan(shape: Rc<Shape>, slots: Vec<Slot>) -> Self {
         debug_assert_eq!(shape.keys.len(), slots.len());
         let shape_id = shape.id;
@@ -1497,14 +1905,31 @@ impl JsObject {
 
     #[inline]
     pub(super) fn own_data_or_missing(&self, heap: &super::heap::Heap, key: &str) -> Option<Value> {
+        match self.own_data_or_getter_or_missing(heap, key)? {
+            IcGetHit::Value(val) => Some(val),
+            IcGetHit::Missing => Some(Value::Undefined),
+            IcGetHit::Getter(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn own_data_or_getter_or_missing(
+        &self,
+        heap: &super::heap::Heap,
+        key: &str,
+    ) -> Option<IcGetHit> {
         if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
             return None;
         }
         let mask = key_bloom_mask(key);
-        if let Some(index) = self.shape.position_with_mask(key, mask) {
+        let mut hash32 = 0u32;
+        if let Some(index) = self.shape.position_with_mask_hash(key, mask, &mut hash32) {
             return match self.properties.get(index)? {
-                Slot::Data(value) => Some(value.resolve()),
-                Slot::Accessor(_) => None,
+                Slot::Data(value) => Some(IcGetHit::Value(value.resolve())),
+                Slot::Accessor(accessors) => Some(match &accessors.get {
+                    Some(getter) => IcGetHit::Getter(getter.clone()),
+                    None => IcGetHit::Value(Value::Undefined),
+                }),
             };
         }
         if self.orphan {
@@ -1513,17 +1938,23 @@ impl JsObject {
         let mut proto = self.prototype.as_ref();
         for _ in 0..6 {
             let Some(handle) = proto else {
-                return Some(Value::Undefined);
+                return Some(IcGetHit::Missing);
             };
             // safety: non-reentrant read of plain prototype chain objects inside run_fast
             let borrowed = unsafe { heap.object_ref(handle)? };
             if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
                 return None;
             }
-            if let Some(index) = borrowed.shape.position_with_mask(key, mask) {
+            if let Some(index) = borrowed
+                .shape
+                .position_with_mask_hash(key, mask, &mut hash32)
+            {
                 return match borrowed.properties.get(index)? {
-                    Slot::Data(value) => Some(value.resolve()),
-                    Slot::Accessor(_) => None,
+                    Slot::Data(value) => Some(IcGetHit::Value(value.resolve())),
+                    Slot::Accessor(accessors) => Some(match &accessors.get {
+                        Some(getter) => IcGetHit::Getter(getter.clone()),
+                        None => IcGetHit::Value(Value::Undefined),
+                    }),
                 };
             }
             if borrowed.orphan {
@@ -1536,13 +1967,18 @@ impl JsObject {
 
     #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn record_get_ic_fast(&self, heap: &super::heap::Heap, key: &str, ic: &PropIc) {
-        if ic.is_megamorphic() || self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+        if ic.is_megamorphic() {
+            return;
+        }
+        if self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            ic.note_uncacheable();
             return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
         let mask = key_bloom_mask(key);
         if let Some(index) = self.shape.position_with_mask(key, mask) {
             let Ok(index_u16) = u16::try_from(index) else {
+                ic.note_uncacheable();
                 return;
             };
             let attrs = self.shape.attrs[index];
@@ -1570,6 +2006,7 @@ impl JsObject {
             return;
         }
         if matches!(self.class, ObjectClass::String(_)) {
+            ic.note_uncacheable();
             return;
         }
         let Some(first_proto) = self.prototype.clone() else {
@@ -1583,6 +2020,8 @@ impl JsObject {
                         proto: None,
                     },
                 );
+            } else {
+                ic.note_uncacheable();
             }
             return;
         };
@@ -1593,11 +2032,13 @@ impl JsObject {
             let Some(object) = (unsafe { heap.object_ref(&current) }) else {
                 return;
             };
-            if object.shape.own || (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            if (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                ic.note_uncacheable();
                 return;
             }
             if let Some(index) = object.shape.position_with_mask(key, mask) {
                 let Ok(index_u16) = u16::try_from(index) else {
+                    ic.note_uncacheable();
                     return;
                 };
                 let accessor = (object.shape.attrs[index] & ATTR_ACCESSOR) != 0;
@@ -1686,7 +2127,13 @@ impl JsObject {
                         },
                         entry,
                     );
+                } else {
+                    ic.note_uncacheable();
                 }
+                return;
+            }
+            if object.orphan {
+                ic.note_uncacheable();
                 return;
             }
             skipped[depth] = Some((current.downgrade(), ShapePin::new(&object.shape)));
@@ -1695,6 +2142,7 @@ impl JsObject {
             };
             current = next;
         }
+        ic.note_uncacheable();
     }
 
     #[inline]
@@ -1794,9 +2242,60 @@ impl JsObject {
         !self.shape.has_integer_key
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(super) fn regexp_split_intact_fast(
+        &self,
+        heap: &super::heap::Heap,
+        expected_shape: u32,
+        slot_idx: usize,
+        expected_fn: ObjectWeak,
+    ) -> bool {
+        if self.shape_id == expected_shape {
+            return matches!(
+                self.properties.get(slot_idx),
+                Some(Slot::Data(Value::Object(method_obj))) if expected_fn.matches(method_obj)
+            );
+        }
+        self.regexp_split_intact(heap)
+    }
+
+    #[inline(always)]
+    pub(super) fn string_split_intact_fast(
+        &self,
+        heap: &super::heap::Heap,
+        expected_shape: u32,
+        slot_idx: usize,
+        expected_fn: ObjectWeak,
+    ) -> bool {
+        if self.shape_id == expected_shape {
+            return matches!(
+                self.properties.get(slot_idx),
+                Some(Slot::Data(Value::Object(method_obj))) if expected_fn.matches(method_obj)
+            );
+        }
+        self.string_split_intact(heap)
+    }
+
+    #[inline(always)]
+    pub(super) fn array_pop_intact_fast(
+        &self,
+        heap: &super::heap::Heap,
+        expected_shape: u32,
+        slot_idx: usize,
+        expected_fn: ObjectWeak,
+    ) -> bool {
+        if self.shape_id == expected_shape {
+            return matches!(
+                self.properties.get(slot_idx),
+                Some(Slot::Data(Value::Object(method_obj))) if expected_fn.matches(method_obj)
+            );
+        }
+        self.array_pop_intact(heap)
+    }
+
+    #[inline(always)]
     pub(super) fn shape_id(&self) -> u32 {
-        self.shape.id
+        self.shape_id
     }
 
     #[inline]
@@ -1872,6 +2371,8 @@ impl JsObject {
         &mut self,
         receiver: &ObjectHandle,
         heap: &super::heap::Heap,
+        object_proto: &ObjectHandle,
+        object_proto_shape: u32,
         key: &str,
         value: Value,
     ) -> Result<(), Value> {
@@ -1879,7 +2380,8 @@ impl JsObject {
             return Err(value);
         }
         let mask = key_bloom_mask(key);
-        if let Some(index) = self.shape.position_with_mask(key, mask) {
+        let mut hash32 = 0u32;
+        if let Some(index) = self.shape.position_with_mask_hash(key, mask, &mut hash32) {
             let attrs = self.shape.attrs[index];
             if (attrs & ATTR_ACCESSOR) != 0 || (attrs & ATTR_WRITABLE) == 0 {
                 return Err(value);
@@ -1909,10 +2411,18 @@ impl JsObject {
             let Some(borrowed) = (unsafe { heap.object_ref(proto) }) else {
                 return Err(value);
             };
-            if borrowed.prototype.is_some()
+            if ObjectHandle::ptr_eq(proto, object_proto) && borrowed.shape_id == object_proto_shape
+            {
+                if key == "__proto__" {
+                    return Err(value);
+                }
+            } else if borrowed.prototype.is_some()
                 || borrowed.orphan
                 || !matches!(borrowed.class, ObjectClass::Ordinary)
-                || borrowed.shape.position_with_mask(key, mask).is_some()
+                || borrowed
+                    .shape
+                    .position_with_mask_hash(key, mask, &mut hash32)
+                    .is_some()
             {
                 return Err(value);
             }
@@ -1926,7 +2436,7 @@ impl JsObject {
             if length == self.properties.capacity() {
                 let doubled = (length * 2).max(4);
                 let wanted = self.shape.longest.get().clamp(length + 1, doubled);
-                self.properties.reserve_exact(wanted - length);
+                self.properties.reserve_exact_in(heap, wanted - length);
             }
         }
         self.properties.push(Slot::Data(value));
@@ -2105,7 +2615,7 @@ impl JsObject {
                         if length == self.properties.capacity() {
                             let doubled = (length * 2).max(4);
                             let wanted = self.shape.longest.get().clamp(length + 1, doubled);
-                            self.properties.reserve_exact(wanted - length);
+                            self.properties.reserve_exact_in(heap, wanted - length);
                         }
                         self.properties.push(Slot::Data(value));
                         return Ok(());
@@ -2330,13 +2840,23 @@ impl JsObject {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn can_record_get_ic(&self) -> bool {
+        !self.shape.own && (self.jit_flags & JIT_FLAG_NO_PROTO_IC) == 0
+    }
+
     pub(super) fn record_get_ic(&self, key: &str, ic: &PropIc) {
-        if ic.is_megamorphic() || self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+        if ic.is_megamorphic() {
+            return;
+        }
+        if self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            ic.note_uncacheable();
             return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
         if let Some(index) = self.shape.position(key) {
             let Ok(index_u16) = u16::try_from(index) else {
+                ic.note_uncacheable();
                 return;
             };
             let attrs = self.shape.attrs[index];
@@ -2364,6 +2884,7 @@ impl JsObject {
             return;
         }
         if matches!(self.class, ObjectClass::String(_)) {
+            ic.note_uncacheable();
             return;
         }
         let Some(first_proto) = self.prototype.clone() else {
@@ -2377,6 +2898,8 @@ impl JsObject {
                         proto: None,
                     },
                 );
+            } else {
+                ic.note_uncacheable();
             }
             return;
         };
@@ -2388,15 +2911,8 @@ impl JsObject {
             let Ok(object) = current.try_borrow() else {
                 return;
             };
-            if object.shape.own
-                || matches!(
-                    object.class,
-                    ObjectClass::Proxy(_)
-                        | ObjectClass::String(_)
-                        | ObjectClass::ArrayProto(_)
-                        | ObjectClass::TypedArrayProto(_)
-                )
-            {
+            if (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                ic.note_uncacheable();
                 return;
             }
             if let Some(index) = object.shape.position(key) {
@@ -2486,10 +3002,13 @@ impl JsObject {
                         },
                         entry,
                     );
+                } else {
+                    ic.note_uncacheable();
                 }
                 return;
             }
             if object.orphan {
+                ic.note_uncacheable();
                 return;
             }
             let next = object.prototype.clone().expect("checked above");
@@ -2497,6 +3016,7 @@ impl JsObject {
             drop(object);
             current = next;
         }
+        ic.note_uncacheable();
     }
 
     pub(super) fn record_set_ic(&self, key: &str, from_shape: Option<Rc<Shape>>, ic: &PropIc) {
@@ -2622,10 +3142,11 @@ impl JsObject {
         if self.shape.own {
             return None;
         }
-        let shared = self.properties.share();
+        let (shared, all_primitive) = self.properties.share();
         Some(ObjectTemplate {
             shape: self.shape.clone(),
             properties: shared,
+            all_primitive,
         })
     }
 
@@ -2637,7 +3158,49 @@ impl JsObject {
         let jit_flags = class_jit_flags(&class);
         Self {
             shape: template.shape.clone(),
-            properties: Properties::from_shared(template.properties.clone()),
+            properties: Properties::from_shared(
+                template.properties.clone(),
+                template.all_primitive,
+            ),
+            prototype,
+            shape_id: template.shape.id,
+            jit_flags,
+            orphan: false,
+            extensible: true,
+            class,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_template_with_slot(
+        heap: &super::heap::Heap,
+        template: &ObjectTemplate,
+        prototype: Option<ObjectHandle>,
+        class: ObjectClass,
+        slot_index: usize,
+        value: Value,
+    ) -> Self {
+        let count = template.properties.len();
+        debug_assert!(count <= 4 && slot_index < count);
+        let ptr = heap.pop_prop_slot4();
+        let base = ptr.as_ptr();
+        for (i, slot) in template.properties.iter().enumerate() {
+            let written = if i == slot_index {
+                Slot::Data(value.clone())
+            } else {
+                slot.clone()
+            };
+            unsafe { base.add(i).write(written) };
+        }
+        drop(value);
+        let jit_flags = class_jit_flags(&class);
+        Self {
+            shape: template.shape.clone(),
+            properties: Properties {
+                ptr,
+                len: count as u32,
+                cap: 4,
+            },
             prototype,
             shape_id: template.shape.id,
             jit_flags,
@@ -2753,6 +3316,11 @@ impl JsObject {
         Rc::get_mut(&mut self.shape).expect("an own shape has no other holder")
     }
 
+    #[inline]
+    pub(super) fn slot_position(&self, key: &str) -> Option<usize> {
+        self.shape.position(key)
+    }
+
     #[inline(always)]
     pub(super) fn slot_ref(&self, key: &str) -> Option<&Slot> {
         let position = self.position(key)?;
@@ -2814,6 +3382,215 @@ impl JsObject {
             }
         }
         self.properties.push(property.slot);
+    }
+
+    // single-lookup accessor merge used by object literals and class definitions
+    #[inline]
+    pub(super) fn merge_accessor_fast(
+        &mut self,
+        key: &str,
+        getter: Option<Value>,
+        setter: Option<Value>,
+        enumerable: bool,
+    ) -> Result<(), ()> {
+        let attrs =
+            ATTR_ACCESSOR | ATTR_CONFIGURABLE | if enumerable { ATTR_ENUMERABLE } else { 0 };
+        if let Some(position) = self.position(key) {
+            let existing_attrs = self.shape.attrs[position];
+            if (existing_attrs & ATTR_CONFIGURABLE) == 0 {
+                return Err(());
+            }
+            if existing_attrs != attrs {
+                let shape = self.own_shape();
+                shape.attrs[position] = attrs;
+                shape.recompute_flags();
+            }
+            let slot = &mut self.properties.as_mut_slice()[position];
+            match slot {
+                Slot::Accessor(existing) => {
+                    if let Some(g) = getter {
+                        existing.get = Some(g);
+                    }
+                    if let Some(s) = setter {
+                        existing.set = Some(s);
+                    }
+                }
+                Slot::Data(_) => {
+                    *slot = Slot::accessor(getter, setter);
+                }
+            }
+            return Ok(());
+        }
+        if self.shape.own || self.properties.len() >= SHARED_KEYS {
+            self.own_shape().push_own(Rc::from(key), attrs);
+        } else {
+            let next = self.shape.with_key_attrs(key, attrs);
+            self.set_shape(next);
+            let length = self.properties.len();
+            if length == self.properties.capacity() {
+                let doubled = (length * 2).max(4);
+                let wanted = self.shape.longest.get().clamp(length + 1, doubled);
+                self.properties.reserve_exact(wanted - length);
+            }
+        }
+        self.properties.push(Slot::accessor(getter, setter));
+        Ok(())
+    }
+
+    // extract an ordinary descriptor object in one pass when its prototype is clean Object.prototype or null
+    #[inline]
+    pub(super) fn extract_plain_descriptor(
+        &self,
+        heap: &super::heap::Heap,
+    ) -> Option<(Property, [bool; 6])> {
+        let mut present = [false; 6];
+        let mut enumerable = false;
+        let mut configurable = false;
+        let mut writable = false;
+        let mut data: Option<Value> = None;
+        let mut get: Option<Value> = None;
+        let mut set: Option<Value> = None;
+        for (idx, key) in self.shape.keys.iter().enumerate() {
+            let slot_idx = match key.len() {
+                3 => match &**key {
+                    "get" => 4,
+                    "set" => 5,
+                    _ => continue,
+                },
+                5 if &**key == "value" => 2,
+                8 if &**key == "writable" => 3,
+                10 if &**key == "enumerable" => 0,
+                12 if &**key == "configurable" => 1,
+                _ => continue,
+            };
+            let Slot::Data(val) = &self.properties[idx] else {
+                return None;
+            };
+            if matches!(val, Value::Binding(_) | Value::ConstBinding(_)) {
+                return None;
+            }
+            present[slot_idx] = true;
+            match slot_idx {
+                0 => enumerable = val.truthy(),
+                1 => configurable = val.truthy(),
+                2 => data = Some(val.clone()),
+                3 => writable = val.truthy(),
+                4 => get = Some(val.clone()),
+                5 => set = Some(val.clone()),
+                _ => unreachable!(),
+            }
+        }
+        let is_accessor = present[4] || present[5];
+        if is_accessor && (present[2] || present[3]) {
+            return None;
+        }
+        for acc in [&get, &set].into_iter().flatten() {
+            if !matches!(acc, Value::Undefined) {
+                let callable = match acc {
+                    Value::Builtin(_) => true,
+                    Value::Object(h) => unsafe { heap.object_ref(h) }.is_some_and(|o| {
+                        matches!(
+                            o.class,
+                            ObjectClass::Function(_)
+                                | ObjectClass::Native(_)
+                                | ObjectClass::Bound(_)
+                        )
+                    }),
+                    _ => false,
+                };
+                if !callable {
+                    return None;
+                }
+            }
+        }
+        let slot = if is_accessor {
+            Slot::accessor(
+                get.filter(|v| !matches!(v, Value::Undefined)),
+                set.filter(|v| !matches!(v, Value::Undefined)),
+            )
+        } else {
+            Slot::Data(data.unwrap_or(Value::Undefined))
+        };
+        Some((
+            Property {
+                slot,
+                enumerable,
+                writable,
+                configurable,
+            },
+            present,
+        ))
+    }
+
+    // apply a validated descriptor directly on an ordinary non-orphan object
+    #[inline]
+    pub(super) fn define_descriptor_fast(
+        &mut self,
+        key: &str,
+        mut property: Property,
+        present: [bool; 6],
+    ) -> Result<(), ()> {
+        if let Some(position) = self.position(key) {
+            let existing_attrs = self.shape.attrs[position];
+            if (existing_attrs & ATTR_CONFIGURABLE) == 0 {
+                return Err(());
+            }
+            if !present[0] {
+                property.enumerable = (existing_attrs & ATTR_ENUMERABLE) != 0;
+            }
+            if !present[1] {
+                property.configurable = true;
+            }
+            let cur_writable = (existing_attrs & ATTR_WRITABLE) != 0;
+            match (&self.properties[position], &mut property.slot) {
+                (Slot::Data(old), Slot::Data(new)) if !(present[4] || present[5]) => {
+                    if !present[2] {
+                        *new = old.clone();
+                    }
+                    if !present[3] {
+                        property.writable = cur_writable;
+                    }
+                }
+                (Slot::Accessor(old), Slot::Accessor(new)) => {
+                    if !present[4] {
+                        new.get = old.get.clone();
+                    }
+                    if !present[5] {
+                        new.set = old.set.clone();
+                    }
+                }
+                (Slot::Accessor(_), Slot::Data(_)) if !(present[2] || present[3]) => {
+                    property.slot = self.properties[position].clone();
+                }
+                _ => {}
+            }
+            let new_attrs = property.attrs();
+            if existing_attrs != new_attrs {
+                let shape = self.own_shape();
+                shape.attrs[position] = new_attrs;
+                shape.recompute_flags();
+            }
+            self.properties.as_mut_slice()[position] = property.slot;
+            return Ok(());
+        }
+        if !self.extensible {
+            return Err(());
+        }
+        let attrs = property.attrs();
+        if self.shape.own || self.properties.len() >= SHARED_KEYS {
+            self.own_shape().push_own(Rc::from(key), attrs);
+        } else {
+            let next = self.shape.with_key_attrs(key, attrs);
+            self.set_shape(next);
+            let length = self.properties.len();
+            if length == self.properties.capacity() {
+                let doubled = (length * 2).max(4);
+                let wanted = self.shape.longest.get().clamp(length + 1, doubled);
+                self.properties.reserve_exact(wanted - length);
+            }
+        }
+        self.properties.push(property.slot);
+        Ok(())
     }
 
     // the data value of an own property; accessors read as absent for host code
@@ -2927,7 +3704,7 @@ impl JsObject {
             let cached = self
                 .shape
                 .enum_keys_cache
-                .get_or_init(|| self.build_string_jsstr_keys(true).into_boxed_slice());
+                .get_or_init(|| Rc::from(self.build_string_jsstr_keys(true)));
             return cached
                 .iter()
                 .map(|key| Value::String(key.clone()))
@@ -2940,18 +3717,18 @@ impl JsObject {
     }
 
     // own enumerable string keys as JsStrs in spec order, cached on shared shapes
-    pub(super) fn own_enumerable_jsstr_keys(&self) -> Vec<super::jsstr::JsStr> {
+    pub(super) fn own_enumerable_jsstr_rc(&self) -> Rc<[super::jsstr::JsStr]> {
         if !self.shape.has_enumerable {
-            return Vec::new();
+            return Rc::from([]);
         }
         if !self.shape.own {
-            let cached = self
+            return self
                 .shape
                 .enum_keys_cache
-                .get_or_init(|| self.build_string_jsstr_keys(true).into_boxed_slice());
-            return cached.to_vec();
+                .get_or_init(|| Rc::from(self.build_string_jsstr_keys(true)))
+                .clone();
         }
-        self.build_string_jsstr_keys(true)
+        Rc::from(self.build_string_jsstr_keys(true))
     }
 
     // own property keys in spec order: integer keys ascending, then strings in insertion order

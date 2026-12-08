@@ -1046,6 +1046,30 @@ impl SandboxedCommand {
     }
 }
 
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn run_isolated_command_output(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    envs: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
+) -> Result<std::process::Output, SandboxError> {
+    win::run_isolated_command_output(program, args, envs)
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+pub(crate) fn run_isolated_command_output(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    envs: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
+) -> Result<std::process::Output, SandboxError> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output()
+        .map_err(|error| SandboxError::new("run_isolated_command_output", error.to_string()))
+}
+
 fn os_str_contains_nul(s: &std::ffi::OsStr) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -1172,7 +1196,7 @@ mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
         WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -1199,6 +1223,9 @@ mod win {
         WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR, s, w};
+
+    // serializes transient HANDLE_FLAG_INHERIT windows across CreateProcess calls in this process
+    static SPAWN_INHERIT_LOCK: Mutex<()> = Mutex::new(());
 
     const PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
     const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 1;
@@ -1957,6 +1984,33 @@ mod win {
             .map_err(|error| SandboxError::new("SetHandleInformation", error.to_string()))
     }
 
+    struct InheritFlagGuard<'a> {
+        handles: &'a [HANDLE],
+        armed: usize,
+    }
+
+    impl<'a> InheritFlagGuard<'a> {
+        fn new(handles: &'a [HANDLE]) -> Result<Self, SandboxError> {
+            let mut guard = Self { handles, armed: 0 };
+            for &handle in handles {
+                mark_inheritable(handle)?;
+                guard.armed += 1;
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for InheritFlagGuard<'_> {
+        fn drop(&mut self) {
+            for &handle in &self.handles[..self.armed] {
+                // safety: clears global inherit bit before handles drop or spawn lock releases
+                let _ = unsafe {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, Default::default())
+                };
+            }
+        }
+    }
+
     // retain only windows loader roots when stripping parent environment so user secrets never leak
     fn is_minimal_windows_env_key(key: &std::ffi::OsStr) -> bool {
         let lower = key.to_string_lossy().to_ascii_lowercase();
@@ -2024,15 +2078,13 @@ mod win {
             .map(|dir| to_wide_null(dir.as_os_str()));
 
         let mut extra_envs = cmd.envs.clone();
-        // child ends stay owned until CreateProcess returns so parent copies close cleanly on drop
+        // pipes start non-inheritable and stay closed to sibling CreateProcess calls until launch
         let mut child_pipe_handles: Vec<HANDLE> = Vec::new();
-        let mut _child_pipe_guards: Vec<OwnedHandle> = Vec::new();
+        let mut child_pipe_guards: Vec<OwnedHandle> = Vec::new();
         let mut host_pipes: Option<(OwnedHandle, OwnedHandle)> = None;
         if cmd.ipc_pipes {
             let (child_read, host_write) = create_anonymous_pipe()?;
             let (host_read, child_write) = create_anonymous_pipe()?;
-            mark_inheritable(child_read.0)?;
-            mark_inheritable(child_write.0)?;
             child_pipe_handles.push(child_read.0);
             child_pipe_handles.push(child_write.0);
             extra_envs.push((
@@ -2043,8 +2095,8 @@ mod win {
                 OsString::from(IPC_WRITE_ENV),
                 OsString::from((child_write.0.0 as usize).to_string()),
             ));
-            _child_pipe_guards.push(child_read);
-            _child_pipe_guards.push(child_write);
+            child_pipe_guards.push(child_read);
+            child_pipe_guards.push(child_write);
             host_pipes = Some((host_read, host_write));
         }
 
@@ -2059,57 +2111,14 @@ mod win {
             .mitigations
             .is_some_and(|policy| policy.no_child_process_creation);
 
-        let attr_count = u32::from(mitigation_mask != 0)
-            + u32::from(restrict_children)
-            + u32::from(!child_pipe_handles.is_empty());
-        let attr_list = if attr_count > 0 {
-            let list = ProcThreadAttrList::new(attr_count)?;
-            if mitigation_mask != 0 {
-                // safety: mitigation_mask stays live on the stack until after process creation
-                unsafe {
-                    list.update(
-                        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
-                        (&raw const mitigation_mask).cast(),
-                        size_of::<u64>(),
-                    )?;
-                }
-            }
-            if restrict_children {
-                // safety: child_policy_val stays live on the stack until after process creation
-                unsafe {
-                    list.update(
-                        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-                        (&raw const child_policy_val).cast(),
-                        size_of::<u32>(),
-                    )?;
-                }
-            }
-            if !child_pipe_handles.is_empty() {
-                // safety: child_pipe_handles stays live across process creation and limits
-                // handle inheritance strictly to the two ipc pipe handles
-                unsafe {
-                    list.update(
-                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                        child_pipe_handles.as_ptr().cast(),
-                        child_pipe_handles.len() * size_of::<HANDLE>(),
-                    )?;
-                }
-            }
-            Some(list)
-        } else {
-            None
-        };
-
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        if let Some(list) = &attr_list {
-            startup.lpAttributeList = list.ptr;
-        }
-
         let token = match &cmd.restricted_token {
             Some(cfg) => Some(RestrictedToken::from_current_process(cfg)?),
             None => None,
         };
+
+        let attr_count = u32::from(mitigation_mask != 0)
+            + u32::from(restrict_children)
+            + u32::from(!child_pipe_handles.is_empty());
 
         // detached_process avoids spawning conhost.exe which child-process restriction blocks
         let mut flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
@@ -2125,42 +2134,92 @@ mod win {
             .as_ref()
             .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
         let mut info = PROCESS_INFORMATION::default();
-        // safety: wide_cmd is mutable null-terminated utf-16, startup.cb matches extended startupinfo,
-        // and wide_app, attr_list, env_block, and handle list payloads stay live across the call
-        let created = unsafe {
-            if let Some(token) = &token {
-                CreateProcessAsUserW(
-                    Some(token.raw_handle()),
-                    app_ptr,
-                    Some(PWSTR(wide_cmd.as_mut_ptr())),
-                    None,
-                    None,
-                    inherit_handles,
-                    flags,
-                    env_ptr,
-                    dir_ptr,
-                    (&raw const startup).cast(),
-                    &raw mut info,
-                )
+        {
+            let _inherit_lock = inherit_handles
+                .then(|| SPAWN_INHERIT_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+            // move child pipe ends into this locked scope so inherit clear + close finish before unlock
+            let _child_guards = child_pipe_guards;
+            let _inherit_guard = inherit_handles
+                .then(|| InheritFlagGuard::new(&child_pipe_handles))
+                .transpose()?;
+            let attr_list = if attr_count > 0 {
+                let list = ProcThreadAttrList::new(attr_count)?;
+                if mitigation_mask != 0 {
+                    // safety: mitigation_mask stays live on the stack until after process creation
+                    unsafe {
+                        list.update(
+                            PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+                            (&raw const mitigation_mask).cast(),
+                            size_of::<u64>(),
+                        )?;
+                    }
+                }
+                if restrict_children {
+                    // safety: child_policy_val stays live on the stack until after process creation
+                    unsafe {
+                        list.update(
+                            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                            (&raw const child_policy_val).cast(),
+                            size_of::<u32>(),
+                        )?;
+                    }
+                }
+                if inherit_handles {
+                    // safety: child_pipe_handles stays live across process creation and limits
+                    // handle inheritance strictly to the two ipc pipe handles
+                    unsafe {
+                        list.update(
+                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                            child_pipe_handles.as_ptr().cast(),
+                            child_pipe_handles.len() * size_of::<HANDLE>(),
+                        )?;
+                    }
+                }
+                Some(list)
             } else {
-                CreateProcessW(
-                    app_ptr,
-                    Some(PWSTR(wide_cmd.as_mut_ptr())),
-                    None,
-                    None,
-                    inherit_handles,
-                    flags,
-                    env_ptr,
-                    dir_ptr,
-                    (&raw const startup).cast(),
-                    &raw mut info,
-                )
-            }
-        };
-        created.map_err(|error| SandboxError::new("CreateProcess", error.to_string()))?;
+                None
+            };
 
-        // close parent's copies of child pipe ends immediately so child crash yields immediate eof
-        drop(_child_pipe_guards);
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            if let Some(list) = &attr_list {
+                startup.lpAttributeList = list.ptr;
+            }
+
+            // safety: wide_cmd is mutable null-terminated utf-16, startup.cb matches extended startupinfo,
+            // and wide_app, attr_list, env_block, and handle list payloads stay live across the call
+            let created = unsafe {
+                if let Some(token) = &token {
+                    CreateProcessAsUserW(
+                        Some(token.raw_handle()),
+                        app_ptr,
+                        Some(PWSTR(wide_cmd.as_mut_ptr())),
+                        None,
+                        None,
+                        inherit_handles,
+                        flags,
+                        env_ptr,
+                        dir_ptr,
+                        (&raw const startup).cast(),
+                        &raw mut info,
+                    )
+                } else {
+                    CreateProcessW(
+                        app_ptr,
+                        Some(PWSTR(wide_cmd.as_mut_ptr())),
+                        None,
+                        None,
+                        inherit_handles,
+                        flags,
+                        env_ptr,
+                        dir_ptr,
+                        (&raw const startup).cast(),
+                        &raw mut info,
+                    )
+                }
+            };
+            created.map_err(|error| SandboxError::new("CreateProcess", error.to_string()))?;
+        }
 
         let process = OwnedHandle(info.hProcess);
         let thread = OwnedHandle(info.hThread);
@@ -2206,6 +2265,132 @@ mod win {
             process,
             job,
             ipc,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_isolated_command_output(
+        program: &std::ffi::OsStr,
+        args: &[&std::ffi::OsStr],
+        envs: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
+    ) -> Result<std::process::Output, SandboxError> {
+        use std::io::Read;
+        use std::os::windows::process::ExitStatusExt;
+        use windows::Win32::System::Threading::STARTF_USESTDHANDLES;
+        let wide_app = resolve_windows_application_name(program);
+        let args_os: Vec<OsString> = args.iter().map(|arg| (*arg).to_os_string()).collect();
+        let command_line = build_windows_command_line(program, &args_os);
+        let mut wide_cmd: Vec<u16> = command_line
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let extra_envs: Vec<(OsString, OsString)> = envs
+            .iter()
+            .map(|(k, v)| ((*k).to_os_string(), (*v).to_os_string()))
+            .collect();
+        let env_block =
+            (!extra_envs.is_empty()).then(|| build_windows_env_block(false, &extra_envs));
+
+        let (stdin_read, stdin_write) = create_anonymous_pipe()?;
+        let (stdout_read, stdout_write) = create_anonymous_pipe()?;
+        let (stderr_read, stderr_write) = create_anonymous_pipe()?;
+        let child_handles = [stdin_read.0, stdout_write.0, stderr_write.0];
+
+        let mut info = PROCESS_INFORMATION::default();
+        {
+            let _inherit_lock = SPAWN_INHERIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // close parent copies of stdio child handles + stdin write before releasing lock
+            let _child_guards = (stdin_read, stdin_write, stdout_write, stderr_write);
+            let _inherit_guard = InheritFlagGuard::new(&child_handles)?;
+            let attr_list = ProcThreadAttrList::new(1)?;
+            // safety: child_handles stays live across CreateProcessW and restricts inherited
+            // handles strictly to this command's own stdio pipes
+            unsafe {
+                attr_list.update(
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    child_handles.as_ptr().cast(),
+                    size_of_val(&child_handles),
+                )?;
+            }
+
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = child_handles[0];
+            startup.StartupInfo.hStdOutput = child_handles[1];
+            startup.StartupInfo.hStdError = child_handles[2];
+            startup.lpAttributeList = attr_list.ptr;
+
+            let mut flags = EXTENDED_STARTUPINFO_PRESENT;
+            if env_block.is_some() {
+                flags |= CREATE_UNICODE_ENVIRONMENT;
+            }
+            let app_ptr = wide_app
+                .as_ref()
+                .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+            let env_ptr = env_block.as_ref().map(|buf| buf.as_ptr().cast::<c_void>());
+            // safety: wide_cmd is mutable null-terminated utf-16, startup.cb matches
+            // extended startupinfo, and wide_app, attr_list, env_block, and handles stay live
+            unsafe {
+                CreateProcessW(
+                    app_ptr,
+                    Some(PWSTR(wide_cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    true,
+                    flags,
+                    env_ptr,
+                    PCWSTR::null(),
+                    (&raw const startup).cast(),
+                    &raw mut info,
+                )
+            }
+            .map_err(|error| SandboxError::new("CreateProcessW(isolated)", error.to_string()))?;
+        }
+
+        let process = OwnedHandle(info.hProcess);
+        let _thread = OwnedHandle(info.hThread);
+
+        let stdout_raw = stdout_read.0.0;
+        let stderr_raw = stderr_read.0.0;
+        std::mem::forget(stdout_read);
+        std::mem::forget(stderr_read);
+        // safety: parent owns both read ends after child/write handles closed above
+        let mut stdout_file = unsafe { File::from_raw_handle(stdout_raw) };
+        let mut stderr_file = unsafe { File::from_raw_handle(stderr_raw) };
+
+        let (out_res, err_res) = std::thread::scope(|scope| {
+            let stderr_thread = scope.spawn(move || {
+                let mut buf = Vec::new();
+                stderr_file.read_to_end(&mut buf).map(|_| buf)
+            });
+            let mut out_buf = Vec::new();
+            let out_res = stdout_file.read_to_end(&mut out_buf).map(|_| out_buf);
+            let err_res = stderr_thread
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
+            (out_res, err_res)
+        });
+
+        // safety: process.0 is an owned process handle created above
+        let wait = unsafe { WaitForSingleObject(process.0, INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(last_win32_error("WaitForSingleObject(isolated)"));
+        }
+        let mut code = 0u32;
+        // safety: process has exited so code receives its exit status
+        unsafe { GetExitCodeProcess(process.0, &raw mut code) }.map_err(|error| {
+            SandboxError::new("GetExitCodeProcess(isolated)", error.to_string())
+        })?;
+
+        let stdout =
+            out_res.map_err(|error| SandboxError::new("read(stdout)", error.to_string()))?;
+        let stderr =
+            err_res.map_err(|error| SandboxError::new("read(stderr)", error.to_string()))?;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout,
+            stderr,
         })
     }
 }
@@ -3315,6 +3500,12 @@ mod tests {
     #[ignore]
     fn windows_low_integrity_child_entry() {
         use std::io::Write;
+        if let Ok(ms_raw) = std::env::var("CERI_SANDBOX_SLEEP_MS") {
+            let ms = ms_raw.parse::<u64>().unwrap_or(0);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            println!("isolated-sleep-ok");
+            return;
+        }
         if std::env::var_os("CERI_SANDBOX_WIN_CHECK").is_none() {
             return;
         }
@@ -3382,6 +3573,83 @@ mod tests {
         );
         assert_eq!(reply, "ok");
         assert_eq!(child.wait().expect("child exit"), 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_concurrent_isolated_command_never_inherits_sandbox_ipc_pipes() {
+        use std::io::Read;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let isolated_done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&isolated_done);
+        let iso_exe = exe.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let iso_barrier = Arc::clone(&barrier);
+
+        let isolated_thread = std::thread::spawn(move || {
+            iso_barrier.wait();
+            let out = run_isolated_command_output(
+                iso_exe.as_os_str(),
+                &[
+                    std::ffi::OsStr::new("--exact"),
+                    std::ffi::OsStr::new("sandbox::tests::windows_low_integrity_child_entry"),
+                    std::ffi::OsStr::new("--ignored"),
+                    std::ffi::OsStr::new("--nocapture"),
+                ],
+                &[(
+                    std::ffi::OsStr::new("CERI_SANDBOX_SLEEP_MS"),
+                    std::ffi::OsStr::new("1200"),
+                )],
+            );
+            done_flag.store(true, Ordering::Release);
+            out
+        });
+
+        barrier.wait();
+        for cycle in 0..4 {
+            let mut cmd = SandboxedCommand::new(&exe);
+            cmd.args([
+                "--exact",
+                "sandbox::tests::windows_low_integrity_child_entry",
+                "--ignored",
+                "--nocapture",
+            ])
+            .clear_env(true)
+            .env("CERI_SANDBOX_SLEEP_MS", "5000")
+            .ipc_pipes(true)
+            .restricted_token(RestrictedTokenConfig::worker_initial_token())
+            .job_limits(JobLimits::renderer_default())
+            .mitigations(MitigationPolicy::renderer_default(true));
+            let mut child = cmd.spawn().expect("sandboxed child should spawn");
+            let (mut host_read, host_write) = child.take_ipc().expect("host ipc pipes");
+            drop(host_write);
+            child.kill().expect("kill sandboxed sleep child");
+            let _ = child.wait().expect("reap killed child");
+
+            let eof_start = std::time::Instant::now();
+            let mut buf = Vec::new();
+            host_read
+                .read_to_end(&mut buf)
+                .expect("ipc read must reach eof cleanly");
+            assert!(buf.is_empty());
+            assert!(
+                eof_start.elapsed() < std::time::Duration::from_millis(500),
+                "cycle {cycle}: sibling isolated command leaked ipc pipe handle (eof={:?})",
+                eof_start.elapsed()
+            );
+        }
+
+        let output = isolated_thread
+            .join()
+            .expect("join isolated command thread")
+            .expect("run_isolated_command_output");
+        assert!(isolated_done.load(Ordering::Acquire));
+        assert!(output.status.success(), "status={:?}", output.status);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("isolated-sleep-ok"), "stdout={stdout}");
     }
 
     #[cfg(target_os = "linux")]

@@ -11573,3 +11573,6634 @@ mod top_layer_backdrop_polish {
         );
     }
 }
+
+mod container_queries_l3_style_and_cq_units {
+    use super::*;
+
+    #[test]
+    fn style_query_basic_custom_property_and_dynamic_toggle() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #host { --theme: dark; width: 200px; }
+            #box { width: 40px; height: 40px; background: #ff0000; }
+            @container style(--theme: dark) {
+                #box { width: 120px; background: #0000ff; }
+            }
+            @container style(--theme: light) {
+                #box { width: 80px; background: #00aa00; }
+            }
+        </style></head><body>
+            <div id="host"><div id="box"></div></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const host = document.getElementById("host");
+                const box = document.getElementById("box");
+                const out = document.getElementById("out");
+                const measure = () => {
+                    out.textContent = String(Math.round(box.getBoundingClientRect().width));
+                };
+                let step = 0;
+                document.getElementById("snap").addEventListener("click", () => {
+                    step += 1;
+                    if (step === 1) host.style.setProperty("--theme", "light");
+                    else if (step === 2) host.style.removeProperty("--theme");
+                    measure();
+                });
+                measure();
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let c0 = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "120");
+        assert_eq!(&pixel_at(&c0, 20, 20)[..3], &[0, 0, 255]);
+
+        snap(&mut host);
+        let c1 = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "80");
+        assert_eq!(&pixel_at(&c1, 20, 20)[..3], &[0, 170, 0]);
+
+        snap(&mut host);
+        let c2 = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "120");
+        assert_eq!(&pixel_at(&c2, 20, 20)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn style_query_boolean_presence_initial_and_inheritance() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #a { --flag: 1; }
+            #b { --flag: initial; }
+            .t { width: 30px; height: 20px; }
+            @container style(--flag) {
+                .t { width: 90px; }
+            }
+            @container style(--flag: initial) {
+                .t { height: 50px; }
+            }
+        </style></head><body>
+            <div id="a"><div id="mid"><div id="ta" class="t"></div></div></div>
+            <div id="b"><div id="tb" class="t"></div></div>
+            <div id="c"><div id="tc" class="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.width)}x${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [r("ta"), r("tb"), r("tc")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // #ta inherits --flag: 1 from #a through #mid, while #tb and #tc match initial
+        assert_eq!(text_of(&mut host, "out"), "90x20,30x50,30x50");
+    }
+
+    #[test]
+    fn style_query_boolean_combinators_and_kleene_not_semantics() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #p { --a: 1; --b: 2; }
+            .box { width: 20px; height: 20px; }
+            @container style((--a: 1) and (--b: 2)) { #and_ok { width: 60px; } }
+            @container style((--a: 1) and (--b: 9)) { #and_no { width: 60px; } }
+            @container style((--a: 9) or (--b: 2)) { #or_ok { width: 70px; } }
+            @container not style(--a: 9) { #not_outer { width: 80px; } }
+            @container style(not (--a: 9)) { #not_inner { width: 90px; } }
+            @container nonexistent not style(--a: 1) { #kleene { width: 100px; } }
+        </style></head><body>
+            <div id="p">
+                <div id="and_ok" class="box"></div>
+                <div id="and_no" class="box"></div>
+                <div id="or_ok" class="box"></div>
+                <div id="not_outer" class="box"></div>
+                <div id="not_inner" class="box"></div>
+                <div id="kleene" class="box"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("and_ok"), w("and_no"), w("or_ok"), w("not_outer"), w("not_inner"), w("kleene")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // missing named container yields unknown under kleene logic so not remains false
+        assert_eq!(text_of(&mut host, "out"), "60,20,70,80,90,20");
+    }
+
+    #[test]
+    fn style_query_named_normal_container_and_multi_name_list() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #outer { container-name: card sidebar; --variant: hero; }
+            #inner { --variant: plain; }
+            #t { width: 20px; height: 20px; }
+            @container card style(--variant: hero) { #t { width: 110px; } }
+            @container sidebar style(--variant: hero) { #t { height: 45px; } }
+            @container card style(--variant: plain) { #t { width: 5px; } }
+        </style></head><body>
+            <div id="outer"><div id="inner"><div id="t"></div></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent = `${Math.round(b.width)}x${Math.round(b.height)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // skips closer unnamed #inner and matches both names on container-type: normal #outer
+        assert_eq!(text_of(&mut host, "out"), "110x45");
+    }
+
+    #[test]
+    fn style_query_combined_with_size_query_and_cascading_custom_prop() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wide { container-type: inline-size; width: 260px; --elevated: yes; }
+            #narrow { container-type: inline-size; width: 140px; --elevated: yes; }
+            .card { --pad: 10px; width: 50px; height: 20px; }
+            .leaf { width: var(--pad); height: 20px; background: #00aa00; }
+            @container (min-width: 200px) and style(--elevated: yes) {
+                .card { --pad: 75px; width: 100px; }
+            }
+        </style></head><body>
+            <div id="wide"><div id="c1" class="card"><div id="l1" class="leaf"></div></div></div>
+            <div id="narrow"><div id="c2" class="card"><div id="l2" class="leaf"></div></div></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("c1"), w("l1"), w("c2"), w("l2")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "100,75,50,10");
+    }
+
+    #[test]
+    fn style_query_registered_property_and_var_in_query_value() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --scale { syntax: "<number>"; inherits: true; initial-value: 1; }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { --scale: calc(1 + 1); --target: 2; --token: accent; --want: accent; }
+            #box { width: 20px; height: 20px; }
+            @container style(--scale: 2) { #box { width: 85px; } }
+            @container style(--token: var(--want)) { #box { height: 55px; } }
+        </style></head><body>
+            <div id="wrap"><div id="box"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("box").getBoundingClientRect();
+                document.getElementById("out").textContent = `${Math.round(b.width)}x${Math.round(b.height)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "85x55");
+    }
+
+    #[test]
+    fn cq_units_size_vs_inline_size_nested_fallback_and_viewport_fallback() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #outer { container-type: size; width: 300px; height: 200px; }
+            #inner { container-type: inline-size; width: 120px; height: 80px; }
+            #a { width: 10cqw; height: 10cqh; }
+            #b { width: 10cqi; height: 10cqb; }
+            #c { width: 10cqmin; height: 10cqmax; }
+            #nested { width: 10cqw; height: 10cqh; }
+            #nested_mm { width: 10cqmin; height: 10cqmax; }
+            #vp { width: 10cqw; height: 10cqh; }
+        </style></head><body>
+            <div id="outer">
+                <div id="a"></div>
+                <div id="b"></div>
+                <div id="c"></div>
+                <div id="inner">
+                    <div id="nested"></div>
+                    <div id="nested_mm"></div>
+                </div>
+            </div>
+            <div id="vp"></div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.width)}x${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [
+                    r("a"), r("b"), r("c"), r("nested"), r("nested_mm"), r("vp")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // outer 300x200, nested inline-size 120 inherits cqh=200 from outer, vp falls back to 400x300
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "30x20,30x20,20x30,12x20,12x20,40x30"
+        );
+    }
+
+    #[test]
+    fn cq_units_vertical_writing_mode_swaps_cqi_and_cqb() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #vert {
+                writing-mode: vertical-rl;
+                container-type: size;
+                width: 160px;
+                height: 240px;
+            }
+            #phys { width: 10cqw; height: 10cqh; }
+            #logi { width: 10cqi; height: 10cqb; }
+        </style></head><body>
+            <div id="vert">
+                <div id="phys"></div>
+                <div id="logi"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.width)}x${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [r("phys"), r("logi")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // physical cqw/cqh stay 16/24 while logical cqi/cqb swap to 24/16 in vertical-rl
+        assert_eq!(text_of(&mut host, "out"), "16x24,24x16");
+    }
+
+    #[test]
+    fn cq_units_in_math_functions_font_size_padding_and_grid_tracks() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #c { container-type: size; width: 200px; height: 100px; }
+            #box {
+                width: calc(20cqw + 10px);
+                height: round(up, 15cqh, 10px);
+                padding-left: min(10cqw, 15px);
+                font-size: 10cqw;
+            }
+            #grid { display: grid; grid-template-columns: 25cqw 50cqw; }
+            .cell { height: 20px; }
+        </style></head><body>
+            <div id="c">
+                <div id="box"></div>
+                <div id="grid"><div id="g1" class="cell"></div><div id="g2" class="cell"></div></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const box = document.getElementById("box");
+                const b = box.getBoundingClientRect();
+                const g1 = document.getElementById("g1").getBoundingClientRect();
+                const g2 = document.getElementById("g2").getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(b.width), Math.round(b.height),
+                    Math.round(g1.width), Math.round(g2.width), Math.round(g2.left)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 20cqw+10px=50, round(up,15cqh,10px)=20, grid tracks 50 and 100
+        assert_eq!(text_of(&mut host, "out"), "50,20,50,100,50");
+    }
+
+    #[test]
+    fn cq_units_in_anchored_target_inside_query_container() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #c {
+                position: relative;
+                container-type: size;
+                width: 200px;
+                height: 100px;
+            }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 10px;
+                width: 40px;
+                height: 30px;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: calc(anchor(right) + 10cqw);
+                top: anchor(top);
+                margin-top: 10cqh;
+                width: 25cqw;
+                height: 20px;
+            }
+        </style></head><body>
+            <div id="c"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.width)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // left = 60 + 20 = 80, top = 10 + 10 = 20, width = 50
+        assert_eq!(text_of(&mut host, "out"), "80,20,50");
+    }
+}
+
+mod anchor_positioning_completion {
+    use super::*;
+
+    #[test]
+    fn anchor_size_in_margin_shorthand_longhands_and_logical_margins() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 360px; height: 240px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 10px;
+                width: 60px;
+                height: 40px;
+            }
+            #t1 {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(top);
+                margin-left: anchor-size(width);
+                margin-top: calc(anchor-size(height) / 2);
+                width: 30px;
+                height: 20px;
+            }
+            #t2 {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(top);
+                margin: anchor-size(height) 0 0 calc(anchor-size(width) + 10px);
+                width: 30px;
+                height: 20px;
+            }
+            #t3 {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(bottom);
+                margin-inline-start: anchor-size(inline);
+                width: 30px;
+                height: 20px;
+            }
+        </style></head><body>
+            <div id="cb">
+                <div id="a"></div>
+                <div id="t1"></div>
+                <div id="t2"></div>
+                <div id="t3"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const pos = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.top)}`;
+                };
+                document.getElementById("out").textContent = [
+                    pos("t1"),
+                    pos("t2"),
+                    pos("t3"),
+                    CSS.supports("margin-left", "anchor-size(width)"),
+                    CSS.supports("margin-left", "anchor(left)")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "80:30,90:50,80:50,true,false");
+    }
+
+    #[test]
+    fn anchor_size_self_inline_and_self_block_in_vertical_writing_mode() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 320px; height: 240px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 10px;
+                top: 10px;
+                width: 100px;
+                height: 40px;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                writing-mode: vertical-rl;
+                left: 120px;
+                top: 10px;
+                width: anchor-size(self-inline);
+                height: anchor-size(self-block);
+                margin-left: anchor-size(inline);
+            }
+        </style></head><body>
+            <div id="cb"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.width)},${Math.round(b.height)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // self-inline=40 (vertical), self-block=100 (horizontal), cb inline=100 -> left=220
+        assert_eq!(text_of(&mut host, "out"), "220,40,100");
+    }
+
+    #[test]
+    fn position_try_rule_resolves_var_and_anchor_size_margin() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 300px; height: 200px; --gap: 12px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 40px;
+                top: 10px;
+                width: 50px;
+                height: 30px;
+            }
+            @position-try --below {
+                bottom: auto;
+                top: calc(anchor(bottom) + var(--gap, 4px));
+                margin-left: anchor-size(width);
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                bottom: anchor(top);
+                width: 40px;
+                height: 40px;
+                position-try-fallbacks: --below;
+            }
+        </style></head><body>
+            <div id="cb"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.top)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // primary overflows top (y=-30), falls back to --below: left=40+50=90, top=40+12=52
+        assert_eq!(text_of(&mut host, "out"), "90,52");
+    }
+
+    #[test]
+    fn position_try_flip_tactics_flip_margin_anchor_size_expressions() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 300px; height: 200px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 40px;
+                top: 150px;
+                width: 50px;
+                height: 20px;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(bottom);
+                margin-top: anchor-size(height);
+                width: 40px;
+                height: 40px;
+                position-try-fallbacks: flip-block;
+            }
+        </style></head><body>
+            <div id="cb"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.bottom)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // primary overflows bottom (170+20+40=230 > 200), flip-block flips margin-top to margin-bottom: bottom=150-20=130, top=90
+        assert_eq!(text_of(&mut host, "out"), "40,90,130");
+    }
+
+    #[test]
+    fn popover_and_dialog_top_layer_position_area_zeroes_ua_auto_margins() {
+        let html = r#"<!doctype html><html><head><style>
+            * { box-sizing: border-box; }
+            body { margin: 0; padding: 0; }
+            #btn {
+                anchor-name: --btn;
+                position: absolute;
+                left: 50px;
+                top: 40px;
+                width: 80px;
+                height: 30px;
+            }
+            #pop {
+                position-anchor: --btn;
+                position-area: bottom center;
+                width: 40px;
+                height: 20px;
+                padding: 0;
+                border: 0;
+            }
+            #dlg {
+                position-anchor: --btn;
+                position-area: right center;
+                width: 30px;
+                height: 20px;
+                max-width: none;
+                max-height: none;
+                padding: 0;
+                border: 0;
+            }
+        </style></head><body>
+            <div id="btn"></div>
+            <div id="pop" popover></div>
+            <dialog id="dlg"></dialog>
+            <div id="out"></div>
+            <script>
+                document.getElementById("pop").showPopover();
+                document.getElementById("dlg").showModal();
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.top)}`;
+                };
+                document.getElementById("out").textContent = [r("pop"), r("dlg")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // ua margin: auto resolves to 0 under position-area: pop below center (70,70), dlg right center (130,45)
+        assert_eq!(text_of(&mut host, "out"), "70:70,130:45");
+    }
+
+    #[test]
+    fn position_visibility_anchors_visible_hides_when_anchor_visibility_hidden() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 20px;
+                width: 40px;
+                height: 30px;
+                visibility: hidden;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(right);
+                top: anchor(top);
+                width: 50px;
+                height: 50px;
+                background: #ff0000;
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="t"></div>
+            <button id="snap">s</button>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("a").style.visibility = "visible";
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let c0 = render_frame(&mut host);
+        // target at (60..110, 20..70) is hidden while anchor has visibility: hidden
+        assert_eq!(&pixel_at(&c0, 80, 40)[..3], &[255, 255, 255]);
+
+        snap(&mut host);
+        let c1 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c1, 80, 40)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn position_visibility_anchors_visible_single_axis_overflow_clip_and_scroll() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #clipx {
+                position: relative;
+                left: 20px;
+                top: 50px;
+                width: 80px;
+                height: 60px;
+                overflow-x: clip;
+                overflow-y: visible;
+            }
+            #ax_out {
+                anchor-name: --xout;
+                position: absolute;
+                left: 120px;
+                top: 10px;
+                width: 20px;
+                height: 20px;
+            }
+            #ay_out {
+                anchor-name: --yout;
+                position: absolute;
+                left: 10px;
+                top: 90px;
+                width: 20px;
+                height: 20px;
+            }
+            #tx {
+                position: absolute;
+                position-anchor: --xout;
+                left: 200px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #ff0000;
+                position-visibility: anchors-visible;
+            }
+            #ty {
+                position: absolute;
+                position-anchor: --yout;
+                left: 260px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #0000ff;
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="clipx">
+                <div id="ax_out"></div>
+                <div id="ay_out"></div>
+            </div>
+            <div id="tx"></div>
+            <div id="ty"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // --xout is clipped by overflow-x: clip so #tx hides; --yout overflows only visible y so #ty paints
+        assert_eq!(&pixel_at(&canvas, 220, 40)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 280, 40)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn position_visibility_anchors_visible_chained_hidden_anchor_propagation() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 20px;
+                width: 30px;
+                height: 30px;
+                visibility: hidden;
+            }
+            #b {
+                anchor-name: --b;
+                position: absolute;
+                position-anchor: --a;
+                left: 80px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #00aa00;
+                position-visibility: anchors-visible;
+            }
+            #c {
+                position: absolute;
+                position-anchor: --b;
+                left: 150px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #0000ff;
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="b"></div>
+            <div id="c"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // hidden #a hides #b which in turn hides chained #c
+        assert_eq!(&pixel_at(&canvas, 100, 40)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 170, 40)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn position_visibility_no_overflow_with_position_try_fallbacks() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #cb1 { position: relative; width: 160px; height: 120px; }
+            #a1 { anchor-name: --a1; position: absolute; left: 20px; top: 90px; width: 40px; height: 20px; }
+            #t1 {
+                position: absolute;
+                position-anchor: --a1;
+                left: anchor(left);
+                top: anchor(bottom);
+                width: 40px;
+                height: 40px;
+                background: #00aa00;
+                position-try-fallbacks: flip-block;
+                position-visibility: no-overflow;
+            }
+            #cb2 { position: relative; width: 160px; height: 70px; margin-top: 20px; }
+            #a2 { anchor-name: --a2; position: absolute; left: 20px; top: 25px; width: 40px; height: 20px; }
+            #t2 {
+                position: absolute;
+                position-anchor: --a2;
+                left: anchor(left);
+                top: anchor(bottom);
+                width: 40px;
+                height: 40px;
+                background: #ff0000;
+                position-try-fallbacks: flip-block;
+                position-visibility: no-overflow;
+            }
+        </style></head><body>
+            <div id="cb1"><div id="a1"></div><div id="t1"></div></div>
+            <div id="cb2"><div id="a2"></div><div id="t2"></div></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // #t1 fits after flip-block at y=50..90 -> paints green; #t2 overflows both below and above -> hidden
+        assert_eq!(&pixel_at(&canvas, 40, 70)[..3], &[0, 170, 0]);
+        for y in 120..220 {
+            assert_ne!(
+                &pixel_at(&canvas, 40, y)[..3],
+                &[255, 0, 0],
+                "overflowing #t2 must stay hidden at y={y}"
+            );
+        }
+    }
+}
+
+mod css_values_4_math_and_subgrid_polish {
+    use super::*;
+
+    #[test]
+    fn math_round_all_four_strategies_negative_ties_and_dynamic() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { height: 10px; }
+            #r1 { width: round(nearest, 15px, 10px); }
+            #r2 { width: calc(round(nearest, -15px, 10px) * -1); }
+            #r3 { width: round(up, 11px, 10px); }
+            #r4 { width: round(down, 19px, 10px); }
+            #r5 { width: calc(round(to-zero, -19px, 10px) * -1); }
+            #r6 { width: round(15px, 10px); }
+            #r7 { width: calc(round(2.5) * 10px); }
+            #r8 { width: round(up, 25%, 30px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="r1" class="b"></div>
+                <div id="r2" class="b"></div>
+                <div id="r3" class="b"></div>
+                <div id="r4" class="b"></div>
+                <div id="r5" class="b"></div>
+                <div id="r6" class="b"></div>
+                <div id="r7" class="b"></div>
+                <div id="r8" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("r1"), w("r2"), w("r3"), w("r4"), w("r5"), w("r6"), w("r7"), w("r8")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // nearest breaks ties toward +infinity: round(nearest, -15px, 10px) == -10px
+        assert_eq!(text_of(&mut host, "out"), "20,10,20,10,10,20,30,60");
+    }
+
+    #[test]
+    fn math_mod_and_rem_sign_rules_dynamic_and_zero_rejection() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { width: 77px; height: 10px; }
+            #m1 { width: calc(mod(18px, 5px) * 10); }
+            #m2 { width: calc(mod(-18px, 5px) * 10); }
+            #m3 { width: calc(rem(18px, 5px) * 10); }
+            #m4 { width: calc(rem(-18px, 5px) * -10); }
+            #m5 { width: mod(50%, 30px); }
+            #bad1 { width: mod(10px, 0px); }
+            #bad2 { width: rem(10px, 0px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="m1" class="b"></div>
+                <div id="m2" class="b"></div>
+                <div id="m3" class="b"></div>
+                <div id="m4" class="b"></div>
+                <div id="m5" class="b"></div>
+                <div id="bad1" class="b"></div>
+                <div id="bad2" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("m1"), w("m2"), w("m3"), w("m4"), w("m5"), w("bad1"), w("bad2")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // mod(-18,5)=2, rem(-18,5)=-3, 50% of 200 is 100 mod 30 = 10, div-by-zero keeps fallback 77
+        assert_eq!(text_of(&mut host, "out"), "30,20,30,30,10,77,77");
+    }
+
+    #[test]
+    fn math_trigonometric_functions_and_constants_lengths_and_gradients() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .b { height: 10px; }
+            #t1 { width: calc(sin(30deg) * 100px); }
+            #t2 { width: calc(cos(60deg) * 100px); }
+            #t3 { width: calc(tan(45deg) * 40px); }
+            #t4 { width: calc(sin(pi / 2) * 80px); }
+            #t5 { width: calc(asin(0.5) / 1deg * 1px); }
+            #t6 { width: calc(acos(0.5) / 1deg * 1px); }
+            #t7 { width: calc(atan(1) / 1deg * 1px); }
+            #t8 { width: calc(atan2(1, 1) / 1deg * 1px); }
+            #t9 { width: calc(atan(infinity) / 1deg * 1px); }
+            #grad {
+                width: 100px;
+                height: 30px;
+                background: linear-gradient(atan2(1, 0), #ff0000 0%, #0000ff 100%);
+            }
+        </style></head><body>
+            <div id="t1" class="b"></div>
+            <div id="t2" class="b"></div>
+            <div id="t3" class="b"></div>
+            <div id="t4" class="b"></div>
+            <div id="t5" class="b"></div>
+            <div id="t6" class="b"></div>
+            <div id="t7" class="b"></div>
+            <div id="t8" class="b"></div>
+            <div id="t9" class="b"></div>
+            <div id="grad"></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("t1"), w("t2"), w("t3"), w("t4"), w("t5"), w("t6"), w("t7"), w("t8"), w("t9")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "50,50,40,80,30,60,45,45,90");
+        // atan2(1, 0) == 90deg -> left edge red, right edge blue at y=105
+        let left_px = pixel_at(&canvas, 4, 105);
+        let right_px = pixel_at(&canvas, 95, 105);
+        assert!(
+            left_px[0] > 220 && left_px[2] < 35,
+            "left grad: {left_px:?}"
+        );
+        assert!(
+            right_px[2] > 220 && right_px[0] < 35,
+            "right grad: {right_px:?}"
+        );
+    }
+
+    #[test]
+    fn math_exponential_pow_sqrt_hypot_log_exp_static_and_dynamic() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { height: 10px; }
+            #e1 { width: calc(pow(2, 5) * 1px); }
+            #e2 { width: calc(sqrt(81) * 10px); }
+            #e3 { width: hypot(30px, 40px); }
+            #e4 { width: hypot(30px, 40px, 120px); }
+            #e5 { width: hypot(30%, 40%); }
+            #e6 { width: calc(log(e) * 50px); }
+            #e7 { width: calc(log(8, 2) * 20px); }
+            #e8 { width: calc(exp(0) * 45px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="e1" class="b"></div>
+                <div id="e2" class="b"></div>
+                <div id="e3" class="b"></div>
+                <div id="e4" class="b"></div>
+                <div id="e5" class="b"></div>
+                <div id="e6" class="b"></div>
+                <div id="e7" class="b"></div>
+                <div id="e8" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("e1"), w("e2"), w("e3"), w("e4"), w("e5"), w("e6"), w("e7"), w("e8")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "32,90,50,130,100,50,60,45");
+    }
+
+    #[test]
+    fn math_abs_sign_multi_arg_min_max_nested_calc_and_inverted_clamp() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { height: 10px; }
+            #a1 { width: abs(-42px); }
+            #a2 { width: abs(25% - 80px); }
+            #a3 { width: calc(sign(-5px) * -25px); }
+            #a4 { width: calc((sign(25% - 80px) + 2) * 20px); }
+            #a5 { width: min(90px, 30%, 50px); }
+            #a6 { width: max(10px, 15%, 45px); }
+            #a7 { width: calc(10px + min(25%, 40px)); }
+            #a8 { width: clamp(80px, 50px, 40px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="a1" class="b"></div>
+                <div id="a2" class="b"></div>
+                <div id="a3" class="b"></div>
+                <div id="a4" class="b"></div>
+                <div id="a5" class="b"></div>
+                <div id="a6" class="b"></div>
+                <div id="a7" class="b"></div>
+                <div id="a8" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("a1"), w("a2"), w("a3"), w("a4"), w("a5"), w("a6"), w("a7"), w("a8")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // inverted clamp(80px, 50px, 40px) resolves max(80, min(50, 40)) = 80 per css values 4
+        assert_eq!(text_of(&mut host, "out"), "42,30,25,20,50,45,50,80");
+    }
+
+    #[test]
+    fn math_in_numbers_integers_opacity_line_height_aspect_ratio_and_columns() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #op { width: 40px; height: 40px; background: #ff0000; opacity: calc(50% + 0%); }
+            #stack { position: relative; width: 40px; height: 40px; }
+            #z1 { position: absolute; inset: 0; z-index: calc(2 + 3); background: #00aa00; }
+            #z2 { position: absolute; inset: 0; z-index: 4; background: #0000ff; }
+            #flex { display: flex; width: 150px; }
+            #f1 { order: 0; flex-grow: 1; height: 20px; }
+            #f2 { order: round(nearest, -1.5); flex-grow: pow(2, 1); height: 20px; }
+            #ar { width: 120px; aspect-ratio: calc(8 * 2) / calc(2 * 4); }
+            #lh { font-size: 20px; line-height: round(up, 1.2, 0.5); }
+            #cols { width: 200px; column-count: round(up, 1.2); column-gap: 0; }
+            #cols div { height: 20px; break-inside: avoid; }
+        </style></head><body>
+            <div id="op"></div>
+            <div id="stack"><div id="z1"></div><div id="z2"></div></div>
+            <div id="flex"><div id="f1"></div><div id="f2"></div></div>
+            <div id="ar"></div>
+            <div id="lh">A</div>
+            <div id="cols"><div></div><div></div></div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(r("f2").left),
+                    Math.round(r("f2").width),
+                    Math.round(r("f1").width),
+                    Math.round(r("ar").height),
+                    Math.round(r("lh").height),
+                    Math.round(r("cols").height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        let op_px = pixel_at(&canvas, 20, 20);
+        assert!(
+            op_px[0] > 240 && op_px[1] > 110 && op_px[1] < 145,
+            "50% opacity red over white: {op_px:?}"
+        );
+        // z-index calc(2+3)=5 paints green over z-index 4 blue
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[0, 170, 0]);
+        // f2 order=-1 left=0 grow=2 width=100, f1 width=50, ar 2:1 height=60, lh 1.5*20=30, 2 cols height=20
+        assert_eq!(text_of(&mut host, "out"), "0,100,50,60,30,20");
+    }
+
+    #[test]
+    fn math_in_colors_legacy_modern_and_relative_color_syntax() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .s { width: 40px; height: 30px; }
+            #c1 { background: rgb(round(nearest, 127.6, 1) calc(sin(30deg) * 200) hypot(30, 40)); }
+            #c2 { background: rgb(calc(mod(-18, 5) * 50), calc(rem(18, 5) * 40), calc(exp(0) * 10)); }
+            #c3 { background: hsl(atan2(1, 0) 100% 50%); }
+            #c4 { background: rgb(from rgb(100 100 100) round(up, calc(r + 1), 50) calc(log(8, 2) * 50) hypot(30, 40)); }
+        </style></head><body>
+            <div id="c1" class="s"></div>
+            <div id="c2" class="s"></div>
+            <div id="c3" class="s"></div>
+            <div id="c4" class="s"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[128, 100, 50]);
+        assert_eq!(&pixel_at(&canvas, 20, 45)[..3], &[100, 120, 10]);
+        // hsl(90deg 100% 50%) == rgb(128, 255, 0)
+        let p3 = pixel_at(&canvas, 20, 75);
+        assert!(
+            (126..=129).contains(&p3[0]) && p3[1] == 255 && p3[2] == 0,
+            "hsl atan2(1,0): {p3:?}"
+        );
+        assert_eq!(&pixel_at(&canvas, 20, 105)[..3], &[150, 150, 50]);
+    }
+
+    #[test]
+    fn math_in_transforms_filters_and_individual_transform_properties() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #t1 {
+                width: 20px;
+                height: 20px;
+                transform-origin: 0 0;
+                transform: translateX(round(up, 15px, 10px)) scale(sqrt(4));
+            }
+            #t2 {
+                position: absolute;
+                left: 100px;
+                top: 20px;
+                width: 40px;
+                height: 10px;
+                transform-origin: 0 0;
+                transform: rotate(atan2(1, 0));
+            }
+            #t3 {
+                position: absolute;
+                left: 10px;
+                top: 80px;
+                width: 20px;
+                height: 20px;
+                transform-origin: 0 0;
+                translate: calc(10px + 20px) round(down, 29px, 10px);
+                scale: pow(2, 1) calc(3 / 2);
+            }
+            #flt {
+                position: absolute;
+                left: 200px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #ff0000;
+                filter: brightness(calc(0.5 + 0.5)) hue-rotate(calc(120deg * 1));
+            }
+        </style></head><body>
+            <div id="t1"></div>
+            <div id="t2"></div>
+            <div id="t3"></div>
+            <div id="flt"></div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.top)}:${Math.round(b.width)}:${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [r("t1"), r("t2"), r("t3")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // t1 shifted +20 and scaled 2x -> 20:0:40:40; t2 rotated 90deg -> 90:20:10:40; t3 translate(30,20) scale(2,1.5) -> 40:100:40:30
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "20:0:40:40,90:20:10:40,40:100:40:30"
+        );
+        // red hue-rotated +120deg becomes predominantly green
+        let fp = pixel_at(&canvas, 220, 40);
+        assert!(fp[1] > fp[0] && fp[1] > 100, "hue-rotate +120deg: {fp:?}");
+    }
+
+    #[test]
+    fn math_in_grid_tracks_repeat_flex_placements_and_subgrid_gap() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #g {
+                display: grid;
+                width: 256px;
+                grid-template-columns: repeat(round(nearest, 2.6), minmax(round(up, 35px, 10px), calc(0.5fr + 0.5fr)));
+                column-gap: round(up, 5px, 4px);
+            }
+            #span_item { grid-column: calc(4 / 2) / span calc(1 + 1); height: 20px; }
+            #sub {
+                grid-column: 1 / span 3;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: round(down, 19px, 10px);
+            }
+            .c { height: 20px; }
+        </style></head><body>
+            <div id="g">
+                <div id="span_item"></div>
+                <div id="sub">
+                    <div id="s1" class="c"></div>
+                    <div id="s2" class="c"></div>
+                    <div id="s3" class="c"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}`;
+                };
+                const subGap = Math.round(
+                    document.getElementById("s2").getBoundingClientRect().left
+                    - document.getElementById("s1").getBoundingClientRect().right
+                );
+                document.getElementById("out").textContent = [r("span_item"), r("s1"), r("s3"), subGap].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 3 equal 80px tracks inside 256px with 8px gap -> span 2..4 is 88:168, subgrid gap=10 shrinks outer tracks to 79
+        assert_eq!(text_of(&mut host, "out"), "88:168,0:79,177:79,10");
+    }
+
+    #[test]
+    fn subgrid_with_cq_units_and_style_container_query_override() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap {
+                container-type: inline-size;
+                width: 200px;
+                --dense: yes;
+            }
+            #grid {
+                display: grid;
+                grid-template-columns: 20cqw 30cqw 50cqw;
+                column-gap: 12px;
+            }
+            #sub {
+                grid-column: 1 / span 3;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: 12px;
+            }
+            @container style(--dense: yes) {
+                #sub { column-gap: 4px; }
+            }
+            .c { height: 20px; }
+        </style></head><body>
+            <div id="wrap">
+                <div id="grid">
+                    <div id="sub">
+                        <div id="a" class="c"></div>
+                        <div id="b" class="c"></div>
+                        <div id="c" class="c"></div>
+                    </div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const gap = Math.round(
+                    document.getElementById("b").getBoundingClientRect().left
+                    - document.getElementById("a").getBoundingClientRect().right
+                );
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("a"), w("b"), w("c"), gap].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // parent tracks 40, 60, 100 with 12px gap; subgrid shrinks gap to 4px (+4px on each adjacent edge)
+        assert_eq!(text_of(&mut host, "out"), "44,68,104,4");
+    }
+
+    #[test]
+    fn css_supports_values_4_math_cq_units_and_invalid_syntax_rejection() {
+        let html = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("width", "round(up, 15px, 10px)"),
+                    CSS.supports("width", "mod(100px, 30px)"),
+                    CSS.supports("width", "hypot(30px, 40px)"),
+                    CSS.supports("width", "10cqw"),
+                    CSS.supports("width", "10cqmin"),
+                    CSS.supports("transform", "rotate(atan2(1, 1))"),
+                    CSS.supports("aspect-ratio", "calc(16 / 1) / calc(9 / 1)"),
+                    CSS.supports("width", "calc(10px+20px)"),
+                    CSS.supports("width", "mod(10px, 0px)"),
+                    CSS.supports("width", "sin(30deg)"),
+                    CSS.supports("transform", "rotate(10px)")
+                ];
+                document.getElementById("out").textContent = checks.join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true,true,true,true,true,true,true,false,false,false,false"
+        );
+    }
+
+    #[test]
+    fn math_adversarial_deep_nesting_nan_and_infinity_safety() {
+        let mut deep = String::from("10px");
+        for _ in 0..90 {
+            deep = format!("calc({deep})");
+        }
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+                .b {{ width: 64px; height: 10px; }}
+                #deep {{ width: {deep}; }}
+                #inf {{ width: calc(1px / 0); }}
+                #nan1 {{ width: calc(infinity * 0px); }}
+                #nan2 {{ width: calc(nan * 10px); }}
+                #dom1 {{ width: calc(log(-1) * 10px); }}
+                #dom2 {{ width: calc(sqrt(-4) * 10px); }}
+                #dom3 {{ width: calc(asin(2) / 1deg * 1px); }}
+            </style></head><body>
+                <div id="deep" class="b"></div>
+                <div id="inf" class="b"></div>
+                <div id="nan1" class="b"></div>
+                <div id="nan2" class="b"></div>
+                <div id="dom1" class="b"></div>
+                <div id="dom2" class="b"></div>
+                <div id="dom3" class="b"></div>
+                <div id="out"></div>
+                <script>
+                    const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                    document.getElementById("out").textContent = [
+                        w("deep"), w("inf"), w("nan1"), w("nan2"), w("dom1"), w("dom2"), w("dom3")
+                    ].join(",");
+                </script>
+            </body></html>"#
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // depth > 64 and non-finite/domain-error math reject cleanly leaving fallback width 64
+        assert_eq!(text_of(&mut host, "out"), "64,64,64,64,64,64,64");
+    }
+}
+
+mod css_motion_path_and_individual_transforms {
+    use super::*;
+
+    fn center_of(host: &mut EngineHost, id: &str) -> (f32, f32) {
+        let raw = text_of(host, id);
+        let mut parts = raw.trim().split(',');
+        let x: f32 = parts.next().expect("cx").parse().expect("cx f32");
+        let y: f32 = parts.next().expect("cy").parse().expect("cy f32");
+        (x, y)
+    }
+
+    #[test]
+    fn offset_path_svg_open_path_distance_clamping_and_auto_rotate() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #stage { position: relative; width: 300px; height: 200px; }
+            .dot {
+                position: absolute; left: 0; top: 0; width: 20px; height: 10px;
+                offset-path: path("M 20 20 L 120 20 L 120 120");
+                background: #ff0000;
+            }
+            #d_neg { offset-distance: -50%; offset-rotate: 0deg; }
+            #d_mid { offset-distance: 75%; offset-rotate: auto; }
+            #d_over { offset-distance: 150%; offset-rotate: 0deg; }
+        </style></head><body>
+            <div id="stage">
+                <div id="d_neg" class="dot"></div>
+                <div id="d_mid" class="dot"></div>
+                <div id="d_over" class="dot"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left + b.width / 2, b.top + b.height / 2, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = [r("d_neg"), r("d_mid"), r("d_over")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // open path clamps -50% -> (20,20) and 150% -> (120,120); 75% is down segment (120,70) rotated 90deg -> 10x20 bbox
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "20,20,20,10|120,70,10,20|120,120,20,10"
+        );
+        assert_eq!(&pixel_at(&canvas, 120, 70)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn offset_path_svg_closed_path_modulo_wrap_and_cubic_bezier() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 300px; height: 240px; }
+            .box { position: absolute; left: 0; top: 0; width: 20px; height: 20px; offset-rotate: 0deg; }
+            #wrap_pos { offset-path: path("M 20 20 L 120 20 L 120 120 L 20 120 Z"); offset-distance: 125%; }
+            #wrap_neg { offset-path: path("M 20 20 L 120 20 L 120 120 L 20 120 Z"); offset-distance: -25%; }
+            #cubic { offset-path: path("M 20 160 C 20 60, 180 60, 180 160"); offset-distance: 50%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="wrap_pos" class="box"></div>
+                <div id="wrap_neg" class="box"></div>
+                <div id="cubic" class="box"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("wrap_pos"), c("wrap_neg"), c("cubic")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 125% wraps to 25% = (120,20), -25% wraps to 75% = (20,120), symmetric cubic midpoint at x=100, y=85
+        assert_eq!(text_of(&mut host, "out"), "120,20|20,120|100,85");
+    }
+
+    #[test]
+    fn offset_path_ray_angles_and_all_five_ray_sizes() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 200px; height: 100px; }
+            .b { position: absolute; left: 0; top: 0; width: 20px; height: 20px; offset-distance: 100%; offset-rotate: 0deg; }
+            #cs { offset-path: ray(0deg closest-side); }
+            #fs { offset-path: ray(90deg farthest-side); }
+            #sides { offset-path: ray(90deg sides); }
+            #cc { offset-path: ray(90deg closest-corner at 40px 30px); }
+            #fc { offset-path: ray(180deg farthest-corner at 40px 30px); }
+        </style></head><body>
+            <div id="stage">
+                <div id="cs" class="b"></div>
+                <div id="fs" class="b"></div>
+                <div id="sides" class="b"></div>
+                <div id="cc" class="b"></div>
+                <div id="fc" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("cs"), c("fs"), c("sides"), c("cc"), c("fc")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // stage 200x100 with default center (100,50)
+        // cs 0deg up by 50 -> (100,0); fs 90deg right by 100 -> (200,50); sides 90deg right by 100 -> (200,50)
+        // at (40,30): closest corner (0,0) dist=50 -> (90,30); farthest corner (200,100) dist=hypot(160,70)=175 -> (40,205)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "100,0|200,50|200,50|90,30|40,205"
+        );
+    }
+
+    #[test]
+    fn offset_path_ray_contain_and_at_position() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 200px; height: 100px; }
+            .b { position: absolute; left: 0; top: 0; width: 40px; height: 20px; offset-distance: 100%; offset-rotate: 0deg; }
+            #contained { offset-path: ray(90deg closest-side contain); }
+            #positioned { offset-path: ray(90deg sides at 30px 40px); }
+        </style></head><body>
+            <div id="stage">
+                <div id="contained" class="b"></div>
+                <div id="positioned" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = c("contained") + "|" + c("positioned");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // closest-side=50 reduced by 0.5*max(40,20)=20 -> 30 right of (100,50) = (130,50); sides from (30,40) east -> (200,40)
+        assert_eq!(text_of(&mut host, "out"), "130,50|200,40");
+    }
+
+    #[test]
+    fn offset_path_basic_shapes_circle_and_ellipse_clockwise_from_three_oclock() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 240px; height: 200px; }
+            .b { position: absolute; left: 0; top: 0; width: 20px; height: 20px; offset-rotate: 0deg; }
+            #c0 { offset-path: circle(40px at 100px 100px); offset-distance: 0%; }
+            #c25 { offset-path: circle(40px at 100px 100px); offset-distance: 25%; }
+            #c50 { offset-path: circle(40px at 100px 100px); offset-distance: 50%; }
+            #c75 { offset-path: circle(40px at 100px 100px); offset-distance: 75%; }
+            #e50 { offset-path: ellipse(60px 30px at 100px 100px); offset-distance: 50%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="c0" class="b"></div>
+                <div id="c25" class="b"></div>
+                <div id="c50" class="b"></div>
+                <div id="c75" class="b"></div>
+                <div id="e50" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("c0"), c("c25"), c("c50"), c("c75"), c("e50")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "140,100|100,140|60,100|100,60|40,100"
+        );
+    }
+
+    #[test]
+    fn offset_path_basic_shapes_inset_rect_xywh_polygon_and_coord_box() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage {
+                position: relative;
+                margin: 10px;
+                border: 10px solid transparent;
+                padding: 10px;
+                width: 240px;
+                height: 140px;
+            }
+            .b { position: absolute; left: 0; top: 0; width: 10px; height: 10px; offset-rotate: 0deg; }
+            #in0 { offset-path: inset(10px 20px 10px 20px) padding-box; offset-distance: 0%; }
+            #r0 { offset-path: rect(15px 150px 85px 25px) padding-box; offset-distance: 0%; }
+            #x0 { offset-path: xywh(30px 20px 80px 40px) padding-box; offset-distance: 0%; }
+            #p50 { offset-path: polygon(0px 0px, 100px 0px, 100px 100px, 0px 100px) content-box; offset-distance: 50%; }
+            #cb0 { offset-path: border-box; offset-distance: 0%; }
+            #cc0 { offset-path: content-box; offset-distance: 0%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="in0" class="b"></div>
+                <div id="r0" class="b"></div>
+                <div id="x0" class="b"></div>
+                <div id="p50" class="b"></div>
+                <div id="cb0" class="b"></div>
+                <div id="cc0" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("in0"), c("r0"), c("x0"), c("p50"), c("cb0"), c("cc0")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // stage border-box starts at (10,10), padding-box at (20,20), content-box at (30,30)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "40,30|45,35|50,40|130,130|10,10|30,30"
+        );
+    }
+
+    #[test]
+    fn offset_rotate_auto_reverse_additive_angle_and_fixed_angle() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #stage { position: relative; width: 300px; height: 200px; }
+            .bar {
+                position: absolute; left: 0; top: 0; width: 40px; height: 10px;
+                offset-path: path("M 50 50 L 50 150");
+                offset-distance: 50%;
+            }
+            #auto { offset-rotate: auto; background: #ff0000; }
+            #rev { offset-rotate: reverse; }
+            #add1 { offset-rotate: auto -90deg; }
+            #add2 { offset-rotate: -90deg auto; }
+            #fix { offset-rotate: 0deg; }
+        </style></head><body>
+            <div id="stage">
+                <div id="auto" class="bar"></div>
+                <div id="rev" class="bar"></div>
+                <div id="add1" class="bar"></div>
+                <div id="add2" class="bar"></div>
+                <div id="fix" class="bar"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sz = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.width) + "x" + Math.round(b.height);
+                };
+                document.getElementById("out").textContent = [sz("auto"), sz("rev"), sz("add1"), sz("add2"), sz("fix")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // vertical downward path has tangent 90deg: auto/reverse -> 10x40; auto -90deg / -90deg auto / 0deg -> 40x10
+        assert_eq!(text_of(&mut host, "out"), "10x40|10x40|40x10|40x10|40x10");
+        assert_eq!(&pixel_at(&canvas, 50, 85)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 100)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn offset_anchor_auto_vs_explicit_position_and_transform_origin() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 240px; height: 180px; }
+            .b {
+                position: absolute; left: 0; top: 0; width: 40px; height: 20px;
+                offset-path: path("M 100 80 L 200 80");
+                offset-distance: 0%;
+                offset-rotate: 0deg;
+            }
+            #def { offset-anchor: auto; }
+            #org { transform-origin: 0% 0%; offset-anchor: auto; }
+            #tl { offset-anchor: 0% 0%; }
+            #br { offset-anchor: 100% 100%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="def" class="b"></div>
+                <div id="org" class="b"></div>
+                <div id="tl" class="b"></div>
+                <div id="br" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const p = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left) + "," + Math.round(b.top);
+                };
+                document.getElementById("out").textContent = [p("def"), p("org"), p("tl"), p("br")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // anchor aligns to (100,80): center(20,10)->(80,70), origin(0,0)->(100,80), tl(0,0)->(100,80), br(40,20)->(60,60)
+        assert_eq!(text_of(&mut host, "out"), "80,70|100,80|100,80|60,60");
+    }
+
+    #[test]
+    fn offset_position_normal_auto_and_explicit_with_none_and_ray() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 200px; height: 100px; }
+            .b { position: absolute; left: 10px; top: 10px; width: 40px; height: 20px; }
+            #norm { offset-path: none; offset-position: normal; }
+            #pos_only { offset-path: none; offset-position: 100% 50%; }
+            #ray_pos { offset-path: ray(90deg sides); offset-position: 20px 30px; offset-distance: 50%; offset-rotate: 0deg; }
+            #circ_pos { offset-path: circle(20px); offset-position: 80px 60px; offset-distance: 0%; offset-rotate: 0deg; }
+        </style></head><body>
+            <div id="stage">
+                <div id="norm" class="b"></div>
+                <div id="pos_only" class="b"></div>
+                <div id="ray_pos" class="b"></div>
+                <div id="circ_pos" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const p = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left) + "," + Math.round(b.top);
+                };
+                document.getElementById("out").textContent = [p("norm"), p("pos_only"), p("ray_pos"), p("circ_pos")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // norm: stays at (10,10); pos_only: right-center(40,10) at (200,50)->(160,40)
+        // ray_pos: 50% of 180px from (20,30) = center (110,30)->(90,20); circ_pos: 3 o'clock (100,60)->(80,50)
+        assert_eq!(text_of(&mut host, "out"), "10,10|160,40|90,20|80,50");
+    }
+
+    #[test]
+    fn offset_shorthand_parsing_resets_longhands_and_overrides() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 240px; height: 160px; }
+            .b { position: absolute; left: 0; top: 0; width: 20px; height: 10px; }
+            #reset {
+                offset-distance: 80%;
+                offset-rotate: 90deg;
+                offset-anchor: 0% 0%;
+                offset: path("M 40 40 L 140 40");
+            }
+            #full {
+                offset: path("M 20 80 L 120 80") 50% 0deg / 0% 0%;
+                offset-distance: 100%;
+            }
+        </style></head><body>
+            <div id="stage">
+                <div id="reset" class="b"></div>
+                <div id="full" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = r("reset") + "|" + r("full");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // reset: shorthand resets distance=0%, rotate=auto (0deg), anchor=auto (10,5) -> left=30, top=35
+        // full: longhand distance=100% overrides 50%, anchor=0,0 at (120,80) -> left=120, top=80
+        assert_eq!(text_of(&mut host, "out"), "30,35,20,10|120,80,20,10");
+    }
+
+    #[test]
+    fn offset_distance_rotate_and_path_smooth_transitions() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                body { background: #ffffff; }
+                #stage { position: relative; width: 240px; height: 200px; }
+                #box {
+                    position: absolute; left: 0; top: 0; width: 20px; height: 20px;
+                    background: #00aa00;
+                    offset-path: path("M 20 40 L 220 40");
+                    offset-distance: 0%;
+                    offset-rotate: 0deg;
+                    transition: offset-distance 200ms linear;
+                }
+                #box.go { offset-distance: 100%; }
+                #ray {
+                    position: absolute; left: 0; top: 0; width: 20px; height: 20px;
+                    offset-path: ray(0deg closest-side at 100px 100px);
+                    offset-distance: 60px;
+                    offset-rotate: 0deg;
+                    transition: offset-path 200ms linear;
+                }
+                #ray.go { offset-path: ray(90deg closest-side at 100px 100px); }
+            </style></head><body>
+                <div id="stage"><div id="box"></div><div id="ray"></div></div>
+                <button id="snap">s</button><div id="bpos"></div><div id="rpos"></div>
+                <script>
+                    document.getElementById("snap").addEventListener("click", () => {
+                        const c = id => {
+                            const b = document.getElementById(id).getBoundingClientRect();
+                            return (b.left + b.width / 2).toFixed(1) + "," + (b.top + b.height / 2).toFixed(1);
+                        };
+                        document.getElementById("bpos").textContent = c("box");
+                        document.getElementById("rpos").textContent = c("ray");
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        let (bx0, _) = center_of(&mut host, "bpos");
+        assert!((bx0 - 20.0).abs() < 1.0, "start bx={bx0}");
+
+        set_attr(&mut host, "box", "class", "go");
+        set_attr(&mut host, "ray", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        let (bx1, by1) = center_of(&mut host, "bpos");
+        let (rx1, ry1) = center_of(&mut host, "rpos");
+        assert!(
+            bx1 > 100.0 && bx1 < 140.0 && (by1 - 40.0).abs() < 1.0,
+            "mid box=({bx1},{by1})"
+        );
+        // ray at 45deg, dist 60 from (100,100) -> ~(142.4, 57.6)
+        assert!(
+            rx1 > 130.0 && rx1 < 155.0 && ry1 > 45.0 && ry1 < 70.0,
+            "mid ray=({rx1},{ry1})"
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(
+            &pixel_at(&canvas, bx1.round() as u32, 40)[..3],
+            &[0, 170, 0]
+        );
+    }
+
+    #[test]
+    fn offset_distance_scroll_driven_animation_updates_on_scroll() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes ride { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { height: 700px; background: #ffffff; }
+            #rider {
+                position: fixed; left: 0; top: 0; width: 20px; height: 20px;
+                background: #0000ff;
+                offset-path: path("M 20 50 L 220 50");
+                offset-rotate: 0deg;
+                animation: ride linear both;
+                animation-timeline: scroll(root);
+            }
+        </style></head><body>
+            <div id="rider"></div>
+            <div id="out"></div>
+            <script>
+                const cx = () => {
+                    const b = document.getElementById("rider").getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2);
+                };
+                const x0 = cx();
+                window.scrollTo(0, 200);
+                const x1 = cx();
+                window.scrollTo(0, 400);
+                const x2 = cx();
+                window.scrollTo(0, 200);
+                document.getElementById("out").textContent = [x0, x1, x2].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "20,120,220");
+        assert_eq!(&pixel_at(&canvas, 120, 50)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn individual_transforms_compose_translate_rotate_scale_before_transform() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #stage { position: relative; width: 320px; height: 240px; }
+            .b { position: absolute; left: 100px; top: 100px; width: 20px; height: 20px; }
+            #rot_then_tr { rotate: 90deg; transform: translate(40px, 0px); background: #ff0000; }
+            #scale_then_tr { scale: 2; transform: translate(20px, 0px); }
+            #full_chain {
+                translate: 30px 0px;
+                rotate: 90deg;
+                scale: 2;
+                transform: translate(10px, 0px);
+            }
+        </style></head><body>
+            <div id="stage">
+                <div id="rot_then_tr" class="b"></div>
+                <div id="scale_then_tr" class="b"></div>
+                <div id="full_chain" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left + b.width / 2, b.top + b.height / 2, b.width].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = [c("rot_then_tr"), c("scale_then_tr"), c("full_chain")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // base center (110,110)
+        // rot_then_tr: rotate(90deg) * translate(40,0) shifts center by (0,+40) -> (110,150)
+        // scale_then_tr: scale(2) * translate(20,0) shifts center by (+40,0) -> (150,110), width 40
+        // full_chain: translate(30,0) * rotate(90deg) * scale(2) * translate(10,0) -> (140,130), width 40
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "110,150,20|150,110,40|140,130,40"
+        );
+        assert_eq!(&pixel_at(&canvas, 110, 150)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 150, 110)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn individual_transforms_respect_transform_origin_percent_scale_and_z_lengths() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 300px; height: 200px; }
+            .b { position: absolute; left: 50px; top: 50px; width: 40px; height: 20px; }
+            #orig0 { transform-origin: 0 0; scale: 150% 50%; }
+            #orig50 { transform-origin: 50% 50%; scale: 150% 50%; }
+            #tz { translate: 10px 20px 30px; }
+            #bad_tz { translate: 10px 20px 50%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="orig0" class="b"></div>
+                <div id="orig50" class="b"></div>
+                <div id="tz" class="b"></div>
+                <div id="bad_tz" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = [r("orig0"), r("orig50"), r("tz"), r("bad_tz")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // orig0 stays anchored at (50,50) size 60x10; orig50 centers at (70,60)->(40,55,60,10)
+        // tz shifts to (60,70); bad_tz rejects percentage on z leaving box at (50,50)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "50,50,60,10|40,55,60,10|60,70,40,20|50,50,40,20"
+        );
+    }
+
+    #[test]
+    fn individual_rotate_axis_ordering_and_3d_slerp_transition() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                #stage { position: relative; width: 300px; height: 200px; }
+                .b { position: absolute; left: 50px; top: 50px; width: 40px; height: 10px; }
+                #a { rotate: z 90deg; }
+                #b { rotate: 90deg z; }
+                #c { rotate: 0 0 1 90deg; }
+                #slerp {
+                    position: absolute; left: 140px; top: 50px; width: 40px; height: 40px;
+                    rotate: x 0deg;
+                    transition: rotate 200ms linear;
+                }
+                #slerp.go { rotate: y 90deg; }
+            </style></head><body>
+                <div id="stage">
+                    <div id="a" class="b"></div>
+                    <div id="b" class="b"></div>
+                    <div id="c" class="b"></div>
+                    <div id="slerp"></div>
+                </div>
+                <button id="snap">s</button><div id="out"></div><div id="sw"></div>
+                <script>
+                    const sz = id => {
+                        const b = document.getElementById(id).getBoundingClientRect();
+                        return Math.round(b.width) + "x" + Math.round(b.height);
+                    };
+                    document.getElementById("out").textContent = [sz("a"), sz("b"), sz("c")].join("|");
+                    document.getElementById("snap").addEventListener("click", () => {
+                        document.getElementById("sw").textContent = String(
+                            document.getElementById("slerp").getBoundingClientRect().width
+                        );
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "10x40|10x40|10x40");
+
+        set_attr(&mut host, "slerp", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        // 45deg around y shrinks width 40*cos(45deg) ~= 28.3
+        let w = parse_f32_text(&mut host, "sw");
+        assert!(w > 22.0 && w < 34.0, "3d rotate midpoint width={w}");
+    }
+
+    #[test]
+    fn individual_translate_and_scale_smooth_transitions_from_none() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                #box {
+                    position: absolute; left: 20px; top: 20px; width: 20px; height: 20px;
+                    transform-origin: 0 0;
+                    translate: none;
+                    scale: none;
+                    transition: translate 200ms linear, scale 200ms linear;
+                }
+                #box.go { translate: 80px 40px; scale: 3 2; }
+            </style></head><body>
+                <div id="box"></div><button id="snap">s</button><div id="out"></div>
+                <script>
+                    document.getElementById("snap").addEventListener("click", () => {
+                        const b = document.getElementById("box").getBoundingClientRect();
+                        document.getElementById("out").textContent = [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "20,20,20,20");
+        set_attr(&mut host, "box", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        // halfway: translate=(40,20) -> left=60,top=40; scale=(2,1.5) -> size 40x30
+        assert_eq!(text_of(&mut host, "out"), "60,40,40,30");
+    }
+
+    #[test]
+    fn individual_transforms_and_motion_path_establish_containing_block() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .wrap { margin: 30px 0 0 40px; width: 120px; height: 40px; }
+            #w_tr { translate: 0px 0px; }
+            #w_rot { rotate: 0deg; }
+            #w_sc { scale: 1; }
+            #w_mp { offset-path: path("M 100 20 L 200 20"); offset-distance: 0%; offset-rotate: 0deg; }
+            .abs { position: absolute; left: 5px; top: 5px; width: 10px; height: 10px; }
+        </style></head><body>
+            <div id="w_tr" class="wrap"><div id="a1" class="abs"></div></div>
+            <div id="w_rot" class="wrap"><div id="a2" class="abs"></div></div>
+            <div id="w_sc" class="wrap"><div id="a3" class="abs"></div></div>
+            <div id="w_mp" class="wrap"><div id="a4" class="abs"></div></div>
+            <div id="out"></div>
+            <script>
+                const rel = (p, c) => {
+                    const pr = document.getElementById(p).getBoundingClientRect();
+                    const cr = document.getElementById(c).getBoundingClientRect();
+                    return Math.round(cr.left - pr.left) + "," + Math.round(cr.top - pr.top);
+                };
+                document.getElementById("out").textContent = [
+                    rel("w_tr", "a1"), rel("w_rot", "a2"), rel("w_sc", "a3"), rel("w_mp", "a4")
+                ].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "5,5|5,5|5,5|5,5");
+    }
+
+    #[test]
+    fn svg_elements_apply_css_individual_transforms() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #r {
+                translate: 60px 20px;
+                scale: 2;
+                transform-origin: 0 0;
+            }
+        </style></head><body>
+            <svg width="200" height="120" viewBox="0 0 200 120">
+                <rect id="r" x="0" y="0" width="20" height="20" fill="#ff0000"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // rect 0..20 scaled 2x -> 0..40, translated by (60,20) -> 60..100 x 20..60
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 80, 40)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 110, 40)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn css_supports_individual_transforms_and_motion_path_validation() {
+        let html = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("translate", "10px 20px 30px"),
+                    CSS.supports("translate", "10px 20px 5%"),
+                    CSS.supports("translate", "auto"),
+                    CSS.supports("rotate", "45deg"),
+                    CSS.supports("rotate", "x 45deg"),
+                    CSS.supports("rotate", "45deg y"),
+                    CSS.supports("rotate", "1 0 0 45deg"),
+                    CSS.supports("rotate", "x y 45deg"),
+                    CSS.supports("scale", "150% 2"),
+                    CSS.supports("offset-path", 'path("M 0 0 L 10 10")'),
+                    CSS.supports("offset-path", "ray(45deg closest-side contain)"),
+                    CSS.supports("offset-path", "ray(45deg invalid)"),
+                    CSS.supports("offset-distance", "50%"),
+                    CSS.supports("offset-rotate", "auto 30deg"),
+                    CSS.supports("offset-rotate", "auto reverse"),
+                    CSS.supports("offset-anchor", "50% 0%"),
+                    CSS.supports("offset-position", "right 10px bottom 5px"),
+                    CSS.supports("offset", 'path("M 0 0 L 50 0") 50% auto / 0% 0%'),
+                    CSS.supports("offset", "50%"),
+                    CSS.supports("offset", "auto 45deg")
+                ];
+                document.getElementById("out").textContent = checks.join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true,false,false,true,true,true,true,false,true,true,true,false,true,true,false,true,true,true,true,false"
+        );
+    }
+
+    #[test]
+    fn offset_shorthand_transition_composes_with_individual_translate_and_transform() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                body { background: #ffffff; }
+                #stage { position: relative; width: 300px; height: 200px; }
+                #mover {
+                    position: absolute; left: 0; top: 0; width: 20px; height: 20px;
+                    background: #cc00cc;
+                    translate: 20px 0px;
+                    offset: path("M 20 60 L 120 60") 0% 0deg;
+                    transform: translate(10px, 0px);
+                    transition: offset-distance 200ms linear;
+                }
+                #mover.go { offset-distance: 100%; }
+            </style></head><body>
+                <div id="stage"><div id="mover"></div></div>
+                <button id="snap">s</button><div id="pos"></div>
+                <script>
+                    document.getElementById("snap").addEventListener("click", () => {
+                        const b = document.getElementById("mover").getBoundingClientRect();
+                        document.getElementById("pos").textContent =
+                            (b.left + b.width / 2).toFixed(1) + "," + (b.top + b.height / 2).toFixed(1);
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        // start: translate(20) + path(20) + transform(10) = 50
+        let (x0, y0) = center_of(&mut host, "pos");
+        assert!(
+            (x0 - 50.0).abs() < 1.0 && (y0 - 60.0).abs() < 1.0,
+            "start=({x0},{y0})"
+        );
+        set_attr(&mut host, "mover", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        // mid: translate(20) + path(70) + transform(10) = 100
+        let (x1, y1) = center_of(&mut host, "pos");
+        assert!(
+            x1 > 90.0 && x1 < 110.0 && (y1 - 60.0).abs() < 1.0,
+            "mid=({x1},{y1})"
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(
+            &pixel_at(&canvas, x1.round() as u32, 60)[..3],
+            &[204, 0, 204]
+        );
+    }
+}
+
+mod css_fragmentation_polish {
+    use super::*;
+
+    fn page_line_count(page: &LayoutDocument) -> usize {
+        let mut ys = Vec::new();
+        let mut stack = vec![&page.root];
+        while let Some(b) = stack.pop() {
+            for run in &b.text {
+                let y = run.y.round() as i32;
+                if !ys.iter().any(|&prev: &i32| (prev - y).abs() <= 2) {
+                    ys.push(y);
+                }
+            }
+            for child in &b.children {
+                stack.push(child);
+            }
+        }
+        ys.len()
+    }
+
+    fn page_has_node(page: &LayoutDocument, target: ceri_engine::NodeId) -> bool {
+        let mut stack = vec![&page.root];
+        while let Some(b) = stack.pop() {
+            if b.node == target {
+                return true;
+            }
+            for child in &b.children {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    fn page_box_rect(
+        page: &LayoutDocument,
+        target: ceri_engine::NodeId,
+    ) -> Option<ceri_engine::Rect> {
+        let mut stack = vec![&page.root];
+        while let Some(b) = stack.pop() {
+            if b.node == target {
+                return Some(b.rect);
+            }
+            for child in &b.children {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn orphans_and_widows_enforce_minimum_lines_in_multicol() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .mc {
+                width: 220px; column-count: 2; column-gap: 20px;
+                font-size: 16px; line-height: 20px;
+            }
+            #mc_keep p { orphans: 4; widows: 4; }
+            #mc_widow { height: 80px; column-fill: auto; }
+            #mc_widow p { orphans: 2; widows: 2; }
+            #mc_direct { height: 80px; column-fill: auto; orphans: 2; widows: 2; }
+        </style></head><body>
+            <div id="mc_keep" class="mc">
+                <p id="p_keep">one<br>two<br>three<br>four<br>five</p>
+            </div>
+            <div id="mc_widow" class="mc">
+                <p id="p_widow">one<br>two<br>three<br>four<br>five</p>
+            </div>
+            <div id="mc_direct" class="mc">one<br>two<br>three<br>four<br>five</div>
+            <div id="out"></div>
+            <script>
+                const keep = document.getElementById("p_keep").getClientRects();
+                const wid = document.getElementById("p_widow").getClientRects();
+                const hs = Array.from(wid).map(r => Math.round(r.height)).join(",");
+                document.getElementById("out").textContent = keep.length + "|" + wid.length + ":" + hs;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // p_keep: 5 lines with orphans=4, widows=4 (4+4>5) stays whole in col 0 (1 rect)
+        // p_widow: 5 lines in 80px col would split 4+1, widows=2 pulls line 4 so col 0 has 3 lines (60px) and col 1 has 2 lines (40px)
+        assert_eq!(text_of(&mut host, "out"), "1|2:60,40");
+    }
+
+    #[test]
+    fn orphans_and_widows_enforce_minimum_lines_in_paged_media() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div class="section">
+                    <p id="p1">l1<br>l2<br>l3<br>l4<br>l5</p>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // content area height = 80px (4 lines at 20px), inherited widows=2 must pull line 4 to page 2 -> 3 + 2
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 100px; margin: 10px; }
+            .section { font-size: 16px; line-height: 20px; orphans: 2; widows: 2; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        assert_eq!(page_line_count(&pages[0]), 3);
+        assert_eq!(page_line_count(&pages[1]), 2);
+
+        // when lead block leaves room for only 1 line (< orphans=2), whole paragraph moves to page 2
+        let doc2 = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="lead"></div>
+                <p id="p2">a<br>b<br>c<br>d</p>
+            </body></html>"#,
+        )
+        .expect("doc2");
+        let sheet2 = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 100px; margin: 10px; }
+            #lead { height: 55px; }
+            #p2 { font-size: 16px; line-height: 20px; orphans: 2; widows: 2; }
+            "#,
+        )
+        .expect("sheet2");
+        let pages2 = LayoutDocument::paginate(
+            &doc2,
+            &sheet2,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        );
+        assert_eq!(pages2.len(), 2);
+        assert_eq!(page_line_count(&pages2[0]), 0);
+        assert_eq!(page_line_count(&pages2[1]), 4);
+    }
+
+    #[test]
+    fn chained_break_after_and_break_before_avoid_with_orphans() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="lead"></div>
+                <h2 id="h2">Heading</h2>
+                <h3 id="h3">Sub</h3>
+                <p id="body">a<br>b<br>c<br>d</p>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // page content height = 120px; lead=55px leaves 65px. h2(20)+h3(20)+2 orphan lines(40)=80 > 65 -> whole chain moves together
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 220px 140px; margin: 10px; }
+            #lead { height: 55px; }
+            #h2 { height: 20px; break-after: avoid; }
+            #h3 { height: 20px; break-after: avoid; }
+            #body { font-size: 16px; line-height: 20px; orphans: 2; widows: 2; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 140.0,
+            },
+        );
+        let h2 = doc.find_element_by_id("h2").unwrap();
+        let h3 = doc.find_element_by_id("h3").unwrap();
+        let body = doc.find_element_by_id("body").unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(!page_has_node(&pages[0], h2) && !page_has_node(&pages[0], h3));
+        assert!(
+            page_has_node(&pages[1], h2)
+                && page_has_node(&pages[1], h3)
+                && page_has_node(&pages[1], body)
+        );
+    }
+
+    #[test]
+    fn break_inside_avoid_page_vs_avoid_column_scoping() {
+        // avoid-page allows splitting across columns, while avoid-column keeps whole in multicol
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .mc { width: 220px; height: 60px; column-count: 2; column-gap: 20px; column-fill: auto; font-size: 16px; line-height: 20px; }
+            .lead { height: 20px; }
+            #ap { break-inside: avoid-page; orphans: 1; widows: 1; }
+            #ac { break-inside: avoid-column; orphans: 1; widows: 1; }
+        </style></head><body>
+            <div class="mc"><div class="lead"></div><p id="ap">a<br>b<br>c</p></div>
+            <div class="mc"><div class="lead"></div><p id="ac">a<br>b<br>c</p></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent =
+                    document.getElementById("ap").getClientRects().length + "," +
+                    document.getElementById("ac").getClientRects().length;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "2,1");
+
+        // in paged media, avoid-column still splits across pages while avoid-page stays whole
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div class="lead"></div>
+                <p id="ac">a<br>b<br>c</p>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 80px; margin: 10px; }
+            .lead { height: 20px; }
+            #ac { font-size: 16px; line-height: 20px; break-inside: avoid-column; orphans: 1; widows: 1; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 80.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        assert_eq!(page_line_count(&pages[0]), 2);
+        assert_eq!(page_line_count(&pages[1]), 1);
+    }
+
+    #[test]
+    fn flex_row_stays_side_by_side_and_flex_wrap_fragments_by_row() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="row">
+                    <div id="r1" class="cell"></div>
+                    <div id="r2" class="cell"></div>
+                </div>
+                <div id="wrap">
+                    <div id="w1" class="wcell"></div>
+                    <div id="w2" class="wcell"></div>
+                    <div id="w3" class="wcell"></div>
+                    <div id="w4" class="wcell"></div>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 220px 110px; margin: 10px; }
+            #row { display: flex; width: 200px; }
+            .cell { width: 100px; height: 30px; }
+            #wrap { display: flex; flex-wrap: wrap; width: 200px; row-gap: 10px; }
+            .wcell { width: 100px; height: 40px; }
+            "#,
+        )
+        .expect("sheet");
+        // content area height = 90px: #row(30) + wrap row 1(40) = 70 fits on page 0; wrap row 2(40) splits to page 1
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 110.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        let r1 = page_box_rect(&pages[0], doc.find_element_by_id("r1").unwrap()).unwrap();
+        let r2 = page_box_rect(&pages[0], doc.find_element_by_id("r2").unwrap()).unwrap();
+        assert!(
+            (r1.y - r2.y).abs() < 0.5 && (r2.x - r1.x - 100.0).abs() < 0.5,
+            "r1={r1:?} r2={r2:?}"
+        );
+        let w1 = page_box_rect(&pages[0], doc.find_element_by_id("w1").unwrap()).unwrap();
+        let w2 = page_box_rect(&pages[0], doc.find_element_by_id("w2").unwrap()).unwrap();
+        assert!((w1.y - w2.y).abs() < 0.5 && (w2.x - w1.x - 100.0).abs() < 0.5);
+        let w3 = page_box_rect(&pages[1], doc.find_element_by_id("w3").unwrap()).unwrap();
+        let w4 = page_box_rect(&pages[1], doc.find_element_by_id("w4").unwrap()).unwrap();
+        assert!((w3.y - w4.y).abs() < 0.5 && (w4.x - w3.x - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn grid_multi_row_fragmentation_preserves_columns_and_row_spans() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="grid">
+                    <div id="span" class="item"></div>
+                    <div id="a" class="item"></div>
+                    <div id="b" class="item"></div>
+                    <div id="c" class="item"></div>
+                    <div id="d" class="item"></div>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // 2-col grid: #span covers rows 1..3 (70px total), #c+#d sit in row 3 (35px)
+        // content area height = 90px: rows 1-2 stay atomically on page 0 (70px), row 3 breaks to page 1 preserving 2 columns
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 220px 110px; margin: 10px; }
+            #grid {
+                display: grid; width: 200px;
+                grid-template-columns: 100px 100px;
+                grid-template-rows: 30px 30px 35px;
+                row-gap: 10px;
+            }
+            #span { grid-column: 1; grid-row: 1 / 3; }
+            #a { grid-column: 2; grid-row: 1; }
+            #b { grid-column: 2; grid-row: 2; }
+            #c { grid-column: 1; grid-row: 3; }
+            #d { grid-column: 2; grid-row: 3; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 110.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        let id = |s| doc.find_element_by_id(s).unwrap();
+        assert!(
+            page_has_node(&pages[0], id("span"))
+                && page_has_node(&pages[0], id("a"))
+                && page_has_node(&pages[0], id("b"))
+        );
+        assert!(!page_has_node(&pages[0], id("c")));
+        let c = page_box_rect(&pages[1], id("c")).unwrap();
+        let d = page_box_rect(&pages[1], id("d")).unwrap();
+        assert!(
+            (c.y - d.y).abs() < 0.5 && (d.x - c.x - 100.0).abs() < 0.5,
+            "c={c:?} d={d:?}"
+        );
+    }
+
+    #[test]
+    fn decorated_container_slicing_strips_internal_borders_across_pages() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="card">
+                    <div class="row" style="background:#00cc00"></div>
+                    <div class="row" style="background:#0000cc"></div>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // content area height = 70px: top border(6)+row1(50)=56 fits on page 0; row2(50)+bottom border(6)=56 moves to page 1
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 90px; margin: 10px; background: #ffffff; }
+            #card { border: 6px solid #ff0000; background: #ffffff; }
+            .row { height: 50px; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 90.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        let c0 = pages[0].paint();
+        let c1 = pages[1].paint();
+        // page 0 keeps top red border at y=12, strips bottom red border right below row 1 (y=68 is white)
+        assert_eq!(&pixel_at(&c0, 100, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&c0, 100, 35)[..3], &[0, 204, 0]);
+        assert_eq!(&pixel_at(&c0, 100, 68)[..3], &[255, 255, 255]);
+        // page 1 strips top red border (y=12 is blue row 2) and keeps bottom red border at y=62
+        assert_eq!(&pixel_at(&c1, 100, 12)[..3], &[0, 0, 204]);
+        assert_eq!(&pixel_at(&c1, 100, 62)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn paged_media_parity_blank_pages_break_combine_and_orphans_supports() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="cover"></div>
+                <div class="outer-avoid"><div id="chap"></div></div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // inner break-before: right beats outer break-before: avoid via BreakEdge::combine,
+        // inserting a :blank left page (index 1) so #chap lands on right page (index 2)
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 160px 100px; margin: 10px; background: #ffffff; }
+            @page :blank { background: #dddddd; }
+            #cover { height: 30px; background: #ff0000; }
+            .outer-avoid { break-before: avoid; }
+            #chap { height: 30px; background: #00aa00; break-before: right; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 160.0,
+                height: 100.0,
+            },
+        );
+        assert_eq!(pages.len(), 3);
+        let c1 = pages[1].paint();
+        let c2 = pages[2].paint();
+        assert_eq!(&pixel_at(&c1, 40, 40)[..3], &[221, 221, 221]);
+        assert_eq!(&pixel_at(&c2, 40, 20)[..3], &[0, 170, 0]);
+
+        let mut host = open_host(
+            r#"<!doctype html><html><body><div id="out"></div><script>
+                document.getElementById("out").textContent = [
+                    CSS.supports("orphans", "3"),
+                    CSS.supports("widows", "4"),
+                    CSS.supports("orphans", "0"),
+                    CSS.supports("widows", "-2"),
+                    CSS.supports("orphans", "1.5")
+                ].join(",");
+            </script></body></html>"#,
+            VIEWPORT,
+        );
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true,true,false,false,false");
+    }
+}
+
+mod css_scope_and_nesting_polish {
+    use super::*;
+
+    #[test]
+    fn scope_limit_colon_scope_excludes_root_vs_descendant_donut_reentry() {
+        assert_script_pass(
+            r#"<style>
+                @scope (.card) to (:scope.disabled) {
+                    :scope { padding-left: 20px; }
+                    p { color: rgb(0, 128, 0); }
+                }
+                @scope (.panel) to (.panel) {
+                    .tag { padding-top: 16px; }
+                }
+            </style>
+            <div id="active" class="card"><p id="p_ok">ok</p></div>
+            <div id="blocked" class="card disabled"><p id="p_no">no</p></div>
+            <div class="panel">
+                <span id="outer_tag" class="tag">o</span>
+                <div class="panel"><span id="inner_tag" class="tag">i</span></div>
+            </div>
+            <p id="out"></p>
+            <script>
+                const a = getComputedStyle(document.getElementById("active")).paddingLeft;
+                const b = getComputedStyle(document.getElementById("blocked")).paddingLeft;
+                const pOk = getComputedStyle(document.getElementById("p_ok")).color;
+                const pNo = getComputedStyle(document.getElementById("p_no")).color;
+                const oTag = getComputedStyle(document.getElementById("outer_tag")).paddingTop;
+                const iTag = getComputedStyle(document.getElementById("inner_tag")).paddingTop;
+                // nested .panel creates a fresh scope root, so inner_tag matches inside its own .panel scope
+                const ok = a === "20px" && b === "0px"
+                    && pOk === "rgb(0, 128, 0)" && pNo === "rgb(0, 0, 0)"
+                    && oTag === "16px" && iTag === "16px";
+                document.getElementById("out").textContent = ok ? "PASS" : `${a}|${b}|${pOk}|${pNo}|${oTag}|${iTag}`;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scope_proximity_tie_breaking_specificity_layers_and_important() {
+        assert_script_pass(
+            r#"<style>
+                @layer low, high;
+                /* inner scope written before outer scope still wins via proximity */
+                @scope (.inner) { p { color: rgb(0, 128, 0); } }
+                @scope (.outer) { p { color: rgb(255, 0, 0); } }
+                /* higher specificity beats closer proximity */
+                @scope (.outer) { p.hi { padding-left: 30px; } }
+                @scope (.inner) { p { padding-left: 10px; } }
+                /* higher cascade layer beats closer proximity; !important reverses layers */
+                @layer high {
+                    @scope (.outer) { p { padding-top: 24px; margin-left: 40px !important; } }
+                }
+                @layer low {
+                    @scope (.inner) { p { padding-top: 8px; margin-left: 12px !important; } }
+                }
+            </style>
+            <div class="outer"><div class="inner"><p id="t" class="hi">x</p></div></div>
+            <p id="out"></p>
+            <script>
+                const cs = getComputedStyle(document.getElementById("t"));
+                const ok = cs.color === "rgb(0, 128, 0)"
+                    && cs.paddingLeft === "30px"
+                    && cs.paddingTop === "24px"
+                    && cs.marginLeft === "12px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    c: cs.color, pl: cs.paddingLeft, pt: cs.paddingTop, ml: cs.marginLeft
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scope_with_nested_media_supports_and_container_conditional_rules() {
+        assert_script_pass(
+            r#"<style>
+                #box { container-type: inline-size; width: 240px; }
+                @scope (.card) to (.stop) {
+                    @media (min-width: 100px) {
+                        padding-left: 14px;
+                        > p { color: rgb(0, 0, 255); }
+                    }
+                    @supports (display: grid) {
+                        & .badge { padding-top: 18px; }
+                    }
+                    @container (min-width: 200px) {
+                        .badge { margin-left: 22px; }
+                    }
+                }
+            </style>
+            <div id="box">
+                <div id="c" class="card">
+                    <p id="p">hi</p>
+                    <span id="b" class="badge">ok</span>
+                    <div class="stop"><span id="s" class="badge">no</span></div>
+                </div>
+            </div>
+            <p id="out"></p>
+            <script>
+                const c = getComputedStyle(document.getElementById("c"));
+                const p = getComputedStyle(document.getElementById("p"));
+                const b = getComputedStyle(document.getElementById("b"));
+                const s = getComputedStyle(document.getElementById("s"));
+                const ok = c.paddingLeft === "14px"
+                    && p.color === "rgb(0, 0, 255)"
+                    && b.paddingTop === "18px"
+                    && b.marginLeft === "22px"
+                    && s.paddingTop === "0px"
+                    && s.marginLeft === "0px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    c: c.paddingLeft, p: p.color, b: [b.paddingTop, b.marginLeft], s: [s.paddingTop, s.marginLeft]
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scope_nested_inside_style_rule_and_nested_scope_inside_scope() {
+        assert_script_pass(
+            r#"<style>
+                .outer {
+                    @scope (.inner) to (.hole) {
+                        p { color: rgb(0, 128, 0); }
+                    }
+                    @scope (&) to (.stop) {
+                        > span { padding-left: 16px; }
+                    }
+                }
+                @scope (.a) {
+                    @scope (.b) to (.cut) {
+                        em { padding-top: 12px; }
+                    }
+                }
+            </style>
+            <div class="outer">
+                <span id="s_in">s</span>
+                <div class="inner"><p id="p_in">in</p><div class="hole"><p id="p_hole">out</p></div></div>
+                <div class="stop"><span id="s_out">no</span></div>
+            </div>
+            <div class="inner"><p id="p_outside">no</p></div>
+            <div class="a"><div class="b"><em id="e_in">yes</em><div class="cut"><em id="e_cut">no</em></div></div></div>
+            <div class="b"><em id="e_out">no</em></div>
+            <p id="out"></p>
+            <script>
+                const g = (id, prop) => getComputedStyle(document.getElementById(id))[prop];
+                const ok = g("p_in", "color") === "rgb(0, 128, 0)"
+                    && g("p_hole", "color") === "rgb(0, 0, 0)"
+                    && g("p_outside", "color") === "rgb(0, 0, 0)"
+                    && g("s_in", "paddingLeft") === "16px"
+                    && g("s_out", "paddingLeft") === "0px"
+                    && g("e_in", "paddingTop") === "12px"
+                    && g("e_cut", "paddingTop") === "0px"
+                    && g("e_out", "paddingTop") === "0px";
+                document.getElementById("out").textContent = ok ? "PASS" : [
+                    g("p_in", "color"), g("p_hole", "color"), g("p_outside", "color"),
+                    g("s_in", "paddingLeft"), g("s_out", "paddingLeft"),
+                    g("e_in", "paddingTop"), g("e_cut", "paddingTop"), g("e_out", "paddingTop")
+                ].join("|");
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_interleaved_declarations_preserve_source_order() {
+        assert_script_pass(
+            r#"<style>
+                .card {
+                    color: rgb(255, 0, 0);
+                    @media (min-width: 1px) {
+                        color: rgb(0, 0, 255);
+                        padding-left: 10px;
+                    }
+                    color: rgb(0, 128, 0);
+                }
+                @scope (.box) {
+                    padding-top: 5px;
+                    :where(:scope) { padding-top: 15px; margin-left: 8px; }
+                    padding-top: 25px;
+                }
+            </style>
+            <div id="c" class="card">x</div>
+            <div id="b" class="box">y</div>
+            <p id="out"></p>
+            <script>
+                const c = getComputedStyle(document.getElementById("c"));
+                const b = getComputedStyle(document.getElementById("b"));
+                const ok = c.color === "rgb(0, 128, 0)"
+                    && c.paddingLeft === "10px"
+                    && b.paddingTop === "25px"
+                    && b.marginLeft === "8px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    c: [c.color, c.paddingLeft], b: [b.paddingTop, b.marginLeft]
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_ampersand_compounds_doubled_specificity_and_combinators() {
+        assert_script_pass(
+            r#"<style>
+                .item {
+                    div& { padding-left: 14px; }
+                    && { color: rgb(0, 128, 0); }
+                    & + & { padding-top: 18px; }
+                    &:not(.skip) { margin-left: 12px; }
+                }
+                .item.hi { color: rgb(255, 0, 0); }
+                .box {
+                    :has(> &) { padding-right: 20px; }
+                }
+            </style>
+            <div id="host"><div id="i1" class="item hi">1</div><div id="i2" class="item skip">2</div><div class="box"></div></div>
+            <p id="out"></p>
+            <script>
+                const i1 = getComputedStyle(document.getElementById("i1"));
+                const i2 = getComputedStyle(document.getElementById("i2"));
+                const host = getComputedStyle(document.getElementById("host"));
+                // && has specificity (0,2,0) equal to .item.hi; .item.hi appears later so red wins on color,
+                // while div& (0,1,1), & + &, :not(.skip), and :has(> &) all match cleanly
+                const ok = i1.paddingLeft === "14px"
+                    && i1.color === "rgb(255, 0, 0)"
+                    && i1.marginLeft === "12px"
+                    && i2.paddingTop === "18px"
+                    && i2.marginLeft === "0px"
+                    && host.paddingRight === "20px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    i1: [i1.paddingLeft, i1.color, i1.marginLeft],
+                    i2: [i2.paddingTop, i2.marginLeft],
+                    host: host.paddingRight
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_top_level_ampersand_and_invalid_type_after_ampersand() {
+        assert_script_pass(
+            r#"<style>
+                & { padding-left: 15px; }
+                .box {
+                    padding-top: 10px;
+                    &div { padding-top: 99px; }
+                    div& { margin-left: 24px; }
+                }
+            </style>
+            <div id="b" class="box">x</div>
+            <p id="out"></p>
+            <script>
+                const root = getComputedStyle(document.documentElement);
+                const b = getComputedStyle(document.getElementById("b"));
+                const ok = root.paddingLeft === "15px"
+                    && b.paddingTop === "10px"
+                    && b.marginLeft === "24px";
+                document.getElementById("out").textContent = ok ? "PASS" : `${root.paddingLeft}|${b.paddingTop}|${b.marginLeft}`;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_forgiving_is_drops_pseudo_elements_from_parent_list() {
+        assert_script_pass(
+            r#"<style>
+                .good, .ignored::before {
+                    & .child { padding-left: 28px; color: rgb(0, 128, 0); }
+                }
+            </style>
+            <div class="good"><span id="c" class="child">ok</span></div>
+            <p id="out"></p>
+            <script>
+                const cs = getComputedStyle(document.getElementById("c"));
+                const ok = cs.paddingLeft === "28px" && cs.color === "rgb(0, 128, 0)";
+                document.getElementById("out").textContent = ok ? "PASS" : `${cs.paddingLeft}|${cs.color}`;
+            </script>"#,
+        );
+    }
+}
+
+mod css_view_transitions_dynamic_api_and_animation {
+    use super::*;
+
+    struct BoxInfo {
+        rect: ceri_engine::Rect,
+        opacity: f32,
+    }
+
+    fn find_box_tag(layout: &LayoutDocument, tag: &str) -> Option<BoxInfo> {
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.tag == tag {
+                return Some(BoxInfo {
+                    rect: b.rect,
+                    opacity: b.opacity,
+                });
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    fn find_box_id(doc: &Document, layout: &LayoutDocument, id: &str) -> BoxInfo {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return BoxInfo {
+                    rect: b.rect,
+                    opacity: b.opacity,
+                };
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("missing layout box for #{id}");
+    }
+
+    #[test]
+    fn begin_view_transition_lifecycle_status_progress_and_polling() {
+        let sheet = Stylesheet::parse(
+            ":root { view-transition-name: none; } #box { width: 40px; height: 40px; background: #ff0000; view-transition-name: box; }",
+        )
+        .expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='box'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 160.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        let id = doc.begin_view_transition(100, old).expect("begin");
+        assert_eq!(id, 1);
+        assert_eq!(doc.view_transition_id(), Some(1));
+        assert_eq!(doc.view_transition_phase_name(), "updating-dom");
+        assert!(doc.is_view_transition_in_flight());
+        assert_eq!(doc.view_transition_progress(100), 0.0);
+
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 120, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 120, Some(200))
+            .expect("activate");
+        let status = doc.view_transition_status(220).expect("status");
+        assert_eq!(status.id, 1);
+        assert_eq!(status.phase_name(), "animating");
+        assert_eq!(status.elapsed_ms, 100);
+        assert_eq!(status.duration_ms, 200);
+        assert!((status.progress - 0.5).abs() < 0.01);
+        assert_eq!(status.group_names, vec!["box".to_string()]);
+        assert_eq!(doc.poll_view_transition_phase_name(220), "animating");
+        assert_eq!(doc.poll_view_transition_phase_name(320), "finished");
+        assert!(!doc.is_view_transition_in_flight());
+        assert_eq!(doc.view_transition_progress(400), 1.0);
+        assert!(doc.view_transition_group_names().is_empty());
+    }
+
+    #[test]
+    fn begin_view_transition_supersedes_in_flight_transition() {
+        let sheet = Stylesheet::parse(
+            ":root { view-transition-name: none; } #a { width: 30px; height: 30px; view-transition-name: a; }",
+        )
+        .expect("sheet");
+        let mut doc = Document::parse("<html><body><div id='a'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 120.0,
+            height: 80.0,
+        };
+        let old1 = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old1");
+        let id1 = doc.begin_view_transition(0, old1).expect("first");
+        let new1 = LayoutDocument::layout_at(&doc, &sheet, vp, 10, false)
+            .capture_view_transition_snapshots()
+            .expect("new1");
+        doc.activate_view_transition_new_state(new1, 10, Some(300))
+            .expect("act1");
+
+        let old2 = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false)
+            .capture_view_transition_snapshots()
+            .expect("old2");
+        let id2 = doc.begin_view_transition(50, old2).expect("second");
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(doc.view_transition_id(), Some(2));
+        assert_eq!(doc.view_transition_phase_name(), "updating-dom");
+    }
+
+    #[test]
+    fn view_transition_types_and_active_pseudo_classes() {
+        let css = r#"
+            :root { view-transition-name: none; }
+            #marker { width: 20px; height: 20px; }
+            :root:active-view-transition #marker { width: 60px; }
+            :root:active-view-transition-type(slide, forward) #marker { height: 70px; }
+            :root:active-view-transition-type(back) #marker { height: 99px; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='marker'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 150.0,
+        };
+        let idle = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(find_box_id(&doc, &idle, "marker").rect.width, 20.0);
+        assert_eq!(find_box_id(&doc, &idle, "marker").rect.height, 20.0);
+
+        doc.begin_view_transition_with_types(0, vec!["forward".to_string()], Vec::new())
+            .expect("begin typed");
+        assert_eq!(doc.view_transition_types(), &["forward".to_string()]);
+        assert!(doc.has_view_transition_type("forward"));
+        assert!(!doc.has_view_transition_type("back"));
+        let active = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(find_box_id(&doc, &active, "marker").rect.width, 60.0);
+        assert_eq!(find_box_id(&doc, &active, "marker").rect.height, 70.0);
+
+        doc.skip_view_transition();
+        let after = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(find_box_id(&doc, &after, "marker").rect.width, 20.0);
+        assert_eq!(find_box_id(&doc, &after, "marker").rect.height, 20.0);
+    }
+
+    #[test]
+    fn view_transition_group_border_radius_morph_interpolation() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #card {
+                position: absolute; left: 10px; top: 10px; width: 60px; height: 60px;
+                background: #ff0000; border-radius: 0px; view-transition-name: card;
+            }
+            ::view-transition-group(card) { animation-duration: 200ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='card'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 140.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+
+        let card = doc.find_element_by_id("card").expect("card");
+        doc.set_style_property(card, "border-radius", "30px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let group = find_box_tag(&mid, "::view-transition-group(card)").expect("group");
+        assert!((group.rect.width - 60.0).abs() < 0.5);
+        let canvas = mid.paint();
+        // corner pixel at (11, 11) is clipped outside the morphed 15px radius while center is filled
+        let corner = pixel_at(&canvas, 11, 11);
+        let center = pixel_at(&canvas, 40, 40);
+        assert_eq!(
+            &corner[..3],
+            &[255, 255, 255],
+            "corner clipped by morphed radius"
+        );
+        assert!(center[0] > 200 && center[1] < 20, "center painted red");
+    }
+
+    #[test]
+    fn view_transition_animation_name_none_suppresses_ua_morph_and_fade() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #hero {
+                position: absolute; left: 10px; top: 10px; width: 40px; height: 40px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            ::view-transition-group(hero) { animation-name: none; animation-duration: 200ms; }
+            ::view-transition-old(hero) { animation-name: none; opacity: 0.75; }
+            ::view-transition-new(hero) { animation-name: none; opacity: 0.25; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "120px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false);
+        let group = find_box_tag(&mid, "::view-transition-group(hero)").expect("group");
+        let old_b = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        let new_b = find_box_tag(&mid, "::view-transition-new(hero)").expect("new");
+        assert!(
+            (group.rect.x - 120.0).abs() < 0.5,
+            "animation-name: none snaps group to new rect"
+        );
+        assert!((old_b.opacity - 0.75).abs() < 0.01);
+        assert!((new_b.opacity - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn view_transition_delay_and_custom_duration_inheritance_and_max_duration() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #a { position: absolute; left: 0px; top: 0px; width: 30px; height: 30px; view-transition-name: a; }
+            #b { position: absolute; left: 0px; top: 40px; width: 30px; height: 30px; view-transition-name: b; }
+            ::view-transition-group(a) { animation-delay: 100ms; animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-group(b) { animation-duration: 450ms; animation-timing-function: linear; }
+            ::view-transition-image-pair(a) { animation-delay: inherit; animation-duration: inherit; animation-timing-function: inherit; }
+            ::view-transition-old(a), ::view-transition-new(a) { animation-delay: inherit; animation-duration: inherit; animation-timing-function: inherit; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='a'></div><div id='b'></div></body></html>")
+                .expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 120.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let a = doc.find_element_by_id("a").expect("a");
+        doc.set_style_property(a, "left", "100px".to_string());
+        let new_lay = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        let new = new_lay.capture_view_transition_snapshots().expect("new");
+        doc.activate_view_transition_new_state(new, 0, None)
+            .expect("activate");
+        let max_dur = sheet.view_transition_max_duration(&doc, 0);
+        assert_eq!(max_dur, 450);
+        doc.set_view_transition_duration(max_dur);
+
+        // during 100ms delay, group a remains at x=0 and old opacity stays 1
+        let at_50 = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false);
+        assert!(
+            (find_box_tag(&at_50, "::view-transition-group(a)")
+                .expect("g")
+                .rect
+                .x)
+                .abs()
+                < 0.5
+        );
+        assert!(
+            (find_box_tag(&at_50, "::view-transition-old(a)")
+                .expect("o")
+                .opacity
+                - 1.0)
+                .abs()
+                < 0.01
+        );
+
+        // at 200ms (halfway through 100..300), group a is at x=50 and old opacity is 0.5
+        let at_200 = LayoutDocument::layout_at(&doc, &sheet, vp, 200, false);
+        assert!(
+            (find_box_tag(&at_200, "::view-transition-group(a)")
+                .expect("g")
+                .rect
+                .x
+                - 50.0)
+                .abs()
+                < 1.0
+        );
+        assert!(
+            (find_box_tag(&at_200, "::view-transition-old(a)")
+                .expect("o")
+                .opacity
+                - 0.5)
+                .abs()
+                < 0.02
+        );
+        assert_eq!(doc.poll_view_transition_phase_name(400), "animating");
+        assert_eq!(doc.poll_view_transition_phase_name(450), "finished");
+    }
+
+    #[test]
+    fn view_transition_custom_keyframes_on_old_new_and_group() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #hero {
+                position: absolute; left: 20px; top: 20px; width: 40px; height: 40px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            @keyframes fade-half { from { opacity: 1; } to { opacity: 0.2; } }
+            @keyframes slide-right { from { transform: translateX(0px); } to { transform: translateX(60px); } }
+            ::view-transition-old(hero) { animation: fade-half 200ms linear both; }
+            ::view-transition-new(hero) { animation: slide-right 200ms linear both; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 180.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "background", "#0000ff".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let old_b = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        assert!(
+            (old_b.opacity - 0.6).abs() < 0.02,
+            "custom keyframe opacity expected ~0.6, got {}",
+            old_b.opacity
+        );
+        let canvas = mid.paint();
+        // new blue box shifted +30px to x=50..90 so x=75 has blue component
+        let shifted = pixel_at(&canvas, 75, 40);
+        assert!(
+            shifted[2] > 200 && shifted[0] < 30,
+            "expected shifted blue at x=75, got {shifted:?}"
+        );
+    }
+
+    #[test]
+    fn view_transition_object_fit_contain_letterboxes_snapshot() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #hero {
+                position: absolute; left: 0px; top: 0px; width: 40px; height: 20px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-old(hero) { object-fit: contain; animation-name: none; opacity: 1; }
+            ::view-transition-new(hero) { display: none; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 120.0,
+            height: 120.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "width", "80px".to_string());
+        doc.set_style_property(hero, "height", "80px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        // at t=200ms group is 80x80; 2:1 snapshot contained inside 80x80 occupies y=20..60
+        let end = LayoutDocument::layout_at(&doc, &sheet, vp, 200, false);
+        let canvas = end.paint();
+        let top_bar = pixel_at(&canvas, 40, 5);
+        let middle = pixel_at(&canvas, 40, 40);
+        let bottom_bar = pixel_at(&canvas, 40, 75);
+        assert_eq!(
+            &top_bar[..3],
+            &[255, 255, 255],
+            "top letterbox must stay white"
+        );
+        assert!(
+            middle[0] > 230 && middle[1] < 20,
+            "middle must be red snapshot"
+        );
+        assert_eq!(
+            &bottom_bar[..3],
+            &[255, 255, 255],
+            "bottom letterbox must stay white"
+        );
+    }
+
+    #[test]
+    fn view_transition_explicit_leaf_dimensions_and_pair_isolation() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #hero {
+                position: absolute; left: 10px; top: 10px; width: 80px; height: 60px;
+                background: #00aa00; view-transition-name: hero;
+            }
+            ::view-transition-old(hero) { width: 50%; height: 30px; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 160.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let old_b = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        let new_b = find_box_tag(&mid, "::view-transition-new(hero)").expect("new");
+        assert!((old_b.rect.width - 40.0).abs() < 0.5);
+        assert!((old_b.rect.height - 30.0).abs() < 0.5);
+        assert!((new_b.rect.width - 80.0).abs() < 0.5);
+        assert!((new_b.rect.height - 60.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn view_transition_reduced_motion_snaps_immediately() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #hero { position: absolute; left: 0px; top: 0px; width: 40px; height: 40px; view-transition-name: hero; }
+            ::view-transition-group(hero) { animation-duration: 500ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 80.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, true)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "100px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, true)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(500))
+            .expect("activate");
+
+        let snap = LayoutDocument::layout_at(&doc, &sheet, vp, 10, true);
+        let group = find_box_tag(&snap, "::view-transition-group(hero)").expect("group");
+        let old_b = find_box_tag(&snap, "::view-transition-old(hero)").expect("old");
+        let new_b = find_box_tag(&snap, "::view-transition-new(hero)").expect("new");
+        assert!((group.rect.x - 100.0).abs() < 0.5);
+        assert!(old_b.opacity <= 0.01);
+        assert!((new_b.opacity - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn view_transition_duplicate_name_in_begin_and_activate_skips_cleanly() {
+        let css = ":root { view-transition-name: none; } #a { width: 20px; height: 20px; view-transition-name: dup; }";
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc = Document::parse("<html><body><div id='a'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let one = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("one");
+        let mut dup_list = one.clone();
+        dup_list.extend(one.clone());
+        assert_eq!(
+            doc.begin_view_transition(0, dup_list.clone()).unwrap_err(),
+            "duplicate view-transition-name"
+        );
+        assert_eq!(doc.view_transition_phase_name(), "skipped");
+
+        doc.begin_view_transition(10, one).expect("begin ok");
+        assert_eq!(
+            doc.activate_view_transition_new_state(dup_list, 10, None)
+                .unwrap_err(),
+            "duplicate view-transition-name"
+        );
+        assert_eq!(doc.view_transition_phase_name(), "skipped");
+    }
+
+    #[test]
+    fn view_transition_multiple_named_groups_preserve_order_and_independent_timings() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #g1 { position: absolute; left: 0px; top: 0px; width: 20px; height: 20px; view-transition-name: first; }
+            #g2 { position: absolute; left: 0px; top: 30px; width: 20px; height: 20px; view-transition-name: second; }
+            #g3 { position: absolute; left: 0px; top: 60px; width: 20px; height: 20px; view-transition-name: third; }
+            ::view-transition-group(first) { animation-duration: 100ms; animation-timing-function: linear; }
+            ::view-transition-group(second) { animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-group(third) { animation-duration: 400ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc = Document::parse(
+            "<html><body><div id='g1'></div><div id='g2'></div><div id='g3'></div></body></html>",
+        )
+        .expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 120.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        for id in ["g1", "g2", "g3"] {
+            let n = doc.find_element_by_id(id).expect(id);
+            doc.set_style_property(n, "left", "100px".to_string());
+        }
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(400))
+            .expect("activate");
+        assert_eq!(
+            doc.view_transition_group_names(),
+            vec![
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string()
+            ]
+        );
+
+        let at_100 = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let x1 = find_box_tag(&at_100, "::view-transition-group(first)")
+            .expect("1")
+            .rect
+            .x;
+        let x2 = find_box_tag(&at_100, "::view-transition-group(second)")
+            .expect("2")
+            .rect
+            .x;
+        let x3 = find_box_tag(&at_100, "::view-transition-group(third)")
+            .expect("3")
+            .rect
+            .x;
+        assert!((x1 - 100.0).abs() < 0.5);
+        assert!((x2 - 50.0).abs() < 1.0);
+        assert!((x3 - 25.0).abs() < 1.0);
+    }
+}
+
+mod css_shapes_level_1 {
+    use super::*;
+
+    struct BoxRect {
+        rect: ceri_engine::Rect,
+    }
+
+    fn find_box_id(doc: &Document, layout: &LayoutDocument, id: &str) -> BoxRect {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return BoxRect { rect: b.rect };
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("missing layout box for #{id}");
+    }
+
+    fn layout_html(html: &str, width: f32, height: f32) -> (Document, LayoutDocument) {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, Size { width, height });
+        (doc, laid)
+    }
+
+    #[test]
+    fn shape_outside_and_shape_margin_supports_and_validation() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("shape-outside", "none"),
+                    CSS.supports("shape-outside", "margin-box"),
+                    CSS.supports("shape-outside", "border-box"),
+                    CSS.supports("shape-outside", "padding-box"),
+                    CSS.supports("shape-outside", "content-box"),
+                    CSS.supports("shape-outside", "circle(50%)"),
+                    CSS.supports("shape-outside", "circle(40px at 30% 50%) content-box"),
+                    CSS.supports("shape-outside", "ellipse(50px 30px at left top)"),
+                    CSS.supports("shape-outside", "inset(10px 20px round 8px)"),
+                    CSS.supports("shape-outside", "polygon(0 0, 100% 50%, 0 100%)"),
+                    !CSS.supports("shape-outside", "circle(-10px)"),
+                    !CSS.supports("shape-outside", "fill-box"),
+                    !CSS.supports("shape-outside", "path('M0 0 L10 10 Z')"),
+                    CSS.supports("shape-margin", "0px"),
+                    CSS.supports("shape-margin", "12px"),
+                    CSS.supports("shape-margin", "10%"),
+                    !CSS.supports("shape-margin", "-4px")
+                ];
+                document.getElementById("out").textContent = checks.every(Boolean) ? "PASS" : JSON.stringify(checks);
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn shape_outside_circle_wraps_lines_along_curved_edge() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: circle(50%); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        // equator line l2 (y=40..60) touches circle radius x=100; top l0 (y=0..20) and bottom l4 (y=80..100) have x=90
+        assert!(
+            (xs[2] - 100.0).abs() < 1.0,
+            "equator x expected ~100, got {xs:?}"
+        );
+        assert!(
+            (xs[0] - 90.0).abs() < 1.5,
+            "top arc x expected ~90, got {xs:?}"
+        );
+        assert!(
+            (xs[4] - 90.0).abs() < 1.5,
+            "bottom arc x expected ~90, got {xs:?}"
+        );
+        assert!(
+            xs[0] < xs[2] && xs[4] < xs[2],
+            "lines must curve inward at top and bottom: {xs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_circle_right_float_and_at_position() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 200px; font-size: 16px; line-height: 20px; text-align: right; }
+            #f { float: right; width: 100px; height: 100px; shape-outside: circle(50px at 100% 50%); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 200.0, 160.0);
+        let r0 = find_box_id(&doc, &laid, "l0").rect.right();
+        let r2 = find_box_id(&doc, &laid, "l2").rect.right();
+        // circle centered at (200, 50) radius 50: y=0..20 rightmost edge is 200 - 40 = 160; y=20..40 is 200 - 49 = 151
+        assert!(
+            r0 > r2,
+            "top right-aligned line should extend farther right than deeper arc: r0={r0} r2={r2}"
+        );
+        assert!((r0 - 160.0).abs() < 2.0, "expected r0 ~160, got {r0}");
+    }
+
+    #[test]
+    fn shape_outside_ellipse_wraps_lines_asymmetrically() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: ellipse(80px 30px at 0px 50px); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        // ellipse vertical span is y=20..80 so l0 (y=0..20) and l4 (y=80..100) have zero inset
+        assert!(
+            xs[0] < 0.5,
+            "line above ellipse must start at x=0, got {xs:?}"
+        );
+        assert!(
+            xs[4] < 0.5,
+            "line below ellipse must start at x=0, got {xs:?}"
+        );
+        assert!(
+            (xs[2] - 80.0).abs() < 1.0,
+            "equator line must wrap at rx=80, got {xs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_inset_with_border_radius_and_offsets() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: inset(20px 30px 20px 0px round 20px); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        assert!(
+            xs[0] < 0.5,
+            "above inset top=20px must have 0 inset, got {xs:?}"
+        );
+        assert!(
+            (xs[2] - 70.0).abs() < 1.0,
+            "middle inset right=30px must inset 70px, got {xs:?}"
+        );
+        assert!(
+            xs[4] < 0.5,
+            "below inset bottom=80px must have 0 inset, got {xs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_polygon_triangle_diagonal_line_wrapping() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: polygon(0 0, 100px 0, 0 100px); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        // hypotenuse x = 100 - y: max x on [0,20]=100, [20,40]=80, [40,60]=60, [60,80]=40, [80,100]=20
+        for (i, expected) in [100.0, 80.0, 60.0, 40.0, 20.0].into_iter().enumerate() {
+            assert!(
+                (xs[i] - expected).abs() < 1.0,
+                "line {i} expected x={expected}, got {xs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_outside_polygon_right_float_trapezoid() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 200px; font-size: 16px; line-height: 20px; text-align: right; }
+            #f { float: right; width: 100px; height: 100px; shape-outside: polygon(100% 0, 100% 100%, 0 100%, 50% 0); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 200.0, 200.0);
+        let rs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.right())
+            .collect();
+        // left edge of trapezoid runs from x=150 at y=0 to x=100 at y=100; right edges step down by 10px per band
+        assert!(
+            rs[0] > rs[1] && rs[1] > rs[2] && rs[2] > rs[3] && rs[3] > rs[4],
+            "right edges must decrease: {rs:?}"
+        );
+        assert!(
+            (rs[0] - 140.0).abs() < 1.0 && (rs[4] - 100.0).abs() < 1.0,
+            "got {rs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_reference_boxes_margin_border_padding_content() {
+        let make = |shape: &str| {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; box-sizing: content-box; }}
+                    #wrap {{ width: 300px; font-size: 16px; line-height: 20px; }}
+                    #f {{ float: left; width: 40px; height: 40px; padding: 10px; border: 10px solid #000; margin: 10px; shape-outside: {shape}; }}
+                    .tok {{ display: inline-block; width: 20px; height: 16px; }}
+                </style>
+                <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span></div>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 200.0);
+            find_box_id(&doc, &laid, "l2").rect.x
+        };
+        // margin-box right=100, border-box right=90, padding-box right=80, content-box right=70
+        let x_margin = make("margin-box");
+        let x_border = make("border-box");
+        let x_padding = make("padding-box");
+        let x_content = make("content-box");
+        assert!((x_margin - 100.0).abs() < 1.0, "margin-box={x_margin}");
+        assert!((x_border - 90.0).abs() < 1.0, "border-box={x_border}");
+        assert!((x_padding - 80.0).abs() < 1.0, "padding-box={x_padding}");
+        assert!((x_content - 70.0).abs() < 1.0, "content-box={x_content}");
+    }
+
+    #[test]
+    fn shape_margin_expands_shape_and_clamps_to_margin_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f {
+                float: left; width: 100px; height: 100px;
+                shape-outside: inset(20px 40px 20px 0px);
+                shape-margin: 15px;
+            }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        // inset right edge is 60px, expanded by shape-margin 15px -> 75px at equator l2
+        let x2 = find_box_id(&doc, &laid, "l2").rect.x;
+        assert!((x2 - 75.0).abs() < 1.0, "expected 60 + 15 = 75, got {x2}");
+
+        // giant shape-margin 80px must clamp to float's margin-box width 100px
+        let clamped_html = html.replace("shape-margin: 15px;", "shape-margin: 80px;");
+        let (doc2, laid2) = layout_html(&clamped_html, 300.0, 200.0);
+        let x2_clamped = find_box_id(&doc2, &laid2, "l2").rect.x;
+        assert!(
+            (x2_clamped - 100.0).abs() < 1.0,
+            "shape-margin must clamp to margin-box 100, got {x2_clamped}"
+        );
+    }
+
+    #[test]
+    fn shape_margin_percentage_resolves_against_containing_block_width() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 400px; font-size: 16px; line-height: 20px; }
+            #f {
+                float: left; width: 100px; height: 100px;
+                shape-outside: inset(0px 50px 0px 0px);
+                shape-margin: 10%;
+            }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 400.0, 200.0);
+        // 10% of 400px containing block = 40px -> 50 + 40 = 90px
+        let x0 = find_box_id(&doc, &laid, "l0").rect.x;
+        assert!(
+            (x0 - 90.0).abs() < 1.0,
+            "expected 50 + 10%*400 = 90, got {x0}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_empty_shape_creates_no_float_area() {
+        for shape in ["circle(0px)", "inset(50%)", "polygon(0 0, 100px 0, 50px 0)"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    #wrap {{ width: 240px; font-size: 16px; line-height: 20px; }}
+                    #f {{ float: left; width: 100px; height: 100px; shape-outside: {shape}; shape-margin: 20px; }}
+                    .tok {{ display: inline-block; width: 20px; height: 16px; }}
+                </style>
+                <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span></div>"#
+            );
+            let (doc, laid) = layout_html(&html, 240.0, 160.0);
+            let x0 = find_box_id(&doc, &laid, "l0").rect.x;
+            assert!(
+                x0 < 0.5,
+                "empty shape {shape} must produce zero float exclusion, got x={x0}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_outside_does_not_affect_float_to_float_or_clear() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; }
+            #f1 { float: left; width: 100px; height: 80px; shape-outside: inset(0px 80px 0px 0px); }
+            #f2 { float: left; width: 40px; height: 40px; }
+            #clr { clear: left; height: 20px; }
+        </style>
+        <div id="wrap"><div id="f1"></div><div id="f2"></div><div id="clr"></div></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let f2 = find_box_id(&doc, &laid, "f2").rect;
+        let clr = find_box_id(&doc, &laid, "clr").rect;
+        assert!(
+            (f2.x - 100.0).abs() < 0.5,
+            "second float must sit beside margin-box at x=100, got {}",
+            f2.x
+        );
+        assert!(
+            (clr.y - 80.0).abs() < 0.5,
+            "clear: left must sit below margin-box at y=80, got {}",
+            clr.y
+        );
+    }
+
+    #[test]
+    fn shape_outside_wide_inline_steps_down_until_shape_narrows() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 150px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: polygon(0 0, 100px 0, 0 100px); }
+            #wide { display: inline-block; width: 80px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="wide"></span></div>"#;
+        let (doc, laid) = layout_html(html, 150.0, 200.0);
+        let wide = find_box_id(&doc, &laid, "wide").rect;
+        // needs 80px in 150px container -> fits once polygon inset <= 70px (around y=40, before float bottom 100)
+        assert!(
+            wide.y >= 20.0 && wide.y < 80.0,
+            "wide inline should step down along triangle, got y={}",
+            wide.y
+        );
+    }
+}
+
+mod css_ruby_and_vertical_writing_polish {
+    use super::*;
+
+    #[derive(Debug)]
+    struct RunSnap {
+        x: f32,
+        y: f32,
+        width: f32,
+        text: String,
+        vertical: bool,
+    }
+
+    struct BoxSnap {
+        rect: ceri_engine::Rect,
+        text: Vec<RunSnap>,
+    }
+
+    fn find_box_id(doc: &Document, layout: &LayoutDocument, id: &str) -> Option<BoxSnap> {
+        let node = doc.find_element_by_id(id)?;
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return Some(BoxSnap {
+                    rect: b.rect,
+                    text: b
+                        .text
+                        .iter()
+                        .map(|r| RunSnap {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            text: r.text.clone(),
+                            vertical: r.writing_mode.is_vertical(),
+                        })
+                        .collect(),
+                });
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    fn layout_html(html: &str, width: f32, height: f32) -> (Document, LayoutDocument) {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, Size { width, height });
+        (doc, laid)
+    }
+
+    #[test]
+    fn ruby_display_position_align_supports_and_ua_defaults() {
+        assert_script_pass(
+            r#"<ruby id="r">漢<rp id="p1">(</rp><rt id="t">かん</rt><rp id="p2">)</rp></ruby>
+            <div id="out"></div>
+            <script>
+                const rcs = getComputedStyle(document.getElementById("r"));
+                const tcs = getComputedStyle(document.getElementById("t"));
+                const pcs = getComputedStyle(document.getElementById("p1"));
+                const checks = [
+                    CSS.supports("display", "ruby"),
+                    CSS.supports("display", "ruby-base"),
+                    CSS.supports("display", "ruby-text"),
+                    CSS.supports("display", "ruby-base-container"),
+                    CSS.supports("display", "ruby-text-container"),
+                    CSS.supports("ruby-position", "over"),
+                    CSS.supports("ruby-position", "under"),
+                    CSS.supports("ruby-position", "alternate"),
+                    CSS.supports("ruby-position", "alternate over"),
+                    CSS.supports("ruby-position", "alternate under"),
+                    CSS.supports("ruby-position", "inter-character"),
+                    !CSS.supports("ruby-position", "sideways"),
+                    CSS.supports("ruby-align", "start"),
+                    CSS.supports("ruby-align", "center"),
+                    CSS.supports("ruby-align", "space-between"),
+                    CSS.supports("ruby-align", "space-around"),
+                    !CSS.supports("ruby-align", "justify"),
+                    rcs.display === "ruby",
+                    pcs.display === "none",
+                    parseFloat(tcs.fontSize) < parseFloat(rcs.fontSize)
+                ];
+                document.getElementById("out").textContent = checks.every(Boolean) ? "PASS" : JSON.stringify(checks);
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn ruby_basic_over_places_rt_above_base_and_hides_rp() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; background: #ffffff; color: #000000; }
+            rt { font-size: 10px; line-height: 12px; color: #cc0000; }
+        </style>
+        <p><ruby id="r"><rb id="b">Base</rb><rp id="rp1">(</rp><rt id="t">top</rt><rp id="rp2">)</rp></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 200.0, 100.0);
+        let b = find_box_id(&doc, &laid, "b").expect("rb");
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        assert!(
+            find_box_id(&doc, &laid, "rp1").is_none(),
+            "rp must be hidden"
+        );
+        assert!(
+            find_box_id(&doc, &laid, "rp2").is_none(),
+            "rp must be hidden"
+        );
+        assert!(
+            t.rect.bottom() <= b.rect.y + 0.5,
+            "over rt must sit above base: rt={:?} base={:?}",
+            t.rect,
+            b.rect
+        );
+        let canvas = laid.paint();
+        let has_red = (0..canvas.height()).any(|y| {
+            (0..canvas.width()).any(|x| {
+                let p = pixel_at(&canvas, x, y);
+                p[0] > 150 && p[1] < 60 && p[2] < 60
+            })
+        });
+        assert!(
+            has_red,
+            "ruby annotation text should paint visible red pixels"
+        );
+    }
+
+    #[test]
+    fn ruby_position_under_places_rt_below_base() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            ruby { ruby-position: under; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b">Base</rb><rt id="t">below</rt></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 200.0, 100.0);
+        let b = find_box_id(&doc, &laid, "b").expect("rb");
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        assert!(
+            t.rect.y >= b.rect.bottom() - 0.5,
+            "under rt must sit below base: rt={:?} base={:?}",
+            t.rect,
+            b.rect
+        );
+    }
+
+    #[test]
+    fn ruby_position_alternate_places_multi_tier_over_and_under() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            #r1 { ruby-position: alternate over; }
+            #r2 { ruby-position: alternate under; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p>
+            <ruby id="r1"><rb id="b1">Base</rb><rt id="o1">one</rt><rtc><rt id="u1">two</rt></rtc></ruby>
+            <ruby id="r2"><rb id="b2">Base</rb><rt id="u2">one</rt><rtc><rt id="o2">two</rt></rtc></ruby>
+        </p>"#;
+        let (doc, laid) = layout_html(html, 300.0, 120.0);
+        let b1 = find_box_id(&doc, &laid, "b1").expect("b1");
+        let o1 = find_box_id(&doc, &laid, "o1").expect("o1");
+        let u1 = find_box_id(&doc, &laid, "u1").expect("u1");
+        assert!(o1.rect.bottom() <= b1.rect.y + 0.5 && u1.rect.y >= b1.rect.bottom() - 0.5);
+
+        let b2 = find_box_id(&doc, &laid, "b2").expect("b2");
+        let u2 = find_box_id(&doc, &laid, "u2").expect("u2");
+        let o2 = find_box_id(&doc, &laid, "o2").expect("o2");
+        assert!(u2.rect.y >= b2.rect.bottom() - 0.5 && o2.rect.bottom() <= b2.rect.y + 0.5);
+    }
+
+    #[test]
+    fn ruby_position_inter_character_places_rt_right_of_base() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            ruby { ruby-position: inter-character; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b">Base</rb><rt id="t">ab</rt></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 200.0, 100.0);
+        let b = find_box_id(&doc, &laid, "b").expect("rb");
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        assert!(
+            t.rect.x >= b.rect.right() - 0.5,
+            "inter-character rt must sit right of base: rt={:?} base={:?}",
+            t.rect,
+            b.rect
+        );
+        assert!(t.text.iter().all(|run| run.vertical));
+    }
+
+    #[test]
+    fn ruby_align_start_center_space_between_space_around() {
+        let run_xs = |align: &str| {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    body {{ font-size: 20px; line-height: 24px; }}
+                    ruby {{ ruby-align: {align}; }}
+                    rt {{ font-size: 10px; line-height: 12px; }}
+                </style>
+                <p><ruby id="r"><rb id="b">WWWWWWWW</rb><rt id="t">ab</rt></ruby></p>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 100.0);
+            let t = find_box_id(&doc, &laid, "t").expect("rt");
+            let first_x = t.text.first().expect("first run").x - t.rect.x;
+            let last_r = t
+                .text
+                .last()
+                .map(|r| r.x + r.width - t.rect.x)
+                .unwrap_or(0.0);
+            (first_x, last_r, t.rect.width, t.text.len())
+        };
+        let (sx, _, sw, _) = run_xs("start");
+        let (cx, cr, cw, _) = run_xs("center");
+        let (bx, br, bw, bn) = run_xs("space-between");
+        let (ax, ar, aw, an) = run_xs("space-around");
+        assert!(sx < 0.5, "start must align flush left: {sx}");
+        assert!(
+            (cx - (cw - (cr - cx)) * 0.5).abs() < 1.5 && cx > 5.0,
+            "center must center: cx={cx} cw={cw}"
+        );
+        assert!(
+            bn == 2 && bx < 0.5 && (br - bw).abs() < 2.0,
+            "space-between pins edges: bx={bx} br={br} bw={bw}"
+        );
+        assert!(
+            an == 2 && ax > 2.0 && ax < cx && (aw - ar - ax).abs() < 2.0,
+            "space-around has symmetric half-gaps: ax={ax} ar={ar} aw={aw}"
+        );
+        assert!(sw > 40.0);
+    }
+
+    #[test]
+    fn ruby_align_start_respects_rtl_direction() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; direction: rtl; }
+            ruby { ruby-align: start; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b">WWWWWWWW</rb><rt id="t">a</rt></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 300.0, 100.0);
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        let run = t.text.first().expect("run");
+        assert!(
+            ((run.x + run.width) - t.rect.right()).abs() < 1.5,
+            "rtl ruby-align: start must align flush right"
+        );
+    }
+
+    #[test]
+    fn ruby_inline_baseline_aligns_with_surrounding_text() {
+        for pos in ["over", "under"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    p {{ font-size: 20px; line-height: 24px; }}
+                    ruby {{ ruby-position: {pos}; }}
+                    rt {{ font-size: 10px; line-height: 12px; }}
+                </style>
+                <p id="p">Before <ruby id="r"><rb id="b">Base</rb><rt id="t">note</rt></ruby> After</p>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 120.0);
+            let p = find_box_id(&doc, &laid, "p").expect("p");
+            let b = find_box_id(&doc, &laid, "b").expect("rb");
+            let before_y = p
+                .text
+                .iter()
+                .find(|r| r.text.contains("Before"))
+                .expect("Before")
+                .y;
+            let base_y = b.text.first().expect("base run").y;
+            assert!(
+                (before_y - base_y).abs() < 3.0,
+                "ruby-position: {pos} base y ({base_y}) must align with surrounding text y ({before_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_tabular_rb_rt_pairing_and_html_implicit_closing() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b1">AA<rb id="b2">BB<rt id="t1">11<rt id="t2">22</ruby></p>"#;
+        let (doc, laid) = layout_html(html, 300.0, 100.0);
+        let b1 = find_box_id(&doc, &laid, "b1").expect("b1");
+        let b2 = find_box_id(&doc, &laid, "b2").expect("b2");
+        let t1 = find_box_id(&doc, &laid, "t1").expect("t1");
+        let t2 = find_box_id(&doc, &laid, "t2").expect("t2");
+        assert!((t1.rect.x - b1.rect.x).abs() < 0.5 && (t2.rect.x - b2.rect.x).abs() < 0.5);
+        assert!(
+            b2.rect.x >= b1.rect.right() - 0.5,
+            "second ruby pair must sit to the right of first"
+        );
+    }
+
+    #[test]
+    fn ruby_in_vertical_rl_and_vertical_lr_over_right_under_left() {
+        for wm in ["vertical-rl", "vertical-lr"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    #box {{ writing-mode: {wm}; height: 200px; font-size: 20px; line-height: 24px; }}
+                    #ro {{ ruby-position: over; ruby-align: start; }}
+                    #ru {{ ruby-position: under; ruby-align: start; }}
+                    rt {{ font-size: 10px; line-height: 12px; }}
+                </style>
+                <div id="box">
+                    <ruby id="ro"><rb id="bo">AAA</rb><rt id="to">x</rt></ruby>
+                    <ruby id="ru"><rb id="bu">BBB</rb><rt id="tu">y</rt></ruby>
+                </div>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 220.0);
+            let bo = find_box_id(&doc, &laid, "bo").expect("bo");
+            let to = find_box_id(&doc, &laid, "to").expect("to");
+            let bu = find_box_id(&doc, &laid, "bu").expect("bu");
+            let tu = find_box_id(&doc, &laid, "tu").expect("tu");
+            assert!(
+                to.rect.x >= bo.rect.right() - 0.5,
+                "{wm} over must sit right of base: to={:?} bo={:?}",
+                to.rect,
+                bo.rect
+            );
+            assert!(
+                tu.rect.right() <= bu.rect.x + 0.5,
+                "{wm} under must sit left of base: tu={:?} bu={:?}",
+                tu.rect,
+                bu.rect
+            );
+            assert!(
+                (to.text[0].y - to.rect.y).abs() < 1.0,
+                "{wm} ruby-align: start pins rt to top"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_writing_auto_height_text_align_stays_inside_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #v {
+                writing-mode: vertical-rl;
+                text-align: center;
+                font-size: 16px;
+                line-height: 20px;
+                white-space: pre-line;
+            }
+        </style>
+        <div id="v">LongerLine
+Hi</div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 500.0);
+        let v = find_box_id(&doc, &laid, "v").expect("v");
+        assert!(
+            v.rect.height < 250.0,
+            "auto-height vertical box should shrink to longest line, got {}",
+            v.rect.height
+        );
+        for run in &v.text {
+            assert!(
+                run.y >= v.rect.y - 0.5 && run.y + run.width <= v.rect.bottom() + 1.0,
+                "centered vertical run must remain inside auto-height box: run={:?} box={:?}",
+                run,
+                v.rect
+            );
+        }
+        let hi = v.text.iter().find(|r| r.text == "Hi").expect("Hi");
+        let long = v
+            .text
+            .iter()
+            .find(|r| r.text == "LongerLine")
+            .expect("LongerLine");
+        assert!(
+            hi.y > long.y + 5.0,
+            "shorter line should be centered inside longest line height"
+        );
+    }
+
+    #[test]
+    fn vertical_writing_vertical_align_top_middle_bottom_cross_axis() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #rl { writing-mode: vertical-rl; height: 200px; line-height: 40px; }
+            #lr { writing-mode: vertical-lr; height: 200px; line-height: 40px; }
+            .s { display: inline-block; width: 10px; height: 20px; }
+            .top { vertical-align: top; }
+            .mid { vertical-align: middle; }
+            .bot { vertical-align: bottom; }
+        </style>
+        <div id="rl"><span id="rl-top" class="s top"></span><span id="rl-mid" class="s mid"></span><span id="rl-bot" class="s bot"></span></div>
+        <div id="lr"><span id="lr-top" class="s top"></span><span id="lr-mid" class="s mid"></span><span id="lr-bot" class="s bot"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 500.0);
+        let rl_t = find_box_id(&doc, &laid, "rl-top").expect("rl-top").rect.x;
+        let rl_m = find_box_id(&doc, &laid, "rl-mid").expect("rl-mid").rect.x;
+        let rl_b = find_box_id(&doc, &laid, "rl-bot").expect("rl-bot").rect.x;
+        assert!(
+            rl_t > rl_m && rl_m > rl_b,
+            "vertical-rl top (line-over) > middle > bottom (line-under): {rl_t} {rl_m} {rl_b}"
+        );
+
+        let lr_t = find_box_id(&doc, &laid, "lr-top").expect("lr-top").rect.x;
+        let lr_m = find_box_id(&doc, &laid, "lr-mid").expect("lr-mid").rect.x;
+        let lr_b = find_box_id(&doc, &laid, "lr-bot").expect("lr-bot").rect.x;
+        assert!(
+            lr_t > lr_m && lr_m > lr_b,
+            "vertical-lr top (line-over) > middle > bottom (line-under): {lr_t} {lr_m} {lr_b}"
+        );
+    }
+
+    #[test]
+    fn vertical_writing_inline_padding_and_upright_decorations_paint() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #v { writing-mode: vertical-rl; text-orientation: upright; height: 200px; font-size: 16px; line-height: 24px; }
+            #pad { padding-top: 20px; }
+            #dec { text-decoration: underline overline line-through; text-decoration-color: #0000ff; }
+        </style>
+        <div id="v"><span id="pad">A</span><span id="dec">BB</span></div>"#;
+        let (doc, laid) = layout_html(html, 120.0, 220.0);
+        let v = find_box_id(&doc, &laid, "v").expect("v");
+        let a = v.text.iter().find(|r| r.text == "A").expect("A");
+        assert!(
+            a.y >= 19.5,
+            "padding-top on inline in vertical mode must shift inline start: y={}",
+            a.y
+        );
+
+        let canvas = laid.paint();
+        let dec = v.text.iter().find(|r| r.text == "BB").expect("BB");
+        let sample_y = (dec.y + 8.0) as u32;
+        let blue_xs: Vec<u32> = (0..canvas.width())
+            .filter(|&x| {
+                let p = pixel_at(&canvas, x, sample_y);
+                p[2] > 200 && p[0] < 30 && p[1] < 30
+            })
+            .collect();
+        assert!(
+            blue_xs.len() >= 3 && blue_xs.last().unwrap() - blue_xs.first().unwrap() >= 10,
+            "underline, line-through, and overline should paint at distinct vertical x coordinates: {blue_xs:?}"
+        );
+    }
+}
+
+mod css_masking_level_1 {
+    use super::*;
+
+    fn paint_html(html: &str, width: f32, height: f32) -> ceri_engine::Canvas {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        layout(&doc, &sheet, Size { width, height }).paint()
+    }
+
+    #[test]
+    fn mask_image_linear_and_radial_gradient_alpha_masking() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #lin { width: 80px; height: 40px; background: #ff0000; mask-image: linear-gradient(to right, #000 50%, transparent 50%); }
+            #rad { width: 80px; height: 80px; background: #0000ff; mask-image: radial-gradient(circle at 40px 40px, #000 20px, transparent 21px); }
+        </style>
+        <div id="lin"></div><div id="rad"></div>"#;
+        let canvas = paint_html(html, 100.0, 140.0);
+        assert_eq!(&pixel_at(&canvas, 15, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 80)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 5, 45)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_mode_luminance_vs_alpha_and_match_source() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            div { width: 80px; height: 24px; background: #ff0000; }
+            #lum { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: luminance; }
+            #alp { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: alpha; }
+            #ms { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: match-source; }
+        </style>
+        <div id="lum"></div><div id="alp"></div><div id="ms"></div>"#;
+        let canvas = paint_html(html, 100.0, 90.0);
+        // luminance keeps white half and hides black half
+        assert_eq!(&pixel_at(&canvas, 15, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 12)[..3], &[255, 255, 255]);
+        // alpha and match-source on css gradient keep both opaque halves
+        assert_eq!(&pixel_at(&canvas, 65, 36)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 60)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_composite_add_subtract_intersect_and_exclude() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            div {
+                width: 80px; height: 20px; background: #00aa00;
+                mask-image:
+                    linear-gradient(to right, #000 60px, transparent 60px),
+                    linear-gradient(to right, transparent 20px, #000 20px);
+            }
+            #add { mask-composite: add; }
+            #sub { mask-composite: subtract; }
+            #int { mask-composite: intersect; }
+            #exc { mask-composite: exclude; }
+        </style>
+        <div id="add"></div><div id="sub"></div><div id="int"></div><div id="exc"></div>"#;
+        let canvas = paint_html(html, 100.0, 100.0);
+        let green = [0, 170, 0];
+        let white = [255, 255, 255];
+        // add: union covers [0,80]
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 40, 10)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 70, 10)[..3], &green);
+        // subtract (source-out): top [0,60] minus bottom [20,80] = [0,20]
+        assert_eq!(&pixel_at(&canvas, 10, 30)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 40, 30)[..3], &white);
+        assert_eq!(&pixel_at(&canvas, 70, 30)[..3], &white);
+        // intersect (source-in): overlap [20,60]
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &white);
+        assert_eq!(&pixel_at(&canvas, 40, 50)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 70, 50)[..3], &white);
+        // exclude (xor): [0,20] U [60,80]
+        assert_eq!(&pixel_at(&canvas, 10, 70)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 40, 70)[..3], &white);
+        assert_eq!(&pixel_at(&canvas, 70, 70)[..3], &green);
+    }
+
+    #[test]
+    fn mask_composite_multi_layer_with_none_slot_and_bottom_layer() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            div { width: 60px; height: 20px; background: #ff0000; }
+            #all-none { mask-image: none, none; }
+            #int-none { mask-image: linear-gradient(#000, #000), none; mask-composite: intersect; }
+            #add-none { mask-image: linear-gradient(#000, #000), none; mask-composite: add; }
+        </style>
+        <div id="all-none"></div><div id="int-none"></div><div id="add-none"></div>"#;
+        let canvas = paint_html(html, 80.0, 80.0);
+        // all-none disables masking so box paints normally
+        assert_eq!(&pixel_at(&canvas, 30, 10)[..3], &[255, 0, 0]);
+        // intersect with transparent none layer yields empty mask
+        assert_eq!(&pixel_at(&canvas, 30, 30)[..3], &[255, 255, 255]);
+        // add with transparent none layer keeps opaque top layer
+        assert_eq!(&pixel_at(&canvas, 30, 50)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_clip_border_padding_and_content_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            .b {
+                width: 80px; height: 40px;
+                border: 8px solid #0000ff;
+                padding: 8px;
+                background: #ff0000;
+                mask-image: linear-gradient(#000, #000);
+            }
+            #border { mask-clip: border-box; }
+            #pad { mask-clip: padding-box; }
+            #content { mask-clip: content-box; }
+        </style>
+        <div id="border" class="b"></div>
+        <div id="pad" class="b"></div>
+        <div id="content" class="b"></div>"#;
+        let canvas = paint_html(html, 100.0, 140.0);
+        // border-box shows border (x=4), padding (x=12), and content (x=40)
+        assert_eq!(&pixel_at(&canvas, 4, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 12, 20)[..3], &[255, 0, 0]);
+        // padding-box clips border (x=4 white) but keeps padding (x=12 red)
+        assert_eq!(&pixel_at(&canvas, 4, 60)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 12, 60)[..3], &[255, 0, 0]);
+        // content-box clips border (x=4) and padding (x=12) while keeping content (x=40)
+        assert_eq!(&pixel_at(&canvas, 4, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 12, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 100)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_clip_no_clip_preserves_overflowing_child_outside_border_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .wrap {
+                position: relative;
+                width: 40px; height: 40px;
+                background: #ff0000;
+                mask-image: linear-gradient(#000, #000);
+                mask-repeat: repeat;
+            }
+            #clipped { mask-clip: border-box; }
+            #unclipped { margin-top: 10px; mask-clip: no-clip; }
+            .child { position: absolute; left: 50px; top: 5px; width: 30px; height: 30px; background: #00aa00; }
+        </style>
+        <div id="clipped" class="wrap"><div class="child"></div></div>
+        <div id="unclipped" class="wrap"><div class="child"></div></div>"#;
+        let canvas = paint_html(html, 120.0, 120.0);
+        // border-box clips the overflowing child at x=65
+        assert_eq!(&pixel_at(&canvas, 65, 20)[..3], &[255, 255, 255]);
+        // no-clip lets the repeating mask cover the overflowing child at x=65, y=70
+        assert_eq!(&pixel_at(&canvas, 65, 70)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn mask_origin_content_padding_border_box_placement() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            .b {
+                width: 100px; height: 40px;
+                border: 10px solid #0000ff;
+                padding: 5px 15px;
+                background: #ff0000;
+                mask-image: linear-gradient(#000, #000);
+                mask-size: 20px 40px;
+                mask-repeat: no-repeat;
+                mask-position: 0px 0px;
+                mask-clip: border-box;
+            }
+            #o-border { mask-origin: border-box; }
+            #o-pad { mask-origin: padding-box; }
+            #o-content { mask-origin: content-box; }
+        </style>
+        <div id="o-border" class="b"></div>
+        <div id="o-pad" class="b"></div>
+        <div id="o-content" class="b"></div>"#;
+        let canvas = paint_html(html, 120.0, 140.0);
+        // border-box origin covers x=[0..20]: visible at x=5 (border), hidden at x=30
+        assert_eq!(&pixel_at(&canvas, 5, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 30, 20)[..3], &[255, 255, 255]);
+        // padding-box origin covers x=[10..30]: hidden at x=5, visible at x=20
+        assert_eq!(&pixel_at(&canvas, 5, 60)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[255, 0, 0]);
+        // content-box origin covers x=[25..45]: hidden at x=18, visible at x=35
+        assert_eq!(&pixel_at(&canvas, 18, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 35, 100)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_position_size_and_repeat_longhands_and_tiling() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #tile {
+                width: 80px; height: 40px; background: #0000ff;
+                mask-image: linear-gradient(to right, #000 50%, transparent 50%);
+                mask-size: 20px 20px;
+                mask-repeat: repeat-x;
+                mask-position: 0px 10px;
+            }
+        </style>
+        <div id="tile"></div>"#;
+        let canvas = paint_html(html, 100.0, 60.0);
+        // top band y=4 is outside repeat-x strip y=[10..30]
+        assert_eq!(&pixel_at(&canvas, 5, 4)[..3], &[255, 255, 255]);
+        // inside y=20, stripes repeat every 20px: [0..10], [20..30], [40..50] visible
+        assert_eq!(&pixel_at(&canvas, 5, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 15, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 25, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 35, 20)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_shorthand_full_syntax_and_two_box_origin_clip_rule() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #box {
+                width: 100px; height: 50px;
+                border: 10px solid #0000ff;
+                padding: 10px;
+                background: #ff0000;
+                mask: linear-gradient(to right, #ffffff 50%, #000000 50%) 0px 0px / 40px 50px no-repeat content-box padding-box luminance;
+            }
+        </style>
+        <div id="box"></div>"#;
+        let canvas = paint_html(html, 120.0, 70.0);
+        // origin is content-box (x=20), white half is 20px wide -> x=[20..40] visible
+        assert_eq!(&pixel_at(&canvas, 5, 25)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 15, 25)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 30, 25)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 50, 25)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_shorthand_multi_layer_and_webkit_mask_aliases() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #multi {
+                width: 80px; height: 24px; background: #ff0000;
+                mask:
+                    linear-gradient(to right, #000 60px, transparent 60px) exclude,
+                    linear-gradient(to right, transparent 20px, #000 20px);
+            }
+            #wk {
+                width: 80px; height: 24px; background: #0000ff;
+                -webkit-mask-image:
+                    linear-gradient(to right, #000 60px, transparent 60px),
+                    linear-gradient(to right, transparent 20px, #000 20px);
+                -webkit-mask-composite: source-in;
+            }
+        </style>
+        <div id="multi"></div><div id="wk"></div>"#;
+        let canvas = paint_html(html, 100.0, 70.0);
+        // multi exclude keeps [0..20] and [60..80], hides [20..60]
+        assert_eq!(&pixel_at(&canvas, 10, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 40, 12)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 12)[..3], &[255, 0, 0]);
+        // webkit source-in == intersect keeps [20..60] only
+        assert_eq!(&pixel_at(&canvas, 10, 36)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 36)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 36)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_image_url_data_svg_on_html_with_alpha_and_luminance() {
+        let svg_url = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='60'%20height='30'%3E%3Crect%20x='0'%20y='0'%20width='30'%20height='30'%20fill='white'/%3E%3Crect%20x='30'%20y='0'%20width='30'%20height='30'%20fill='black'/%3E%3C/svg%3E";
+        let html = format!(
+            r#"<style>
+            * {{ margin: 0; padding: 0; }}
+            body {{ background: #ffffff; }}
+            #a {{ width: 60px; height: 30px; background: #ff0000; mask-image: url("{svg_url}"); mask-mode: luminance; }}
+            #b {{ width: 60px; height: 30px; background: #0000ff; mask-image: url("{svg_url}"); mask-mode: alpha; }}
+        </style>
+        <div id="a"></div><div id="b"></div>"#
+        );
+        let canvas = paint_html(&html, 80.0, 80.0);
+        // luminance mode shows white left half and hides black right half
+        assert_eq!(&pixel_at(&canvas, 15, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 45, 15)[..3], &[255, 255, 255]);
+        // alpha mode shows both opaque halves
+        assert_eq!(&pixel_at(&canvas, 15, 45)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 45, 45)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn mask_image_svg_mask_element_on_html_luminance_and_mask_type_alpha() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #m-lum { width: 80px; height: 30px; background: #ff0000; mask: url(#svg-lum); }
+            #m-alp { width: 80px; height: 30px; background: #00aa00; mask: url(#svg-alp); }
+        </style>
+        <svg width="0" height="0" style="position:absolute">
+            <defs>
+                <mask id="svg-lum">
+                    <rect x="0" y="0" width="40" height="30" fill="#ffffff" />
+                    <rect x="40" y="0" width="40" height="30" fill="#000000" />
+                </mask>
+                <mask id="svg-alp" style="mask-type: alpha">
+                    <rect x="0" y="0" width="40" height="30" fill="#000000" />
+                </mask>
+            </defs>
+        </svg>
+        <div id="m-lum"></div>
+        <div id="m-alp"></div>"##;
+        let canvas = paint_html(html, 100.0, 80.0);
+        // default mask-type: luminance keeps white left half and hides black right half
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 15)[..3], &[255, 255, 255]);
+        // mask-type: alpha keeps opaque black left half and hides transparent right half
+        assert_eq!(&pixel_at(&canvas, 20, 45)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 45)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_image_svg_mask_element_on_html_with_mask_mode_override() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #override-alpha { width: 80px; height: 30px; background: #0000ff; mask-image: url(#dark-mask); mask-mode: alpha; }
+            #default-lum { width: 80px; height: 30px; background: #0000ff; mask-image: url(#dark-mask); mask-mode: match-source; }
+        </style>
+        <svg width="0" height="0" style="position:absolute">
+            <defs>
+                <mask id="dark-mask">
+                    <rect x="0" y="0" width="40" height="30" fill="#000000" />
+                </mask>
+            </defs>
+        </svg>
+        <div id="override-alpha"></div>
+        <div id="default-lum"></div>"##;
+        let canvas = paint_html(html, 100.0, 80.0);
+        // mask-mode: alpha overrides default svg luminance so opaque black rect reveals left half
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 60, 15)[..3], &[255, 255, 255]);
+        // match-source uses luminance so black rect hides everything
+        assert_eq!(&pixel_at(&canvas, 20, 45)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_image_svg_mask_element_object_bounding_box_and_user_space() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #obb { width: 100px; height: 40px; background: #ff0000; mask-image: url(#obb-mask); }
+        </style>
+        <svg width="0" height="0" style="position:absolute">
+            <defs>
+                <mask id="obb-mask" maskContentUnits="objectBoundingBox">
+                    <rect x="0.25" y="0" width="0.5" height="1" fill="#ffffff" />
+                </mask>
+            </defs>
+        </svg>
+        <div id="obb"></div>"##;
+        let canvas = paint_html(html, 120.0, 60.0);
+        // objectBoundingBox [0.25..0.75] of 100px => [25..75] visible
+        assert_eq!(&pixel_at(&canvas, 10, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 50, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 90, 20)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_html_group_isolation_prevents_double_masking_overlapping_children() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #000000; }
+            #parent {
+                width: 60px; height: 60px;
+                background: #ff0000;
+                mask-image: linear-gradient(rgba(0, 0, 0, 0.5), rgba(0, 0, 0, 0.5));
+            }
+            #child { width: 60px; height: 60px; background: #0000ff; }
+        </style>
+        <div id="parent"><div id="child"></div></div>"#;
+        let canvas = paint_html(html, 80.0, 80.0);
+        let p = pixel_at(&canvas, 30, 30);
+        // opaque blue child completely covers red parent inside the isolated group, then masked 50% over black -> ~(0, 0, 128)
+        assert!(
+            p[0] <= 2 && p[1] <= 2 && (124..=132).contains(&p[2]),
+            "group isolation must mask flattened group once without red bleeding through: {p:?}"
+        );
+    }
+
+    #[test]
+    fn mask_on_svg_element_css_gradient_alpha_and_luminance() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #r1 { mask-image: linear-gradient(to right, #000 50%, transparent 50%); }
+            #r2 { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: luminance; }
+        </style>
+        <svg width="100" height="80">
+            <rect id="r1" x="10" y="5" width="80" height="30" fill="#ff0000" />
+            <rect id="r2" x="10" y="45" width="80" height="30" fill="#00aa00" />
+        </svg>"##;
+        let canvas = paint_html(html, 120.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 30, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 30, 60)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 60)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_on_svg_element_multi_layer_composite_subtract_intersect_exclude() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            rect {
+                mask-image:
+                    linear-gradient(to right, #000 60px, transparent 60px),
+                    linear-gradient(to right, transparent 20px, #000 20px);
+            }
+            #s { mask-composite: subtract; }
+            #i { mask-composite: intersect; }
+            #e { mask-composite: exclude; }
+        </style>
+        <svg width="100" height="100">
+            <rect id="s" x="0" y="0" width="80" height="25" fill="#ff0000" />
+            <rect id="i" x="0" y="30" width="80" height="25" fill="#00aa00" />
+            <rect id="e" x="0" y="60" width="80" height="25" fill="#0000ff" />
+        </svg>"##;
+        let canvas = paint_html(html, 100.0, 100.0);
+        // subtract keeps [0..20]
+        assert_eq!(&pixel_at(&canvas, 10, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 40, 12)[..3], &[255, 255, 255]);
+        // intersect keeps [20..60]
+        assert_eq!(&pixel_at(&canvas, 10, 42)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 42)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 42)[..3], &[255, 255, 255]);
+        // exclude keeps [0..20] and [60..80]
+        assert_eq!(&pixel_at(&canvas, 10, 72)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 72)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 72)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn mask_on_svg_element_origin_and_clip_fill_stroke_view_box_and_no_clip() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #fill-clip {
+                mask-image: linear-gradient(#000, #000);
+                mask-clip: fill-box;
+            }
+            #stroke-clip {
+                mask-image: linear-gradient(#000, #000);
+                mask-clip: stroke-box;
+            }
+            #view-origin {
+                mask-image: linear-gradient(to right, #000 50px, transparent 50px);
+                mask-origin: view-box;
+                mask-clip: no-clip;
+            }
+        </style>
+        <svg width="100" height="120">
+            <rect id="fill-clip" x="20" y="10" width="40" height="20" fill="#ff0000" stroke="#0000ff" stroke-width="10" />
+            <rect id="stroke-clip" x="20" y="50" width="40" height="20" fill="#ff0000" stroke="#0000ff" stroke-width="10" />
+            <rect id="view-origin" x="30" y="90" width="40" height="20" fill="#00aa00" />
+        </svg>"##;
+        let canvas = paint_html(html, 120.0, 130.0);
+        // fill-box clips the outer half of the 10px stroke at x=17 (outside [20..60])
+        assert_eq!(&pixel_at(&canvas, 17, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 20)[..3], &[255, 0, 0]);
+        // stroke-box keeps the outer stroke at x=17
+        assert_eq!(&pixel_at(&canvas, 17, 60)[..3], &[0, 0, 255]);
+        // view-box origin places 50px split at x=50 in viewport, cutting [30..70] in half
+        assert_eq!(&pixel_at(&canvas, 40, 100)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 100)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_on_svg_element_url_mask_with_mask_mode_override_and_data_url() {
+        let data_svg = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='60'%20height='30'%3E%3Crect%20x='0'%20y='0'%20width='30'%20height='30'%20fill='black'/%3E%3C/svg%3E";
+        let html = format!(
+            r##"<style>
+            * {{ margin: 0; padding: 0; }}
+            body {{ background: #ffffff; }}
+            #r-svg {{ mask: url(#m-dark); mask-mode: alpha; }}
+            #r-data {{ mask-image: url("{data_svg}"); mask-mode: alpha; mask-repeat: no-repeat; }}
+        </style>
+        <svg width="100" height="80">
+            <defs>
+                <mask id="m-dark"><rect x="0" y="0" width="40" height="30" fill="#000000" /></mask>
+            </defs>
+            <rect id="r-svg" x="0" y="0" width="80" height="30" fill="#ff0000" />
+            <rect id="r-data" x="0" y="40" width="60" height="30" fill="#0000ff" />
+        </svg>"##
+        );
+        let canvas = paint_html(&html, 100.0, 90.0);
+        // alpha override on black svg <mask> rect reveals left [0..40]
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 15)[..3], &[255, 255, 255]);
+        // data url svg mask reveals left [0..30]
+        assert_eq!(&pixel_at(&canvas, 15, 55)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 45, 55)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_at_supports_and_initial_inherit_reset_behavior() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #sup { width: 40px; height: 40px; background: #ff0000; }
+            @supports (mask-mode: luminance) and (mask-composite: exclude) and (mask-clip: no-clip) and (mask-origin: view-box) {
+                #sup { background: #00aa00; }
+            }
+            #reset {
+                width: 40px; height: 40px; background: #0000ff;
+                mask-image: linear-gradient(transparent, transparent);
+                mask-image: initial;
+            }
+        </style>
+        <div id="sup"></div><div id="reset"></div>"#;
+        let canvas = paint_html(html, 60.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[0, 170, 0]);
+        // mask-image: initial clears the transparent mask so blue box shows
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[0, 0, 255]);
+    }
+}
+
+mod css_text_decoration_l4_and_emphasis {
+    use super::*;
+
+    fn paint_html(html: &str, width: f32, height: f32) -> ceri_engine::Canvas {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        layout(&doc, &sheet, Size { width, height }).paint()
+    }
+
+    fn color_rows(
+        canvas: &ceri_engine::Canvas,
+        x_range: std::ops::Range<u32>,
+        y_range: std::ops::Range<u32>,
+        pred: impl Fn([u8; 4]) -> bool,
+    ) -> Vec<u32> {
+        let mut rows = Vec::new();
+        for y in y_range {
+            if x_range.clone().any(|x| pred(pixel_at(canvas, x, y))) {
+                rows.push(y);
+            }
+        }
+        rows
+    }
+
+    fn count_color_pixels(
+        canvas: &ceri_engine::Canvas,
+        x_range: std::ops::Range<u32>,
+        y_range: std::ops::Range<u32>,
+        pred: impl Fn([u8; 4]) -> bool,
+    ) -> usize {
+        let mut count = 0;
+        for y in y_range {
+            for x in x_range.clone() {
+                if pred(pixel_at(canvas, x, y)) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn is_red(p: [u8; 4]) -> bool {
+        p[0] > 200 && p[1] < 60 && p[2] < 60
+    }
+
+    fn is_blue(p: [u8; 4]) -> bool {
+        p[2] > 200 && p[0] < 60 && p[1] < 60
+    }
+
+    fn is_green(p: [u8; 4]) -> bool {
+        p[1] > 140 && p[0] < 60 && p[2] < 60
+    }
+
+    #[test]
+    fn text_underline_offset_auto_zero_positive_negative_and_percentage() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 50px; }
+            p { text-decoration: underline #ff0000; text-decoration-skip-ink: none; }
+            #zero { text-underline-offset: 0px; }
+            #pos { text-underline-offset: 8px; }
+            #neg { text-underline-offset: -4px; }
+            #pct { text-underline-offset: 50%; }
+        </style>
+        <p id="zero">aaaa</p>
+        <p id="pos">aaaa</p>
+        <p id="neg">aaaa</p>
+        <p id="pct">aaaa</p>"#;
+        let canvas = paint_html(html, 160.0, 220.0);
+        let z_y = *color_rows(&canvas, 0..100, 0..50, is_red)
+            .first()
+            .expect("zero");
+        let p_y = *color_rows(&canvas, 0..100, 50..100, is_red)
+            .first()
+            .expect("pos")
+            - 50;
+        let n_y = *color_rows(&canvas, 0..100, 100..150, is_red)
+            .first()
+            .expect("neg")
+            - 100;
+        let pct_y = *color_rows(&canvas, 0..100, 150..200, is_red)
+            .first()
+            .expect("pct")
+            - 150;
+        assert!(
+            p_y >= z_y + 7 && p_y <= z_y + 9,
+            "8px offset must shift down ~8px: zero={z_y} pos={p_y}"
+        );
+        assert!(
+            n_y + 3 <= z_y && n_y + 5 >= z_y,
+            "-4px offset must shift up ~4px: zero={z_y} neg={n_y}"
+        );
+        // 50% of 20px font-size == 10px
+        assert!(
+            pct_y >= z_y + 9 && pct_y <= z_y + 11,
+            "50% offset must shift down ~10px: zero={z_y} pct={pct_y}"
+        );
+    }
+
+    #[test]
+    fn text_underline_offset_inherits_and_survives_text_decoration_shorthand() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 40px; }
+            #ref { text-decoration: underline #ff0000; text-underline-offset: 0px; text-decoration-skip-ink: none; }
+            #parent { text-underline-offset: 8px; text-decoration-skip-ink: none; }
+            #child { text-decoration: underline #ff0000; }
+        </style>
+        <p id="ref">aaaa</p>
+        <div id="parent"><span id="child">aaaa</span></div>"#;
+        let canvas = paint_html(html, 160.0, 100.0);
+        let r_y = *color_rows(&canvas, 0..100, 0..40, is_red)
+            .first()
+            .expect("ref");
+        let c_y = *color_rows(&canvas, 0..100, 40..80, is_red)
+            .first()
+            .expect("child")
+            - 40;
+        assert!(
+            c_y >= r_y + 7,
+            "inherited text-underline-offset must not be reset by text-decoration shorthand: ref={r_y} child={c_y}"
+        );
+    }
+
+    #[test]
+    fn text_decoration_thickness_auto_from_font_length_percentage_and_zero() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 40px; }
+            p { text-decoration: underline #ff0000; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+            #auto { text-decoration-thickness: auto; }
+            #ff { text-decoration-thickness: from-font; }
+            #px { text-decoration-thickness: 6px; }
+            #pct { text-decoration-thickness: 25%; }
+            #zero { text-decoration-thickness: 0px; }
+        </style>
+        <p id="auto">aaaa</p>
+        <p id="ff">aaaa</p>
+        <p id="px">aaaa</p>
+        <p id="pct">aaaa</p>
+        <p id="zero">aaaa</p>"#;
+        let canvas = paint_html(html, 160.0, 220.0);
+        let h_auto = color_rows(&canvas, 0..100, 0..40, is_red).len();
+        let h_ff = color_rows(&canvas, 0..100, 40..80, is_red).len();
+        let h_px = color_rows(&canvas, 0..100, 80..120, is_red).len();
+        let h_pct = color_rows(&canvas, 0..100, 120..160, is_red).len();
+        let h_zero = color_rows(&canvas, 0..100, 160..200, is_red).len();
+        assert!(h_auto >= 1 && h_ff >= 1, "auto={h_auto} from-font={h_ff}");
+        assert!((5..=7).contains(&h_px), "6px thickness rows={h_px}");
+        // 25% of 20px == 5px
+        assert!((4..=6).contains(&h_pct), "25% thickness rows={h_pct}");
+        assert_eq!(h_zero, 0, "0px thickness must draw no underline");
+    }
+
+    #[test]
+    fn text_decoration_thickness_in_shorthand_and_all_line_styles() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 44px; }
+            #sh { text-decoration: underline solid #ff0000 5px; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+            #dbl { text-decoration: underline double #0000ff 3px; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+            #wavy { text-decoration: underline wavy #00aa00 2px; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+        </style>
+        <p id="sh">aaaa</p>
+        <p id="dbl">aaaa</p>
+        <p id="wavy">aaaa</p>"#;
+        let canvas = paint_html(html, 160.0, 150.0);
+        let sh_rows = color_rows(&canvas, 0..100, 0..44, is_red);
+        let dbl_rows = color_rows(&canvas, 0..100, 44..88, is_blue);
+        let wavy_rows = color_rows(&canvas, 0..100, 88..132, is_green);
+        assert!(sh_rows.len() >= 4, "shorthand 5px rows={sh_rows:?}");
+        // double draws two 3px bars separated by a 3px gap
+        assert!(
+            dbl_rows.last().unwrap() - dbl_rows.first().unwrap() >= 7,
+            "double 3px span={dbl_rows:?}"
+        );
+        assert!(wavy_rows.len() >= 3, "wavy 2px rows={wavy_rows:?}");
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_auto_and_all_skip_descenders_while_none_draws_through() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            p { text-decoration: underline #ff0000 2px; text-underline-offset: 2px; }
+            #none { text-decoration-skip-ink: none; }
+            #auto { text-decoration-skip-ink: auto; }
+            #all { text-decoration-skip-ink: all; }
+        </style>
+        <p id="none">pgyqpgyq</p>
+        <p id="auto">pgyqpgyq</p>
+        <p id="all">pgyqpgyq</p>"#;
+        let canvas = paint_html(html, 240.0, 150.0);
+        let none_px = count_color_pixels(&canvas, 0..220, 0..44, is_red);
+        let auto_px = count_color_pixels(&canvas, 0..220, 44..88, is_red);
+        let all_px = count_color_pixels(&canvas, 0..220, 88..132, is_red);
+        assert!(none_px > 40, "none should draw full underline: {none_px}");
+        assert!(
+            auto_px < none_px && all_px < none_px,
+            "auto ({auto_px}) and all ({all_px}) must skip descender ink vs none ({none_px})"
+        );
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_never_skips_line_through() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            p { text-decoration: line-through #ff0000 2px; }
+            #none { text-decoration-skip-ink: none; }
+            #all { text-decoration-skip-ink: all; }
+        </style>
+        <p id="none">MMMM</p>
+        <p id="all">MMMM</p>"#;
+        let canvas = paint_html(html, 180.0, 100.0);
+        let none_px = count_color_pixels(&canvas, 0..160, 0..44, is_red);
+        let all_px = count_color_pixels(&canvas, 0..160, 44..88, is_red);
+        assert_eq!(
+            none_px, all_px,
+            "line-through must never skip ink: none={none_px} all={all_px}"
+        );
+        assert!(none_px > 20);
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_auto_continuous_on_cjk_vs_all_skips_cjk() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            p { text-decoration: underline #ff0000 2px; text-underline-offset: -12px; }
+            #none { text-decoration-skip-ink: none; }
+            #auto { text-decoration-skip-ink: auto; }
+            #all { text-decoration-skip-ink: all; }
+        </style>
+        <p id="none">&#28450;&#23383;&#28450;&#23383;</p>
+        <p id="auto">&#28450;&#23383;&#28450;&#23383;</p>
+        <p id="all">&#28450;&#23383;&#28450;&#23383;</p>"#;
+        let canvas = paint_html(html, 200.0, 150.0);
+        let none_px = count_color_pixels(&canvas, 0..180, 0..44, is_red);
+        let auto_px = count_color_pixels(&canvas, 0..180, 44..88, is_red);
+        let all_px = count_color_pixels(&canvas, 0..180, 88..132, is_red);
+        // auto keeps cjk underline continuous (matching none), while all skips intersecting cjk ink
+        assert_eq!(
+            auto_px, none_px,
+            "auto should not skip cjk: auto={auto_px} none={none_px}"
+        );
+        assert!(
+            all_px < auto_px,
+            "all should skip intersecting cjk ink: all={all_px} auto={auto_px}"
+        );
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_preserves_dashed_and_wavy_styles() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            #d-none { text-decoration: underline dashed #0000ff 2px; text-underline-offset: 2px; text-decoration-skip-ink: none; }
+            #d-auto { text-decoration: underline dashed #0000ff 2px; text-underline-offset: 2px; text-decoration-skip-ink: auto; }
+            #w-none { text-decoration: underline wavy #00aa00 2px; text-underline-offset: 2px; text-decoration-skip-ink: none; }
+            #w-auto { text-decoration: underline wavy #00aa00 2px; text-underline-offset: 2px; text-decoration-skip-ink: auto; }
+        </style>
+        <p id="d-none">apagayap</p>
+        <p id="d-auto">apagayap</p>
+        <p id="w-none">apagayap</p>
+        <p id="w-auto">apagayap</p>"#;
+        let canvas = paint_html(html, 240.0, 200.0);
+        let dn = count_color_pixels(&canvas, 0..220, 0..44, is_blue);
+        let da = count_color_pixels(&canvas, 0..220, 44..88, is_blue);
+        let wn = count_color_pixels(&canvas, 0..220, 88..132, is_green);
+        let wa = count_color_pixels(&canvas, 0..220, 132..176, is_green);
+        assert!(da > 0 && da < dn, "dashed skip-ink: auto={da} none={dn}");
+        assert!(wa > 0 && wa < wn, "wavy skip-ink: auto={wa} none={wn}");
+    }
+
+    #[test]
+    fn text_emphasis_style_filled_and_open_dot_circle_double_circle() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            p { text-emphasis-color: #ff0000; }
+            #dot { text-emphasis-style: filled dot; }
+            #circ { text-emphasis-style: filled circle; }
+            #open-circ { text-emphasis-style: open circle; }
+            #dbl { text-emphasis-style: double-circle; }
+        </style>
+        <p id="dot">AA</p>
+        <p id="circ">AA</p>
+        <p id="open-circ">AA</p>
+        <p id="dbl">AA</p>"#;
+        let canvas = paint_html(html, 120.0, 240.0);
+        let dot_px = count_color_pixels(&canvas, 0..100, 0..66, is_red);
+        let circ_px = count_color_pixels(&canvas, 0..100, 66..116, is_red);
+        let open_px = count_color_pixels(&canvas, 0..100, 116..166, is_red);
+        let dbl_px = count_color_pixels(&canvas, 0..100, 166..216, is_red);
+        assert!(
+            dot_px > 0 && circ_px > dot_px,
+            "filled circle ({circ_px}) > dot ({dot_px})"
+        );
+        assert!(
+            open_px > 0 && open_px < circ_px,
+            "open circle ({open_px}) < filled circle ({circ_px})"
+        );
+        assert!(
+            dbl_px > open_px,
+            "double-circle ({dbl_px}) > open circle ({open_px})"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_style_triangle_and_sesame_filled_vs_open() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            p { text-emphasis-color: #0000ff; }
+            #ft { text-emphasis-style: filled triangle; }
+            #ot { text-emphasis-style: open triangle; }
+            #fs { text-emphasis-style: filled sesame; }
+            #os { text-emphasis-style: open sesame; }
+        </style>
+        <p id="ft">AA</p>
+        <p id="ot">AA</p>
+        <p id="fs">AA</p>
+        <p id="os">AA</p>"#;
+        let canvas = paint_html(html, 120.0, 240.0);
+        let ft = count_color_pixels(&canvas, 0..100, 0..66, is_blue);
+        let ot = count_color_pixels(&canvas, 0..100, 66..116, is_blue);
+        let fs = count_color_pixels(&canvas, 0..100, 116..166, is_blue);
+        let os = count_color_pixels(&canvas, 0..100, 166..216, is_blue);
+        assert!(
+            ft > 10 && ot > 10 && fs > 10 && os > 10,
+            "all shapes must paint: {ft} {ot} {fs} {os}"
+        );
+        assert_ne!(ft, ot, "filled and open triangle should differ");
+        assert_ne!(fs, os, "filled and open sesame should differ");
+    }
+
+    #[test]
+    fn text_emphasis_style_custom_string_and_first_grapheme_truncation() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            #one { text-emphasis: "x" #ff0000; }
+            #trunc { text-emphasis: "xyz" #ff0000; }
+        </style>
+        <p id="one">AA</p>
+        <p id="trunc">AA</p>"#;
+        let canvas = paint_html(html, 120.0, 130.0);
+        let one_px = count_color_pixels(&canvas, 0..100, 0..66, is_red);
+        let trunc_px = count_color_pixels(&canvas, 0..100, 66..116, is_red);
+        assert!(one_px > 0, "custom string emphasis should paint");
+        assert_eq!(
+            one_px, trunc_px,
+            "multi-char string must truncate to first grapheme cluster: one={one_px} trunc={trunc_px}"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_color_explicit_and_currentcolor_and_shorthand_reset() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            #cur { color: #00aa00; text-emphasis-style: circle; text-emphasis-color: currentcolor; }
+            #reset { color: #0000ff; text-emphasis-color: #ff0000; text-emphasis: circle; }
+        </style>
+        <p id="cur">A</p>
+        <p id="reset">A</p>"#;
+        let canvas = paint_html(html, 80.0, 140.0);
+        // currentcolor draws green emphasis marks above the green glyph (y < 24)
+        assert!(count_color_pixels(&canvas, 0..60, 0..24, is_green) > 0);
+        // shorthand without color resets emphasis-color back to currentcolor (blue), not red
+        assert_eq!(count_color_pixels(&canvas, 0..60, 50..120, is_red), 0);
+        assert!(count_color_pixels(&canvas, 0..60, 50..85, is_blue) > 0);
+    }
+
+    #[test]
+    fn text_emphasis_skips_whitespace_and_punctuation_but_marks_symbols() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            p { text-emphasis: filled circle #ff0000; }
+        </style>
+        <p id="punc">.,! </p>
+        <p id="sym">#%</p>"#;
+        let canvas = paint_html(html, 120.0, 140.0);
+        assert_eq!(
+            count_color_pixels(&canvas, 0..100, 0..66, is_red),
+            0,
+            "punctuation and spaces must not receive emphasis marks"
+        );
+        assert!(
+            count_color_pixels(&canvas, 0..100, 66..120, is_red) > 10,
+            "# and % must receive emphasis marks"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_position_over_vs_under_in_horizontal_writing_mode() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 50px; padding-top: 20px; }
+            #over { text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            #under { text-emphasis: filled circle #0000ff; text-emphasis-position: under left; }
+        </style>
+        <p id="over">AA</p>
+        <p id="under">AA</p>"#;
+        let canvas = paint_html(html, 100.0, 150.0);
+        let over_rows = color_rows(&canvas, 0..80, 0..70, is_red);
+        let under_rows = color_rows(&canvas, 0..80, 70..140, is_blue);
+        assert!(!over_rows.is_empty() && !under_rows.is_empty());
+        let over_rel = *over_rows.first().unwrap();
+        let under_rel = *under_rows.first().unwrap() - 50;
+        assert!(
+            under_rel > over_rel + 18,
+            "under mark ({under_rel}) must paint well below over mark ({over_rel})"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_position_right_vs_left_in_vertical_rl_and_vertical_lr() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 28px; }
+            .v { height: 100px; text-orientation: upright; margin-left: 30px; }
+            #vr { writing-mode: vertical-rl; text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            #vl { writing-mode: vertical-lr; text-emphasis: filled circle #0000ff; text-emphasis-position: over left; }
+        </style>
+        <div id="vr" class="v">AA</div>
+        <div id="vl" class="v">AA</div>"#;
+        let canvas = paint_html(html, 140.0, 220.0);
+        let r_xs: Vec<u32> = (0..140)
+            .filter(|&x| (0..100).any(|y| is_red(pixel_at(&canvas, x, y))))
+            .collect();
+        let l_xs: Vec<u32> = (0..140)
+            .filter(|&x| (100..200).any(|y| is_blue(pixel_at(&canvas, x, y))))
+            .collect();
+        assert!(
+            !r_xs.is_empty() && !l_xs.is_empty(),
+            "r={r_xs:?} l={l_xs:?}"
+        );
+        // text column sits at x=[30..58]: right marks sit at x > 55, left marks sit at x < 32
+        assert!(
+            *r_xs.first().unwrap() > 54 && *l_xs.last().unwrap() < 32,
+            "vertical right marks ({r_xs:?}) must be right of column and left marks ({l_xs:?}) left of column"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_default_shape_circle_horizontal_vs_sesame_vertical() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; }
+            #h-def { padding-top: 16px; text-emphasis-style: filled; text-emphasis-color: #ff0000; }
+            #h-cir { text-emphasis-style: filled circle; text-emphasis-color: #ff0000; }
+            #v-def { writing-mode: vertical-rl; text-orientation: upright; height: 80px; margin-left: 20px; text-emphasis-style: filled; text-emphasis-color: #0000ff; }
+            #v-ses { writing-mode: vertical-rl; text-orientation: upright; height: 80px; margin-left: 20px; text-emphasis-style: filled sesame; text-emphasis-color: #0000ff; }
+        </style>
+        <p id="h-def">A</p>
+        <p id="h-cir">A</p>
+        <div id="v-def">A</div>
+        <div id="v-ses">A</div>"#;
+        let canvas = paint_html(html, 120.0, 300.0);
+        let h_def = count_color_pixels(&canvas, 0..80, 0..66, is_red);
+        let h_cir = count_color_pixels(&canvas, 0..80, 66..116, is_red);
+        let v_def = count_color_pixels(&canvas, 0..100, 116..196, is_blue);
+        let v_ses = count_color_pixels(&canvas, 0..100, 196..276, is_blue);
+        assert!(h_def > 10 && v_def > 10);
+        assert_eq!(
+            h_def, h_cir,
+            "horizontal default shape must match filled circle"
+        );
+        assert_eq!(
+            v_def, v_ses,
+            "vertical default shape must match filled sesame"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_with_ruby_same_side_places_marks_outside_ruby_annotation() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; padding-top: 20px; }
+            ruby { ruby-position: over; text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            rt { color: #0000ff; }
+        </style>
+        <ruby>AA<rt>bb</rt></ruby>"#;
+        let canvas = paint_html(html, 120.0, 100.0);
+        let red_rows = color_rows(&canvas, 0..100, 0..90, is_red);
+        let blue_rows = color_rows(&canvas, 0..100, 0..90, is_blue);
+        assert!(
+            !red_rows.is_empty() && !blue_rows.is_empty(),
+            "red={red_rows:?} blue={blue_rows:?}"
+        );
+        // emphasis marks (red) must sit above ruby <rt> annotation (blue)
+        assert!(
+            *red_rows.last().unwrap() < *blue_rows.first().unwrap(),
+            "same-side emphasis marks ({red_rows:?}) must sit outside/above ruby <rt> ({blue_rows:?})"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_with_ruby_opposite_sides_places_ruby_over_and_marks_under() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; padding-top: 20px; }
+            ruby { ruby-position: over; text-emphasis: filled circle #ff0000; text-emphasis-position: under right; }
+            rt { color: #0000ff; }
+        </style>
+        <ruby>AA<rt>bb</rt></ruby>"#;
+        let canvas = paint_html(html, 120.0, 100.0);
+        let red_rows = color_rows(&canvas, 0..100, 0..90, is_red);
+        let blue_rows = color_rows(&canvas, 0..100, 0..90, is_blue);
+        assert!(!red_rows.is_empty() && !blue_rows.is_empty());
+        // ruby <rt> (blue) sits above base while emphasis marks (red) sit below base
+        assert!(
+            *blue_rows.last().unwrap() < *red_rows.first().unwrap(),
+            "ruby over ({blue_rows:?}) and emphasis under ({red_rows:?}) must sit on opposite sides"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_with_vertical_ruby_and_rt_ua_text_emphasis_none() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; }
+            #wrap { writing-mode: vertical-rl; text-orientation: upright; height: 100px; margin-left: 20px; }
+            ruby { ruby-position: over; text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            rt { color: #0000ff; }
+        </style>
+        <div id="wrap"><ruby>AA<rt>bb</rt></ruby></div>"#;
+        let canvas = paint_html(html, 140.0, 120.0);
+        let red_xs: Vec<u32> = (0..140)
+            .filter(|&x| (0..110).any(|y| is_red(pixel_at(&canvas, x, y))))
+            .collect();
+        let blue_xs: Vec<u32> = (0..140)
+            .filter(|&x| (0..110).any(|y| is_blue(pixel_at(&canvas, x, y))))
+            .collect();
+        assert!(
+            !red_xs.is_empty() && !blue_xs.is_empty(),
+            "red={red_xs:?} blue={blue_xs:?}"
+        );
+        // in vertical-rl with ruby over (right) and emphasis right, emphasis sits outside/right of <rt>
+        assert!(
+            *red_xs.first().unwrap() > *blue_xs.last().unwrap(),
+            "vertical ruby same-side emphasis ({red_xs:?}) must sit to the right of <rt> ({blue_xs:?})"
+        );
+    }
+
+    #[test]
+    fn text_decoration_l4_and_emphasis_at_supports_and_inheritance() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #sup { width: 40px; height: 40px; background: #ff0000; }
+            @supports (text-underline-offset: 4px)
+                and (text-decoration-thickness: from-font)
+                and (text-decoration-skip-ink: auto)
+                and (text-emphasis-style: open sesame)
+                and (text-emphasis-color: red)
+                and (text-emphasis-position: under left) {
+                #sup { background: #00aa00; }
+            }
+            #inh-parent { color: #000000; font-size: 20px; line-height: 50px; padding-top: 16px; text-emphasis: filled circle #0000ff; }
+            #inh-off { text-emphasis-style: none; }
+        </style>
+        <div id="sup"></div>
+        <div id="inh-parent"><span id="inh-on">A</span><span id="inh-off">A</span></div>"#;
+        let canvas = paint_html(html, 120.0, 130.0);
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[0, 170, 0]);
+        // inherited emphasis paints blue marks on first A, none on second A
+        assert!(count_color_pixels(&canvas, 0..18, 40..100, is_blue) > 0);
+        assert_eq!(count_color_pixels(&canvas, 20..60, 40..100, is_blue), 0);
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_html_doc(html: &str, width: f32, height: f32) -> Canvas {
+    let doc = Document::parse(html).expect("doc");
+    let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+    layout(&doc, &sheet, Size { width, height }).paint()
+}
+
+mod css_scroll_snap_and_overscroll {
+    use super::*;
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn host_scrolled(
+        html: &str,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> (EngineHost, ceri_engine::NodeId) {
+        let mut host = open_host(html, viewport);
+        host.input(InputEvent::Scroll {
+            x,
+            y,
+            delta_x: dx,
+            delta_y: dy,
+        })
+        .expect("scroll input");
+        let scroller = {
+            let doc = host.browser().document().expect("document");
+            let doc = doc.borrow();
+            doc.find_element_by_id("s").expect("#s")
+        };
+        (host, scroller)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn layout_scrolled(
+        html: &str,
+        w: f32,
+        h: f32,
+        id: &str,
+        offset: (f32, f32),
+    ) -> (Document, LayoutDocument, ceri_engine::NodeId) {
+        let browser = open_browser(html);
+        let node = {
+            let doc = browser.document().expect("doc");
+            let found = doc.borrow().find_element_by_id(id).expect("target element");
+            let _ = &doc;
+            found
+        };
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: w,
+                height: h,
+            },
+        );
+        if offset != (0.0, 0.0) {
+            // move via wheel delta from top so both layout and rescroll paths settle scroll snap
+            host.input(InputEvent::Scroll {
+                x: w * 0.5,
+                y: h * 0.5,
+                delta_x: offset.0,
+                delta_y: offset.1,
+            })
+            .expect("scroll");
+        }
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: w,
+                height: h,
+            })
+            .expect("layout");
+        let doc = host.browser().document().expect("doc").borrow().clone();
+        let _ = render_frame(&mut host);
+        (doc, (*laid).clone(), node)
+    }
+
+    #[test]
+    fn scroll_snap_y_mandatory_snaps_to_nearest_start_center_end() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            .card { width: 200px; height: 100px; }
+            #c1 { background: #ff0000; scroll-snap-align: start; }
+            #c2 { height: 60px; background: #00aa00; scroll-snap-align: center; }
+            #c3 { background: #0000ff; scroll-snap-align: end; }
+        </style>
+        <div id="s"><div id="c1" class="card"></div><div id="c2" class="card"></div><div id="c3" class="card"></div></div>"#;
+        let (mut host, s) = host_scrolled(
+            html,
+            Size {
+                width: 240.0,
+                height: 140.0,
+            },
+            50.0,
+            50.0,
+            0.0,
+            75.0,
+        );
+        let layout_doc = host
+            .browser_mut()
+            .layout(Size {
+                width: 240.0,
+                height: 140.0,
+            })
+            .expect("layout");
+        let off = layout_doc.scroll_offset(s).expect("scroller offset");
+        // c2 sits at y=[100,160] with center 130; 100px snapport center 50 -> scroll y = 80
+        assert!(
+            (off.1 - 80.0).abs() < 1.0,
+            "expected snap near center 80, got {off:?}"
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 40, 50)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn scroll_snap_x_mandatory_and_horizontal_scrolling() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 100px; height: 80px; overflow-x: auto; scrollbar-width: none; display: flex; scroll-snap-type: x mandatory; }
+            .item { flex: 0 0 100px; width: 100px; height: 80px; scroll-snap-align: none start; }
+        </style>
+        <div id="s"><div class="item">a</div><div class="item">b</div><div class="item">c</div></div>"#;
+        let (_doc, laid, s) = layout_scrolled(html, 120.0, 100.0, "s", (135.0, 0.0));
+        let off = laid.scroll_offset(s).expect("offset");
+        assert!(
+            (off.0 - 100.0).abs() < 1.0,
+            "expected horizontal snap at 100, got {off:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_snap_block_and_inline_axes_follow_writing_mode_and_rtl() {
+        let vertical_html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { writing-mode: vertical-lr; width: 100px; height: 100px; overflow: auto; scrollbar-width: none; display: flex; flex-direction: column; scroll-snap-type: block mandatory; }
+            .col { flex: 0 0 100px; width: 100px; height: 100px; scroll-snap-align: start none; }
+        </style>
+        <div id="s"><div class="col">1</div><div class="col">2</div><div class="col">3</div></div>"#;
+        let (_doc, laid_v, s_v) = layout_scrolled(vertical_html, 120.0, 120.0, "s", (165.0, 0.0));
+        let off_v = laid_v.scroll_offset(s_v).expect("vertical block snap");
+        assert!(
+            (off_v.0 - 200.0).abs() < 1.0,
+            "vertical-lr block snaps horizontally to 200: {off_v:?}"
+        );
+
+        let rtl_html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { direction: rtl; width: 100px; height: 80px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: inline mandatory; }
+            #track { display: flex; direction: rtl; width: 240px; height: 80px; }
+            .card { flex: 0 0 80px; width: 80px; height: 80px; scroll-snap-align: none start; }
+        </style>
+        <div id="s"><div id="track"><div class="card">1</div><div class="card">2</div><div class="card">3</div></div></div>"#;
+        let doc = Document::parse(rtl_html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid_r = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 120.0,
+                height: 100.0,
+            },
+        );
+        let s_r = doc.find_element_by_id("s").expect("#s");
+        // card edge in rtl snaps right-to-right (start -> right): card 2 occupies [80..160], aligning right edge 160 to 100 at x=60
+        let settled = laid_r
+            .settle_scroll_delta(50.0, 40.0, 75.0, 0.0)
+            .expect("settled");
+        assert_eq!(settled.0, s_r);
+        assert!(
+            (settled.1.0 - 60.0).abs() < 1.0,
+            "expected rtl inline snap x=60, got {:?}",
+            settled.1
+        );
+    }
+
+    #[test]
+    fn scroll_snap_both_2d_grid_snaps_nearest_point() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 100px; height: 100px; overflow: auto; scroll-snap-type: both mandatory; }
+            #grid { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 100px 100px; width: 200px; height: 200px; }
+            .cell { width: 100px; height: 100px; scroll-snap-align: start; }
+        </style>
+        <div id="s"><div id="grid"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div></div>"#;
+        let (_doc, laid, s) = layout_scrolled(html, 120.0, 120.0, "s", (85.0, 90.0));
+        let off = laid.scroll_offset(s).expect("2d snap offset");
+        assert!(
+            (off.0 - 100.0).abs() < 1.0 && (off.1 - 100.0).abs() < 1.0,
+            "got {off:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_snap_proximity_threshold_snaps_only_near_target() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 120px; overflow-y: auto; scroll-snap-type: y proximity; }
+            .row { width: 200px; height: 120px; scroll-snap-align: start; }
+        </style>
+        <div id="s"><div class="row"></div><div class="row"></div><div class="row"></div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 140.0,
+            },
+        );
+        // threshold is snapport height / 3 = 40px: 60 is >40 from 0 and 120, so stays 60; 105 is <=40 from 120, so snaps to 120
+        let far = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 60.0)
+            .expect("far");
+        assert!(
+            (far.1.1 - 60.0).abs() < 1.0,
+            "far proximity kept 60, got {:?}",
+            far.1
+        );
+        let near = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 105.0)
+            .expect("near");
+        assert!(
+            (near.1.1 - 120.0).abs() < 1.0,
+            "near proximity snapped to 120, got {:?}",
+            near.1
+        );
+    }
+
+    #[test]
+    fn scroll_snap_stop_always_vs_normal_on_directional_scroll() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            .card { width: 200px; height: 100px; scroll-snap-align: start; }
+            #stop { scroll-snap-stop: always; }
+        </style>
+        <div id="s"><div class="card"></div><div id="stop" class="card"></div><div class="card"></div><div class="card"></div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+        );
+        // delta 280 from 0 passes #stop at y=100, so scroll-snap-stop: always stops at y=100
+        let stopped = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 280.0)
+            .expect("stop always");
+        assert!(
+            (stopped.1.1 - 100.0).abs() < 1.0,
+            "must stop at always item 100, got {:?}",
+            stopped.1
+        );
+        let (host, s) = host_scrolled(
+            html,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+            50.0,
+            50.0,
+            0.0,
+            280.0,
+        );
+        drop(host);
+        let _ = s;
+    }
+
+    #[test]
+    fn scroll_padding_physical_logical_and_percentage_offsets_snapport() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; scroll-padding-block-start: 20%; }
+            .card { width: 200px; height: 100px; scroll-snap-align: start; }
+            #c2 { height: 60px; }
+        </style>
+        <div id="s"><div class="card"></div><div id="c2" class="card"></div><div class="card"></div></div>"#;
+        let (_doc, laid, s) = layout_scrolled(html, 220.0, 120.0, "s", (0.0, 90.0));
+        let off = laid.scroll_offset(s).expect("scroll padding offset");
+        // card 2 top=100 minus 20% of 100px height (=20) -> scroll y = 80
+        assert!(
+            (off.1 - 80.0).abs() < 1.0,
+            "expected 80 with 20% scroll-padding, got {off:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_margin_physical_logical_and_negative_values() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            .card { width: 200px; height: 100px; scroll-snap-align: start; }
+            #c2 { scroll-margin-block-start: 15px; }
+            #c3 { scroll-margin-top: -10px; }
+        </style>
+        <div id="s"><div class="card"></div><div id="c2" class="card"></div><div id="c3" class="card"></div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+        );
+        // c2 top=100 with margin-top 15 -> area start=85
+        let at_c2 = laid.settle_scroll_delta(50.0, 50.0, 0.0, 80.0).expect("c2");
+        assert!(
+            (at_c2.1.1 - 85.0).abs() < 1.0,
+            "expected 85, got {:?}",
+            at_c2.1
+        );
+        // c3 top=200 with margin-top -10 -> area start=210 (clamped to max_y=200)
+        let at_c3 = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 195.0)
+            .expect("c3");
+        assert!(
+            (at_c3.1.1 - 200.0).abs() < 1.0,
+            "expected 200, got {:?}",
+            at_c3.1
+        );
+    }
+
+    #[test]
+    fn overscroll_behavior_auto_chains_to_ancestor_scroller() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 200px; height: 200px; overflow-y: auto; }
+            #inner { width: 180px; height: 100px; overflow-y: auto; overscroll-behavior: auto; }
+            .fill { height: 220px; }
+        </style>
+        <div id="outer"><div id="inner"><div class="fill"></div></div><div class="fill"></div></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 240.0,
+                height: 240.0,
+            },
+        );
+        host.input(InputEvent::Scroll {
+            x: 50.0,
+            y: 50.0,
+            delta_x: 0.0,
+            delta_y: 120.0,
+        })
+        .expect("scroll inner to bottom");
+        let outer = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            doc.find_element_by_id("outer").expect("#outer")
+        };
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: 240.0,
+                height: 240.0,
+            })
+            .expect("layout");
+        let chained = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 40.0)
+            .expect("chained scroll");
+        assert_eq!(chained.0, outer);
+        assert!(
+            (chained.1.1 - 40.0).abs() < 1.0,
+            "outer must scroll +40, got {:?}",
+            chained.1
+        );
+    }
+
+    #[test]
+    fn overscroll_behavior_contain_and_none_stop_scroll_chaining() {
+        for mode in ["contain", "none"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    #outer {{ width: 200px; height: 200px; overflow-y: auto; }}
+                    #inner {{ width: 180px; height: 100px; overflow-y: auto; overscroll-behavior: {mode}; }}
+                    .fill {{ height: 220px; }}
+                </style>
+                <div id="outer"><div id="inner"><div class="fill"></div></div><div class="fill"></div></div>"#
+            );
+            let mut host = open_host(
+                &html,
+                Size {
+                    width: 240.0,
+                    height: 240.0,
+                },
+            );
+            host.input(InputEvent::Scroll {
+                x: 50.0,
+                y: 50.0,
+                delta_x: 0.0,
+                delta_y: 120.0,
+            })
+            .expect("scroll inner to bottom");
+            let laid = host
+                .browser_mut()
+                .layout(Size {
+                    width: 240.0,
+                    height: 240.0,
+                })
+                .expect("layout");
+            assert!(
+                laid.settle_scroll_delta(50.0, 50.0, 0.0, 40.0).is_none(),
+                "overscroll-behavior: {mode} must block chaining to #outer"
+            );
+        }
+    }
+
+    #[test]
+    fn overscroll_behavior_per_axis_and_logical_x_y_inline_block() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 120px; height: 120px; overflow: auto; }
+            #wide { width: 400px; height: 400px; }
+            #inner { width: 100px; height: 100px; overflow: auto; overscroll-behavior-block: contain; overscroll-behavior-inline: auto; }
+            #content { width: 200px; height: 200px; }
+        </style>
+        <div id="outer"><div id="inner"><div id="content"></div></div><div id="wide"></div></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 200.0,
+                height: 200.0,
+            },
+        );
+        host.input(InputEvent::Scroll {
+            x: 50.0,
+            y: 50.0,
+            delta_x: 120.0,
+            delta_y: 120.0,
+        })
+        .expect("scroll inner to bottom-right");
+        let outer = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            doc.find_element_by_id("outer").expect("#outer")
+        };
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: 200.0,
+                height: 200.0,
+            })
+            .expect("layout");
+        // diagonal scroll (30, 30): y is blocked by block:contain, x chains to #outer
+        let res = laid
+            .settle_scroll_delta(50.0, 50.0, 30.0, 30.0)
+            .expect("horizontal chains");
+        assert_eq!(res.0, outer);
+        assert!(
+            (res.1.0 - 30.0).abs() < 1.0 && res.1.1.abs() < 0.01,
+            "expected (30,0), got {:?}",
+            res.1
+        );
+    }
+
+    #[test]
+    fn overscroll_behavior_non_overflowing_auto_container_traps_scroll() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 200px; height: 200px; overflow-y: auto; }
+            #inner { width: 180px; height: 100px; overflow: auto; overscroll-behavior: contain; }
+            #small { height: 40px; }
+            #tall { height: 400px; }
+        </style>
+        <div id="outer"><div id="inner"><div id="small"></div></div><div id="tall"></div></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 240.0,
+                height: 240.0,
+            },
+        );
+        host.input(InputEvent::Scroll {
+            x: 50.0,
+            y: 50.0,
+            delta_x: 0.0,
+            delta_y: 80.0,
+        })
+        .expect("scroll");
+        let doc = host.browser().document().expect("doc");
+        let outer = doc.borrow().find_element_by_id("outer").expect("#outer");
+        drop(doc);
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: 240.0,
+                height: 240.0,
+            })
+            .expect("layout");
+        assert_eq!(laid.scroll_offset(outer), Some((0.0, 0.0)));
+        assert!(laid.settle_scroll_delta(50.0, 50.0, 0.0, 80.0).is_none());
+    }
+
+    #[test]
+    fn scroll_snap_shorthand_and_longhand_supports_and_rejection() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const good = [
+                    ["scroll-snap-type", "none"],
+                    ["scroll-snap-type", "x mandatory"],
+                    ["scroll-snap-type", "both proximity"],
+                    ["scroll-snap-type", "block mandatory"],
+                    ["scroll-snap-align", "center start"],
+                    ["scroll-snap-stop", "always"],
+                    ["scroll-padding", "10px 20% auto 4px"],
+                    ["scroll-padding-inline-start", "12px"],
+                    ["scroll-margin", "-10px 8px"],
+                    ["scroll-margin-block-end", "4px"],
+                    ["overscroll-behavior", "contain none"],
+                    ["overscroll-behavior-inline", "contain"]
+                ];
+                const bad = [
+                    ["scroll-snap-type", "mandatory"],
+                    ["scroll-snap-type", "x y"],
+                    ["scroll-snap-align", "start end center"],
+                    ["scroll-snap-stop", "auto"],
+                    ["scroll-padding-top", "-5px"],
+                    ["scroll-margin-left", "10%"],
+                    ["scroll-margin-left", "auto"],
+                    ["overscroll-behavior", "auto contain none"]
+                ];
+                const fail = [];
+                for (const [p, v] of good) if (!CSS.supports(p, v)) fail.push("+" + p + ":" + v);
+                for (const [p, v] of bad) if (CSS.supports(p, v)) fail.push("-" + p + ":" + v);
+                document.getElementById("out").textContent = fail.length ? fail.join(",") : "PASS";
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scroll_snap_nested_containers_isolate_descendant_snap_areas() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            #o1 { width: 200px; height: 100px; scroll-snap-align: start; }
+            #inner { width: 150px; height: 100px; overflow-y: auto; scrollbar-width: none; }
+            .sub { height: 60px; scroll-snap-align: start; }
+            #o2 { height: 100px; scroll-snap-align: start; }
+        </style>
+        <div id="outer">
+            <div id="o1"><div id="inner"><div class="sub"></div><div class="sub"></div></div></div>
+            <div id="o2"></div>
+        </div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let outer = doc.find_element_by_id("outer").expect("#outer");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+        );
+        // scrolling #outer outside #inner (190 > 150) snaps to #o2 at y=100, never .sub at y=60
+        let res = laid
+            .settle_scroll_delta(190.0, 50.0, 0.0, 65.0)
+            .expect("outer snap");
+        assert_eq!(res.0, outer);
+        assert!(
+            (res.1.1 - 100.0).abs() < 1.0,
+            "expected #o2 snap 100, got {:?}",
+            res.1
+        );
+    }
+}
+
+mod css_light_dark_and_color_scheme {
+    use super::*;
+    use ceri_engine::{ColorScheme, UserPreferences};
+
+    #[test]
+    fn light_dark_follows_user_preference_with_light_dark_scheme() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            :root { color-scheme: light dark; }
+            #box { width: 60px; height: 60px; background-color: light-dark(#ff0000, #00aa00); }
+        </style><div id="box"></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 80.0,
+                height: 80.0,
+            },
+        );
+        let light = render_frame(&mut host);
+        assert_eq!(&pixel_at(&light, 20, 20)[..3], &[255, 0, 0]);
+        host.input(InputEvent::PreferencesChanged(UserPreferences {
+            color_scheme: ColorScheme::Dark,
+            ..UserPreferences::default()
+        }))
+        .expect("prefs dark");
+        let dark = render_frame(&mut host);
+        assert_eq!(&pixel_at(&dark, 20, 20)[..3], &[0, 170, 0]);
+        host.input(InputEvent::PreferencesChanged(UserPreferences {
+            color_scheme: ColorScheme::Light,
+            ..UserPreferences::default()
+        }))
+        .expect("prefs light");
+        let back = render_frame(&mut host);
+        assert_eq!(&pixel_at(&back, 20, 20)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn color_scheme_forces_light_or_dark_regardless_of_host_preference() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #d { width: 40px; height: 40px; color-scheme: dark; background-color: light-dark(#ff0000, #00aa00); }
+            #l { width: 40px; height: 40px; color-scheme: light; background-color: light-dark(#ff0000, #00aa00); }
+            #n { width: 40px; height: 40px; color-scheme: normal; background-color: light-dark(#ff0000, #00aa00); }
+        </style><div id="d"></div><div id="l"></div><div id="n"></div>"#;
+        let mut browser = open_browser(html);
+        browser.set_user_preferences(UserPreferences {
+            color_scheme: ColorScheme::Dark,
+            ..UserPreferences::default()
+        });
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 60.0,
+                height: 140.0,
+            },
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 90)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn color_scheme_inherits_and_overrides_in_subtrees() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #p { color-scheme: dark; }
+            #child { width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }
+            #reset { color-scheme: light; width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }
+        </style><div id="p"><div id="child"></div><div id="reset"></div></div>"#;
+        let canvas = paint_html_doc(html, 60.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn light_dark_works_regardless_of_declaration_order_and_with_var() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #a { --bg: light-dark(#ff0000, #0000ff); background: var(--bg); color-scheme: dark; width: 40px; height: 40px; }
+            #b { color: light-dark(#ff0000, #00aa00); color-scheme: dark; background: currentColor; width: 40px; height: 40px; }
+        </style><div id="a"></div><div id="b"></div>"#;
+        let canvas = paint_html_doc(html, 60.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn meta_color_scheme_sets_root_default_and_css_overrides() {
+        let meta_dark = r#"<head><meta name="color-scheme" content="dark"></head>
+            <style>* { margin: 0; } #box { width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }</style>
+            <div id="box"></div>"#;
+        let c1 = paint_html_doc(meta_dark, 60.0, 60.0);
+        assert_eq!(&pixel_at(&c1, 10, 10)[..3], &[0, 170, 0]);
+
+        let css_override = r#"<head><meta name="color-scheme" content="dark"></head>
+            <style>* { margin: 0; } :root { color-scheme: light; } #box { width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }</style>
+            <div id="box"></div>"#;
+        let c2 = paint_html_doc(css_override, 60.0, 60.0);
+        assert_eq!(&pixel_at(&c2, 10, 10)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn color_scheme_only_keyword_parsing_and_mixed_schemes() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const ok = ["normal", "light", "dark", "light dark", "only light", "only dark", "light only", "dark light only", "custom-theme"];
+                const bad = ["only", "light only dark", "only only light", "normal light", "none", "10px"];
+                const fail = [];
+                for (const v of ok) if (!CSS.supports("color-scheme", v)) fail.push("+" + v);
+                for (const v of bad) if (CSS.supports("color-scheme", v)) fail.push("-" + v);
+                document.getElementById("out").textContent = fail.length ? fail.join(",") : "PASS";
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn light_dark_inside_gradients_color_mix_shadows_and_currentcolor() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { color-scheme: dark; }
+            #mix { width: 40px; height: 40px; background: color-mix(in srgb, light-dark(#ff0000, #00ff00) 50%, #0000ff); }
+            #grad { width: 40px; height: 40px; background-image: linear-gradient(to right, light-dark(#ff0000, #00aa00), light-dark(#ff0000, #00aa00)); }
+            #sh { width: 20px; height: 20px; background: #ffffff; box-shadow: 25px 0 0 0 light-dark(#ff0000, #0000ff); }
+        </style><div id="wrap"><div id="mix"></div><div id="grad"></div><div id="sh"></div></div>"#;
+        let canvas = paint_html_doc(html, 80.0, 120.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 128, 128]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 30, 90)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn color_scheme_switches_system_colors_canvas_and_canvastext() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #l { color-scheme: light; width: 40px; height: 40px; background: Canvas; }
+            #d { color-scheme: dark; width: 40px; height: 40px; background: Canvas; }
+            #c { color-scheme: dark; width: 40px; height: 40px; background: light-dark(black, CanvasText); }
+        </style><div id="l"></div><div id="d"></div><div id="c"></div>"#;
+        let canvas = paint_html_doc(html, 60.0, 140.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[18, 18, 18]);
+        assert_eq!(&pixel_at(&canvas, 10, 90)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn light_dark_at_supports_and_invalid_arg_fallback() {
+        assert_script_pass(
+            r#"<style>#t { color: rgb(0, 128, 0); color: light-dark(red, invalid_color); }</style>
+            <div id="t"></div><div id="out"></div>
+            <script>
+                const ok = CSS.supports("color", "light-dark(red, blue)")
+                    && CSS.supports("background-color", "light-dark(#fff, oklch(0.5 0.2 120))")
+                    && !CSS.supports("color", "light-dark(red)")
+                    && !CSS.supports("color", "light-dark(red, 10px)")
+                    && !CSS.supports("color", "light-dark(red, green, blue)");
+                const c = getComputedStyle(document.getElementById("t")).color;
+                document.getElementById("out").textContent = (ok && c === "rgb(0, 128, 0)") ? "PASS" : ("FAIL:" + ok + ":" + c);
+            </script>"#,
+        );
+    }
+}
+
+mod css_image_set {
+    use super::*;
+
+    fn svg_box(color: &str, w: u32, h: u32) -> Vec<u8> {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><rect width='{w}' height='{h}' fill='{color}'/></svg>"
+        )
+        .into_bytes()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn host_with_images(html: &str, scale: f32, viewport: Size) -> EngineHost {
+        let mut resources = bundle(html);
+        resources
+            .insert("/1x.svg", "image/svg+xml", svg_box("#ff0000", 40, 40))
+            .expect("1x svg");
+        resources
+            .insert("/2x.svg", "image/svg+xml", svg_box("#00aa00", 40, 40))
+            .expect("2x svg");
+        resources
+            .insert("/3x.svg", "image/svg+xml", svg_box("#0000ff", 40, 40))
+            .expect("3x svg");
+        resources
+            .insert("/big2x.svg", "image/svg+xml", svg_box("#00ff00", 20, 20))
+            .expect("big 2x svg");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/index.html")
+            .expect("navigate");
+        EngineHost::with_scale(browser, viewport, scale)
+    }
+
+    #[test]
+    fn image_set_selects_1x_at_dpr1_and_2x_at_dpr2_and_live_scale_change() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #box { width: 40px; height: 40px; background-image: image-set(url("/1x.svg") 1x, url("/2x.svg") 2x); }
+        </style><div id="box"></div>"#;
+        let mut host = host_with_images(
+            html,
+            1.0,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let c1 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c1, 20, 20)[..3], &[255, 0, 0]);
+        host.input(InputEvent::ScaleChanged(2.0)).expect("scale 2x");
+        let c2 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c2, 40, 40)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn image_set_selects_least_greater_at_fractional_dpr_and_highest_below() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #box { width: 40px; height: 40px; background-image: image-set(url("/1x.svg") 1x, url("/2x.svg") 2x); }
+        </style><div id="box"></div>"#;
+        let mut h15 = host_with_images(
+            html,
+            1.5,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let c15 = render_frame(&mut h15);
+        assert_eq!(&pixel_at(&c15, 30, 30)[..3], &[0, 170, 0]);
+
+        let mut h30 = host_with_images(
+            html,
+            3.0,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let c30 = render_frame(&mut h30);
+        assert_eq!(&pixel_at(&c30, 60, 60)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn image_set_units_dppx_dpi_dpcm_and_omitted_default_1x() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #a { width: 20px; height: 20px; background-image: image-set(url("/1x.svg"), url("/2x.svg") 192dpi); }
+            #b { width: 20px; height: 20px; background-image: image-set(url("/1x.svg") 1dppx, url("/3x.svg") 113.3858dpcm); }
+        </style><div id="a"></div><div id="b"></div>"#;
+        let mut host = host_with_images(
+            html,
+            2.0,
+            Size {
+                width: 40.0,
+                height: 60.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 20, 20)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c, 20, 60)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn image_set_string_url_syntax_and_webkit_alias_and_gradients() {
+        let mut resources = bundle(
+            r#"<link rel="stylesheet" href="/css/theme.css">
+            <style>* { margin: 0; padding: 0; } #g { width: 30px; height: 30px; background-image: -webkit-image-set(linear-gradient(#ff0000, #ff0000) 1x, linear-gradient(#0000ff, #0000ff) 2x); }</style>
+            <div id="s"></div><div id="g"></div>"#,
+        );
+        resources
+            .insert(
+                "/css/theme.css",
+                "text/css",
+                b"#s { width: 30px; height: 30px; background-image: image-set(\"red.svg\" 1x, 'green.svg' 2x); }".to_vec(),
+            )
+            .expect("css");
+        resources
+            .insert("/css/red.svg", "image/svg+xml", svg_box("#ff0000", 30, 30))
+            .expect("red");
+        resources
+            .insert(
+                "/css/green.svg",
+                "image/svg+xml",
+                svg_box("#00aa00", 30, 30),
+            )
+            .expect("green");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/index.html")
+            .expect("nav");
+        let mut host = EngineHost::with_scale(
+            browser,
+            Size {
+                width: 40.0,
+                height: 80.0,
+            },
+            2.0,
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 30, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c, 30, 90)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn image_set_type_filtering_skips_unsupported_formats() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #a { width: 30px; height: 30px; background-image: image-set(url("/1x.svg") 2x type("image/avif"), url("/2x.svg") type("image/svg+xml") 2x); }
+            #b { width: 30px; height: 30px; background-image: image-set("data:image/png;base64,iVBOR" 2x type("image/jxl"), url("/3x.svg") 1x type("image/svg+xml")); }
+        </style><div id="a"></div><div id="b"></div>"#;
+        let mut host = host_with_images(
+            html,
+            2.0,
+            Size {
+                width: 40.0,
+                height: 80.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 30, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c, 30, 90)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn image_set_scales_intrinsic_size_for_auto_background_size() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #box { width: 40px; height: 40px; background-repeat: no-repeat; background-size: auto; background-image: image-set(url("/1x.svg") 1x, url("/big2x.svg") 2x); }
+        </style><div id="box"></div>"#;
+        // big2x.svg has natural 20x20 pixels at 2x resolution -> 10x10 CSS px
+        let mut host = host_with_images(
+            html,
+            2.0,
+            Size {
+                width: 50.0,
+                height: 50.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 10, 10)[..3], &[0, 255, 0]);
+        assert_eq!(&pixel_at(&c, 30, 30)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn image_set_works_with_mask_image_and_shorthand_background() {
+        let data_half_1x = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='40'%3E%3Crect%20width='40'%20height='40'%20fill='white'/%3E%3C/svg%3E";
+        let data_half_2x = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='40'%3E%3Crect%20width='20'%20height='40'%20fill='white'/%3E%3C/svg%3E";
+        let html = format!(
+            r#"<style>
+                * {{ margin: 0; padding: 0; }}
+                body {{ background: #ffffff; }}
+                #bg {{ width: 40px; height: 20px; background: image-set(url("/1x.svg") 1x, url("/2x.svg") 2x) no-repeat #ff0000; }}
+                #mk {{ width: 40px; height: 20px; background: #0000ff; mask-image: image-set("{data_half_1x}" 1x, "{data_half_2x}" 2x); mask-repeat: no-repeat; mask-size: auto; }}
+            </style><div id="bg"></div><div id="mk"></div>"#
+        );
+        let mut host = host_with_images(
+            &html,
+            2.0,
+            Size {
+                width: 50.0,
+                height: 50.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 20, 20)[..3], &[0, 170, 0]);
+        // mask is 40x40 at 2x -> 20x20 CSS px, left half (0..10 CSS = 0..20 phys) opaque blue, right white
+        assert_eq!(&pixel_at(&c, 10, 50)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&c, 50, 50)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn image_set_at_supports_0x_valid_syntax_and_invalid_fallbacks() {
+        assert_script_pass(
+            r#"<style>#f { background-image: linear-gradient(red, red); background-image: image-set("bad" -2x); }</style>
+            <div id="f"></div><div id="out"></div>
+            <script>
+                const ok = CSS.supports("background-image", 'image-set("a.png" 1x, "b.png" 2x)')
+                    && CSS.supports("background-image", 'image-set("a.png" 0x, "b.png" 1x)')
+                    && CSS.supports("background-image", 'image-set(url("a.png") type("image/png") 96dpi)')
+                    && CSS.supports("mask-image", '-webkit-image-set("a.png" 1dppx)')
+                    && !CSS.supports("background-image", 'image-set()')
+                    && !CSS.supports("background-image", 'image-set("a.png" -1x)')
+                    && !CSS.supports("background-image", 'image-set(image-set("a.png" 1x) 1x)')
+                    && !CSS.supports("background-image", 'image-set("a.png" type(image/png))');
+                const bg = getComputedStyle(document.getElementById("f")).backgroundImage;
+                document.getElementById("out").textContent = (ok && bg.includes("linear-gradient")) ? "PASS" : ("FAIL:" + ok + ":" + bg);
+            </script>"#,
+        );
+    }
+}
+
+mod css_quotes_and_typed_attr {
+    use super::*;
+
+    fn collect_text_by_id(doc: &Document, laid: &LayoutDocument, id: &str) -> String {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&laid.root];
+        let mut found = None;
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                found = Some(b);
+                break;
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        let target = found.unwrap_or_else(|| panic!("missing box for #{id}"));
+        let mut out = String::new();
+        let mut sub = vec![target];
+        while let Some(b) = sub.pop() {
+            for run in &b.text {
+                out.push_str(&run.text);
+            }
+            for ch in b.children.iter().rev() {
+                sub.push(ch);
+            }
+        }
+        out
+    }
+
+    fn layout_box_rect(
+        doc: &Document,
+        laid: &LayoutDocument,
+        id: &str,
+    ) -> (ceri_engine::Rect, f32) {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&laid.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return (b.rect, b.opacity);
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("missing box for #{id}");
+    }
+
+    #[test]
+    fn quotes_html_q_element_nesting_and_lang_auto_quotes() {
+        let html = r#"<style>#hidden { display: none; }</style>
+            <div id="en"><q>outer <q>inner</q></q></div>
+            <div id="hidden"><q>ignored</q></div>
+            <div id="fr" lang="fr"><q>bonjour</q></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let en = collect_text_by_id(&doc, &laid, "en");
+        assert_eq!(en, "\u{201c}outer \u{2018}inner\u{2019}\u{201d}");
+        let fr = collect_text_by_id(&doc, &laid, "fr");
+        assert_eq!(fr, "\u{00ab}\u{00a0}bonjour\u{00a0}\u{00bb}");
+    }
+
+    #[test]
+    fn quotes_custom_pairs_and_clamping_last_pair() {
+        let html = r#"<style>#wrap { quotes: "[" "]" "<" ">"; }</style>
+            <div id="wrap"><q>a <q>b <q>c</q></q></q></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let text = collect_text_by_id(&doc, &laid, "wrap");
+        assert_eq!(text, "[a <b <c>>]");
+    }
+
+    #[test]
+    fn quotes_none_and_no_open_no_close_quote_depth_control() {
+        let html = r#"<style>
+            #w { quotes: "[" "]" "(" ")"; }
+            .skip::before { content: no-open-quote; }
+            .skip::after { content: no-close-quote; }
+            .q::before { content: open-quote; }
+            .q::after { content: close-quote; }
+            #none { quotes: none; }
+            #unmatched::after { content: close-quote; }
+        </style>
+        <div id="w"><span id="unmatched">z</span><span class="skip"><span class="q">mid</span></span><span id="none"><q>flat</q></span></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let text = collect_text_by_id(&doc, &laid, "w");
+        // unmatched close-quote inserts nothing; .skip advances depth 0->1 silently so .q gets () ; quotes:none emits ""
+        assert_eq!(text, "z(mid)flat");
+    }
+
+    #[test]
+    fn quotes_author_before_after_mixed_with_counters_and_attr() {
+        let html = r#"<style>
+            #list { counter-reset: item; quotes: "<<" ">>"; }
+            .row { counter-increment: item; }
+            .row::before { content: counter(item) ":" attr(data-k) " " open-quote; }
+            .row::after { content: close-quote; }
+        </style>
+        <div id="list"><div class="row" data-k="A">one</div><div class="row" data-k="B">two</div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let text = collect_text_by_id(&doc, &laid, "list");
+        assert_eq!(text, "1:A <<one>>2:B <<two>>");
+    }
+
+    #[test]
+    fn attr_omitted_and_raw_string_fallback_vs_non_content_restriction() {
+        let html = r#"<style>
+            * { margin: 0; }
+            #c1::before { content: attr(data-msg, "fallback"); }
+            #c2::before { content: attr(data-missing); }
+            #box { width: 40px; height: 20px; width: attr(data-w); }
+            #box2 { width: 40px; height: 20px; width: attr(data-w raw-string, 90px); }
+        </style>
+        <div id="c1"></div><div id="c2">end</div><div id="box" data-w="120px"></div><div id="box2" data-w="120px"></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(collect_text_by_id(&doc, &laid, "c1"), "fallback");
+        assert_eq!(collect_text_by_id(&doc, &laid, "c2"), "end");
+        // omitted / raw-string produces a string token, not a length, so #box stays 40px and #box2 keeps 40px (raw-string succeeds as string, fails width grammar)
+        assert_eq!(layout_box_rect(&doc, &laid, "box").0.width, 400.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "box2").0.width, 400.0);
+    }
+
+    #[test]
+    fn attr_unit_types_px_em_percent_and_calc() {
+        let html = r#"<style>
+            * { margin: 0; }
+            #wrap { width: 200px; font-size: 20px; }
+            #px { height: 10px; width: attr(data-w px); }
+            #em { height: 10px; width: attr(data-w em); }
+            #pct { height: 10px; width: attr(data-w %); }
+            #clc { height: 10px; width: calc(attr(data-w px) + 15px); }
+            #bad { height: 10px; width: attr(data-w px, 35px); }
+        </style>
+        <div id="wrap">
+            <div id="px" data-w="75"></div>
+            <div id="em" data-w="3"></div>
+            <div id="pct" data-w="25"></div>
+            <div id="clc" data-w="45"></div>
+            <div id="bad" data-w="75px"></div>
+        </div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(layout_box_rect(&doc, &laid, "px").0.width, 75.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "em").0.width, 60.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "pct").0.width, 50.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "clc").0.width, 60.0);
+        // "75px" is invalid for unit `px` (expects bare number), falling back to 35px
+        assert_eq!(layout_box_rect(&doc, &laid, "bad").0.width, 35.0);
+    }
+
+    #[test]
+    fn attr_number_integer_and_color_types_with_fallback() {
+        let html = r##"<style>
+            * { margin: 0; }
+            #op { width: 20px; height: 20px; opacity: attr(data-op number, 0.25); }
+            #flex { display: flex; }
+            #a { width: 30px; height: 20px; order: attr(data-ord integer, 5); background: attr(data-bg color, #ff0000); }
+            #b { width: 30px; height: 20px; order: 2; background: #00aa00; }
+        </style>
+        <div id="op" data-op="0.5"></div>
+        <div id="flex"><div id="a" data-ord="notint" data-bg="#0000ff"></div><div id="b"></div></div>"##;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert!((layout_box_rect(&doc, &laid, "op").1 - 0.5).abs() < 1e-4);
+        let (ra, _) = layout_box_rect(&doc, &laid, "a");
+        let (rb, _) = layout_box_rect(&doc, &laid, "b");
+        // data-ord="notint" falls back to integer 5, placing #a after #b (order 2)
+        assert!(ra.x > rb.x, "a.x={} should be after b.x={}", ra.x, rb.x);
+        let canvas = paint_html_doc(html, 80.0, 60.0);
+        assert_eq!(&pixel_at(&canvas, 15, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 45, 30)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn attr_type_function_syntax_length_color_angle_universal() {
+        let html = r##"<style>
+            * { margin: 0; }
+            #len { height: 20px; width: attr(data-w type(<length>), 10px); }
+            #col { width: 20px; height: 20px; background: attr(data-c type(<color>), #00aa00); }
+            #uni { height: 20px; width: attr(data-u type(*), 15px); }
+            #fb { width: 20px; height: 20px; background: attr(data-c type(<color>), #ff0000); }
+        </style>
+        <div id="len" data-w="88px"></div>
+        <div id="col" data-c="#0000ff"></div>
+        <div id="uni" data-u="55px"></div>
+        <div id="fb" data-c="badcolor"></div>"##;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(layout_box_rect(&doc, &laid, "len").0.width, 88.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "uni").0.width, 55.0);
+        let canvas = paint_html_doc(html, 100.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 10, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 70)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn attr_cache_isolation_across_same_class_siblings() {
+        let html = r##"<style>
+            * { margin: 0; }
+            .same { height: 20px; width: attr(data-w px); background: attr(data-c color, #ff0000); }
+        </style>
+        <div id="s1" class="same" data-w="25" data-c="#ff0000"></div>
+        <div id="s2" class="same" data-w="95" data-c="#00aa00"></div>"##;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(layout_box_rect(&doc, &laid, "s1").0.width, 25.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "s2").0.width, 95.0);
+        let canvas = paint_html_doc(html, 120.0, 60.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 30)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn attr_through_var_and_live_attribute_mutation_updates_layout() {
+        let html = r#"<style>
+            * { margin: 0; }
+            #b { --val: attr(data-w px, 20px); width: var(--val); height: 20px; background: #0000ff; }
+        </style><div id="b" data-w="30"></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 200.0,
+                height: 60.0,
+            },
+        );
+        let w1 = {
+            let laid = host
+                .browser_mut()
+                .layout(Size {
+                    width: 200.0,
+                    height: 60.0,
+                })
+                .expect("l1");
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            layout_box_rect(&doc, &laid, "b").0.width
+        };
+        assert_eq!(w1, 30.0);
+        set_attr(&mut host, "b", "data-w", "110");
+        let w2 = {
+            let laid = host
+                .browser_mut()
+                .layout(Size {
+                    width: 200.0,
+                    height: 60.0,
+                })
+                .expect("l2");
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            layout_box_rect(&doc, &laid, "b").0.width
+        };
+        assert_eq!(w2, 110.0);
+    }
+
+    #[test]
+    fn quotes_and_typed_attr_at_supports_and_inheritance() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const ok = CSS.supports("quotes", "auto")
+                    && CSS.supports("quotes", "none")
+                    && CSS.supports("quotes", '"[" "]" "<" ">"')
+                    && !CSS.supports("quotes", '"single"')
+                    && !CSS.supports("quotes", "bogus")
+                    && CSS.supports("content", "attr(data-s)")
+                    && CSS.supports("width", "attr(data-w px)")
+                    && CSS.supports("color", "attr(data-c type(<color>), red)")
+                    && CSS.supports("width", "attr(data-w type(*))")
+                    && !CSS.supports("width", "attr(data-c color)")
+                    && !CSS.supports("width", "attr(data-w bogus)")
+                    && !CSS.supports("width", 'attr(data-w type("<length>"))');
+                document.getElementById("out").textContent = ok ? "PASS" : "FAIL";
+            </script>"#,
+        );
+    }
+}

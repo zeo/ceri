@@ -1,8 +1,11 @@
+mod archive;
 #[cfg(target_os = "linux")]
 mod deb;
 mod macos;
 #[cfg(target_os = "windows")]
 mod setup;
+mod sign;
+mod verify;
 
 use serde::Deserialize;
 use std::{
@@ -18,28 +21,51 @@ use std::{
 const MAX_BUNDLE_FILES: usize = 4096;
 const MAX_BUNDLE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
-const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH]\n\
+const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH] [--sign-key PATH]\n\
+       ceri_bundle --verify ARTIFACT [--public-key PATH] [--sig PATH]\n\
+       ceri_bundle --normalize ARCHIVE --output PATH\n\
 \n\
 Build a ceri app and package it: an app folder, and beside it a per-user setup\n\
 executable on Windows or a Debian package on Linux. The project folder holds the\n\
 app's Cargo.toml and its ceri.json.\n\
 \n\
 Options:\n\
-  -p, --project PATH  App project, defaults to the current directory\n\
-  -o, --output PATH   Bundle destination, defaults to ./dist\n\
-      --debug         Build the debug profile instead of release\n\
-  -h, --help          Show this help\n";
+  -p, --project PATH       App project, defaults to the current directory\n\
+  -o, --output PATH        Bundle destination, defaults to ./dist\n\
+      --sign-key PATH      Ed25519 32-byte raw or 64-hex seed for manifest, sbom, embedded, and detached .sig\n\
+      --debug              Build the debug profile instead of release\n\
+      --verify ARTIFACT    Verify SBOM/SHA-256, deep payload hashes, and Ed25519 signatures on .deb, .app, .tar.gz, .zip, .AppImage, or setup.exe\n\
+      --public-key PATH    Trusted Ed25519 32-byte raw or 64-hex public key for --verify\n\
+      --sig PATH           Explicit detached .sig path for --verify (defaults to <ARTIFACT>.sig if present)\n\
+      --normalize ARCHIVE  Deterministically normalize a .zip, .tar.gz, or .AppImage using SOURCE_DATE_EPOCH\n\
+  -h, --help               Show this help\n";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Options {
     output: PathBuf,
     project: PathBuf,
     release: bool,
+    sign_key: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
+struct VerifyOptions {
+    artifact: PathBuf,
+    public_key: Option<PathBuf>,
+    sig: Option<PathBuf>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct NormalizeOptions {
+    input: PathBuf,
+    output: PathBuf,
+}
+
+#[derive(Debug, Eq, PartialEq)]
 enum Action {
     Bundle(Options),
+    Verify(VerifyOptions),
+    Normalize(NormalizeOptions),
     Help,
 }
 
@@ -86,6 +112,7 @@ struct Target {
     kind: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Project {
     manifest: PathBuf,
     target_directory: PathBuf,
@@ -132,11 +159,64 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let Action::Bundle(options) = parse_args(env::args_os().skip(1))? else {
-        print!("{HELP}");
-        return Ok(());
-    };
+    match parse_args(env::args_os().skip(1))? {
+        Action::Help => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Action::Verify(verify_opts) => {
+            let line = run_verify(&verify_opts)?;
+            println!("{line}");
+            Ok(())
+        }
+        Action::Normalize(norm_opts) => {
+            let line = run_normalize(&norm_opts)?;
+            println!("{line}");
+            Ok(())
+        }
+        Action::Bundle(options) => run_bundle(options),
+    }
+}
 
+fn run_verify(options: &VerifyOptions) -> Result<String, Box<dyn Error>> {
+    let report = verify::verify_artifact_path(
+        &options.artifact,
+        options.public_key.as_deref(),
+        options.sig.as_deref(),
+    )?;
+    Ok(format!(
+        "verified {} {} {} sha256={} payload_sha256={} public_key={} key_id={} detached={} embedded={} manifest={} sbom={} deep_payload={} files={}",
+        report.kind.as_str(),
+        report.identifier,
+        report.app_version,
+        report.artifact_sha256,
+        report.payload_sha256,
+        sign::hex_encode(&report.public_key),
+        report.key_id,
+        report.detached_verified,
+        report.embedded_verified,
+        report.manifest_verified,
+        report.sbom_verified,
+        report.deep_payload_verified,
+        report.file_count,
+    ))
+}
+
+fn run_normalize(options: &NormalizeOptions) -> Result<String, Box<dyn Error>> {
+    let mtime =
+        sign::parse_source_date_epoch(env::var("SOURCE_DATE_EPOCH").ok().as_deref())?.unwrap_or(0);
+    let (kind, sha256) = archive::normalize_artifact_file(&options.input, &options.output, mtime)?;
+    Ok(format!(
+        "normalized {} {} sha256={} mtime={}",
+        kind,
+        options.output.display(),
+        sha256,
+        mtime,
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn run_bundle(options: Options) -> Result<(), Box<dyn Error>> {
     let project = Project::load(&options.project)?;
     let output = prepare_output(&options.output)?;
     let built = build(&project, options.release)?;
@@ -157,20 +237,82 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     project.sign(&executable)?;
     verify_bundle_manifest(&app, &executable_name(&project.binary))?;
+    let source_date_epoch =
+        sign::parse_source_date_epoch(env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
+    let sign_seed = match &options.sign_key {
+        Some(key_path) => {
+            let seed = sign::load_signing_seed(key_path)?;
+            sign::sign_app_manifest(
+                &app,
+                &project.identifier,
+                &project.version,
+                &executable_name(&project.binary),
+                &seed,
+            )?;
+            Some(seed)
+        }
+        None => None,
+    };
     println!("{}", executable.display());
     #[cfg(target_os = "windows")]
-    println!("{}", setup::write(&project, &app, &output)?.display());
+    {
+        let artifact = setup::write(&project, &app, &output, sign_seed.as_ref())?;
+        println!("{}", artifact.display());
+        if let Some(seed) = &sign_seed {
+            let (sig_path, _) = sign::sign_artifact_detached(
+                &artifact,
+                &project.identifier,
+                &project.version,
+                source_date_epoch,
+                seed,
+            )?;
+            println!("{}", sig_path.display());
+        }
+    }
     #[cfg(target_os = "linux")]
-    println!("{}", deb::write(&project, &app, &output)?.display());
+    {
+        let artifact = deb::write(&project, &app, &output, sign_seed.as_ref())?;
+        println!("{}", artifact.display());
+        if let Some(seed) = &sign_seed {
+            let (sig_path, _) = sign::sign_artifact_detached(
+                &artifact,
+                &project.identifier,
+                &project.version,
+                source_date_epoch,
+                seed,
+            )?;
+            println!("{}", sig_path.display());
+        }
+    }
     #[cfg(target_os = "macos")]
-    println!("{}", macos::write(&project, &app, &output)?.display());
+    {
+        let app_dir = macos::write(&project, &app, &output, sign_seed.as_ref())?;
+        println!("{}", app_dir.display());
+        if let Some(seed) = &sign_seed {
+            let archive = macos::archive_path(&project, &output);
+            let (sig_path, _) = sign::sign_artifact_detached(
+                &archive,
+                &project.identifier,
+                &project.version,
+                source_date_epoch,
+                seed,
+            )?;
+            println!("{}", sig_path.display());
+        }
+    }
     Ok(())
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
     let mut output = None;
     let mut project = None;
+    let mut sign_key = None;
+    let mut verify_artifact = None;
+    let mut normalize_input = None;
+    let mut public_key = None;
+    let mut sig_path = None;
     let mut release = true;
+    let mut saw_debug = false;
     let mut args = args.into_iter();
 
     while let Some(argument) = args.next() {
@@ -178,10 +320,16 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
             Some("-h" | "--help") => return Ok(Action::Help),
             Some("--debug") => {
                 release = false;
+                saw_debug = true;
                 continue;
             }
             Some("-o" | "--output") => &mut output,
             Some("-p" | "--project") => &mut project,
+            Some("--sign-key") => &mut sign_key,
+            Some("--verify") => &mut verify_artifact,
+            Some("--normalize") => &mut normalize_input,
+            Some("--public-key") => &mut public_key,
+            Some("--sig") => &mut sig_path,
             _ => {
                 return Err(invalid_input(format!(
                     "unknown argument {}",
@@ -199,10 +347,45 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
         *slot = Some(PathBuf::from(value));
     }
 
+    if let Some(input) = normalize_input {
+        if verify_artifact.is_some()
+            || project.is_some()
+            || sign_key.is_some()
+            || public_key.is_some()
+            || sig_path.is_some()
+            || saw_debug
+        {
+            return Err(invalid_input(
+                "--normalize cannot be combined with --verify, --project, --sign-key, --public-key, --sig, or --debug",
+            ));
+        }
+        let output = output.ok_or_else(|| invalid_input("--normalize requires --output <path>"))?;
+        return Ok(Action::Normalize(NormalizeOptions { input, output }));
+    }
+
+    if let Some(artifact) = verify_artifact {
+        if output.is_some() || project.is_some() || sign_key.is_some() || saw_debug {
+            return Err(invalid_input(
+                "--verify cannot be combined with --project, --output, --sign-key, or --debug",
+            ));
+        }
+        return Ok(Action::Verify(VerifyOptions {
+            artifact,
+            public_key,
+            sig: sig_path,
+        }));
+    }
+    if public_key.is_some() || sig_path.is_some() {
+        return Err(invalid_input(
+            "--public-key and --sig require --verify <artifact>",
+        ));
+    }
+
     Ok(Action::Bundle(Options {
         output: output.unwrap_or_else(|| PathBuf::from("dist")),
         project: project.unwrap_or_else(|| PathBuf::from(".")),
         release,
+        sign_key,
     }))
 }
 
@@ -494,6 +677,11 @@ fn validate_resource_entries(
                 "resource destination {normalized_dest} collides with main executable"
             ));
         }
+        if sign::is_signature_metadata_file(&normalized_dest) {
+            return Err(format!(
+                "resource destination {normalized_dest} is reserved for manifest signatures"
+            ));
+        }
         if !seen.insert(lower) {
             return Err(format!(
                 "duplicate case-insensitive resource destination {normalized_dest}"
@@ -505,13 +693,22 @@ fn validate_resource_entries(
 }
 
 fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifestSummary, String> {
+    verify_bundle_manifest_with_limits(app, executable, MAX_BUNDLE_FILES, MAX_BUNDLE_TOTAL_BYTES)
+}
+
+fn verify_bundle_manifest_with_limits(
+    app: &Path,
+    executable: &str,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> Result<BundleManifestSummary, String> {
     let files = app_files(app).map_err(|error| error.to_string())?;
     if files.is_empty() {
         return Err("bundle app directory contains no files".to_string());
     }
-    if files.len() > MAX_BUNDLE_FILES {
+    if files.len() > max_files {
         return Err(format!(
-            "bundle contains {} files, exceeding {MAX_BUNDLE_FILES} limit",
+            "bundle contains {} files, exceeding {max_files} limit",
             files.len()
         ));
     }
@@ -541,9 +738,9 @@ fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifest
         total_bytes = total_bytes
             .checked_add(len)
             .ok_or_else(|| "bundle total size overflow".to_string())?;
-        if total_bytes > MAX_BUNDLE_TOTAL_BYTES {
+        if total_bytes > max_total_bytes {
             return Err(format!(
-                "bundle size {total_bytes} exceeds {MAX_BUNDLE_TOTAL_BYTES} byte limit"
+                "bundle size {total_bytes} exceeds {max_total_bytes} byte limit"
             ));
         }
         if relative.eq_ignore_ascii_case(executable) {
@@ -560,6 +757,29 @@ fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifest
         total_bytes,
         executable_bytes,
     })
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot stat {label} {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} {} must be a regular file (symlinks are not allowed)",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} {} size {} exceeds {max_bytes} byte limit",
+            path.display(),
+            meta.len()
+        ));
+    }
+    std::fs::read(path).map_err(|error| format!("cannot read {label} {}: {error}", path.display()))
 }
 
 fn cargo() -> OsString {
@@ -593,6 +813,13 @@ fn prepare_output(requested: &Path) -> io::Result<PathBuf> {
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    let root_meta = std::fs::symlink_metadata(source)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(invalid_input(format!(
+            "app resource tree root cannot be a symbolic link: {}",
+            source.display()
+        )));
+    }
     std::fs::create_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
@@ -615,6 +842,13 @@ fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
 
 // every file under the app folder as its path there, with forward slashes, in a stable order
 fn app_files(app: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let root_meta = std::fs::symlink_metadata(app)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(invalid_input(format!(
+            "app bundle root cannot be a symbolic link: {}",
+            app.display()
+        )));
+    }
     let mut files = Vec::new();
     let mut pending = vec![app.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -695,6 +929,7 @@ mod tests {
                 output: PathBuf::from("dist"),
                 project: PathBuf::from("."),
                 release: true,
+                sign_key: None,
             }
         );
     }
@@ -707,6 +942,8 @@ mod tests {
             OsString::from("../clip"),
             OsString::from("--output"),
             OsString::from("artifacts/ceri"),
+            OsString::from("--sign-key"),
+            OsString::from("keys/release.ed25519"),
         ])
         .unwrap() else {
             panic!("expected bundle options");
@@ -718,6 +955,7 @@ mod tests {
                 output: PathBuf::from("artifacts/ceri"),
                 project: PathBuf::from("../clip"),
                 release: false,
+                sign_key: Some(PathBuf::from("keys/release.ed25519")),
             }
         );
     }
@@ -834,6 +1072,160 @@ mod tests {
         assert_eq!(summary.executable_bytes, 17);
         assert_eq!(summary.total_bytes, 22);
 
+        // file-count and total-byte caps fail cleanly
+        assert!(verify_bundle_manifest_with_limits(&dir, &exe, 1, 1024).is_err());
+        assert!(verify_bundle_manifest_with_limits(&dir, &exe, 10, 21).is_err());
+        assert!(verify_bundle_manifest_with_limits(&dir, &exe, 2, 22).is_ok());
+
+        // bounded regular file reader rejects directories and oversized files
+        assert!(read_regular_file_bounded(&dir.join("assets"), 1024, "asset").is_err());
+        assert!(read_regular_file_bounded(&dir.join(&exe), 8, "exe").is_err());
+        assert_eq!(
+            read_regular_file_bounded(&dir.join(&exe), 17, "exe")
+                .unwrap()
+                .len(),
+            17
+        );
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.join("assets/escape.txt");
+            std::os::unix::fs::symlink(dir.join(&exe), &link_file).unwrap();
+            assert!(app_files(&dir).is_err());
+            assert!(verify_bundle_manifest(&dir, &exe).is_err());
+            assert!(read_regular_file_bounded(&link_file, 1024, "link").is_err());
+            let dst = dir.join("copy_out");
+            assert!(copy_tree(&dir.join("assets"), &dst).is_err());
+            let _ = std::fs::remove_file(&link_file);
+
+            let link_root = dir.parent().unwrap().join(format!(
+                "ceri-manifest-rootlink-{}-{nonce}",
+                std::process::id()
+            ));
+            std::os::unix::fs::symlink(&dir, &link_root).unwrap();
+            assert!(app_files(&link_root).is_err());
+            let _ = std::fs::remove_file(&link_root);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ed25519_signed_manifest_verifies_offline_and_rejects_tampered_payloads() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("ceri-sign-main-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        let exe = executable_name("signed_demo");
+        std::fs::write(app.join(&exe), b"BINARY_PAYLOAD_V1").unwrap();
+        std::fs::write(app.join("assets/config.json"), b"{\"mode\":\"ok\"}").unwrap();
+
+        let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let key_hex_path = root.join("release.key");
+        std::fs::write(&key_hex_path, format!("{seed_hex}\n")).unwrap();
+        let seed = sign::load_signing_seed(&key_hex_path).expect("hex key loads");
+        let raw_key_path = root.join("release.raw");
+        std::fs::write(&raw_key_path, seed).unwrap();
+        assert_eq!(sign::load_signing_seed(&raw_key_path).unwrap(), seed);
+        let pub_key = sign::ed25519_public_key(&seed);
+
+        let env_sig = sign::sign_app_manifest(&app, "dev.ceri.signed", "1.0.0", &exe, &seed)
+            .expect("manifest signs");
+        assert_eq!(env_sig.algorithm, "ed25519");
+
+        // valid offline verification succeeds
+        let verified = sign::verify_manifest_signature(&app, &pub_key).expect("verify ok");
+        assert_eq!(verified.manifest.identifier, "dev.ceri.signed");
+        assert_eq!(verified.manifest.files.len(), 2);
+
+        // wrong trusted public key fails
+        let wrong_pk = sign::ed25519_public_key(&[0x55u8; 32]);
+        assert!(sign::verify_manifest_signature(&app, &wrong_pk).is_err());
+
+        // extra unsigned file fails
+        std::fs::write(app.join("assets/rogue.bin"), b"evil").unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::remove_file(app.join("assets/rogue.bin")).unwrap();
+
+        // tampered executable payload fails
+        std::fs::write(app.join(&exe), b"BINARY_PAYLOAD_V2").unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::write(app.join(&exe), b"BINARY_PAYLOAD_V1").unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_ok());
+
+        // tampered manifest json fails signature verification
+        let manifest_path = app.join(sign::MANIFEST_FILENAME);
+        let orig = std::fs::read(&manifest_path).unwrap();
+        let tampered = String::from_utf8(orig.clone())
+            .unwrap()
+            .replace("1.0.0", "1.0.1");
+        std::fs::write(&manifest_path, tampered).unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::write(&manifest_path, orig).unwrap();
+
+        // tampered sbom json fails verification and missing sbom fails when bound in envelope
+        let sbom_path = app.join(sign::SBOM_FILENAME);
+        let orig_sbom = std::fs::read(&sbom_path).expect("sbom written");
+        let bad_sbom = String::from_utf8(orig_sbom.clone())
+            .unwrap()
+            .replace("1.0.0", "2.0.0");
+        std::fs::write(&sbom_path, bad_sbom).unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::remove_file(&sbom_path).unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::write(&sbom_path, orig_sbom).unwrap();
+        let verified_sbom = sign::verify_manifest_signature(&app, &pub_key).expect("restored sbom");
+        assert!(verified_sbom.sbom_verified);
+
+        // resource colliding with signature metadata is rejected
+        let mut collide = BTreeMap::new();
+        collide.insert(
+            PathBuf::from("m.json"),
+            PathBuf::from(sign::MANIFEST_FILENAME),
+        );
+        assert!(validate_resource_entries(Path::new("proj"), "demo", &collide).is_err());
+        let mut collide_sbom = BTreeMap::new();
+        collide_sbom.insert(PathBuf::from("s.json"), PathBuf::from(sign::SBOM_FILENAME));
+        assert!(validate_resource_entries(Path::new("proj"), "demo", &collide_sbom).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_parses_verify_flags_and_rejects_conflicting_combinations() {
+        assert_eq!(
+            parse_args(["--verify", "dist/demo.deb"].map(OsString::from)).unwrap(),
+            Action::Verify(VerifyOptions {
+                artifact: PathBuf::from("dist/demo.deb"),
+                public_key: None,
+                sig: None,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "--verify",
+                    "dist/demo-setup.exe",
+                    "--public-key",
+                    "keys/release.pub",
+                    "--sig",
+                    "dist/custom.sig",
+                ]
+                .map(OsString::from)
+            )
+            .unwrap(),
+            Action::Verify(VerifyOptions {
+                artifact: PathBuf::from("dist/demo-setup.exe"),
+                public_key: Some(PathBuf::from("keys/release.pub")),
+                sig: Some(PathBuf::from("dist/custom.sig")),
+            })
+        );
+        assert!(parse_args(["--verify", "a.deb", "--debug"].map(OsString::from)).is_err());
+        assert!(parse_args(["--verify", "a.deb", "-o", "out"].map(OsString::from)).is_err());
+        assert!(parse_args(["--public-key", "k.pub"].map(OsString::from)).is_err());
+        assert!(parse_args(["--sig", "a.sig"].map(OsString::from)).is_err());
     }
 }

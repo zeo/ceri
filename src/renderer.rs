@@ -2,7 +2,6 @@
 // bounded restart, and engine-owned recovery page fallback
 
 use crate::assets::{AssetOrigin, AssetRoute, RequestTarget};
-use crate::print::PdfPrintProvider;
 use crate::sandbox::{SandboxedChild, SandboxedCommand};
 use crate::video::DesktopVideo;
 use ceri_engine::{
@@ -12,9 +11,8 @@ use ceri_engine::{
     GpuBindingResource, GpuBufferDescriptor, GpuBufferUsage, GpuComputePipelineDescriptor,
     GpuShaderSource, Grant, HardwareAcceleration, HostBridge, HostGpu, HostImageDecoder,
     HostRuntimeInfo, ImageDecodeOptions, ImageDecoderConfig, InputEvent, KeyModifiers, MediaBytes,
-    NavigationError, PointerButton, PrintOptions, PrintProvider, Resource, ResourceBundle,
-    ResourceProvider, ScriptDialogs, Size, VideoDecoderConfig, VideoDecoderQueue, mime_type_for,
-    png_from_rgba,
+    NavigationError, PointerButton, PrintOptions, Resource, ResourceBundle, ResourceProvider,
+    ScriptDialogs, Size, VideoDecoderConfig, VideoDecoderQueue, mime_type_for, png_from_rgba,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -432,8 +430,24 @@ fn read_frame_into(reader: &mut impl Read, buf: &mut Vec<u8>) -> Result<u8, IpcE
             "incoming frame length {len} exceeds limit {limit}"
         )));
     }
-    buf.resize(len, 0);
-    reader.read_exact(buf).map_err(IpcError::from_io)?;
+    buf.clear();
+    if len <= IPC_PIPE_BUF_SIZE {
+        buf.resize(len, 0);
+        reader.read_exact(buf).map_err(IpcError::from_io)?;
+        return Ok(tag);
+    }
+    // read large frames in bounded chunks so truncated headers cannot force an early 64 mib alloc
+    let mut filled = 0usize;
+    while filled < len {
+        let step = (len - filled).min(IPC_PIPE_BUF_SIZE);
+        buf.resize(filled + step, 0);
+        if let Err(err) = reader.read_exact(&mut buf[filled..filled + step]) {
+            buf.clear();
+            buf.shrink_to(IPC_PIPE_BUF_SIZE);
+            return Err(IpcError::from_io(err));
+        }
+        filled += step;
+    }
     Ok(tag)
 }
 
@@ -1504,6 +1518,8 @@ enum WorkerMessage {
         handled: bool,
         tasks_run: usize,
         frame_requested: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ime_cursor_area: Option<[i32; 4]>,
         error: Option<String>,
     },
     EventAck {
@@ -2017,6 +2033,78 @@ fn worker_bridge_capabilities(grants: Vec<WireGrant>) -> Capabilities {
     Capabilities::new(all)
 }
 
+fn decode_host_message(tag: u8, payload: &[u8]) -> Result<HostMessage, IpcError> {
+    let limit = frame_size_limit(tag)?;
+    if payload.len() > limit {
+        return Err(IpcError::Protocol(format!(
+            "incoming host frame length {} exceeds limit {limit}",
+            payload.len()
+        )));
+    }
+    match tag {
+        FRAME_RENDER_REQ => {
+            let bytes: [u8; 8] = payload.try_into().map_err(|_| {
+                IpcError::Protocol(format!(
+                    "invalid render request frame length {}",
+                    payload.len()
+                ))
+            })?;
+            Ok(HostMessage::Render {
+                request_id: u64::from_le_bytes(bytes),
+            })
+        }
+        FRAME_JSON => {
+            let message: HostMessage = serde_json::from_slice(payload)
+                .map_err(|error| IpcError::Protocol(format!("invalid host message: {error}")))?;
+            if let HostMessage::Init {
+                width,
+                height,
+                scale,
+                ..
+            } = &message
+            {
+                let valid_dims = width.is_finite()
+                    && height.is_finite()
+                    && scale.is_finite()
+                    && *width > 0.0
+                    && *height > 0.0
+                    && *scale > 0.0
+                    && *width <= 16384.0
+                    && *height <= 16384.0
+                    && *scale <= 64.0;
+                if !valid_dims {
+                    return Err(IpcError::Protocol(format!(
+                        "invalid init viewport {width}x{height}@{scale}"
+                    )));
+                }
+            }
+            Ok(message)
+        }
+        FRAME_SERVICE_REQ => {
+            decode_service_frame(payload, false).map(|frame| HostMessage::Service(Box::new(frame)))
+        }
+        other => Err(IpcError::Protocol(format!(
+            "unexpected host frame tag {other}"
+        ))),
+    }
+}
+
+fn decode_worker_message(tag: u8, payload: &[u8]) -> Result<WorkerMessage, IpcError> {
+    if tag != FRAME_JSON {
+        return Err(IpcError::Protocol(format!(
+            "unexpected worker json frame tag {tag}"
+        )));
+    }
+    let limit = frame_size_limit(FRAME_JSON)?;
+    if payload.len() > limit {
+        return Err(IpcError::Protocol(format!(
+            "incoming worker frame length {} exceeds limit {limit}",
+            payload.len()
+        )));
+    }
+    serde_json::from_slice(payload).map_err(|error| IpcError::Protocol(error.to_string()))
+}
+
 #[inline(never)]
 fn recv_host_message(
     channel: &SharedChannel,
@@ -2027,27 +2115,9 @@ fn recv_host_message(
         Err(IpcError::Disconnected(_)) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    match tag {
-        FRAME_RENDER_REQ => {
-            let bytes: [u8; 8] = rx_buf
-                .as_slice()
-                .try_into()
-                .map_err(|_| format!("invalid render request frame length {}", rx_buf.len()))?;
-            Ok(Some(HostMessage::Render {
-                request_id: u64::from_le_bytes(bytes),
-            }))
-        }
-        FRAME_JSON => {
-            let message = serde_json::from_slice(rx_buf)
-                .map_err(|error| format!("invalid host message: {error}"))?;
-            Ok(Some(message))
-        }
-        FRAME_SERVICE_REQ => {
-            let frame = decode_service_frame(rx_buf, false).map_err(|error| error.to_string())?;
-            Ok(Some(HostMessage::Service(Box::new(frame))))
-        }
-        other => Err(format!("unexpected host frame tag {other}")),
-    }
+    decode_host_message(tag, rx_buf)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 #[inline(never)]
@@ -2232,6 +2302,7 @@ fn worker_handle_input(
             handled: result.handled,
             tasks_run: result.tasks_run,
             frame_requested: result.frame_requested,
+            ime_cursor_area: result.ime_cursor_area,
             error: None,
         },
         Err(error) => WorkerMessage::InputAck {
@@ -2239,6 +2310,7 @@ fn worker_handle_input(
             handled: false,
             tasks_run: 0,
             frame_requested: false,
+            ime_cursor_area: None,
             error: Some(error.to_string()),
         },
     };
@@ -2712,8 +2784,13 @@ fn worker_exec_print_pdf(
         max_pages: req.max_pages.min(200),
     };
     let doc = engine.render_print_pages(options)?;
+    let accessibility = engine.accessibility_snapshot();
     let page_count = doc.pages.len();
-    let pdf = PdfPrintProvider.render_pdf(&doc)?;
+    let pdf = crate::print::encode_tagged_pdf(
+        &doc,
+        accessibility.as_ref(),
+        &crate::print::PdfUaOptions::default(),
+    )?;
     if pdf.len() > MAX_PRINT_IPC_PDF_BYTES {
         return Err(format!(
             "rendered pdf {} exceeds ipc limit {MAX_PRINT_IPC_PDF_BYTES}",
@@ -3077,6 +3154,7 @@ pub struct InputOutcome {
     pub handled: bool,
     pub tasks_run: usize,
     pub frame_requested: bool,
+    pub ime_cursor_area: Option<[i32; 4]>,
     pub recovered_from_crash: bool,
     pub in_recovery_page: bool,
 }
@@ -3090,17 +3168,20 @@ pub struct MemoryPressureOutcome {
 }
 
 // reads framed worker responses on a dedicated thread so windows and unix pipes both support
+const MAX_CRASH_REPORTS: usize = 64;
+
 // bounded watchdog timeouts without blocking host recovery
 struct IpcFrameReader {
     rx: mpsc::Receiver<Result<(u8, Vec<u8>), IpcError>>,
     recycle_tx: mpsc::SyncSender<Vec<u8>>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl IpcFrameReader {
     fn spawn(read_pipe: File) -> Result<Self, String> {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<(u8, Vec<u8>), IpcError>>(4);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("ceri-ipc-rx".to_string())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, read_pipe);
@@ -3123,7 +3204,17 @@ impl IpcFrameReader {
         Ok(Self {
             rx: frame_rx,
             recycle_tx,
+            join: Some(join),
         })
+    }
+
+    // must be called after the worker child has exited so read_pipe returns eof promptly
+    fn close_and_join(mut self) {
+        let join = self.join.take();
+        drop(self);
+        if let Some(handle) = join {
+            let _ = handle.join();
+        }
     }
 
     fn recv_into(&self, dst: &mut Vec<u8>, deadline: std::time::Instant) -> Result<u8, IpcError> {
@@ -3287,6 +3378,25 @@ impl SandboxedRenderer {
         &self.config.window_label
     }
 
+    pub fn current_url(&self) -> Option<&str> {
+        self.current_url.as_deref()
+    }
+
+    pub fn current_origin(&self) -> Option<String> {
+        self.current_url.as_deref().and_then(origin_of_url)
+    }
+
+    // replaces the worker process cleanly when crossing a site-isolation origin boundary
+    pub fn recycle_process_for_origin_swap(&mut self) -> Result<u64, String> {
+        self.shutdown();
+        self.last_frame = None;
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
+        self.recovery = None;
+        self.start_worker()?;
+        Ok(self.epoch)
+    }
+
     pub fn viewport(&self) -> Size {
         self.config.viewport
     }
@@ -3356,30 +3466,50 @@ impl SandboxedRenderer {
 
     // non-blocking process health check; transitions to restart or recovery if the worker died
     pub fn check_alive(&mut self) -> Option<CrashReport> {
+        let report = self.poll_child_crash()?;
+        self.reap_and_handle(report.clone());
+        Some(report)
+    }
+
+    fn poll_child_crash(&mut self) -> Option<CrashReport> {
         let pid = self.child.as_ref()?.id();
         match self.child.as_mut()?.try_wait() {
             Ok(Some(code)) => {
                 // clear child immediately once reaped so we never signal a reused pid
                 self.child = None;
-                let report = CrashReport {
+                Some(CrashReport {
                     pid,
                     exit_code: Some(code),
                     reason: format!("renderer process {pid} exited unexpectedly (code {code})"),
-                };
-                self.reap_and_handle(report.clone());
-                Some(report)
+                })
             }
             Ok(None) => None,
             Err(error) => {
-                let report = CrashReport {
+                self.child = None;
+                Some(CrashReport {
                     pid,
                     exit_code: None,
                     reason: error.to_string(),
-                };
-                self.reap_and_handle(report.clone());
-                Some(report)
+                })
             }
         }
+    }
+
+    fn record_crash(&mut self, report: CrashReport) {
+        if self.crashes.len() >= MAX_CRASH_REPORTS {
+            self.crashes.remove(0);
+        }
+        self.crashes.push(report);
+    }
+
+    fn force_recovery_with_report(&mut self, report: CrashReport) {
+        self.teardown_worker(false);
+        self.last_frame = None;
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
+        let detail = report.reason.clone();
+        self.record_crash(report);
+        self.enter_recovery(&detail);
     }
 
     // kills the live worker process without entering intentional shutdown, used for crash testing
@@ -3472,6 +3602,7 @@ impl SandboxedRenderer {
                 handled: false,
                 tasks_run: 0,
                 frame_requested: false,
+                ime_cursor_area: None,
                 recovered_from_crash: false,
                 in_recovery_page: true,
             });
@@ -3488,12 +3619,14 @@ impl SandboxedRenderer {
                     handled,
                     tasks_run,
                     frame_requested,
+                    ime_cursor_area,
                     ..
                 }) if reply_id == request_id => {
                     return Ok(InputOutcome {
                         handled,
                         tasks_run,
                         frame_requested,
+                        ime_cursor_area,
                         recovered_from_crash,
                         in_recovery_page: false,
                     });
@@ -3504,6 +3637,7 @@ impl SandboxedRenderer {
                             handled: false,
                             tasks_run: 0,
                             frame_requested: true,
+                            ime_cursor_area: None,
                             recovered_from_crash: false,
                             in_recovery_page: true,
                         });
@@ -3516,6 +3650,7 @@ impl SandboxedRenderer {
                             handled: false,
                             tasks_run: 0,
                             frame_requested: true,
+                            ime_cursor_area: None,
                             recovered_from_crash: false,
                             in_recovery_page: true,
                         });
@@ -3628,6 +3763,7 @@ impl SandboxedRenderer {
             handled: false,
             tasks_run: 0,
             frame_requested: false,
+            ime_cursor_area: None,
             recovered_from_crash: false,
             in_recovery_page: self.recovery.is_some(),
         })
@@ -4144,31 +4280,46 @@ impl SandboxedRenderer {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    fn teardown_worker(&mut self, graceful: bool) {
         let already_exited = self
             .child
             .as_mut()
             .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
-        if !already_exited && let Some(writer) = self.writer.as_mut() {
+        if graceful
+            && !already_exited
+            && let Some(writer) = self.writer.as_mut()
+        {
             let _ = write_json(writer, &HostMessage::Shutdown);
         }
-        // drop pipes immediately so a hung worker never blocks host shutdown or Drop
+        // drop write pipe first so worker sees stdin eof, reap child, then join reader thread
         self.writer = None;
-        self.reader = None;
-        if let Some(mut child) = self.child.take() {
-            if already_exited {
-                return;
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
-            while std::time::Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+        if let Some(mut child) = self.child.take()
+            && !already_exited
+        {
+            let mut reaped = false;
+            if graceful {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                while std::time::Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        reaped = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if !reaped {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
+        if let Some(reader) = self.reader.take() {
+            reader.close_and_join();
+        }
+        self.rx_buf = Vec::new();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.teardown_worker(true);
     }
 
     fn next_id(&mut self) -> u64 {
@@ -4213,35 +4364,65 @@ impl SandboxedRenderer {
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
-        // reaps child automatically if any early handshake step returns an error
-        struct ChildGuard(Option<SandboxedChild>);
-        impl Drop for ChildGuard {
+        // reaps child and joins reader thread automatically if any early handshake step fails
+        struct SpawnGuard {
+            child: Option<SandboxedChild>,
+            reader: Option<IpcFrameReader>,
+        }
+        impl Drop for SpawnGuard {
             fn drop(&mut self) {
-                if let Some(mut child) = self.0.take()
-                    && !matches!(child.try_wait(), Ok(Some(_)))
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                #[cfg(test)]
+                let reap_start = std::time::Instant::now();
+                #[cfg(test)]
+                let mut reaped: Option<(u32, Option<i32>)> = None;
+                if let Some(mut child) = self.child.take() {
+                    #[cfg(test)]
+                    let pid = child.id();
+                    let status = match child.try_wait() {
+                        Ok(Some(code)) => Some(code),
+                        _ => {
+                            let _ = child.kill();
+                            child.wait().ok()
+                        }
+                    };
+                    #[cfg(test)]
+                    {
+                        reaped = Some((pid, status));
+                    }
+                    let _ = status;
+                }
+                if let Some(reader) = self.reader.take() {
+                    reader.close_and_join();
+                }
+                #[cfg(test)]
+                if let Some((pid, status)) = reaped {
+                    tests::record_spawn_guard_reap(pid, status, reap_start.elapsed());
                 }
             }
         }
 
         let cmd = self.build_command();
-        let mut guard = ChildGuard(Some(cmd.spawn().map_err(|error| error.to_string())?));
+        let mut guard = SpawnGuard {
+            child: Some(cmd.spawn().map_err(|error| error.to_string())?),
+            reader: None,
+        };
         let (read_pipe, write_pipe) = guard
-            .0
+            .child
             .as_mut()
             .expect("child present")
             .take_ipc()
             .ok_or_else(|| "sandboxed child did not expose ipc pipes".to_string())?;
-        let reader = IpcFrameReader::spawn(read_pipe)?;
+        guard.reader = Some(IpcFrameReader::spawn(read_pipe)?);
         let mut writer = BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, write_pipe);
 
         // allow enough startup headroom for cold process launch even with tight request timeouts
         let handshake_deadline =
             std::time::Instant::now() + self.config.request_timeout.max(Duration::from_secs(5));
         let mut payload = Vec::new();
-        let tag = reader
+        let tag = guard
+            .reader
+            .as_ref()
+            .expect("reader present")
             .recv_into(&mut payload, handshake_deadline)
             .map_err(|error| error.to_string())?;
         if tag != FRAME_JSON {
@@ -4275,8 +4456,8 @@ impl SandboxedRenderer {
         )
         .map_err(|error| error.to_string())?;
 
-        self.child = guard.0.take();
-        self.reader = Some(reader);
+        self.child = guard.child.take();
+        self.reader = guard.reader.take();
         self.writer = Some(writer);
         self.worker_sandboxed = sandboxed;
         self.epoch = next_epoch;
@@ -4309,8 +4490,7 @@ impl SandboxedRenderer {
                     continue;
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
-                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    let reply = decode_worker_message(FRAME_JSON, &self.rx_buf)?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             callbacks += 1;
@@ -4412,8 +4592,7 @@ impl SandboxedRenderer {
                     return Ok(true);
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
-                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    let reply = decode_worker_message(FRAME_JSON, &self.rx_buf)?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             callbacks += 1;
@@ -4602,8 +4781,7 @@ impl SandboxedRenderer {
                     res?;
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
-                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    let reply = decode_worker_message(FRAME_JSON, &self.rx_buf)?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             callbacks += 1;
@@ -4807,15 +4985,12 @@ impl SandboxedRenderer {
     }
 
     fn reap_and_handle(&mut self, report: CrashReport) -> bool {
-        self.writer = None;
-        self.reader = None;
+        self.teardown_worker(false);
         self.last_frame = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
         let detail = report.reason.clone();
-        self.crashes.push(report);
+        self.record_crash(report);
         if self.restarts < self.config.max_restarts {
             self.restarts = self.restarts.saturating_add(1);
             if self.start_worker().is_ok() {
@@ -4840,7 +5015,7 @@ impl SandboxedRenderer {
                             } else {
                                 (0, None)
                             };
-                        self.crashes.push(CrashReport {
+                        self.record_crash(CrashReport {
                             pid: restarted_pid,
                             exit_code: restarted_code,
                             reason: nav_reason.clone(),
@@ -4857,13 +5032,10 @@ impl SandboxedRenderer {
     }
 
     fn enter_recovery(&mut self, detail: &str) {
-        self.writer = None;
-        self.reader = None;
+        self.teardown_worker(false);
         self.last_frame = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
         let url = self
             .current_url
             .clone()
@@ -4918,12 +5090,61 @@ impl Drop for SandboxedRenderer {
     }
 }
 
-// coordinates multiple isolated sandboxed renderer windows with per-window crash recovery,
-// focus tracking, and cross-window event fan-out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrashBackoffPolicy {
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub window_ms: u64,
+    pub max_restarts_in_window: u32,
+}
+
+impl Default for CrashBackoffPolicy {
+    fn default() -> Self {
+        Self {
+            base_delay_ms: 50,
+            max_delay_ms: 2_000,
+            window_ms: 30_000,
+            max_restarts_in_window: 3,
+        }
+    }
+}
+
+impl CrashBackoffPolicy {
+    pub fn delay_ms_for_attempt(&self, attempt: u32) -> u64 {
+        if attempt == 0 || self.base_delay_ms == 0 {
+            return 0;
+        }
+        let shift = attempt.saturating_sub(1).min(30);
+        let factor = 1u64 << shift;
+        self.base_delay_ms
+            .saturating_mul(factor)
+            .min(self.max_delay_ms)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RendererPoolTelemetry {
+    pub total_opens: u64,
+    pub total_crashes: u64,
+    pub total_recoveries: u64,
+    pub backoff_throttles: u64,
+    pub crash_loops_tripped: u64,
+    pub total_backoff_ms: u64,
+    pub site_isolation_swaps: u64,
+    pub cross_origin_broadcasts_blocked: u64,
+}
+
+// coordinates multiple isolated sandboxed renderer windows with per-origin site isolation,
+// crash-loop exponential backoff, focus tracking, and cross-window event fan-out
 pub struct SandboxedRendererPool {
     windows: BTreeMap<String, SandboxedRenderer>,
+    window_origins: BTreeMap<String, String>,
+    crash_history: BTreeMap<String, VecDeque<std::time::Instant>>,
     focused: Option<String>,
     max_windows: usize,
+    site_isolation: bool,
+    backoff_policy: CrashBackoffPolicy,
+    telemetry: RendererPoolTelemetry,
 }
 
 impl SandboxedRendererPool {
@@ -4934,13 +5155,112 @@ impl SandboxedRendererPool {
     pub fn with_max_windows(max_windows: usize) -> Self {
         Self {
             windows: BTreeMap::new(),
+            window_origins: BTreeMap::new(),
+            crash_history: BTreeMap::new(),
             focused: None,
             max_windows: max_windows.max(1),
+            site_isolation: true,
+            backoff_policy: CrashBackoffPolicy::default(),
+            telemetry: RendererPoolTelemetry::default(),
         }
+    }
+
+    pub fn with_site_isolation(mut self, enabled: bool) -> Self {
+        self.site_isolation = enabled;
+        self
+    }
+
+    pub fn site_isolation(&self) -> bool {
+        self.site_isolation
+    }
+
+    pub fn with_backoff_policy(mut self, policy: CrashBackoffPolicy) -> Self {
+        self.backoff_policy = policy;
+        self
+    }
+
+    pub fn backoff_policy(&self) -> CrashBackoffPolicy {
+        self.backoff_policy
+    }
+
+    pub fn telemetry(&self) -> RendererPoolTelemetry {
+        self.telemetry
+    }
+
+    pub fn window_origin(&self, label: &str) -> Option<String> {
+        self.window_origins.get(label).cloned().or_else(|| {
+            self.windows
+                .get(label)
+                .and_then(SandboxedRenderer::current_origin)
+        })
+    }
+
+    pub fn windows_for_origin(&self, origin: &str) -> Vec<String> {
+        let needle = origin.to_ascii_lowercase();
+        self.windows
+            .keys()
+            .filter(|label| {
+                self.window_origin(label)
+                    .is_some_and(|o| o.eq_ignore_ascii_case(&needle))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn reset_window_backoff(&mut self, label: &str) {
+        self.crash_history.remove(label);
+    }
+
+    // locks a window to an origin; swaps the worker process if site isolation detects an origin change
+    pub fn lock_window_origin(&mut self, label: &str, origin: &str) -> Result<bool, String> {
+        let normalized =
+            origin_of_url(origin).ok_or_else(|| format!("invalid site origin '{origin}'"))?;
+        let prev = self.window_origins.get(label).cloned();
+        let needs_swap = self.site_isolation && prev.as_ref().is_some_and(|p| p != &normalized);
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        if needs_swap {
+            window.recycle_process_for_origin_swap()?;
+            self.telemetry.site_isolation_swaps =
+                self.telemetry.site_isolation_swaps.saturating_add(1);
+        }
+        self.window_origins.insert(label.to_string(), normalized);
+        Ok(needs_swap)
+    }
+
+    // navigates a window while enforcing process-level site isolation across origin changes
+    pub fn navigate_window(&mut self, label: &str, url: &str) -> Result<NavigationOutcome, String> {
+        let next_origin = origin_of_url(url);
+        let prev_origin = self.window_origin(label);
+        let needs_swap = self.site_isolation
+            && matches!((&prev_origin, &next_origin), (Some(a), Some(b)) if a != b);
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        if needs_swap {
+            window.recycle_process_for_origin_swap()?;
+            self.telemetry.site_isolation_swaps =
+                self.telemetry.site_isolation_swaps.saturating_add(1);
+        }
+        let outcome = window.navigate(url)?;
+        if let Some(origin) = next_origin {
+            self.window_origins.insert(label.to_string(), origin);
+        }
+        Ok(outcome)
     }
 
     pub fn len(&self) -> usize {
         self.windows.len()
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.windows
+            .values()
+            .filter(|window| window.pid().is_some())
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -5018,6 +5338,7 @@ impl SandboxedRendererPool {
             let _ = old.set_focused(false);
         }
         self.windows.insert(label.clone(), renderer);
+        self.telemetry.total_opens = self.telemetry.total_opens.saturating_add(1);
         if take_focus || self.focused.is_none() {
             self.focused = Some(label);
         }
@@ -5028,6 +5349,8 @@ impl SandboxedRendererPool {
         let Some(mut renderer) = self.windows.remove(label) else {
             return false;
         };
+        self.window_origins.remove(label);
+        self.crash_history.remove(label);
         renderer.shutdown();
         if self.focused.as_deref() == Some(label) {
             self.focused = self.windows.keys().next().cloned();
@@ -5090,11 +5413,36 @@ impl SandboxedRendererPool {
         name: &str,
         payload: &str,
     ) -> BTreeMap<String, Result<EventOutcome, String>> {
+        let source_origin = if self.site_isolation {
+            self.window_origin(source)
+        } else {
+            None
+        };
+        let target_origins: BTreeMap<String, Option<String>> = if source_origin.is_some() {
+            self.windows
+                .keys()
+                .filter(|label| label.as_str() != source)
+                .map(|label| (label.clone(), self.window_origin(label)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut results = BTreeMap::new();
         for (label, window) in &mut self.windows {
-            if label != source {
-                results.insert(label.clone(), window.emit_event(name, payload));
+            if label == source {
+                continue;
             }
+            if let Some(ref src_org) = source_origin
+                && let Some(Some(dst_org)) = target_origins.get(label)
+                && dst_org != src_org
+            {
+                self.telemetry.cross_origin_broadcasts_blocked = self
+                    .telemetry
+                    .cross_origin_broadcasts_blocked
+                    .saturating_add(1);
+                continue;
+            }
+            results.insert(label.clone(), window.emit_event(name, payload));
         }
         results
     }
@@ -5301,18 +5649,63 @@ impl SandboxedRendererPool {
             .collect()
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn check_all_alive(&mut self) -> Vec<(String, CrashReport)> {
-        let mut crashed = Vec::new();
+        let mut detected = Vec::new();
         for (label, window) in &mut self.windows {
-            if let Some(report) = window.check_alive() {
-                crashed.push((label.clone(), report));
+            if let Some(report) = window.poll_child_crash() {
+                detected.push((label.clone(), report));
             }
         }
-        crashed
+        let now = std::time::Instant::now();
+        let window_dur = std::time::Duration::from_millis(self.backoff_policy.window_ms);
+        for (label, report) in &detected {
+            self.telemetry.total_crashes = self.telemetry.total_crashes.saturating_add(1);
+            let history = self.crash_history.entry(label.clone()).or_default();
+            while let Some(&front) = history.front() {
+                if now.saturating_duration_since(front) > window_dur {
+                    history.pop_front();
+                } else {
+                    break;
+                }
+            }
+            history.push_back(now);
+            let attempt = history.len() as u32;
+            let Some(window) = self.windows.get_mut(label) else {
+                continue;
+            };
+            let effective_limit = self
+                .backoff_policy
+                .max_restarts_in_window
+                .min(u32::from(window.config.max_restarts));
+            if attempt > effective_limit {
+                window.force_recovery_with_report(report.clone());
+                self.telemetry.crash_loops_tripped =
+                    self.telemetry.crash_loops_tripped.saturating_add(1);
+                continue;
+            }
+            let delay_ms = self.backoff_policy.delay_ms_for_attempt(attempt);
+            if delay_ms > 0 {
+                self.telemetry.backoff_throttles =
+                    self.telemetry.backoff_throttles.saturating_add(1);
+                self.telemetry.total_backoff_ms =
+                    self.telemetry.total_backoff_ms.saturating_add(delay_ms);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            if window.reap_and_handle(report.clone()) {
+                self.telemetry.total_recoveries = self.telemetry.total_recoveries.saturating_add(1);
+            } else {
+                self.telemetry.crash_loops_tripped =
+                    self.telemetry.crash_loops_tripped.saturating_add(1);
+            }
+        }
+        detected
     }
 
     pub fn shutdown_all(&mut self) {
         let windows = std::mem::take(&mut self.windows);
+        self.window_origins.clear();
+        self.crash_history.clear();
         self.focused = None;
         for (_, mut window) in windows {
             window.shutdown();
@@ -5428,6 +5821,19 @@ mod tests {
     const TEST_WORKER_OOM_EXIT_ENV: &str = "CERI_TEST_RENDERER_OOM_EXIT";
     const TEST_WORKER_BAD_HANDSHAKE_ENV: &str = "CERI_TEST_RENDERER_BAD_HANDSHAKE";
     const TEST_WORKER_BAD_EPOCH_ENV: &str = "CERI_TEST_RENDERER_BAD_EPOCH";
+
+    thread_local! {
+        static LAST_SPAWN_GUARD_REAP: std::cell::Cell<Option<(u32, Option<i32>, Duration)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn record_spawn_guard_reap(pid: u32, status: Option<i32>, elapsed: Duration) {
+        LAST_SPAWN_GUARD_REAP.with(|slot| slot.set(Some((pid, status, elapsed))));
+    }
+
+    fn take_last_spawn_guard_reap() -> Option<(u32, Option<i32>, Duration)> {
+        LAST_SPAWN_GUARD_REAP.with(|slot| slot.take())
+    }
 
     fn oom_exit_code() -> i32 {
         #[cfg(target_os = "windows")]
@@ -5871,17 +6277,32 @@ mod tests {
             OsString::from(TEST_WORKER_BAD_HANDSHAKE_ENV),
             OsString::from("1"),
         ));
-        let start = std::time::Instant::now();
+        let _ = take_last_spawn_guard_reap();
+        let total_start = std::time::Instant::now();
         let err = SandboxedRenderer::spawn(config, Arc::new(MapBroker::new()))
             .err()
             .expect("malformed Ready payload must fail spawn");
+        let total_elapsed = total_start.elapsed();
         assert!(
             err.contains("invalid worker Ready payload"),
             "unexpected error: {err}"
         );
+        let (reaped_pid, reaped_status, reap_elapsed) =
+            take_last_spawn_guard_reap().expect("spawn guard must reap child on handshake error");
+        assert!(reaped_pid > 0, "expected non-zero reaped child pid");
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "handshake failure must kill and reap worker promptly"
+            reaped_status.is_some(),
+            "spawn guard must wait until killed worker exits"
+        );
+        // isolate kill+wait+reader-join from cold process launch under parallel test contention
+        assert!(
+            reap_elapsed < std::time::Duration::from_secs(2),
+            "handshake failure must kill and reap worker promptly (reap={reap_elapsed:?}, total={total_elapsed:?})"
+        );
+        // child sleeps 30s after malformed frame, so total must stay well below that even under load
+        assert!(
+            total_elapsed < std::time::Duration::from_secs(15),
+            "handshake failure must not wait for hung child sleep (reap={reap_elapsed:?}, total={total_elapsed:?})"
         );
     }
 
@@ -8219,28 +8640,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert_eq!(drained.len(), MAX_QUEUED_PAGE_EVENTS);
         assert!(drained.last().unwrap().payload.contains("299"));
 
-        // ime composition across ipc clamps mid-utf8-char offsets and commits cleanly
+        // ime composition across ipc clamps mid-utf8-char offsets, reports candidate rect, and commits cleanly
         let ime_win = pool.window_mut("ime").unwrap();
-        let _ = ime_win
+        let focus_ack = ime_win
             .input(WireInputEvent::Click { x: 40.0, y: 15.0 })
             .expect("focus ime input");
-        assert!(
-            ime_win
-                .input(WireInputEvent::CompositionUpdate {
-                    text: "安😀".into(),
-                    cursor: Some((5, 1)),
-                })
-                .expect("ime preedit")
-                .handled
-        );
-        assert!(
-            ime_win
-                .input(WireInputEvent::CompositionCommit {
-                    text: "安😀".into(),
-                })
-                .expect("ime commit")
-                .handled
-        );
+        assert!(focus_ack.ime_cursor_area.is_some());
+        let preedit_ack = ime_win
+            .input(WireInputEvent::CompositionUpdate {
+                text: "安😀".into(),
+                cursor: Some((5, 1)),
+            })
+            .expect("ime preedit");
+        assert!(preedit_ack.handled);
+        let preedit_area = preedit_ack
+            .ime_cursor_area
+            .expect("ime preedit ack carries candidate rect");
+        assert!(preedit_area[2] > 0 && preedit_area[3] > 0);
+        let commit_ack = ime_win
+            .input(WireInputEvent::CompositionCommit {
+                text: "安😀".into(),
+            })
+            .expect("ime commit");
+        assert!(commit_ack.handled);
+        assert!(commit_ack.ime_cursor_area.is_some());
+        let blur_ack = ime_win.input(WireInputEvent::Blur).expect("ime blur");
+        assert_eq!(blur_ack.ime_cursor_area, None);
         let ime_tree = pool
             .accessibility_tree("ime")
             .expect("ime a11y")
@@ -8284,5 +8709,990 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             pool.window("burst").unwrap().rx_buffer_capacity()
         );
         pool.shutdown_all();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_site_isolation_boundaries() {
+        let html = r#"<!doctype html><html><body><p id="out">init</p><script>
+            const out = document.getElementById("out");
+            const log = [];
+            window.ceri.listen("send-msg", (ev) => {
+                window.ceri.emit("window:broadcast", { event: "sync", payload: ev.payload });
+            });
+            window.ceri.listen("sync", (ev) => {
+                log.push("got:" + ev.payload.tag);
+                out.textContent = log.join("|");
+            });
+        </script></body></html>"#;
+
+        struct OriginBroker {
+            html: Vec<u8>,
+        }
+        impl HostResourceBroker for OriginBroker {
+            fn resolve(&self, url: &str) -> ResourceReply {
+                if url.starts_with("https://app.ceri.invalid/")
+                    || url.starts_with("https://files.ceri.invalid/")
+                {
+                    ResourceReply::Ok {
+                        mime_type: "text/html; charset=utf-8".into(),
+                        body: self.html.clone(),
+                    }
+                } else {
+                    ResourceReply::NotFound
+                }
+            }
+        }
+
+        struct NoopBridge;
+        impl HostCommandBridge for NoopBridge {
+            fn permits(&self, _w: &str, _o: &str, _c: &str) -> bool {
+                true
+            }
+            fn invoke(&self, _call: CommandCall) -> Result<String, CommandError> {
+                Ok("null".into())
+            }
+        }
+
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(OriginBroker {
+            html: html.as_bytes().to_vec(),
+        });
+        let mut pool = SandboxedRendererPool::with_max_windows(4).with_site_isolation(true);
+        assert!(pool.site_isolation());
+        for label in ["a1", "a2", "b1"] {
+            let mut cfg = test_worker_config(Size {
+                width: 240.0,
+                height: 160.0,
+            });
+            cfg.window_label = label.into();
+            cfg.focused = label == "a1";
+            cfg.max_restarts = 0;
+            pool.open_window(
+                cfg,
+                broker.clone(),
+                RendererBridges {
+                    commands: Some(Arc::new(NoopBridge)),
+                    dialogs: None,
+                },
+            )
+            .expect("open site window");
+        }
+        assert_eq!(pool.telemetry().total_opens, 3);
+
+        assert!(
+            pool.navigate_window("a1", "https://app.ceri.invalid/")
+                .expect("nav a1")
+                .ok
+        );
+        assert!(
+            pool.navigate_window("a2", "https://app.ceri.invalid/")
+                .expect("nav a2")
+                .ok
+        );
+        // load b1's listener page, then lock b1 into a separate site-isolation origin partition
+        assert!(
+            pool.window_mut("b1")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("nav b1")
+                .ok
+        );
+        assert!(
+            !pool
+                .lock_window_origin("b1", "https://tenant-b.ceri.invalid")
+                .expect("lock b1 origin")
+        );
+        assert_eq!(
+            pool.windows_for_origin("https://app.ceri.invalid"),
+            vec!["a1".to_string(), "a2".to_string()]
+        );
+        assert_eq!(
+            pool.windows_for_origin("https://tenant-b.ceri.invalid"),
+            vec!["b1".to_string()]
+        );
+
+        // same-origin broadcast from a1 reaches a2 while cross-origin b1 is blocked
+        pool.emit_to("a1", "send-msg", "{\"tag\":\"alpha-only\"}")
+            .expect("emit broadcast");
+        let relayed = pool.relay_broadcasts();
+        assert_eq!(relayed.len(), 1);
+        assert_eq!(pool.telemetry().cross_origin_broadcasts_blocked, 1);
+        let a2_tree = pool.accessibility_tree("a2").expect("a2 a11y").unwrap();
+        let b1_tree = pool.accessibility_tree("b1").expect("b1 a11y").unwrap();
+        assert!(a2_tree.contains_text("got:alpha-only"), "{a2_tree:?}");
+        assert!(!b1_tree.contains_text("got:alpha-only"), "{b1_tree:?}");
+
+        // cross-origin navigation on a1 swaps to a fresh worker process (new pid + epoch bump)
+        let pid_before = pool.window("a1").unwrap().pid().expect("a1 pid before");
+        let epoch_before = pool.window_epoch("a1").expect("a1 epoch before");
+        let _ = pool
+            .navigate_window("a1", "https://external.ceri.invalid/start")
+            .expect("cross-origin nav");
+        let pid_after = pool.window("a1").unwrap().pid().expect("a1 pid after");
+        let epoch_after = pool.window_epoch("a1").expect("a1 epoch after");
+        assert_ne!(pid_before, pid_after, "cross-origin nav must swap process");
+        assert_eq!(epoch_after, epoch_before + 1);
+        assert_eq!(pool.telemetry().site_isolation_swaps, 1);
+        assert_eq!(
+            pool.window_origin("a1").as_deref(),
+            Some("https://external.ceri.invalid")
+        );
+
+        // returning to app.ceri.invalid swaps again, then same-origin navigation keeps the process
+        assert!(
+            pool.navigate_window("a1", "https://app.ceri.invalid/")
+                .expect("return to app origin")
+                .ok
+        );
+        let pid_app = pool.window("a1").unwrap().pid().expect("a1 pid app");
+        let epoch_app = pool.window_epoch("a1").expect("a1 epoch app");
+        assert_ne!(pid_after, pid_app);
+        assert_eq!(epoch_app, epoch_after + 1);
+        assert_eq!(pool.telemetry().site_isolation_swaps, 2);
+
+        assert!(
+            pool.navigate_window("a1", "https://app.ceri.invalid/next")
+                .expect("same-origin nav")
+                .ok
+        );
+        assert_eq!(pool.window("a1").unwrap().pid(), Some(pid_app));
+        assert_eq!(pool.window_epoch("a1"), Some(epoch_app));
+        assert_eq!(pool.telemetry().site_isolation_swaps, 2);
+
+        // lock_window_origin across origins also enforces a fresh process swap
+        assert!(
+            pool.lock_window_origin("b1", "https://tenant-c.ceri.invalid")
+                .expect("re-lock b1")
+        );
+        assert_eq!(pool.telemetry().site_isolation_swaps, 3);
+        assert!(pool.lock_window_origin("b1", "not a url").is_err());
+
+        pool.shutdown_all();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_crash_loop_backoff_and_telemetry() {
+        let policy = CrashBackoffPolicy {
+            base_delay_ms: 10,
+            max_delay_ms: 30,
+            window_ms: 15_000,
+            max_restarts_in_window: 2,
+        };
+        assert_eq!(policy.delay_ms_for_attempt(0), 0);
+        assert_eq!(policy.delay_ms_for_attempt(1), 10);
+        assert_eq!(policy.delay_ms_for_attempt(2), 20);
+        assert_eq!(policy.delay_ms_for_attempt(3), 30);
+        assert_eq!(policy.delay_ms_for_attempt(16), 30);
+
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><body><p>backoff-ok</p></body></html>".to_vec(),
+        ));
+        let mut pool = SandboxedRendererPool::with_max_windows(2).with_backoff_policy(policy);
+        assert_eq!(pool.backoff_policy(), policy);
+        let mut cfg = test_worker_config(Size {
+            width: 240.0,
+            height: 160.0,
+        });
+        cfg.window_label = "loop".into();
+        cfg.max_restarts = 5;
+        pool.open_window(cfg, broker, RendererBridges::default())
+            .expect("open loop window");
+        assert!(
+            pool.navigate_window("loop", "https://app.ceri.invalid/")
+                .expect("nav loop")
+                .ok
+        );
+
+        let wait_crash = |pool: &mut SandboxedRendererPool| {
+            pool.window_mut("loop")
+                .unwrap()
+                .terminate_child()
+                .expect("terminate loop child");
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                let crashed = pool.check_all_alive();
+                if crashed.iter().any(|(label, _)| label == "loop") {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for loop worker crash");
+        };
+
+        // crash 1 -> exponential backoff 10ms + clean recovery
+        let pid0 = pool.window("loop").unwrap().pid().expect("pid0");
+        wait_crash(&mut pool);
+        let pid1 = pool.window("loop").unwrap().pid().expect("pid1");
+        assert_ne!(pid0, pid1);
+        assert!(!pool.window("loop").unwrap().is_in_recovery());
+        assert_eq!(pool.telemetry().total_crashes, 1);
+        assert_eq!(pool.telemetry().total_recoveries, 1);
+        assert_eq!(pool.telemetry().backoff_throttles, 1);
+        assert_eq!(pool.telemetry().total_backoff_ms, 10);
+        assert_eq!(pool.telemetry().crash_loops_tripped, 0);
+
+        // crash 2 -> exponential backoff 20ms + clean recovery
+        wait_crash(&mut pool);
+        let pid2 = pool.window("loop").unwrap().pid().expect("pid2");
+        assert_ne!(pid1, pid2);
+        assert!(!pool.window("loop").unwrap().is_in_recovery());
+        assert_eq!(pool.telemetry().total_crashes, 2);
+        assert_eq!(pool.telemetry().total_recoveries, 2);
+        assert_eq!(pool.telemetry().backoff_throttles, 2);
+        assert_eq!(pool.telemetry().total_backoff_ms, 30);
+        assert_eq!(pool.telemetry().crash_loops_tripped, 0);
+
+        // crash 3 inside window exceeds max_restarts_in_window=2 -> trips circuit breaker into recovery
+        wait_crash(&mut pool);
+        assert!(pool.window("loop").unwrap().is_in_recovery());
+        assert_eq!(pool.telemetry().total_crashes, 3);
+        assert_eq!(pool.telemetry().total_recoveries, 2);
+        assert_eq!(pool.telemetry().crash_loops_tripped, 1);
+        assert_eq!(pool.telemetry().total_backoff_ms, 30);
+
+        pool.reset_window_backoff("loop");
+        pool.shutdown_all();
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_enforces_site_isolation_and_crash_loop_backoff() {
+        assert_pool_site_isolation_boundaries();
+        assert_pool_crash_loop_backoff_and_telemetry();
+    }
+
+    fn current_process_handle_or_fd_count() -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc/self/fd").ok().map(|it| it.count())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+            let mut count = 0u32;
+            // safety: queries current process handle count into stack u32
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count).ok()? };
+            Some(count as usize)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_50_cycle_swap_and_crash_storm_leak_bounds() {
+        let policy = CrashBackoffPolicy {
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            window_ms: 60_000,
+            max_restarts_in_window: 100,
+        };
+        struct StormBroker;
+        impl HostResourceBroker for StormBroker {
+            fn resolve(&self, url: &str) -> ResourceReply {
+                if url.ends_with("/steady") {
+                    ResourceReply::Ok {
+                        mime_type: "text/html; charset=utf-8".into(),
+                        body: b"<!doctype html><html><head><title>steady</title></head><body><p>isolated</p></body></html>".to_vec(),
+                    }
+                } else if url.starts_with("https://app.ceri.invalid/")
+                    || url.starts_with("https://files.ceri.invalid/")
+                {
+                    ResourceReply::Ok {
+                        mime_type: "text/html; charset=utf-8".into(),
+                        body: b"<!doctype html><html><head><title>storm</title></head><body><p>cycle</p></body></html>".to_vec(),
+                    }
+                } else {
+                    ResourceReply::NotFound
+                }
+            }
+        }
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(StormBroker);
+        let mut pool = SandboxedRendererPool::with_max_windows(3)
+            .with_site_isolation(true)
+            .with_backoff_policy(policy);
+        let mut storm_cfg = test_worker_config(Size {
+            width: 128.0,
+            height: 96.0,
+        });
+        storm_cfg.window_label = "storm".into();
+        storm_cfg.max_restarts = 200;
+        let mut steady_cfg = test_worker_config(Size {
+            width: 128.0,
+            height: 96.0,
+        });
+        steady_cfg.window_label = "steady".into();
+        steady_cfg.focused = false;
+        pool.open_window(storm_cfg, broker.clone(), RendererBridges::default())
+            .expect("open storm");
+        pool.open_window(steady_cfg, broker, RendererBridges::default())
+            .expect("open steady");
+        assert!(
+            pool.navigate_window("steady", "https://app.ceri.invalid/steady")
+                .expect("nav steady")
+                .ok
+        );
+        assert!(
+            pool.navigate_window("storm", "https://app.ceri.invalid/warmup0")
+                .expect("nav warmup 0")
+                .ok
+        );
+        // warmup cross-origin swap before sampling handle/fd baseline
+        let warmup_pid = pool.window("storm").unwrap().pid().expect("warmup pid");
+        let _ = pool
+            .navigate_window("storm", "https://files.ceri.invalid/warmup1")
+            .expect("nav warmup 1");
+        assert_ne!(
+            pool.window("storm").unwrap().pid(),
+            Some(warmup_pid),
+            "warmup cross-origin nav must swap process"
+        );
+        assert_eq!(
+            pool.window_origin("storm").as_deref(),
+            Some("https://files.ceri.invalid")
+        );
+        let steady_pid = pool.window("steady").unwrap().pid().expect("steady pid");
+        let steady_epoch = pool.window_epoch("steady").expect("steady epoch");
+        let baseline_handles = current_process_handle_or_fd_count();
+        let initial_swaps = pool.telemetry().site_isolation_swaps;
+        assert_eq!(initial_swaps, 1);
+
+        let mut prev_epoch = pool.window_epoch("storm").expect("storm epoch");
+        let mut injected_crashes = 0u64;
+        for cycle in 0..50u32 {
+            let is_app_origin = cycle % 2 == 0;
+            let origin = if is_app_origin {
+                "https://app.ceri.invalid"
+            } else {
+                "https://files.ceri.invalid"
+            };
+            let pre_swap_pid = pool.window("storm").unwrap().pid().expect("pre swap pid");
+            let url = format!("{origin}/cycle-{cycle}");
+            let nav = pool
+                .navigate_window("storm", &url)
+                .expect("cross-origin cycle nav");
+            if is_app_origin {
+                assert!(nav.ok, "cycle {cycle} app-origin navigation failed");
+            } else {
+                assert!(
+                    !nav.ok,
+                    "cycle {cycle} non-app origin must still enforce origin guard after swap"
+                );
+            }
+            assert_eq!(pool.window_origin("storm").as_deref(), Some(origin));
+            assert_ne!(
+                pool.window("storm").unwrap().pid(),
+                Some(pre_swap_pid),
+                "cycle {cycle} cross-origin nav must spawn fresh worker"
+            );
+            let cur_epoch = pool.window_epoch("storm").expect("cycle epoch");
+            assert!(cur_epoch > prev_epoch, "cycle {cycle} must advance epoch");
+            prev_epoch = cur_epoch;
+
+            if (cycle + 1) % 5 == 0 {
+                let pre_crash_pid = pool.window("storm").unwrap().pid().expect("pre crash pid");
+                pool.window_mut("storm")
+                    .unwrap()
+                    .terminate_child()
+                    .expect("inject crash storm");
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                let mut recovered = false;
+                while std::time::Instant::now() < deadline {
+                    let crashed = pool.check_all_alive();
+                    if crashed.iter().any(|(label, _)| label == "storm") {
+                        recovered = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(recovered, "crash storm recovery timed out on cycle {cycle}");
+                let post_crash_pid = pool.window("storm").unwrap().pid().expect("post crash pid");
+                assert_ne!(pre_crash_pid, post_crash_pid);
+                assert!(!pool.window("storm").unwrap().is_in_recovery());
+                prev_epoch = pool.window_epoch("storm").expect("post crash epoch");
+                injected_crashes += 1;
+            }
+
+            assert_eq!(pool.len(), 2);
+            assert_eq!(pool.active_worker_count(), 2);
+            assert_eq!(pool.window("steady").unwrap().pid(), Some(steady_pid));
+            assert_eq!(pool.window_epoch("steady"), Some(steady_epoch));
+            let storm = pool.window("storm").unwrap();
+            assert!(
+                storm.rx_buffer_capacity() <= 512 * 1024,
+                "rx buffer grew unbounded on cycle {cycle}: {}",
+                storm.rx_buffer_capacity()
+            );
+            assert!(storm.crashes().len() <= MAX_CRASH_REPORTS);
+        }
+
+        let tel = pool.telemetry();
+        assert_eq!(tel.site_isolation_swaps, initial_swaps + 50);
+        assert_eq!(tel.total_crashes, injected_crashes);
+        assert_eq!(tel.total_recoveries, injected_crashes);
+        assert_eq!(tel.crash_loops_tripped, 0);
+
+        // live render recovery check on both windows after 50 swaps and 10 crashes
+        assert!(
+            pool.navigate_window("storm", "https://app.ceri.invalid/final")
+                .expect("nav storm final")
+                .ok
+        );
+        let storm_frame = pool
+            .window_mut("storm")
+            .unwrap()
+            .render()
+            .expect("render storm")
+            .expect("storm frame");
+        assert_eq!(storm_frame.title.as_deref(), Some("storm"));
+        let steady_frame = pool
+            .window_mut("steady")
+            .unwrap()
+            .render()
+            .expect("render steady")
+            .expect("steady frame");
+        assert_eq!(steady_frame.title.as_deref(), Some("steady"));
+
+        // verify handles/fds stayed bounded while both windows are still alive after 60+ respawns
+        if let (Some(before), Some(during)) =
+            (baseline_handles, current_process_handle_or_fd_count())
+        {
+            #[cfg(target_os = "linux")]
+            assert!(
+                during <= before + 4,
+                "linux fd leak across 50 swaps + 10 crashes: before={before} during={during}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                during <= before + 16,
+                "windows handle leak across 50 swaps + 10 crashes: before={before} during={during}"
+            );
+        }
+
+        pool.shutdown_all();
+        assert_eq!(pool.active_worker_count(), 0);
+        assert!(pool.is_empty());
+        if let (Some(before), Some(after)) =
+            (baseline_handles, current_process_handle_or_fd_count())
+        {
+            #[cfg(target_os = "linux")]
+            assert!(
+                after <= before + 4,
+                "linux fd leak after shutdown: before={before} after={after}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                after <= before + 16,
+                "windows handle leak after shutdown: before={before} after={after}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_50_cycle_swap_and_crash_storm_bounds_handles_and_memory() {
+        // run inside a dedicated single-thread subprocess so sibling tests do not perturb
+        // process-wide fd and handle counts while enforcing tight leak bounds
+        if std::env::var_os("CERI_STORM_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            assert_pool_50_cycle_swap_and_crash_storm_leak_bounds();
+            return;
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        let output = crate::sandbox::run_isolated_command_output(
+            exe.as_os_str(),
+            &[
+                std::ffi::OsStr::new("--exact"),
+                std::ffi::OsStr::new("renderer::tests::sandboxed_renderer_pool_50_cycle_swap_and_crash_storm_bounds_handles_and_memory"),
+                std::ffi::OsStr::new("--test-threads=1"),
+                std::ffi::OsStr::new("--nocapture"),
+            ],
+            &[(
+                std::ffi::OsStr::new("CERI_STORM_ISOLATED"),
+                std::ffi::OsStr::new("1"),
+            )],
+        )
+        .expect("spawn isolated 50-cycle storm test");
+        assert!(
+            output.status.success(),
+            "isolated 50-cycle storm test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_ipc_control_and_frame_fuzz_corpus() {
+        let mut rx = Vec::new();
+        let mut base = RenderedFrame {
+            sequence: 1,
+            revision: 1,
+            base_revision: None,
+            viewport: Size {
+                width: 4.0,
+                height: 2.0,
+            },
+            scale: 1.0,
+            width: 4,
+            height: 2,
+            background: [12, 34, 56],
+            fullscreen: false,
+            title: Some("seed".into()),
+            rgba: vec![0xAAu8; 32],
+            dirty_rects: Vec::new(),
+            full_frame: true,
+        };
+
+        // verify valid control frames decode and reject non-zero reserved header bytes
+        let valid_init = HostMessage::Init {
+            epoch: 1,
+            width: 240.0,
+            height: 160.0,
+            scale: 1.5,
+            see_through: false,
+            content_security_policy: None,
+            locale: None,
+            runtime_name: Some("ceri".into()),
+            runtime_state: Some("ok".into()),
+            runtime_session: Some("s1".into()),
+            window_label: "win0".into(),
+            enable_host_bridge: false,
+            enable_script_dialogs: false,
+            grants: Vec::new(),
+        };
+        let init_json = serde_json::to_vec(&valid_init).expect("serialize init");
+        assert!(matches!(
+            decode_host_message(FRAME_JSON, &init_json),
+            Ok(HostMessage::Init { epoch: 1, .. })
+        ));
+        let ready_json = serde_json::to_vec(&WorkerMessage::Ready {
+            pid: 42,
+            sandboxed: true,
+        })
+        .expect("serialize ready");
+        assert!(matches!(
+            decode_worker_message(FRAME_JSON, &ready_json),
+            Ok(WorkerMessage::Ready { pid: 42, .. })
+        ));
+        assert!(decode_worker_message(FRAME_RGBA, &ready_json).is_err());
+
+        for (w, h, s) in [
+            (0.0, 100.0, 1.0),
+            (-1.0, 100.0, 1.0),
+            (20_000.0, 100.0, 1.0),
+            (f32::NAN, 100.0, 1.0),
+            (100.0, 0.0, 1.0),
+            (100.0, f32::INFINITY, 1.0),
+            (100.0, 100.0, 0.0),
+            (100.0, 100.0, -2.0),
+            (100.0, 100.0, 128.0),
+        ] {
+            let bad = serde_json::to_vec(&HostMessage::Init {
+                epoch: 1,
+                width: w,
+                height: h,
+                scale: s,
+                see_through: false,
+                content_security_policy: None,
+                locale: None,
+                runtime_name: None,
+                runtime_state: None,
+                runtime_session: None,
+                window_label: "w".into(),
+                enable_host_bridge: false,
+                enable_script_dialogs: false,
+                grants: Vec::new(),
+            })
+            .expect("serialize bad init");
+            assert!(decode_host_message(FRAME_JSON, &bad).is_err());
+        }
+
+        // truncated streams with lying multi-megabyte headers must not pre-allocate full size
+        for claimed in [IPC_PIPE_BUF_SIZE + 1, 16 * 1024 * 1024, MAX_BINARY_FRAME] {
+            for body_len in [0usize, 19, 512] {
+                let mut pkt = Vec::with_capacity(HEADER_LEN + body_len);
+                pkt.push(FRAME_RGBA);
+                pkt.extend_from_slice(&[0, 0, 0]);
+                pkt.extend_from_slice(&(claimed as u32).to_le_bytes());
+                pkt.resize(HEADER_LEN + body_len, 0x5Au8);
+                rx.clear();
+                rx.shrink_to(1024);
+                let err = read_frame_into(&mut Cursor::new(&pkt), &mut rx);
+                assert!(err.is_err());
+                assert!(rx.is_empty());
+                assert!(
+                    rx.capacity() <= IPC_PIPE_BUF_SIZE,
+                    "lying length {claimed} leaked capacity {}",
+                    rx.capacity()
+                );
+            }
+        }
+
+        for tag in 0..=255u8 {
+            let mut hdr = [tag, 1, 0, 0, 8, 0, 0, 0];
+            assert!(read_frame_into(&mut Cursor::new(&hdr), &mut rx).is_err());
+            hdr[1] = 0;
+            hdr[2] = 2;
+            assert!(read_frame_into(&mut Cursor::new(&hdr), &mut rx).is_err());
+        }
+        for len in 0..=16usize {
+            if len != 8 {
+                let payload = vec![0u8; len];
+                assert!(decode_host_message(FRAME_RENDER_REQ, &payload).is_err());
+            }
+        }
+
+        let valid_rgba = encode_rgba_frame(5, &base).expect("encode rgba");
+        let valid_cmd = encode_command_invoke(
+            9,
+            &CommandCall {
+                window: "win0".into(),
+                origin: APP_ORIGIN.into(),
+                command: "ping".into(),
+                payload: "{}".into(),
+                body: Some(vec![1, 2, 3, 4]),
+                headers: vec![("x-k".into(), "v".into())],
+            },
+        )
+        .expect("encode cmd");
+        let valid_res = encode_resource_reply(
+            11,
+            &ResourceReply::Ok {
+                mime_type: "text/plain".into(),
+                body: b"hello".to_vec(),
+            },
+        );
+        let mut valid_srv_head = Vec::new();
+        let meta = br#"{"mime_type":"image/png","frame_index":0,"complete_frames_only":true}"#;
+        let blob = [0x89u8, b'P', b'N', b'G'];
+        encode_service_header_into(
+            ServiceHeader {
+                request_id: 3,
+                epoch: 1,
+                kind: SERVICE_IMAGE_DECODE,
+                ok: true,
+                is_response: false,
+            },
+            meta,
+            blob.len(),
+            &mut valid_srv_head,
+        )
+        .expect("encode service hdr");
+        let mut valid_srv = valid_srv_head;
+        valid_srv.extend_from_slice(&blob);
+
+        let mut trailing_cmd = valid_cmd.clone();
+        trailing_cmd.push(0x99);
+        assert!(decode_command_invoke(&trailing_cmd).is_err());
+        let mut trailing_res = valid_res.clone();
+        trailing_res.push(0x99);
+        assert!(decode_resource_reply(&trailing_res).is_err());
+
+        let seeds: &[&[u8]] = &[
+            &init_json,
+            &ready_json,
+            &valid_rgba,
+            &valid_cmd,
+            &valid_res,
+            &valid_srv,
+        ];
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        let mut wire = Vec::new();
+        let mut mutated = Vec::new();
+        for iter in 0..1500usize {
+            let base_seed = seeds[iter % seeds.len()];
+            mutated.clear();
+            mutated.extend_from_slice(base_seed);
+            let mode = next_u64() % 5;
+            if mode == 0 && !mutated.is_empty() {
+                let cut = (next_u64() as usize) % mutated.len();
+                mutated.truncate(cut);
+            } else if mode == 1 {
+                for _ in 0..1 + (next_u64() as usize % 6) {
+                    if !mutated.is_empty() {
+                        let pos = (next_u64() as usize) % mutated.len();
+                        mutated[pos] ^= (next_u64() as u8).max(1);
+                    }
+                }
+            } else if mode == 2 {
+                let extra = 1 + (next_u64() as usize % 32);
+                for _ in 0..extra {
+                    mutated.push(next_u64() as u8);
+                }
+            } else if mode == 3 {
+                mutated.clear();
+                let len = (next_u64() as usize) % 64;
+                for _ in 0..len {
+                    mutated.push(next_u64() as u8);
+                }
+            } else if mutated.len() >= 8 {
+                let pos = (next_u64() as usize) % (mutated.len() - 4);
+                mutated[pos..pos + 4].copy_from_slice(&(u32::MAX - 3).to_le_bytes());
+            }
+
+            wire.clear();
+            wire.push(
+                [
+                    FRAME_JSON,
+                    FRAME_RGBA,
+                    FRAME_RGBA_DELTA,
+                    FRAME_COMMAND,
+                    FRAME_RESOURCE,
+                    FRAME_RENDER_REQ,
+                    FRAME_SERVICE_REQ,
+                    FRAME_SERVICE_RESP,
+                    250,
+                ][iter % 9],
+            );
+            wire.extend_from_slice(&[if iter % 17 == 0 { 1 } else { 0 }, 0, 0]);
+            let wire_len = if iter % 11 == 0 {
+                (MAX_BINARY_FRAME as u32).saturating_add((next_u64() as u32) & 0xff)
+            } else {
+                mutated.len() as u32
+            };
+            wire.extend_from_slice(&wire_len.to_le_bytes());
+            wire.extend_from_slice(&mutated);
+
+            let _ = read_frame_into(&mut Cursor::new(&wire), &mut rx);
+            let tag = wire[0];
+            let _ = decode_host_message(tag, &mutated);
+            let _ = decode_worker_message(tag, &mutated);
+            let _ = decode_service_frame(&mutated, iter % 2 == 0);
+            let _ = decode_command_invoke(&mutated);
+            let _ = decode_resource_reply(&mutated);
+            let _ = apply_rgba_delta_from_wire(&mut base, 1, &mutated);
+            let mut slot = None;
+            let _ = decode_rgba_frame_into(&mutated, Some(1), &mut slot);
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_multi_window_backpressure_and_recovery_isolated() {
+        let baseline_handles = current_process_handle_or_fd_count();
+        let make_broker = |idx: u32| -> Arc<dyn HostResourceBroker> {
+            let html = format!(
+                r#"<title>WIN-{idx}</title>
+                <h1 id="hdr">READY-{idx}</h1>
+                <script>
+                    window.ceri.listen("flood", (ev) => {{
+                        for (let i = 0; i < 320; i++) {{
+                            window.ceri.emit("flood-item", {{ win: {idx}, seq: i }});
+                        }}
+                        document.getElementById("hdr").textContent = "FLOODED-{idx}-" + ev.payload.round;
+                    }});
+                </script>"#
+            );
+            Arc::new(MapBroker::new().insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                html.into_bytes(),
+            ))
+        };
+
+        struct MultiWindowBridge;
+        impl HostCommandBridge for MultiWindowBridge {
+            fn permits(&self, _w: &str, _o: &str, _c: &str) -> bool {
+                true
+            }
+            fn invoke(&self, _call: CommandCall) -> Result<String, CommandError> {
+                Ok("null".into())
+            }
+        }
+        let bridge: Arc<dyn HostCommandBridge> = Arc::new(MultiWindowBridge);
+
+        let mut pool = SandboxedRendererPool::with_max_windows(3);
+        let labels = ["win0", "win1", "win2"];
+        for (idx, label) in labels.iter().enumerate() {
+            let mut cfg = test_worker_config(Size {
+                width: 240.0,
+                height: 160.0,
+            });
+            cfg.window_label = (*label).to_string();
+            cfg.max_restarts = 1;
+            cfg.focused = idx == 0;
+            let bridges = RendererBridges {
+                commands: Some(bridge.clone()),
+                dialogs: None,
+            };
+            pool.open_window(cfg, make_broker(idx as u32), bridges)
+                .expect("open multi window");
+            assert!(
+                pool.window_mut(label)
+                    .unwrap()
+                    .navigate("https://app.ceri.invalid/")
+                    .expect("navigate")
+                    .ok
+            );
+            assert_eq!(pool.window_epoch(label), Some(1));
+        }
+
+        // saturate every window page-event queue beyond MAX_QUEUED_PAGE_EVENTS before draining
+        for (idx, label) in labels.iter().enumerate() {
+            let outcome = pool
+                .emit_to(label, "flood", &format!(r#"{{"round":1,"win":{idx}}}"#))
+                .expect("emit flood");
+            assert!(
+                outcome.error.is_none(),
+                "unexpected flood error on {label}: {:?}",
+                outcome.error
+            );
+        }
+
+        let png = png_from_rgba(
+            2,
+            2,
+            &[
+                255, 40, 80, 255, 10, 200, 30, 255, 40, 80, 255, 255, 0, 0, 0, 255,
+            ],
+        );
+        let img_req = ImageDecodeIpcRequest {
+            mime_type: "image/png".into(),
+            data: png,
+            frame_index: 0,
+            complete_frames_only: true,
+        };
+
+        for (idx, label) in labels.iter().enumerate() {
+            let mult = (idx as u32) + 2;
+            let bias = (idx as u32) + 1;
+            let gpu_res = pool
+                .run_gpu_compute_at_epoch(
+                    label,
+                    1,
+                    &make_pool_gpu_request(mult, bias, [1, 2, 3, 4]),
+                )
+                .expect("gpu compute under queued backpressure");
+            assert_eq!(gpu_res.epoch, 1);
+            assert_eq!(
+                decode_u32_words(&gpu_res.output),
+                vec![
+                    mult + bias,
+                    2 * mult + bias,
+                    3 * mult + bias,
+                    4 * mult + bias
+                ]
+            );
+
+            let decoded = pool
+                .decode_image_at_epoch(label, 1, &img_req)
+                .expect("image decode under queued backpressure");
+            assert_eq!(decoded.epoch, 1);
+            assert_eq!((decoded.width, decoded.height), (2, 2));
+            assert_eq!(&decoded.rgba[0..4], &[255, 40, 80, 255]);
+
+            let frame = pool
+                .window_mut(label)
+                .unwrap()
+                .render()
+                .expect("render under queued backpressure")
+                .expect("frame present");
+            assert_eq!((frame.width, frame.height), (240, 160));
+        }
+
+        // bounded queue drops oldest 64 events per window, keeping latest 256 per window
+        let drained = pool.drain_page_events();
+        assert_eq!(drained.len(), labels.len() * MAX_QUEUED_PAGE_EVENTS);
+        let mut counts = [0usize; 3];
+        let mut min_seqs = [u64::MAX; 3];
+        let mut max_seqs = [0u64; 3];
+        for ev in &drained {
+            assert_eq!(ev.name, "flood-item");
+            let v: serde_json::Value = serde_json::from_str(&ev.payload).expect("json payload");
+            let w = v["win"].as_u64().expect("win") as usize;
+            let seq = v["seq"].as_u64().expect("seq");
+            counts[w] += 1;
+            min_seqs[w] = min_seqs[w].min(seq);
+            max_seqs[w] = max_seqs[w].max(seq);
+        }
+        assert_eq!(counts, [MAX_QUEUED_PAGE_EVENTS; 3]);
+        assert_eq!(min_seqs, [64, 64, 64]);
+        assert_eq!(max_seqs, [319, 319, 319]);
+
+        // terminate win0 mid-flight and verify win0 recovers on epoch 2 while siblings stay at epoch 1
+        pool.window_mut("win0")
+            .unwrap()
+            .terminate_child()
+            .expect("kill win0");
+        let fenced = pool
+            .run_gpu_compute_at_epoch("win0", 1, &make_pool_gpu_request(2, 1, [1, 2, 3, 4]))
+            .expect_err("fenced win0 gpu call must fail across crash");
+        assert!(fenced.contains("fenced"), "unexpected error: {fenced}");
+        assert_eq!(pool.window_epoch("win0"), Some(2));
+        assert_eq!(pool.window_epoch("win1"), Some(1));
+        assert_eq!(pool.window_epoch("win2"), Some(1));
+
+        let recovered_gpu = pool
+            .run_gpu_compute("win0", &make_pool_gpu_request(2, 1, [1, 2, 3, 4]))
+            .expect("win0 recovers on epoch 2");
+        assert_eq!(recovered_gpu.epoch, 2);
+        assert_eq!(decode_u32_words(&recovered_gpu.output), vec![3, 5, 7, 9]);
+
+        let win1_gpu = pool
+            .run_gpu_compute_at_epoch("win1", 1, &make_pool_gpu_request(3, 2, [1, 2, 3, 4]))
+            .expect("win1 stays alive at epoch 1");
+        assert_eq!(decode_u32_words(&win1_gpu.output), vec![5, 8, 11, 14]);
+        let win2_img = pool
+            .decode_image_at_epoch("win2", 1, &img_req)
+            .expect("win2 stays alive at epoch 1");
+        assert_eq!((win2_img.width, win2_img.height), (2, 2));
+
+        pool.window_mut("win0").unwrap().shutdown();
+        assert_eq!(pool.window("win0").unwrap().rx_buffer_capacity(), 0);
+
+        pool.shutdown_all();
+        assert!(pool.is_empty());
+        assert_eq!(pool.active_worker_count(), 0);
+
+        if let (Some(before), Some(after)) =
+            (baseline_handles, current_process_handle_or_fd_count())
+        {
+            #[cfg(target_os = "linux")]
+            assert!(
+                after <= before + 4,
+                "linux fd leak after multi-window backpressure recovery: before={before} after={after}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                after <= before + 16,
+                "windows handle leak after multi-window backpressure recovery: before={before} after={after}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_ipc_fuzzing_and_multi_window_backpressure_recovery() {
+        if std::env::var_os("CERI_MULTI_BP_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            assert_multi_window_backpressure_and_recovery_isolated();
+            return;
+        }
+        assert_ipc_control_and_frame_fuzz_corpus();
+        let exe = std::env::current_exe().expect("test executable");
+        let output = crate::sandbox::run_isolated_command_output(
+            exe.as_os_str(),
+            &[
+                std::ffi::OsStr::new("--exact"),
+                std::ffi::OsStr::new("renderer::tests::sandboxed_renderer_pool_ipc_fuzzing_and_multi_window_backpressure_recovery"),
+                std::ffi::OsStr::new("--test-threads=1"),
+                std::ffi::OsStr::new("--nocapture"),
+            ],
+            &[(
+                std::ffi::OsStr::new("CERI_MULTI_BP_ISOLATED"),
+                std::ffi::OsStr::new("1"),
+            )],
+        )
+        .expect("spawn isolated multi-window backpressure test");
+        assert!(
+            output.status.success(),
+            "isolated multi-window backpressure test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

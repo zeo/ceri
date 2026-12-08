@@ -343,6 +343,9 @@ impl Table {
     }
 
     fn grow(&mut self, delta: u32, init: Val) -> i32 {
+        if init.val_type() != self.elem_type {
+            return -1;
+        }
         let old = self.elements.len() as u32;
         let Some(new_len) = old.checked_add(delta) else {
             return -1;
@@ -2282,7 +2285,13 @@ impl Module {
                 let s = pop_i32(stack) as u32 as u64;
                 let d = pop_i32(stack) as u32 as u64;
                 let store = self.store.borrow();
-                if dst_table == src_table {
+                // check pointer identity as well as table index in case two imports alias one table
+                if dst_table == src_table
+                    || Rc::ptr_eq(
+                        &store.tables[*dst_table as usize],
+                        &store.tables[*src_table as usize],
+                    )
+                {
                     let mut table = store.tables[*dst_table as usize].borrow_mut();
                     let len = table.elements.len();
                     let _ = checked_copy_bounds(s, d, n, len, len, "table.copy")?;
@@ -8374,6 +8383,582 @@ mod tests {
             inst.call_with_fuel("spin_simd", &[Val::V128([1; 16])], 100)
                 .unwrap_err()
                 .contains("fuel exhausted")
+        );
+    }
+
+    #[test]
+    fn wasm2_multi_table_ref_bounds_aliasing_and_atomic_trap_safety() {
+        let shared_table = Rc::new(RefCell::new(
+            Table::new_typed(
+                ValueType::FuncRef,
+                Limits {
+                    min: 4,
+                    max: Some(6),
+                },
+            )
+            .expect("shared table"),
+        ));
+        let mut imports = Imports::default();
+        imports.add_table("env", "t0", Rc::clone(&shared_table));
+        imports.add_table("env", "t1", Rc::clone(&shared_table));
+
+        // types: 0: (i32)->(i32), 1: (i32, i32, i32)->(), 2: (i32, i32)->(i32),
+        //        3: (i32)->(i32), 4: (externref, i32, i32)->(), 5: (i32)->(externref), 6: ()->(i32)
+        let types = section(
+            1,
+            &vec_bytes(&[
+                func_type(&[0x7f], &[0x7f]),
+                func_type(&[0x7f, 0x7f, 0x7f], &[]),
+                func_type(&[0x7f, 0x7f], &[0x7f]),
+                func_type(&[0x6f, 0x7f, 0x7f], &[]),
+                func_type(&[0x7f], &[0x6f]),
+                func_type(&[], &[0x7f]),
+            ]),
+        );
+        let encode_name = |s: &str| -> Vec<u8> {
+            let mut out = vec![s.len() as u8];
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
+        let import_sec = section(
+            2,
+            &vec_bytes(&[
+                // env.t0: funcref [4..6]
+                [
+                    encode_name("env"),
+                    encode_name("t0"),
+                    vec![0x01, 0x70, 0x01, 4, 6],
+                ]
+                .concat(),
+                // env.t1: funcref [4..6] (aliases env.t0)
+                [
+                    encode_name("env"),
+                    encode_name("t1"),
+                    vec![0x01, 0x70, 0x01, 4, 6],
+                ]
+                .concat(),
+            ]),
+        );
+        // defined tables:
+        // table 2: funcref [2..4]
+        // table 3: externref [2..3]
+        // table 4: externref [2..4]
+        let tables = section(
+            4,
+            &vec_bytes(&[
+                vec![0x70, 0x01, 2, 4],
+                vec![0x6f, 0x01, 2, 3],
+                vec![0x6f, 0x01, 2, 4],
+            ]),
+        );
+        // funcs:
+        // 0: f0(x)=x+1, 1: f1(x)=x+2, 2: f2(x)=x+3 (type 0)
+        // 3: copy_alias(d,s,n) -> table.copy 0 1 (type 1)
+        // 4: copy_0_to_2(d,s,n) -> table.copy 2 0 (type 1)
+        // 5: init_passive(d,s,n) -> table.init seg=1 tbl=2 (type 1)
+        // 6: init_active(d,s,n) -> table.init seg=0 tbl=2 (type 1)
+        // 7: init_decl(d,s,n) -> table.init seg=2 tbl=2 (type 1)
+        // 8: drop_passive() -> elem.drop 1; return 0 (type 5)
+        // 9: fill_t2(d,n) -> table.fill 2 with ref.func 2 (type 2 -> returns table.size 2)
+        // 10: grow_t0(delta) -> table.grow 0 (ref.null funcref, delta) (type 0)
+        // 11: call_t1(idx, arg) -> call_indirect type 0 table 1 (type 2)
+        // 12: call_t2(idx, arg) -> call_indirect type 0 table 2 (type 2)
+        // 13: call_t2_bad_sig(idx, arg) -> call_indirect type 5 (()->i32) table 2 (type 2)
+        // 14: fill_ext3(ref, d, n) -> table.fill 3 (type 3)
+        // 15: copy_ext3_to_4(d, s, n) -> table.copy 4 3 (type 1)
+        // 16: get_ext4(idx) -> table.get 4 (type 4)
+        // 17: get_t0_null(idx) -> ref.is_null (table.get 0 idx) (type 0)
+        let funcs = section(
+            3,
+            &vec_bytes(&[
+                vec![0],
+                vec![0],
+                vec![0],
+                vec![1],
+                vec![1],
+                vec![1],
+                vec![1],
+                vec![1],
+                vec![5],
+                vec![2],
+                vec![0],
+                vec![2],
+                vec![2],
+                vec![2],
+                vec![3],
+                vec![1],
+                vec![4],
+                vec![0],
+            ]),
+        );
+        let exports = section(
+            7,
+            &vec_bytes(&[
+                export_entry("copy_alias", 0, 3),
+                export_entry("copy_0_to_2", 0, 4),
+                export_entry("init_passive", 0, 5),
+                export_entry("init_active", 0, 6),
+                export_entry("init_decl", 0, 7),
+                export_entry("drop_passive", 0, 8),
+                export_entry("fill_t2", 0, 9),
+                export_entry("grow_t0", 0, 10),
+                export_entry("call_t1", 0, 11),
+                export_entry("call_t2", 0, 12),
+                export_entry("call_t2_bad_sig", 0, 13),
+                export_entry("fill_ext3", 0, 14),
+                export_entry("copy_ext3_to_4", 0, 15),
+                export_entry("get_ext4", 0, 16),
+                export_entry("get_t0_null", 0, 17),
+            ]),
+        );
+        // elem 0: active on table 0 offset 0 = [func 0, func 1, func 2]
+        // elem 1: passive = [func 2, func 0]
+        // elem 2: declarative = [func 2]
+        let elems = section(
+            9,
+            &vec_bytes(&[
+                vec![0, 0x41, 0, 0x0b, 3, 0, 1, 2],
+                vec![1, 0x00, 2, 2, 0],
+                vec![3, 0x00, 1, 2],
+            ]),
+        );
+        let code = section(
+            10,
+            &vec_bytes(&[
+                body_bytes(&[], &[0x20, 0, 0x41, 1, 0x6a]),
+                body_bytes(&[], &[0x20, 0, 0x41, 2, 0x6a]),
+                body_bytes(&[], &[0x20, 0, 0x41, 3, 0x6a]),
+                body_bytes(&[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 14, 0, 1]),
+                body_bytes(&[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 14, 2, 0]),
+                body_bytes(&[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 12, 1, 2]),
+                body_bytes(&[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 12, 0, 2]),
+                body_bytes(&[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 12, 2, 2]),
+                body_bytes(&[], &[0xfc, 13, 1, 0x41, 0]),
+                body_bytes(&[], &[0x20, 0, 0xd2, 2, 0x20, 1, 0xfc, 17, 2, 0xfc, 16, 2]),
+                body_bytes(&[], &[0xd0, 0x70, 0x20, 0, 0xfc, 15, 0]),
+                body_bytes(&[], &[0x20, 1, 0x20, 0, 0x11, 0, 1]),
+                body_bytes(&[], &[0x20, 1, 0x20, 0, 0x11, 0, 2]),
+                body_bytes(&[], &[0x20, 0, 0x11, 5, 2, 0x20, 1, 0x6a]),
+                body_bytes(&[], &[0x20, 1, 0x20, 0, 0x20, 2, 0xfc, 17, 3]),
+                body_bytes(&[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 14, 4, 3]),
+                body_bytes(&[], &[0x20, 0, 0x25, 4]),
+                body_bytes(&[], &[0x20, 0, 0x25, 0, 0xd1]),
+            ]),
+        );
+
+        let bin = assemble(&[types, import_sec, funcs, tables, exports, elems, code]);
+        let m = Module::instantiate_with_imports(&bin, &imports).expect("instantiate multi-table");
+
+        // overlapping table.copy across aliased imported tables (0 <- 1, forward d > s)
+        // before: [f0, f1, f2, null] -> copy d=1, s=0, n=3 -> [f0, f0, f1, f2]
+        m.call("copy_alias", &[Val::I32(1), Val::I32(0), Val::I32(3)])
+            .expect("overlapping aliased table.copy must not panic");
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(0), Val::I32(10)]).unwrap(),
+            vec![Val::I32(11)]
+        );
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(1), Val::I32(10)]).unwrap(),
+            vec![Val::I32(11)]
+        );
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(2), Val::I32(10)]).unwrap(),
+            vec![Val::I32(12)]
+        );
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(3), Val::I32(10)]).unwrap(),
+            vec![Val::I32(13)]
+        );
+
+        // overlapping backward copy (d < s): copy d=0, s=1, n=3 -> [f0, f1, f2, f2]
+        m.call("copy_alias", &[Val::I32(0), Val::I32(1), Val::I32(3)])
+            .expect("overlapping aliased backward copy");
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(1), Val::I32(10)]).unwrap(),
+            vec![Val::I32(12)]
+        );
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(2), Val::I32(10)]).unwrap(),
+            vec![Val::I32(13)]
+        );
+
+        // zero-length bounds at exact end succeed, 1 past end traps without mutating table
+        m.call("copy_alias", &[Val::I32(4), Val::I32(4), Val::I32(0)])
+            .expect("zero-len copy at table end succeeds");
+        assert!(
+            m.call("copy_alias", &[Val::I32(5), Val::I32(0), Val::I32(0)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        // u32 wraparound d = u32::MAX, n = 1 must trap atomically
+        assert!(
+            m.call("copy_alias", &[Val::I32(-1), Val::I32(0), Val::I32(1)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert_eq!(
+            m.call("call_t1", &[Val::I32(0), Val::I32(10)]).unwrap(),
+            vec![Val::I32(11)]
+        );
+
+        // active & declarative segments are implicitly dropped: n=0 s=0 ok, n=1 or s=1 traps
+        m.call("init_active", &[Val::I32(0), Val::I32(0), Val::I32(0)])
+            .expect("zero-len active init ok");
+        assert!(
+            m.call("init_active", &[Val::I32(0), Val::I32(0), Val::I32(1)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        m.call("init_decl", &[Val::I32(0), Val::I32(0), Val::I32(0)])
+            .expect("zero-len declarative init ok");
+        assert!(
+            m.call("init_decl", &[Val::I32(0), Val::I32(1), Val::I32(0)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+
+        // passive init, atomic oob trap check, then elem.drop
+        m.call("init_passive", &[Val::I32(0), Val::I32(0), Val::I32(2)])
+            .expect("passive init into table 2");
+        assert_eq!(
+            m.call("call_t2", &[Val::I32(0), Val::I32(10)]).unwrap(),
+            vec![Val::I32(13)]
+        );
+        assert_eq!(
+            m.call("call_t2", &[Val::I32(1), Val::I32(10)]).unwrap(),
+            vec![Val::I32(11)]
+        );
+        // oob table.fill must leave table 2 untouched
+        assert!(
+            m.call("fill_t2", &[Val::I32(1), Val::I32(2)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert_eq!(
+            m.call("call_t2", &[Val::I32(1), Val::I32(10)]).unwrap(),
+            vec![Val::I32(11)]
+        );
+        // signature mismatch and oob indirect calls on table 2 trap cleanly
+        assert!(
+            m.call("call_t2_bad_sig", &[Val::I32(0), Val::I32(1)])
+                .unwrap_err()
+                .contains("signature mismatch")
+        );
+        assert!(
+            m.call("call_t2", &[Val::I32(9), Val::I32(1)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        m.call("drop_passive", &[]).unwrap();
+        assert!(
+            m.call("init_passive", &[Val::I32(0), Val::I32(0), Val::I32(1)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+
+        // table.grow boundaries: delta=0, grow to max=6, exceed max (-1), u32::MAX overflow (-1)
+        assert_eq!(
+            m.call("grow_t0", &[Val::I32(0)]).unwrap(),
+            vec![Val::I32(4)]
+        );
+        assert_eq!(
+            m.call("grow_t0", &[Val::I32(2)]).unwrap(),
+            vec![Val::I32(4)]
+        );
+        assert_eq!(
+            m.call("grow_t0", &[Val::I32(1)]).unwrap(),
+            vec![Val::I32(-1)]
+        );
+        assert_eq!(
+            m.call("grow_t0", &[Val::I32(-1)]).unwrap(),
+            vec![Val::I32(-1)]
+        );
+        // newly grown slot 5 is null -> ref.is_null=1 and call_indirect traps uninitialized
+        assert_eq!(
+            m.call("get_t0_null", &[Val::I32(5)]).unwrap(),
+            vec![Val::I32(1)]
+        );
+        assert!(
+            m.call("call_t1", &[Val::I32(5), Val::I32(1)])
+                .unwrap_err()
+                .contains("uninitialized")
+        );
+        assert!(
+            m.call("get_t0_null", &[Val::I32(6)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+
+        // externref multi-table fill + cross-table copy + oob trap atomicity
+        m.call(
+            "fill_ext3",
+            &[Val::ExternRef(Some(555)), Val::I32(0), Val::I32(2)],
+        )
+        .unwrap();
+        m.call("copy_ext3_to_4", &[Val::I32(0), Val::I32(0), Val::I32(2)])
+            .unwrap();
+        assert_eq!(
+            m.call("get_ext4", &[Val::I32(1)]).unwrap(),
+            vec![Val::ExternRef(Some(555))]
+        );
+        assert!(
+            m.call("copy_ext3_to_4", &[Val::I32(1), Val::I32(0), Val::I32(2)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert_eq!(
+            m.call("get_ext4", &[Val::I32(1)]).unwrap(),
+            vec![Val::ExternRef(Some(555))]
+        );
+
+        // atomic instantiation rollback: active elem 0 valid on imported table, elem 1 oob on table 1
+        let untouched = Rc::new(RefCell::new(
+            Table::new_typed(
+                ValueType::FuncRef,
+                Limits {
+                    min: 2,
+                    max: Some(2),
+                },
+            )
+            .unwrap(),
+        ));
+        let mut rollback_imports = Imports::default();
+        rollback_imports.add_table("env", "t", Rc::clone(&untouched));
+        let rollback_bin = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[], &[])])),
+            section(
+                2,
+                &vec_bytes(&[[
+                    encode_name("env"),
+                    encode_name("t"),
+                    vec![0x01, 0x70, 0x01, 2, 2],
+                ]
+                .concat()]),
+            ),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(4, &vec_bytes(&[vec![0x70, 0x01, 1, 1]])),
+            section(
+                9,
+                &vec_bytes(&[
+                    vec![0, 0x41, 0, 0x0b, 1, 0],
+                    vec![2, 1, 0x41, 1, 0x0b, 0x00, 1, 0],
+                ]),
+            ),
+            section(10, &vec_bytes(&[body_bytes(&[], &[])])),
+        ]);
+        assert!(
+            Module::instantiate_with_imports(&rollback_bin, &rollback_imports)
+                .err()
+                .expect("oob active elem")
+                .contains("out of bounds")
+        );
+        assert_eq!(
+            untouched.borrow().elements,
+            vec![Val::FuncRef(None), Val::FuncRef(None)],
+            "failed instantiation must leave imported table unmodified"
+        );
+    }
+
+    #[test]
+    fn wasm2_simd_memory_bounds_wraparound_and_select_trap_safety() {
+        let mut load16 = vec![0x20, 0];
+        emit_fd(&mut load16, 0x00);
+        load16.extend_from_slice(&[0, 0]);
+
+        let mut store16 = vec![0x20, 0, 0x20, 1];
+        emit_fd(&mut store16, 0x0b);
+        store16.extend_from_slice(&[0, 0]);
+
+        // load16_off1: v128.load offset=1 align=0 (tests base=-1 + offset=1 wraparound)
+        let mut load16_off1 = vec![0x20, 0];
+        emit_fd(&mut load16_off1, 0x00);
+        load16_off1.extend_from_slice(&[0, 1]);
+
+        let mut load64_zero = vec![0x20, 0];
+        emit_fd(&mut load64_zero, 0x5d);
+        load64_zero.extend_from_slice(&[0, 0]);
+
+        let mut load32_lane = vec![0x20, 0, 0x20, 1];
+        emit_fd(&mut load32_lane, 0x56);
+        load32_lane.extend_from_slice(&[0, 0, 3]);
+
+        let mut store8_lane_off1 = vec![0x20, 0, 0x20, 1];
+        emit_fd(&mut store8_lane_off1, 0x58);
+        store8_lane_off1.extend_from_slice(&[0, 1, 15]);
+
+        let mut swizzle = vec![0x20, 0, 0x20, 1];
+        emit_fd(&mut swizzle, 0x0e);
+
+        // untyped select (0x1b) is valid on v128 in wasm 2.0
+        let v128_sel = vec![0x20, 0, 0x20, 1, 0x20, 2, 0x1b];
+
+        let bin = assemble(&[
+            section(
+                1,
+                &vec_bytes(&[
+                    func_type(&[0x7f], &[0x7b]),
+                    func_type(&[0x7f, 0x7b], &[]),
+                    func_type(&[0x7f, 0x7b], &[0x7b]),
+                    func_type(&[0x7b, 0x7b], &[0x7b]),
+                    func_type(&[0x7b, 0x7b, 0x7f], &[0x7b]),
+                ]),
+            ),
+            section(
+                3,
+                &vec_bytes(&[
+                    vec![0],
+                    vec![1],
+                    vec![0],
+                    vec![0],
+                    vec![2],
+                    vec![1],
+                    vec![3],
+                    vec![4],
+                ]),
+            ),
+            section(5, &vec_bytes(&[vec![0x01, 1, 1]])),
+            section(
+                7,
+                &vec_bytes(&[
+                    export_entry("load16", 0, 0),
+                    export_entry("store16", 0, 1),
+                    export_entry("load16_off1", 0, 2),
+                    export_entry("load64_zero", 0, 3),
+                    export_entry("load32_lane", 0, 4),
+                    export_entry("store8_lane_off1", 0, 5),
+                    export_entry("swizzle", 0, 6),
+                    export_entry("v128_sel", 0, 7),
+                ]),
+            ),
+            section(
+                10,
+                &vec_bytes(&[
+                    body_bytes(&[], &load16),
+                    body_bytes(&[], &store16),
+                    body_bytes(&[], &load16_off1),
+                    body_bytes(&[], &load64_zero),
+                    body_bytes(&[], &load32_lane),
+                    body_bytes(&[], &store8_lane_off1),
+                    body_bytes(&[], &swizzle),
+                    body_bytes(&[], &v128_sel),
+                ]),
+            ),
+        ]);
+        let m = Module::instantiate(&bin).expect("instantiate simd bounds module");
+
+        let pat = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        // exact end of 64KiB page: 65520 + 16 == 65536 succeeds; 65521 traps
+        m.call("store16", &[Val::I32(65_520), Val::V128(pat)])
+            .expect("store16 at exact page boundary");
+        assert_eq!(
+            m.call("load16", &[Val::I32(65_520)]).unwrap(),
+            vec![Val::V128(pat)]
+        );
+        assert!(
+            m.call("load16", &[Val::I32(65_521)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            m.call("store16", &[Val::I32(65_521), Val::V128([0xff; 16])])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        // atomic trap safety: boundary bytes remain untouched after failed store16
+        assert_eq!(
+            m.call("load16", &[Val::I32(65_520)]).unwrap(),
+            vec![Val::V128(pat)]
+        );
+
+        // v128.load64_zero at 65528 succeeds (zeros upper 8 bytes); 65529 traps
+        assert_eq!(
+            m.call("load64_zero", &[Val::I32(65_528)]).unwrap(),
+            vec![Val::V128([
+                9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0
+            ])]
+        );
+        assert!(
+            m.call("load64_zero", &[Val::I32(65_529)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+
+        // v128.load32_lane at 65532 succeeds; 65533 traps
+        assert_eq!(
+            m.call("load32_lane", &[Val::I32(65_532), Val::V128([0; 16])])
+                .unwrap(),
+            vec![Val::V128([
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 14, 15, 16
+            ])]
+        );
+        assert!(
+            m.call("load32_lane", &[Val::I32(65_533), Val::V128([0; 16])])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+
+        // 32-bit effective address wraparound (-1 + 1 == 2^32) must trap and leave addr 0 untouched
+        assert!(
+            m.call("load16_off1", &[Val::I32(-1)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            m.call("store8_lane_off1", &[Val::I32(-1), Val::V128([0xaa; 16])])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert_eq!(
+            m.call("load16", &[Val::I32(0)]).unwrap(),
+            vec![Val::V128([0; 16])]
+        );
+
+        // i8x16.swizzle out-of-range indices >= 16 produce 0 without panicking
+        let idx = [0, 15, 16, 17, 31, 64, 127, 128, 200, 255, 1, 2, 3, 4, 5, 6];
+        assert_eq!(
+            m.call("swizzle", &[Val::V128(pat), Val::V128(idx)])
+                .unwrap(),
+            vec![Val::V128([1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 4, 5, 6, 7])]
+        );
+
+        // untyped select on v128 works
+        assert_eq!(
+            m.call(
+                "v128_sel",
+                &[Val::V128(pat), Val::V128([0x55; 16]), Val::I32(0)]
+            )
+            .unwrap(),
+            vec![Val::V128([0x55; 16])]
+        );
+
+        // validation: v128.load without memory and typed select with != 1 types fail
+        let no_mem = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[0x7f], &[0x7b])])),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(10, &vec_bytes(&[body_bytes(&[], &load16)])),
+        ]);
+        assert!(
+            Module::instantiate(&no_mem)
+                .err()
+                .expect("simd load without memory")
+                .contains("memory")
+        );
+        let bad_sel_arity = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[0x7f, 0x7f, 0x7f], &[0x7f])])),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(
+                10,
+                &vec_bytes(&[body_bytes(
+                    &[],
+                    &[0x20, 0, 0x20, 1, 0x20, 2, 0x1c, 2, 0x7f, 0x7f],
+                )]),
+            ),
+        ]);
+        assert!(
+            Module::instantiate(&bad_sel_arity)
+                .err()
+                .expect("typed select with 2 types")
+                .contains("one value type")
         );
     }
 }

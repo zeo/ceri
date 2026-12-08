@@ -15,15 +15,15 @@ pub(super) enum TokenKind {
     Number(f64),
     // a BigInt literal, as its decimal digits
     BigInt(super::JsStr),
-    String(String),
+    String(super::JsStr),
     // cooked text is None when a tagged template holds an invalid escape
     Template {
-        cooked: Option<String>,
+        cooked: Option<super::JsStr>,
         raw: String,
         tail: bool,
     },
     Regex {
-        pattern: String,
+        pattern: super::JsStr,
         flags: String,
     },
 }
@@ -43,6 +43,7 @@ pub(super) struct Lexer<'a> {
     source: &'a str,
     position: usize,
     allow_html_comments: bool,
+    surrogates: Option<Vec<(usize, u16)>>,
 }
 
 impl<'a> Lexer<'a> {
@@ -93,16 +94,75 @@ fn in_ranges(ranges: &[(u32, u32)], point: u32) -> bool {
         .is_ok()
 }
 
+enum EscapedUnit {
+    Char(char),
+    Surrogate(u16),
+}
+
+// builds utf-8 fast and spills to utf-16 units only when a lone surrogate escape appears
+struct LiteralBuf {
+    utf8: String,
+    units: Option<Vec<u16>>,
+}
+
+impl LiteralBuf {
+    fn new() -> Self {
+        Self {
+            utf8: String::new(),
+            units: None,
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if let Some(units) = &mut self.units {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+        } else {
+            self.utf8.push(ch);
+        }
+    }
+
+    fn push_unit(&mut self, escaped: EscapedUnit) {
+        match escaped {
+            EscapedUnit::Char(ch) => self.push_char(ch),
+            EscapedUnit::Surrogate(unit) => {
+                let units = self
+                    .units
+                    .get_or_insert_with(|| self.utf8.encode_utf16().collect());
+                units.push(unit);
+            }
+        }
+    }
+
+    fn finish(self) -> super::JsStr {
+        match self.units {
+            Some(units) => super::JsStr::from_utf16(&units),
+            None => super::JsStr::new(&self.utf8),
+        }
+    }
+}
+
 impl<'a> Lexer<'a> {
     pub(super) fn new(source: &'a str) -> Self {
-        Self::with_goal(source, true)
+        Self::with_goal(source, true, None)
+    }
+
+    pub(super) fn new_with_surrogates(
+        source: &'a str,
+        surrogates: Option<Vec<(usize, u16)>>,
+    ) -> Self {
+        Self::with_goal(source, true, surrogates)
     }
 
     pub(super) fn new_module(source: &'a str) -> Self {
-        Self::with_goal(source, false)
+        Self::with_goal(source, false, None)
     }
 
-    fn with_goal(source: &'a str, allow_html_comments: bool) -> Self {
+    fn with_goal(
+        source: &'a str,
+        allow_html_comments: bool,
+        surrogates: Option<Vec<(usize, u16)>>,
+    ) -> Self {
         // a hashbang comment is only allowed as the very first characters
         let position = if source.starts_with("#!") {
             source.find(is_line_terminator).unwrap_or(source.len())
@@ -113,7 +173,16 @@ impl<'a> Lexer<'a> {
             source,
             position,
             allow_html_comments,
+            surrogates,
         }
+    }
+
+    #[inline]
+    fn surrogate_at(&self, byte_pos: usize) -> Option<u16> {
+        let map = self.surrogates.as_deref()?;
+        map.binary_search_by_key(&byte_pos, |&(pos, _)| pos)
+            .ok()
+            .map(|idx| map[idx].1)
     }
 
     pub(super) fn source(&self) -> &'a str {
@@ -325,9 +394,10 @@ impl<'a> Lexer<'a> {
     // rescans from a token start as a regular expression literal
     pub(super) fn rescan_regex(&mut self, start: usize) -> Result<Token, ScriptError> {
         self.position = start + 1;
-        let mut pattern = String::new();
+        let mut pattern = LiteralBuf::new();
         let mut in_class = false;
         loop {
+            let char_pos = self.position;
             let Some(character) = self.bump() else {
                 return Err(self.error(start, "unterminated regular expression"));
             };
@@ -336,9 +406,18 @@ impl<'a> Lexer<'a> {
             }
             match character {
                 '\\' => {
-                    pattern.push(character);
+                    pattern.push_char(character);
+                    let next_pos = self.position;
                     match self.bump() {
-                        Some(next) if !is_line_terminator(next) => pattern.push(next),
+                        Some(next) if !is_line_terminator(next) => {
+                            if next == '\u{FFFD}'
+                                && let Some(unit) = self.surrogate_at(next_pos)
+                            {
+                                pattern.push_unit(EscapedUnit::Surrogate(unit));
+                            } else {
+                                pattern.push_char(next);
+                            }
+                        }
                         _ => return Err(self.error(start, "unterminated regular expression")),
                     }
                     continue;
@@ -348,7 +427,13 @@ impl<'a> Lexer<'a> {
                 '/' if !in_class => break,
                 _ => {}
             }
-            pattern.push(character);
+            if character == '\u{FFFD}'
+                && let Some(unit) = self.surrogate_at(char_pos)
+            {
+                pattern.push_unit(EscapedUnit::Surrogate(unit));
+            } else {
+                pattern.push_char(character);
+            }
         }
         let flags_start = self.position;
         while self.peek_char().is_some_and(is_identifier_part) {
@@ -356,7 +441,7 @@ impl<'a> Lexer<'a> {
         }
         Ok(Token {
             kind: TokenKind::Regex {
-                pattern,
+                pattern: pattern.finish(),
                 flags: self.source[flags_start..self.position].to_string(),
             },
             start,
@@ -404,7 +489,9 @@ impl<'a> Lexer<'a> {
                     if self.bump() != Some('u') {
                         return Err(self.error(start, "invalid identifier escape"));
                     }
-                    let character = self.scan_unicode_escape(start)?;
+                    let EscapedUnit::Char(character) = self.scan_unicode_escape(start)? else {
+                        return Err(self.error(start, "invalid identifier escape"));
+                    };
                     if !(if name.is_empty() {
                         is_identifier_start(character)
                     } else {
@@ -435,7 +522,7 @@ impl<'a> Lexer<'a> {
     }
 
     // after "\u": either four hex digits or a braced code point; surrogate pairs combine
-    fn scan_unicode_escape(&mut self, start: usize) -> Result<char, ScriptError> {
+    fn scan_unicode_escape(&mut self, start: usize) -> Result<EscapedUnit, ScriptError> {
         let unit = self.scan_unicode_unit(start)?;
         if (0xd800..0xdc00).contains(&unit) && self.source[self.position..].starts_with("\\u") {
             let saved = self.position;
@@ -444,11 +531,18 @@ impl<'a> Lexer<'a> {
                 && (0xdc00..0xe000).contains(&low)
             {
                 let combined = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
-                return Ok(char::from_u32(combined).unwrap_or('\u{fffd}'));
+                return Ok(EscapedUnit::Char(
+                    char::from_u32(combined).unwrap_or('\u{fffd}'),
+                ));
             }
             self.position = saved;
         }
-        Ok(char::from_u32(unit).unwrap_or('\u{fffd}'))
+        if (0xd800..0xe000).contains(&unit) {
+            return Ok(EscapedUnit::Surrogate(unit as u16));
+        }
+        Ok(EscapedUnit::Char(
+            char::from_u32(unit).unwrap_or('\u{fffd}'),
+        ))
     }
 
     fn scan_unicode_unit(&mut self, start: usize) -> Result<u32, ScriptError> {
@@ -673,19 +767,21 @@ impl<'a> Lexer<'a> {
         &mut self,
         start: usize,
         template: bool,
-    ) -> Result<(Option<char>, bool), ScriptError> {
+    ) -> Result<(Option<EscapedUnit>, bool), ScriptError> {
         let Some(character) = self.bump() else {
             return Err(self.error(start, "unterminated escape"));
         };
         let mut legacy = false;
         let decoded = match character {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'b' => '\u{8}',
-            'f' => '\u{c}',
-            'v' => '\u{b}',
-            '0' if !self.peek_char().is_some_and(|next| next.is_ascii_digit()) => '\0',
+            'n' => EscapedUnit::Char('\n'),
+            'r' => EscapedUnit::Char('\r'),
+            't' => EscapedUnit::Char('\t'),
+            'b' => EscapedUnit::Char('\u{8}'),
+            'f' => EscapedUnit::Char('\u{c}'),
+            'v' => EscapedUnit::Char('\u{b}'),
+            '0' if !self.peek_char().is_some_and(|next| next.is_ascii_digit()) => {
+                EscapedUnit::Char('\0')
+            }
             '1'..='7' | '0' => {
                 if template {
                     return Err(self.error(start, "octal escapes are not allowed in templates"));
@@ -702,14 +798,14 @@ impl<'a> Lexer<'a> {
                         None => break,
                     }
                 }
-                char::from_u32(value).unwrap_or('\u{fffd}')
+                EscapedUnit::Char(char::from_u32(value).unwrap_or('\u{fffd}'))
             }
             '8' | '9' => {
                 if template {
                     return Err(self.error(start, "invalid escape in template"));
                 }
                 legacy = true;
-                character
+                EscapedUnit::Char(character)
             }
             'x' => {
                 let digits = self
@@ -722,7 +818,9 @@ impl<'a> Lexer<'a> {
                     })
                     .ok_or_else(|| self.error(start, "invalid hexadecimal escape"))?;
                 self.position += 2;
-                char::from_u32(u32::from_str_radix(digits, 16).expect("hex")).expect("byte")
+                EscapedUnit::Char(
+                    char::from_u32(u32::from_str_radix(digits, 16).expect("hex")).expect("byte"),
+                )
             }
             'u' => self.scan_unicode_escape(start)?,
             '\r' => {
@@ -732,36 +830,42 @@ impl<'a> Lexer<'a> {
                 return Ok((None, false));
             }
             '\n' | '\u{2028}' | '\u{2029}' => return Ok((None, false)),
-            other => other,
+            other => EscapedUnit::Char(other),
         };
         Ok((Some(decoded), legacy))
     }
 
-    fn scan_string(&mut self, quote: char) -> Result<(String, Option<&'static str>), ScriptError> {
+    fn scan_string(
+        &mut self,
+        quote: char,
+    ) -> Result<(super::JsStr, Option<&'static str>), ScriptError> {
         let start = self.position;
         let bytes = self.source.as_bytes();
         let q = quote as u8;
-        let mut pos = start + 1;
-        while pos < bytes.len() {
-            let b = bytes[pos];
-            if b == q {
-                self.position = pos + 1;
-                return Ok((self.source[start + 1..pos].to_string(), None));
+        if self.surrogates.is_none() {
+            let mut pos = start + 1;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == q {
+                    self.position = pos + 1;
+                    return Ok((super::JsStr::new(&self.source[start + 1..pos]), None));
+                }
+                if b == b'\\' || b == b'\n' || b == b'\r' {
+                    break;
+                }
+                pos += 1;
             }
-            if b == b'\\' || b == b'\n' || b == b'\r' {
-                break;
-            }
-            pos += 1;
         }
         self.bump();
-        let mut value = String::new();
+        let mut value = LiteralBuf::new();
         let mut strict_error = None;
         loop {
+            let char_pos = self.position;
             let Some(character) = self.bump() else {
                 return Err(self.error(start, "unterminated string"));
             };
             if character == quote {
-                return Ok((value, strict_error));
+                return Ok((value.finish(), strict_error));
             }
             match character {
                 '\\' => {
@@ -771,27 +875,36 @@ impl<'a> Lexer<'a> {
                             Some("octal escape sequences are not allowed in strict mode");
                     }
                     if let Some(escaped) = escaped {
-                        value.push(escaped);
+                        value.push_unit(escaped);
                     }
                 }
                 '\n' | '\r' => return Err(self.error(start, "unterminated string")),
-                other => value.push(other),
+                other => {
+                    if other == '\u{FFFD}'
+                        && let Some(unit) = self.surrogate_at(char_pos)
+                    {
+                        value.push_unit(EscapedUnit::Surrogate(unit));
+                    } else {
+                        value.push_char(other);
+                    }
+                }
             }
         }
     }
 
     // reads template text up to "${" or the closing backtick
     fn scan_template_part(&mut self, start: usize) -> Result<TokenKind, ScriptError> {
-        let mut cooked = Some(String::new());
+        let mut cooked = Some(LiteralBuf::new());
         let mut raw = String::new();
         loop {
+            let char_pos = self.position;
             let Some(character) = self.bump() else {
                 return Err(self.error(start, "unterminated template literal"));
             };
             match character {
                 '`' => {
                     return Ok(TokenKind::Template {
-                        cooked,
+                        cooked: cooked.map(LiteralBuf::finish),
                         raw,
                         tail: true,
                     });
@@ -799,7 +912,7 @@ impl<'a> Lexer<'a> {
                 '$' if self.peek_char() == Some('{') => {
                     self.bump();
                     return Ok(TokenKind::Template {
-                        cooked,
+                        cooked: cooked.map(LiteralBuf::finish),
                         raw,
                         tail: false,
                     });
@@ -809,7 +922,7 @@ impl<'a> Lexer<'a> {
                     match self.scan_escape(start, true) {
                         Ok((escaped, _)) => {
                             if let (Some(text), Some(escaped)) = (cooked.as_mut(), escaped) {
-                                text.push(escaped);
+                                text.push_unit(escaped);
                             }
                         }
                         // tagged templates keep going with an undefined cooked string
@@ -827,13 +940,19 @@ impl<'a> Lexer<'a> {
                         self.bump();
                     }
                     if let Some(text) = cooked.as_mut() {
-                        text.push('\n');
+                        text.push_char('\n');
                     }
                     raw.push('\n');
                 }
                 other => {
                     if let Some(text) = cooked.as_mut() {
-                        text.push(other);
+                        if other == '\u{FFFD}'
+                            && let Some(unit) = self.surrogate_at(char_pos)
+                        {
+                            text.push_unit(EscapedUnit::Surrogate(unit));
+                        } else {
+                            text.push_char(other);
+                        }
                     }
                     raw.push(other);
                 }
@@ -1033,8 +1152,8 @@ mod tests {
 r""#
             ),
             vec![
-                TokenKind::String("aAB\u{1F600}\u{1F600}\n\0".to_string()),
-                TokenKind::String("qr".to_string()),
+                TokenKind::String("aAB\u{1F600}\u{1F600}\n\0".into()),
+                TokenKind::String("qr".into()),
             ]
         );
     }
@@ -1069,7 +1188,7 @@ r""#
         assert_eq!(
             regex.kind,
             TokenKind::Regex {
-                pattern: "[/]\\/".to_string(),
+                pattern: "[/]\\/".into(),
                 flags: "gi".to_string()
             }
         );
@@ -1077,7 +1196,7 @@ r""#
         assert_eq!(
             lexer.next_token().unwrap().kind,
             TokenKind::Template {
-                cooked: Some("a".to_string()),
+                cooked: Some("a".into()),
                 raw: "a".to_string(),
                 tail: false
             }
@@ -1091,7 +1210,7 @@ r""#
                 .unwrap()
                 .kind,
             TokenKind::Template {
-                cooked: Some("cA".to_string()),
+                cooked: Some("cA".into()),
                 raw: "c\\u{41}".to_string(),
                 tail: true
             }

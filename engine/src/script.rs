@@ -12,6 +12,7 @@ mod collections;
 mod compiler;
 mod console;
 mod cssom;
+mod curve25519;
 mod custom;
 mod dates;
 mod debugger;
@@ -56,6 +57,7 @@ mod lexer;
 mod locale;
 mod locale_data;
 mod media;
+mod mediarecorder;
 mod modules;
 mod notifications;
 mod numbers;
@@ -63,6 +65,8 @@ mod object;
 mod observers;
 mod offscreen;
 mod operations;
+mod p256;
+mod p384;
 mod parser;
 mod path2d;
 mod pattern;
@@ -73,11 +77,13 @@ mod ranges;
 mod realm;
 mod reflect;
 mod regexp;
+mod rsa;
 mod script_elements;
 mod segmenter;
 mod sockets;
 mod streams;
 mod strings;
+mod subtle;
 mod temporal;
 mod typed;
 mod typed_om;
@@ -188,6 +194,44 @@ impl ArrayVec {
             ptr,
             len: md.len(),
             cap: md.capacity(),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn from_raw_up_to4(heap: &heap::Heap, src: *const Value, count: usize) -> Self {
+        debug_assert!(count <= 4);
+        if count == 0 {
+            return Self::new();
+        }
+        let ptr = heap.pop_array4();
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, ptr.as_ptr(), count);
+        }
+        Self {
+            ptr,
+            len: count,
+            cap: 4,
+        }
+    }
+
+    #[inline(always)]
+    fn recycle_into(&mut self, heap: &heap::Heap) {
+        if self.cap != 4 {
+            return;
+        }
+        let ptr = self.ptr.as_ptr();
+        let len = self.len;
+        unsafe {
+            for i in 0..len {
+                let slot = ptr.add(i);
+                if !(*slot).is_copy() {
+                    std::ptr::read(slot).fast_drop();
+                }
+            }
+        }
+        self.len = 0;
+        if heap.recycle_array4(ptr) {
+            self.cap = 0;
         }
     }
 
@@ -503,6 +547,16 @@ impl From<Vec<Value>> for ArrayData {
     }
 }
 
+impl From<ArrayVec> for ArrayData {
+    #[inline(always)]
+    fn from(values: ArrayVec) -> Self {
+        ArrayData {
+            values,
+            extra: None,
+        }
+    }
+}
+
 impl FromIterator<Value> for ArrayData {
     fn from_iter<T: IntoIterator<Item = Value>>(values: T) -> Self {
         values.into_iter().collect::<Vec<_>>().into()
@@ -614,12 +668,13 @@ impl std::error::Error for ScriptError {}
 
 #[repr(C, u8)]
 enum Value {
-    // trivial non-drop variants grouped first so is_copy compiles to one range test
+    // trivial non-drop variants grouped first so is_copy compiles to one range test;
+    // undefined and null sit adjacent for single-compare nullish checks
     Undefined = 0,
+    Null = 1,
     // a lexical binding read before its declaration ran, or an array index nothing was put
     // at, which reads as undefined and is no property of the array
-    Uninitialized = 1,
-    Null = 2,
+    Uninitialized = 2,
     Bool(bool) = 3,
     Number(f64) = 4,
     Object(ObjectHandle) = 5,
@@ -627,12 +682,9 @@ enum Value {
     // index into ScriptRuntime::vm_iters for inline array iteration
     ArrayIter(u32) = 7,
     String(JsStr) = 8,
-    Element(ElementHandle) = 9,
-    Symbol(JsStr) = 10,
+    Symbol(JsStr) = 9,
+    Element(ElementHandle) = 10,
     BigInt(Rc<bigint::BigInt>) = 11,
-    // a cell shared with the binding it reads, writable or constant
-    Binding(Rc<RefCell<Value>>) = 12,
-    ConstBinding(Rc<RefCell<Value>>) = 13,
     NodeList(NodeListHandle),
     Iterator(IteratorHandle),
     Validity(ValidityHandle),
@@ -689,20 +741,26 @@ enum Value {
     IndexedDbNameList(IndexedDbNameListHandle),
     VmIterator(Rc<RefCell<VmIterator>>),
     Builtin(Rc<Builtin>),
+    // cell bindings sit last right below Slot::Accessor niche tags so JIT checks all three in one compare
+    Binding(Rc<RefCell<Value>>) = 67,
+    ConstBinding(Rc<RefCell<Value>>) = 68,
 }
 
 const VALUE_TAG_UNDEFINED: u8 = 0;
-const VALUE_TAG_UNINITIALIZED: u8 = 1;
-const VALUE_TAG_NULL: u8 = 2;
+const VALUE_TAG_NULL: u8 = 1;
+const VALUE_TAG_UNINITIALIZED: u8 = 2;
 const VALUE_TAG_BOOL: u8 = 3;
 const VALUE_TAG_NUMBER: u8 = 4;
 const VALUE_TAG_OBJECT: u8 = 5;
 const VALUE_TAG_ARRAY: u8 = 6;
 const VALUE_TAG_ARRAY_ITER: u8 = 7;
 const VALUE_TAG_STRING: u8 = 8;
-const VALUE_TAG_ELEMENT: u8 = 9;
-const VALUE_TAG_BINDING: u8 = 12;
-const VALUE_TAG_CONST_BINDING: u8 = 13;
+const VALUE_TAG_SYMBOL: u8 = 9;
+const VALUE_TAG_ELEMENT: u8 = 10;
+const VALUE_TAG_BINDING: u8 = 67;
+#[cfg(test)]
+const VALUE_TAG_CONST_BINDING: u8 = 68;
+#[cfg(test)]
 const VALUE_TAG_COUNT: u8 = 69;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -847,6 +905,7 @@ enum Builtin {
     ElementReportValidity(ElementHandle),
     ElementSetCustomValidity(ElementHandle),
     CanvasGetContext(ElementHandle),
+    CanvasCaptureStream(ElementHandle),
     CanvasMethod(Box<(CanvasContextHandle, &'static str)>),
     StorageClear(StorageHandle),
     StorageGetItem(StorageHandle),
@@ -991,6 +1050,10 @@ enum Builtin {
     SubtleGenerateKey,
     SubtleSign,
     SubtleVerify,
+    SubtleEncrypt,
+    SubtleDecrypt,
+    SubtleDeriveBits,
+    SubtleDeriveKey,
     CryptoGetRandomValues,
     CryptoRandomUuid,
     RequestClone(RequestHandle),
@@ -1090,7 +1153,63 @@ impl Default for Environment {
     }
 }
 
-type RealmSlot = Option<(Box<Intrinsics>, Rc<RefCell<Environment>>)>;
+struct GlobalBox {
+    // version stays outside RefCell so JIT GetGlobal ICs read it directly without borrowing
+    version: Cell<u64>,
+    env: RefCell<Environment>,
+}
+
+#[derive(Clone)]
+struct GlobalEnv(Rc<GlobalBox>);
+
+impl GlobalEnv {
+    fn new() -> Self {
+        Self(Rc::new(GlobalBox {
+            version: Cell::new(1),
+            env: RefCell::new(Environment::default()),
+        }))
+    }
+
+    #[inline(always)]
+    fn borrow(&self) -> std::cell::Ref<'_, Environment> {
+        self.0.env.borrow()
+    }
+
+    #[inline(always)]
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, Environment> {
+        self.bump_version();
+        self.0.env.borrow_mut()
+    }
+
+    #[inline(always)]
+    fn bump_version(&self) {
+        let mut next = self.0.version.get().wrapping_add(1);
+        if next == 0 || next == u64::MAX {
+            next = 1;
+        }
+        self.0.version.set(next);
+    }
+
+    #[inline(always)]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    fn version(&self) -> u64 {
+        self.0.version.get()
+    }
+
+    #[inline(always)]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    fn version_ptr(&self) -> *const u64 {
+        self.0.version.as_ptr() as *const u64
+    }
+}
+
+type RealmSlot = Option<(Box<Intrinsics>, GlobalEnv)>;
 
 struct ExtraRealm {
     global_object: ObjectHandle,
@@ -1107,6 +1226,7 @@ impl Environment {
 enum DynamicImportType {
     Json,
     Text,
+    Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1150,7 +1270,7 @@ pub struct ScriptRuntime {
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     base_url: Option<AppUrl>,
     web_mode: bool,
-    global: Rc<RefCell<Environment>>,
+    global: GlobalEnv,
     intrinsics: Box<Intrinsics>,
     active_realm: u16,
     realm_slots: Vec<RealmSlot>,
@@ -1236,7 +1356,7 @@ pub struct ScriptRuntime {
     vm_handlers: Vec<vm::Handler>,
     vm_chains: Vec<usize>,
     vm_pending: Vec<vm::Pending>,
-    vm_iters: Vec<(ArrayHandle, u32)>,
+    vm_iters: Vec<vm::VmIter>,
     // the length and name a bound function starts with, by its target's name and its length
     bound_templates: HashMap<(JsStr, u64), object::ObjectTemplate>,
     // milliseconds from an animation frame request to its callback
@@ -1294,6 +1414,7 @@ pub struct ScriptRuntime {
     hovered_node: Option<NodeId>,
     // a press since the last cancel script was allowed to refuse
     history_activation: bool,
+    observing_mutations: bool,
     custom_definitions: Vec<custom::Definition>,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
@@ -1373,6 +1494,7 @@ pub struct ScriptRuntime {
     console_counts: HashMap<String, u64>,
     // wall-clock milliseconds when the page clock started
     time_origin: f64,
+    wall_started: std::time::Instant,
     time_zone: Rc<dyn dates::TimeZone>,
     // the locale Intl and navigator.language fall back to
     locale: String,
@@ -1382,8 +1504,9 @@ pub struct ScriptRuntime {
     resolved_module_urls: HashMap<String, AppUrl>,
     cyclic_modules: HashMap<String, modules::CyclicModule>,
     next_async_eval_order: u64,
-    crypto_keys: HashMap<usize, CryptoKeyData>,
+    crypto_keys: HashMap<usize, subtle::CryptoKeyData>,
     wasm_state: wasm_api::WasmRuntimeState,
+    media_recorder: mediarecorder::MediaRecorderRuntimeState,
     test262_module_source: Option<ObjectHandle>,
     // one import.meta object per module, so what a module stores on it stays there
     import_metas: HashMap<String, ObjectHandle>,
@@ -2116,13 +2239,6 @@ impl HeadersData {
     }
 }
 
-struct CryptoKeyData {
-    extractable: bool,
-    hash: String,
-    usages: Vec<String>,
-    bytes: Vec<u8>,
-}
-
 struct IteratorData {
     values: Vec<Value>,
     index: usize,
@@ -2431,7 +2547,7 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn init_global_window_bindings(
-        global: &Rc<RefCell<Environment>>,
+        global: &GlobalEnv,
         location: &LocationHandle,
         history: &HistoryHandle,
         local_storage: &StorageHandle,
@@ -2496,7 +2612,7 @@ impl ScriptRuntime {
     ) -> Self {
         let heap_id = heap::create_heap();
         let _heap = heap::enter(heap_id);
-        let global = Rc::new(RefCell::new(Environment::default()));
+        let global = GlobalEnv::new();
         let (intrinsics, selection) = Self::init_realm_intrinsics(&global);
         let local_storage =
             local_storage.unwrap_or_else(|| Rc::new(RefCell::new(StorageData::new())));
@@ -2627,6 +2743,7 @@ impl ScriptRuntime {
             popover_toggles: HashMap::default(),
             hovered_node: None,
             history_activation: false,
+            observing_mutations: false,
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
             when_defined: HashMap::default(),
@@ -2690,6 +2807,7 @@ impl ScriptRuntime {
             time_origin: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |elapsed| elapsed.as_millis() as f64),
+            wall_started: std::time::Instant::now(),
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
             host_runtime_info,
@@ -2699,6 +2817,7 @@ impl ScriptRuntime {
             next_async_eval_order: 0,
             crypto_keys: HashMap::default(),
             wasm_state: wasm_api::WasmRuntimeState::default(),
+            media_recorder: mediarecorder::MediaRecorderRuntimeState::default(),
             test262_module_source: None,
             import_metas: HashMap::default(),
             workers: Vec::new(),
@@ -2718,9 +2837,7 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn init_realm_intrinsics(
-        global: &Rc<RefCell<Environment>>,
-    ) -> (Box<Intrinsics>, SelectionHandle) {
+    fn init_realm_intrinsics(global: &GlobalEnv) -> (Box<Intrinsics>, SelectionHandle) {
         let (intrinsics, intrinsic_globals) = create_intrinsics();
         let selection = ranges::new_selection(&intrinsics);
         Self::init_global_intrinsics(global, intrinsic_globals);
@@ -2728,10 +2845,7 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn init_global_intrinsics(
-        global: &Rc<RefCell<Environment>>,
-        intrinsic_globals: Vec<(&'static str, Value)>,
-    ) {
+    fn init_global_intrinsics(global: &GlobalEnv, intrinsic_globals: Vec<(&'static str, Value)>) {
         {
             let mut global = global.borrow_mut();
             for (name, value) in intrinsic_globals {
@@ -3527,10 +3641,8 @@ impl ScriptRuntime {
             }
         }
         intrinsics.collect_roots(&mut tracked);
-        self.realm_slots.push(Some((
-            Box::new(intrinsics),
-            Rc::new(RefCell::new(Environment::default())),
-        )));
+        self.realm_slots
+            .push(Some((Box::new(intrinsics), GlobalEnv::new())));
         self.extra_realms.push(ExtraRealm {
             global_object: global_object.clone(),
             roots: tracked,
@@ -3776,6 +3888,7 @@ impl ScriptRuntime {
             None => cached_url.to_string(),
             Some(DynamicImportType::Json) => format!("json:{cached_url}"),
             Some(DynamicImportType::Text) => format!("text:{cached_url}"),
+            Some(DynamicImportType::Bytes) => format!("bytes:{cached_url}"),
         };
         if let Some(cached) = self.module_cache.get(&cache_key).cloned() {
             let promises = if import_type.is_none() {
@@ -3836,10 +3949,29 @@ impl ScriptRuntime {
                 if let Some(cached) = self.module_cache.get(&key) {
                     return Ok((cached.clone(), Vec::new()));
                 }
-                let source = String::from_utf8(resource.body().to_vec())
-                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
+                let source = modules::decode_utf8_text(resource.body().to_vec());
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), Value::String(source.into()));
+                let ns = ModuleNamespace::with_key(key.as_str(), values);
+                self.module_cache.insert(key, ns.clone());
+                Ok((ns, Vec::new()))
+            }
+            Some(DynamicImportType::Bytes) => {
+                let key = format!("bytes:{url}");
+                if let Some(cached) = self.module_cache.get(&key) {
+                    return Ok((cached.clone(), Vec::new()));
+                }
+                let bytes = resource.body().to_vec();
+                let length = bytes.len();
+                let buffer = Rc::new(RefCell::new(ByteBuffer {
+                    bytes,
+                    max: None,
+                    detached: false,
+                }));
+                self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
+                let value = typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length);
+                let mut values = BTreeMap::new();
+                values.insert("default".to_string(), value);
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
                 self.module_cache.insert(key, ns.clone());
                 Ok((ns, Vec::new()))
@@ -5668,6 +5800,7 @@ impl ScriptRuntime {
             executed += 1;
         }
         self.clock = target;
+        self.pump_view_transition()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             self.collect_if_due();
@@ -5675,6 +5808,7 @@ impl ScriptRuntime {
         {
             let _profile = crate::profile::scope("script: audio");
             self.pump_audio()?;
+            self.pump_media_recorders(milliseconds)?;
             self.drain_microtasks()?;
         }
         self.run_resize_steps()?;
@@ -6019,6 +6153,7 @@ impl ScriptRuntime {
             "reportValidity" => bound(Builtin::ElementReportValidity),
             "setCustomValidity" => bound(Builtin::ElementSetCustomValidity),
             "getContext" if is_named("canvas") => bound(Builtin::CanvasGetContext),
+            "captureStream" if is_named("canvas") => bound(Builtin::CanvasCaptureStream),
             "appendChild" => bound(Builtin::ElementAppendChild),
             "append" => bound(Builtin::ElementAppend),
             "prepend" => bound(Builtin::ElementPrepend),
@@ -6375,6 +6510,10 @@ impl ScriptRuntime {
                 "generateKey" => Ok(Value::builtin(Builtin::SubtleGenerateKey)),
                 "sign" => Ok(Value::builtin(Builtin::SubtleSign)),
                 "verify" => Ok(Value::builtin(Builtin::SubtleVerify)),
+                "encrypt" => Ok(Value::builtin(Builtin::SubtleEncrypt)),
+                "decrypt" => Ok(Value::builtin(Builtin::SubtleDecrypt)),
+                "deriveBits" => Ok(Value::builtin(Builtin::SubtleDeriveBits)),
+                "deriveKey" => Ok(Value::builtin(Builtin::SubtleDeriveKey)),
                 _ => Err(runtime_error(format!(
                     "SubtleCrypto has no property {property}"
                 ))),
@@ -9664,6 +9803,7 @@ impl ScriptRuntime {
             | Builtin::ElementReportValidity(_)
             | Builtin::ElementSetCustomValidity(_)
             | Builtin::CanvasGetContext(_)
+            | Builtin::CanvasCaptureStream(_)
             | Builtin::CanvasMethod(_)
             | Builtin::StorageKey(_)
             | Builtin::StorageGetItem(_)
@@ -9756,7 +9896,11 @@ impl ScriptRuntime {
             | Builtin::SubtleExportKey
             | Builtin::SubtleGenerateKey
             | Builtin::SubtleSign
-            | Builtin::SubtleVerify) => self.call_builtin_subtle(builtin, arguments),
+            | Builtin::SubtleVerify
+            | Builtin::SubtleEncrypt
+            | Builtin::SubtleDecrypt
+            | Builtin::SubtleDeriveBits
+            | Builtin::SubtleDeriveKey) => self.call_builtin_subtle(builtin, arguments),
             builtin @ (Builtin::Fetch
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
@@ -10551,6 +10695,9 @@ impl ScriptRuntime {
                     _ => Ok(Value::Null),
                 }
             }
+            Builtin::CanvasCaptureStream(handle) => {
+                Ok(Value::Object(self.new_canvas_media_stream(handle.id)))
+            }
             Builtin::CanvasMethod(method) => {
                 let (context, name) = *method;
                 self.call_canvas_method(&context, name, &arguments)
@@ -11126,345 +11273,6 @@ impl ScriptRuntime {
             }
             _ => unreachable!(),
         }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn call_builtin_subtle(
-        &mut self,
-        builtin: Builtin,
-        arguments: Vec<Value>,
-    ) -> Result<Value, ScriptError> {
-        let reject = |rt: &mut Self, name: &str, msg: String| {
-            Ok(Value::Promise(
-                rt.rejected_promise_value(subtle_error_value(name, msg)),
-            ))
-        };
-        match builtin {
-            Builtin::SubtleDigest => {
-                let algorithm = match subtle_algorithm_name(arguments.first()) {
-                    Ok(algorithm) => algorithm,
-                    Err(error) => return reject(self, "TypeError", error.message),
-                };
-                let bytes = match subtle_buffer_bytes(arguments.get(1)) {
-                    Ok(bytes) => bytes,
-                    Err(msg) => return reject(self, "TypeError", msg),
-                };
-                match subtle_digest(&algorithm, &bytes) {
-                    Ok(digest) => Ok(Value::Promise(
-                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(digest.into())))),
-                    )),
-                    Err(error) => reject(self, "NotSupportedError", error),
-                }
-            }
-            Builtin::SubtleImportKey => {
-                let format = arguments
-                    .first()
-                    .map(Value::string_value)
-                    .unwrap_or_default();
-                let hash = match subtle_hmac_hash(arguments.get(2)) {
-                    Ok(hash) => hash,
-                    Err((name, msg)) => return reject(self, name, msg),
-                };
-                let extractable = arguments.get(3).is_some_and(Value::truthy);
-                let usages = match self.subtle_key_usages(arguments.get(4)) {
-                    Ok(usages) => usages,
-                    Err((name, msg)) => return reject(self, name, msg),
-                };
-                let key_bytes = match format.as_str() {
-                    "raw" => match subtle_buffer_bytes(arguments.get(1)) {
-                        Ok(bytes) => bytes,
-                        Err(msg) => return reject(self, "TypeError", msg),
-                    },
-                    "jwk" => match subtle_jwk_hmac_bytes(arguments.get(1), &hash, extractable) {
-                        Ok(bytes) => bytes,
-                        Err((name, msg)) => return reject(self, name, msg),
-                    },
-                    _ => {
-                        return reject(
-                            self,
-                            "NotSupportedError",
-                            format!("SubtleCrypto.importKey does not support format {format}"),
-                        );
-                    }
-                };
-                let key_obj = self.make_crypto_key(extractable, hash, usages, key_bytes);
-                Ok(Value::Promise(self.fulfilled_promise(key_obj)))
-            }
-            Builtin::SubtleExportKey => {
-                let format = arguments
-                    .first()
-                    .map(Value::string_value)
-                    .unwrap_or_default();
-                if format != "raw" && format != "jwk" {
-                    return reject(
-                        self,
-                        "NotSupportedError",
-                        format!("SubtleCrypto.exportKey does not support format {format}"),
-                    );
-                }
-                let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
-                    return reject(
-                        self,
-                        "TypeError",
-                        "SubtleCrypto.exportKey requires a CryptoKey".to_string(),
-                    );
-                };
-                let Some((extractable, hash, usages, bytes)) =
-                    self.crypto_keys.get(&key_obj.id()).map(|data| {
-                        (
-                            data.extractable,
-                            data.hash.clone(),
-                            data.usages.clone(),
-                            data.bytes.clone(),
-                        )
-                    })
-                else {
-                    return reject(
-                        self,
-                        "TypeError",
-                        "SubtleCrypto.exportKey requires a CryptoKey".to_string(),
-                    );
-                };
-                if !extractable {
-                    return reject(
-                        self,
-                        "InvalidAccessError",
-                        "key is not extractable".to_string(),
-                    );
-                }
-                let exported = if format == "raw" {
-                    Value::Bytes(Rc::new(RefCell::new(bytes.into())))
-                } else {
-                    let alg = subtle_jwk_hmac_alg(&hash);
-                    let k = subtle_base64url_encode(&bytes);
-                    let key_ops = Self::new_array(
-                        usages
-                            .into_iter()
-                            .map(|u| Value::String(u.into()))
-                            .collect(),
-                    );
-                    self.object_from_entries(vec![
-                        ("kty".to_string(), Value::String("oct".into())),
-                        ("k".to_string(), Value::String(k.into())),
-                        ("alg".to_string(), Value::String(alg.into())),
-                        ("ext".to_string(), Value::Bool(true)),
-                        ("key_ops".to_string(), key_ops),
-                    ])
-                };
-                Ok(Value::Promise(self.fulfilled_promise(exported)))
-            }
-            Builtin::SubtleGenerateKey => {
-                let hash = match subtle_hmac_hash(arguments.first()) {
-                    Ok(hash) => hash,
-                    Err((name, msg)) => return reject(self, name, msg),
-                };
-                let extractable = arguments.get(1).is_some_and(Value::truthy);
-                let usages = match self.subtle_key_usages(arguments.get(2)) {
-                    Ok(usages) => usages,
-                    Err((name, msg)) => return reject(self, name, msg),
-                };
-                let block_len = subtle_hash_block_size(&hash).unwrap_or(64);
-                let mut key_bytes = vec![0u8; block_len];
-                if let Err(err) = fill_random(&mut key_bytes) {
-                    return reject(self, "OperationError", err.to_string());
-                }
-                let key_obj = self.make_crypto_key(extractable, hash, usages, key_bytes);
-                Ok(Value::Promise(self.fulfilled_promise(key_obj)))
-            }
-            Builtin::SubtleSign => {
-                let alg = match subtle_algorithm_name(arguments.first()) {
-                    Ok(name) => name,
-                    Err(error) => return reject(self, "TypeError", error.message),
-                };
-                if alg != "HMAC" {
-                    return reject(
-                        self,
-                        "NotSupportedError",
-                        format!("SubtleCrypto.sign does not support algorithm {alg}"),
-                    );
-                }
-                let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
-                    return reject(
-                        self,
-                        "TypeError",
-                        "SubtleCrypto.sign requires a CryptoKey".to_string(),
-                    );
-                };
-                let Some((hash, key_bytes, can_sign)) =
-                    self.crypto_keys.get(&key_obj.id()).map(|k| {
-                        (
-                            k.hash.clone(),
-                            k.bytes.clone(),
-                            k.usages.iter().any(|u| u == "sign"),
-                        )
-                    })
-                else {
-                    return reject(
-                        self,
-                        "TypeError",
-                        "SubtleCrypto.sign requires a CryptoKey".to_string(),
-                    );
-                };
-                if !can_sign {
-                    return reject(
-                        self,
-                        "InvalidAccessError",
-                        "key does not allow sign usage".to_string(),
-                    );
-                }
-                let data = match subtle_buffer_bytes(arguments.get(2)) {
-                    Ok(bytes) => bytes,
-                    Err(msg) => return reject(self, "TypeError", msg),
-                };
-                match subtle_hmac(&hash, &key_bytes, &data) {
-                    Ok(mac) => Ok(Value::Promise(
-                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(mac.into())))),
-                    )),
-                    Err(msg) => reject(self, "NotSupportedError", msg),
-                }
-            }
-            Builtin::SubtleVerify => {
-                let alg = match subtle_algorithm_name(arguments.first()) {
-                    Ok(name) => name,
-                    Err(error) => return reject(self, "TypeError", error.message),
-                };
-                if alg != "HMAC" {
-                    return reject(
-                        self,
-                        "NotSupportedError",
-                        format!("SubtleCrypto.verify does not support algorithm {alg}"),
-                    );
-                }
-                let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
-                    return reject(
-                        self,
-                        "TypeError",
-                        "SubtleCrypto.verify requires a CryptoKey".to_string(),
-                    );
-                };
-                let Some((hash, key_bytes, can_verify)) =
-                    self.crypto_keys.get(&key_obj.id()).map(|k| {
-                        (
-                            k.hash.clone(),
-                            k.bytes.clone(),
-                            k.usages.iter().any(|u| u == "verify"),
-                        )
-                    })
-                else {
-                    return reject(
-                        self,
-                        "TypeError",
-                        "SubtleCrypto.verify requires a CryptoKey".to_string(),
-                    );
-                };
-                if !can_verify {
-                    return reject(
-                        self,
-                        "InvalidAccessError",
-                        "key does not allow verify usage".to_string(),
-                    );
-                }
-                let signature = match subtle_buffer_bytes(arguments.get(2)) {
-                    Ok(bytes) => bytes,
-                    Err(msg) => return reject(self, "TypeError", msg),
-                };
-                let data = match subtle_buffer_bytes(arguments.get(3)) {
-                    Ok(bytes) => bytes,
-                    Err(msg) => return reject(self, "TypeError", msg),
-                };
-                match subtle_hmac(&hash, &key_bytes, &data) {
-                    Ok(expected) => {
-                        let valid = signature.len() == expected.len()
-                            && signature
-                                .iter()
-                                .zip(expected.iter())
-                                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
-                                == 0;
-                        Ok(Value::Promise(self.fulfilled_promise(Value::Bool(valid))))
-                    }
-                    Err(msg) => reject(self, "NotSupportedError", msg),
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn subtle_key_usages(
-        &mut self,
-        value: Option<&Value>,
-    ) -> Result<Vec<String>, (&'static str, String)> {
-        let Some(value) = value.map(Value::resolve) else {
-            return Err(("TypeError", "key usages are required".to_string()));
-        };
-        let items = self
-            .iterate_to_vec(value)
-            .map_err(|e| ("TypeError", e.message))?;
-        let mut usages = Vec::new();
-        for item in items {
-            let name = item.string_value();
-            if !matches!(name.as_str(), "sign" | "verify") {
-                return Err((
-                    "SyntaxError",
-                    format!("unsupported HMAC key usage '{name}'"),
-                ));
-            }
-            if !usages.contains(&name) {
-                usages.push(name);
-            }
-        }
-        if usages.is_empty() {
-            return Err(("SyntaxError", "key usages cannot be empty".to_string()));
-        }
-        Ok(usages)
-    }
-
-    fn make_crypto_key(
-        &mut self,
-        extractable: bool,
-        hash: String,
-        usages: Vec<String>,
-        bytes: Vec<u8>,
-    ) -> Value {
-        let hash_obj = plain_object(vec![(
-            "name".to_string(),
-            Value::String(hash.clone().into()),
-        )]);
-        let alg_obj = plain_object(vec![
-            ("name".to_string(), Value::String("HMAC".into())),
-            ("hash".to_string(), hash_obj),
-            (
-                "length".to_string(),
-                Value::Number((bytes.len() * 8) as f64),
-            ),
-        ]);
-        let usages_arr = Self::new_array(
-            usages
-                .iter()
-                .map(|u| Value::String(u.clone().into()))
-                .collect(),
-        );
-        let obj = new_object(JsObject::new());
-        {
-            let mut borrowed = obj.borrow_mut();
-            borrowed.insert("type".to_string(), Value::String("secret".into()));
-            borrowed.insert("extractable".to_string(), Value::Bool(extractable));
-            borrowed.insert("algorithm".to_string(), alg_obj);
-            borrowed.insert("usages".to_string(), usages_arr);
-            borrowed.define(
-                "@@toStringTag".to_string(),
-                object::Property::hidden(Value::String("CryptoKey".into())),
-            );
-        }
-        self.crypto_keys.insert(
-            obj.id(),
-            CryptoKeyData {
-                extractable,
-                hash,
-                usages,
-                bytes,
-            },
-        );
-        Value::Object(obj)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -12835,7 +12643,7 @@ impl ScriptRuntime {
         if self.nested_runs == 0
             && self.gc_inhibit == 0
             && (heap::gc_due(self.heap_id)
-                || heap::allocs_since_gc(self.heap_id) >= 131_072
+                || heap::allocs_since_gc(self.heap_id) >= 3_145_728
                 || (self.has_weak_refs.get() && heap::allocs_since_gc(self.heap_id) > 0))
         {
             let cleared = self.collect_garbage();
@@ -15459,7 +15267,7 @@ fn clone_regexp_value(source: &str, flags: &str) -> Result<Value, ScriptError> {
     let regex = pattern::Regex::new(source, parsed_flags)
         .map_err(|_| data_clone_error("RegExp pattern is invalid"))?;
     let mut obj = JsObject::with_class(ObjectClass::RegExp(Rc::new(pattern::RegExpData {
-        source: source.to_string(),
+        source: source.into(),
         regex: Rc::new(regex),
     })));
     obj.define(
@@ -19919,6 +19727,7 @@ impl ScriptRuntime {
             popover_toggles: _,
             hovered_node: _,
             history_activation: _,
+            observing_mutations: _,
             custom_definitions: _,
             custom_states: _,
             when_defined: _,
@@ -19980,6 +19789,7 @@ impl ScriptRuntime {
             console_timers: _,
             console_counts: _,
             time_origin: _,
+            wall_started: _,
             time_zone: _,
             locale: _,
             host_runtime_info: _,
@@ -19990,6 +19800,7 @@ impl ScriptRuntime {
             next_async_eval_order: _,
             crypto_keys: _,
             wasm_state: _,
+            media_recorder: _,
             test262_module_source: _,
             import_metas: _,
             workers: _,
@@ -20074,7 +19885,7 @@ impl ScriptRuntime {
         for pending in &self.vm_pending {
             pending.trace(tracer);
         }
-        for (array, _) in &self.vm_iters {
+        for vm::VmIter(array, _) in &self.vm_iters {
             tracer.mark_array(array.clone());
         }
         for template in self.bound_templates.values() {
@@ -20200,6 +20011,7 @@ impl ScriptRuntime {
             gpu_ctx.trace(tracer);
         }
         self.wasm_state.trace(tracer);
+        self.media_recorder.trace(tracer);
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -20319,6 +20131,7 @@ fn parse_dynamic_import_type(
     match &**module_type {
         "json" => Ok(Some(DynamicImportType::Json)),
         "text" => Ok(Some(DynamicImportType::Text)),
+        "bytes" => Ok(Some(DynamicImportType::Bytes)),
         _ => Err(runtime_error(format!(
             "unsupported dynamic import type {module_type}"
         ))),

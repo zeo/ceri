@@ -57,6 +57,53 @@ pub(crate) fn interpolate_value(
                 .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
         );
     }
+    if property == "translate" {
+        return Some(
+            interpolate_individual_translate(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "scale" {
+        return Some(
+            interpolate_individual_scale(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "rotate" {
+        return Some(
+            interpolate_individual_rotate(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "offset-distance"
+        && let Some(blended) = interpolate_offset_distance(from, to, progress)
+    {
+        return Some(blended);
+    }
+    if property == "offset-rotate" {
+        return Some(
+            interpolate_offset_rotate(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "offset-anchor" {
+        return Some(
+            interpolate_offset_anchor(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "offset-position" {
+        return Some(
+            interpolate_offset_position(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "offset-path" {
+        return Some(
+            interpolate_offset_path(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
     if is_corner_radius_property(property)
         && let Some(blended) = interpolate_corner_radius(from, to, progress)
     {
@@ -667,7 +714,7 @@ fn affine_of(list: &str) -> Option<[f32; 6]> {
     for op in &ops {
         match op {
             TransformOp::Translate(x, y, z) => {
-                if *z != 0.0 || !is_pixels(*x) || !is_pixels(*y) {
+                if z.resolve(0.0, 16.0).unwrap_or(1.0) != 0.0 || !is_pixels(*x) || !is_pixels(*y) {
                     return None;
                 }
             }
@@ -967,12 +1014,454 @@ fn interpolate_clip_path(from: &str, to: &str, progress: f32) -> Option<String> 
                 format!("polygon({pts})")
             }
         }
+        "xywh" => {
+            let (ea, ra) = split_clip_inset(args_a)?;
+            let (eb, rb) = split_clip_inset(args_b)?;
+            if ea.len() != 4 || eb.len() != 4 {
+                return None;
+            }
+            let mut out = (0..4)
+                .map(|i| blend_len(ea[i], eb[i], i >= 2))
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
+            if ra.is_some() || rb.is_some() {
+                let rs_a = ra.map_or_else(|| "0px".to_string(), |r| r.join(" "));
+                let rs_b = rb.map_or_else(|| "0px".to_string(), |r| r.join(" "));
+                let blended_r = interpolate_border_radius(&rs_a, &rs_b, progress)?;
+                out.push_str(" round ");
+                out.push_str(&blended_r);
+            }
+            format!("xywh({out})")
+        }
+        "rect" => {
+            let (ea, ra) = split_clip_rect(args_a)?;
+            let (eb, rb) = split_clip_rect(args_b)?;
+            let mut out = (0..4)
+                .map(|i| blend_len(ea[i], eb[i], false))
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
+            if ra.is_some() || rb.is_some() {
+                let rs_a = ra.map_or_else(|| "0px".to_string(), |r| r.join(" "));
+                let rs_b = rb.map_or_else(|| "0px".to_string(), |r| r.join(" "));
+                let blended_r = interpolate_border_radius(&rs_a, &rs_b, progress)?;
+                out.push_str(" round ");
+                out.push_str(&blended_r);
+            }
+            format!("rect({out})")
+        }
         _ => interpolate_tokens(from, to, progress)?,
     };
     Some(match prefix {
         Some(b) if !body.starts_with(b) => format!("{body} {b}"),
         _ => body,
     })
+}
+
+fn split_clip_rect(s: &str) -> Option<([ClipLen<'_>; 4], Option<Vec<&'_ str>>)> {
+    let words = crate::css::split_words(s);
+    let round = words.iter().position(|w| w.eq_ignore_ascii_case("round"));
+    let (e, r) = words.split_at(round.unwrap_or(words.len()));
+    if e.len() != 4 {
+        return None;
+    }
+    let defaults = [(0.0, "%"), (100.0, "%"), (100.0, "%"), (0.0, "%")];
+    let mut out = [(0.0, "px"); 4];
+    for i in 0..4 {
+        out[i] = if e[i].eq_ignore_ascii_case("auto") {
+            defaults[i]
+        } else {
+            parse_clip_len(e[i])?
+        };
+    }
+    let radii = match r {
+        [] => None,
+        [_, rest @ ..] if !rest.is_empty() => Some(rest.to_vec()),
+        _ => return None,
+    };
+    Some((out, radii))
+}
+
+fn parse_length_or_calc(word: &str) -> Option<(f32, f32)> {
+    parse_length_pct_terms(word)
+}
+
+fn blend_length_strings(a: &str, b: &str, progress: f32) -> Option<String> {
+    if let (Some((ax, ap)), Some((bx, bp))) = (parse_length_or_calc(a), parse_length_or_calc(b)) {
+        return Some(format_length_pct_terms(
+            ax + (bx - ax) * progress,
+            ap + (bp - ap) * progress,
+        ));
+    }
+    interpolate_tokens(a, b, progress)
+}
+
+fn interpolate_individual_translate(from: &str, to: &str, progress: f32) -> Option<String> {
+    fn components(value: &str) -> Option<[&str; 3]> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Some(["0px", "0px", "0px"]);
+        }
+        let words = split_words(trimmed);
+        match words.as_slice() {
+            [x] => Some([x, "0px", "0px"]),
+            [x, y] => Some([x, y, "0px"]),
+            [x, y, z] => {
+                crate::transform::parse_z_length(z)?;
+                Some([x, y, z])
+            }
+            _ => None,
+        }
+    }
+    let [ax, ay, az] = components(from)?;
+    let [bx, by, bz] = components(to)?;
+    let x = blend_length_strings(ax, bx, progress)?;
+    let y = blend_length_strings(ay, by, progress)?;
+    let z = blend_length_strings(az, bz, progress)?;
+    if z == "0px" || z == "0" {
+        if y == "0px" || y == "0" {
+            Some(x)
+        } else {
+            Some(format!("{x} {y}"))
+        }
+    } else {
+        Some(format!("{x} {y} {z}"))
+    }
+}
+
+fn interpolate_individual_scale(from: &str, to: &str, progress: f32) -> Option<String> {
+    fn factor(word: &str) -> Option<f32> {
+        crate::css::math::eval_number(word)
+            .or_else(|| crate::css::math::eval_percentage(word).map(|p| p / 100.0))
+            .filter(|v| v.is_finite())
+    }
+    fn components(value: &str) -> Option<[f32; 3]> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Some([1.0, 1.0, 1.0]);
+        }
+        let words = split_words(trimmed);
+        match words.as_slice() {
+            [both] => {
+                let s = factor(both)?;
+                Some([s, s, 1.0])
+            }
+            [x, y] => Some([factor(x)?, factor(y)?, 1.0]),
+            [x, y, z] => Some([factor(x)?, factor(y)?, factor(z)?]),
+            _ => None,
+        }
+    }
+    let a = components(from)?;
+    let b = components(to)?;
+    let sx = clean_zero(a[0] + (b[0] - a[0]) * progress);
+    let sy = clean_zero(a[1] + (b[1] - a[1]) * progress);
+    let sz = clean_zero(a[2] + (b[2] - a[2]) * progress);
+    if (sz - 1.0).abs() < 1e-6 {
+        if (sx - sy).abs() < 1e-6 {
+            Some(format!("{sx}"))
+        } else {
+            Some(format!("{sx} {sy}"))
+        }
+    } else {
+        Some(format!("{sx} {sy} {sz}"))
+    }
+}
+
+fn parse_rotate_axis_angle(value: &str) -> Option<((f32, f32, f32), f32, bool)> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(((0.0, 0.0, 1.0), 0.0, true));
+    }
+    let words = split_words(trimmed);
+    let axis_word = |w: &str| match w.to_ascii_lowercase().as_str() {
+        "x" => Some((1.0, 0.0, 0.0)),
+        "y" => Some((0.0, 1.0, 0.0)),
+        "z" => Some((0.0, 0.0, 1.0)),
+        _ => None,
+    };
+    let num = |w: &str| crate::css::math::eval_number(w).filter(|v| v.is_finite());
+    let (axis, rad) = match words.as_slice() {
+        [a] => ((0.0, 0.0, 1.0), crate::transform::parse_angle(a)?),
+        [a, b] => {
+            if let Some(ax) = axis_word(a) {
+                (ax, crate::transform::parse_angle(b)?)
+            } else {
+                let ax = axis_word(b)?;
+                (ax, crate::transform::parse_angle(a)?)
+            }
+        }
+        [a, b, c, d] => {
+            if let Some(ang) = crate::transform::parse_angle(d)
+                && let (Some(x), Some(y), Some(z)) = (num(a), num(b), num(c))
+            {
+                ((x, y, z), ang)
+            } else if let Some(ang) = crate::transform::parse_angle(a)
+                && let (Some(x), Some(y), Some(z)) = (num(b), num(c), num(d))
+            {
+                ((x, y, z), ang)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let len = (axis.0 * axis.0 + axis.1 * axis.1 + axis.2 * axis.2).sqrt();
+    if len <= 1e-7 {
+        return Some(((0.0, 0.0, 1.0), 0.0, true));
+    }
+    Some(((axis.0 / len, axis.1 / len, axis.2 / len), rad, false))
+}
+
+fn axis_angle_to_quat(axis: (f32, f32, f32), rad: f32) -> [f32; 4] {
+    let (s, c) = (rad * 0.5).sin_cos();
+    [axis.0 * s, axis.1 * s, axis.2 * s, c]
+}
+
+fn interpolate_individual_rotate(from: &str, to: &str, progress: f32) -> Option<String> {
+    let (mut ax_a, ang_a, a_none) = parse_rotate_axis_angle(from)?;
+    let (mut ax_b, mut ang_b, b_none) = parse_rotate_axis_angle(to)?;
+    if a_none && b_none {
+        return Some("0deg".to_string());
+    }
+    if a_none {
+        ax_a = ax_b;
+    } else if b_none {
+        ax_b = ax_a;
+    }
+    let dot = ax_a.0 * ax_b.0 + ax_a.1 * ax_b.1 + ax_a.2 * ax_b.2;
+    let format_axis_deg = |ax: (f32, f32, f32), deg: f32| -> String {
+        let deg = clean_zero(deg);
+        if ax.0.abs() < 1e-5 && ax.1.abs() < 1e-5 && (ax.2 - 1.0).abs() < 1e-5 {
+            format!("{deg}deg")
+        } else {
+            format!(
+                "{} {} {} {deg}deg",
+                clean_zero(ax.0),
+                clean_zero(ax.1),
+                clean_zero(ax.2)
+            )
+        }
+    };
+    if dot > 0.9999 {
+        let rad = ang_a + (ang_b - ang_a) * progress;
+        return Some(format_axis_deg(ax_a, rad.to_degrees()));
+    }
+    if dot < -0.9999 {
+        ang_b = -ang_b;
+        let rad = ang_a + (ang_b - ang_a) * progress;
+        return Some(format_axis_deg(ax_a, rad.to_degrees()));
+    }
+    // different 3d axes interpolate via unit quaternion slerp per css transforms 2
+    let qa = axis_angle_to_quat(ax_a, ang_a);
+    let mut qb = axis_angle_to_quat(ax_b, ang_b);
+    let mut qdot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if qdot < 0.0 {
+        for c in &mut qb {
+            *c = -*c;
+        }
+        qdot = -qdot;
+    }
+    let q = if qdot > 0.9995 {
+        let mut r = [
+            qa[0] + (qb[0] - qa[0]) * progress,
+            qa[1] + (qb[1] - qa[1]) * progress,
+            qa[2] + (qb[2] - qa[2]) * progress,
+            qa[3] + (qb[3] - qa[3]) * progress,
+        ];
+        let n = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]).sqrt();
+        if n > 1e-7 {
+            for c in &mut r {
+                *c /= n;
+            }
+        }
+        r
+    } else {
+        let theta = qdot.clamp(-1.0, 1.0).acos();
+        let sin_t = theta.sin();
+        let w0 = ((1.0 - progress) * theta).sin() / sin_t;
+        let w1 = (progress * theta).sin() / sin_t;
+        [
+            qa[0] * w0 + qb[0] * w1,
+            qa[1] * w0 + qb[1] * w1,
+            qa[2] * w0 + qb[2] * w1,
+            qa[3] * w0 + qb[3] * w1,
+        ]
+    };
+    let sin_half = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+    if sin_half < 1e-6 {
+        return Some("0deg".to_string());
+    }
+    let angle = 2.0 * sin_half.atan2(q[3]);
+    let axis = (q[0] / sin_half, q[1] / sin_half, q[2] / sin_half);
+    Some(format_axis_deg(axis, angle.to_degrees()))
+}
+
+fn interpolate_offset_distance(from: &str, to: &str, progress: f32) -> Option<String> {
+    crate::transform::parse_offset_distance(from)?;
+    crate::transform::parse_offset_distance(to)?;
+    blend_length_strings(from, to, progress)
+}
+
+fn interpolate_offset_rotate(from: &str, to: &str, progress: f32) -> Option<String> {
+    use crate::transform::OffsetRotate;
+    let a = crate::transform::parse_offset_rotate(from)?;
+    let b = crate::transform::parse_offset_rotate(to)?;
+    match (a, b) {
+        (OffsetRotate::Auto(ra), OffsetRotate::Auto(rb)) => {
+            let deg = clean_zero((ra + (rb - ra) * progress).to_degrees());
+            if deg.abs() < 1e-6 {
+                Some("auto".to_string())
+            } else {
+                Some(format!("auto {deg}deg"))
+            }
+        }
+        (OffsetRotate::Fixed(ra), OffsetRotate::Fixed(rb)) => {
+            let deg = clean_zero((ra + (rb - ra) * progress).to_degrees());
+            Some(format!("{deg}deg"))
+        }
+        _ => None,
+    }
+}
+
+fn blend_position_lengths(
+    a: (crate::css::Length, crate::css::Length),
+    b: (crate::css::Length, crate::css::Length),
+    progress: f32,
+) -> Option<String> {
+    let blend_one = |la: crate::css::Length, lb: crate::css::Length| -> Option<String> {
+        let ta = la.as_terms()?;
+        let tb = lb.as_terms()?;
+        if ta.em != 0.0
+            || ta.rem != 0.0
+            || ta.viewport_width != 0.0
+            || ta.viewport_height != 0.0
+            || ta.zero_width != 0.0
+            || tb.em != 0.0
+            || tb.rem != 0.0
+            || tb.viewport_width != 0.0
+            || tb.viewport_height != 0.0
+            || tb.zero_width != 0.0
+        {
+            return None;
+        }
+        Some(format_length_pct_terms(
+            ta.px + (tb.px - ta.px) * progress,
+            ta.percent + (tb.percent - ta.percent) * progress,
+        ))
+    };
+    Some(format!("{} {}", blend_one(a.0, b.0)?, blend_one(a.1, b.1)?))
+}
+
+fn interpolate_offset_anchor(from: &str, to: &str, progress: f32) -> Option<String> {
+    use crate::transform::OffsetAnchor;
+    match (
+        crate::transform::parse_offset_anchor(from)?,
+        crate::transform::parse_offset_anchor(to)?,
+    ) {
+        (OffsetAnchor::Position(ax, ay), OffsetAnchor::Position(bx, by)) => {
+            blend_position_lengths((ax, ay), (bx, by), progress)
+        }
+        _ => None,
+    }
+}
+
+fn interpolate_offset_position(from: &str, to: &str, progress: f32) -> Option<String> {
+    use crate::transform::OffsetPosition;
+    match (
+        crate::transform::parse_offset_position(from)?,
+        crate::transform::parse_offset_position(to)?,
+    ) {
+        (OffsetPosition::Position(ax, ay), OffsetPosition::Position(bx, by)) => {
+            blend_position_lengths((ax, ay), (bx, by), progress)
+        }
+        _ => None,
+    }
+}
+
+fn ray_size_name(size: crate::transform::RaySize) -> &'static str {
+    use crate::transform::RaySize;
+    match size {
+        RaySize::ClosestSide => "closest-side",
+        RaySize::ClosestCorner => "closest-corner",
+        RaySize::FarthestSide => "farthest-side",
+        RaySize::FarthestCorner => "farthest-corner",
+        RaySize::Sides => "sides",
+    }
+}
+
+fn interpolate_offset_path(from: &str, to: &str, progress: f32) -> Option<String> {
+    use crate::transform::OffsetPath;
+    let a = crate::transform::parse_offset_path(from)?;
+    let b = crate::transform::parse_offset_path(to)?;
+    match (&a, &b) {
+        (
+            OffsetPath::Ray {
+                angle: ang_a,
+                size: sz_a,
+                contain: c_a,
+                position: pos_a,
+            },
+            OffsetPath::Ray {
+                angle: ang_b,
+                size: sz_b,
+                contain: c_b,
+                position: pos_b,
+            },
+        ) if sz_a == sz_b && c_a == c_b => {
+            let deg = clean_zero((ang_a + (ang_b - ang_a) * progress).to_degrees());
+            let mut out = format!("ray({deg}deg {}", ray_size_name(*sz_a));
+            if *c_a {
+                out.push_str(" contain");
+            }
+            match (pos_a, pos_b) {
+                (Some(pa), Some(pb)) => {
+                    out.push_str(" at ");
+                    out.push_str(&blend_position_lengths(*pa, *pb, progress)?);
+                }
+                (None, None) => {}
+                _ => return None,
+            }
+            out.push(')');
+            Some(out)
+        }
+        (OffsetPath::Path { segments: sa }, OffsetPath::Path { segments: sb })
+            if sa.len() == sb.len() =>
+        {
+            use crate::svg::Segment;
+            let mix = |u: f32, v: f32| clean_zero(u + (v - u) * progress);
+            let mut d = String::new();
+            for (l, r) in sa.iter().zip(sb.iter()) {
+                if !d.is_empty() {
+                    d.push(' ');
+                }
+                match (*l, *r) {
+                    (Segment::Move(p0), Segment::Move(p1)) => {
+                        d.push_str(&format!("M {} {}", mix(p0.0, p1.0), mix(p0.1, p1.1)));
+                    }
+                    (Segment::Line(p0), Segment::Line(p1)) => {
+                        d.push_str(&format!("L {} {}", mix(p0.0, p1.0), mix(p0.1, p1.1)));
+                    }
+                    (Segment::Cubic(a1, a2, a3), Segment::Cubic(b1, b2, b3)) => {
+                        d.push_str(&format!(
+                            "C {} {} {} {} {} {}",
+                            mix(a1.0, b1.0),
+                            mix(a1.1, b1.1),
+                            mix(a2.0, b2.0),
+                            mix(a2.1, b2.1),
+                            mix(a3.0, b3.0),
+                            mix(a3.1, b3.1)
+                        ));
+                    }
+                    (Segment::Close, Segment::Close) => d.push('Z'),
+                    _ => return None,
+                }
+            }
+            Some(format!("path(\"{d}\")"))
+        }
+        (OffsetPath::Shape { .. }, OffsetPath::Shape { .. }) => {
+            interpolate_clip_path(from, to, progress)
+        }
+        _ => None,
+    }
 }
 
 fn parse_pos_word(word: &str, horizontal: bool) -> Option<(f32, &str)> {
@@ -1303,6 +1792,74 @@ mod tests {
                 0.25
             ),
             "0px 2px -4px #000000"
+        );
+    }
+
+    #[test]
+    fn individual_transforms_interpolate_none_arities_and_3d_axes() {
+        assert_eq!(at("translate", "none", "20px 40px", 0.5), "10px 20px");
+        assert_eq!(
+            at("translate", "10px", "30px 20px 10px", 0.5),
+            "20px 10px 5px"
+        );
+        assert_eq!(at("scale", "none", "3", 0.5), "2");
+        assert_eq!(at("scale", "100% 2", "200% 4", 0.5), "1.5 3");
+        assert_eq!(at("rotate", "none", "90deg", 0.5), "45deg");
+        assert_eq!(at("rotate", "x 0deg", "x 180deg", 0.5), "1 0 0 90deg");
+        let slerp = at("rotate", "x 90deg", "y 90deg", 0.5);
+        assert!(
+            slerp.ends_with("deg") && slerp.split_whitespace().count() == 4,
+            "3d axis slerp should emit axis+angle, got {slerp}"
+        );
+    }
+
+    #[test]
+    fn motion_path_properties_interpolate_smoothly() {
+        assert_eq!(at("offset-distance", "0%", "100%", 0.25), "25%");
+        assert_eq!(at("offset-distance", "10px", "50%", 0.5), "calc(5px + 25%)");
+        assert_eq!(at("offset-rotate", "auto", "auto 90deg", 0.5), "auto 45deg");
+        assert_eq!(at("offset-rotate", "0deg", "180deg", 0.5), "90deg");
+        assert_eq!(at("offset-rotate", "auto", "reverse", 0.5), "auto 90deg");
+        assert_eq!(at("offset-anchor", "0% 0%", "100% 50%", 0.5), "50% 25%");
+        assert_eq!(
+            at("offset-position", "10px 20px", "30px 60px", 0.5),
+            "20px 40px"
+        );
+        assert_eq!(
+            at(
+                "offset-path",
+                "ray(0deg closest-side at 10px 20px)",
+                "ray(90deg closest-side at 50px 60px)",
+                0.5
+            ),
+            "ray(45deg closest-side at 30px 40px)"
+        );
+        assert_eq!(
+            at(
+                "offset-path",
+                r#"path("M 0 0 L 100 0")"#,
+                r#"path("M 20 40 L 140 80")"#,
+                0.5
+            ),
+            r#"path("M 10 20 L 120 40")"#
+        );
+        assert_eq!(
+            at(
+                "offset-path",
+                "circle(20px at 10px 10px)",
+                "circle(60px at 50px 90px)",
+                0.5
+            ),
+            "circle(40px at 30px 50px)"
+        );
+        assert_eq!(
+            at(
+                "offset-path",
+                "xywh(0px 10px 100px 40px)",
+                "xywh(20px 30px 140px 80px)",
+                0.5
+            ),
+            "xywh(10px 20px 120px 60px)"
         );
     }
 }

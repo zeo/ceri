@@ -14,9 +14,10 @@ use super::*;
 use crate::audio::{
     AnalyserTap, AudioDevice, AudioGraph, AudioGraphNode, AudioOutput, AudioRender,
     AudioWorkletNode as HostWorkletNode, AudioWorkletProcessor as HostWorkletProcessor,
-    BiquadFilter, BiquadFilterType, BiquadParams, Clock, DelayNode as HostDelayNode,
-    DynamicsCompressorNode as HostCompressorNode, DynamicsCompressorParams, GainStage,
-    StereoPannerNode as HostPannerNode, Voice, decode,
+    BiquadFilter, BiquadFilterType, BiquadParams, Clock, ConvolverNode as HostConvolverNode,
+    DelayNode as HostDelayNode, DynamicsCompressorNode as HostCompressorNode,
+    DynamicsCompressorParams, GainStage, StereoPannerNode as HostPannerNode, Voice,
+    WaveShaperNode as HostWaveShaperNode, WaveShaperOversample, decode,
 };
 use crate::bridge::Waker;
 
@@ -33,7 +34,12 @@ pub(crate) enum AudioClass {
     DynamicsCompressor,
     Delay,
     StereoPanner,
+    Panner,
+    Listener,
     Analyser,
+    Convolver,
+    WaveShaper,
+    MediaStreamDestination,
     Worklet,
     WorkletNode,
     WorkletPort,
@@ -96,6 +102,24 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
         Some(AudioClass::Node),
         1,
     ),
+    (
+        AudioClass::Convolver,
+        "ConvolverNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (
+        AudioClass::WaveShaper,
+        "WaveShaperNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (
+        AudioClass::MediaStreamDestination,
+        "MediaStreamAudioDestinationNode",
+        Some(AudioClass::Node),
+        1,
+    ),
     (AudioClass::Worklet, "AudioWorklet", None, 0),
     (
         AudioClass::WorkletNode,
@@ -106,6 +130,8 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
     (AudioClass::Param, "AudioParam", None, 0),
     (AudioClass::ParamMap, "AudioParamMap", None, 0),
     (AudioClass::Buffer, "AudioBuffer", None, 1),
+    (AudioClass::Listener, "AudioListener", None, 0),
+    (AudioClass::Panner, "PannerNode", Some(AudioClass::Node), 1),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +140,7 @@ pub(crate) enum AudioMember {
     CurrentTime,
     State,
     Destination,
+    Listener,
     AudioWorklet,
     CreateGain,
     CreateBufferSource,
@@ -121,7 +148,11 @@ pub(crate) enum AudioMember {
     CreateDynamicsCompressor,
     CreateDelay,
     CreateStereoPanner,
+    CreatePanner,
     CreateAnalyser,
+    CreateConvolver,
+    CreateWaveShaper,
+    CreateMediaStreamDestination,
     CreateBuffer,
     DecodeAudioData,
     Resume,
@@ -140,6 +171,7 @@ pub(crate) enum AudioMember {
     Buffer,
     SetBuffer,
     PlaybackRate,
+    SourceDetune,
     Loop,
     SetLoop,
     LoopStart,
@@ -174,12 +206,56 @@ pub(crate) enum AudioMember {
     AnalyserGetByteFrequencyData,
     AnalyserGetFloatTimeDomainData,
     AnalyserGetByteTimeDomainData,
+    ConvolverBuffer,
+    SetConvolverBuffer,
+    ConvolverNormalize,
+    SetConvolverNormalize,
+    WaveShaperCurve,
+    SetWaveShaperCurve,
+    WaveShaperOversample,
+    SetWaveShaperOversample,
+    MediaStreamDestStream,
     WorkletAddModule,
     WorkletParameters,
     WorkletPort,
     WorkletPortPostMessage,
     WorkletPortStart,
     WorkletPortClose,
+    ListenerPosX,
+    ListenerPosY,
+    ListenerPosZ,
+    ListenerFwdX,
+    ListenerFwdY,
+    ListenerFwdZ,
+    ListenerUpX,
+    ListenerUpY,
+    ListenerUpZ,
+    ListenerSetPosition,
+    ListenerSetOrientation,
+    SpatialPanningModel,
+    SetSpatialPanningModel,
+    SpatialDistanceModel,
+    SetSpatialDistanceModel,
+    SpatialRefDistance,
+    SetSpatialRefDistance,
+    SpatialMaxDistance,
+    SetSpatialMaxDistance,
+    SpatialRolloffFactor,
+    SetSpatialRolloffFactor,
+    SpatialConeInnerAngle,
+    SetSpatialConeInnerAngle,
+    SpatialConeOuterAngle,
+    SetSpatialConeOuterAngle,
+    SpatialConeOuterGain,
+    SetSpatialConeOuterGain,
+    SpatialPosX,
+    SpatialPosY,
+    SpatialPosZ,
+    SpatialOrientX,
+    SpatialOrientY,
+    SpatialOrientZ,
+    SpatialSetPosition,
+    SpatialSetOrientation,
     ParamValue,
     SetParamValue,
     DefaultValue,
@@ -231,6 +307,7 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::Destination,
             Accessor(None),
         ),
+        (C::BaseContext, "listener", M::Listener, Accessor(None)),
         (
             C::BaseContext,
             "audioWorklet",
@@ -263,10 +340,29 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::CreateStereoPanner,
             Method(0),
         ),
+        (C::BaseContext, "createPanner", M::CreatePanner, Method(0)),
         (
             C::BaseContext,
             "createAnalyser",
             M::CreateAnalyser,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createConvolver",
+            M::CreateConvolver,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createWaveShaper",
+            M::CreateWaveShaper,
+            Method(0),
+        ),
+        (
+            C::Context,
+            "createMediaStreamDestination",
+            M::CreateMediaStreamDestination,
             Method(0),
         ),
         (C::BaseContext, "createBuffer", M::CreateBuffer, Method(3)),
@@ -311,6 +407,7 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::PlaybackRate,
             Accessor(None),
         ),
+        (C::BufferSource, "detune", M::SourceDetune, Accessor(None)),
         (C::BufferSource, "loop", M::Loop, Accessor(Some(M::SetLoop))),
         (
             C::BufferSource,
@@ -511,6 +608,118 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
         (C::Buffer, "getChannelData", M::GetChannelData, Method(1)),
         (C::Buffer, "copyFromChannel", M::CopyFromChannel, Method(2)),
         (C::Buffer, "copyToChannel", M::CopyToChannel, Method(2)),
+        (
+            C::Convolver,
+            "buffer",
+            M::ConvolverBuffer,
+            Accessor(Some(M::SetConvolverBuffer)),
+        ),
+        (
+            C::Convolver,
+            "normalize",
+            M::ConvolverNormalize,
+            Accessor(Some(M::SetConvolverNormalize)),
+        ),
+        (
+            C::WaveShaper,
+            "curve",
+            M::WaveShaperCurve,
+            Accessor(Some(M::SetWaveShaperCurve)),
+        ),
+        (
+            C::WaveShaper,
+            "oversample",
+            M::WaveShaperOversample,
+            Accessor(Some(M::SetWaveShaperOversample)),
+        ),
+        (
+            C::MediaStreamDestination,
+            "stream",
+            M::MediaStreamDestStream,
+            Accessor(None),
+        ),
+        (C::Listener, "positionX", M::ListenerPosX, Accessor(None)),
+        (C::Listener, "positionY", M::ListenerPosY, Accessor(None)),
+        (C::Listener, "positionZ", M::ListenerPosZ, Accessor(None)),
+        (C::Listener, "forwardX", M::ListenerFwdX, Accessor(None)),
+        (C::Listener, "forwardY", M::ListenerFwdY, Accessor(None)),
+        (C::Listener, "forwardZ", M::ListenerFwdZ, Accessor(None)),
+        (C::Listener, "upX", M::ListenerUpX, Accessor(None)),
+        (C::Listener, "upY", M::ListenerUpY, Accessor(None)),
+        (C::Listener, "upZ", M::ListenerUpZ, Accessor(None)),
+        (
+            C::Listener,
+            "setPosition",
+            M::ListenerSetPosition,
+            Method(3),
+        ),
+        (
+            C::Listener,
+            "setOrientation",
+            M::ListenerSetOrientation,
+            Method(6),
+        ),
+        (
+            C::Panner,
+            "panningModel",
+            M::SpatialPanningModel,
+            Accessor(Some(M::SetSpatialPanningModel)),
+        ),
+        (
+            C::Panner,
+            "distanceModel",
+            M::SpatialDistanceModel,
+            Accessor(Some(M::SetSpatialDistanceModel)),
+        ),
+        (
+            C::Panner,
+            "refDistance",
+            M::SpatialRefDistance,
+            Accessor(Some(M::SetSpatialRefDistance)),
+        ),
+        (
+            C::Panner,
+            "maxDistance",
+            M::SpatialMaxDistance,
+            Accessor(Some(M::SetSpatialMaxDistance)),
+        ),
+        (
+            C::Panner,
+            "rolloffFactor",
+            M::SpatialRolloffFactor,
+            Accessor(Some(M::SetSpatialRolloffFactor)),
+        ),
+        (
+            C::Panner,
+            "coneInnerAngle",
+            M::SpatialConeInnerAngle,
+            Accessor(Some(M::SetSpatialConeInnerAngle)),
+        ),
+        (
+            C::Panner,
+            "coneOuterAngle",
+            M::SpatialConeOuterAngle,
+            Accessor(Some(M::SetSpatialConeOuterAngle)),
+        ),
+        (
+            C::Panner,
+            "coneOuterGain",
+            M::SpatialConeOuterGain,
+            Accessor(Some(M::SetSpatialConeOuterGain)),
+        ),
+        (C::Panner, "positionX", M::SpatialPosX, Accessor(None)),
+        (C::Panner, "positionY", M::SpatialPosY, Accessor(None)),
+        (C::Panner, "positionZ", M::SpatialPosZ, Accessor(None)),
+        (C::Panner, "orientationX", M::SpatialOrientX, Accessor(None)),
+        (C::Panner, "orientationY", M::SpatialOrientY, Accessor(None)),
+        (C::Panner, "orientationZ", M::SpatialOrientZ, Accessor(None)),
+        (C::Panner, "setPosition", M::SpatialSetPosition, Method(3)),
+        (
+            C::Panner,
+            "setOrientation",
+            M::SpatialSetOrientation,
+            Method(3),
+        ),
     ]
 };
 
@@ -564,7 +773,11 @@ pub(super) fn create(
             Some(parent) => AudioInterfaces(prototypes.clone()).prototype(parent),
             None if matches!(
                 class,
-                AudioClass::Param | AudioClass::Buffer | AudioClass::Worklet | AudioClass::ParamMap
+                AudioClass::Param
+                    | AudioClass::Buffer
+                    | AudioClass::Worklet
+                    | AudioClass::ParamMap
+                    | AudioClass::Listener
             ) =>
             {
                 object_prototype.clone()
@@ -1207,6 +1420,7 @@ impl AudioState {
                 AudioObject::Context(ctx) => {
                     tracer.mark_object(ctx.destination.clone());
                     tracer.mark_object(ctx.worklet.clone());
+                    tracer.mark_object(ctx.listener.clone());
                 }
                 AudioObject::Node(node) => {
                     for (_, out) in &node.outputs {
@@ -1220,6 +1434,7 @@ impl AudioState {
                                 tracer.mark_object(buf.clone());
                             }
                             tracer.mark_object(src.rate.clone());
+                            tracer.mark_object(src.detune.clone());
                         }
                         NodeKind::Biquad(bq) => {
                             tracer.mark_object(bq.frequency.clone());
@@ -1236,6 +1451,27 @@ impl AudioState {
                         }
                         NodeKind::Delay(delay) => tracer.mark_object(delay.delay_time.clone()),
                         NodeKind::Panner(panner) => tracer.mark_object(panner.pan.clone()),
+                        NodeKind::SpatialPanner(sp) => {
+                            tracer.mark_object(sp.position_x.clone());
+                            tracer.mark_object(sp.position_y.clone());
+                            tracer.mark_object(sp.position_z.clone());
+                            tracer.mark_object(sp.orientation_x.clone());
+                            tracer.mark_object(sp.orientation_y.clone());
+                            tracer.mark_object(sp.orientation_z.clone());
+                        }
+                        NodeKind::Convolver(conv) => {
+                            if let Some(buf) = &conv.buffer {
+                                tracer.mark_object(buf.clone());
+                            }
+                        }
+                        NodeKind::WaveShaper(ws) => {
+                            if let Some(view) = &ws.curve_view {
+                                tracer.trace_typed_array(view);
+                            }
+                        }
+                        NodeKind::MediaStreamDestination(stream) => {
+                            tracer.mark_object(stream.clone());
+                        }
                         NodeKind::Worklet(wn) => {
                             tracer.mark_object(wn.params_map.clone());
                             tracer.mark_object(wn.port.clone());
@@ -1244,6 +1480,17 @@ impl AudioState {
                             }
                         }
                     }
+                }
+                AudioObject::Listener(l) => {
+                    tracer.mark_object(l.position_x.clone());
+                    tracer.mark_object(l.position_y.clone());
+                    tracer.mark_object(l.position_z.clone());
+                    tracer.mark_object(l.forward_x.clone());
+                    tracer.mark_object(l.forward_y.clone());
+                    tracer.mark_object(l.forward_z.clone());
+                    tracer.mark_object(l.up_x.clone());
+                    tracer.mark_object(l.up_y.clone());
+                    tracer.mark_object(l.up_z.clone());
                 }
                 AudioObject::Worklet(_) | AudioObject::WorkletPort(_) | AudioObject::Param(_) => {}
                 AudioObject::ParamMap(map) => {
@@ -1277,11 +1524,255 @@ struct Decoding {
 enum AudioObject {
     Context(ContextState),
     Node(NodeState),
+    Listener(ListenerState),
     Worklet(u32),
     WorkletPort(WorkletPortState),
     Param(ParamState),
     ParamMap(ParamMapState),
     Buffer(BufferState),
+}
+
+struct ListenerState {
+    context: u32,
+    position_x: ObjectHandle,
+    position_y: ObjectHandle,
+    position_z: ObjectHandle,
+    forward_x: ObjectHandle,
+    forward_y: ObjectHandle,
+    forward_z: ObjectHandle,
+    up_x: ObjectHandle,
+    up_y: ObjectHandle,
+    up_z: ObjectHandle,
+}
+
+#[derive(Clone, Copy)]
+struct SpatialSnapshot {
+    pos: [f64; 3],
+    fwd: [f64; 3],
+    up: [f64; 3],
+}
+
+#[derive(Clone, Copy)]
+struct SpatialParams {
+    hrtf: bool,
+    distance_model: &'static str,
+    ref_distance: f64,
+    max_distance: f64,
+    rolloff_factor: f64,
+    cone_inner_angle: f64,
+    cone_outer_angle: f64,
+    cone_outer_gain: f64,
+    pos: [f64; 3],
+    orient: [f64; 3],
+    listener: SpatialSnapshot,
+}
+
+impl Default for SpatialParams {
+    fn default() -> Self {
+        Self {
+            hrtf: false,
+            distance_model: "inverse",
+            ref_distance: 1.0,
+            max_distance: 10_000.0,
+            rolloff_factor: 1.0,
+            cone_inner_angle: 360.0,
+            cone_outer_angle: 360.0,
+            cone_outer_gain: 0.0,
+            pos: [0.0, 0.0, 0.0],
+            orient: [1.0, 0.0, 0.0],
+            listener: SpatialSnapshot {
+                pos: [0.0, 0.0, 0.0],
+                fwd: [0.0, 0.0, -1.0],
+                up: [0.0, 1.0, 0.0],
+            },
+        }
+    }
+}
+
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_norm(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = vec3_dot(v, v).sqrt();
+    if len > 1e-9 && len.is_finite() {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+fn compute_spatial_pan_and_atten(params: &SpatialParams) -> (f64, f64) {
+    let f = vec3_norm(params.listener.fwd, [0.0, 0.0, -1.0]);
+    let u_in = vec3_norm(params.listener.up, [0.0, 1.0, 0.0]);
+    let r_raw = vec3_cross(f, u_in);
+    let r = vec3_norm(r_raw, [1.0, 0.0, 0.0]);
+    let u = vec3_cross(r, f);
+
+    let d = [
+        params.pos[0] - params.listener.pos[0],
+        params.pos[1] - params.listener.pos[1],
+        params.pos[2] - params.listener.pos[2],
+    ];
+    let dist = vec3_dot(d, d).sqrt();
+
+    let distance_gain = match params.distance_model {
+        "linear" => {
+            let roll = params.rolloff_factor.clamp(0.0, 1.0);
+            let range = params.max_distance - params.ref_distance;
+            if range <= 0.0 {
+                1.0
+            } else {
+                let d_clamp = dist.clamp(params.ref_distance, params.max_distance);
+                (1.0 - roll * (d_clamp - params.ref_distance) / range).clamp(0.0, 1.0)
+            }
+        }
+        "exponential" => {
+            if params.ref_distance <= 0.0 {
+                1.0
+            } else {
+                let d_clamp = dist.max(params.ref_distance);
+                (d_clamp / params.ref_distance)
+                    .powf(-params.rolloff_factor)
+                    .clamp(0.0, 1.0)
+            }
+        }
+        _ => {
+            if params.ref_distance <= 0.0 {
+                0.0
+            } else {
+                let d_clamp = dist.max(params.ref_distance);
+                let den =
+                    params.ref_distance + params.rolloff_factor * (d_clamp - params.ref_distance);
+                if den > 0.0 {
+                    (params.ref_distance / den).min(1.0)
+                } else {
+                    1.0
+                }
+            }
+        }
+    };
+
+    let s_to_l = [-d[0], -d[1], -d[2]];
+    let s_len = vec3_dot(s_to_l, s_to_l).sqrt();
+    let o_len = vec3_dot(params.orient, params.orient).sqrt();
+    let cone_gain = if s_len < 1e-9
+        || o_len < 1e-9
+        || (params.cone_inner_angle >= 360.0 && params.cone_outer_angle >= 360.0)
+    {
+        1.0
+    } else {
+        let cos_theta = (vec3_dot(s_to_l, params.orient) / (s_len * o_len)).clamp(-1.0, 1.0);
+        let abs_angle = 2.0 * cos_theta.acos().to_degrees();
+        if abs_angle <= params.cone_inner_angle {
+            1.0
+        } else if abs_angle >= params.cone_outer_angle {
+            params.cone_outer_gain.clamp(0.0, 1.0)
+        } else if params.cone_outer_angle > params.cone_inner_angle {
+            let t = (abs_angle - params.cone_inner_angle)
+                / (params.cone_outer_angle - params.cone_inner_angle);
+            1.0 + (params.cone_outer_gain.clamp(0.0, 1.0) - 1.0) * t
+        } else {
+            1.0
+        }
+    };
+
+    let du = vec3_dot(d, u);
+    let proj = [d[0] - u[0] * du, d[1] - u[1] * du, d[2] - u[2] * du];
+    let proj_len = vec3_dot(proj, proj).sqrt();
+    let pan = if proj_len < 1e-9 {
+        0.0
+    } else {
+        let sin_az = (vec3_dot(proj, r) / proj_len).clamp(-1.0, 1.0);
+        (sin_az.asin() / std::f64::consts::FRAC_PI_2).clamp(-1.0, 1.0)
+    };
+
+    let hrtf_bias = if params.hrtf && pan.abs() > 0.05 {
+        1.0 - 0.04 * pan.abs()
+    } else {
+        1.0
+    };
+    (pan, (distance_gain * cone_gain * hrtf_bias).clamp(0.0, 1.0))
+}
+
+#[derive(Clone)]
+struct SpatialPannerProcessor {
+    shared: Arc<Mutex<SpatialParams>>,
+}
+
+impl HostWorkletProcessor for SpatialPannerProcessor {
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn process(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        _sample_rate: u32,
+    ) -> bool {
+        let params = *self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let (pan, atten) = compute_spatial_pan_and_atten(&params);
+        let frames = outputs.first().map_or(0, |ch| ch.len());
+        if outputs.len() >= 2 && inputs.len() >= 2 {
+            let (out_l, rest) = outputs.split_at_mut(1);
+            let out_l = &mut out_l[0];
+            let out_r = &mut rest[0];
+            let in_l = inputs[0];
+            let in_r = inputs[1];
+            if pan <= 0.0 {
+                let x = pan + 1.0;
+                let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
+                for i in 0..frames {
+                    let l = f64::from(in_l[i]);
+                    let r = f64::from(in_r[i]);
+                    out_l[i] = ((l + r * gain_l) * atten) as f32;
+                    out_r[i] = (r * gain_r * atten) as f32;
+                }
+            } else {
+                let x = pan;
+                let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
+                for i in 0..frames {
+                    let l = f64::from(in_l[i]);
+                    let r = f64::from(in_r[i]);
+                    out_l[i] = (l * gain_l * atten) as f32;
+                    out_r[i] = ((r + l * gain_r) * atten) as f32;
+                }
+            }
+        } else {
+            for (ch, out) in outputs.iter_mut().enumerate() {
+                if let Some(inp) = inputs.get(ch) {
+                    for (slot, &s) in out.iter_mut().zip(inp.iter()) {
+                        *slot = (f64::from(s) * atten) as f32;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+struct SpatialPannerNodeState {
+    panning_model: &'static str,
+    distance_model: &'static str,
+    ref_distance: f64,
+    max_distance: f64,
+    rolloff_factor: f64,
+    cone_inner_angle: f64,
+    cone_outer_angle: f64,
+    cone_outer_gain: f64,
+    position_x: ObjectHandle,
+    position_y: ObjectHandle,
+    position_z: ObjectHandle,
+    orientation_x: ObjectHandle,
+    orientation_y: ObjectHandle,
+    orientation_z: ObjectHandle,
+    shared: Arc<Mutex<SpatialParams>>,
 }
 
 struct WorkletPortState {
@@ -1301,6 +1792,7 @@ struct ContextState {
     state: &'static str,
     destination: ObjectHandle,
     worklet: ObjectHandle,
+    listener: ObjectHandle,
     playing: Vec<u32>,
     graph: Arc<Mutex<AudioGraph>>,
     graph_slots: Vec<u32>,
@@ -1346,6 +1838,21 @@ struct AnalyserNodeState {
     smoothing: f32,
 }
 
+struct ConvolverNodeState {
+    buffer: Option<ObjectHandle>,
+    ir_channels: Option<Vec<Vec<f32>>>,
+    ir_sample_rate: u32,
+    normalize: bool,
+    dirty: bool,
+}
+
+struct WaveShaperNodeState {
+    curve_view: Option<TypedArrayHandle>,
+    curve: Option<Vec<f32>>,
+    oversample: WaveShaperOversample,
+    dirty: bool,
+}
+
 struct WorkletNodeState {
     processor_id: u64,
     handle: JsWorkletHandle,
@@ -1364,7 +1871,11 @@ enum NodeKind {
     Compressor(CompressorNodeState),
     Delay(DelayNodeState),
     Panner(PannerNodeState),
+    SpatialPanner(SpatialPannerNodeState),
     Analyser(AnalyserNodeState),
+    Convolver(ConvolverNodeState),
+    WaveShaper(WaveShaperNodeState),
+    MediaStreamDestination(ObjectHandle),
     Worklet(WorkletNodeState),
 }
 
@@ -1373,6 +1884,7 @@ struct SourceState {
     // once set to a buffer, a source never takes another
     had_buffer: bool,
     rate: ObjectHandle,
+    detune: ObjectHandle,
     looped: bool,
     loop_start: f64,
     loop_end: f64,
@@ -1402,6 +1914,7 @@ impl AudioObject {
     fn class(&self) -> AudioClass {
         match self {
             Self::Context(_) => AudioClass::Context,
+            Self::Listener(_) => AudioClass::Listener,
             Self::Node(node) => match node.kind {
                 NodeKind::Destination => AudioClass::Destination,
                 NodeKind::Gain(_) => AudioClass::Gain,
@@ -1410,7 +1923,11 @@ impl AudioObject {
                 NodeKind::Compressor(_) => AudioClass::DynamicsCompressor,
                 NodeKind::Delay(_) => AudioClass::Delay,
                 NodeKind::Panner(_) => AudioClass::StereoPanner,
+                NodeKind::SpatialPanner(_) => AudioClass::Panner,
                 NodeKind::Analyser(_) => AudioClass::Analyser,
+                NodeKind::Convolver(_) => AudioClass::Convolver,
+                NodeKind::WaveShaper(_) => AudioClass::WaveShaper,
+                NodeKind::MediaStreamDestination(_) => AudioClass::MediaStreamDestination,
                 NodeKind::Worklet(_) => AudioClass::WorkletNode,
             },
             Self::Worklet(_) => AudioClass::Worklet,
@@ -1495,6 +2012,13 @@ impl AudioState {
         }
     }
 
+    fn listener(&mut self, id: u32) -> &mut ListenerState {
+        match self.objects.get_mut(&id) {
+            Some(AudioObject::Listener(listener)) => listener,
+            _ => unreachable!("checked against the member's interface"),
+        }
+    }
+
     fn source(&mut self, id: u32) -> &mut SourceState {
         match &mut self.node(id).kind {
             NodeKind::Source(source) => source,
@@ -1520,6 +2044,14 @@ impl AudioState {
         match object_id(param).and_then(|id| self.get(id)) {
             Some(AudioObject::Param(param)) => param.value,
             _ => 0.0,
+        }
+    }
+
+    fn set_param_raw(&mut self, param: &ObjectHandle, value: f32) {
+        if let Some(id) = object_id(param)
+            && let Some(AudioObject::Param(state)) = self.objects.get_mut(&id)
+        {
+            state.value = value.clamp(state.min, state.max);
         }
     }
 
@@ -1557,13 +2089,77 @@ impl AudioState {
         })
     }
 
+    fn listener_snapshot(&self, context_id: u32) -> SpatialSnapshot {
+        let Some(AudioObject::Context(ctx)) = self.get(context_id) else {
+            return SpatialParams::default().listener;
+        };
+        let Some(listener_id) = object_id(&ctx.listener) else {
+            return SpatialParams::default().listener;
+        };
+        let Some(AudioObject::Listener(l)) = self.get(listener_id) else {
+            return SpatialParams::default().listener;
+        };
+        SpatialSnapshot {
+            pos: [
+                f64::from(self.param_value(&l.position_x)),
+                f64::from(self.param_value(&l.position_y)),
+                f64::from(self.param_value(&l.position_z)),
+            ],
+            fwd: [
+                f64::from(self.param_value(&l.forward_x)),
+                f64::from(self.param_value(&l.forward_y)),
+                f64::from(self.param_value(&l.forward_z)),
+            ],
+            up: [
+                f64::from(self.param_value(&l.up_x)),
+                f64::from(self.param_value(&l.up_y)),
+                f64::from(self.param_value(&l.up_z)),
+            ],
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn refresh_spatial_panners(&self, active_order: &[u32], listener: SpatialSnapshot) {
+        for &node_id in active_order {
+            let Some(AudioObject::Node(NodeState {
+                kind: NodeKind::SpatialPanner(sp),
+                ..
+            })) = self.get(node_id)
+            else {
+                continue;
+            };
+            let next = SpatialParams {
+                hrtf: sp.panning_model == "HRTF",
+                distance_model: sp.distance_model,
+                ref_distance: sp.ref_distance,
+                max_distance: sp.max_distance,
+                rolloff_factor: sp.rolloff_factor,
+                cone_inner_angle: sp.cone_inner_angle,
+                cone_outer_angle: sp.cone_outer_angle,
+                cone_outer_gain: sp.cone_outer_gain,
+                pos: [
+                    f64::from(self.param_value(&sp.position_x)),
+                    f64::from(self.param_value(&sp.position_y)),
+                    f64::from(self.param_value(&sp.position_z)),
+                ],
+                orient: [
+                    f64::from(self.param_value(&sp.orientation_x)),
+                    f64::from(self.param_value(&sp.orientation_y)),
+                    f64::from(self.param_value(&sp.orientation_z)),
+                ],
+                listener,
+            };
+            *sp.shared.lock().unwrap_or_else(PoisonError::into_inner) = next;
+        }
+    }
+
     // how loud a node reaches the speakers: every path's gains multiplied, the paths summed
     fn route_gain(&self, node: u32, mounted_gains: &[u32], depth: usize) -> f32 {
         let Some(AudioObject::Node(state)) = self.get(node) else {
             return 0.0;
         };
         let own = match &state.kind {
-            NodeKind::Destination => return 1.0,
+            NodeKind::Destination | NodeKind::MediaStreamDestination(_) => return 1.0,
             NodeKind::Gain(param) => {
                 if mounted_gains.contains(&node) {
                     1.0
@@ -1576,7 +2172,10 @@ impl AudioState {
             | NodeKind::Compressor(_)
             | NodeKind::Delay(_)
             | NodeKind::Panner(_)
+            | NodeKind::SpatialPanner(_)
             | NodeKind::Analyser(_)
+            | NodeKind::Convolver(_)
+            | NodeKind::WaveShaper(_)
             | NodeKind::Worklet(_) => 1.0,
         };
         if depth == 64 {
@@ -1596,7 +2195,10 @@ impl AudioState {
         let Some(AudioObject::Node(state)) = self.get(node) else {
             return false;
         };
-        if matches!(state.kind, NodeKind::Destination) {
+        if matches!(
+            state.kind,
+            NodeKind::Destination | NodeKind::MediaStreamDestination(_)
+        ) {
             return true;
         }
         state
@@ -1620,7 +2222,7 @@ impl AudioState {
         for &id in &nodes_in_ctx {
             reaches_dest.insert(id, self.can_reach_destination(id, 0));
         }
-        // find nodes downstream of any nonlinear node (compressor or worklet)
+        // find nodes downstream of any nonlinear node (compressor, waveshaper, or worklet)
         let mut after_nonlinear: Vec<u32> = Vec::new();
         let mut stack: Vec<u32> = nodes_in_ctx
             .iter()
@@ -1629,7 +2231,9 @@ impl AudioState {
                 matches!(
                     self.get(id),
                     Some(AudioObject::Node(NodeState {
-                        kind: NodeKind::Compressor(_) | NodeKind::Worklet(_),
+                        kind: NodeKind::Compressor(_)
+                            | NodeKind::WaveShaper(_)
+                            | NodeKind::Worklet(_),
                         ..
                     }))
                 ) && reaches_dest.get(&id).copied().unwrap_or(false)
@@ -1684,6 +2288,9 @@ impl AudioState {
                 | NodeKind::Compressor(_)
                 | NodeKind::Delay(_)
                 | NodeKind::Panner(_)
+                | NodeKind::SpatialPanner(_)
+                | NodeKind::Convolver(_)
+                | NodeKind::WaveShaper(_)
                 | NodeKind::Worklet(_) => reaches_dest.get(&id).copied().unwrap_or(false),
                 NodeKind::Analyser(_) => {
                     reaches_dest.get(&id).copied().unwrap_or(false) || fed_analysers.contains(&id)
@@ -1691,7 +2298,9 @@ impl AudioState {
                 NodeKind::Gain(_) => {
                     reaches_dest.get(&id).copied().unwrap_or(false) && after_nonlinear.contains(&id)
                 }
-                NodeKind::Destination | NodeKind::Source(_) => false,
+                NodeKind::Destination
+                | NodeKind::MediaStreamDestination(_)
+                | NodeKind::Source(_) => false,
             };
             if include {
                 active_set.push(id);
@@ -1745,7 +2354,9 @@ impl AudioState {
             return None;
         };
         let buffer_rate = f64::from(buffer.rate);
-        let step = f64::from(self.param_value(&source.rate)) * buffer_rate / f64::from(rate);
+        let detune_factor = 2.0_f64.powf(f64::from(self.param_value(&source.detune)) / 1200.0);
+        let step = f64::from(self.param_value(&source.rate)) * detune_factor * buffer_rate
+            / f64::from(rate);
         let duration = buffer.length as f64 / buffer_rate;
         let looped = source.looped.then(|| {
             let start = if (0.0..duration).contains(&source.loop_start) {
@@ -1819,6 +2430,23 @@ fn biquad_type_name(kind: BiquadFilterType) -> &'static str {
         BiquadFilterType::Peaking => "peaking",
         BiquadFilterType::Notch => "notch",
         BiquadFilterType::Allpass => "allpass",
+    }
+}
+
+fn parse_waveshaper_oversample(name: &str) -> Option<WaveShaperOversample> {
+    Some(match name {
+        "none" => WaveShaperOversample::None,
+        "2x" => WaveShaperOversample::X2,
+        "4x" => WaveShaperOversample::X4,
+        _ => return None,
+    })
+}
+
+fn waveshaper_oversample_name(kind: WaveShaperOversample) -> &'static str {
+    match kind {
+        WaveShaperOversample::None => "none",
+        WaveShaperOversample::X2 => "2x",
+        WaveShaperOversample::X4 => "4x",
     }
 }
 
@@ -1953,16 +2581,47 @@ impl ScriptRuntime {
             AudioClass::StereoPanner => NodeKind::Panner(PannerNodeState {
                 pan: self.new_param_with(context, 0.0, -1.0, 1.0),
             }),
+            AudioClass::Panner => NodeKind::SpatialPanner(SpatialPannerNodeState {
+                panning_model: "equalpower",
+                distance_model: "inverse",
+                ref_distance: 1.0,
+                max_distance: 10_000.0,
+                rolloff_factor: 1.0,
+                cone_inner_angle: 360.0,
+                cone_outer_angle: 360.0,
+                cone_outer_gain: 0.0,
+                position_x: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
+                position_y: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
+                position_z: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
+                orientation_x: self.new_param_with(context, 1.0, f32::MIN, f32::MAX),
+                orientation_y: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
+                orientation_z: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
+                shared: Arc::new(Mutex::new(SpatialParams::default())),
+            }),
             AudioClass::Analyser => NodeKind::Analyser(AnalyserNodeState {
                 tap: Arc::new(Mutex::new(AnalyserTap::new(2048))),
                 min_db: -100.0,
                 max_db: -30.0,
                 smoothing: 0.8,
             }),
+            AudioClass::Convolver => NodeKind::Convolver(ConvolverNodeState {
+                buffer: None,
+                ir_channels: None,
+                ir_sample_rate: rate,
+                normalize: true,
+                dirty: false,
+            }),
+            AudioClass::WaveShaper => NodeKind::WaveShaper(WaveShaperNodeState {
+                curve_view: None,
+                curve: None,
+                oversample: WaveShaperOversample::None,
+                dirty: false,
+            }),
             _ => NodeKind::Source(SourceState {
                 buffer: None,
                 had_buffer: false,
                 rate: self.new_param(context),
+                detune: self.new_param_with(context, 0.0, -153_600.0, 153_600.0),
                 looped: false,
                 loop_start: 0.0,
                 loop_end: 0.0,
@@ -2205,7 +2864,10 @@ impl ScriptRuntime {
             | AudioClass::DynamicsCompressor
             | AudioClass::Delay
             | AudioClass::StereoPanner
-            | AudioClass::Analyser => {
+            | AudioClass::Panner
+            | AudioClass::Analyser
+            | AudioClass::Convolver
+            | AudioClass::WaveShaper => {
                 let context = audio_id(&argument(0)).filter(|id| {
                     self.audio
                         .get(*id)
@@ -2228,10 +2890,26 @@ impl ScriptRuntime {
                     self.new_node(context, class, prototype)
                 };
                 let node = Value::Object(node_obj);
+                if class == AudioClass::Convolver {
+                    let disable_norm = self.option(&options, "disableNormalization")?;
+                    if !matches!(disable_norm, Value::Undefined) {
+                        self.call_audio(
+                            AudioMember::SetConvolverNormalize,
+                            node.clone(),
+                            vec![Value::Bool(!disable_norm.truthy())],
+                        )?;
+                    }
+                    let buf = self.option(&options, "buffer")?;
+                    if !matches!(buf, Value::Undefined) {
+                        self.call_audio(AudioMember::SetConvolverBuffer, node.clone(), vec![buf])?;
+                    }
+                    return Ok(node);
+                }
                 let settings: &[(&str, AudioMember, bool)] = match class {
                     AudioClass::Gain => &[("gain", AudioMember::Gain, true)],
                     AudioClass::BufferSource => &[
                         ("playbackRate", AudioMember::PlaybackRate, true),
+                        ("detune", AudioMember::SourceDetune, true),
                         ("buffer", AudioMember::SetBuffer, false),
                         ("loop", AudioMember::SetLoop, false),
                         ("loopStart", AudioMember::SetLoopStart, false),
@@ -2253,6 +2931,30 @@ impl ScriptRuntime {
                     ],
                     AudioClass::Delay => &[("delayTime", AudioMember::DelayTime, true)],
                     AudioClass::StereoPanner => &[("pan", AudioMember::PannerPan, true)],
+                    AudioClass::Panner => &[
+                        ("panningModel", AudioMember::SetSpatialPanningModel, false),
+                        ("distanceModel", AudioMember::SetSpatialDistanceModel, false),
+                        ("refDistance", AudioMember::SetSpatialRefDistance, false),
+                        ("maxDistance", AudioMember::SetSpatialMaxDistance, false),
+                        ("rolloffFactor", AudioMember::SetSpatialRolloffFactor, false),
+                        (
+                            "coneInnerAngle",
+                            AudioMember::SetSpatialConeInnerAngle,
+                            false,
+                        ),
+                        (
+                            "coneOuterAngle",
+                            AudioMember::SetSpatialConeOuterAngle,
+                            false,
+                        ),
+                        ("coneOuterGain", AudioMember::SetSpatialConeOuterGain, false),
+                        ("positionX", AudioMember::SpatialPosX, true),
+                        ("positionY", AudioMember::SpatialPosY, true),
+                        ("positionZ", AudioMember::SpatialPosZ, true),
+                        ("orientationX", AudioMember::SpatialOrientX, true),
+                        ("orientationY", AudioMember::SpatialOrientY, true),
+                        ("orientationZ", AudioMember::SpatialOrientZ, true),
+                    ],
                     AudioClass::Analyser => &[
                         ("fftSize", AudioMember::SetAnalyserFftSize, false),
                         ("minDecibels", AudioMember::SetAnalyserMinDecibels, false),
@@ -2262,6 +2964,10 @@ impl ScriptRuntime {
                             AudioMember::SetAnalyserSmoothing,
                             false,
                         ),
+                    ],
+                    AudioClass::WaveShaper => &[
+                        ("oversample", AudioMember::SetWaveShaperOversample, false),
+                        ("curve", AudioMember::SetWaveShaperCurve, false),
                     ],
                     _ => &[],
                 };
@@ -2278,6 +2984,21 @@ impl ScriptRuntime {
                     }
                 }
                 Ok(node)
+            }
+            AudioClass::MediaStreamDestination => {
+                let context = audio_id(&argument(0)).filter(|id| {
+                    self.audio
+                        .get(*id)
+                        .is_some_and(|object| inherits(object.class(), AudioClass::Context))
+                });
+                let Some(context) = context else {
+                    return Err(self.type_error(
+                        "Failed to construct 'MediaStreamAudioDestinationNode': parameter 1 is not of type 'AudioContext'.",
+                    ));
+                };
+                Ok(Value::Object(
+                    self.new_media_stream_destination_node(context, prototype),
+                ))
             }
             AudioClass::WorkletNode => {
                 let context = audio_id(&argument(0)).filter(|id| {
@@ -2326,6 +3047,20 @@ impl ScriptRuntime {
             }),
         );
         let worklet = self.new_audio_object(AudioClass::Worklet, AudioObject::Worklet(id));
+        let listener_state = ListenerState {
+            context: id,
+            position_x: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+            position_y: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+            position_z: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+            forward_x: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+            forward_y: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+            forward_z: self.new_param_with(id, -1.0, f32::MIN, f32::MAX),
+            up_x: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+            up_y: self.new_param_with(id, 1.0, f32::MIN, f32::MAX),
+            up_z: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
+        };
+        let listener =
+            self.new_audio_object(AudioClass::Listener, AudioObject::Listener(listener_state));
         let render = AudioRender::default();
         render.set_waker(self.audio.waker.clone());
         render.set_muted(self.audio.muted);
@@ -2342,6 +3077,7 @@ impl ScriptRuntime {
                 state: "running",
                 destination,
                 worklet,
+                listener,
                 playing: Vec::new(),
                 graph: Arc::new(Mutex::new(AudioGraph::new())),
                 graph_slots: Vec::new(),
@@ -2416,6 +3152,8 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn sync_audio_graph(&mut self, context: u32) -> Vec<u32> {
         let active_order = self.audio.collect_active_dsp_order(context);
+        let listener = self.audio.listener_snapshot(context);
+        self.audio.refresh_spatial_panners(&active_order, listener);
         let Some(AudioObject::Context(ctx)) = self.audio.get(context) else {
             return Vec::new();
         };
@@ -2490,6 +3228,30 @@ impl ScriptRuntime {
                         panner.set_pan(self.audio.param_value(&p.pan));
                     }
                     (
+                        AudioGraphNode::Convolver(conv),
+                        Some(AudioObject::Node(NodeState {
+                            kind: NodeKind::Convolver(c),
+                            ..
+                        })),
+                    ) if c.dirty => {
+                        conv.set_normalize(c.normalize);
+                        if let Some(ir) = &c.ir_channels {
+                            let _ = conv.set_impulse_response(ir.clone(), c.ir_sample_rate);
+                        } else {
+                            conv.clear_impulse_response();
+                        }
+                    }
+                    (
+                        AudioGraphNode::WaveShaper(ws),
+                        Some(AudioObject::Node(NodeState {
+                            kind: NodeKind::WaveShaper(s),
+                            ..
+                        })),
+                    ) if s.dirty => {
+                        ws.set_oversample(s.oversample);
+                        let _ = ws.set_curve(s.curve.clone());
+                    }
+                    (
                         AudioGraphNode::Worklet(_),
                         Some(AudioObject::Node(NodeState {
                             kind: NodeKind::Worklet(w),
@@ -2506,6 +3268,16 @@ impl ScriptRuntime {
                             .unwrap_or_else(PoisonError::into_inner) = vals;
                     }
                     _ => {}
+                }
+            }
+            drop(graph);
+            for &node_id in &active_order {
+                if let Some(AudioObject::Node(n)) = self.audio.objects.get_mut(&node_id) {
+                    match &mut n.kind {
+                        NodeKind::Convolver(c) => c.dirty = false,
+                        NodeKind::WaveShaper(s) => s.dirty = false,
+                        _ => {}
+                    }
                 }
             }
             return mounted_gains;
@@ -2537,8 +3309,27 @@ impl ScriptRuntime {
                 NodeKind::Panner(p) => {
                     graph.push_panner(HostPannerNode::new(self.audio.param_value(&p.pan)));
                 }
+                NodeKind::SpatialPanner(sp) => {
+                    graph.push_worklet(HostWorkletNode::new(Box::new(SpatialPannerProcessor {
+                        shared: sp.shared.clone(),
+                    })));
+                }
                 NodeKind::Analyser(a) => {
                     graph.push_analyser(a.tap.clone());
+                }
+                NodeKind::Convolver(c) => {
+                    let mut conv = HostConvolverNode::new();
+                    conv.set_normalize(c.normalize);
+                    if let Some(ir) = &c.ir_channels {
+                        let _ = conv.set_impulse_response(ir.clone(), c.ir_sample_rate);
+                    }
+                    graph.push_convolver(conv);
+                }
+                NodeKind::WaveShaper(s) => {
+                    let mut ws = HostWaveShaperNode::new();
+                    ws.set_oversample(s.oversample);
+                    let _ = ws.set_curve(s.curve.clone());
+                    graph.push_wave_shaper(ws);
                 }
                 NodeKind::Worklet(w) => {
                     let vals: Vec<(String, f32)> = w
@@ -2551,7 +3342,18 @@ impl ScriptRuntime {
                         .unwrap_or_else(PoisonError::into_inner) = vals;
                     graph.push_worklet(HostWorkletNode::new(Box::new(w.handle.clone())));
                 }
-                NodeKind::Destination | NodeKind::Source(_) => {}
+                NodeKind::Destination
+                | NodeKind::MediaStreamDestination(_)
+                | NodeKind::Source(_) => {}
+            }
+        }
+        for &node_id in &active_order {
+            if let Some(AudioObject::Node(n)) = self.audio.objects.get_mut(&node_id) {
+                match &mut n.kind {
+                    NodeKind::Convolver(c) => c.dirty = false,
+                    NodeKind::WaveShaper(s) => s.dirty = false,
+                    _ => {}
+                }
             }
         }
         let shared = Arc::new(Mutex::new(graph));
@@ -2883,7 +3685,7 @@ impl ScriptRuntime {
 
     fn node_outputs(&mut self, id: u32) -> u32 {
         match self.audio.node(id).kind {
-            NodeKind::Destination => 0,
+            NodeKind::Destination | NodeKind::MediaStreamDestination(_) => 0,
             _ => 1,
         }
     }
@@ -2968,6 +3770,238 @@ impl ScriptRuntime {
         Ok(start as usize)
     }
 
+    fn new_media_stream_destination_node(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+    ) -> ObjectHandle {
+        let (render, rate) = {
+            let ctx = self.audio.context(context);
+            (ctx.render.clone(), ctx.rate)
+        };
+        let stream = self.new_audio_media_stream(context, render, rate);
+        self.new_audio_object_with(
+            prototype,
+            AudioObject::Node(NodeState {
+                context,
+                kind: NodeKind::MediaStreamDestination(stream),
+                outputs: Vec::new(),
+            }),
+        )
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_convolver_shaper(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::ConvolverBuffer => {
+                let NodeKind::Convolver(c) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(c.buffer.clone().map_or(Value::Null, Value::Object))
+            }
+            AudioMember::SetConvolverBuffer => {
+                let value = argument(0);
+                let context = self.audio.node(id).context;
+                let ctx_rate = self.audio.context(context).rate;
+                if matches!(value, Value::Null) {
+                    let NodeKind::Convolver(c) = &mut self.audio.node(id).kind else {
+                        unreachable!("checked against interface");
+                    };
+                    c.buffer = None;
+                    c.ir_channels = None;
+                    c.dirty = true;
+                    self.refresh_voices(context);
+                    return Ok(Value::Undefined);
+                }
+                let buf_id = audio_id(&value)
+                    .filter(|bid| matches!(self.audio.get(*bid), Some(AudioObject::Buffer(_))));
+                let (Some(buf_id), Value::Object(buf_handle)) = (buf_id, value) else {
+                    return Err(self.type_error(
+                        "Failed to set the 'buffer' property on 'ConvolverNode': value is not of type 'AudioBuffer'.",
+                    ));
+                };
+                let (channels, buf_rate) = {
+                    let state = self.audio.buffer(buf_id);
+                    for ch in 0..state.channels.len() {
+                        state.sync(ch);
+                    }
+                    let chs: Vec<Vec<f32>> = state.channels.iter().map(|c| c.to_vec()).collect();
+                    (chs, state.rate.round() as u32)
+                };
+                if !matches!(channels.len(), 1 | 2 | 4) {
+                    return Err(self.audio_error(
+                        "NotSupportedError",
+                        &format!(
+                            "The number of channels of the impulse response ({}) is not supported (expected 1, 2, or 4).",
+                            channels.len()
+                        ),
+                    ));
+                }
+                if buf_rate != ctx_rate {
+                    return Err(self.audio_error(
+                        "NotSupportedError",
+                        &format!(
+                            "The buffer sample rate of {buf_rate} does not match the context rate of {ctx_rate}."
+                        ),
+                    ));
+                }
+                if channels[0].is_empty() {
+                    return Err(self.audio_error(
+                        "NotSupportedError",
+                        "ConvolverNode impulse response buffer must be non-empty.",
+                    ));
+                }
+                {
+                    let NodeKind::Convolver(c) = &mut self.audio.node(id).kind else {
+                        unreachable!("checked against interface");
+                    };
+                    c.buffer = Some(buf_handle);
+                    c.ir_channels = Some(channels);
+                    c.ir_sample_rate = buf_rate;
+                    c.dirty = true;
+                }
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::ConvolverNormalize => {
+                let NodeKind::Convolver(c) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Bool(c.normalize))
+            }
+            AudioMember::SetConvolverNormalize => {
+                let norm = argument(0).truthy();
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::Convolver(c) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    c.normalize = norm;
+                    c.dirty = true;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::WaveShaperCurve => {
+                let NodeKind::WaveShaper(ws) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(ws.curve_view.clone().map_or(Value::Null, Value::TypedArray))
+            }
+            AudioMember::SetWaveShaperCurve => {
+                let value = argument(0);
+                let context = self.audio.node(id).context;
+                if matches!(value, Value::Null) {
+                    let NodeKind::WaveShaper(ws) = &mut self.audio.node(id).kind else {
+                        unreachable!("checked against interface");
+                    };
+                    ws.curve_view = None;
+                    ws.curve = None;
+                    ws.dirty = true;
+                    self.refresh_voices(context);
+                    return Ok(Value::Undefined);
+                }
+                let (view_handle, samples) = match value {
+                    Value::TypedArray(array) if array.borrow().kind == ElementKind::Float32 => {
+                        let samples = {
+                            let view = array.borrow();
+                            let bytes = view.buffer.borrow();
+                            read_floats(
+                                bytes
+                                    .get(super::typed::byte_range(&view))
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        (array, samples)
+                    }
+                    other if !is_primitive(&other) => {
+                        let items = self.iterate_to_vec(other)?;
+                        let mut samples = Vec::with_capacity(items.len());
+                        for item in items {
+                            samples.push(self.coerce_number(item)? as f32);
+                        }
+                        let mut raw = Vec::with_capacity(samples.len() * 4);
+                        for &s in &samples {
+                            raw.extend_from_slice(&s.to_le_bytes());
+                        }
+                        let end = raw.len();
+                        let Value::TypedArray(array) = typed::new_typed(
+                            ElementKind::Float32,
+                            Rc::new(RefCell::new(raw.into())),
+                            0,
+                            end,
+                        ) else {
+                            unreachable!("new_typed creates typed arrays");
+                        };
+                        (array, samples)
+                    }
+                    _ => {
+                        return Err(self.type_error(
+                            "Failed to set the 'curve' property on 'WaveShaperNode': value is not of type 'Float32Array'.",
+                        ));
+                    }
+                };
+                if samples.len() < 2 {
+                    return Err(self.audio_error(
+                        "InvalidStateError",
+                        "Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided is less than 2.",
+                    ));
+                }
+                {
+                    let NodeKind::WaveShaper(ws) = &mut self.audio.node(id).kind else {
+                        unreachable!("checked against interface");
+                    };
+                    ws.curve_view = Some(view_handle);
+                    ws.curve = Some(samples);
+                    ws.dirty = true;
+                }
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::WaveShaperOversample => {
+                let NodeKind::WaveShaper(ws) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::String(
+                    waveshaper_oversample_name(ws.oversample).into(),
+                ))
+            }
+            AudioMember::SetWaveShaperOversample => {
+                let name = self.coerce_string(argument(0))?;
+                let Some(kind) = parse_waveshaper_oversample(&name) else {
+                    return Err(self.type_error(format!(
+                        "The provided value '{name}' is not a valid enum value of type OverSampleType."
+                    )));
+                };
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::WaveShaper(ws) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    ws.oversample = kind;
+                    ws.dirty = true;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::MediaStreamDestStream => {
+                let NodeKind::MediaStreamDestination(stream) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Object(stream.clone()))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_audio_dsp(
         &mut self,
@@ -3042,8 +4076,18 @@ impl ScriptRuntime {
                 let params = self.audio.biquad_params(id).unwrap_or_default();
                 let filter = BiquadFilter::new(params, rate);
                 let resp = filter.frequency_response(&freqs, rate);
-                let mags: Vec<f32> = resp.iter().map(|&(m, _)| m).collect();
-                let phases: Vec<f32> = resp.iter().map(|&(_, p)| p).collect();
+                let nyquist = rate as f32 * 0.5;
+                let mut mags = Vec::with_capacity(freqs.len());
+                let mut phases = Vec::with_capacity(freqs.len());
+                for (i, &freq) in freqs.iter().enumerate() {
+                    if !freq.is_finite() || freq < 0.0 || freq > nyquist {
+                        mags.push(f32::NAN);
+                        phases.push(f32::NAN);
+                    } else {
+                        mags.push(resp[i].0);
+                        phases.push(resp[i].1);
+                    }
+                }
                 {
                     let view = mag_arr.borrow();
                     let range = super::typed::byte_range(&view);
@@ -3566,6 +4610,337 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_spatial_panner(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::SpatialPanningModel => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::String(sp.panning_model.into()))
+            }
+            AudioMember::SetSpatialPanningModel => {
+                let s = self.coerce_string(argument(0))?;
+                let model = match s.as_str() {
+                    "equalpower" => "equalpower",
+                    "HRTF" => "HRTF",
+                    _ => {
+                        return Err(self.type_error(format!(
+                            "The provided value '{s}' is not a valid enum value of type PanningModelType."
+                        )));
+                    }
+                };
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.panning_model = model;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialDistanceModel => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::String(sp.distance_model.into()))
+            }
+            AudioMember::SetSpatialDistanceModel => {
+                let s = self.coerce_string(argument(0))?;
+                let model = match s.as_str() {
+                    "linear" => "linear",
+                    "inverse" => "inverse",
+                    "exponential" => "exponential",
+                    _ => {
+                        return Err(self.type_error(format!(
+                            "The provided value '{s}' is not a valid enum value of type DistanceModelType."
+                        )));
+                    }
+                };
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.distance_model = model;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialRefDistance => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Number(sp.ref_distance))
+            }
+            AudioMember::SetSpatialRefDistance => {
+                let val = self.finite(argument(0), "double")?;
+                if val < 0.0 {
+                    return Err(self.range_error("refDistance must be non-negative."));
+                }
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.ref_distance = val;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialMaxDistance => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Number(sp.max_distance))
+            }
+            AudioMember::SetSpatialMaxDistance => {
+                let val = self.finite(argument(0), "double")?;
+                if val <= 0.0 {
+                    return Err(self.range_error("maxDistance must be positive."));
+                }
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.max_distance = val;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialRolloffFactor => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Number(sp.rolloff_factor))
+            }
+            AudioMember::SetSpatialRolloffFactor => {
+                let val = self.finite(argument(0), "double")?;
+                if val < 0.0 {
+                    return Err(self.range_error("rolloffFactor must be non-negative."));
+                }
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.rolloff_factor = val;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialConeInnerAngle => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Number(sp.cone_inner_angle))
+            }
+            AudioMember::SetSpatialConeInnerAngle => {
+                let val = self.finite(argument(0), "double")?;
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.cone_inner_angle = val;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialConeOuterAngle => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Number(sp.cone_outer_angle))
+            }
+            AudioMember::SetSpatialConeOuterAngle => {
+                let val = self.finite(argument(0), "double")?;
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.cone_outer_angle = val;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialConeOuterGain => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Number(sp.cone_outer_gain))
+            }
+            AudioMember::SetSpatialConeOuterGain => {
+                let val = self.finite(argument(0), "double")?;
+                if !(0.0..=1.0).contains(&val) {
+                    return Err(
+                        self.audio_error("InvalidStateError", "coneOuterGain must be in [0, 1].")
+                    );
+                }
+                let context = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    sp.cone_outer_gain = val;
+                    node.context
+                };
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::SpatialPosX
+            | AudioMember::SpatialPosY
+            | AudioMember::SpatialPosZ
+            | AudioMember::SpatialOrientX
+            | AudioMember::SpatialOrientY
+            | AudioMember::SpatialOrientZ => {
+                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                let handle = match member {
+                    AudioMember::SpatialPosX => sp.position_x.clone(),
+                    AudioMember::SpatialPosY => sp.position_y.clone(),
+                    AudioMember::SpatialPosZ => sp.position_z.clone(),
+                    AudioMember::SpatialOrientX => sp.orientation_x.clone(),
+                    AudioMember::SpatialOrientY => sp.orientation_y.clone(),
+                    _ => sp.orientation_z.clone(),
+                };
+                Ok(Value::Object(handle))
+            }
+            AudioMember::SpatialSetPosition | AudioMember::SpatialSetOrientation => {
+                let x = self.finite(argument(0), "float")? as f32;
+                let y = self.finite(argument(1), "float")? as f32;
+                let z = self.finite(argument(2), "float")? as f32;
+                let (context, px, py, pz) = {
+                    let node = self.audio.node(id);
+                    let NodeKind::SpatialPanner(sp) = &node.kind else {
+                        unreachable!("checked against interface");
+                    };
+                    if member == AudioMember::SpatialSetPosition {
+                        (
+                            node.context,
+                            sp.position_x.clone(),
+                            sp.position_y.clone(),
+                            sp.position_z.clone(),
+                        )
+                    } else {
+                        (
+                            node.context,
+                            sp.orientation_x.clone(),
+                            sp.orientation_y.clone(),
+                            sp.orientation_z.clone(),
+                        )
+                    }
+                };
+                self.audio.set_param_raw(&px, x);
+                self.audio.set_param_raw(&py, y);
+                self.audio.set_param_raw(&pz, z);
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_listener(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        match member {
+            AudioMember::ListenerPosX
+            | AudioMember::ListenerPosY
+            | AudioMember::ListenerPosZ
+            | AudioMember::ListenerFwdX
+            | AudioMember::ListenerFwdY
+            | AudioMember::ListenerFwdZ
+            | AudioMember::ListenerUpX
+            | AudioMember::ListenerUpY
+            | AudioMember::ListenerUpZ => {
+                let l = self.audio.listener(id);
+                let handle = match member {
+                    AudioMember::ListenerPosX => l.position_x.clone(),
+                    AudioMember::ListenerPosY => l.position_y.clone(),
+                    AudioMember::ListenerPosZ => l.position_z.clone(),
+                    AudioMember::ListenerFwdX => l.forward_x.clone(),
+                    AudioMember::ListenerFwdY => l.forward_y.clone(),
+                    AudioMember::ListenerFwdZ => l.forward_z.clone(),
+                    AudioMember::ListenerUpX => l.up_x.clone(),
+                    AudioMember::ListenerUpY => l.up_y.clone(),
+                    _ => l.up_z.clone(),
+                };
+                Ok(Value::Object(handle))
+            }
+            AudioMember::ListenerSetPosition => {
+                let x = self.finite(argument(0), "float")? as f32;
+                let y = self.finite(argument(1), "float")? as f32;
+                let z = self.finite(argument(2), "float")? as f32;
+                let (context, px, py, pz) = {
+                    let l = self.audio.listener(id);
+                    (
+                        l.context,
+                        l.position_x.clone(),
+                        l.position_y.clone(),
+                        l.position_z.clone(),
+                    )
+                };
+                self.audio.set_param_raw(&px, x);
+                self.audio.set_param_raw(&py, y);
+                self.audio.set_param_raw(&pz, z);
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            AudioMember::ListenerSetOrientation => {
+                let fx = self.finite(argument(0), "float")? as f32;
+                let fy = self.finite(argument(1), "float")? as f32;
+                let fz = self.finite(argument(2), "float")? as f32;
+                let ux = self.finite(argument(3), "float")? as f32;
+                let uy = self.finite(argument(4), "float")? as f32;
+                let uz = self.finite(argument(5), "float")? as f32;
+                let (context, fxh, fyh, fzh, uxh, uyh, uzh) = {
+                    let l = self.audio.listener(id);
+                    (
+                        l.context,
+                        l.forward_x.clone(),
+                        l.forward_y.clone(),
+                        l.forward_z.clone(),
+                        l.up_x.clone(),
+                        l.up_y.clone(),
+                        l.up_z.clone(),
+                    )
+                };
+                self.audio.set_param_raw(&fxh, fx);
+                self.audio.set_param_raw(&fyh, fy);
+                self.audio.set_param_raw(&fzh, fz);
+                self.audio.set_param_raw(&uxh, ux);
+                self.audio.set_param_raw(&uyh, uy);
+                self.audio.set_param_raw(&uzh, uz);
+                self.refresh_voices(context);
+                Ok(Value::Undefined)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn call_audio(
         &mut self,
         member: AudioMember,
@@ -3592,23 +4967,39 @@ impl ScriptRuntime {
             AudioMember::Destination => {
                 Ok(Value::Object(self.audio.context(id).destination.clone()))
             }
+            AudioMember::Listener => Ok(Value::Object(self.audio.context(id).listener.clone())),
             AudioMember::AudioWorklet => Ok(Value::Object(self.audio.context(id).worklet.clone())),
             AudioMember::CreateGain
             | AudioMember::CreateBufferSource
             | AudioMember::CreateBiquadFilter
             | AudioMember::CreateDynamicsCompressor
             | AudioMember::CreateStereoPanner
-            | AudioMember::CreateAnalyser => {
+            | AudioMember::CreatePanner
+            | AudioMember::CreateAnalyser
+            | AudioMember::CreateConvolver
+            | AudioMember::CreateWaveShaper => {
                 let class = match member {
                     AudioMember::CreateGain => AudioClass::Gain,
                     AudioMember::CreateBiquadFilter => AudioClass::BiquadFilter,
                     AudioMember::CreateDynamicsCompressor => AudioClass::DynamicsCompressor,
                     AudioMember::CreateStereoPanner => AudioClass::StereoPanner,
+                    AudioMember::CreatePanner => AudioClass::Panner,
                     AudioMember::CreateAnalyser => AudioClass::Analyser,
+                    AudioMember::CreateConvolver => AudioClass::Convolver,
+                    AudioMember::CreateWaveShaper => AudioClass::WaveShaper,
                     _ => AudioClass::BufferSource,
                 };
                 let prototype = self.intrinsics.audio.prototype(class);
                 Ok(Value::Object(self.new_node(id, class, prototype)))
+            }
+            AudioMember::CreateMediaStreamDestination => {
+                let prototype = self
+                    .intrinsics
+                    .audio
+                    .prototype(AudioClass::MediaStreamDestination);
+                Ok(Value::Object(
+                    self.new_media_stream_destination_node(id, prototype),
+                ))
             }
             AudioMember::CreateDelay => {
                 let max_delay = self.optional_finite(argument(0), 1.0)?;
@@ -3681,6 +5072,17 @@ impl ScriptRuntime {
             | AudioMember::AnalyserGetByteTimeDomainData => {
                 self.call_audio_analyser(id, member, &arguments)
             }
+            AudioMember::ConvolverBuffer
+            | AudioMember::SetConvolverBuffer
+            | AudioMember::ConvolverNormalize
+            | AudioMember::SetConvolverNormalize
+            | AudioMember::WaveShaperCurve
+            | AudioMember::SetWaveShaperCurve
+            | AudioMember::WaveShaperOversample
+            | AudioMember::SetWaveShaperOversample
+            | AudioMember::MediaStreamDestStream => {
+                self.call_audio_convolver_shaper(id, member, &arguments)
+            }
             AudioMember::WorkletAddModule
             | AudioMember::WorkletParameters
             | AudioMember::WorkletPort
@@ -3708,7 +5110,47 @@ impl ScriptRuntime {
             | AudioMember::ParamMapForEach => {
                 self.call_audio_param_map(id, member, this, &arguments)
             }
+            AudioMember::ListenerPosX
+            | AudioMember::ListenerPosY
+            | AudioMember::ListenerPosZ
+            | AudioMember::ListenerFwdX
+            | AudioMember::ListenerFwdY
+            | AudioMember::ListenerFwdZ
+            | AudioMember::ListenerUpX
+            | AudioMember::ListenerUpY
+            | AudioMember::ListenerUpZ
+            | AudioMember::ListenerSetPosition
+            | AudioMember::ListenerSetOrientation => {
+                self.call_audio_listener(id, member, &arguments)
+            }
+            AudioMember::SpatialPanningModel
+            | AudioMember::SetSpatialPanningModel
+            | AudioMember::SpatialDistanceModel
+            | AudioMember::SetSpatialDistanceModel
+            | AudioMember::SpatialRefDistance
+            | AudioMember::SetSpatialRefDistance
+            | AudioMember::SpatialMaxDistance
+            | AudioMember::SetSpatialMaxDistance
+            | AudioMember::SpatialRolloffFactor
+            | AudioMember::SetSpatialRolloffFactor
+            | AudioMember::SpatialConeInnerAngle
+            | AudioMember::SetSpatialConeInnerAngle
+            | AudioMember::SpatialConeOuterAngle
+            | AudioMember::SetSpatialConeOuterAngle
+            | AudioMember::SpatialConeOuterGain
+            | AudioMember::SetSpatialConeOuterGain
+            | AudioMember::SpatialPosX
+            | AudioMember::SpatialPosY
+            | AudioMember::SpatialPosZ
+            | AudioMember::SpatialOrientX
+            | AudioMember::SpatialOrientY
+            | AudioMember::SpatialOrientZ
+            | AudioMember::SpatialSetPosition
+            | AudioMember::SpatialSetOrientation => {
+                self.call_audio_spatial_panner(id, member, &arguments)
+            }
             AudioMember::PlaybackRate => Ok(Value::Object(self.audio.source(id).rate.clone())),
+            AudioMember::SourceDetune => Ok(Value::Object(self.audio.source(id).detune.clone())),
             AudioMember::Start => {
                 let when = self.optional_finite(argument(0), 0.0)?;
                 let offset = self.optional_finite(argument(1), 0.0)?;
