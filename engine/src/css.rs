@@ -10188,7 +10188,7 @@ impl Stylesheet {
                 || self.has_animations
                 || !context.state.script_animations.is_empty()
                 || has_active_scroll_timelines());
-        let eligible = !context.document.has_shadow_roots()
+        let eligible = !is_shadow_participant(context.document, context.node)
             && context.state.forced_colors.is_none()
             && name != "svg"
             && !has_reg_motion
@@ -12612,7 +12612,7 @@ impl Stylesheet {
     ) -> Rc<Cascade> {
         let cascade = || Rc::new(self.cascade(document, node, pseudo, state));
         // a shadow tree's sheet is its style elements' text, which no version follows
-        if document.has_shadow_roots() {
+        if is_shadow_participant(document, node) {
             crate::profile::count("style: cascade unkept, shadow roots");
             return cascade();
         }
@@ -29432,5 +29432,38 @@ mod tests {
             .resolve(0.0, style.font_size.resolve(0.0, 16.0).unwrap_or(16.0))
             .expect("line-height resolves");
         assert!((resolved - 28.0).abs() < 0.01, "got {resolved}");
+    }
+
+    #[test]
+    fn shadow_root_does_not_bypass_light_dom_cascade_cache() {
+        let mut document = Document::parse_markup(
+            "<div id='light' class='box'>ok</div><div id='host'></div>",
+        )
+        .unwrap();
+        let host = document.find_element_by_id("host").unwrap();
+        let shadow = document.attach_shadow(host, true).unwrap();
+        let shadow_style = document.create_element("style");
+        let style_text = document.create_text("span { color: rgb(1, 2, 3); }");
+        document.append_child(shadow_style, style_text).unwrap();
+        document.append_child(shadow, shadow_style).unwrap();
+        let span = document.create_element("span");
+        document.append_child(shadow, span).unwrap();
+
+        let light = document.find_element_by_id("light").unwrap();
+        let sheet = Stylesheet::parse(".box { color: rgb(10, 20, 30); }").unwrap();
+        let state = StyleState::default();
+        let _memo = memoize_styles();
+
+        let first = sheet.style_for(document_context(&document, light, &state));
+        let second = sheet.style_for(document_context(&document, light, &state));
+        let shadow_span = sheet.style_for(document_context(&document, span, &state));
+
+        assert_eq!(first.color, Color::opaque(10, 20, 30));
+        assert_eq!(second.color, Color::opaque(10, 20, 30));
+        assert_eq!(shadow_span.color, Color::opaque(1, 2, 3));
+        assert!(
+            !sheet.cascades.borrow().entries.is_empty(),
+            "light DOM cascade should remain memoized even with shadow roots present"
+        );
     }
 }

@@ -1334,6 +1334,7 @@ fn run_live_engine_worker(
         }
     };
     let mut last_tick = Instant::now();
+    let mut nav_at = last_tick;
     let mut announced = false;
     let mut held = None;
     let mut last_frame: Option<Instant> = None;
@@ -1351,7 +1352,18 @@ fn run_live_engine_worker(
         // lands all tick apart, so a page renders at most once per frame slot
         let slot = (deferred.is_some() || (host.is_dirty() && !announced))
             .then(|| last_frame.map_or(Duration::ZERO, |at| frame.saturating_sub(at.elapsed())));
-        let wait = next_worker_wait(host.next_wake(), last_tick.elapsed(), slot);
+        // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
+        let hold_for_first_frame =
+            last_frame.is_none() && host.is_dirty() && nav_at.elapsed() < Duration::from_millis(200);
+        let wake_ms = if hold_for_first_frame {
+            let remaining = Duration::from_millis(200)
+                .saturating_sub(nav_at.elapsed())
+                .as_millis() as u64;
+            Some(host.next_wake().map_or(remaining.max(1), |w| w.max(remaining.max(1))))
+        } else {
+            host.next_wake()
+        };
+        let wait = next_worker_wait(wake_ms, last_tick.elapsed(), slot);
         hold_fine_timer(&mut fine_timer, wait.is_some_and(|wait| wait < frame * 2));
         // what a frame leaves behind to make the next one cheaper is let go once no frame
         // has come for a while: frames driven by the pointer or the keyboard come apart
@@ -1412,13 +1424,24 @@ fn run_live_engine_worker(
             }
             other => other,
         };
-        let skip_first_frame_tick = last_frame.is_none()
-            && command
-                .as_ref()
-                .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }));
-        if !skip_first_frame_tick {
+        let is_explicit_advance = matches!(
+            command,
+            Some(EngineWorkerCommand::Input {
+                event: InputEvent::AdvanceTime(_),
+                ..
+            })
+        );
+        let skip_pre_tick = is_explicit_advance
+            || (last_frame.is_none()
+                && ((host.is_dirty()
+                    && nav_at.elapsed() < Duration::from_millis(200)
+                    && command.is_none())
+                    || command
+                        .as_ref()
+                        .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
+        if !skip_pre_tick {
             let raw_elapsed = last_tick.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let max_step = if last_frame.is_none() { 50 } else { 1000 };
+            let max_step = if last_frame.is_none() { 50 } else { 100 };
             let elapsed = raw_elapsed.min(max_step);
             if raw_elapsed > max_step {
                 last_tick = Instant::now();
@@ -1471,9 +1494,12 @@ fn run_live_engine_worker(
             Some(command) => answer(&mut host, command, &accessibility),
             None => None,
         };
-        if is_nav_cmd {
-            // do not charge navigation fetch/parse time as elapsed timer backlog on the new page
+        if is_nav_cmd || is_explicit_advance {
+            // do not charge navigation fetch/parse or explicit advance time as elapsed backlog
             last_tick = Instant::now();
+        }
+        if is_nav_cmd {
+            nav_at = last_tick;
             last_frame = None;
         }
         host.browser.flush_inspector();
@@ -6724,6 +6750,74 @@ mod tests {
         }
         assert!(got_first_frame, "first frame must render without stalling");
         assert!(saw_updated, "zero-delay timer should still fire after first frame");
+        worker.shutdown();
+    }
+
+    #[test]
+    fn live_worker_explicit_advance_time_settles_delayed_timers_and_renders() {
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 240.0,
+                height: 160.0,
+            },
+            || {
+                let mut res = ResourceBundle::default();
+                res.insert(
+                    "/",
+                    "text/html",
+                    "<html><body><p id='p'>early</p><script>setTimeout(() => { document.getElementById('p').textContent = 'revealed'; }, 650);</script></body></html>",
+                )
+                .expect("insert");
+                Ok(Browser::new(res))
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn_live");
+        worker.navigate("https://app.ceri.invalid/").expect("nav");
+        let mut frame1 = false;
+        let mut settled_req = None;
+        let mut settled_frame = false;
+        let mut eval_req = None;
+        let mut revealed = false;
+        for _ in 0..200 {
+            for ev in worker.poll() {
+                match ev {
+                    EngineWorkerEvent::Navigated { .. } => {
+                        let _ = worker.render();
+                    }
+                    EngineWorkerEvent::Frame {
+                        request_id,
+                        result: Ok(Some(_)),
+                    } => {
+                        if !frame1 {
+                            frame1 = true;
+                            for step in [250u64, 250, 250] {
+                                let _ = worker.input(InputEvent::AdvanceTime(step));
+                            }
+                            settled_req = worker.render().ok();
+                            eval_req = worker
+                                .evaluate("document.getElementById('p').textContent".to_string())
+                                .ok();
+                        } else if Some(request_id) == settled_req {
+                            settled_frame = true;
+                        }
+                    }
+                    EngineWorkerEvent::Evaluated {
+                        id,
+                        result: Ok(text),
+                    } if Some(id) == eval_req && text == "revealed" => {
+                        revealed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if settled_frame && revealed {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(frame1 && settled_frame, "initial and settled frames must land");
+        assert!(revealed, "explicit AdvanceTime steps should reach 650ms reveal");
         worker.shutdown();
     }
 }
