@@ -926,13 +926,18 @@ pub(super) struct BundleManifest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SbomComponent {
     pub(super) identifier: String,
     pub(super) version: String,
     pub(super) executable: String,
+    pub(super) size: u64,
+    pub(super) sha256: String,
+    pub(super) sha512: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SbomFileEntry {
     pub(super) path: String,
     pub(super) size: u64,
@@ -941,6 +946,7 @@ pub(super) struct SbomFileEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct BundleSbom {
     pub(super) bom_format: String,
     pub(super) spec_version: String,
@@ -950,13 +956,39 @@ pub(super) struct BundleSbom {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ManifestSignatureEnvelope {
     pub(super) algorithm: String,
+    pub(super) key_id: String,
     pub(super) public_key: String,
     pub(super) manifest_sha512: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) sbom_sha256: Option<String>,
     pub(super) signature: String,
+}
+
+pub(super) fn ed25519_key_id(public_key: &[u8; 32]) -> String {
+    hex_encode(&sha256(public_key))
+}
+
+pub(super) fn validate_ed25519_key_metadata(
+    kind: &str,
+    algorithm: &str,
+    public_key: &[u8; 32],
+    key_id: &str,
+) -> Result<(), String> {
+    if algorithm != "ed25519" {
+        return Err(format!(
+            "unsupported {kind} signature algorithm {algorithm:?}"
+        ));
+    }
+    let expected = ed25519_key_id(public_key);
+    if key_id != expected {
+        return Err(format!(
+            "{kind} signature key_id {key_id:?} does not match public key digest {expected}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1012,6 +1044,11 @@ pub(super) fn sign_app_manifest(
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     sbom_files.sort_by(|a, b| a.path.cmp(&b.path));
+    let main_component = sbom_files
+        .iter()
+        .find(|f| f.path == executable)
+        .ok_or_else(|| format!("cannot sign bundle missing executable {executable:?}"))?
+        .clone();
     let manifest = BundleManifest {
         version: 1,
         identifier: identifier.to_string(),
@@ -1027,6 +1064,9 @@ pub(super) fn sign_app_manifest(
             identifier: identifier.to_string(),
             version: app_version.to_string(),
             executable: executable.to_string(),
+            size: main_component.size,
+            sha256: main_component.sha256,
+            sha512: main_component.sha512,
         },
         files: sbom_files,
     };
@@ -1036,9 +1076,11 @@ pub(super) fn sign_app_manifest(
         .map_err(|e| format!("failed to serialize bundle sbom: {e}"))?;
     let sbom_digest = hex_encode(&sha256(&sbom_bytes));
     let public_key = ed25519_public_key(seed);
+    let key_id = ed25519_key_id(&public_key);
     let signature = ed25519_sign(seed, &manifest_bytes);
     let envelope = ManifestSignatureEnvelope {
         algorithm: "ed25519".to_string(),
+        key_id,
         public_key: hex_encode(&public_key),
         manifest_sha512: hex_encode(&sha512(&manifest_bytes)),
         sbom_sha256: Some(sbom_digest),
@@ -1061,10 +1103,12 @@ pub(super) fn extract_manifest_public_key(sig_bytes: &[u8]) -> Result<[u8; 32], 
     }
     let envelope: ManifestSignatureEnvelope = serde_json::from_slice(sig_bytes)
         .map_err(|e| format!("invalid signature envelope json: {e}"))?;
-    hex_decode::<32>(&envelope.public_key)
+    let pk = hex_decode::<32>(&envelope.public_key)?;
+    validate_ed25519_key_metadata("manifest", &envelope.algorithm, &pk, &envelope.key_id)?;
+    Ok(pk)
 }
 
-// verifies an ed25519 manifest signature and sbom sha-256 digests against an in-memory map
+// verifies an ed25519 manifest signature and sbom component/file digests against an in-memory map
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn verify_manifest_signature_entries(
     entries: &BTreeMap<String, Vec<u8>>,
@@ -1084,13 +1128,13 @@ pub(super) fn verify_manifest_signature_entries(
     }
     let envelope: ManifestSignatureEnvelope = serde_json::from_slice(sig_bytes)
         .map_err(|e| format!("invalid signature envelope json: {e}"))?;
-    if envelope.algorithm != "ed25519" {
-        return Err(format!(
-            "unsupported manifest signature algorithm {:?}",
-            envelope.algorithm
-        ));
-    }
     let embedded_pk = hex_decode::<32>(&envelope.public_key)?;
+    validate_ed25519_key_metadata(
+        "manifest",
+        &envelope.algorithm,
+        &embedded_pk,
+        &envelope.key_id,
+    )?;
     if &embedded_pk != expected_public_key {
         return Err("manifest signature public key does not match trusted key".to_string());
     }
@@ -1119,7 +1163,7 @@ pub(super) fn verify_manifest_signature_entries(
             actual_payload.len()
         ));
     }
-    let mut verified_sha256: BTreeMap<&str, (u64, String)> = BTreeMap::new();
+    let mut verified_digests: BTreeMap<&str, (u64, String, String)> = BTreeMap::new();
     for file in &manifest.files {
         let Some(bytes) = actual_payload.remove(file.path.as_str()) else {
             return Err(format!("signed bundle missing file {}", file.path));
@@ -1132,8 +1176,8 @@ pub(super) fn verify_manifest_signature_entries(
                 file.size
             ));
         }
-        let actual_hash = hex_encode(&sha512(bytes));
-        if actual_hash != file.sha512 {
+        let actual_512 = hex_encode(&sha512(bytes));
+        if actual_512 != file.sha512 {
             return Err(format!("signed file {} sha-512 hash mismatch", file.path));
         }
         let actual_256 = hex_encode(&sha256(bytes));
@@ -1142,71 +1186,90 @@ pub(super) fn verify_manifest_signature_entries(
         {
             return Err(format!("signed file {} sha-256 hash mismatch", file.path));
         }
-        verified_sha256.insert(file.path.as_str(), (file.size, actual_256));
+        verified_digests.insert(file.path.as_str(), (file.size, actual_256, actual_512));
     }
     if let Some((extra, _)) = actual_payload.into_iter().next() {
         return Err(format!("unexpected unsigned file {extra} in bundle"));
     }
 
-    let mut sbom_verified = false;
-    if let Some(expected_sbom_256) = envelope.sbom_sha256.as_deref() {
-        let sbom_bytes = entries
-            .get(SBOM_FILENAME)
-            .ok_or_else(|| format!("missing signed sbom {SBOM_FILENAME}"))?;
-        let actual_sbom_256 = hex_encode(&sha256(sbom_bytes));
-        if actual_sbom_256 != expected_sbom_256 {
-            return Err("sbom sha-256 digest mismatch".to_string());
-        }
+    let expected_sbom_256 = envelope
+        .sbom_sha256
+        .as_deref()
+        .ok_or_else(|| "manifest signature envelope missing required sbom_sha256".to_string())?;
+    let sbom_bytes = entries
+        .get(SBOM_FILENAME)
+        .ok_or_else(|| format!("missing signed sbom {SBOM_FILENAME}"))?;
+    if sbom_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("sbom exceeds size limit".to_string());
     }
-    if let Some(sbom_bytes) = entries.get(SBOM_FILENAME) {
-        if sbom_bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err("sbom exceeds size limit".to_string());
+    let actual_sbom_256 = hex_encode(&sha256(sbom_bytes));
+    if actual_sbom_256 != expected_sbom_256 {
+        return Err("sbom sha-256 digest mismatch".to_string());
+    }
+    let sbom: BundleSbom =
+        serde_json::from_slice(sbom_bytes).map_err(|e| format!("invalid sbom json: {e}"))?;
+    if sbom.version != 1 || sbom.bom_format != "CycloneDX" || sbom.spec_version != "1.5" {
+        return Err(format!(
+            "unsupported sbom format {:?} {} version {}",
+            sbom.bom_format, sbom.spec_version, sbom.version
+        ));
+    }
+    if sbom.component.identifier != manifest.identifier
+        || sbom.component.version != manifest.app_version
+        || sbom.component.executable != manifest.executable
+    {
+        return Err("sbom component metadata does not match signed manifest".to_string());
+    }
+    let Some((comp_size, comp_256, comp_512)) =
+        verified_digests.get(sbom.component.executable.as_str())
+    else {
+        return Err(format!(
+            "sbom component executable {:?} missing from payload",
+            sbom.component.executable
+        ));
+    };
+    if sbom.component.size != *comp_size
+        || &sbom.component.sha256 != comp_256
+        || &sbom.component.sha512 != comp_512
+    {
+        return Err(format!(
+            "sbom component hash mismatch for executable {:?}",
+            sbom.component.executable
+        ));
+    }
+    if sbom.files.len() != verified_digests.len() {
+        return Err(format!(
+            "sbom lists {} files but signed manifest lists {}",
+            sbom.files.len(),
+            verified_digests.len()
+        ));
+    }
+    let mut seen = BTreeMap::new();
+    for entry in &sbom.files {
+        if seen.insert(entry.path.as_str(), ()).is_some() {
+            return Err(format!("duplicate sbom entry {}", entry.path));
         }
-        let sbom: BundleSbom =
-            serde_json::from_slice(sbom_bytes).map_err(|e| format!("invalid sbom json: {e}"))?;
-        if sbom.version != 1 || sbom.bom_format != "CycloneDX" {
-            return Err(format!(
-                "unsupported sbom format {:?} version {}",
-                sbom.bom_format, sbom.version
-            ));
+        let Some((expected_size, expected_256, expected_512)) =
+            verified_digests.get(entry.path.as_str())
+        else {
+            return Err(format!("sbom references unknown file {}", entry.path));
+        };
+        if entry.size != *expected_size {
+            return Err(format!("sbom file {} size mismatch", entry.path));
         }
-        if sbom.component.identifier != manifest.identifier
-            || sbom.component.version != manifest.app_version
-            || sbom.component.executable != manifest.executable
-        {
-            return Err("sbom component metadata does not match signed manifest".to_string());
+        if &entry.sha256 != expected_256 {
+            return Err(format!("sbom file {} sha-256 hash mismatch", entry.path));
         }
-        if sbom.files.len() != verified_sha256.len() {
-            return Err(format!(
-                "sbom lists {} files but signed manifest lists {}",
-                sbom.files.len(),
-                verified_sha256.len()
-            ));
+        if &entry.sha512 != expected_512 {
+            return Err(format!("sbom file {} sha-512 hash mismatch", entry.path));
         }
-        let mut seen = BTreeMap::new();
-        for entry in &sbom.files {
-            if seen.insert(entry.path.as_str(), ()).is_some() {
-                return Err(format!("duplicate sbom entry {}", entry.path));
-            }
-            let Some((expected_size, expected_256)) = verified_sha256.get(entry.path.as_str())
-            else {
-                return Err(format!("sbom references unknown file {}", entry.path));
-            };
-            if entry.size != *expected_size {
-                return Err(format!("sbom file {} size mismatch", entry.path));
-            }
-            if &entry.sha256 != expected_256 {
-                return Err(format!("sbom file {} sha-256 hash mismatch", entry.path));
-            }
-        }
-        sbom_verified = true;
     }
 
     Ok(VerifiedManifest {
         manifest,
         public_key: *expected_public_key,
         signature,
-        sbom_verified,
+        sbom_verified: true,
     })
 }
 
@@ -1231,6 +1294,7 @@ pub(super) fn verify_manifest_signature(
 pub(super) struct DetachedSignatureEnvelope {
     pub(super) version: u32,
     pub(super) algorithm: String,
+    pub(super) key_id: String,
     pub(super) artifact: String,
     pub(super) identifier: String,
     pub(super) app_version: String,
@@ -1293,9 +1357,11 @@ fn check_detached_field(label: &str, value: &str, reject_path_sep: bool) -> Resu
     Ok(())
 }
 
-// builds a domain-separated canonical byte payload covering every metadata field and artifact digest
+// builds a domain-separated canonical byte payload covering algorithm, key_id, metadata, and digest
 #[allow(clippy::too_many_arguments)]
 fn detached_signing_payload(
+    algorithm: &str,
+    key_id: &str,
     artifact: &str,
     identifier: &str,
     app_version: &str,
@@ -1306,6 +1372,10 @@ fn detached_signing_payload(
     sha256_hex: Option<&str>,
     sha512_hex: &str,
 ) -> Result<Vec<u8>, String> {
+    if algorithm != "ed25519" {
+        return Err(format!("unsupported signature algorithm {algorithm:?}"));
+    }
+    check_detached_field("key_id", key_id, true)?;
     check_detached_field("artifact", artifact, true)?;
     check_detached_field("identifier", identifier, true)?;
     check_detached_field("app_version", app_version, false)?;
@@ -1313,7 +1383,8 @@ fn detached_signing_payload(
     check_detached_field("target_arch", target_arch, true)?;
     let epoch = source_date_epoch.map_or_else(|| "none".to_string(), |v| v.to_string());
     let mut payload = format!(
-        "{DETACHED_SIG_DOMAIN}\nartifact={artifact}\nidentifier={identifier}\n\
+        "{DETACHED_SIG_DOMAIN}\nalgorithm={algorithm}\nkey_id={key_id}\n\
+         artifact={artifact}\nidentifier={identifier}\n\
          app_version={app_version}\ntarget_os={target_os}\ntarget_arch={target_arch}\n\
          source_date_epoch={epoch}\nsize={size}\nsha512={sha512_hex}\n"
     );
@@ -1340,7 +1411,11 @@ pub(super) fn sign_artifact_bytes_with_meta(
     let sha256_hex = hex_encode(&sha256(artifact_bytes));
     let sha512_hex = hex_encode(&sha512(artifact_bytes));
     let size = artifact_bytes.len() as u64;
+    let public_key = ed25519_public_key(seed);
+    let key_id = ed25519_key_id(&public_key);
     let payload = detached_signing_payload(
+        "ed25519",
+        &key_id,
         artifact_name,
         identifier,
         app_version,
@@ -1351,11 +1426,11 @@ pub(super) fn sign_artifact_bytes_with_meta(
         Some(&sha256_hex),
         &sha512_hex,
     )?;
-    let public_key = ed25519_public_key(seed);
     let signature = ed25519_sign(seed, &payload);
     let envelope = DetachedSignatureEnvelope {
         version: DETACHED_SIG_VERSION,
         algorithm: "ed25519".to_string(),
+        key_id,
         artifact: artifact_name.to_string(),
         identifier: identifier.to_string(),
         app_version: app_version.to_string(),
@@ -1412,13 +1487,27 @@ pub(super) fn sign_artifact_detached(
     Ok((sig_path, envelope))
 }
 
+pub(super) fn extract_detached_envelope_public_key(
+    envelope: &DetachedSignatureEnvelope,
+) -> Result<[u8; 32], String> {
+    if envelope.version != DETACHED_SIG_VERSION {
+        return Err(format!(
+            "unsupported detached signature version {}",
+            envelope.version
+        ));
+    }
+    let pk = hex_decode::<32>(&envelope.public_key)?;
+    validate_ed25519_key_metadata("detached", &envelope.algorithm, &pk, &envelope.key_id)?;
+    Ok(pk)
+}
+
 pub(super) fn extract_detached_public_key(sig_bytes: &[u8]) -> Result<[u8; 32], String> {
     if sig_bytes.len() as u64 > MAX_SIGNATURE_BYTES {
         return Err("detached signature envelope exceeds size limit".to_string());
     }
     let envelope: DetachedSignatureEnvelope = serde_json::from_slice(sig_bytes)
         .map_err(|e| format!("invalid detached signature json: {e}"))?;
-    hex_decode::<32>(&envelope.public_key)
+    extract_detached_envelope_public_key(&envelope)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -1428,18 +1517,7 @@ pub(super) fn verify_detached_envelope(
     envelope: DetachedSignatureEnvelope,
     expected_public_key: &[u8; 32],
 ) -> Result<VerifiedDetachedSignature, String> {
-    if envelope.version != DETACHED_SIG_VERSION {
-        return Err(format!(
-            "unsupported detached signature version {}",
-            envelope.version
-        ));
-    }
-    if envelope.algorithm != "ed25519" {
-        return Err(format!(
-            "unsupported detached signature algorithm {:?}",
-            envelope.algorithm
-        ));
-    }
+    let embedded_pk = extract_detached_envelope_public_key(&envelope)?;
     if let Some(expected_name) = expected_artifact_name
         && envelope.artifact != expected_name
     {
@@ -1448,7 +1526,6 @@ pub(super) fn verify_detached_envelope(
             envelope.artifact, expected_name
         ));
     }
-    let embedded_pk = hex_decode::<32>(&envelope.public_key)?;
     if &embedded_pk != expected_public_key {
         return Err("detached signature public key does not match trusted key".to_string());
     }
@@ -1470,6 +1547,8 @@ pub(super) fn verify_detached_envelope(
         }
     }
     let payload = detached_signing_payload(
+        &envelope.algorithm,
+        &envelope.key_id,
         &envelope.artifact,
         &envelope.identifier,
         &envelope.app_version,
@@ -1598,6 +1677,16 @@ mod tests {
         let mut bad_arch = envelope.clone();
         bad_arch.target_arch = "riscv64".into();
         assert!(verify_detached_envelope(None, payload, bad_arch, pub_key).is_err());
+
+        let mut bad_alg = envelope.clone();
+        bad_alg.algorithm = "rsa-sha256".into();
+        assert!(verify_detached_envelope(None, payload, bad_alg, pub_key).is_err());
+
+        let mut bad_key_id = envelope.clone();
+        bad_key_id.key_id = "0".repeat(64);
+        assert!(verify_detached_envelope(None, payload, bad_key_id, pub_key).is_err());
+
+        assert_eq!(envelope.key_id, ed25519_key_id(pub_key));
 
         // unknown injected json field and oversized signature envelope fail
         let injected =

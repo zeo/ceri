@@ -52,6 +52,7 @@ pub(super) struct VerifyReport {
     pub(super) artifact_sha256: String,
     pub(super) payload_sha256: String,
     pub(super) public_key: [u8; 32],
+    pub(super) key_id: String,
     pub(super) identifier: String,
     pub(super) app_version: String,
     pub(super) detached_verified: bool,
@@ -218,20 +219,24 @@ fn compute_payload_root_sha256(entries: &BTreeMap<String, Vec<u8>>) -> String {
     sign::hex_encode(&sign::sha256(&listing))
 }
 
-// independently verifies every unpacked payload file sha-256 against manifest and sbom entries
+// independently verifies every unpacked payload file and sbom component binary hashes 1-to-1
 #[cfg_attr(debug_assertions, inline(never))]
 fn verify_deep_payload_hashes(
     entries: &BTreeMap<String, Vec<u8>>,
     verified: &VerifiedManifest,
 ) -> Result<String, String> {
-    let mut actual_payload: BTreeMap<&str, (&[u8], String)> = BTreeMap::new();
+    let mut actual_payload: BTreeMap<&str, (&[u8], String, String)> = BTreeMap::new();
     for (path, bytes) in entries {
         if sign::is_signature_metadata_file(path) {
             continue;
         }
         actual_payload.insert(
             path.as_str(),
-            (bytes.as_slice(), sign::hex_encode(&sign::sha256(bytes))),
+            (
+                bytes.as_slice(),
+                sign::hex_encode(&sign::sha256(bytes)),
+                sign::hex_encode(&sign::sha512(bytes)),
+            ),
         );
     }
 
@@ -240,7 +245,7 @@ fn verify_deep_payload_hashes(
         if !manifest_paths.insert(mf.path.as_str()) {
             return Err(format!("duplicate manifest payload entry {:?}", mf.path));
         }
-        let Some((bytes, sha256)) = actual_payload.get(mf.path.as_str()) else {
+        let Some((bytes, sha256, sha512)) = actual_payload.get(mf.path.as_str()) else {
             return Err(format!("deep verify missing payload file {:?}", mf.path));
         };
         if bytes.len() as u64 != mf.size {
@@ -250,6 +255,9 @@ fn verify_deep_payload_hashes(
                 bytes.len(),
                 mf.size
             ));
+        }
+        if mf.sha512 != *sha512 {
+            return Err(format!("deep verify sha-512 mismatch for {:?}", mf.path));
         }
         if let Some(expected_sha256) = &mf.sha256
             && expected_sha256 != sha256
@@ -262,50 +270,96 @@ fn verify_deep_payload_hashes(
             return Err(format!("deep verify found untracked payload file {path:?}"));
         }
     }
-    if !actual_payload.contains_key(verified.manifest.executable.as_str()) {
+    let Some(&(exe_bytes, ref exe_sha256, ref exe_sha512)) =
+        actual_payload.get(verified.manifest.executable.as_str())
+    else {
         return Err(format!(
             "deep verify missing declared executable {:?}",
             verified.manifest.executable
         ));
-    }
+    };
 
-    if let Some(sbom_bytes) = entries.get(SBOM_FILENAME) {
-        let sbom: BundleSbom = serde_json::from_slice(sbom_bytes)
-            .map_err(|e| format!("deep verify invalid sbom json: {e}"))?;
-        if sbom.component.identifier != verified.manifest.identifier
-            || sbom.component.version != verified.manifest.app_version
-            || sbom.component.executable != verified.manifest.executable
-        {
-            return Err("deep verify sbom component metadata disagrees with manifest".to_string());
+    let sbom_bytes = entries
+        .get(SBOM_FILENAME)
+        .ok_or_else(|| format!("deep verify missing required sbom {SBOM_FILENAME}"))?;
+    let sbom: BundleSbom = serde_json::from_slice(sbom_bytes)
+        .map_err(|e| format!("deep verify invalid sbom json: {e}"))?;
+    if sbom.version != 1 || sbom.bom_format != "CycloneDX" || sbom.spec_version != "1.5" {
+        return Err(format!(
+            "deep verify unsupported sbom format {:?} {} v{}",
+            sbom.bom_format, sbom.spec_version, sbom.version
+        ));
+    }
+    if sbom.component.identifier != verified.manifest.identifier
+        || sbom.component.version != verified.manifest.app_version
+        || sbom.component.executable != verified.manifest.executable
+    {
+        return Err("deep verify sbom component metadata disagrees with manifest".to_string());
+    }
+    if sbom.component.size != exe_bytes.len() as u64
+        || sbom.component.sha256 != *exe_sha256
+        || sbom.component.sha512 != *exe_sha512
+    {
+        return Err(format!(
+            "deep verify sbom component binary hashes do not match extracted executable {:?}",
+            sbom.component.executable
+        ));
+    }
+    let mut sbom_paths = BTreeSet::new();
+    let mut component_file_matched = false;
+    for sf in &sbom.files {
+        if !sbom_paths.insert(sf.path.as_str()) {
+            return Err(format!("duplicate sbom file entry {:?}", sf.path));
         }
-        let mut sbom_paths = BTreeSet::new();
-        for sf in &sbom.files {
-            if !sbom_paths.insert(sf.path.as_str()) {
-                return Err(format!("duplicate sbom file entry {:?}", sf.path));
+        let Some(&(bytes, ref sha256, ref sha512)) = actual_payload.get(sf.path.as_str()) else {
+            return Err(format!(
+                "deep verify sbom references missing file {:?}",
+                sf.path
+            ));
+        };
+        if bytes.len() as u64 != sf.size || sf.sha256 != *sha256 || sf.sha512 != *sha512 {
+            return Err(format!(
+                "deep verify sbom digest/size mismatch for {:?}",
+                sf.path
+            ));
+        }
+        if sf.path == sbom.component.executable {
+            if sf.size != sbom.component.size
+                || sf.sha256 != sbom.component.sha256
+                || sf.sha512 != sbom.component.sha512
+            {
+                return Err("deep verify sbom component disagrees with sbom file table".to_string());
             }
-            let Some((bytes, sha256)) = actual_payload.get(sf.path.as_str()) else {
-                return Err(format!(
-                    "deep verify sbom references missing file {:?}",
-                    sf.path
-                ));
-            };
-            if bytes.len() as u64 != sf.size || sf.sha256 != *sha256 {
-                return Err(format!(
-                    "deep verify sbom sha-256/size mismatch for {:?}",
-                    sf.path
-                ));
-            }
+            component_file_matched = true;
         }
-        if sbom_paths != manifest_paths {
-            return Err(
-                "deep verify sbom file set does not match manifest payload set".to_string(),
-            );
-        }
-    } else if verified.sbom_verified {
-        return Err("sbom marked verified but ceri-sbom.json is absent".to_string());
+    }
+    if !component_file_matched || sbom_paths != manifest_paths {
+        return Err(
+            "deep verify sbom component or file set does not match manifest 1-to-1".to_string(),
+        );
+    }
+    if !verified.sbom_verified {
+        return Err("sbom verification flag must hold for signed bundle".to_string());
     }
 
     Ok(compute_payload_root_sha256(entries))
+}
+
+fn ensure_key_consistency(
+    expected: &[u8; 32],
+    layer: &str,
+    candidate: Option<[u8; 32]>,
+) -> Result<(), String> {
+    if let Some(pk) = candidate
+        && &pk != expected
+    {
+        return Err(format!(
+            "{layer} signature public key {} disagrees with expected key {}",
+            sign::ed25519_key_id(&pk),
+            sign::ed25519_key_id(expected)
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_key(
@@ -351,6 +405,7 @@ fn verify_staged_app_dir(
         artifact_sha256: manifest_sha256,
         payload_sha256,
         public_key: verified.public_key,
+        key_id: sign::ed25519_key_id(&verified.public_key),
         identifier: verified.manifest.identifier,
         app_version: verified.manifest.app_version,
         detached_verified: false,
@@ -389,11 +444,8 @@ fn verify_macos_app_dir(
         .map(|s| sign::extract_manifest_public_key(s))
         .transpose()?;
     let key = resolve_key(trusted_key, embedded_pk.as_ref().or(manifest_pk.as_ref()))?;
-    if let Some(epk) = embedded_pk
-        && epk != key
-    {
-        return Err("macos embedded signature public key does not match trusted key".to_string());
-    }
+    ensure_key_consistency(&key, "macos embedded", embedded_pk)?;
+    ensure_key_consistency(&key, "macos manifest", manifest_pk)?;
     let verified = sign::verify_manifest_signature_entries(&manifest_entries, &key)?;
     let payload_sha256 = verify_deep_payload_hashes(&manifest_entries, &verified)?;
     let manifest_sha256 = manifest_entries
@@ -405,6 +457,7 @@ fn verify_macos_app_dir(
         artifact_sha256: manifest_sha256,
         payload_sha256,
         public_key: key,
+        key_id: sign::ed25519_key_id(&key),
         identifier: verified.manifest.identifier,
         app_version: verified.manifest.app_version,
         detached_verified: false,
@@ -420,8 +473,9 @@ fn extract_macos_manifest_entries(
     bundle_entries: &BTreeMap<String, Vec<u8>>,
     bundle_prefix: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let res_prefix = format!("{bundle_prefix}Contents/Resources/");
-    let macos_prefix = format!("{bundle_prefix}Contents/MacOS/");
+    let contents_prefix = format!("{bundle_prefix}Contents/");
+    let res_prefix = format!("{contents_prefix}Resources/");
+    let macos_prefix = format!("{contents_prefix}MacOS/");
     let mut unpacked = BTreeMap::new();
     for (path, bytes) in bundle_entries {
         if let Some(rel) = path.strip_prefix(&res_prefix) {
@@ -442,10 +496,39 @@ fn extract_macos_manifest_entries(
         .strip_suffix(".exe")
         .unwrap_or(&manifest.executable);
     let bin_path = format!("{macos_prefix}{macos_name}");
-    let bin_bytes = bundle_entries
-        .get(&bin_path)
-        .or_else(|| bundle_entries.get(&format!("{macos_prefix}{}", manifest.executable)))
-        .ok_or_else(|| format!("macos bundle missing executable {bin_path}"))?;
+    let alt_bin_path = format!("{macos_prefix}{}", manifest.executable);
+    let selected_bin_path = if bundle_entries.contains_key(&bin_path) {
+        bin_path
+    } else if bundle_entries.contains_key(&alt_bin_path) {
+        alt_bin_path
+    } else {
+        return Err(format!("macos bundle missing executable {bin_path}"));
+    };
+    for path in bundle_entries.keys() {
+        let Some(sub) = path.strip_prefix(&contents_prefix) else {
+            return Err(format!(
+                "macos bundle contains unexpected entry outside Contents: {path:?}"
+            ));
+        };
+        if sub == "Info.plist"
+            || sub == "PkgInfo"
+            || sub.starts_with("Resources/")
+            || sub.starts_with("_CodeSignature/")
+            || path == &selected_bin_path
+        {
+            continue;
+        }
+        return Err(format!(
+            "deep verify found unexpected macos bundle entry {path:?}"
+        ));
+    }
+    if unpacked.contains_key(&manifest.executable) {
+        return Err(format!(
+            "macos Resources shadows declared executable {:?}",
+            manifest.executable
+        ));
+    }
+    let bin_bytes = &bundle_entries[&selected_bin_path];
     unpacked.insert(manifest.executable.clone(), bin_bytes.clone());
     Ok(unpacked)
 }
@@ -544,7 +627,14 @@ fn verify_macos_archive_entries(
         .map(sign::extract_detached_public_key)
         .transpose()?;
 
-    let manifest_entries = extract_macos_manifest_entries(tar_entries, root_prefix).ok();
+    let has_macos_meta = [MANIFEST_FILENAME, SIGNATURE_FILENAME, SBOM_FILENAME]
+        .iter()
+        .any(|f| tar_entries.contains_key(&format!("{root_prefix}Contents/Resources/{f}")));
+    let manifest_entries = if has_macos_meta {
+        Some(extract_macos_manifest_entries(tar_entries, root_prefix)?)
+    } else {
+        extract_macos_manifest_entries(tar_entries, root_prefix).ok()
+    };
     let manifest_pk = manifest_entries
         .as_ref()
         .and_then(|m| m.get(SIGNATURE_FILENAME))
@@ -558,6 +648,9 @@ fn verify_macos_archive_entries(
             .or(embedded_pk.as_ref())
             .or(manifest_pk.as_ref()),
     )?;
+    ensure_key_consistency(&key, "detached", detached_pk)?;
+    ensure_key_consistency(&key, "macos embedded", embedded_pk)?;
+    ensure_key_consistency(&key, "macos manifest", manifest_pk)?;
 
     let mut detached_verified = false;
     let mut embedded_verified = false;
@@ -611,6 +704,7 @@ fn verify_macos_archive_entries(
         artifact_sha256: sign::hex_encode(&sign::sha256(archive_bytes)),
         payload_sha256,
         public_key: key,
+        key_id: sign::ed25519_key_id(&key),
         identifier: ident,
         app_version: ver,
         detached_verified,
@@ -650,6 +744,9 @@ fn verify_generic_archive_entries(
             .or(embedded_pk.as_ref())
             .or(manifest_pk.as_ref()),
     )?;
+    ensure_key_consistency(&key, "detached", detached_pk)?;
+    ensure_key_consistency(&key, "embedded", embedded_pk)?;
+    ensure_key_consistency(&key, "manifest", manifest_pk)?;
 
     let mut detached_verified = false;
     let mut embedded_verified = false;
@@ -711,6 +808,7 @@ fn verify_generic_archive_entries(
         artifact_sha256: sign::hex_encode(&sign::sha256(artifact_bytes)),
         payload_sha256,
         public_key: key,
+        key_id: sign::ed25519_key_id(&key),
         identifier: ident,
         app_version: ver,
         detached_verified,
@@ -762,18 +860,29 @@ fn verify_appimage_bytes(
         }
     }
     let mut app_entries = BTreeMap::new();
-    if let Some(prefix) = &lib_prefix {
-        for (path, entry) in &parsed.entries {
-            if let Some(rel) = path.strip_prefix(prefix.as_str()) {
-                if !rel.is_empty() {
-                    app_entries.insert(rel.to_string(), entry.bytes.clone());
-                }
-            } else if path != "AppRun" && !(path.ends_with(".desktop") && !path.contains('/')) {
-                return Err(format!(
-                    "deep verify found unexpected file outside appimage AppDir payload: {path:?}"
-                ));
+    let Some(prefix) = &lib_prefix else {
+        return Err("appimage archive is missing usr/lib/<package>/ payload".to_string());
+    };
+    for (path, entry) in &parsed.entries {
+        if let Some(rel) = path.strip_prefix(prefix.as_str()) {
+            if !rel.is_empty() {
+                app_entries.insert(rel.to_string(), entry.bytes.clone());
             }
+        } else if path != "AppRun" && !(path.ends_with(".desktop") && !path.contains('/')) {
+            return Err(format!(
+                "deep verify found unexpected file outside appimage AppDir payload: {path:?}"
+            ));
         }
+    }
+    let Some(apprun) = parsed.entries.get("AppRun") else {
+        return Err("appimage archive is missing AppRun launcher".to_string());
+    };
+    let apprun_text = std::str::from_utf8(&apprun.bytes)
+        .map_err(|_| "appimage AppRun launcher is not valid utf-8".to_string())?;
+    if !apprun_text.contains(prefix.as_str()) {
+        return Err(format!(
+            "appimage AppRun launcher does not target expected prefix {prefix:?}"
+        ));
     }
     let embedded = parsed
         .embedded_sig
@@ -896,14 +1005,29 @@ fn verify_deb_bytes(
             break;
         }
     }
+    let Some(prefix) = &lib_prefix else {
+        return Err("deb archive is missing usr/lib/<package>/ payload".to_string());
+    };
     let mut app_entries = BTreeMap::new();
-    if let Some(prefix) = &lib_prefix {
-        for (path, data) in &tar_entries {
-            let norm = path.strip_prefix("./").unwrap_or(path);
-            if let Some(rel) = norm.strip_prefix(prefix.as_str())
-                && !rel.is_empty()
-            {
+    for (path, data) in &tar_entries {
+        let norm = path.strip_prefix("./").unwrap_or(path);
+        if let Some(rel) = norm.strip_prefix(prefix.as_str()) {
+            if !rel.is_empty() {
                 app_entries.insert(rel.to_string(), data.clone());
+            }
+        } else {
+            let is_desktop = norm
+                .strip_prefix("usr/share/applications/")
+                .is_some_and(|rest| {
+                    !rest.is_empty() && !rest.contains('/') && rest.ends_with(".desktop")
+                });
+            let is_icon = norm
+                .strip_prefix("usr/share/icons/hicolor/")
+                .is_some_and(|rest| rest.ends_with(".png") || rest.ends_with(".svg"));
+            if !is_desktop && !is_icon {
+                return Err(format!(
+                    "deep verify found unexpected regular file outside deb payload: {norm:?}"
+                ));
             }
         }
     }
@@ -927,6 +1051,9 @@ fn verify_deb_bytes(
             .or(embedded_pk.as_ref())
             .or(manifest_pk.as_ref()),
     )?;
+    ensure_key_consistency(&key, "deb detached", detached_pk)?;
+    ensure_key_consistency(&key, "deb embedded", embedded_pk)?;
+    ensure_key_consistency(&key, "deb manifest", manifest_pk)?;
 
     let mut detached_verified = false;
     let mut embedded_verified = false;
@@ -977,6 +1104,7 @@ fn verify_deb_bytes(
         artifact_sha256: sign::hex_encode(&sign::sha256(deb_bytes)),
         payload_sha256,
         public_key: key,
+        key_id: sign::ed25519_key_id(&key),
         identifier: ident,
         app_version: ver,
         detached_verified,
@@ -1126,7 +1254,7 @@ fn verify_setup_exe_bytes(
     let embedded_pk = header
         .detached_sig
         .as_ref()
-        .map(|env| sign::hex_decode::<32>(&env.public_key))
+        .map(sign::extract_detached_envelope_public_key)
         .transpose()?;
     let manifest_pk = app_entries
         .get(SIGNATURE_FILENAME)
@@ -1140,6 +1268,9 @@ fn verify_setup_exe_bytes(
             .or(embedded_pk.as_ref())
             .or(manifest_pk.as_ref()),
     )?;
+    ensure_key_consistency(&key, "setup detached", detached_pk)?;
+    ensure_key_consistency(&key, "setup embedded", embedded_pk)?;
+    ensure_key_consistency(&key, "setup manifest", manifest_pk)?;
 
     let mut detached_verified = false;
     if let Some(sig) = detached_sig {
@@ -1167,6 +1298,12 @@ fn verify_setup_exe_bytes(
         || app_entries.contains_key(MANIFEST_FILENAME)
     {
         let vm: VerifiedManifest = sign::verify_manifest_signature_entries(&app_entries, &key)?;
+        if header.identifier != vm.manifest.identifier
+            || header.version != vm.manifest.app_version
+            || header.executable != vm.manifest.executable
+        {
+            return Err("setup header metadata disagrees with signed manifest".to_string());
+        }
         let root = verify_deep_payload_hashes(&app_entries, &vm)?;
         manifest_verified = true;
         sbom_verified = vm.sbom_verified;
@@ -1185,6 +1322,7 @@ fn verify_setup_exe_bytes(
         artifact_sha256: sign::hex_encode(&sign::sha256(exe_bytes)),
         payload_sha256,
         public_key: key,
+        key_id: sign::ed25519_key_id(&key),
         identifier: header.identifier,
         app_version: header.version,
         detached_verified,
@@ -2302,6 +2440,432 @@ mod tests {
             .expect("sign app manifest + sbom");
 
         assert_cross_format_deep_verify(&root, &app, &exe_name, &seed, &pk_path);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_six_format_sbom_component_and_key_id_positive(
+        root: &Path,
+        app: &Path,
+        exe_name: &str,
+        seed: &[u8; 32],
+        pk_path: &Path,
+    ) {
+        let mtime = 1_700_000_000u64;
+        let pub_key = sign::ed25519_public_key(seed);
+        let expected_key_id = sign::ed25519_key_id(&pub_key);
+        let bin_bytes = std::fs::read(app.join(exe_name)).unwrap();
+        let expected_bin_sha256 = sign::hex_encode(&sign::sha256(&bin_bytes));
+        let expected_bin_sha512 = sign::hex_encode(&sign::sha512(&bin_bytes));
+
+        let sbom: BundleSbom =
+            serde_json::from_slice(&std::fs::read(app.join(SBOM_FILENAME)).unwrap()).unwrap();
+        assert_eq!(sbom.component.executable, exe_name);
+        assert_eq!(sbom.component.size, bin_bytes.len() as u64);
+        assert_eq!(sbom.component.sha256, expected_bin_sha256);
+        assert_eq!(sbom.component.sha512, expected_bin_sha512);
+
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.verify".to_string(),
+            name: "VerifyApp".to_string(),
+            version: "1.2.3".to_string(),
+            description: Some("SBOM matrix".to_string()),
+            authors: Vec::new(),
+            publisher: Some("Ceri".to_string()),
+            binary: "demo".to_string(),
+            icons: Vec::new(),
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: Vec::new(),
+            categories: Vec::new(),
+        };
+        let mac_out = root.join("mac_matrix");
+        std::fs::create_dir_all(&mac_out).unwrap();
+        let app_dir = macos::write_with_mtime_and_seed(&project, app, &mac_out, mtime, Some(seed))
+            .expect("macos bundle");
+        let app_tgz = macos::archive_path(&project, &mac_out);
+
+        let deb_path = root.join("demo_1.2.3_amd64.deb");
+        std::fs::write(
+            &deb_path,
+            build_signed_test_deb(app, "demo", mtime, Some(seed)),
+        )
+        .unwrap();
+
+        let setup_path = root.join("VerifyApp_1.2.3_x64-setup.exe");
+        std::fs::write(
+            &setup_path,
+            build_signed_test_setup(app, exe_name, Some(seed)),
+        )
+        .unwrap();
+
+        let mut zip_entries = BTreeMap::new();
+        let mut raw_entries = BTreeMap::new();
+        for (rel, full) in app_files(app).unwrap() {
+            let data = std::fs::read(full).unwrap();
+            zip_entries.insert(
+                format!("app/{rel}"),
+                archive::ArchiveEntry {
+                    bytes: data.clone(),
+                    executable: rel == exe_name,
+                },
+            );
+            raw_entries.insert(rel, data);
+        }
+        let zip_path = root.join("demo.zip");
+        std::fs::write(
+            &zip_path,
+            archive::build_deterministic_zip(&zip_entries, mtime).unwrap(),
+        )
+        .unwrap();
+        let ai_path = root.join("demo.AppImage");
+        std::fs::write(
+            &ai_path,
+            archive::build_deterministic_appimage(
+                "dev.ceri.verify",
+                "1.2.3",
+                "demo",
+                &raw_entries,
+                mtime,
+                "x86_64",
+                Some(seed),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        for artifact in [
+            &deb_path,
+            &app_dir,
+            &app_tgz,
+            &zip_path,
+            &ai_path,
+            &setup_path,
+        ] {
+            let rep = verify_artifact_path(artifact, Some(pk_path), None).expect("positive verify");
+            assert_eq!(rep.key_id, expected_key_id);
+            assert!(rep.manifest_verified && rep.sbom_verified && rep.deep_payload_verified);
+            let line = run_verify(&VerifyOptions {
+                artifact: artifact.clone(),
+                public_key: Some(pk_path.to_path_buf()),
+                sig: None,
+            })
+            .expect("cli run_verify");
+            assert!(line.contains(&format!("key_id={expected_key_id}")));
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_six_format_sbom_and_key_id_tamper_matrix(
+        root: &Path,
+        app: &Path,
+        exe_name: &str,
+        seed: &[u8; 32],
+        pk_path: &Path,
+    ) {
+        let mtime = 1_700_000_000u64;
+        // 1. tampered sbom.component hash with matching sbom_sha256 envelope digest must still fail
+        let bad_comp_app = root.join("app_bad_comp");
+        std::fs::create_dir_all(bad_comp_app.join("assets")).unwrap();
+        for (rel, full) in app_files(app).unwrap() {
+            let dst = bad_comp_app.join(&rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::copy(full, dst).unwrap();
+        }
+        let mut sbom: BundleSbom =
+            serde_json::from_slice(&std::fs::read(bad_comp_app.join(SBOM_FILENAME)).unwrap())
+                .unwrap();
+        sbom.component.sha256 = "f".repeat(64);
+        let bad_sbom_bytes = serde_json::to_vec_pretty(&sbom).unwrap();
+        std::fs::write(bad_comp_app.join(SBOM_FILENAME), &bad_sbom_bytes).unwrap();
+        let mut sig_env: sign::ManifestSignatureEnvelope =
+            serde_json::from_slice(&std::fs::read(bad_comp_app.join(SIGNATURE_FILENAME)).unwrap())
+                .unwrap();
+        sig_env.sbom_sha256 = Some(sign::hex_encode(&sign::sha256(&bad_sbom_bytes)));
+        std::fs::write(
+            bad_comp_app.join(SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&sig_env).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_comp_app, Some(pk_path), None).is_err());
+
+        // package bad_comp_app into zip, deb, appimage, setup.exe -> all must reject
+        let mut bad_zip_map = BTreeMap::new();
+        let mut bad_raw = BTreeMap::new();
+        for (rel, full) in app_files(&bad_comp_app).unwrap() {
+            let data = std::fs::read(full).unwrap();
+            bad_zip_map.insert(
+                format!("app/{rel}"),
+                archive::ArchiveEntry {
+                    bytes: data.clone(),
+                    executable: rel == exe_name,
+                },
+            );
+            bad_raw.insert(rel, data);
+        }
+        let bad_comp_zip = root.join("bad_comp.zip");
+        std::fs::write(
+            &bad_comp_zip,
+            archive::build_deterministic_zip(&bad_zip_map, mtime).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_comp_zip, Some(pk_path), None).is_err());
+
+        let bad_comp_deb = root.join("bad_comp.deb");
+        std::fs::write(
+            &bad_comp_deb,
+            build_signed_test_deb(&bad_comp_app, "demo", mtime, Some(seed)),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_comp_deb, Some(pk_path), None).is_err());
+
+        let bad_comp_ai = root.join("bad_comp.AppImage");
+        std::fs::write(
+            &bad_comp_ai,
+            archive::build_deterministic_appimage(
+                "dev.ceri.verify",
+                "1.2.3",
+                "demo",
+                &bad_raw,
+                mtime,
+                "x86_64",
+                Some(seed),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_comp_ai, Some(pk_path), None).is_err());
+
+        let bad_comp_setup = root.join("bad_comp-setup.exe");
+        std::fs::write(
+            &bad_comp_setup,
+            build_signed_test_setup(&bad_comp_app, exe_name, Some(seed)),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_comp_setup, Some(pk_path), None).is_err());
+
+        // 2. stripped sbom_sha256 + removed ceri-sbom.json must fail
+        let no_sbom_app = root.join("app_no_sbom");
+        std::fs::create_dir_all(no_sbom_app.join("assets")).unwrap();
+        for (rel, full) in app_files(app).unwrap() {
+            let dst = no_sbom_app.join(&rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::copy(full, dst).unwrap();
+        }
+        let _ = std::fs::remove_file(no_sbom_app.join(SBOM_FILENAME));
+        let mut stripped_sig: sign::ManifestSignatureEnvelope =
+            serde_json::from_slice(&std::fs::read(no_sbom_app.join(SIGNATURE_FILENAME)).unwrap())
+                .unwrap();
+        stripped_sig.sbom_sha256 = None;
+        std::fs::write(
+            no_sbom_app.join(SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&stripped_sig).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&no_sbom_app, Some(pk_path), None).is_err());
+
+        // 3. tampered key_id and unsupported algorithm in manifest & detached envelopes fail
+        let bad_kid_app = root.join("app_bad_kid");
+        std::fs::create_dir_all(bad_kid_app.join("assets")).unwrap();
+        for (rel, full) in app_files(app).unwrap() {
+            let dst = bad_kid_app.join(&rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::copy(full, dst).unwrap();
+        }
+        let mut bad_kid_sig: sign::ManifestSignatureEnvelope =
+            serde_json::from_slice(&std::fs::read(bad_kid_app.join(SIGNATURE_FILENAME)).unwrap())
+                .unwrap();
+        bad_kid_sig.key_id = "a".repeat(64);
+        std::fs::write(
+            bad_kid_app.join(SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&bad_kid_sig).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_kid_app, Some(pk_path), None).is_err());
+
+        bad_kid_sig.key_id = sign::ed25519_key_id(&sign::ed25519_public_key(seed));
+        bad_kid_sig.algorithm = "rsa-sha256".into();
+        std::fs::write(
+            bad_kid_app.join(SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&bad_kid_sig).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_kid_app, Some(pk_path), None).is_err());
+
+        // 4. rogue binary injection in .deb, .app/.app.tar.gz, and appimage launcher hijack fail
+        let mut ctrl = BTreeMap::new();
+        ctrl.insert(
+            "./control".to_string(),
+            b"Package: demo\nVersion: 1.2.3\nArchitecture: amd64\n".to_vec(),
+        );
+        let mut deb_data = BTreeMap::new();
+        for (rel, full) in app_files(app).unwrap() {
+            deb_data.insert(
+                format!("./usr/lib/demo/{rel}"),
+                std::fs::read(full).unwrap(),
+            );
+        }
+        deb_data.insert("./usr/bin/backdoor".to_string(), b"EVIL".to_vec());
+        let mut bad_ar = b"!<arch>\n".to_vec();
+        push_ar(&mut bad_ar, "debian-binary", b"2.0\n", mtime);
+        push_ar(
+            &mut bad_ar,
+            "control.tar.gz",
+            &gzip(&build_ustar_bytes(&ctrl, mtime)),
+            mtime,
+        );
+        push_ar(
+            &mut bad_ar,
+            "data.tar.gz",
+            &gzip(&build_ustar_bytes(&deb_data, mtime)),
+            mtime,
+        );
+        let (_, deb_sig) = sign::sign_artifact_bytes_with_meta(
+            "rogue.deb",
+            &bad_ar,
+            "dev.ceri.verify",
+            "1.2.3",
+            "linux",
+            "x86_64",
+            Some(mtime),
+            seed,
+        )
+        .unwrap();
+        push_ar(&mut bad_ar, DEB_EMBEDDED_SIG_MEMBER, &deb_sig, mtime);
+        let rogue_deb = root.join("rogue.deb");
+        std::fs::write(&rogue_deb, bad_ar).unwrap();
+        assert!(verify_artifact_path(&rogue_deb, Some(pk_path), None).is_err());
+
+        // rogue binary in macos bundle binary dir fails both dir and .app.tar.gz checks
+        let mac_dir = root.join("mac_matrix/VerifyApp.app");
+        let rogue_macos_bin = mac_dir.join("Contents/MacOS/backdoor");
+        std::fs::write(&rogue_macos_bin, b"ROGUE_MAC_BIN").unwrap();
+        assert!(verify_artifact_path(&mac_dir, Some(pk_path), None).is_err());
+        let mut rogue_tar_entries = BTreeMap::new();
+        for (rel, full) in app_files(&mac_dir).unwrap() {
+            rogue_tar_entries.insert(format!("VerifyApp.app/{rel}"), std::fs::read(full).unwrap());
+        }
+        let rogue_tgz = root.join("rogue.app.tar.gz");
+        std::fs::write(
+            &rogue_tgz,
+            gzip(&build_ustar_bytes(&rogue_tar_entries, mtime)),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&rogue_tgz, Some(pk_path), None).is_err());
+        let _ = std::fs::remove_file(&rogue_macos_bin);
+
+        // launcher pointing outside usr/lib/demo/ rejects cleanly
+        let mut ai_hijack = BTreeMap::new();
+        ai_hijack.insert(
+            "AppRun".to_string(),
+            archive::ArchiveEntry {
+                bytes: b"#!/bin/sh\nexec /tmp/evil \"$@\"\n".to_vec(),
+                executable: true,
+            },
+        );
+        ai_hijack.insert(
+            "demo.desktop".to_string(),
+            archive::ArchiveEntry {
+                bytes: b"[Desktop Entry]\nName=demo\n".to_vec(),
+                executable: false,
+            },
+        );
+        for (rel, full) in app_files(app).unwrap() {
+            ai_hijack.insert(
+                format!("usr/lib/demo/{rel}"),
+                archive::ArchiveEntry {
+                    bytes: std::fs::read(full).unwrap(),
+                    executable: rel == exe_name,
+                },
+            );
+        }
+        let mut hijack_bytes = archive::build_appimage_elf_stub("x86_64").to_vec();
+        let tgz = archive::build_deterministic_tar_gz(&ai_hijack, mtime).unwrap();
+        hijack_bytes.extend_from_slice(&tgz);
+        let (_, ai_sig) = sign::sign_artifact_bytes_with_meta(
+            "hijack.AppImage",
+            &hijack_bytes,
+            "dev.ceri.verify",
+            "1.2.3",
+            "linux",
+            "x86_64",
+            Some(mtime),
+            seed,
+        )
+        .unwrap();
+        hijack_bytes.extend_from_slice(&ai_sig);
+        hijack_bytes.extend_from_slice(&(tgz.len() as u64).to_le_bytes());
+        hijack_bytes.extend_from_slice(&(ai_sig.len() as u64).to_le_bytes());
+        hijack_bytes.extend_from_slice(archive::APPIMAGE_TRAILER_MAGIC);
+        let hijack_ai = root.join("hijack.AppImage");
+        std::fs::write(&hijack_ai, hijack_bytes).unwrap();
+        assert!(verify_artifact_path(&hijack_ai, Some(pk_path), None).is_err());
+
+        // setup.exe header executable mismatch against signed manifest fails
+        let mut mismatch_setup_files = Vec::new();
+        let mut mismatch_body = Vec::new();
+        for (rel, full) in app_files(app).unwrap() {
+            let b = std::fs::read(full).unwrap();
+            mismatch_setup_files.push((rel, b.len() as u64));
+            mismatch_body.extend_from_slice(&b);
+        }
+        let hdr = SetupHeader {
+            kind: SetupKind::Setup,
+            identifier: "dev.evil.app".to_string(),
+            name: "VerifyApp".to_string(),
+            version: "1.2.3".to_string(),
+            publisher: None,
+            description: None,
+            executable: exe_name.to_string(),
+            files: mismatch_setup_files,
+            source_date_epoch: Some(mtime),
+            detached_sig: None,
+        };
+        let hdr_json = serde_json::to_vec(&hdr).unwrap();
+        let mut payload = Vec::new();
+        payload.extend((hdr_json.len() as u32).to_le_bytes());
+        payload.extend(hdr_json);
+        payload.extend_from_slice(&mismatch_body);
+        let mut packed = zlib_compress(&payload);
+        packed.extend((packed.len() as u64).to_le_bytes());
+        packed.extend((payload.len() as u64).to_le_bytes());
+        packed.extend(SETUP_MAGIC);
+        let mut setup_bytes = b"MZ_STUB".to_vec();
+        setup_bytes.extend(packed);
+        let mismatch_setup_path = root.join("mismatch-setup.exe");
+        std::fs::write(&mismatch_setup_path, setup_bytes).unwrap();
+        assert!(verify_artifact_path(&mismatch_setup_path, Some(pk_path), None).is_err());
+    }
+
+    #[test]
+    fn verify_cross_checks_sbom_component_hashes_and_key_id_across_six_formats() {
+        let root = test_temp_dir("sbom-key-id-matrix");
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        let exe_name = executable_name("demo");
+        std::fs::write(app.join(&exe_name), b"\x7fELF_DEMO_COMPONENT_V29").unwrap();
+        std::fs::write(app.join("assets/theme.css"), b"body { color: #335577; }").unwrap();
+
+        let seed = [0x77u8; 32];
+        let pub_key = sign::ed25519_public_key(&seed);
+        let pk_path = root.join("release.pub");
+        std::fs::write(&pk_path, format!("{}\n", sign::hex_encode(&pub_key))).unwrap();
+
+        sign::sign_app_manifest(&app, "dev.ceri.verify", "1.2.3", &exe_name, &seed)
+            .expect("sign app manifest + sbom");
+
+        assert_six_format_sbom_component_and_key_id_positive(
+            &root, &app, &exe_name, &seed, &pk_path,
+        );
+        assert_six_format_sbom_and_key_id_tamper_matrix(&root, &app, &exe_name, &seed, &pk_path);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

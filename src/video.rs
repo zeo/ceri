@@ -5402,13 +5402,17 @@ mod mp4 {
         let wide = list.first()? == &1;
         let count = unsigned(list, 4)? as usize;
         let entry = if wide { 20 } else { 12 };
+        let needed = count.checked_mul(entry).and_then(|n| n.checked_add(8))?;
+        if needed > list.len() {
+            return None;
+        }
         let mut delay = 0.0;
         for index in 0..count {
             let at = 8 + index * entry;
             let duration = number(list, at, wide)?;
             let media_time = number(list, at + if wide { 8 } else { 4 }, wide)?;
             if media_time == -1 {
-                delay += duration as f64 / movie_scale;
+                delay += (duration.max(0) as f64) / movie_scale;
             } else {
                 return Some(delay - media_time as f64 / media_scale);
             }

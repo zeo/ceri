@@ -3,7 +3,7 @@
 use super::{EngineHost, EngineWorkerCommand, InputEvent, KeyModifiers, PointerButton};
 use crate::AccessibilityNode;
 use crate::dom::{Document, NodeId};
-use crate::hashing::HashMap;
+use crate::hashing::{HashMap, HashSet};
 use crate::layout::{ControlPaint, LayoutBox, Rect, Size, visual_offset_for, visual_rect_for};
 use crate::navigation::NavigationError;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -568,52 +568,72 @@ impl AccessibilitySnapshot {
 
     pub fn children_of(&self, index: usize) -> Vec<usize> {
         let mut out = Vec::new();
+        let mut seen = HashSet::default();
         let mut current = self.nodes.get(index).and_then(|node| node.first_child);
         while let Some(child_index) = current {
+            if child_index == index || !seen.insert(child_index) {
+                break;
+            }
+            let Some(child) = self.nodes.get(child_index) else {
+                break;
+            };
             out.push(child_index);
-            current = self
-                .nodes
-                .get(child_index)
-                .and_then(|node| node.next_sibling);
+            current = child.next_sibling;
         }
         out
     }
 
     pub fn child_count(&self, index: usize) -> usize {
         let mut count = 0;
+        let mut seen = HashSet::default();
         let mut current = self.nodes.get(index).and_then(|node| node.first_child);
         while let Some(child_index) = current {
+            if child_index == index || !seen.insert(child_index) {
+                break;
+            }
+            let Some(child) = self.nodes.get(child_index) else {
+                break;
+            };
             count += 1;
-            current = self
-                .nodes
-                .get(child_index)
-                .and_then(|node| node.next_sibling);
+            current = child.next_sibling;
         }
         count
     }
 
     pub fn child_at(&self, index: usize, position: usize) -> Option<usize> {
+        let mut seen = HashSet::default();
         let mut current = self.nodes.get(index)?.first_child;
-        let mut seen = 0;
+        let mut step = 0;
         while let Some(child_index) = current {
-            if seen == position {
+            if child_index == index || !seen.insert(child_index) {
+                return None;
+            }
+            let child = self.nodes.get(child_index)?;
+            if step == position {
                 return Some(child_index);
             }
-            seen += 1;
-            current = self.nodes.get(child_index)?.next_sibling;
+            step += 1;
+            current = child.next_sibling;
         }
         None
     }
 
     pub fn index_in_parent(&self, index: usize) -> Option<usize> {
         let parent = self.nodes.get(index)?.parent?;
+        if parent == index {
+            return None;
+        }
+        let mut seen = HashSet::default();
         let mut current = self.nodes.get(parent)?.first_child;
-        let mut seen = 0;
+        let mut step = 0;
         while let Some(child_index) = current {
-            if child_index == index {
-                return Some(seen);
+            if child_index == parent || !seen.insert(child_index) {
+                return None;
             }
-            seen += 1;
+            if child_index == index {
+                return Some(step);
+            }
+            step += 1;
             current = self.nodes.get(child_index)?.next_sibling;
         }
         None
@@ -621,37 +641,74 @@ impl AccessibilitySnapshot {
 
     pub fn center_of(&self, index: usize) -> Option<(f32, f32)> {
         let [x, y, width, height] = self.nodes.get(index)?.bounds?;
-        if width <= 0.0 || height <= 0.0 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
             return None;
         }
         Some((x + width * 0.5, y + height * 0.5))
     }
 
     // deepest visible descendant containing the viewport css point, later siblings on top
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn hit_test(&self, css_x: f32, css_y: f32) -> usize {
-        fn walk(snapshot: &AccessibilitySnapshot, index: usize, x: f32, y: f32) -> Option<usize> {
-            let mut child = snapshot.nodes[index].last_child;
-            while let Some(child_index) = child {
-                if let Some(hit) = walk(snapshot, child_index, x, y) {
-                    return Some(hit);
-                }
-                child = snapshot.nodes[child_index].prev_sibling;
-            }
-            let node = &snapshot.nodes[index];
-            let [left, top, width, height] = node.bounds?;
-            (width > 0.0
-                && height > 0.0
-                && x >= left
-                && x < left + width
-                && y >= top
-                && y < top + height)
-                .then_some(index)
-        }
-
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() || !css_x.is_finite() || !css_y.is_finite() {
             return 0;
         }
-        walk(self, 0, css_x, css_y).unwrap_or(0)
+        let mut visited = HashSet::default();
+        let mut sib_seen = HashSet::default();
+        let mut children = Vec::new();
+        let mut stack = vec![(0usize, false)];
+        while let Some((index, children_checked)) = stack.pop() {
+            let Some(node) = self.nodes.get(index) else {
+                continue;
+            };
+            if children_checked {
+                if let Some([left, top, width, height]) = node.bounds
+                    && left.is_finite()
+                    && top.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && width > 0.0
+                    && height > 0.0
+                    && css_x >= left
+                    && css_x < left + width
+                    && css_y >= top
+                    && css_y < top + height
+                {
+                    return index;
+                }
+                continue;
+            }
+            if !visited.insert(index) {
+                continue;
+            }
+            stack.push((index, true));
+            children.clear();
+            sib_seen.clear();
+            let mut child = node.last_child;
+            while let Some(child_index) = child {
+                if child_index == index
+                    || visited.contains(&child_index)
+                    || !sib_seen.insert(child_index)
+                {
+                    break;
+                }
+                let Some(child_node) = self.nodes.get(child_index) else {
+                    break;
+                };
+                children.push(child_index);
+                child = child_node.prev_sibling;
+            }
+            for &child_index in children.iter().rev() {
+                stack.push((child_index, false));
+            }
+        }
+        0
     }
 
     pub fn supports_invoke(&self, index: usize) -> bool {
@@ -697,29 +754,34 @@ impl AccessibilitySnapshot {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn live_text(&self, index: usize) -> String {
         let Some(root) = self.nodes.get(index) else {
             return String::new();
         };
-        if root.live == LivePoliteness::Off {
+        let region_live = root.live;
+        if region_live == LivePoliteness::Off {
             return String::new();
         }
         let mut parts = Vec::new();
-        fn collect(
-            snapshot: &AccessibilitySnapshot,
-            current: usize,
-            is_root: bool,
-            region_live: LivePoliteness,
-            parts: &mut Vec<String>,
-        ) {
-            let node = &snapshot.nodes[current];
+        let mut visited = HashSet::default();
+        let mut sib_seen = HashSet::default();
+        let mut children = Vec::new();
+        let mut stack = vec![(index, true)];
+        while let Some((current, is_root)) = stack.pop() {
+            let Some(node) = self.nodes.get(current) else {
+                continue;
+            };
+            if !visited.insert(current) {
+                continue;
+            }
             if !is_root {
                 // nested off subtrees stay muted and distinct live roots announce independently
-                if node.live == LivePoliteness::Off || snapshot.is_live_region_root(current) {
-                    return;
+                if node.live == LivePoliteness::Off || self.is_live_region_root(current) {
+                    continue;
                 }
                 if node.live != region_live {
-                    return;
+                    continue;
                 }
             }
             let own = node.name.trim();
@@ -731,13 +793,26 @@ impl AccessibilitySnapshot {
             {
                 parts.push(val.to_string());
             }
+            children.clear();
+            sib_seen.clear();
             let mut child = node.first_child;
             while let Some(child_idx) = child {
-                collect(snapshot, child_idx, false, region_live, parts);
-                child = snapshot.nodes[child_idx].next_sibling;
+                if child_idx == current
+                    || visited.contains(&child_idx)
+                    || !sib_seen.insert(child_idx)
+                {
+                    break;
+                }
+                let Some(child_node) = self.nodes.get(child_idx) else {
+                    break;
+                };
+                children.push(child_idx);
+                child = child_node.next_sibling;
+            }
+            for &child_idx in children.iter().rev() {
+                stack.push((child_idx, false));
             }
         }
-        collect(self, index, true, root.live, &mut parts);
         parts
             .join(" ")
             .split_whitespace()
@@ -746,6 +821,7 @@ impl AccessibilitySnapshot {
     }
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
 pub fn diff_accessibility_snapshots(
     prev: Option<&AccessibilitySnapshot>,
     next: &AccessibilitySnapshot,
@@ -785,7 +861,7 @@ pub fn diff_accessibility_snapshots(
 
     let mut prev_by_id: HashMap<u64, usize> = HashMap::default();
     for (idx, node) in prev.nodes.iter().enumerate() {
-        prev_by_id.insert(node.node.raw(), idx);
+        prev_by_id.entry(node.node.raw()).or_insert(idx);
     }
 
     let mut structure_changed = prev.nodes.len() != next.nodes.len();
@@ -794,13 +870,19 @@ pub fn diff_accessibility_snapshots(
 
     for (idx, curr) in next.nodes.iter().enumerate() {
         let raw_id = curr.node.raw();
-        let prev_idx = prev_by_id.get(&raw_id).copied();
+        let prev_idx = prev_by_id
+            .get(&raw_id)
+            .copied()
+            .filter(|&old_idx| old_idx < prev.nodes.len());
         match prev_idx {
             None => {
                 structure_changed = true;
             }
             Some(old_idx) => {
-                let old = &prev.nodes[old_idx];
+                let Some(old) = prev.nodes.get(old_idx) else {
+                    structure_changed = true;
+                    continue;
+                };
                 let old_parent = old
                     .parent
                     .and_then(|p| prev.nodes.get(p))
@@ -832,10 +914,9 @@ pub fn diff_accessibility_snapshots(
             }
             let should_announce = match prev_idx {
                 None => true,
-                Some(old_idx) => {
-                    let old_node = &prev.nodes[old_idx];
+                Some(old_idx) => prev.nodes.get(old_idx).is_none_or(|old_node| {
                     old_node.live == LivePoliteness::Off || prev.live_text(old_idx) != next_text
-                }
+                }),
             };
             if should_announce {
                 let item = LiveAnnouncement {
@@ -1298,5 +1379,139 @@ mod tests {
         // subsequent unchanged diff does not repeat live announcements
         let repeat_diff = diff_accessibility_snapshots(Some(&snap2), &snap2);
         assert!(repeat_diff.live_announcements.is_empty());
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn mutate_fuzz_snapshot(base: &AccessibilitySnapshot, seed: u64) -> AccessibilitySnapshot {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut snap = base.clone();
+        if seed.is_multiple_of(50) {
+            snap.nodes.clear();
+            snap.focused = Some(0);
+            return snap;
+        }
+        if (seed % 75) == 1 {
+            // deep chain > 2500 nodes must stay iterative without stack overflow
+            let proto = snap.nodes[0].clone();
+            snap.nodes.clear();
+            for i in 0..2600usize {
+                let mut n = proto.clone();
+                n.node = base.nodes[i % base.nodes.len()].node;
+                n.parent = i.checked_sub(1);
+                n.first_child = (i + 1 < 2600).then_some(i + 1);
+                n.last_child = n.first_child;
+                n.prev_sibling = None;
+                n.next_sibling = None;
+                n.live = if i % 40 == 0 {
+                    LivePoliteness::Polite
+                } else {
+                    LivePoliteness::Off
+                };
+                n.bounds = Some([1.0, 1.0, 100.0, 100.0]);
+                snap.nodes.push(n);
+            }
+        }
+        let n = snap.nodes.len();
+        if (seed % 31) == 2 && n >= 2 {
+            // duplicate raw node ids across arbitrary indices
+            let dup = snap.nodes[0].node;
+            let slot = (next_u64() as usize) % n;
+            snap.nodes[slot].node = dup;
+        }
+        let mut ops = 1 + ((next_u64() as usize) % 6);
+        while ops > 0 {
+            ops -= 1;
+            let idx = (next_u64() as usize) % n;
+            let mode = next_u64() % 11;
+            let target = match mode {
+                0 => Some(n + ((next_u64() as usize) % 7)),
+                1 => Some(usize::MAX),
+                2 => Some(idx),
+                3 => Some((next_u64() as usize) % n),
+                4 => None,
+                _ => Some((idx + 1) % n),
+            };
+            match next_u64() % 7 {
+                0 => snap.nodes[idx].parent = target,
+                1 => snap.nodes[idx].first_child = target,
+                2 => snap.nodes[idx].last_child = target,
+                3 => snap.nodes[idx].prev_sibling = target,
+                4 => snap.nodes[idx].next_sibling = target,
+                5 => snap.focused = target,
+                _ => {
+                    snap.nodes[idx].bounds = match next_u64() % 4 {
+                        0 => None,
+                        1 => Some([f32::NAN, 10.0, 20.0, 20.0]),
+                        2 => Some([0.0, 0.0, f32::INFINITY, -5.0]),
+                        _ => Some([10.0, 10.0, 40.0, 30.0]),
+                    };
+                }
+            }
+            if (next_u64() & 1) == 1 {
+                snap.nodes[idx].live = match next_u64() % 3 {
+                    0 => LivePoliteness::Off,
+                    1 => LivePoliteness::Polite,
+                    _ => LivePoliteness::Assertive,
+                };
+                snap.nodes[idx].live_atomic = (next_u64() & 2) != 0;
+                snap.nodes[idx].name = format!("n{}", next_u64() % 97);
+                snap.nodes[idx].value = Some(format!("v{}", next_u64() % 53));
+                snap.nodes[idx].toggle = match next_u64() % 4 {
+                    0 => None,
+                    1 => Some(Toggle::Off),
+                    2 => Some(Toggle::On),
+                    _ => Some(Toggle::Indeterminate),
+                };
+            }
+        }
+        snap
+    }
+
+    #[test]
+    fn fuzz_500_a11y_tree_mutations_and_diffs_never_panic() {
+        let host = host_for(
+            r#"<!doctype html><title>Fuzz</title><body style="margin:0">
+                <main id="m">
+                    <div id="live" role="status" aria-live="polite">Ready<span>Now</span></div>
+                    <button id="b1">One</button>
+                    <button id="b2">Two</button>
+                    <input id="t1" type="text" value="abc">
+                    <input id="c1" type="checkbox" checked>
+                    <a id="l1" href="/x">Link</a>
+                </main>
+            </body>"#,
+        );
+        let base = host.accessibility_snapshot().expect("base fuzz snapshot");
+        assert!(base.nodes.len() >= 6);
+        let mut prev = base.clone();
+        for case in 0..500u64 {
+            let next = mutate_fuzz_snapshot(&base, case);
+            let _ = diff_accessibility_snapshots(None, &next);
+            let _ = diff_accessibility_snapshots(Some(&prev), &next);
+            let _ = next.hit_test(15.0, 15.0);
+            let _ = next.hit_test(f32::NAN, 10.0);
+            let probe_limit = next.nodes.len().min(12) + 2;
+            for idx in 0..probe_limit {
+                let _ = next.children_of(idx);
+                let _ = next.child_count(idx);
+                let _ = next.child_at(idx, 1);
+                let _ = next.index_in_parent(idx);
+                let _ = next.is_live_region_root(idx);
+                let _ = next.live_text(idx);
+                let _ = next.center_of(idx);
+            }
+            if !next.nodes.is_empty() {
+                let last = next.nodes.len() - 1;
+                let _ = next.live_text(last);
+                let _ = next.children_of(last);
+            }
+            prev = next;
+        }
     }
 }

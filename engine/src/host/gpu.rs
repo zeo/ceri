@@ -2108,6 +2108,31 @@ impl GpuColorTargetState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuTextureResolveTarget {
+    pub texture: GpuTexture,
+    pub mip_level: u32,
+    pub slice: u32,
+}
+
+impl GpuTextureResolveTarget {
+    pub const fn from_texture(texture: GpuTexture) -> Self {
+        Self {
+            texture,
+            mip_level: 0,
+            slice: 0,
+        }
+    }
+
+    pub const fn slice(texture: GpuTexture, mip_level: u32, slice: u32) -> Self {
+        Self {
+            texture,
+            mip_level,
+            slice,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuRenderPassColorAttachment {
     pub texture: GpuTexture,
@@ -2116,9 +2141,36 @@ pub struct GpuRenderPassColorAttachment {
     pub store_op: GpuStoreOp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuRenderPassColorAttachmentEx {
+    pub texture: GpuTexture,
+    pub resolve_target: Option<GpuTextureResolveTarget>,
+    pub load_op: GpuLoadOp,
+    pub store_op: GpuStoreOp,
+}
+
+impl From<GpuRenderPassColorAttachment> for GpuRenderPassColorAttachmentEx {
+    fn from(att: GpuRenderPassColorAttachment) -> Self {
+        Self {
+            texture: att.texture,
+            resolve_target: att
+                .resolve_target
+                .map(GpuTextureResolveTarget::from_texture),
+            load_op: att.load_op,
+            store_op: att.store_op,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuRenderPassDescriptor {
     pub color_attachments: Vec<GpuRenderPassColorAttachment>,
+    pub depth_stencil_attachment: Option<GpuRenderPassDepthStencilExAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuRenderPassExDescriptor {
+    pub color_attachments: Vec<GpuRenderPassColorAttachmentEx>,
     pub depth_stencil_attachment: Option<GpuRenderPassDepthStencilExAttachment>,
 }
 
@@ -2183,6 +2235,19 @@ pub struct GpuPipelineCacheStats {
     pub invalidations: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuResourceCounts {
+    pub buffers: usize,
+    pub textures: usize,
+    pub samplers: usize,
+    pub query_sets: usize,
+    pub pipeline_stats_queries: usize,
+    pub bind_groups: usize,
+    pub shaders: usize,
+    pub compute_pipelines: usize,
+    pub render_pipelines: usize,
+}
+
 #[derive(Clone, Debug)]
 enum GpuCommand {
     ComputeDispatch {
@@ -2203,7 +2268,7 @@ enum GpuCommand {
         query_index: u32,
     },
     RenderPass {
-        color_attachments: Vec<GpuRenderPassColorAttachment>,
+        color_attachments: Vec<GpuRenderPassColorAttachmentEx>,
         depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
         ops: Vec<RenderDrawOp>,
         occlusion_resets: Vec<(GpuQuerySet, u32)>,
@@ -2642,6 +2707,16 @@ impl GpuCommandEncoder {
     }
 
     pub fn begin_render_pass_ex(&mut self, desc: GpuRenderPassDescriptor) -> GpuRenderPass<'_> {
+        self.begin_render_pass_resolve(GpuRenderPassExDescriptor {
+            color_attachments: desc.color_attachments.into_iter().map(Into::into).collect(),
+            depth_stencil_attachment: desc.depth_stencil_attachment,
+        })
+    }
+
+    pub fn begin_render_pass_resolve(
+        &mut self,
+        desc: GpuRenderPassExDescriptor,
+    ) -> GpuRenderPass<'_> {
         GpuRenderPass {
             encoder: self,
             color_attachments: desc.color_attachments,
@@ -2855,7 +2930,7 @@ impl GpuComputePass<'_> {
 
 pub struct GpuRenderPass<'a> {
     encoder: &'a mut GpuCommandEncoder,
-    color_attachments: Vec<GpuRenderPassColorAttachment>,
+    color_attachments: Vec<GpuRenderPassColorAttachmentEx>,
     depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
     pipeline: Option<GpuRenderPipeline>,
     bind_groups: Vec<BoundBindGroup>,
@@ -8355,6 +8430,7 @@ trait GpuBackend: Send {
         artifact: &ShaderArtifact,
         entry_point: &str,
     ) -> Result<(), String>;
+    fn destroy_compute_pipeline(&mut self, id: u64);
 
     fn create_render_pipeline(
         &mut self,
@@ -8362,6 +8438,9 @@ trait GpuBackend: Send {
         artifact: &ShaderArtifact,
         desc: &GpuRenderPipelineExDescriptor,
     ) -> Result<(), String>;
+    fn destroy_render_pipeline(&mut self, id: u64);
+
+    fn backend_resource_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize);
 
     fn submit(
         &mut self,
@@ -8847,14 +8926,21 @@ mod software {
         }
     }
 
-    fn resolve_msaa_texture(src: &SwTexture, dst: &mut SwTexture) {
+    fn resolve_msaa_texture_slice(
+        src: &SwTexture,
+        dst: &mut SwTexture,
+        mip_level: u32,
+        slice: u32,
+    ) {
         let sc = src.sample_count as usize;
         let pixels = (src.width as usize) * (src.height as usize);
         let format = src.format;
         let dst_format = dst.format;
         let bpp = format.bytes_per_pixel() as usize;
         let src_data = src.level0();
-        let dst_data = dst.level0_mut();
+        let Some(dst_data) = dst.slice_bytes_mut(mip_level, slice) else {
+            return;
+        };
         if matches!(
             format,
             GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm
@@ -9357,6 +9443,10 @@ mod software {
             }
         }
 
+        fn destroy_compute_pipeline(&mut self, id: u64) {
+            self.compute_pipelines.remove(&id);
+        }
+
         fn create_render_pipeline(
             &mut self,
             id: u64,
@@ -9484,6 +9574,22 @@ mod software {
                 },
             );
             Ok(())
+        }
+
+        fn destroy_render_pipeline(&mut self, id: u64) {
+            self.render_pipelines.remove(&id);
+        }
+
+        fn backend_resource_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+            (
+                self.buffers.len(),
+                self.textures.len(),
+                self.samplers.len(),
+                self.query_sets.len(),
+                self.pipeline_stats_queries.len(),
+                self.compute_pipelines.len(),
+                self.render_pipelines.len(),
+            )
         }
 
         fn submit(
@@ -10558,7 +10664,9 @@ mod software {
             let origin = *self
                 .clock_origin
                 .get_or_insert_with(std::time::Instant::now);
-            let now_ns = (origin.elapsed().as_nanos() as u64).max(self.last_timestamp_ns);
+            let now_ns = (origin.elapsed().as_nanos() as u64)
+                .max(1)
+                .max(self.last_timestamp_ns);
             self.last_timestamp_ns = now_ns;
             let qs = self
                 .query_sets
@@ -10804,7 +10912,7 @@ mod software {
         #[cfg_attr(debug_assertions, inline(never))]
         fn submit_render_pass(
             &mut self,
-            color_attachments: &[GpuRenderPassColorAttachment],
+            color_attachments: &[GpuRenderPassColorAttachmentEx],
             depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
             ops: &[RenderDrawOp],
             occlusion_resets: &[(GpuQuerySet, u32)],
@@ -10839,20 +10947,21 @@ mod software {
             }
             let mut color_ids: Vec<u64> = Vec::with_capacity(color_attachments.len());
             let mut targets: Vec<SwTexture> = Vec::with_capacity(color_attachments.len());
-            let mut resolve_slots: Vec<Option<(u64, SwTexture)>> =
+            let mut resolve_textures: HashMap<u64, SwTexture> = HashMap::new();
+            let mut resolve_refs: Vec<Option<(u64, u32, u32)>> =
                 Vec::with_capacity(color_attachments.len());
             let mut depth_slot: Option<(u64, SwTexture)> = None;
 
             let restore_all = |textures: &mut HashMap<u64, SwTexture>,
                                color_ids: Vec<u64>,
                                targets: Vec<SwTexture>,
-                               resolve_slots: Vec<Option<(u64, SwTexture)>>,
+                               resolve_textures: HashMap<u64, SwTexture>,
                                depth_slot: Option<(u64, SwTexture)>| {
                 for (id, tex) in color_ids.into_iter().zip(targets) {
                     textures.insert(id, tex);
                 }
-                for slot in resolve_slots.into_iter().flatten() {
-                    textures.insert(slot.0, slot.1);
+                for (id, rtex) in resolve_textures {
+                    textures.insert(id, rtex);
                 }
                 if let Some((d_id, dtex)) = depth_slot {
                     textures.insert(d_id, dtex);
@@ -10860,15 +10969,17 @@ mod software {
             };
 
             let mut pass_dims: Option<(u32, u32, u32)> = None;
-            let mut used_ids: Vec<u64> = Vec::with_capacity(color_attachments.len() * 2 + 1);
+            let mut used_color_or_depth: Vec<u64> = Vec::with_capacity(color_attachments.len() + 1);
+            let mut used_resolve_slices: Vec<(u64, u32, u32)> =
+                Vec::with_capacity(color_attachments.len());
             for att in color_attachments {
                 let tid = att.texture.id();
-                if used_ids.contains(&tid) {
+                if used_color_or_depth.contains(&tid) || resolve_textures.contains_key(&tid) {
                     restore_all(
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err("color attachments cannot alias each other".to_string());
@@ -10878,7 +10989,7 @@ mod software {
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err(format!("unknown render target texture {tid}"));
@@ -10889,7 +11000,7 @@ mod software {
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err(
@@ -10902,7 +11013,7 @@ mod software {
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err("render target texture missing RENDER_ATTACHMENT usage".to_string());
@@ -10915,7 +11026,7 @@ mod software {
                             &mut self.textures,
                             color_ids,
                             targets,
-                            resolve_slots,
+                            resolve_textures,
                             depth_slot,
                         );
                         return Err(
@@ -10926,18 +11037,22 @@ mod software {
                 } else {
                     pass_dims = Some(dims);
                 }
-                used_ids.push(tid);
-                let mut res_entry: Option<(u64, SwTexture)> = None;
-                if let Some(res_handle) = att.resolve_target {
-                    let rid = res_handle.id();
-                    if tex.sample_count <= 1 || used_ids.contains(&rid) {
+                used_color_or_depth.push(tid);
+                let mut res_ref: Option<(u64, u32, u32)> = None;
+                if let Some(res_target) = att.resolve_target {
+                    let rid = res_target.texture.id();
+                    let slice_key = (rid, res_target.mip_level, res_target.slice);
+                    if tex.sample_count <= 1
+                        || used_color_or_depth.contains(&rid)
+                        || used_resolve_slices.contains(&slice_key)
+                    {
                         let not_msaa = tex.sample_count <= 1;
                         self.textures.insert(tid, tex);
                         restore_all(
                             &mut self.textures,
                             color_ids,
                             targets,
-                            resolve_slots,
+                            resolve_textures,
                             depth_slot,
                         );
                         return Err(if not_msaa {
@@ -10946,55 +11061,66 @@ mod software {
                             "resolve_target cannot alias another attachment".to_string()
                         });
                     }
-                    let Some(rtex) = self.textures.remove(&rid) else {
-                        self.textures.insert(tid, tex);
-                        restore_all(
-                            &mut self.textures,
-                            color_ids,
-                            targets,
-                            resolve_slots,
-                            depth_slot,
-                        );
-                        return Err(format!("unknown resolve target texture {rid}"));
+                    if !resolve_textures.contains_key(&rid) {
+                        let Some(rtex) = self.textures.remove(&rid) else {
+                            self.textures.insert(tid, tex);
+                            restore_all(
+                                &mut self.textures,
+                                color_ids,
+                                targets,
+                                resolve_textures,
+                                depth_slot,
+                            );
+                            return Err(format!("unknown resolve target texture {rid}"));
+                        };
+                        resolve_textures.insert(rid, rtex);
+                    }
+                    let rtex = resolve_textures.get(&rid).unwrap();
+                    let sub_valid = res_target.mip_level < rtex.mip_level_count && {
+                        let (rw, rh, rd) = rtex.mip_dims_3d(res_target.mip_level);
+                        res_target.slice < rd && rw == tex.width && rh == tex.height
+                    };
+                    let has_target_usage = if rtex.view_dimension == GpuTextureViewDimension::D3 {
+                        rtex.usage.contains(GpuTextureUsage::COPY_DST)
+                    } else {
+                        rtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
                     };
                     if rtex.format.is_depth()
                         || rtex.sample_count != 1
-                        || rtex.width != tex.width
-                        || rtex.height != tex.height
+                        || !sub_valid
                         || rtex.format != tex.format
-                        || !rtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+                        || !has_target_usage
                     {
                         self.textures.insert(tid, tex);
-                        self.textures.insert(rid, rtex);
                         restore_all(
                             &mut self.textures,
                             color_ids,
                             targets,
-                            resolve_slots,
+                            resolve_textures,
                             depth_slot,
                         );
                         return Err(
-                            "resolve_target must be a single-sampled RENDER_ATTACHMENT matching color dimensions and format"
+                            "resolve_target must be a single-sampled writable slice matching color dimensions and format"
                                 .to_string(),
                         );
                     }
-                    used_ids.push(rid);
-                    res_entry = Some((rid, rtex));
+                    used_resolve_slices.push(slice_key);
+                    res_ref = Some(slice_key);
                 }
                 color_ids.push(tid);
                 targets.push(tex);
-                resolve_slots.push(res_entry);
+                resolve_refs.push(res_ref);
             }
             let (tw, th, tsc) = pass_dims.unwrap();
 
             if let Some(ds_att) = depth_stencil {
                 let d_id = ds_att.texture.id();
-                if used_ids.contains(&d_id) {
+                if used_color_or_depth.contains(&d_id) || resolve_textures.contains_key(&d_id) {
                     restore_all(
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err(
@@ -11006,7 +11132,7 @@ mod software {
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err(format!("unknown depth texture {d_id}"));
@@ -11019,7 +11145,7 @@ mod software {
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err(
@@ -11033,7 +11159,7 @@ mod software {
                         &mut self.textures,
                         color_ids,
                         targets,
-                        resolve_slots,
+                        resolve_textures,
                         depth_slot,
                     );
                     return Err(
@@ -11048,7 +11174,7 @@ mod software {
                             &mut self.textures,
                             color_ids,
                             targets,
-                            resolve_slots,
+                            resolve_textures,
                             depth_slot,
                         );
                         return Err(format!(
@@ -11104,13 +11230,15 @@ mod software {
                     }
                 }
                 // resolve msaa color before applying color or depth store discard
-                for ((att, target), res_slot) in color_attachments
+                for ((att, target), res_ref) in color_attachments
                     .iter()
                     .zip(targets.iter_mut())
-                    .zip(resolve_slots.iter_mut())
+                    .zip(resolve_refs.iter())
                 {
-                    if let Some((_, rtex)) = res_slot {
-                        resolve_msaa_texture(target, rtex);
+                    if let Some((rid, mip, slice)) = *res_ref
+                        && let Some(rtex) = resolve_textures.get_mut(&rid)
+                    {
+                        resolve_msaa_texture_slice(target, rtex, mip, slice);
                     }
                     if att.store_op == GpuStoreOp::Discard {
                         target.level0_mut().fill(0);
@@ -11134,7 +11262,7 @@ mod software {
                 &mut self.textures,
                 color_ids,
                 targets,
-                resolve_slots,
+                resolve_textures,
                 depth_slot,
             );
             res
@@ -12821,6 +12949,7 @@ mod d3d11 {
         clock_origin: std::time::Instant,
         last_timestamp_ns: u64,
         cached_timestamp_period_ns: Option<f64>,
+        timestamp_calibration: Option<(u64, u64)>,
     }
 
     // safety: gpu device serializes all backend access behind a single mutex
@@ -12888,6 +13017,7 @@ mod d3d11 {
                 clock_origin: std::time::Instant::now(),
                 last_timestamp_ns: 0,
                 cached_timestamp_period_ns: None,
+                timestamp_calibration: None,
             })
         }
 
@@ -13023,7 +13153,12 @@ mod d3d11 {
                 self.context.PSSetSamplers(0, Some(&null_samps));
                 self.context.PSSetConstantBuffers(0, Some(&null_cbs));
                 self.context.VSSetConstantBuffers(0, Some(&null_cbs));
+                let null_vb: Option<ID3D11Buffer> = None;
+                let zero = 0u32;
+                self.context
+                    .IASetVertexBuffers(0, 1, Some(&null_vb), Some(&zero), Some(&zero));
                 self.context.IASetIndexBuffer(None, DXGI_FORMAT_R32_UINT, 0);
+                self.context.IASetInputLayout(None);
                 self.context.VSSetShader(None, None);
                 self.context.PSSetShader(None, None);
             }
@@ -14528,6 +14663,10 @@ mod d3d11 {
             Ok(())
         }
 
+        fn destroy_compute_pipeline(&mut self, id: u64) {
+            self.compute_pipelines.remove(&id);
+        }
+
         fn create_render_pipeline(
             &mut self,
             id: u64,
@@ -14934,6 +15073,22 @@ VSOut vs_main(VSIn i) {
                 },
             );
             Ok(())
+        }
+
+        fn destroy_render_pipeline(&mut self, id: u64) {
+            self.render_pipelines.remove(&id);
+        }
+
+        fn backend_resource_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+            (
+                self.buffers.len(),
+                self.textures.len(),
+                self.samplers.len(),
+                self.query_sets.len(),
+                self.pipeline_stats_queries.len(),
+                self.compute_pipelines.len(),
+                self.render_pipelines.len(),
+            )
         }
 
         fn submit(
@@ -15793,8 +15948,9 @@ VSOut vs_main(VSIn i) {
                 self.context.End(&ts);
                 self.context.End(&disjoint);
             }
-            let fallback_ns =
-                (self.clock_origin.elapsed().as_nanos() as u64).max(self.last_timestamp_ns);
+            let fallback_ns = (self.clock_origin.elapsed().as_nanos() as u64)
+                .max(1)
+                .max(self.last_timestamp_ns);
             let qs = self.query_sets.get_mut(&query_set.id()).unwrap();
             qs.pending_timestamps[query_index as usize] = Some((ts, disjoint, fallback_ns));
             Ok(())
@@ -15865,13 +16021,27 @@ VSOut vs_main(VSIn i) {
                                 self.poll_query_data(&disj_q)?;
                             let ticks: u64 = self.poll_query_data(&ts_q)?;
                             let ns = if !disj.Disjoint.as_bool() && disj.Frequency > 0 {
-                                ((u128::from(ticks) * 1_000_000_000u128)
+                                if self.cached_timestamp_period_ns.is_none() {
+                                    let p = 1_000_000_000.0 / (disj.Frequency as f64);
+                                    if p.is_finite() && p > 0.0 {
+                                        self.cached_timestamp_period_ns = Some(p);
+                                    }
+                                }
+                                let raw_ns = ((u128::from(ticks) * 1_000_000_000u128)
                                     / u128::from(disj.Frequency))
-                                    as u64
+                                    as u64;
+                                let (base_gpu_ns, base_cpu_ns) = *self
+                                    .timestamp_calibration
+                                    .get_or_insert((raw_ns, fallback_ns));
+                                if raw_ns >= base_gpu_ns {
+                                    base_cpu_ns.saturating_add(raw_ns - base_gpu_ns)
+                                } else {
+                                    fallback_ns
+                                }
                             } else {
                                 fallback_ns
                             };
-                            let mono = ns.max(self.last_timestamp_ns);
+                            let mono = ns.max(1).max(self.last_timestamp_ns);
                             self.last_timestamp_ns = mono;
                             *slot_val = mono;
                         }
@@ -16580,7 +16750,7 @@ VSOut vs_main(VSIn i) {
         #[cfg_attr(debug_assertions, inline(never))]
         fn submit_render_pass(
             &mut self,
-            color_attachments: &[GpuRenderPassColorAttachment],
+            color_attachments: &[GpuRenderPassColorAttachmentEx],
             depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
             ops: &[RenderDrawOp],
             occlusion_resets: &[(GpuQuerySet, u32)],
@@ -16615,14 +16785,25 @@ VSOut vs_main(VSIn i) {
             for &(pq, idx) in pipeline_stats_resets {
                 self.submit_reset_pipeline_statistics_query(pq, idx)?;
             }
-            let mut used_ids: Vec<u64> = Vec::with_capacity(color_attachments.len() * 2 + 1);
+            let mut used_color_or_depth: Vec<u64> = Vec::with_capacity(color_attachments.len() + 1);
+            let mut used_resolve_ids: Vec<u64> = Vec::with_capacity(color_attachments.len());
+            let mut used_resolve_slices: Vec<(u64, u32, u32)> =
+                Vec::with_capacity(color_attachments.len());
             let mut rtvs: Vec<Option<ID3D11RenderTargetView>> =
                 Vec::with_capacity(color_attachments.len());
+            struct D3dResolveTarget {
+                resource: D3dTextureResource,
+                mip_level: u32,
+                slice: u32,
+                mip_level_count: u32,
+                width: u32,
+                height: u32,
+            }
             struct D3dColorSlot {
                 rtv: ID3D11RenderTargetView,
                 color_res: ID3D11Texture2D,
                 format: GpuTextureFormat,
-                resolve_res: Option<ID3D11Texture2D>,
+                resolve_target: Option<D3dResolveTarget>,
                 load_op: GpuLoadOp,
                 store_op: GpuStoreOp,
             }
@@ -16630,7 +16811,7 @@ VSOut vs_main(VSIn i) {
             let mut pass_dims: Option<(u32, u32, u32)> = None;
             for att in color_attachments {
                 let tid = att.texture.id();
-                if used_ids.contains(&tid) {
+                if used_color_or_depth.contains(&tid) || used_resolve_ids.contains(&tid) {
                     return Err("color attachments cannot alias each other".to_string());
                 }
                 let tex = self
@@ -16660,35 +16841,54 @@ VSOut vs_main(VSIn i) {
                 let target_fmt = tex.format;
                 let target_sc = tex.sample_count;
                 let (tw_cur, th_cur) = (tex.width, tex.height);
-                used_ids.push(tid);
-                let resolve_res = if let Some(res_handle) = att.resolve_target {
-                    let rid = res_handle.id();
+                used_color_or_depth.push(tid);
+                let resolve_target = if let Some(res_target) = att.resolve_target {
+                    let rid = res_target.texture.id();
+                    let slice_key = (rid, res_target.mip_level, res_target.slice);
                     if target_sc <= 1 {
                         return Err(
                             "resolve_target requires a multisampled color attachment".to_string()
                         );
                     }
-                    if used_ids.contains(&rid) {
+                    if used_color_or_depth.contains(&rid)
+                        || used_resolve_slices.contains(&slice_key)
+                    {
                         return Err("resolve_target cannot alias another attachment".to_string());
                     }
                     let rtex = self
                         .textures
                         .get(&rid)
                         .ok_or_else(|| format!("unknown resolve target texture {rid}"))?;
+                    let sub_valid = res_target.mip_level < rtex.mip_level_count && {
+                        let (rw, rh, rd) = rtex.mip_dims_3d(res_target.mip_level);
+                        res_target.slice < rd && rw == tw_cur && rh == th_cur
+                    };
+                    let has_target_usage = if rtex.view_dimension == GpuTextureViewDimension::D3 {
+                        rtex.usage.contains(GpuTextureUsage::COPY_DST)
+                    } else {
+                        rtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+                    };
                     if rtex.format.is_depth()
                         || rtex.sample_count != 1
-                        || rtex.width != tw_cur
-                        || rtex.height != th_cur
+                        || !sub_valid
                         || rtex.format != target_fmt
-                        || !rtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+                        || !has_target_usage
                     {
                         return Err(
-                            "resolve_target must be a single-sampled RENDER_ATTACHMENT matching color dimensions and format"
+                            "resolve_target must be a single-sampled writable slice matching color dimensions and format"
                                 .to_string(),
                         );
                     }
-                    used_ids.push(rid);
-                    Some(rtex.resource.as_tex2d()?.clone())
+                    used_resolve_ids.push(rid);
+                    used_resolve_slices.push(slice_key);
+                    Some(D3dResolveTarget {
+                        resource: rtex.resource.clone(),
+                        mip_level: res_target.mip_level,
+                        slice: res_target.slice,
+                        mip_level_count: rtex.mip_level_count,
+                        width: tw_cur,
+                        height: th_cur,
+                    })
                 } else {
                     None
                 };
@@ -16697,14 +16897,16 @@ VSOut vs_main(VSIn i) {
                     rtv,
                     color_res,
                     format: target_fmt,
-                    resolve_res,
+                    resolve_target,
                     load_op: att.load_op,
                     store_op: att.store_op,
                 });
             }
             let (tw, th, target_sc) = pass_dims.unwrap();
             let dsv_info = if let Some(ds_att) = depth_stencil {
-                if used_ids.contains(&ds_att.texture.id()) {
+                if used_color_or_depth.contains(&ds_att.texture.id())
+                    || used_resolve_ids.contains(&ds_att.texture.id())
+                {
                     return Err(
                         "depth attachment cannot alias color or resolve attachment".to_string()
                     );
@@ -17334,16 +17536,68 @@ VSOut vs_main(VSIn i) {
             if draw_res.is_ok() {
                 // resolve msaa color before applying color or depth store discard
                 for slot in &color_slots {
-                    if let Some(dst_res) = &slot.resolve_res {
-                        // safety: color_res and dst_res are validated matching msaa src and 1x dst textures
-                        unsafe {
-                            self.context.ResolveSubresource(
-                                dst_res,
-                                0,
-                                &slot.color_res,
-                                0,
-                                dxgi_format(slot.format),
-                            );
+                    if let Some(res) = &slot.resolve_target {
+                        let fmt = dxgi_format(slot.format);
+                        match &res.resource {
+                            D3dTextureResource::Tex2D(dst_res) => {
+                                let dst_sub = res.slice * res.mip_level_count + res.mip_level;
+                                // safety: color_res and dst_res are validated matching msaa src and 1x dst subresource
+                                unsafe {
+                                    self.context.ResolveSubresource(
+                                        dst_res,
+                                        dst_sub,
+                                        &slot.color_res,
+                                        0,
+                                        fmt,
+                                    );
+                                }
+                            }
+                            D3dTextureResource::Tex3D(dst_3d) => {
+                                let tmp_desc = D3D11_TEXTURE2D_DESC {
+                                    Width: res.width,
+                                    Height: res.height,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: fmt,
+                                    SampleDesc: DXGI_SAMPLE_DESC {
+                                        Count: 1,
+                                        Quality: 0,
+                                    },
+                                    Usage: D3D11_USAGE_DEFAULT,
+                                    BindFlags: (D3D11_BIND_RENDER_TARGET
+                                        | D3D11_BIND_SHADER_RESOURCE)
+                                        .0 as u32,
+                                    CPUAccessFlags: 0,
+                                    MiscFlags: 0,
+                                };
+                                let mut tmp = None;
+                                // safety: creates single-sampled scratch 2d slice for 3d resolve copy
+                                unsafe {
+                                    self.device.CreateTexture2D(&tmp_desc, None, Some(&mut tmp))
+                                }
+                                .map_err(|e| format!("d3d11 3d resolve scratch failed: {e}"))?;
+                                let tmp = tmp.ok_or("d3d11 3d resolve scratch returned none")?;
+                                // safety: resolves msaa into tmp then copies into validated 3d z-slice
+                                unsafe {
+                                    self.context.ResolveSubresource(
+                                        &tmp,
+                                        0,
+                                        &slot.color_res,
+                                        0,
+                                        fmt,
+                                    );
+                                    self.context.CopySubresourceRegion(
+                                        dst_3d,
+                                        res.mip_level,
+                                        0,
+                                        0,
+                                        res.slice,
+                                        &tmp,
+                                        0,
+                                        None,
+                                    );
+                                }
+                            }
                         }
                     }
                     if slot.store_op == GpuStoreOp::Discard {
@@ -17757,6 +18011,62 @@ impl GpuDevice {
         self.lock().backend.timestamp_period_ns()
     }
 
+    pub fn read_timestamp_queries_ns(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        count: u32,
+    ) -> Result<Vec<u64>, String> {
+        if !offset.is_multiple_of(8) {
+            return Err(format!(
+                "read_timestamp_queries_ns offset {offset} must be 8-byte aligned"
+            ));
+        }
+        let byte_len = u64::from(count)
+            .checked_mul(8)
+            .ok_or_else(|| "read_timestamp_queries_ns size overflow".to_string())?;
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        let period = self.get_timestamp_period_ns()?;
+        if !period.is_finite() || period <= 0.0 {
+            return Err("invalid gpu timestamp period calibration".to_string());
+        }
+        let raw = self.read_buffer(buffer, offset, byte_len)?;
+        let mut out = Vec::with_capacity(count as usize);
+        let mut prev = 0u64;
+        for &chunk in raw.as_chunks::<8>().0 {
+            let val = u64::from_le_bytes(chunk).max(prev);
+            prev = val;
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    pub fn live_resource_counts(&self) -> GpuResourceCounts {
+        let state = self.lock();
+        let (
+            buffers,
+            textures,
+            samplers,
+            query_sets,
+            pipeline_stats_queries,
+            compute_pipelines,
+            render_pipelines,
+        ) = state.backend.backend_resource_counts();
+        GpuResourceCounts {
+            buffers,
+            textures,
+            samplers,
+            query_sets,
+            pipeline_stats_queries,
+            bind_groups: state.bind_groups.len(),
+            shaders: state.shaders.len(),
+            compute_pipelines,
+            render_pipelines,
+        }
+    }
+
     pub fn pipeline_cache_stats(&self) -> GpuPipelineCacheStats {
         let state = self.lock();
         let mut stats = state.pipeline_cache_stats;
@@ -18163,13 +18473,13 @@ impl GpuDevice {
                         .to_string(),
                 );
             }
-            GpuTextureViewDimension::D3 => {
-                if desc.format.is_depth() {
-                    return Err("3d texture cannot use a depth texture format".to_string());
-                }
-                if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
-                    return Err("3d texture does not support RENDER_ATTACHMENT usage".to_string());
-                }
+            GpuTextureViewDimension::D3
+                if desc.format.is_depth()
+                    || desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) =>
+            {
+                return Err(
+                    "3d texture cannot use depth format or RENDER_ATTACHMENT usage".to_string(),
+                );
             }
             _ => {}
         }
@@ -18468,6 +18778,12 @@ impl GpuDevice {
         Ok(GpuShaderModule(id))
     }
 
+    pub fn destroy_shader_module(&self, module: GpuShaderModule) {
+        let mut state = self.lock();
+        state.shaders.remove(&module.id());
+        state.shader_keys.remove(&module.id());
+    }
+
     pub fn create_bind_group(&self, desc: &GpuBindGroupDescriptor) -> Result<GpuBindGroup, String> {
         let ex = GpuBindGroupExDescriptor {
             label: desc.label.clone(),
@@ -18579,6 +18895,10 @@ impl GpuDevice {
         Ok(GpuBindGroup(id))
     }
 
+    pub fn destroy_bind_group(&self, bind_group: GpuBindGroup) {
+        self.lock().bind_groups.remove(&bind_group.id());
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     pub fn create_compute_pipeline(
         &self,
@@ -18621,6 +18941,16 @@ impl GpuDevice {
                 state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
         }
         Ok(pipeline)
+    }
+
+    pub fn destroy_compute_pipeline(&self, pipeline: GpuComputePipeline) {
+        let mut state = self.lock();
+        state
+            .compute_pipeline_cache
+            .retain(|_, &mut cached| cached != pipeline);
+        state.pipeline_cache_stats.entries =
+            state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+        state.backend.destroy_compute_pipeline(pipeline.id());
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -18710,6 +19040,16 @@ impl GpuDevice {
                 state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
         }
         Ok(pipeline)
+    }
+
+    pub fn destroy_render_pipeline(&self, pipeline: GpuRenderPipeline) {
+        let mut state = self.lock();
+        state
+            .render_pipeline_cache
+            .retain(|_, &mut cached| cached != pipeline);
+        state.pipeline_cache_stats.entries =
+            state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+        state.backend.destroy_render_pipeline(pipeline.id());
     }
 
     pub fn create_command_encoder(&self) -> GpuCommandEncoder {
@@ -24546,7 +24886,7 @@ mod tests {
         let adapter = HostGpu::request_adapter(&options).expect("3d tex adapter");
         let (device, queue) = adapter.request_device().expect("3d tex device");
 
-        // validation: 3d texture rejects RENDER_ATTACHMENT, STORAGE_BINDING, and depth formats
+        // validation: 3d texture rejects RENDER_ATTACHMENT and depth formats
         assert!(
             device
                 .create_texture_ex(&GpuTextureExDescriptor::d3(
@@ -27323,6 +27663,547 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             assert_eq!(sw_mdi.1, warp_mdi.1, "mdi indexed count rt2 sw vs warp");
             assert_eq!(sw_mdi.2, warp_mdi.2, "mdi pipeline stats sw vs warp");
             assert_eq!(sw_mdi.3, warp_mdi.3, "mdi occlusion sw vs warp");
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_msaa_resolve_2d_array_3d_parity(
+        options: GpuAdapterOptions,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u32>) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        let ms_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa4-offscreen".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::TEXTURE_BINDING,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("ms_tex");
+        let reg_2d = device
+            .create_texture_ex(&GpuTextureExDescriptor::d2_mipmapped(
+                8,
+                8,
+                2,
+                GpuTextureFormat::Rgba8Unorm,
+                GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+            ))
+            .expect("reg_2d");
+        let reg_array = device
+            .create_texture_ex(&GpuTextureExDescriptor::d2_array(
+                4,
+                4,
+                3,
+                1,
+                GpuTextureFormat::Rgba8Unorm,
+                GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+            ))
+            .expect("reg_array");
+        let reg_3d = device
+            .create_texture_ex(&GpuTextureExDescriptor::d3(
+                4,
+                4,
+                4,
+                1,
+                GpuTextureFormat::Rgba8Unorm,
+                GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
+            ))
+            .expect("reg_3d");
+
+        // half-covered quad on y_screen in [0.0, 1.5] so row y=1 resolves to half-alpha/green
+        let tri_vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("msaa-res-vb".into()),
+                size: 144,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("tri_vb");
+        let verts: [f32; 36] = [
+            -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.25, 0.0, 1.0, 0.0,
+            1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.25, 0.0, 1.0, 0.0, 1.0, -1.0, 0.25, 0.0, 1.0,
+            0.0, 1.0,
+        ];
+        let vb_bytes: Vec<u8> = verts.into_iter().flat_map(f32::to_le_bytes).collect();
+        queue.write_buffer(tri_vb, 0, &vb_bytes).expect("write vb");
+        let tri_shader = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles,
+            ))
+            .expect("tri_shader");
+        let tri_pipe = device
+            .create_render_pipeline_ex(&GpuRenderPipelineExDescriptor {
+                label: None,
+                module: tri_shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                targets: vec![GpuColorTargetState {
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    blend: GpuBlendState::Replace,
+                    write_mask: GpuColorWrite::ALL,
+                }],
+                topology: GpuPrimitiveTopology::TriangleList,
+                depth_stencil: None,
+                sample_count: 4,
+            })
+            .expect("tri_pipe");
+
+        let resolve_into = |target: GpuTextureResolveTarget, clear: [f32; 4]| {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut rp = enc.begin_render_pass_resolve(GpuRenderPassExDescriptor {
+                    color_attachments: vec![GpuRenderPassColorAttachmentEx {
+                        texture: ms_tex,
+                        resolve_target: Some(target),
+                        load_op: GpuLoadOp::Clear(clear),
+                        store_op: GpuStoreOp::Store,
+                    }],
+                    depth_stencil_attachment: None,
+                });
+                rp.set_pipeline(tri_pipe);
+                rp.set_vertex_buffer(tri_vb, 0);
+                rp.draw(6, 0);
+            }
+            queue.submit(&[enc.finish()]).expect("submit msaa resolve");
+        };
+        resolve_into(
+            GpuTextureResolveTarget::slice(reg_2d, 1, 0),
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        resolve_into(
+            GpuTextureResolveTarget::slice(reg_array, 0, 2),
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        resolve_into(
+            GpuTextureResolveTarget::slice(reg_3d, 0, 3),
+            [0.0, 0.0, 0.0, 1.0],
+        );
+
+        let px_2d = device
+            .read_texture_subresource(reg_2d, 1, 0)
+            .expect("read reg_2d mip 1");
+        let px_arr = device
+            .read_texture_subresource(reg_array, 0, 2)
+            .expect("read reg_array slice 2");
+        let px_3d = device
+            .read_texture_subresource(reg_3d, 0, 3)
+            .expect("read reg_3d slice 3");
+        assert_eq!(px_2d, px_arr);
+        assert_eq!(px_2d, px_3d);
+        // row y=0 is fully covered (0, 255, 0, 255); row y=1 has 2/4 samples green -> g=127..=128
+        assert_eq!(&px_2d[0..4], &[0, 255, 0, 255]);
+        assert!((127..=128).contains(&px_2d[(4) * 4 + 1]));
+
+        // read the offscreen msaa 4x render target directly via texture_2d_multisampled textureLoad
+        let ms_out = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: 16,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("ms_out");
+        let cs_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var ms_tex: texture_2d_multisampled<f32>;
+                @group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) _gid: vec3<u32>) {
+                    for (var s: u32 = 0u; s < 4u; s = s + 1u) {
+                        let c = textureLoad(ms_tex, vec2<u32>(1u, 1u), s);
+                        out_buf[s] = u32(round(c.g * 255.0));
+                    }
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("cs_mod");
+        let cs_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: cs_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("cs_pipe");
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(ms_tex),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: ms_out,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("bg");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(cs_pipe);
+                cp.set_bind_group(0, bg);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit(&[enc.finish()]).expect("compute ms_tex");
+        }
+        let raw_samples = device.read_buffer(ms_out, 0, 16).expect("read ms_out");
+        let samples: Vec<u32> = (0..4).map(|i| read_le_word(&raw_samples, i * 4)).collect();
+        assert_eq!(samples, vec![255, 255, 0, 0]);
+
+        // negative validation: out-of-range array/3d slice, mip dimension mismatch, and unwritable resolve target
+        let try_bad_resolve = |target: GpuTextureResolveTarget| {
+            let mut enc = device.create_command_encoder();
+            {
+                let _rp = enc.begin_render_pass_resolve(GpuRenderPassExDescriptor {
+                    color_attachments: vec![GpuRenderPassColorAttachmentEx {
+                        texture: ms_tex,
+                        resolve_target: Some(target),
+                        load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                        store_op: GpuStoreOp::Store,
+                    }],
+                    depth_stencil_attachment: None,
+                });
+            }
+            assert!(queue.submit(&[enc.finish()]).is_err());
+        };
+        try_bad_resolve(GpuTextureResolveTarget::slice(reg_2d, 0, 0));
+        try_bad_resolve(GpuTextureResolveTarget::slice(reg_array, 0, 3));
+        try_bad_resolve(GpuTextureResolveTarget::slice(reg_3d, 0, 4));
+        let no_rt_3d = device
+            .create_texture_ex(&GpuTextureExDescriptor::d3(
+                4,
+                4,
+                2,
+                1,
+                GpuTextureFormat::Rgba8Unorm,
+                GpuTextureUsage::TEXTURE_BINDING | GpuTextureUsage::COPY_SRC,
+            ))
+            .expect("no_rt_3d");
+        try_bad_resolve(GpuTextureResolveTarget::slice(no_rt_3d, 0, 0));
+
+        (px_2d, px_arr, px_3d, samples)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_timestamp_calibration_parity(options: GpuAdapterOptions) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+        let period = device.get_timestamp_period_ns().expect("period");
+        assert!(period.is_finite() && period > 0.0);
+
+        let ts_qs = device
+            .create_query_set(&GpuQuerySetDescriptor {
+                label: Some("cal-ts".into()),
+                query_type: GpuQueryType::Timestamp,
+                count: 4,
+            })
+            .expect("ts_qs");
+        let ts_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("cal-ts-buf".into()),
+                size: 64,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("ts_buf");
+        let work_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("work".into()),
+                size: 64,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("work_buf");
+        let sh = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+                @compute @workgroup_size(1) fn main() { out[0u] = 42u; }
+                "#
+                .to_string(),
+            ))
+            .expect("sh");
+        let pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: sh,
+                entry_point: "main".to_string(),
+            })
+            .expect("pipe");
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: work_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("bg");
+
+        let mut enc1 = device.create_command_encoder();
+        enc1.write_timestamp(ts_qs, 0);
+        {
+            let mut cp = enc1.begin_compute_pass();
+            cp.set_pipeline(pipe);
+            cp.set_bind_group(0, bg);
+            cp.dispatch_workgroups(1, 1, 1);
+        }
+        enc1.write_timestamp(ts_qs, 1);
+        enc1.resolve_query_set(ts_qs, 0, 2, ts_buf, 0);
+        queue.submit(&[enc1.finish()]).expect("submit ts 1");
+
+        let mut enc2 = device.create_command_encoder();
+        enc2.write_timestamp(ts_qs, 2);
+        {
+            let mut cp = enc2.begin_compute_pass();
+            cp.set_pipeline(pipe);
+            cp.set_bind_group(0, bg);
+            cp.dispatch_workgroups(1, 1, 1);
+        }
+        enc2.write_timestamp(ts_qs, 3);
+        enc2.resolve_query_set(ts_qs, 2, 2, ts_buf, 16);
+        queue.submit(&[enc2.finish()]).expect("submit ts 2");
+
+        let ns = device
+            .read_timestamp_queries_ns(ts_buf, 0, 4)
+            .expect("read_timestamp_queries_ns");
+        assert_eq!(ns.len(), 4);
+        assert!(ns[0] > 0 && ns[1] >= ns[0] && ns[2] >= ns[1] && ns[3] >= ns[2]);
+        assert!(device.read_timestamp_queries_ns(ts_buf, 4, 1).is_err());
+        assert!(
+            device
+                .read_timestamp_queries_ns(ts_buf, 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_50_frame_resource_churn_parity(options: GpuAdapterOptions) -> Vec<u32> {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+        let mut frame_checksums = Vec::with_capacity(50);
+
+        for frame in 0u32..50 {
+            let ms_tex = device
+                .create_texture(&GpuTextureDescriptor {
+                    label: None,
+                    width: 4,
+                    height: 4,
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::TEXTURE_BINDING,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 4,
+                })
+                .expect("ms_tex");
+            let res_tex = device
+                .create_texture(&GpuTextureDescriptor {
+                    label: None,
+                    width: 4,
+                    height: 4,
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 1,
+                })
+                .expect("res_tex");
+            let r_shader = device
+                .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                    [((frame % 250) as f32) / 255.0, 0.5, 0.25, 1.0],
+                )))
+                .expect("r_shader");
+            let r_pipe = device
+                .create_render_pipeline_ex(&GpuRenderPipelineExDescriptor {
+                    label: None,
+                    module: r_shader,
+                    vertex_entry: "vs_main".to_string(),
+                    fragment_entry: "fs_main".to_string(),
+                    targets: vec![GpuColorTargetState {
+                        format: GpuTextureFormat::Rgba8Unorm,
+                        blend: GpuBlendState::Replace,
+                        write_mask: GpuColorWrite::ALL,
+                    }],
+                    topology: GpuPrimitiveTopology::TriangleList,
+                    depth_stencil: None,
+                    sample_count: 4,
+                })
+                .expect("r_pipe");
+
+            let cs_src = format!(
+                r#"
+                @group(0) @binding(0) var ms_tex: texture_2d_multisampled<f32>;
+                @group(0) @binding(1) var<uniform> u: vec4<u32>;
+                @group(0) @binding(2) var<storage, read_write> out_buf: array<u32>;
+                @compute @workgroup_size(1)
+                fn main() {{
+                    let c = textureLoad(ms_tex, vec2<u32>(0u, 0u), 0u);
+                    out_buf[0u] = u32(round(c.r * 255.0)) + u.x + {frame}u;
+                }}
+                "#
+            );
+            let c_shader = device
+                .create_shader_module(GpuShaderSource::Wgsl(cs_src))
+                .expect("c_shader");
+            let c_pipe = device
+                .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                    label: None,
+                    module: c_shader,
+                    entry_point: "main".to_string(),
+                })
+                .expect("c_pipe");
+            let u_buf = device
+                .create_buffer(&GpuBufferDescriptor {
+                    label: None,
+                    size: 512,
+                    usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_DST,
+                    mapped_at_creation: false,
+                })
+                .expect("u_buf");
+            let u_vals = [frame + 10, 0, 0, 0];
+            let u_bytes: Vec<u8> = u_vals.into_iter().flat_map(u32::to_le_bytes).collect();
+            queue.write_buffer(u_buf, 256, &u_bytes).expect("write u");
+
+            let out_buf = device
+                .create_buffer(&GpuBufferDescriptor {
+                    label: None,
+                    size: 16,
+                    usage: GpuBufferUsage::STORAGE
+                        | GpuBufferUsage::COPY_SRC
+                        | GpuBufferUsage::MAP_READ,
+                    mapped_at_creation: false,
+                })
+                .expect("out_buf");
+            let bg = device
+                .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                    label: None,
+                    entries: vec![
+                        GpuBindGroupExEntry {
+                            binding: 0,
+                            resource: GpuBindingResource::Texture(ms_tex),
+                            has_dynamic_offset: false,
+                        },
+                        GpuBindGroupExEntry {
+                            binding: 1,
+                            resource: GpuBindingResource::Buffer {
+                                buffer: u_buf,
+                                offset: 0,
+                                size: Some(16),
+                            },
+                            has_dynamic_offset: true,
+                        },
+                        GpuBindGroupExEntry {
+                            binding: 2,
+                            resource: GpuBindingResource::Buffer {
+                                buffer: out_buf,
+                                offset: 0,
+                                size: None,
+                            },
+                            has_dynamic_offset: false,
+                        },
+                    ],
+                })
+                .expect("bg");
+            let samp = device
+                .create_sampler(&GpuSamplerDescriptor::default())
+                .expect("samp");
+            let ts_qs = device
+                .create_query_set(&GpuQuerySetDescriptor {
+                    label: None,
+                    query_type: GpuQueryType::Timestamp,
+                    count: 2,
+                })
+                .expect("ts_qs");
+            let ts_buf = device
+                .create_buffer(&GpuBufferDescriptor {
+                    label: None,
+                    size: 16,
+                    usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                    mapped_at_creation: false,
+                })
+                .expect("ts_buf");
+
+            let mut enc = device.create_command_encoder();
+            enc.write_timestamp(ts_qs, 0);
+            {
+                let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                    texture: ms_tex,
+                    resolve_target: Some(res_tex),
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                });
+                rp.set_pipeline(r_pipe);
+                rp.draw(3, 0);
+            }
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(c_pipe);
+                cp.set_bind_group_with_offsets(0, bg, &[256]);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            enc.write_timestamp(ts_qs, 1);
+            enc.resolve_query_set(ts_qs, 0, 2, ts_buf, 0);
+            queue.submit(&[enc.finish()]).expect("submit frame");
+
+            let out_bytes = device.read_buffer(out_buf, 0, 4).expect("read out");
+            let resolved_px = device.read_texture(res_tex).expect("read res_tex");
+            let ts = device
+                .read_timestamp_queries_ns(ts_buf, 0, 2)
+                .expect("read ts");
+            assert!(ts[0] > 0 && ts[1] >= ts[0]);
+            frame_checksums.push(read_le_word(&out_bytes, 0) + u32::from(resolved_px[0]));
+
+            device.destroy_bind_group(bg);
+            device.destroy_render_pipeline(r_pipe);
+            device.destroy_compute_pipeline(c_pipe);
+            device.destroy_shader_module(r_shader);
+            device.destroy_shader_module(c_shader);
+            device.destroy_texture(ms_tex);
+            device.destroy_texture(res_tex);
+            device.destroy_buffer(u_buf);
+            device.destroy_buffer(out_buf);
+            device.destroy_buffer(ts_buf);
+            device.destroy_sampler(samp);
+            device.destroy_query_set(ts_qs);
+        }
+
+        assert_eq!(device.live_resource_counts(), GpuResourceCounts::default());
+        assert_eq!(device.pipeline_cache_stats().entries, 0);
+        frame_checksums
+    }
+
+    #[test]
+    fn gpu_msaa_resolve_slices_timestamp_calibration_and_50_frame_churn_match_across_backends() {
+        let sw_res = assert_msaa_resolve_2d_array_3d_parity(GpuAdapterOptions::software());
+        assert_timestamp_calibration_parity(GpuAdapterOptions::software());
+        let sw_churn = assert_50_frame_resource_churn_parity(GpuAdapterOptions::software());
+        let _ = (&sw_res, &sw_churn);
+        #[cfg(target_os = "windows")]
+        {
+            let warp_res = assert_msaa_resolve_2d_array_3d_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw_res.0, warp_res.0, "msaa resolve 2d mip sw vs warp");
+            assert_eq!(sw_res.1, warp_res.1, "msaa resolve 2d array sw vs warp");
+            assert_eq!(sw_res.2, warp_res.2, "msaa resolve 3d slice sw vs warp");
+            assert_eq!(sw_res.3, warp_res.3, "msaa textureLoad samples sw vs warp");
+            assert_timestamp_calibration_parity(GpuAdapterOptions::warp());
+            let warp_churn = assert_50_frame_resource_churn_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw_churn, warp_churn, "50-frame churn sw vs warp");
         }
     }
 }

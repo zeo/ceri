@@ -185,13 +185,14 @@ fn run_verify(options: &VerifyOptions) -> Result<String, Box<dyn Error>> {
         options.sig.as_deref(),
     )?;
     Ok(format!(
-        "verified {} {} {} sha256={} payload_sha256={} public_key={} detached={} embedded={} manifest={} sbom={} deep_payload={} files={}",
+        "verified {} {} {} sha256={} payload_sha256={} public_key={} key_id={} detached={} embedded={} manifest={} sbom={} deep_payload={} files={}",
         report.kind.as_str(),
         report.identifier,
         report.app_version,
         report.artifact_sha256,
         report.payload_sha256,
         sign::hex_encode(&report.public_key),
+        report.key_id,
         report.detached_verified,
         report.embedded_verified,
         report.manifest_verified,

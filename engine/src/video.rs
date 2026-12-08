@@ -4045,6 +4045,7 @@ struct Mp4TrackTiming {
     has_ctts: bool,
     ctts_signed: bool,
     total_duration: u64,
+    min_pts_us: i64,
 }
 
 fn compute_mp4_track_timing(
@@ -4060,6 +4061,7 @@ fn compute_mp4_track_timing(
             has_ctts: false,
             ctts_signed: false,
             total_duration: 0,
+            min_pts_us: 0,
         };
     }
     let min_pts = samples.iter().map(|s| s.pts_us).min().unwrap_or(0);
@@ -4145,6 +4147,7 @@ fn compute_mp4_track_timing(
         has_ctts,
         ctts_signed,
         total_duration,
+        min_pts_us: min_pts,
     }
 }
 
@@ -4377,21 +4380,25 @@ impl Mp4Muxer {
                 compute_mp4_track_timing(&a.samples, a.timescale, def)
             });
 
-        // interleave video and audio payloads into mdat in dts order, merging contiguous track runs
-        let mut order: Vec<(u64, u8, usize)> = Vec::new();
+        // interleave video and audio payloads into mdat in movie-timeline dts order
+        let mut order: Vec<(i64, u8, usize)> = Vec::new();
         if let (Some(v), Some(vt)) = (&self.video, &video_timing) {
             for (idx, &dts) in vt.dts.iter().enumerate() {
-                let dts_us = ticks_to_us(dts as i64, v.timescale).max(0) as u64;
-                order.push((dts_us, 0, idx));
+                let movie_dts_us = vt
+                    .min_pts_us
+                    .saturating_add(ticks_to_us(dts as i64, v.timescale));
+                order.push((movie_dts_us, 0, idx));
             }
         }
         if let (Some(a), Some(at)) = (&self.audio, &audio_timing) {
             for (idx, &dts) in at.dts.iter().enumerate() {
-                let dts_us = ticks_to_us(dts as i64, a.timescale).max(0) as u64;
-                order.push((dts_us, 1, idx));
+                let movie_dts_us = at
+                    .min_pts_us
+                    .saturating_add(ticks_to_us(dts as i64, a.timescale));
+                order.push((movie_dts_us, 1, idx));
             }
         }
-        order.sort_by_key(|&(dts_us, kind, idx)| (dts_us, kind, idx));
+        order.sort_by_key(|&(movie_dts_us, kind, idx)| (movie_dts_us, kind, idx));
 
         let mut mdat_body = Vec::new();
         let mut video_runs: Vec<Mp4ChunkRun> = Vec::new();
@@ -4507,6 +4514,64 @@ impl Mp4Muxer {
     }
 }
 
+fn mp4_track_movie_span_ms(timing: &Mp4TrackTiming, timescale: u32) -> u64 {
+    let active_ms = ((u128::from(timing.total_duration) * u128::from(MP4_MOVIE_TIMESCALE)
+        + u128::from(timescale) / 2)
+        / u128::from(timescale.max(1))) as u64;
+    if timing.min_pts_us >= 0 {
+        let delay_ms = us_to_ticks(timing.min_pts_us, MP4_MOVIE_TIMESCALE).max(0) as u64;
+        delay_ms.saturating_add(active_ms)
+    } else {
+        let trim_ms = us_to_ticks(-timing.min_pts_us, MP4_MOVIE_TIMESCALE).max(0) as u64;
+        active_ms.saturating_sub(trim_ms)
+    }
+}
+
+fn build_mp4_edts(
+    edit_offset_us: i64,
+    active_duration: u64,
+    track_timescale: u32,
+) -> Option<Vec<u8>> {
+    if edit_offset_us == 0 {
+        return None;
+    }
+    let active_ms = ((u128::from(active_duration) * u128::from(MP4_MOVIE_TIMESCALE)
+        + u128::from(track_timescale) / 2)
+        / u128::from(track_timescale.max(1)))
+    .max(1) as u64;
+    let mut entries: Vec<(u64, i64)> = Vec::with_capacity(2);
+    if edit_offset_us > 0 {
+        let delay_ms = us_to_ticks(edit_offset_us, MP4_MOVIE_TIMESCALE).max(1) as u64;
+        entries.push((delay_ms, -1));
+        entries.push((active_ms, 0));
+    } else {
+        let media_time = us_to_ticks(-edit_offset_us, track_timescale).max(1);
+        entries.push((active_ms, media_time));
+    }
+    let wide = entries.iter().any(|&(dur, mt)| {
+        dur > u64::from(u32::MAX) || mt < i64::from(i32::MIN) || mt > i64::from(i32::MAX)
+    });
+    let entry_bytes = if wide { 20 } else { 12 };
+    let mut elst_body = Vec::with_capacity(4 + entries.len() * entry_bytes);
+    elst_body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (dur, mt) in entries {
+        if wide {
+            elst_body.extend_from_slice(&dur.to_be_bytes());
+            elst_body.extend_from_slice(&mt.to_be_bytes());
+        } else {
+            elst_body.extend_from_slice(&(dur as u32).to_be_bytes());
+            elst_body.extend_from_slice(&(mt as i32).to_be_bytes());
+        }
+        elst_body.extend_from_slice(&1i16.to_be_bytes());
+        elst_body.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let mut elst = Vec::with_capacity(12 + elst_body.len());
+    write_mp4_fullbox(&mut elst, b"elst", u8::from(wide), 0, &elst_body);
+    let mut edts = Vec::with_capacity(8 + elst.len());
+    write_mp4_box(&mut edts, b"edts", &elst);
+    Some(edts)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(debug_assertions, inline(never))]
 fn build_mp4_moov(
@@ -4520,19 +4585,11 @@ fn build_mp4_moov(
     use_co64: bool,
 ) -> Result<Vec<u8>, String> {
     let video_dur_ms = match (video, video_timing) {
-        (Some(v), Some(t)) => {
-            ((u128::from(t.total_duration) * u128::from(MP4_MOVIE_TIMESCALE)
-                + u128::from(v.timescale) / 2)
-                / u128::from(v.timescale.max(1))) as u64
-        }
+        (Some(v), Some(t)) => mp4_track_movie_span_ms(t, v.timescale),
         _ => 0,
     };
     let audio_dur_ms = match (audio, audio_timing) {
-        (Some(a), Some(t)) => {
-            ((u128::from(t.total_duration) * u128::from(MP4_MOVIE_TIMESCALE)
-                + u128::from(a.timescale) / 2)
-                / u128::from(a.timescale.max(1))) as u64
-        }
+        (Some(a), Some(t)) => mp4_track_movie_span_ms(t, a.timescale),
         _ => 0,
     };
     let movie_dur_ms = video_dur_ms.max(audio_dur_ms);
@@ -4878,6 +4935,9 @@ fn build_mp4_video_trak(
         true,
     );
     let mut trak_body = build_mp4_tkhd(track_id, duration_ms, video.width, video.height, false);
+    if let Some(edts) = build_mp4_edts(timing.min_pts_us, timing.total_duration, video.timescale) {
+        trak_body.extend_from_slice(&edts);
+    }
     trak_body.extend_from_slice(&build_mp4_mdia(
         video.timescale,
         timing.total_duration,
@@ -4958,6 +5018,9 @@ fn build_mp4_audio_trak(
         false,
     );
     let mut trak_body = build_mp4_tkhd(track_id, duration_ms, 0, 0, true);
+    if let Some(edts) = build_mp4_edts(timing.min_pts_us, timing.total_duration, audio.timescale) {
+        trak_body.extend_from_slice(&edts);
+    }
     trak_body.extend_from_slice(&build_mp4_mdia(
         audio.timescale,
         timing.total_duration,
@@ -5774,6 +5837,14 @@ fn read_be_u64(slice: &[u8], off: usize) -> Result<u64, String> {
     Ok(u64::from_be_bytes(chunk))
 }
 
+fn read_be_i32(slice: &[u8], off: usize) -> Result<i32, String> {
+    Ok(read_be_u32(slice, off)? as i32)
+}
+
+fn read_be_i64(slice: &[u8], off: usize) -> Result<i64, String> {
+    Ok(read_be_u64(slice, off)? as i64)
+}
+
 struct Mp4BoxView<'a> {
     tag: [u8; 4],
     offset: usize,
@@ -5888,6 +5959,8 @@ fn parse_esds_asc(fullbox_body: &[u8]) -> Option<Vec<u8>> {
 struct IndexedMp4Sample {
     offset: u64,
     size: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    dts_us: i64,
     pts_us: i64,
     duration_us: u64,
     kind: EncodedChunkKind,
@@ -5898,6 +5971,7 @@ struct IndexedMp4Track {
     is_video: bool,
     timescale: u32,
     duration: u64,
+    edit_offset_us: i64,
     next_dts_ticks: i64,
     video_config: Option<VideoDecoderConfig>,
     audio_config: Option<AudioDecoderConfig>,
@@ -5909,6 +5983,7 @@ struct ParsedMp4Track {
     is_video: bool,
     timescale: u32,
     duration: u64,
+    edit_offset_us: i64,
     next_dts_ticks: i64,
     video_config: Option<VideoDecoderConfig>,
     audio_config: Option<AudioDecoderConfig>,
@@ -5926,8 +6001,87 @@ struct Mp4TrackExtDefaults {
 struct Mp4FragmentTrackState {
     is_video: bool,
     timescale: u32,
+    edit_offset_us: i64,
     dts_ticks: i64,
     defaults: Mp4TrackExtDefaults,
+}
+
+fn parse_mvhd_timescale_and_duration(moov_boxes: &[Mp4BoxView<'_>]) -> Result<(u32, u64), String> {
+    let mut movie_timescale = MP4_MOVIE_TIMESCALE;
+    let mut movie_duration_us = 0u64;
+    if let Some(mvhd) = moov_boxes.iter().find(|b| &b.tag == b"mvhd")
+        && mvhd.body.len() >= 20
+    {
+        let version = mvhd.body[0];
+        let (scale, dur) = if version == 0 {
+            (
+                read_be_u32(mvhd.body, 12)?,
+                u64::from(read_be_u32(mvhd.body, 16)?),
+            )
+        } else if version == 1 && mvhd.body.len() >= 32 {
+            (read_be_u32(mvhd.body, 20)?, read_be_u64(mvhd.body, 24)?)
+        } else {
+            (0, 0)
+        };
+        if scale > 0 {
+            movie_timescale = scale;
+            movie_duration_us = ticks_to_us(dur.min(i64::MAX as u64) as i64, scale).max(0) as u64;
+        }
+    }
+    Ok((movie_timescale, movie_duration_us))
+}
+
+fn parse_mp4_edts_offset_us(
+    trak_boxes: &[Mp4BoxView<'_>],
+    movie_timescale: u32,
+    track_timescale: u32,
+) -> Result<i64, String> {
+    let Some(edts) = trak_boxes.iter().find(|b| &b.tag == b"edts") else {
+        return Ok(0);
+    };
+    let edts_boxes = iter_mp4_boxes(edts.body)?;
+    let Some(elst) = edts_boxes.iter().find(|b| &b.tag == b"elst") else {
+        return Ok(0);
+    };
+    if elst.body.len() < 8 {
+        return Err("truncated mp4 elst box".to_string());
+    }
+    let version = elst.body[0];
+    let entry_size = match version {
+        0 => 12usize,
+        1 => 20usize,
+        _ => return Err(format!("unsupported mp4 elst version {version}")),
+    };
+    let count = read_be_u32(elst.body, 4)? as usize;
+    let table_len = count
+        .checked_mul(entry_size)
+        .and_then(|n| 8usize.checked_add(n))
+        .ok_or_else(|| "mp4 elst table size overflow".to_string())?;
+    if count > MAX_DEMUX_SAMPLES || table_len > elst.body.len() {
+        return Err("invalid mp4 elst table".to_string());
+    }
+    let m_scale = movie_timescale.max(1);
+    let t_scale = track_timescale.max(1);
+    let mut delay_us = 0i64;
+    for i in 0..count {
+        let at = 8 + i * entry_size;
+        let (seg_dur, media_time) = if version == 1 {
+            (read_be_u64(elst.body, at)?, read_be_i64(elst.body, at + 8)?)
+        } else {
+            (
+                u64::from(read_be_u32(elst.body, at)?),
+                i64::from(read_be_i32(elst.body, at + 4)?),
+            )
+        };
+        if media_time == -1 {
+            let empty_us = ticks_to_us(seg_dur.min(i64::MAX as u64) as i64, m_scale);
+            delay_us = delay_us.saturating_add(empty_us);
+        } else {
+            let start_us = ticks_to_us(media_time, t_scale);
+            return Ok(delay_us.saturating_sub(start_us));
+        }
+    }
+    Ok(delay_us)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -6048,6 +6202,7 @@ fn parse_mp4_stsd(
 fn parse_mp4_trak_index(
     trak_body: &[u8],
     total_file_len: u64,
+    movie_timescale: u32,
     depth: usize,
 ) -> Result<Option<IndexedMp4Track>, String> {
     if depth > MAX_DEMUX_BOX_DEPTH {
@@ -6111,6 +6266,7 @@ fn parse_mp4_trak_index(
     if timescale == 0 {
         return Err("mp4 track has zero timescale".to_string());
     }
+    let edit_offset_us = parse_mp4_edts_offset_us(&boxes, movie_timescale, timescale)?;
     let stbl_body = stbl_body.ok_or_else(|| "mp4 track missing stbl box".to_string())?;
     let stbl_boxes = iter_mp4_boxes(stbl_body)?;
 
@@ -6293,7 +6449,9 @@ fn parse_mp4_trak_index(
             .ok_or_else(|| "mp4 sample range extends past end of file".to_string())?;
         let _ = end;
         let cts = ctts_flat.get(i).copied().unwrap_or(0);
-        let pts_us = ticks_to_us(dts_ticks.saturating_add(cts), timescale);
+        let dts_us = ticks_to_us(dts_ticks, timescale);
+        let pts_us =
+            ticks_to_us(dts_ticks.saturating_add(cts), timescale).saturating_add(edit_offset_us);
         let duration_us = ticks_to_us(i64::from(deltas[i]), timescale).max(0) as u64;
         dts_ticks = dts_ticks.saturating_add(i64::from(deltas[i]));
         let kind = if !is_video {
@@ -6313,6 +6471,7 @@ fn parse_mp4_trak_index(
         samples.push(IndexedMp4Sample {
             offset,
             size,
+            dts_us,
             pts_us,
             duration_us,
             kind,
@@ -6324,6 +6483,7 @@ fn parse_mp4_trak_index(
         is_video,
         timescale,
         duration,
+        edit_offset_us,
         next_dts_ticks: dts_ticks,
         video_config: video_cfg,
         audio_config: audio_cfg,
@@ -6335,9 +6495,12 @@ fn parse_mp4_trak_index(
 fn parse_mp4_trak(
     trak_body: &[u8],
     full_file: &[u8],
+    movie_timescale: u32,
     depth: usize,
 ) -> Result<Option<ParsedMp4Track>, String> {
-    let Some(indexed) = parse_mp4_trak_index(trak_body, full_file.len() as u64, depth)? else {
+    let Some(indexed) =
+        parse_mp4_trak_index(trak_body, full_file.len() as u64, movie_timescale, depth)?
+    else {
         return Ok(None);
     };
     let mut video_chunks = Vec::new();
@@ -6368,6 +6531,7 @@ fn parse_mp4_trak(
         is_video: indexed.is_video,
         timescale: indexed.timescale,
         duration: indexed.duration,
+        edit_offset_us: indexed.edit_offset_us,
         next_dts_ticks: indexed.next_dts_ticks,
         video_config: indexed.video_config,
         audio_config: indexed.audio_config,
@@ -6555,7 +6719,8 @@ fn parse_mp4_moof(
                     .checked_add(size as usize)
                     .filter(|&e| e <= full_file.len())
                     .ok_or_else(|| "mp4 fragment sample extends past end of file".to_string())?;
-                let pts_us = ticks_to_us(track.dts_ticks.saturating_add(cts), track.timescale);
+                let pts_us = ticks_to_us(track.dts_ticks.saturating_add(cts), track.timescale)
+                    .saturating_add(track.edit_offset_us);
                 let dur_us = ticks_to_us(i64::from(dur), track.timescale).max(0) as u64;
                 track.dts_ticks = track.dts_ticks.saturating_add(i64::from(dur));
                 cursor = cursor
@@ -6601,7 +6766,7 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
         .find(|b| &b.tag == b"moov")
         .ok_or_else(|| "mp4 container missing moov box".to_string())?;
     let moov_boxes = iter_mp4_boxes(moov.body)?;
-    let mut movie_duration_us = 0u64;
+    let (movie_timescale, mut movie_duration_us) = parse_mvhd_timescale_and_duration(&moov_boxes)?;
     let mut video_config = None;
     let mut video_chunks = Vec::new();
     let mut audio_config = None;
@@ -6613,25 +6778,6 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
 
     for b in &moov_boxes {
         match &b.tag {
-            b"mvhd" => {
-                if b.body.len() >= 20 {
-                    let version = b.body[0];
-                    let (scale, dur) = if version == 0 {
-                        (
-                            read_be_u32(b.body, 12)?,
-                            u64::from(read_be_u32(b.body, 16)?),
-                        )
-                    } else if version == 1 && b.body.len() >= 32 {
-                        (read_be_u32(b.body, 20)?, read_be_u64(b.body, 24)?)
-                    } else {
-                        (0, 0)
-                    };
-                    if scale > 0 {
-                        movie_duration_us =
-                            ticks_to_us(dur.min(i64::MAX as u64) as i64, scale).max(0) as u64;
-                    }
-                }
-            }
             b"mvex" => {
                 for mb in iter_mp4_boxes(b.body)? {
                     if &mb.tag == b"trex" && mb.body.len() >= 24 {
@@ -6648,17 +6794,28 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
                 }
             }
             b"trak" => {
-                if let Some(track) = parse_mp4_trak(b.body, bytes, 1)? {
+                if let Some(track) = parse_mp4_trak(b.body, bytes, movie_timescale, 1)? {
                     let track_us =
                         ticks_to_us(track.duration.min(i64::MAX as u64) as i64, track.timescale)
+                            .saturating_add(track.edit_offset_us)
                             .max(0) as u64;
                     movie_duration_us = movie_duration_us.max(track_us);
                     let mut accepted = false;
                     if track.is_video && video_config.is_none() {
+                        for chunk in &track.video_chunks {
+                            let end = (chunk.timestamp_us.max(0) as u64)
+                                .saturating_add(chunk.duration_us.unwrap_or(0));
+                            movie_duration_us = movie_duration_us.max(end);
+                        }
                         video_config = track.video_config;
                         video_chunks = track.video_chunks;
                         accepted = video_config.is_some();
                     } else if !track.is_video && audio_config.is_none() {
+                        for chunk in &track.audio_chunks {
+                            let end = (chunk.timestamp_us.max(0) as u64)
+                                .saturating_add(chunk.duration_us.unwrap_or(0));
+                            movie_duration_us = movie_duration_us.max(end);
+                        }
                         audio_config = track.audio_config;
                         audio_chunks = track.audio_chunks;
                         accepted = audio_config.is_some();
@@ -6669,6 +6826,7 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
                             Mp4FragmentTrackState {
                                 is_video: track.is_video,
                                 timescale: track.timescale,
+                                edit_offset_us: track.edit_offset_us,
                                 dts_ticks: track.next_dts_ticks,
                                 defaults: Mp4TrackExtDefaults::default(),
                             },
@@ -8072,36 +8230,28 @@ fn parse_progressive_mp4(
         .unwrap_or_else(|| moov_off.saturating_add(moov_len as u64));
 
     let moov_boxes = iter_mp4_boxes(&moov_body)?;
-    let mut duration_us = 0u64;
-    if let Some(mvhd) = moov_boxes.iter().find(|b| &b.tag == b"mvhd")
-        && let Some(&version) = mvhd.body.first()
-    {
-        if version == 0 && mvhd.body.len() >= 20 {
-            let ts = read_be_u32(mvhd.body, 12)?;
-            let dur = u64::from(read_be_u32(mvhd.body, 16)?);
-            if ts > 0 {
-                duration_us = ((u128::from(dur) * 1_000_000) / u128::from(ts)) as u64;
-            }
-        } else if version == 1 && mvhd.body.len() >= 32 {
-            let ts = read_be_u32(mvhd.body, 20)?;
-            let dur = read_be_u64(mvhd.body, 24)?;
-            if ts > 0 {
-                duration_us = ((u128::from(dur) * 1_000_000) / u128::from(ts)) as u64;
-            }
-        }
-    }
+    let (movie_timescale, mut duration_us) = parse_mvhd_timescale_and_duration(&moov_boxes)?;
 
     let mut video_config = None;
     let mut audio_config = None;
     let mut video_samples = Vec::new();
     let mut audio_samples = Vec::new();
     for trak in moov_boxes.iter().filter(|b| &b.tag == b"trak") {
-        let Some(parsed) = parse_mp4_trak_index(trak.body, total_file_len, 1)? else {
+        let Some(parsed) = parse_mp4_trak_index(trak.body, total_file_len, movie_timescale, 1)?
+        else {
             continue;
         };
-        let track_dur_us =
-            ((u128::from(parsed.duration) * 1_000_000) / u128::from(parsed.timescale)) as u64;
+        let track_dur_us = ticks_to_us(
+            parsed.duration.min(i64::MAX as u64) as i64,
+            parsed.timescale,
+        )
+        .saturating_add(parsed.edit_offset_us)
+        .max(0) as u64;
         duration_us = duration_us.max(track_dur_us);
+        for s in &parsed.samples {
+            let end = (s.pts_us.max(0) as u64).saturating_add(s.duration_us);
+            duration_us = duration_us.max(end);
+        }
         if parsed.is_video && video_config.is_none() {
             video_config = parsed.video_config;
             video_samples = parsed.samples;
@@ -8467,6 +8617,116 @@ fn decode_webm_cluster_into(
         }
     }
     Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4AvSyncReport {
+    pub video_edit_offset_us: i64,
+    pub audio_edit_offset_us: i64,
+    pub video_first_pts_us: Option<i64>,
+    pub audio_first_pts_us: Option<i64>,
+    pub video_sample_count: usize,
+    pub audio_sample_count: usize,
+    pub video_dts_monotonic: bool,
+    pub audio_dts_monotonic: bool,
+    pub max_interleave_dts_inversion_us: i64,
+    pub max_adjacent_av_dts_gap_us: i64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+pub fn verify_mp4_av_sync(bytes: &[u8], max_skew_us: i64) -> Result<Mp4AvSyncReport, String> {
+    let top = iter_mp4_boxes(bytes)?;
+    let moov = top
+        .iter()
+        .find(|b| &b.tag == b"moov")
+        .ok_or_else(|| "mp4 container missing moov box".to_string())?;
+    let moov_boxes = iter_mp4_boxes(moov.body)?;
+    let (movie_timescale, _) = parse_mvhd_timescale_and_duration(&moov_boxes)?;
+
+    let mut video_track: Option<IndexedMp4Track> = None;
+    let mut audio_track: Option<IndexedMp4Track> = None;
+    for b in &moov_boxes {
+        if &b.tag != b"trak" {
+            continue;
+        }
+        if let Some(track) = parse_mp4_trak_index(b.body, bytes.len() as u64, movie_timescale, 1)? {
+            if track.is_video && video_track.is_none() {
+                video_track = Some(track);
+            } else if !track.is_video && audio_track.is_none() {
+                audio_track = Some(track);
+            }
+        }
+    }
+    if video_track.is_none() && audio_track.is_none() {
+        return Err("mp4 container has no audio or video tracks".to_string());
+    }
+
+    let check_track_dts = |track: Option<&IndexedMp4Track>| -> (bool, i64, Option<i64>, usize) {
+        let Some(t) = track else {
+            return (true, 0, None, 0);
+        };
+        let monotonic = t.samples.windows(2).all(|w| w[1].dts_us >= w[0].dts_us);
+        let first_pts = t.samples.iter().map(|s| s.pts_us).min();
+        (monotonic, t.edit_offset_us, first_pts, t.samples.len())
+    };
+    let (video_dts_monotonic, video_edit_offset_us, video_first_pts_us, video_sample_count) =
+        check_track_dts(video_track.as_ref());
+    let (audio_dts_monotonic, audio_edit_offset_us, audio_first_pts_us, audio_sample_count) =
+        check_track_dts(audio_track.as_ref());
+
+    let mut placed: Vec<(u64, i64, bool)> = Vec::new();
+    if let Some(v) = &video_track {
+        for s in &v.samples {
+            placed.push((s.offset, s.dts_us.saturating_add(v.edit_offset_us), true));
+        }
+    }
+    if let Some(a) = &audio_track {
+        for s in &a.samples {
+            placed.push((s.offset, a.edit_offset_us.saturating_add(s.dts_us), false));
+        }
+    }
+    placed.sort_by_key(|&(offset, _, _)| offset);
+
+    let mut max_inversion = 0i64;
+    let mut max_dts_seen = i64::MIN;
+    let mut max_adjacent_gap = 0i64;
+    let mut prev: Option<(i64, bool)> = None;
+    for &(_, timeline_dts_us, is_video) in &placed {
+        if max_dts_seen != i64::MIN && timeline_dts_us < max_dts_seen {
+            max_inversion = max_inversion.max(max_dts_seen.saturating_sub(timeline_dts_us));
+        }
+        max_dts_seen = max_dts_seen.max(timeline_dts_us);
+        if let Some((prev_dts, prev_is_video)) = prev
+            && prev_is_video != is_video
+        {
+            max_adjacent_gap = max_adjacent_gap.max(timeline_dts_us.saturating_sub(prev_dts).abs());
+        }
+        prev = Some((timeline_dts_us, is_video));
+    }
+
+    let report = Mp4AvSyncReport {
+        video_edit_offset_us,
+        audio_edit_offset_us,
+        video_first_pts_us,
+        audio_first_pts_us,
+        video_sample_count,
+        audio_sample_count,
+        video_dts_monotonic,
+        audio_dts_monotonic,
+        max_interleave_dts_inversion_us: max_inversion,
+        max_adjacent_av_dts_gap_us: max_adjacent_gap,
+    };
+    if !video_dts_monotonic || !audio_dts_monotonic {
+        return Err("mp4 track dts sequence is non-monotonic".to_string());
+    }
+    if max_inversion > max_skew_us {
+        return Err(format!(
+            "mp4 a/v mdat interleave dts inversion {max_inversion}us exceeds {max_skew_us}us"
+        ));
+    }
+    Ok(report)
 }
 
 impl ProgressiveMediaDemuxer {
@@ -11548,5 +11808,205 @@ mod tests {
         assert_non_faststart_mp4_http_206_progressive_seek();
         assert_webm_and_wav_http_206_progressive_seek();
         assert_http_206_protocol_edge_cases();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_mp4_positive_and_negative_elst_round_trip() {
+        let vcfg = {
+            let mut c = VideoDecoderConfig::new("vp09.00.10.08");
+            c.coded_width = Some(320);
+            c.coded_height = Some(180);
+            c
+        };
+        let acfg = AudioDecoderConfig::new("mp4a.40.2", 48_000, 2);
+
+        // audio delayed +200ms relative to video: edts empty edit delays audio track
+        let mut mux = MediaSource::mp4_muxer();
+        for i in 0..12 {
+            mux.write_video_packet(&EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if i % 4 == 0 {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: i * 40_000,
+                    duration_us: Some(40_000),
+                    data: MediaBytes::from(vec![0x10 + i as u8; 128]),
+                },
+                decoder_config: (i == 0).then(|| vcfg.clone()),
+            })
+            .unwrap();
+        }
+        for i in 0..10 {
+            mux.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: 200_000 + i * 21_333,
+                    duration_us: Some(21_333),
+                    data: MediaBytes::from(vec![0x90 + i as u8; 96]),
+                },
+                decoder_config: (i == 0).then(|| acfg.clone()),
+            })
+            .unwrap();
+        }
+        let delayed_mp4 = mux.finish().expect("finish delayed av mp4");
+        let sync = verify_mp4_av_sync(&delayed_mp4, 1_500).expect("delayed av sync");
+        assert_eq!(sync.video_edit_offset_us, 0);
+        assert!(
+            (sync.audio_edit_offset_us - 200_000).abs() <= 1_000,
+            "expected ~200ms audio elst offset, got {}",
+            sync.audio_edit_offset_us
+        );
+        assert!(
+            sync.max_adjacent_av_dts_gap_us <= 45_000,
+            "unexpected interleave gap {}",
+            sync.max_adjacent_av_dts_gap_us
+        );
+        let demuxed = ContainerDemuxer::demux(&delayed_mp4).expect("demux delayed mp4");
+        assert_eq!(demuxed.video_chunks[0].timestamp_us, 0);
+        assert!((demuxed.audio_chunks[0].timestamp_us - 200_000).abs() <= 1_000);
+
+        // negative encoder priming on audio (-21333us) combined with b-frame ctts offset on video
+        let mut mux2 = MediaSource::mp4_muxer();
+        let v_pts = [0_i64, 80_000, 40_000, 120_000];
+        for (i, &pts) in v_pts.iter().enumerate() {
+            mux2.write_video_packet(&EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if i == 0 {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: pts,
+                    duration_us: Some(40_000),
+                    data: MediaBytes::from(vec![0x20 + i as u8; 110]),
+                },
+                decoder_config: (i == 0).then(|| vcfg.clone()),
+            })
+            .unwrap();
+        }
+        for i in 0..8 {
+            mux2.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: -21_333 + i * 21_333,
+                    duration_us: Some(21_333),
+                    data: MediaBytes::from(vec![0xA0 + i as u8; 80]),
+                },
+                decoder_config: (i == 0).then(|| acfg.clone()),
+            })
+            .unwrap();
+        }
+        let priming_mp4 = mux2.finish().expect("finish priming mp4");
+        let sync2 = verify_mp4_av_sync(&priming_mp4, 1_500).expect("priming av sync");
+        assert!(
+            (sync2.audio_edit_offset_us + 21_333).abs() <= 1_000,
+            "expected ~-21333us priming elst, got {}",
+            sync2.audio_edit_offset_us
+        );
+        let demuxed2 = ContainerDemuxer::demux(&priming_mp4).expect("demux priming mp4");
+        assert!((demuxed2.audio_chunks[0].timestamp_us + 21_333).abs() <= 1_000);
+        assert!((demuxed2.audio_chunks[1].timestamp_us).abs() <= 1_000);
+        assert_eq!(demuxed2.video_chunks[1].timestamp_us, 80_000);
+        assert_eq!(demuxed2.video_chunks[2].timestamp_us, 40_000);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_mp4_elst_v1_fragments_and_progressive_seek() {
+        // verify elst version 1 (64-bit) parser and fragmented moof application
+        let vcfg = {
+            let mut c = VideoDecoderConfig::new("vp09.00.10.08");
+            c.coded_width = Some(160);
+            c.coded_height = Some(90);
+            c
+        };
+        let acfg = AudioDecoderConfig::new("mp4a.40.2", 48_000, 1);
+        let mut mux = MediaSource::mp4_muxer();
+        for i in 0..6 {
+            mux.write_video_packet(&EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if i % 2 == 0 {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: i * 100_000,
+                    duration_us: Some(100_000),
+                    data: MediaBytes::from(vec![0x30 + i as u8; 160]),
+                },
+                decoder_config: (i == 0).then(|| vcfg.clone()),
+            })
+            .unwrap();
+        }
+        for i in 0..6 {
+            mux.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: 150_000 + i * 100_000,
+                    duration_us: Some(100_000),
+                    data: MediaBytes::from(vec![0xB0 + i as u8; 96]),
+                },
+                decoder_config: (i == 0).then(|| acfg.clone()),
+            })
+            .unwrap();
+        }
+        let mp4 = mux.finish().expect("finish seek elst mp4");
+        let (addr, stop, srv) = spawn_range_http_server(mp4.clone(), "\"elst-v1\"", "video/mp4");
+        let fetcher = Arc::new(TcpHttpRangeFetcher::new(addr, "127.0.0.1", "/elst.mp4"));
+        let mut prog = MediaSource::open_range_demuxer(fetcher, 512).expect("open elst mp4");
+        assert_eq!(prog.seek_audio(340_000), Some(1));
+        let a1 = prog.read_next_audio_chunk().unwrap().expect("a1");
+        assert!((a1.timestamp_us - 250_000).abs() <= 1_000);
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        // direct elst v1 fullbox parsing check (1.5s delay + 0.5s media trim = +1.0s offset)
+        let mut elst_body = Vec::new();
+        elst_body.extend_from_slice(&2u32.to_be_bytes());
+        elst_body.extend_from_slice(&1500u64.to_be_bytes());
+        elst_body.extend_from_slice(&(-1i64).to_be_bytes());
+        elst_body.extend_from_slice(&1i16.to_be_bytes());
+        elst_body.extend_from_slice(&0u16.to_be_bytes());
+        elst_body.extend_from_slice(&5000u64.to_be_bytes());
+        elst_body.extend_from_slice(&24_000i64.to_be_bytes());
+        elst_body.extend_from_slice(&1i16.to_be_bytes());
+        elst_body.extend_from_slice(&0u16.to_be_bytes());
+        let mut elst_box = Vec::new();
+        write_mp4_fullbox(&mut elst_box, b"elst", 1, 0, &elst_body);
+        let mut edts_box = Vec::new();
+        write_mp4_box(&mut edts_box, b"edts", &elst_box);
+        let edts_views = iter_mp4_boxes(&edts_box).unwrap();
+        let off = parse_mp4_edts_offset_us(&edts_views, 1_000, 48_000).expect("elst v1 parse");
+        assert_eq!(off, 1_000_000);
+
+        // corrupted truncated elst entry count must error cleanly
+        let mut bad_elst_body = Vec::new();
+        bad_elst_body.extend_from_slice(&5u32.to_be_bytes());
+        bad_elst_body.extend_from_slice(&[0u8; 12]);
+        let mut bad_elst = Vec::new();
+        write_mp4_fullbox(&mut bad_elst, b"elst", 0, 0, &bad_elst_body);
+        let mut bad_edts = Vec::new();
+        write_mp4_box(&mut bad_edts, b"edts", &bad_elst);
+        let bad_views = iter_mp4_boxes(&bad_edts).unwrap();
+        assert!(parse_mp4_edts_offset_us(&bad_views, 1_000, 48_000).is_err());
+
+        // intentionally swapped mdat interleave offsets trigger av sync error
+        let mut broken = mp4.clone();
+        if let Some(pos) = broken.windows(4).position(|w| w == b"stco") {
+            let off_v0 = read_be_u32(&broken, pos + 16).unwrap();
+            let off_v1 = read_be_u32(&broken, pos + 20).unwrap();
+            if off_v0 < off_v1 {
+                broken[pos + 16..pos + 20].copy_from_slice(&off_v1.to_be_bytes());
+                broken[pos + 20..pos + 24].copy_from_slice(&off_v0.to_be_bytes());
+                assert!(verify_mp4_av_sync(&broken, 1_500).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn mp4_elst_edit_list_and_av_lip_sync_interleave() {
+        assert_mp4_positive_and_negative_elst_round_trip();
+        assert_mp4_elst_v1_fragments_and_progressive_seek();
     }
 }
