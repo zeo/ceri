@@ -10898,7 +10898,18 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             {
                 None
             } else {
-                Some((content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0))
+                let stretch = item.align(style.align_items) == AlignItems::Stretch
+                    && !item.auto_margins[2]
+                    && !item.auto_margins[3];
+                let available = (available_cross.unwrap_or(content_width)
+                    - item.cross_margins(row)
+                    - item.cross_inner(row))
+                .max(0.0);
+                Some(if stretch {
+                    available
+                } else {
+                    intrinsic_width_of(item, false).min(available)
+                })
             }
         };
         item.base = match resolve_main(item.style.flex_basis)
@@ -23367,12 +23378,25 @@ enum BlockInlineTarget<'b, 'r, 'doc> {
 }
 
 impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
-    fn push_positioned(&mut self, child: Subject<'_>) {
+    fn push_positioned(&mut self, child: Subject<'_>, line: &InlineLine) {
         if child.generated.is_some() {
             return;
         }
         match self {
-            Self::Flow(host) => host.positioned.push((Subject::new(host.document, child.node), None)),
+            Self::Flow(host) => {
+                let static_y = if let Some(pending) = host.pending_margin.as_ref() {
+                    line.y + pending.total()
+                } else {
+                    line.y
+                };
+                let static_x = if line.used > 0.0 {
+                    host.content_x + line.used
+                } else {
+                    host.content_x
+                };
+                host.positioned
+                    .push((Subject::new(host.document, child.node), Some((static_x, static_y))));
+            }
             Self::Columns(host) => host.positioned.push(Subject::new(host.document, child.node)),
         }
     }
@@ -23435,7 +23459,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     }
     if style.position.is_out_of_flow() {
         if let Some(target) = split.as_deref_mut() {
-            target.push_positioned(input.node);
+            target.push_positioned(input.node, line);
         }
         return;
     }
@@ -25552,6 +25576,7 @@ fn inline_fragment_box(
     );
     fragment.tag = tag.clone();
     fragment.inline = true;
+    fragment.background_clip_text = style.background_clip_text;
     fragment.visible = style.visibility == Visibility::Visible;
     fragment.pointer_events = style.pointer_events;
     fragment.selectable = style.selectable;

@@ -2903,6 +2903,7 @@ impl Canvas {
     fn push_glyph_mask(
         &mut self,
         layout_box: &LayoutBox,
+        inline_runs: Option<&[TextRun]>,
         bounds: Option<DeviceBounds>,
         offset: (f32, f32),
     ) {
@@ -2921,7 +2922,17 @@ impl Canvas {
         let mask = match bounds {
             Some(bounds) => {
                 let mut layer = self.layer(bounds);
-                silhouettes(&mut layer, layout_box, offset);
+                if let Some(runs) = inline_runs {
+                    for run in runs {
+                        let solid = TextRun {
+                            color: Color::opaque(0, 0, 0),
+                            ..run.clone()
+                        };
+                        paint_glyphs(&mut layer, &solid, None, offset, true);
+                    }
+                } else {
+                    silhouettes(&mut layer, layout_box, offset);
+                }
                 let alpha = layer
                     .pixels
                     .as_chunks::<4>()
@@ -9892,6 +9903,19 @@ fn paint_box_surface(
     rect: Rect,
     opacity: f32,
 ) -> Option<Rect> {
+    paint_box_surface_with_runs(canvas, layout_box, None, images, clip, offset, rect, opacity)
+}
+
+fn paint_box_surface_with_runs(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    inline_runs: Option<&[TextRun]>,
+    images: &[ImageLayer],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    rect: Rect,
+    opacity: f32,
+) -> Option<Rect> {
     let content_clip = if layout_box.overflow.clips() || layout_box.is_document() {
         // a clip that leaves nothing still clips, where none would let the children paint anywhere
         Some(
@@ -9916,16 +9940,16 @@ fn paint_box_surface(
         paint_shadow(canvas, shadow, outer, surface, opacity, clip);
     }
     if layout_box.background_clip_text {
-        let area = Rect {
-            x: outer.x,
-            y: outer.y,
-            width: outer.width,
-            height: outer.height,
-        };
-        let bounds = DeviceBounds::of(canvas, area, clip);
-        canvas.push_glyph_mask(layout_box, bounds, offset);
-        paint_backgrounds(canvas, layout_box, images, outer, surface, opacity, clip);
-        canvas.pop_mask();
+        paint_box_surface_clipped(
+            canvas,
+            layout_box,
+            inline_runs,
+            images,
+            clip,
+            offset,
+            rect,
+            opacity,
+        );
     } else {
         paint_backgrounds(canvas, layout_box, images, outer, surface, opacity, clip);
     }
@@ -10825,9 +10849,26 @@ fn paint_inline_fragments(
             continue;
         }
         let rect = visual_rect_for(fragment, offset);
-        paint_box_surface(
+        let frag_runs = fragment.background_clip_text.then(|| {
+            // an inline fragment stores its glyphs in its parent block's text runs
+            layout_box
+                .text
+                .iter()
+                .filter(|run| {
+                    let mid_x = run.x + run.width * 0.5;
+                    let mid_y = run.y + run.font_size * 0.5;
+                    mid_x >= fragment.rect.x
+                        && mid_x <= fragment.rect.right()
+                        && mid_y >= fragment.rect.y
+                        && mid_y <= fragment.rect.bottom()
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        paint_box_surface_with_runs(
             canvas,
             fragment,
+            frag_runs.as_deref(),
             images,
             clip,
             offset,
@@ -10836,6 +10877,30 @@ fn paint_inline_fragments(
         );
         paint_outline(canvas, fragment, rect, fragment.opacity, clip);
     }
+}
+
+fn paint_box_surface_clipped(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    inline_runs: Option<&[TextRun]>,
+    images: &[ImageLayer],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    rect: Rect,
+    opacity: f32,
+) {
+    let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
+    let surface = outer.inset(layout_box.border.widths);
+    let area = Rect {
+        x: outer.x,
+        y: outer.y,
+        width: outer.width,
+        height: outer.height,
+    };
+    let bounds = DeviceBounds::of(canvas, area, clip);
+    canvas.push_glyph_mask(layout_box, inline_runs, bounds, offset);
+    paint_backgrounds(canvas, layout_box, images, outer, surface, opacity, clip);
+    canvas.pop_mask();
 }
 
 fn paint_box_text(

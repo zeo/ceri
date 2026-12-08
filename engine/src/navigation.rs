@@ -15051,6 +15051,8 @@ A</div>
             "https://vuejs.org/",
             "https://esbuild.github.io/",
             "https://www.typescriptlang.org/",
+            "https://go.dev/",
+            "https://gleam.run/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15102,6 +15104,120 @@ A</div>
                 .expect("spawn smoke worker");
             handle.join().expect("smoke worker should finish");
         }
+    }
+
+    #[test]
+    fn wave14_inline_clip_mask_col_flex_balance_and_inline_abs_static() {
+        struct Provider;
+        impl ResourceProvider for Provider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                _request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let html = r#"<!doctype html><html><head><style>
+                    body { margin: 0; background: #fff; }
+                    .col-flex { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; width: 420px; }
+                    .col-flex h1 { margin: 0; font-size: 40px; line-height: 1.2; text-wrap: balance; }
+                    .accent {
+                        background: -webkit-linear-gradient(315deg, #42d392 25%, #647eff);
+                        background-clip: text;
+                        -webkit-background-clip: text;
+                        -webkit-text-fill-color: transparent;
+                    }
+                    .sub { margin: 0; font-size: 16px; }
+                    pre.twoslash { position: relative; margin: 0; font-size: 14px; line-height: 1.4; }
+                    pre .line { display: block; height: 20px; }
+                    pre .error, pre .error-behind { display: block; margin-top: 8px; height: 24px; }
+                    pre .error { position: absolute; }
+                </style></head><body>
+                    <div class="col-flex">
+                        <h1 id="hero-h1">The <span id="accent" class="accent">Progressive</span> JavaScript Framework</h1>
+                        <p id="hero-sub" class="sub">Subtitle paragraph below multi-line heading.</p>
+                    </div>
+                    <pre class="twoslash"><code><div class="line" id="line0">const x = 1;</div><div class="line" id="line1">console.log(x);</div><span id="err" class="error">Missing prop</span><span id="behind" class="error-behind">Missing prop</span></code></pre>
+                </body></html>"#;
+                Ok(Some(ResourceResponse::new(
+                    200,
+                    "text/html",
+                    BTreeMap::new(),
+                    html.as_bytes().to_vec(),
+                )?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://example.test/")
+            .expect("navigate should succeed");
+        let _ = browser.layout(viewport).expect("layout should succeed");
+        let painted = browser.paint(viewport).expect("paint should succeed");
+        let json = browser
+            .evaluate_script(
+                r#"(() => {
+                    const accent = document.getElementById("accent").getBoundingClientRect();
+                    const h1 = document.getElementById("hero-h1").getBoundingClientRect();
+                    const sub = document.getElementById("hero-sub").getBoundingClientRect();
+                    const line1 = document.getElementById("line1").getBoundingClientRect();
+                    const err = document.getElementById("err").getBoundingClientRect();
+                    const behind = document.getElementById("behind").getBoundingClientRect();
+                    return JSON.stringify({
+                        ax: Math.floor(accent.left),
+                        ay: Math.floor(accent.top),
+                        aw: Math.ceil(accent.width),
+                        ah: Math.ceil(accent.height),
+                        h1Bottom: h1.bottom,
+                        subTop: sub.top,
+                        line1Bottom: line1.bottom,
+                        errTop: err.top,
+                        behindTop: behind.top
+                    });
+                })()"#,
+            )
+            .expect("eval should succeed");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let h1_bottom = v["h1Bottom"].as_f64().unwrap();
+        let sub_top = v["subTop"].as_f64().unwrap();
+        assert!(
+            sub_top >= h1_bottom + 15.0,
+            "wrapped col-flex heading must clear subtitle: h1Bottom={h1_bottom} subTop={sub_top}"
+        );
+        let line1_bottom = v["line1Bottom"].as_f64().unwrap();
+        let err_top = v["errTop"].as_f64().unwrap();
+        let behind_top = v["behindTop"].as_f64().unwrap();
+        assert!(
+            err_top >= line1_bottom + 7.5 && (err_top - behind_top).abs() < 0.5,
+            "inline absolute child static y must sit after preceding block lines: line1Bottom={line1_bottom} errTop={err_top} behindTop={behind_top}"
+        );
+        let x0 = v["ax"].as_u64().unwrap() as u32;
+        let y0 = v["ay"].as_u64().unwrap() as u32;
+        let x1 = x0 + v["aw"].as_u64().unwrap() as u32;
+        let y1 = y0 + v["ah"].as_u64().unwrap() as u32;
+        let (mut white, mut colored) = (0_usize, 0_usize);
+        let px = painted.rgba_pixels();
+        for py in y0..y1.min(painted.height()) {
+            for px_x in x0..x1.min(painted.width()) {
+                let idx = (py as usize * painted.width() as usize + px_x as usize) * 4;
+                let [r, g, b, _] = [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]];
+                if r > 245 && g > 245 && b > 245 {
+                    white += 1;
+                } else if g > r.saturating_add(30) || b > r.saturating_add(30) {
+                    colored += 1;
+                }
+            }
+        }
+        assert!(
+            colored > 80 && white > colored,
+            "inline background-clip:text must mask to glyph alpha without filling a solid box: white={white} colored={colored}"
+        );
     }
 
     #[test]
