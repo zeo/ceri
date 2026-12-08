@@ -20395,7 +20395,11 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
             }
             _ => false,
         },
-        "z-index" => lower == "auto" || single_number().is_some_and(|number| number.fract() == 0.0),
+        "z-index" => {
+            lower == "auto"
+                || single_number().is_some_and(|number| number.fract() == 0.0)
+                || parse_z_index(&lower).is_some()
+        }
         "order" => single_number().is_some_and(|number| number.fract() == 0.0),
         "flex-grow" | "flex-shrink" => single_number().is_some_and(|number| number >= 0.0),
         "line-height" => {
@@ -22865,9 +22869,16 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     let open = value.find('(')?;
     let name = value[..open].trim().to_ascii_lowercase();
     let arguments = value[open + 1..].strip_suffix(')')?;
-    let (repeating, name) = match name.strip_prefix("repeating-") {
-        Some(name) => (true, name),
-        None => (false, name.as_str()),
+    let (prefixed, rest_name) = if let Some(rest) = name.strip_prefix("-webkit-") {
+        (true, rest)
+    } else if let Some(rest) = name.strip_prefix("-moz-").or_else(|| name.strip_prefix("-o-")) {
+        (true, rest)
+    } else {
+        (false, name.as_str())
+    };
+    let (repeating, kind_name) = match rest_name.strip_prefix("repeating-") {
+        Some(rest) => (true, rest),
+        None => (false, rest_name),
     };
     let parts = split_top_level(arguments);
     let first = parts.first()?.trim();
@@ -22879,15 +22890,22 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
             center: (Length::percent(50.0), Length::percent(50.0)),
         }))
     };
-    let (kind, stops) = match name {
+    let (kind, stops) = match kind_name {
         "linear-gradient" => {
+            let parsed_dir = if first_clean.is_empty() {
+                None
+            } else if prefixed {
+                parse_legacy_linear_direction(&first_clean)
+            } else {
+                parse_linear_direction(&first_clean)
+            };
             if first_clean.is_empty() {
                 if interpolation.is_some() {
                     (GradientKind::Linear(180.0), &parts[1..])
                 } else {
                     return None;
                 }
-            } else if let Some(kind) = parse_linear_direction(&first_clean) {
+            } else if let Some(kind) = parsed_dir {
                 (kind, &parts[1..])
             } else if interpolation.is_some() {
                 return None;
@@ -22947,12 +22965,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     })
 }
 
-fn parse_linear_direction(value: &str) -> Option<GradientKind> {
-    let value = value.to_ascii_lowercase();
-    let Some(side) = value.strip_prefix("to ") else {
-        return crate::transform::parse_angle(&value)
-            .map(|angle| GradientKind::Linear(angle.to_degrees()));
-    };
+fn parse_side_keywords(side: &str) -> Option<(f32, f32)> {
     let (mut x, mut y) = (0.0_f32, 0.0_f32);
     for word in side.split_whitespace() {
         match word {
@@ -22963,12 +22976,38 @@ fn parse_linear_direction(value: &str) -> Option<GradientKind> {
             _ => return None,
         }
     }
-    Some(match (x, y) {
-        (0.0, 0.0) => return None,
+    (x != 0.0 || y != 0.0).then_some((x, y))
+}
+
+fn gradient_kind_from_vector(x: f32, y: f32) -> GradientKind {
+    match (x, y) {
         (0.0, y) => GradientKind::Linear(if y < 0.0 { 0.0 } else { 180.0 }),
         (x, 0.0) => GradientKind::Linear(if x > 0.0 { 90.0 } else { 270.0 }),
         (x, y) => GradientKind::Corner(x, y),
-    })
+    }
+}
+
+fn parse_linear_direction(value: &str) -> Option<GradientKind> {
+    let value = value.to_ascii_lowercase();
+    let Some(side) = value.strip_prefix("to ") else {
+        return crate::transform::parse_angle(&value)
+            .map(|angle| GradientKind::Linear(angle.to_degrees()));
+    };
+    let (x, y) = parse_side_keywords(side)?;
+    Some(gradient_kind_from_vector(x, y))
+}
+
+fn parse_legacy_linear_direction(value: &str) -> Option<GradientKind> {
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("to ") {
+        return parse_linear_direction(&lower);
+    }
+    if let Some(angle) = crate::transform::parse_angle(&lower) {
+        // legacy prefixed linear-gradient angles start from east counter-clockwise
+        return Some(GradientKind::Linear((90.0 - angle.to_degrees()).rem_euclid(360.0)));
+    }
+    let (from_x, from_y) = parse_side_keywords(&lower)?;
+    Some(gradient_kind_from_vector(-from_x, -from_y))
 }
 
 // the shape, size and center ahead of a radial gradient's stops
@@ -24848,7 +24887,8 @@ fn resolve_custom_value_into<'a>(
         {
             output.insert(sub_start, ' ');
         }
-        prev_was_var = output.len() > sub_start;
+        let gap_empty = cursor == start;
+        prev_was_var = output.len() > sub_start || (prev_was_var && gap_empty);
         cursor = close + 1;
         next = find_var_function(&value[cursor..]).map(|relative| cursor + relative);
     }
@@ -24916,9 +24956,8 @@ fn parse_var_arguments(value: &str) -> Option<(&str, Option<&str>)> {
     if !name.starts_with("--") || name.len() == 2 {
         return None;
     }
-    let fallback = comma
-        .map(|index| value[index + 1..].trim())
-        .filter(|fallback| !fallback.is_empty());
+    // var(--name,) with an explicit empty fallback substitutes to empty text per css variables
+    let fallback = comma.map(|index| value[index + 1..].trim());
     Some((name, fallback))
 }
 
@@ -24927,7 +24966,24 @@ fn parse_z_index(value: &str) -> Option<i32> {
     if value.eq_ignore_ascii_case("auto") {
         return None;
     }
-    value.parse().ok()
+    if let Ok(number) = value.parse::<i32>() {
+        return Some(number);
+    }
+    if let Some(expr) = ascii_lower(value)
+        .strip_prefix("calc(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        && let Some(terms) = parse_length_sum(expr)
+        && terms.em == 0.0
+        && terms.rem == 0.0
+        && terms.percent == 0.0
+        && terms.viewport_width == 0.0
+        && terms.viewport_height == 0.0
+        && terms.zero_width == 0.0
+        && terms.px.is_finite()
+    {
+        return Some(terms.px.round() as i32);
+    }
+    None
 }
 
 fn parse_gap_length(value: &str) -> Option<Length> {

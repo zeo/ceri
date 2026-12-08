@@ -15049,6 +15049,8 @@ A</div>
             "https://tauri.app/",
             "https://deno.com/",
             "https://vuejs.org/",
+            "https://esbuild.github.io/",
+            "https://www.typescriptlang.org/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15100,6 +15102,118 @@ A</div>
                 .expect("spawn smoke worker");
             handle.join().expect("smoke worker should finish");
         }
+    }
+
+    #[test]
+    fn wave13_webkit_gradient_text_calc_z_index_and_empty_var_fallback() {
+        struct Provider;
+        impl ResourceProvider for Provider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                _request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let html = r#"<!doctype html><html><head><style>
+                    * { --tw-blur: initial; --tw-brightness: initial; --a: 4px; --c: 12px; }
+                    body { margin: 0; background: #fff; }
+                    h1 { font-size: 64px; margin: 0; color: #213547; }
+                    .accent {
+                        background: -webkit-linear-gradient(315deg, #42d392 25%, #647eff);
+                        background-clip: text;
+                        -webkit-background-clip: text;
+                        -webkit-text-fill-color: transparent;
+                    }
+                    .blur-box {
+                        position: relative;
+                        width: 120px;
+                        height: 40px;
+                        --tw-blur: blur(8px);
+                        filter: var(--tw-blur,) var(--tw-brightness,);
+                        z-index: calc(10 * -1);
+                        padding: var(--a)var(--b,)var(--c);
+                    }
+                </style></head><body>
+                    <h1>The <span id="accent" class="accent">Progressive</span> Framework</h1>
+                    <div id="blur-box" class="blur-box" data-mode="test">x</div>
+                </body></html>"#;
+                Ok(Some(ResourceResponse::new(
+                    200,
+                    "text/html",
+                    BTreeMap::new(),
+                    html.as_bytes().to_vec(),
+                )?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 800.0,
+            height: 400.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://example.test/")
+            .expect("navigate should succeed");
+        let _ = browser.layout(viewport).expect("layout should succeed");
+        let painted = browser.paint(viewport).expect("paint should succeed");
+        let rect_json = browser
+            .evaluate_script(
+                r#"(() => {
+                    const accent = document.getElementById("accent");
+                    const r = accent.getBoundingClientRect();
+                    const bb = document.getElementById("blur-box");
+                    const bbCs = getComputedStyle(bb);
+                    const attrs = {};
+                    for (let i = 0; i < bb.attributes.length; i++) {
+                        const a = bb.attributes[i];
+                        attrs[a.nodeName] = [a.nodeValue, a.nodeType, a.textContent];
+                    }
+                    return JSON.stringify({
+                        x: Math.floor(r.left),
+                        y: Math.floor(r.top),
+                        w: Math.ceil(r.width),
+                        h: Math.ceil(r.height),
+                        zIndex: bbCs.zIndex,
+                        padTop: bbCs.paddingTop,
+                        padRight: bbCs.paddingRight,
+                        zSupports: CSS.supports("z-index", "calc(10 * -1)"),
+                        attrs
+                    });
+                })()"#,
+            )
+            .expect("eval should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&rect_json).expect("json");
+        assert_eq!(parsed["zIndex"], "-10");
+        assert_eq!(parsed["zSupports"], true);
+        assert_eq!(parsed["padTop"], "4px");
+        assert_eq!(parsed["padRight"], "12px");
+        assert_eq!(parsed["attrs"]["class"][0], "blur-box");
+        assert_eq!(parsed["attrs"]["class"][1], 2);
+        assert_eq!(parsed["attrs"]["data-mode"][0], "test");
+        // confirm gradient pixels from #42d392/#647eff painted inside the transparent-fill span
+        let x0 = parsed["x"].as_u64().unwrap() as u32;
+        let y0 = parsed["y"].as_u64().unwrap() as u32;
+        let x1 = x0 + parsed["w"].as_u64().unwrap() as u32;
+        let y1 = y0 + parsed["h"].as_u64().unwrap() as u32;
+        let mut green_blue_pixels = 0_usize;
+        let w = painted.width();
+        let px = painted.rgba_pixels();
+        for py in y0..y1.min(painted.height()) {
+            for px_x in x0..x1.min(w) {
+                let idx = (py as usize * w as usize + px_x as usize) * 4;
+                let [r, g, b, _a] = [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]];
+                if g > r.saturating_add(40) || b > r.saturating_add(40) {
+                    green_blue_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            green_blue_pixels > 50,
+            "expected -webkit-linear-gradient text-clipped pixels, got {green_blue_pixels}"
+        );
     }
 
     #[test]

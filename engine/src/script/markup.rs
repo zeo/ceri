@@ -257,9 +257,14 @@ impl ScriptRuntime {
         for (index, (name, value)) in attrs.into_iter().enumerate() {
             let attr = self.object_from_entries(vec![
                 ("name".to_string(), Value::String(name.clone().into())),
+                ("nodeName".to_string(), Value::String(name.clone().into())),
                 ("localName".to_string(), Value::String(name.clone().into())),
-                ("value".to_string(), Value::String(value.into())),
+                ("value".to_string(), Value::String(value.clone().into())),
+                ("nodeValue".to_string(), Value::String(value.clone().into())),
+                ("textContent".to_string(), Value::String(value.into())),
+                ("nodeType".to_string(), Value::Number(2.0)),
                 ("namespaceURI".to_string(), Value::Null),
+                ("prefix".to_string(), Value::Null),
                 ("specified".to_string(), Value::Bool(true)),
             ]);
             map.define(index.to_string(), Property::data(attr.clone()));
