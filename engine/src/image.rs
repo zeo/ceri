@@ -386,7 +386,8 @@ fn parse_svg_document(
     let root = document
         .element(root_node)
         .expect("the svg root is an element");
-    let (_, _, view_width, view_height) = crate::svg::view_box(root)
+    let view_box = crate::svg::view_box(root);
+    let (_, _, view_width, view_height) = view_box
         .or_else(|| {
             let width = root.attr("width").and_then(parse_scalar)?;
             let height = root.attr("height").and_then(parse_scalar)?;
@@ -402,18 +403,35 @@ fn parse_svg_document(
             "SVG view box must be positive and finite".to_string(),
         ));
     }
-    let width = parse_dimension(
-        root.attr("width")
-            .and_then(parse_scalar)
-            .unwrap_or(view_width),
-        "width",
-    )?;
-    let height = parse_dimension(
-        root.attr("height")
-            .and_then(parse_scalar)
-            .unwrap_or(view_height),
-        "height",
-    )?;
+    let mut raw_width = root
+        .attr("width")
+        .and_then(parse_scalar)
+        .unwrap_or(view_width);
+    let mut raw_height = root
+        .attr("height")
+        .and_then(parse_scalar)
+        .unwrap_or(view_height);
+    if view_box.is_some()
+        && raw_width.is_finite()
+        && raw_height.is_finite()
+        && raw_width > 0.0
+        && raw_height > 0.0
+        && raw_width <= MAX_RASTER_DIMENSION as f32
+        && raw_height <= MAX_RASTER_DIMENSION as f32
+    {
+        // scale oversized nominal svg sizes proportionally when viewbox defines coordinate mapping
+        let area = f64::from(raw_width) * f64::from(raw_height);
+        let scale = (f64::from(MAX_IMAGE_DIMENSION) / f64::from(raw_width))
+            .min(f64::from(MAX_IMAGE_DIMENSION) / f64::from(raw_height))
+            .min((MAX_IMAGE_PIXELS as f64 / area).sqrt())
+            .min(1.0);
+        if scale < 1.0 {
+            raw_width = (f64::from(raw_width) * scale).floor().max(1.0) as f32;
+            raw_height = (f64::from(raw_height) * scale).floor().max(1.0) as f32;
+        }
+    }
+    let width = parse_dimension(raw_width, "width")?;
+    let height = parse_dimension(raw_height, "height")?;
     if (width as usize).saturating_mul(height as usize) > MAX_IMAGE_PIXELS {
         return Err(ImageError("SVG image is too large".to_string()));
     }

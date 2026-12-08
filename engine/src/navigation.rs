@@ -15053,6 +15053,8 @@ A</div>
             "https://www.typescriptlang.org/",
             "https://go.dev/",
             "https://gleam.run/",
+            "https://elixir-lang.org/",
+            "https://starlight.astro.build/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15104,6 +15106,116 @@ A</div>
                 .expect("spawn smoke worker");
             handle.join().expect("smoke worker should finish");
         }
+    }
+
+    #[test]
+    fn wave15_css_clip_rect_and_oversized_viewbox_svg() {
+        struct Provider;
+        impl ResourceProvider for Provider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                _request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let svg_uri = "data:image/svg+xml,%3Csvg%20width%3D%222119%22%20height%3D%222500%22%20viewBox%3D%220%200%20256%20302%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Crect%20width%3D%22256%22%20height%3D%22302%22%20fill%3D%22%232790C3%22%2F%3E%3C%2Fsvg%3E";
+                let html = format!(
+                    r##"<!doctype html><html><head><style>
+                    body {{ margin: 0; background: #fff; }}
+                    .skip-hidden {{
+                        position: absolute;
+                        top: 0; left: 0;
+                        width: 140px; height: 32px;
+                        background: #ff0000;
+                        clip: rect(0 0 0 0);
+                    }}
+                    .skip-comma {{
+                        position: fixed;
+                        top: 40px; left: 0;
+                        width: 120px; height: 24px;
+                        background: #00ff00;
+                        clip: rect(1px, 1px, 1px, 1px);
+                    }}
+                    .skip-unset {{
+                        position: absolute;
+                        top: 80px; left: 0;
+                        width: 80px; height: 24px;
+                        background: #0000ff;
+                        clip: rect(0 0 0 0);
+                        clip: unset;
+                    }}
+                    .static-clip {{
+                        position: static;
+                        width: 60px; height: 20px;
+                        margin-top: 120px;
+                        background: #222222;
+                        clip: rect(0 0 0 0);
+                    }}
+                    img.logo {{
+                        display: block;
+                        margin-top: 10px;
+                        height: auto;
+                        width: auto;
+                        max-height: 32px;
+                        max-width: 150px;
+                    }}
+                </style></head><body>
+                    <a id="skip1" class="skip-hidden" href="#main">Skip</a>
+                    <a id="skip2" class="skip-comma" href="#main">Skip2</a>
+                    <a id="skip3" class="skip-unset" href="#main">Shown</a>
+                    <div id="stat" class="static-clip"></div>
+                    <img id="logo" class="logo" height="48" width="30%" src="{svg_uri}" alt="">
+                </body></html>"##
+                );
+                Ok(Some(ResourceResponse::new(
+                    200,
+                    "text/html",
+                    BTreeMap::new(),
+                    html.into_bytes(),
+                )?))
+            }
+        }
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
+            .with_web_mode(true);
+        let viewport = Size { width: 400.0, height: 300.0 };
+        browser.set_viewport(viewport, 1.0);
+        browser.navigate("https://example.test/").expect("nav");
+        browser.layout(viewport).expect("layout");
+        let painted = browser.paint(viewport).expect("paint");
+        let px = painted.rgba_pixels();
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let idx = (y as usize * painted.width() as usize + x as usize) * 4;
+            [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]]
+        };
+
+        // clip: rect(0 0 0 0) and rect(1px, 1px, 1px, 1px) hide abspos/fixed boxes completely
+        assert_eq!(at(20, 12), [255, 255, 255, 255]);
+        assert_eq!(at(20, 50), [255, 255, 255, 255]);
+        assert_eq!(
+            browser
+                .evaluate_script("document.elementFromPoint(20, 12)?.id || ''")
+                .as_deref(),
+            Ok("")
+        );
+        // clip: unset restores painting and static ignores clip
+        assert_eq!(at(60, 90), [0, 0, 255, 255]);
+        assert_eq!(at(20, 130), [34, 34, 34, 255]);
+
+        // 2119x2500 svg with viewBox scales within raster cap and paints its #2790C3 fill
+        let mut blue_pixels = 0usize;
+        for y in 140..200 {
+            for x in 0..80 {
+                let [r, _, b, _] = at(x, y);
+                if b > 180 && r < 80 {
+                    blue_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            blue_pixels > 400,
+            "oversized viewbox svg logo must rasterize and paint cleanly: blue_pixels={blue_pixels}"
+        );
     }
 
     #[test]

@@ -4154,22 +4154,18 @@ fn make_vt_box(
     let radii = resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size);
     let border = BoxBorder::of(style);
     let b = border.widths;
-    let clip_path = style
-        .clip_path
-        .and_then(|cp| {
-            cp.resolve_in_boxes(
-                crate::clip_path::ClipBoxes {
-                    width: rect.width,
-                    height: rect.height,
-                    border: [b.top, b.right, b.bottom, b.left],
-                    padding: [0.0; 4],
-                    margin: [0.0; 4],
-                    radii,
-                },
-                font_size,
-            )
-        })
-        .map(Box::new);
+    let clip_path = resolve_box_clip(
+        style,
+        crate::clip_path::ClipBoxes {
+            width: rect.width,
+            height: rect.height,
+            border: [b.top, b.right, b.bottom, b.left],
+            padding: [0.0; 4],
+            margin: [0.0; 4],
+            radii,
+        },
+        font_size,
+    );
     let transform = if style.has_transform() {
         let matrix = [
             style.translate_property,
@@ -6777,6 +6773,9 @@ fn hit_test_non_context(
     }
     let visual_offset = visual_offset_for(layout, ancestor_offset);
     let rect = visual_rect_for(layout, ancestor_offset);
+    if !inside_clip_path(layout, rect, x, y) {
+        return None;
+    }
     if inside_overflow_corners(layout, rect, x, y)
         && let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset)
     {
@@ -22138,29 +22137,64 @@ fn preserves_3d(style: &Style, box_opacity: f32) -> bool {
             .all(|axis| axis == Overflow::Visible)
 }
 
+// css 2.1 clip applies only to abspos and fixed elements alongside any clip-path
+fn resolve_box_clip(
+    style: &Style,
+    boxes: crate::clip_path::ClipBoxes,
+    font_size: f32,
+) -> Option<Box<crate::clip_path::ClipRegion>> {
+    use crate::clip_path::ClipRegion;
+    let path_region = style
+        .clip_path
+        .and_then(|path| path.resolve_in_boxes(boxes, font_size));
+    let clip_region = matches!(style.position, Position::Absolute | Position::Fixed)
+        .then_some(style.clip)
+        .flatten()
+        .and_then(|clip| clip.resolve_in_boxes(boxes, font_size));
+    match (path_region, clip_region) {
+        (None, None) => None,
+        (Some(region), None) | (None, Some(region)) => Some(Box::new(region)),
+        (Some(path), Some(clip)) if path.is_empty() || clip.is_empty() => Some(Box::new(
+            ClipRegion::Rounded(Rect::default(), [(0.0, 0.0); 4]),
+        )),
+        (Some(ClipRegion::Rounded(a, radii)), Some(ClipRegion::Rounded(b, _))) => {
+            let x = a.x.max(b.x);
+            let y = a.y.max(b.y);
+            let right = (a.x + a.width).min(b.x + b.width);
+            let bottom = (a.y + a.height).min(b.y + b.height);
+            Some(Box::new(ClipRegion::Rounded(
+                Rect {
+                    x,
+                    y,
+                    width: (right - x).max(0.0),
+                    height: (bottom - y).max(0.0),
+                },
+                radii,
+            )))
+        }
+        (Some(path), Some(_)) => Some(Box::new(path)),
+    }
+}
+
 // resolves the transform properties and clip-path against the box geometry
 fn apply_transform(layout: &mut LayoutBox, style: &Style, font_size: f32) {
     use crate::transform::Matrix;
     let (width, height) = (layout.rect.width, layout.rect.height);
-    layout.clip_path = style
-        .clip_path
-        .and_then(|path| {
-            let pad = resolve_edges(style.padding, width, font_size);
-            let b = layout.border.widths;
-            let m = layout.margin;
-            path.resolve_in_boxes(
-                crate::clip_path::ClipBoxes {
-                    width,
-                    height,
-                    border: [b.top, b.right, b.bottom, b.left],
-                    padding: [pad.top, pad.right, pad.bottom, pad.left],
-                    margin: [m.top, m.right, m.bottom, m.left],
-                    radii: layout.radii,
-                },
-                font_size,
-            )
-        })
-        .map(Box::new);
+    let pad = resolve_edges(style.padding, width, font_size);
+    let b = layout.border.widths;
+    let m = layout.margin;
+    layout.clip_path = resolve_box_clip(
+        style,
+        crate::clip_path::ClipBoxes {
+            width,
+            height,
+            border: [b.top, b.right, b.bottom, b.left],
+            padding: [pad.top, pad.right, pad.bottom, pad.left],
+            margin: [m.top, m.right, m.bottom, m.left],
+            radii: layout.radii,
+        },
+        font_size,
+    );
     if style.has_transform() {
         let matrix = [
             style.translate_property,
@@ -27020,6 +27054,7 @@ fn layout_foreign_object_subtree(
     container_style.rotate_property = None;
     container_style.scale_property = None;
     container_style.clip_path = None;
+    container_style.clip = None;
 
     let parent = ParentStyle {
         font_size: fo_font_size,

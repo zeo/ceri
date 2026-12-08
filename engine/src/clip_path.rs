@@ -250,6 +250,47 @@ impl ClipPath {
         ))
     }
 
+    // css 2.1 clip accepts `auto` or `rect(t, r, b, l)` with spaces or commas
+    pub(crate) fn parse_legacy_clip(value: &str) -> Option<Option<Self>> {
+        let source = value.trim();
+        if source.eq_ignore_ascii_case("auto") {
+            return Some(None);
+        }
+        let rest = source
+            .get(..5)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("rect("))
+            .map(|_| &source[5..])?;
+        let inner = rest.strip_suffix(')')?;
+        let key = format!("__legacy_clip:{source}");
+        if let Some(id) = CLIP_PATHS.with(|paths| paths.borrow().find(&key)) {
+            return Some(Some(Self(id)));
+        }
+        let parts: Vec<&str> = if inner.contains(',') {
+            inner.split(',').map(str::trim).collect()
+        } else {
+            split_words(inner)
+        };
+        let [t, r, b, l] = parts.as_slice() else {
+            return None;
+        };
+        let coord = |word: &str| {
+            if word.eq_ignore_ascii_case("auto") {
+                Some(Length::Auto)
+            } else {
+                parse_length(word).filter(|len| !matches!(len, Length::Auto | Length::Percent(_)))
+            }
+        };
+        let spec = Rc::new(ClipSpec {
+            reference_box: ReferenceBox::Border,
+            shape: Shape::Rect(
+                [coord(t)?, coord(r)?, coord(b)?, coord(l)?],
+                Box::new(SQUARE_CORNERS),
+            ),
+        });
+        let id = CLIP_PATHS.with(|paths| paths.borrow_mut().insert(&key, spec));
+        Some(Some(Self(id)))
+    }
+
     #[cfg(test)]
     pub(crate) fn resolve(self, width: f32, height: f32, font_size: f32) -> Option<ClipRegion> {
         self.resolve_in_boxes(

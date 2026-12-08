@@ -8877,6 +8877,17 @@ fn paint_non_context_subtree_multi(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let pushed_clip = if skip.is_none()
+        && let Some(region) = &layout_box.clip_path
+    {
+        if region.is_empty() {
+            return;
+        }
+        canvas.push_clip_path(region, (rect.x, rect.y));
+        true
+    } else {
+        false
+    };
     if skip.is_none() {
         paint_box_surface_multi(
             canvas,
@@ -8935,6 +8946,9 @@ fn paint_non_context_subtree_multi(
             );
             paint_outline(canvas, layout_box, rect, layout_box.opacity, Some(clip));
         }
+    }
+    if pushed_clip {
+        canvas.pop_mask();
     }
 }
 
@@ -9833,6 +9847,17 @@ fn paint_non_context_subtree(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let pushed_clip = if skip.is_none()
+        && let Some(region) = &layout_box.clip_path
+    {
+        if region.is_empty() {
+            return;
+        }
+        canvas.push_clip_path(region, (rect.x, rect.y));
+        true
+    } else {
+        false
+    };
     let content_clip = if skip.is_some() {
         if layout_box.overflow.clips() || layout_box.is_document() {
             Some(
@@ -9891,6 +9916,9 @@ fn paint_non_context_subtree(
             clip,
         );
         paint_outline(canvas, layout_box, rect, layout_box.opacity, clip);
+    }
+    if pushed_clip {
+        canvas.pop_mask();
     }
 }
 

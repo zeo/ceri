@@ -5271,6 +5271,7 @@ pub(crate) struct Style {
     pub perspective_origin: (Length, Length),
     pub backface_hidden: bool,
     pub(crate) clip_path: Option<crate::clip_path::ClipPath>,
+    pub(crate) clip: Option<crate::clip_path::ClipPath>,
     pub(crate) anchor: Option<AnchorStyle>,
     pub(crate) multicol: Option<MultiColStyle>,
     pub(crate) counter_ops: Option<CounterOpsStyle>,
@@ -5518,6 +5519,7 @@ impl Style {
             perspective_origin: (Length::percent(50.0), Length::percent(50.0)),
             backface_hidden: false,
             clip_path: None,
+            clip: None,
             anchor: None,
             multicol: None,
             counter_ops: None,
@@ -19558,6 +19560,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
             style.clip_path = from.clip_path;
             style.svg.set_clip_path_url(from.svg.clip_path_url());
         }
+        "clip" => style.clip = from.clip,
         "mask" => {
             style.masks = from.masks;
             style.svg.set_mask_url(from.svg.mask_url());
@@ -20472,6 +20475,12 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || crate::svg::parse_url_ref(value).is_some()
                 || crate::clip_path::ClipPath::parse(value).is_some()
         }
+        "clip" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::clip_path::ClipPath::parse_legacy_clip(value).is_some()
+        }
         "filter" | "backdrop-filter" => parse_filter_list(value).is_some(),
         "content-visibility" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -20992,6 +21001,15 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
             && crate::clip_path::ClipPath::parse(value).is_none()
         {
             return Err(format!("invalid clip-path declaration: {text}"));
+        }
+    } else if property == "clip" {
+        let lower = value.to_ascii_lowercase();
+        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+            && !lower.contains("var(")
+            && !lower.contains("env(")
+            && crate::clip_path::ClipPath::parse_legacy_clip(value).is_none()
+        {
+            return Err(format!("invalid clip declaration: {text}"));
         }
     }
     Ok(Declaration {
@@ -22058,6 +22076,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if let Some(path) = crate::clip_path::ClipPath::parse(value) {
                 style.clip_path = Some(path);
                 style.svg.set_clip_path_url(0);
+            }
+        }
+        "clip" => {
+            if let Some(clip) = crate::clip_path::ClipPath::parse_legacy_clip(value) {
+                style.clip = clip;
             }
         }
         "transform" => {
