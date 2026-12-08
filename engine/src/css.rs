@@ -24771,6 +24771,29 @@ fn resolve_custom_value<'a>(
     Some(Cow::Owned(output))
 }
 
+fn needs_var_separator(before: Option<u8>, after: Option<u8>) -> bool {
+    let (Some(left), Some(right)) = (before, after) else {
+        return false;
+    };
+    let left_joinable =
+        left.is_ascii_alphanumeric() || matches!(left, b'.' | b'%' | b')' | b'"' | b'\'' | b'_');
+    let right_joinable =
+        right.is_ascii_alphanumeric() || matches!(right, b'.' | b'#' | b'"' | b'\'');
+    left_joinable && right_joinable
+}
+
+fn push_var_literal(output: &mut String, prev_was_var: bool, literal: &str) {
+    if prev_was_var
+        && needs_var_separator(
+            output.as_bytes().last().copied(),
+            literal.as_bytes().first().copied(),
+        )
+    {
+        output.push(' ');
+    }
+    output.push_str(literal);
+}
+
 fn resolve_custom_value_into<'a>(
     value: &'a str,
     first: usize,
@@ -24780,8 +24803,9 @@ fn resolve_custom_value_into<'a>(
 ) -> Option<()> {
     let mut cursor = 0;
     let mut next = Some(first);
+    let mut prev_was_var = false;
     while let Some(start) = next {
-        output.push_str(&value[cursor..start]);
+        push_var_literal(output, prev_was_var, &value[cursor..start]);
         let open = start + 3;
         let close = matching_parenthesis(value, open)?;
         let (name, fallback) = parse_var_arguments(&value[open + 1..close])?;
@@ -24802,6 +24826,7 @@ fn resolve_custom_value_into<'a>(
                     Some(())
                 }
             };
+        let sub_start = output.len();
         if stack.contains(&name) {
             write_resolved(fallback?, stack, output)?;
         } else if let Some(raw) = properties.get(name) {
@@ -24814,10 +24839,20 @@ fn resolve_custom_value_into<'a>(
         } else {
             write_resolved(fallback?, stack, output)?;
         }
+        // adjacent var() calls or token-adjacent var() substitutions cannot fuse into one CSS token
+        if sub_start > 0
+            && needs_var_separator(
+                output[..sub_start].as_bytes().last().copied(),
+                output[sub_start..].as_bytes().first().copied(),
+            )
+        {
+            output.insert(sub_start, ' ');
+        }
+        prev_was_var = output.len() > sub_start;
         cursor = close + 1;
         next = find_var_function(&value[cursor..]).map(|relative| cursor + relative);
     }
-    output.push_str(&value[cursor..]);
+    push_var_literal(output, prev_was_var, &value[cursor..]);
     Some(())
 }
 
@@ -24830,7 +24865,10 @@ fn find_var_function(value: &str) -> Option<usize> {
     while pos < bytes.len() {
         let rel = bytes[pos..].iter().position(|&b| b == b'(')?;
         let open = pos + rel;
-        if bytes[open - 3..open].eq_ignore_ascii_case(b"var") {
+        if bytes[open - 3..open].eq_ignore_ascii_case(b"var")
+            && (open == 3
+                || !(bytes[open - 4].is_ascii_alphabetic() || matches!(bytes[open - 4], b'_' | b'-')))
+        {
             return Some(open - 3);
         }
         pos = open + 1;

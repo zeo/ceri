@@ -66,6 +66,7 @@ mod operations;
 mod parser;
 mod path2d;
 mod pattern;
+mod pattern_unicode;
 mod perf_observers;
 mod promises;
 mod ranges;

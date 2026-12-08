@@ -90,6 +90,8 @@ enum Property {
     EmojiModifierBase,
     RegionalIndicator,
     Han,
+    Category(super::pattern_unicode::Category),
+    Script(super::pattern_unicode::Script),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -354,6 +356,8 @@ fn property_ranges(property: Property, negated: bool) -> Vec<(u32, u32)> {
         Property::RegionalIndicator => vec![(0x1f1e6, 0x1f1ff)],
         Property::EmojiModifier => vec![(0x1f3fb, 0x1f3ff)],
         Property::WhiteSpace => space_ranges(),
+        Property::Category(category) => super::pattern_unicode::category_ranges(category),
+        Property::Script(script) => super::pattern_unicode::script_ranges(script),
         _ => {
             let mut out = Vec::new();
             let mut in_run = false;
@@ -1306,7 +1310,13 @@ impl<'a> Parser<'a> {
             "Emoji_Component" | "EComp" => Ok(Property::EmojiComponent),
             "Emoji_Modifier_Base" | "EBase" => Ok(Property::EmojiModifierBase),
             "Script=Han" | "sc=Han" | "Script_Extensions=Han" | "scx=Han" => Ok(Property::Han),
-            _ => Err(syntax(format!("Invalid property name {name}"))),
+            _ => match super::pattern_unicode::parse_category(name) {
+                Some(category) => Ok(Property::Category(category)),
+                None => match super::pattern_unicode::parse_script(name) {
+                    Some(script) => Ok(Property::Script(script)),
+                    None => Err(syntax(format!("Invalid property name {name}"))),
+                },
+            },
         }
     }
 
@@ -2760,6 +2770,8 @@ fn has_property(property: Property, value: u32) -> bool {
         Property::EmojiModifierBase => is_emoji_base(value),
         Property::RegionalIndicator => matches!(value, 0x1f1e6..=0x1f1ff),
         Property::Han => is_han(value),
+        Property::Category(category) => super::pattern_unicode::matches_category(category, value),
+        Property::Script(script) => super::pattern_unicode::matches_script(script, value),
     }
 }
 

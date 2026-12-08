@@ -15047,6 +15047,8 @@ A</div>
             "https://bun.sh/",
             "https://playwright.dev/",
             "https://tauri.app/",
+            "https://deno.com/",
+            "https://vuejs.org/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15098,6 +15100,176 @@ A</div>
                 .expect("spawn smoke worker");
             handle.join().expect("smoke worker should finish");
         }
+    }
+
+    #[test]
+    fn wave12_var_token_spacing_and_flex_item_percent_bounds() {
+        struct Provider;
+        impl ResourceProvider for Provider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                _request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let html = r#"<!doctype html><html><head><style>
+                    :root { --v: .25rem; --h: .75rem; --gutter: 1rem; --col: calc(4/12*100%); }
+                    * { box-sizing: border-box; }
+                    body { margin: 0; }
+                    .nav { padding:var(--v)var(--h); }
+                    .tight { margin:var(--v)0 calc(var(--gutter)*-1) var(--h); }
+                    .row { display: flex; flex-wrap: wrap; width: 1140px; }
+                    .nowrap-row { display: flex; flex-wrap: nowrap; width: 1140px; }
+                    .col4 { flex: 0 0 var(--col); max-width: var(--col); padding: 0 16px; }
+                    .col-pct-shrink { flex: 0 1 60%; max-width: 100%; }
+                </style></head><body>
+                    <div id="nav" class="nav">Docs</div>
+                    <div id="tight" class="tight">x</div>
+                    <div id="row" class="row">
+                        <div id="c0" class="col4">One</div>
+                        <div id="c1" class="col4">Two</div>
+                        <div id="c2" class="col4">Three</div>
+                    </div>
+                    <div id="shrink-row" class="nowrap-row">
+                        <div id="s0" class="col-pct-shrink">A</div>
+                        <div id="s1" class="col-pct-shrink">B</div>
+                    </div>
+                </body></html>"#;
+                Ok(Some(ResourceResponse::new(
+                    200,
+                    "text/html",
+                    BTreeMap::new(),
+                    html.as_bytes().to_vec(),
+                )?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 1280.0,
+            height: 720.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://example.test/")
+            .expect("navigate should succeed");
+        let _ = browser.layout(viewport).expect("layout should succeed");
+        let out = browser
+            .evaluate_script(
+                r#"(() => {
+                    const navCs = getComputedStyle(document.getElementById("nav"));
+                    const tightCs = getComputedStyle(document.getElementById("tight"));
+                    const c0 = document.getElementById("c0");
+                    const s0 = document.getElementById("s0");
+                    return JSON.stringify({
+                        navPadTop: navCs.paddingTop,
+                        navPadLeft: navCs.paddingLeft,
+                        tightTop: tightCs.marginTop,
+                        tightRight: tightCs.marginRight,
+                        tightBottom: tightCs.marginBottom,
+                        c0Width: Math.round(c0.getBoundingClientRect().width),
+                        s0Width: Math.round(s0.getBoundingClientRect().width)
+                    });
+                })()"#,
+            )
+            .expect("eval should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(parsed["navPadTop"], "4px");
+        assert_eq!(parsed["navPadLeft"], "12px");
+        assert_eq!(parsed["tightTop"], "4px");
+        assert_eq!(parsed["tightRight"], "0px");
+        assert_eq!(parsed["tightBottom"], "-16px");
+        assert_eq!(parsed["c0Width"], 380);
+        assert_eq!(parsed["s0Width"], 570);
+    }
+
+    #[test]
+    fn wave12_delete_optional_chain_and_unicode_script_properties() {
+        struct EmptyHtml;
+        impl ResourceProvider for EmptyHtml {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                _request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                Ok(Some(ResourceResponse::new(
+                    200,
+                    "text/html",
+                    BTreeMap::new(),
+                    b"<!doctype html><html><body></body></html>".to_vec(),
+                )?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(EmptyHtml))
+                .with_web_mode(true);
+        browser
+            .navigate("https://example.test/")
+            .expect("navigate should succeed");
+        let out = browser
+            .evaluate_script(
+                r#"(() => {
+                    "use strict";
+                    let undef = undefined;
+                    let nil = null;
+                    let nested = { a: null, b: { k: 1 } };
+                    let k = "sidebarAbout";
+                    let r1 = delete undef?.[k];
+                    let r2 = delete nil?.prop;
+                    let r3 = delete nested.a?.b;
+                    let r4 = delete nested?.[k]?.sub;
+                    let r5 = delete nested?.b?.["k"];
+                    let parenThrows = false;
+                    try {
+                        delete (undef?.x).y;
+                    } catch (e) {
+                        parenThrows = e instanceof TypeError;
+                    }
+                    let mn = /\p{Mn}/u.test("\u0301") && !/\p{Mn}/u.test("a");
+                    let mc = /\p{Mc}/u.test("\u0903");
+                    let cf = /\p{gc=Cf}/u.test("\u200d");
+                    let gr = /\p{Script=Greek}/u.test("\u03b1") && !/\p{Script=Greek}/u.test("a");
+                    let ar = /\p{Script=Arabic}/u.test("\u0627");
+                    let he = /\p{Script=Hebrew}/u.test("\u05d0");
+                    let hi = /\p{Script=Hiragana}/u.test("\u3042");
+                    let ka = /\p{Script=Katakana}/u.test("\u30a2");
+                    let ma = /\p{Script=Mandaic}/u.test("\u0840");
+                    let sy = /\p{Script=Syriac}/u.test("\u0710");
+                    let th = /\p{Script=Thaana}/u.test("\u0780");
+                    return JSON.stringify({
+                        r1, r2, r3, r4, r5, remaining: "k" in nested.b, parenThrows,
+                        mn, mc, cf, gr, ar, he, hi, ka, ma, sy, th
+                    });
+                })()"#,
+            )
+            .expect("script should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        for key in [
+            "r1",
+            "r2",
+            "r3",
+            "r4",
+            "r5",
+            "parenThrows",
+            "mn",
+            "mc",
+            "cf",
+            "gr",
+            "ar",
+            "he",
+            "hi",
+            "ka",
+            "ma",
+            "sy",
+            "th",
+        ] {
+            assert_eq!(parsed[key], true, "expected {key} == true in {parsed}");
+        }
+        assert_eq!(parsed["remaining"], false);
     }
 
     #[test]

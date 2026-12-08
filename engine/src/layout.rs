@@ -10795,15 +10795,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     node: item.source.subject().expect("element source"),
                     containing_x: 0.0,
                     containing_y: 0.0,
-                    containing_width: width.map_or(content_width, |width| {
-                        width
-                            + item.padding.left
-                            + item.padding.right
-                            + item.border.left
-                            + item.border.right
-                            + item.margin.left
-                            + item.margin.right
-                    }),
+                    // item percentages resolve against the flex container, never its own solved box
+                    containing_width: available_width.unwrap_or(content_width),
                     containing_height: if row { available_cross } else { available_main },
                     size_override: (width, height),
                     floats: None,
@@ -25975,7 +25968,7 @@ fn resolve_height(length: Length, containing_height: Option<f32>, font_size: f32
 
 // margins may be negative, and auto reads as zero until a layout mode gives it a size
 #[inline]
-fn resolve_margins(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
+pub(crate) fn resolve_margins(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
     let side = |length: Length| length.resolve(containing_width, font_size).unwrap_or(0.0);
     ResolvedEdges {
         top: side(edges.top),

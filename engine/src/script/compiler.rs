@@ -5175,14 +5175,28 @@ impl Compiler {
             }
             UnaryOperator::Delete => match argument {
                 Expr::Member {
-                    object, property, ..
+                    object,
+                    property,
+                    optional,
                 } => {
                     self.compile_expression(object)?;
+                    if *optional {
+                        let skip = self.emit(Op::JumpIfNullishChain(0));
+                        self.chain_jumps_push(skip);
+                    }
                     let name = self.name(property);
                     self.emit(Op::DeleteProp(name));
                 }
-                Expr::Index { object, index, .. } => {
+                Expr::Index {
+                    object,
+                    index,
+                    optional,
+                } => {
                     self.compile_expression(object)?;
+                    if *optional {
+                        let skip = self.emit(Op::JumpIfNullishChain(0));
+                        self.chain_jumps_push(skip);
+                    }
                     self.compile_expression(index)?;
                     self.emit(Op::DeleteIndex);
                 }

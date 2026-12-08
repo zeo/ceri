@@ -12,7 +12,8 @@ use crate::css::{
 };
 use crate::font::FontSet;
 use crate::layout::{
-    BoxGeometry, LayoutDocument, Rect, Size, layout_with_state, resolve_edges, used_border,
+    BoxGeometry, LayoutDocument, Rect, Size, layout_with_state, resolve_edges, resolve_margins,
+    used_border,
 };
 
 // what the embedder adds to a layout beyond the document and the runtime's own state
@@ -1373,7 +1374,7 @@ impl ScriptRuntime {
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
         let padding = resolve_edges(style.padding, parent_width, font_size);
-        let margin = resolve_edges(style.margin, parent_width, font_size);
+        let margin = resolve_margins(style.margin, parent_width, font_size);
         let computed = ComputedInputs {
             style: &style,
             font_size,
@@ -1641,7 +1642,7 @@ impl ScriptRuntime {
                     .map_or(self.viewport.width, |parent| parent.rect.width);
                 (
                     resolve_edges(style.padding, parent_width, font_size),
-                    resolve_edges(style.margin, parent_width, font_size),
+                    resolve_margins(style.margin, parent_width, font_size),
                 )
             } else {
                 (Default::default(), Default::default())
