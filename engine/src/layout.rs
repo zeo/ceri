@@ -6021,6 +6021,141 @@ fn append_positioned_nodes(
     append_positioned_nodes_with_static(children, nodes, context);
 }
 
+struct DeferredAbspos {
+    node: NodeId,
+    generated: Option<(PseudoElement, String)>,
+    parent: ParentStyle,
+}
+
+thread_local! {
+    static DEFERRED_ABSPOS: std::cell::RefCell<Vec<Vec<DeferredAbspos>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct DeferredCbGuard;
+
+impl DeferredCbGuard {
+    fn push() -> Self {
+        DEFERRED_ABSPOS.with(|stack| stack.borrow_mut().push(Vec::new()));
+        Self
+    }
+
+    fn take_items(self) -> Vec<DeferredAbspos> {
+        let items = DEFERRED_ABSPOS
+            .with(|stack| stack.borrow_mut().pop())
+            .unwrap_or_default();
+        std::mem::forget(self);
+        items
+    }
+}
+
+impl Drop for DeferredCbGuard {
+    fn drop(&mut self) {
+        DEFERRED_ABSPOS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn push_deferred_abspos(item: DeferredAbspos) {
+    DEFERRED_ABSPOS.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            top.push(item);
+        }
+    });
+}
+
+fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
+    if layout.node != item.node || layout.position != Position::Absolute {
+        return false;
+    }
+    match &item.generated {
+        Some((PseudoElement::Before, _)) => layout.tag == "::before",
+        Some((PseudoElement::After, _)) => layout.tag == "::after",
+        Some((PseudoElement::Marker, _)) => layout.tag == "::marker",
+        Some(_) => false,
+        None => !layout.tag.starts_with("::"),
+    }
+}
+
+fn resolve_deferred_abspos(
+    children: &mut Vec<Rc<LayoutBox>>,
+    deferred: &[DeferredAbspos],
+    positioned_block: ContainingBlock,
+    document: &Document,
+    viewport: Size,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    track_viewport: bool,
+) {
+    for child in children.iter_mut() {
+        if let Some(item) = deferred.iter().find(|d| deferred_matches_box(child, d)) {
+            let subject = Subject {
+                document,
+                node: item.node,
+                generated: item
+                    .generated
+                    .as_ref()
+                    .map(|(pseudo, content)| (*pseudo, content.as_str())),
+            };
+            let style = stylesheet.style_for_rc(subject.style_context(&item.parent, style_state));
+            if style.position == Position::Absolute
+                && let Some(rebuilt) = layout_element_rc(ElementLayoutInput {
+                    node: subject,
+                    containing_x: 0.0,
+                    containing_y: 0.0,
+                    containing_width: positioned_block.width,
+                    containing_height: Some(positioned_block.height),
+                    size_override: (None, None),
+                    floats: None,
+                    list_ordinal: 1,
+                    parent: item.parent.clone(),
+                    context: LayoutContext {
+                        viewport,
+                        containing_block: positioned_block,
+                        mode: LayoutMode::Absolute,
+                        stylesheet,
+                        style_state,
+                        track_viewport,
+                    },
+                    pre_style: None,
+                })
+            {
+                let mut rebuilt_box =
+                    Rc::try_unwrap(rebuilt).unwrap_or_else(|rc| (*rc).clone());
+                let dx = if style.inset.left == Length::Auto && style.inset.right == Length::Auto {
+                    child.rect.x - rebuilt_box.rect.x
+                } else {
+                    0.0
+                };
+                let dy = if style.inset.top == Length::Auto && style.inset.bottom == Length::Auto {
+                    child.rect.y - rebuilt_box.rect.y
+                } else {
+                    0.0
+                };
+                if dx != 0.0 || dy != 0.0 {
+                    translate_layout_box(&mut rebuilt_box, dx, dy);
+                }
+                *child = Rc::new(rebuilt_box);
+            }
+            continue;
+        }
+        if child.position == Position::Static {
+            let child_mut = Rc::make_mut(child);
+            resolve_deferred_abspos(
+                &mut child_mut.children,
+                deferred,
+                positioned_block,
+                document,
+                viewport,
+                stylesheet,
+                style_state,
+                track_viewport,
+            );
+        }
+    }
+}
+
 fn append_positioned_nodes_with_static(
     children: &mut Vec<Rc<LayoutBox>>,
     nodes: Vec<(Subject<'_>, Option<(f32, f32)>)>,
@@ -6069,6 +6204,18 @@ fn append_positioned_nodes_with_static(
             },
             pre_style: Some((style.clone(), style_momentary)),
         }) {
+            if mode == LayoutMode::Absolute
+                && block.height == 0.0
+                && (style.inset.top.has_percent()
+                    || style.inset.bottom != Length::Auto
+                    || style.height.has_percent())
+            {
+                push_deferred_abspos(DeferredAbspos {
+                    node: node.node,
+                    generated: node.generated.map(|(p, c)| (p, c.to_string())),
+                    parent: parent.clone(),
+                });
+            }
             if mode == LayoutMode::Absolute
                 && let Some((sx, sy)) = static_pos
             {
@@ -8417,15 +8564,16 @@ fn layout_element_with_gutter(
             .map(|height| height.max(0.0) + vertical_inner)
             .unwrap_or(0.0),
     };
-    let descendant_block = if style.position == Position::Static
+    let static_passthrough = style.position == Position::Static
         && style.content_visibility == ContentVisibility::Visible
         && !style.transform_style_3d
-        && style.perspective.is_none()
-    {
+        && style.perspective.is_none();
+    let descendant_block = if static_passthrough {
         containing_block
     } else {
         local_containing_block
     };
+    let mut deferred_cb = (!static_passthrough && explicit_height.is_none()).then(DeferredCbGuard::push);
     let _child_window = if track_viewport {
         child_viewport_window(
             node,
@@ -8455,7 +8603,25 @@ fn layout_element_with_gutter(
         CONTAINERS.with(|containers| containers.borrow_mut().insert(node.node, size));
         crate::css::report_moment();
     }
-    let finish_rendered = |mut layout: LayoutBox| {
+    let mut finish_rendered = |mut layout: LayoutBox| {
+        if let Some(guard) = deferred_cb.take() {
+            let deferred = guard.take_items();
+            if !deferred.is_empty() {
+                let positioned_block = padding_block(&layout);
+                if positioned_block.height > 0.0 {
+                    resolve_deferred_abspos(
+                        &mut layout.children,
+                        &deferred,
+                        positioned_block,
+                        node.document,
+                        viewport,
+                        stylesheet,
+                        style_state,
+                        track_viewport,
+                    );
+                }
+            }
+        }
         if style.content_visibility != ContentVisibility::Visible {
             let (overflow, overflow_axes) = effective_overflow(style);
             layout.overflow = overflow;
@@ -10828,7 +10994,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     + item.border.right
                     + item.margin.left
                     + item.margin.right;
-                let ortho_height = if row && !vertical && item.style.writing_mode.is_vertical() {
+                let cross_height = if row
+                    && !vertical
+                    && (item.style.writing_mode.is_vertical()
+                        || (item.style.aspect_ratio.is_some() && item.style.height != Length::Auto))
+                {
                     available_cross
                 } else {
                     None
@@ -10840,7 +11010,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         style_state,
                         parent: child_parent.clone(),
                         containing_width: content_width,
-                        containing_height: ortho_height,
+                        containing_height: cross_height,
                         own_width: false,
                         definite: true,
                         pre_style: Some((item.style.clone(), item.style_momentary)),

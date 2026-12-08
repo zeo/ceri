@@ -1244,6 +1244,7 @@ pub(crate) enum Length {
     Clamp(TermsList),
     Smallest(TermsList),
     Largest(TermsList),
+    Expr(MathExprId),
 }
 
 impl PartialEq for Length {
@@ -1262,6 +1263,7 @@ impl PartialEq for Length {
             | (Self::Clamp(a), Self::Clamp(b))
             | (Self::Smallest(a), Self::Smallest(b))
             | (Self::Largest(a), Self::Largest(b)) => a.0 == b.0,
+            (Self::Expr(a), Self::Expr(b)) => a.0 == b.0,
             _ => false,
         }
     }
@@ -1272,9 +1274,111 @@ impl PartialEq for Length {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TermsList(u32);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MathExprId(u32);
+
+#[derive(Clone, Debug)]
+enum MathNode {
+    Number(f32),
+    Terms(LengthTerms),
+    Neg(Box<MathNode>),
+    Add(Box<MathNode>, Box<MathNode>),
+    Sub(Box<MathNode>, Box<MathNode>),
+    Mul(Box<MathNode>, Box<MathNode>),
+    Div(Box<MathNode>, Box<MathNode>),
+    Min(Vec<MathNode>),
+    Max(Vec<MathNode>),
+    Clamp(Box<MathNode>, Box<MathNode>, Box<MathNode>),
+}
+
+impl MathNode {
+    fn has_percent(&self) -> bool {
+        match self {
+            Self::Number(_) => false,
+            Self::Terms(t) => t.percent != 0.0,
+            Self::Neg(a) => a.has_percent(),
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b) => {
+                a.has_percent() || b.has_percent()
+            }
+            Self::Min(list) | Self::Max(list) => list.iter().any(Self::has_percent),
+            Self::Clamp(a, b, c) => a.has_percent() || b.has_percent() || c.has_percent(),
+        }
+    }
+
+    fn resolve(&self, containing: f32, font_size: f32) -> Option<f32> {
+        let v = match self {
+            Self::Number(n) => *n,
+            Self::Terms(t) => t.resolve(containing, font_size),
+            Self::Neg(a) => -a.resolve(containing, font_size)?,
+            Self::Add(a, b) => {
+                a.resolve(containing, font_size)? + b.resolve(containing, font_size)?
+            }
+            Self::Sub(a, b) => {
+                a.resolve(containing, font_size)? - b.resolve(containing, font_size)?
+            }
+            Self::Mul(a, b) => {
+                a.resolve(containing, font_size)? * b.resolve(containing, font_size)?
+            }
+            Self::Div(a, b) => {
+                let d = b.resolve(containing, font_size)?;
+                if d == 0.0 {
+                    return None;
+                }
+                a.resolve(containing, font_size)? / d
+            }
+            Self::Min(list) => {
+                let mut best = f32::INFINITY;
+                for item in list {
+                    best = best.min(item.resolve(containing, font_size)?);
+                }
+                best
+            }
+            Self::Max(list) => {
+                let mut best = f32::NEG_INFINITY;
+                for item in list {
+                    best = best.max(item.resolve(containing, font_size)?);
+                }
+                best
+            }
+            Self::Clamp(lo, val, hi) => {
+                let min_v = lo.resolve(containing, font_size)?;
+                let max_v = hi.resolve(containing, font_size)?;
+                let preferred = val.resolve(containing, font_size)?;
+                min_v.max(preferred.min(max_v))
+            }
+        };
+        v.is_finite().then_some(v)
+    }
+}
+
 thread_local! {
     static TERMS_LISTS: RefCell<crate::intern::Table<[LengthTerms]>> =
         RefCell::new(crate::intern::Table::new());
+    static MATH_EXPRS: RefCell<crate::intern::Table<MathNode>> =
+        RefCell::new(crate::intern::Table::new());
+}
+
+impl MathExprId {
+    fn new(key: &str, node: MathNode) -> Self {
+        let id = MATH_EXPRS.with(|exprs| exprs.borrow_mut().insert(key, Rc::new(node)));
+        Self(id)
+    }
+
+    fn has_percent(self) -> bool {
+        MATH_EXPRS.with(|exprs| {
+            exprs
+                .borrow()
+                .get(self.0)
+                .is_some_and(|node| node.has_percent())
+        })
+    }
+
+    fn resolve(self, containing: f32, font_size: f32) -> Option<f32> {
+        MATH_EXPRS.with(|exprs| {
+            let node = exprs.borrow().get(self.0)?;
+            node.resolve(containing, font_size)
+        })
+    }
 }
 
 impl TermsList {
@@ -1460,7 +1564,9 @@ impl Length {
                 ..LengthTerms::default()
             },
             Self::Calc(list) => *list.terms().first()?,
-            Self::Auto | Self::Clamp(_) | Self::Smallest(_) | Self::Largest(_) => return None,
+            Self::Auto | Self::Clamp(_) | Self::Smallest(_) | Self::Largest(_) | Self::Expr(_) => {
+                return None;
+            }
         })
     }
 
@@ -1480,6 +1586,7 @@ impl Length {
             Self::Clamp(l) => (9_u64 << 32) | u64::from(l.0),
             Self::Smallest(l) => (10_u64 << 32) | u64::from(l.0),
             Self::Largest(l) => (11_u64 << 32) | u64::from(l.0),
+            Self::Expr(l) => (12_u64 << 32) | u64::from(l.0),
         }
     }
 
@@ -1498,6 +1605,7 @@ impl Length {
             Self::Calc(list) | Self::Clamp(list) | Self::Smallest(list) | Self::Largest(list) => {
                 list.terms().iter().any(|terms| terms.percent != 0.0)
             }
+            Self::Expr(expr) => expr.has_percent(),
         }
     }
 
@@ -1573,6 +1681,7 @@ impl Length {
                 ),
                 _ => None,
             },
+            Self::Expr(expr) => expr.resolve(containing, font_size),
         }
     }
 
@@ -22555,30 +22664,222 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
         .strip_prefix("calc(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        return parse_length_sum(expression).map(Length::from_terms);
+        return parse_length_sum(expression)
+            .map(Length::from_terms)
+            .or_else(|| parse_math_length_expr(value).map(|node| Length::Expr(MathExprId::new(value, node))));
     }
     if let Some(arguments) = value
         .strip_prefix("clamp(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        let terms = parse_length_arguments(arguments, 3)?;
-        return Some(Length::Clamp(TermsList::new(terms)));
+        if let Some(terms) = parse_length_arguments(arguments, 3) {
+            return Some(Length::Clamp(TermsList::new(terms)));
+        }
+        return parse_math_length_expr(value).map(|node| Length::Expr(MathExprId::new(value, node)));
     }
     if let Some(arguments) = value
         .strip_prefix("min(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        let terms = parse_length_arguments(arguments, 2)?;
-        return Some(Length::Smallest(TermsList::new(terms)));
+        if let Some(terms) = parse_length_arguments(arguments, 2) {
+            return Some(Length::Smallest(TermsList::new(terms)));
+        }
+        return parse_math_length_expr(value).map(|node| Length::Expr(MathExprId::new(value, node)));
     }
     if let Some(arguments) = value
         .strip_prefix("max(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        let terms = parse_length_arguments(arguments, 2)?;
-        return Some(Length::Largest(TermsList::new(terms)));
+        if let Some(terms) = parse_length_arguments(arguments, 2) {
+            return Some(Length::Largest(TermsList::new(terms)));
+        }
+        return parse_math_length_expr(value).map(|node| Length::Expr(MathExprId::new(value, node)));
     }
     parse_length_unit(value).map(Length::from_terms)
+}
+
+struct MathLenParser<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> MathLenParser<'a> {
+    fn skip_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn parse_sum(&mut self) -> Option<(MathNode, bool)> {
+        let (mut node, mut is_len) = self.parse_product()?;
+        while let Some(op @ (b'+' | b'-')) = self.peek() {
+            self.pos += 1;
+            let (rhs, rhs_len) = self.parse_product()?;
+            if is_len != rhs_len {
+                return None;
+            }
+            node = if op == b'+' {
+                MathNode::Add(Box::new(node), Box::new(rhs))
+            } else {
+                MathNode::Sub(Box::new(node), Box::new(rhs))
+            };
+            is_len = is_len || rhs_len;
+        }
+        Some((node, is_len))
+    }
+
+    fn parse_product(&mut self) -> Option<(MathNode, bool)> {
+        let (mut node, mut is_len) = self.parse_factor()?;
+        while let Some(op @ (b'*' | b'/')) = self.peek() {
+            self.pos += 1;
+            let (rhs, rhs_len) = self.parse_factor()?;
+            if op == b'*' {
+                if is_len && rhs_len {
+                    return None;
+                }
+                is_len = is_len || rhs_len;
+                node = MathNode::Mul(Box::new(node), Box::new(rhs));
+            } else {
+                if rhs_len {
+                    return None;
+                }
+                node = MathNode::Div(Box::new(node), Box::new(rhs));
+            }
+        }
+        Some((node, is_len))
+    }
+
+    fn parse_args(&mut self) -> Option<Vec<(MathNode, bool)>> {
+        if self.peek() != Some(b'(') || self.depth >= 32 {
+            return None;
+        }
+        self.pos += 1;
+        self.depth += 1;
+        let mut args = Vec::new();
+        loop {
+            args.push(self.parse_sum()?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b')') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Some(args);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_factor(&mut self) -> Option<(MathNode, bool)> {
+        let ch = self.peek()?;
+        if ch == b'+' {
+            self.pos += 1;
+            return self.parse_factor();
+        }
+        if ch == b'-' && !self.src.as_bytes().get(self.pos + 1).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+            self.pos += 1;
+            let (inner, is_len) = self.parse_factor()?;
+            return Some((MathNode::Neg(Box::new(inner)), is_len));
+        }
+        if ch == b'(' {
+            if self.depth >= 32 {
+                return None;
+            }
+            self.pos += 1;
+            self.depth += 1;
+            let val = self.parse_sum()?;
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(val);
+        }
+        if ch.is_ascii_alphabetic() {
+            let start = self.pos;
+            while self.pos < self.src.len()
+                && (self.src.as_bytes()[self.pos].is_ascii_alphanumeric()
+                    || self.src.as_bytes()[self.pos] == b'-')
+            {
+                self.pos += 1;
+            }
+            let ident = self.src[start..self.pos].to_ascii_lowercase();
+            let args = self.parse_args()?;
+            return match ident.as_str() {
+                "calc" if args.len() == 1 => Some(args.into_iter().next()?),
+                "min" if !args.is_empty() => {
+                    let is_len = args[0].1;
+                    if !args.iter().all(|a| a.1 == is_len) {
+                        return None;
+                    }
+                    Some((MathNode::Min(args.into_iter().map(|a| a.0).collect()), is_len))
+                }
+                "max" if !args.is_empty() => {
+                    let is_len = args[0].1;
+                    if !args.iter().all(|a| a.1 == is_len) {
+                        return None;
+                    }
+                    Some((MathNode::Max(args.into_iter().map(|a| a.0).collect()), is_len))
+                }
+                "clamp" if args.len() == 3 => {
+                    let mut it = args.into_iter();
+                    let (a, al) = it.next()?;
+                    let (b, bl) = it.next()?;
+                    let (c, cl) = it.next()?;
+                    if al != bl || al != cl {
+                        return None;
+                    }
+                    Some((MathNode::Clamp(Box::new(a), Box::new(b), Box::new(c)), al))
+                }
+                _ => None,
+            };
+        }
+        let start = self.pos;
+        if matches!(ch, b'+' | b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.src.len()
+            && (self.src.as_bytes()[self.pos].is_ascii_alphanumeric()
+                || matches!(self.src.as_bytes()[self.pos], b'.' | b'%'))
+        {
+            self.pos += 1;
+        }
+        let token = &self.src[start..self.pos];
+        if token.is_empty() {
+            return None;
+        }
+        if let Ok(number) = token.parse::<f32>() {
+            return number.is_finite().then_some((MathNode::Number(number), false));
+        }
+        parse_length_unit(token).map(|terms| (MathNode::Terms(terms), true))
+    }
+}
+
+fn parse_math_length_expr(value: &str) -> Option<MathNode> {
+    let mut parser = MathLenParser {
+        src: value.trim(),
+        pos: 0,
+        depth: 0,
+    };
+    let (node, is_len) = parser.parse_sum()?;
+    parser.skip_ws();
+    if parser.pos != parser.src.len() {
+        return None;
+    }
+    if is_len {
+        Some(node)
+    } else if matches!(node, MathNode::Number(n) if n == 0.0) {
+        Some(MathNode::Terms(LengthTerms::default()))
+    } else {
+        None
+    }
 }
 
 fn parse_length_arguments(arguments: &str, expected: usize) -> Option<Vec<LengthTerms>> {
@@ -24833,14 +25134,18 @@ fn resolve_custom_value<'a>(
     Some(Cow::Owned(output))
 }
 
-fn needs_var_separator(before: Option<u8>, after: Option<u8>) -> bool {
-    let (Some(left), Some(right)) = (before, after) else {
+fn needs_var_separator(before: Option<u8>, after: &[u8]) -> bool {
+    let (Some(left), Some(&right)) = (before, after.first()) else {
         return false;
     };
     let left_joinable =
         left.is_ascii_alphanumeric() || matches!(left, b'.' | b'%' | b')' | b'"' | b'\'' | b'_');
-    let right_joinable =
-        right.is_ascii_alphanumeric() || matches!(right, b'.' | b'#' | b'"' | b'\'');
+    let right_joinable = right.is_ascii_alphanumeric()
+        || matches!(right, b'.' | b'#' | b'"' | b'\'')
+        || (matches!(right, b'-' | b'+')
+            && after
+                .get(1)
+                .is_some_and(|next| next.is_ascii_digit() || *next == b'.'));
     left_joinable && right_joinable
 }
 
@@ -24848,7 +25153,7 @@ fn push_var_literal(output: &mut String, prev_was_var: bool, literal: &str) {
     if prev_was_var
         && needs_var_separator(
             output.as_bytes().last().copied(),
-            literal.as_bytes().first().copied(),
+            literal.as_bytes(),
         )
     {
         output.push(' ');
@@ -24905,7 +25210,7 @@ fn resolve_custom_value_into<'a>(
         if sub_start > 0
             && needs_var_separator(
                 output[..sub_start].as_bytes().last().copied(),
-                output[sub_start..].as_bytes().first().copied(),
+                output[sub_start..].as_bytes(),
             )
         {
             output.insert(sub_start, ' ');

@@ -15055,6 +15055,8 @@ A</div>
             "https://gleam.run/",
             "https://elixir-lang.org/",
             "https://starlight.astro.build/",
+            "https://preactjs.com/",
+            "https://biomejs.dev/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15106,6 +15108,99 @@ A</div>
                 .expect("spawn smoke worker");
             handle.join().expect("smoke worker should finish");
         }
+    }
+
+    #[test]
+    fn wave16_nested_calc_max_grid_svg_flex_aspect_abspos_and_supports() {
+        struct Provider;
+        impl ResourceProvider for Provider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                _request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let html = r##"<!doctype html><html><head><style>
+                    @layer properties {
+                        @supports((-webkit-hyphens:none)and(not(margin-trim:inline)))or((display:flex)and(not(display:ruby))) {
+                            * { --tw-x: 0; --tw-y: 0; }
+                        }
+                    }
+                    body { margin: 0; }
+                    header.e { position: sticky; top: 0; border-bottom: 1px solid #333; }
+                    .e-inner { display: flex; align-items: center; justify-content: space-between; height: 80px; width: 1000px; }
+                    .logo-box { display: inline-flex; align-items: center; height: 46px; }
+                    .logo-box > svg { display: block; height: 100%; width: auto; }
+                    nav.center {
+                        position: absolute; left: 50%; top: 50%;
+                        width: 200px; height: 24px;
+                        --tw-x: -50%; --tw-y: -50%;
+                        translate: var(--tw-x)var(--tw-y);
+                    }
+                    .grid-hdr {
+                        --pad: 1.5rem; --col: 40rem;
+                        display: grid; align-content: center; height: 64px; width: 1000px;
+                        grid-template-columns: minmax(calc(max(0rem, 0rem - var(--pad)) + max(0rem, calc((100% - var(--col)) / 2) - var(--pad))), auto) 1fr auto;
+                    }
+                    .g-left { height: 40px; }
+                    .g-mid { height: 40px; }
+                    .g-right { width: 120px; height: 40px; }
+                </style></head><body>
+                    <header class="e">
+                        <div class="e-inner">
+                            <span id="logo" class="logo-box"><svg id="svg" viewBox="0 0 583 245" xmlns="http://www.w3.org/2000/svg"><rect width="583" height="245" fill="#8847B9"/></svg></span>
+                            <nav id="nav" class="center">Nav</nav>
+                            <div id="cta" style="height:24px;">Start</div>
+                        </div>
+                    </header>
+                    <div id="ghdr" class="grid-hdr">
+                        <div id="g1" class="g-left">Logo</div>
+                        <div id="g2" class="g-mid">Search</div>
+                        <div id="g3" class="g-right">Links</div>
+                    </div>
+                </body></html>"##;
+                Ok(Some(ResourceResponse::new(
+                    200,
+                    "text/html",
+                    BTreeMap::new(),
+                    html.as_bytes().to_vec(),
+                )?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
+                .with_web_mode(true);
+        let viewport = Size { width: 1000.0, height: 600.0 };
+        browser.set_viewport(viewport, 1.0);
+        browser.navigate("https://example.test/").expect("nav");
+        browser.layout(viewport).expect("layout");
+        let json = browser
+            .evaluate_script(
+                r#"(() => {
+                    const svg = document.getElementById('svg').getBoundingClientRect();
+                    const nav = document.getElementById('nav').getBoundingClientRect();
+                    const g1 = document.getElementById('g1').getBoundingClientRect();
+                    const g2 = document.getElementById('g2').getBoundingClientRect();
+                    const g3 = document.getElementById('g3').getBoundingClientRect();
+                    return JSON.stringify({svg, nav, g1, g2, g3, twx: getComputedStyle(document.body).getPropertyValue('--tw-x')});
+                })()"#,
+            )
+            .expect("eval");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(v["twx"].as_str(), Some("0"));
+        let svg_w = v["svg"]["width"].as_f64().unwrap();
+        assert!((svg_w - 46.0 * 583.0 / 245.0).abs() < 0.5, "svg width={svg_w}");
+        let nav_x = v["nav"]["left"].as_f64().unwrap();
+        let nav_y = v["nav"]["top"].as_f64().unwrap();
+        assert!((nav_x - 400.0).abs() < 0.5, "nav left={nav_x}");
+        assert!((nav_y - 28.0).abs() < 0.5, "nav top={nav_y}");
+        let g1_top = v["g1"]["top"].as_f64().unwrap();
+        let g2_top = v["g2"]["top"].as_f64().unwrap();
+        let g3_top = v["g3"]["top"].as_f64().unwrap();
+        assert!((g1_top - g2_top).abs() < 0.5 && (g2_top - g3_top).abs() < 0.5, "grid tops={g1_top},{g2_top},{g3_top}");
+        assert!(v["g2"]["left"].as_f64().unwrap() >= v["g1"]["right"].as_f64().unwrap() - 0.1);
+        assert!(v["g3"]["left"].as_f64().unwrap() >= v["g2"]["right"].as_f64().unwrap() - 0.1);
     }
 
     #[test]

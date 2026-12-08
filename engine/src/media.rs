@@ -52,12 +52,44 @@ fn split_top_level<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
     parts
 }
 
+fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && lower[index..].starts_with(keyword) => {
+                let prev_ok = index > 0
+                    && (bytes[index - 1].is_ascii_whitespace() || bytes[index - 1] == b')');
+                let next_ok = bytes
+                    .get(index + keyword.len())
+                    .is_some_and(|next| next.is_ascii_whitespace() || *next == b'(');
+                if prev_ok && next_ok {
+                    parts.push(&text[start..index]);
+                    index += keyword.len();
+                    start = index;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 fn parse_condition<T>(text: &str, leaf: &dyn Fn(&str) -> Option<T>) -> Condition<T> {
     let text = text.trim();
     if let Some(rest) = strip_keyword(text, "not") {
         return Condition::Not(Box::new(parse_in_parens(rest, leaf)));
     }
-    let ands = split_top_level(text, " and ");
+    let ands = split_top_level_keyword(text, "and");
     if ands.len() > 1 {
         return Condition::And(
             ands.into_iter()
@@ -65,7 +97,7 @@ fn parse_condition<T>(text: &str, leaf: &dyn Fn(&str) -> Option<T>) -> Condition
                 .collect(),
         );
     }
-    let ors = split_top_level(text, " or ");
+    let ors = split_top_level_keyword(text, "or");
     if ors.len() > 1 {
         return Condition::Or(
             ors.into_iter()
