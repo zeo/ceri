@@ -1338,8 +1338,8 @@ fn run_live_engine_worker(
     let mut announced = false;
     let mut held = None;
     let mut last_frame: Option<Instant> = None;
-    // a render asked for before its frame slot opens
-    let mut deferred = None;
+    // renders asked for before their frame slot opens
+    let mut deferred: VecDeque<u64> = VecDeque::new();
     let mut fine_timer = false;
     // whether a frame has been made since the page last rested
     let mut reserved = false;
@@ -1350,7 +1350,7 @@ fn run_live_engine_worker(
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
         // lands all tick apart, so a page renders at most once per frame slot
-        let slot = (deferred.is_some() || (host.is_dirty() && !announced))
+        let slot = (!deferred.is_empty() || (host.is_dirty() && !announced))
             .then(|| last_frame.map_or(Duration::ZERO, |at| frame.saturating_sub(at.elapsed())));
         // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
         let hold_for_first_frame =
@@ -1461,18 +1461,24 @@ fn run_live_engine_worker(
         let slot_open = last_frame.is_none_or(|at| at.elapsed() >= frame);
         let command = match command {
             Some(EngineWorkerCommand::Render { request_id })
-                if !slot_open && deferred.is_none() =>
+                if !slot_open || !deferred.is_empty() =>
             {
-                deferred = Some(request_id);
-                None
+                deferred.push_back(request_id);
+                if slot_open {
+                    deferred
+                        .pop_front()
+                        .map(|request_id| EngineWorkerCommand::Render { request_id })
+                } else {
+                    None
+                }
             }
             None if slot_open => deferred
-                .take()
+                .pop_front()
                 .map(|request_id| EngineWorkerCommand::Render { request_id }),
             other => {
                 if slot_open
                     && held.is_none()
-                    && let Some(request_id) = deferred.take()
+                    && let Some(request_id) = deferred.pop_front()
                 {
                     held = Some(EngineWorkerCommand::Render { request_id });
                 }

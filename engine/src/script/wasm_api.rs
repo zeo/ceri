@@ -227,23 +227,16 @@ pub(super) struct WasmModuleState {
 
 pub(super) struct WasmMemoryState {
     memory: Rc<RefCell<Memory>>,
-    helper: WasmCoreModule,
     buffer: RefCell<BytesHandle>,
     last_pages: Cell<u32>,
+    in_wasm: Cell<bool>,
 }
 
 impl WasmMemoryState {
     fn from_core(memory: Rc<RefCell<Memory>>, initial_pages: u32) -> Result<Rc<Self>, String> {
-        let helper = build_memory_helper(memory.clone())?;
-        let actual_pages = helper.memory_size(0)?;
-        let byte_len = (actual_pages as usize)
-            .checked_mul(PAGE_SIZE)
-            .ok_or_else(|| "WebAssembly memory size overflowed".to_string())?;
-        let initial_bytes = if byte_len == 0 {
-            Vec::new()
-        } else {
-            helper.read_memory(0, 0, byte_len)?
-        };
+        let actual_pages = memory.borrow().pages_count();
+        let mut initial_bytes = Vec::new();
+        memory.borrow_mut().swap_bytes(&mut initial_bytes);
         let buffer = Rc::new(RefCell::new(ByteBuffer {
             bytes: initial_bytes,
             max: None,
@@ -252,55 +245,67 @@ impl WasmMemoryState {
         let _ = initial_pages;
         Ok(Rc::new(Self {
             memory,
-            helper,
             buffer: RefCell::new(buffer),
             last_pages: Cell::new(actual_pages),
+            in_wasm: Cell::new(false),
         }))
     }
 
     fn sync_js_to_wasm(&self) {
-        let pages = match self.helper.memory_size(0) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let expected = pages as usize * PAGE_SIZE;
-        let buf = self.buffer.borrow();
-        let data = buf.borrow();
-        if !data.detached && data.bytes.len() == expected && expected > 0 {
-            let _ = self.helper.write_memory(0, 0, &data.bytes);
+        if self.in_wasm.get() {
+            return;
         }
+        let expected = self.last_pages.get() as usize * PAGE_SIZE;
+        let buf = self.buffer.borrow();
+        let mut data = buf.borrow_mut();
+        if !data.detached && data.bytes.len() == expected {
+            // swap ownership of the backing buffer in o(1) instead of copying multi-megabyte wasm heaps
+            self.memory.borrow_mut().swap_bytes(&mut data.bytes);
+        } else if expected > 0 {
+            let mut fallback = vec![0u8; expected];
+            self.memory.borrow_mut().swap_bytes(&mut fallback);
+        }
+        self.in_wasm.set(true);
     }
 
     fn sync_wasm_to_js(&self) {
-        let pages = match self.helper.memory_size(0) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let byte_len = pages as usize * PAGE_SIZE;
+        if !self.in_wasm.get() {
+            return;
+        }
+        self.in_wasm.set(false);
+        let pages = self.memory.borrow().pages_count();
+        let mut fresh = Vec::new();
+        self.memory.borrow_mut().swap_bytes(&mut fresh);
         if pages != self.last_pages.get() {
-            self.detach_and_replace_buffer(pages);
+            {
+                let old = self.buffer.borrow();
+                let mut old_mut = old.borrow_mut();
+                old_mut.detached = true;
+                old_mut.bytes.clear();
+            }
+            let next = Rc::new(RefCell::new(ByteBuffer {
+                bytes: fresh,
+                max: None,
+                detached: false,
+            }));
+            *self.buffer.borrow_mut() = next;
+            self.last_pages.set(pages);
             return;
         }
         let buf = self.buffer.borrow();
         let mut data = buf.borrow_mut();
-        if !data.detached
-            && data.bytes.len() == byte_len
-            && byte_len > 0
-            && let Ok(bytes) = self.helper.read_memory(0, 0, byte_len)
-        {
-            data.bytes.copy_from_slice(&bytes);
+        if data.detached {
+            // keep backing inside wasm if js detached the exposed arraybuffer externally
+            self.memory.borrow_mut().swap_bytes(&mut fresh);
+        } else {
+            data.bytes = fresh;
         }
     }
 
     fn detach_and_replace_buffer(&self, new_pages: u32) {
-        let byte_len = new_pages as usize * PAGE_SIZE;
-        let fresh = if byte_len == 0 {
-            Vec::new()
-        } else {
-            self.helper
-                .read_memory(0, 0, byte_len)
-                .unwrap_or_else(|_| vec![0u8; byte_len])
-        };
+        self.in_wasm.set(false);
+        let mut fresh = Vec::new();
+        self.memory.borrow_mut().swap_bytes(&mut fresh);
         {
             let old = self.buffer.borrow();
             let mut old_mut = old.borrow_mut();
@@ -1375,22 +1380,6 @@ fn validate_wasm_bytes(bytes: &[u8]) -> Result<ModuleMeta, String> {
         }
         Err(err) => Err(err),
     }
-}
-
-fn build_memory_helper(memory: Rc<RefCell<Memory>>) -> Result<WasmCoreModule, String> {
-    // (module (import "m" "m" (memory 0)) (func (export "g") (param i32) (result i32) local.get 0 memory.grow 0))
-    const BYTES: &[u8] = &[
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
-        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f, // type 0: (i32) -> i32
-        0x02, 0x08, 0x01, 0x01, b'm', 0x01, b'm', 0x02, 0x00, 0x00, // import mem min=0
-        0x03, 0x02, 0x01, 0x00, // func 0: type 0
-        0x07, 0x05, 0x01, 0x01, b'g', 0x00, 0x00, // export "g" func 0
-        0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x40, 0x00,
-        0x0b, // local.get 0; memory.grow 0
-    ];
-    let mut imports = Imports::default();
-    imports.add_memory("m", "m", memory);
-    WasmCoreModule::instantiate_with_imports(BYTES, &imports)
 }
 
 fn build_table_helper(
@@ -2526,22 +2515,13 @@ impl ScriptRuntime {
                 let delta_val = arguments.first().cloned().unwrap_or(Value::Undefined);
                 let delta = self.wasm_enforce_range_u32(delta_val, "Memory.grow delta")?;
                 mem.sync_js_to_wasm();
-                let res = mem
-                    .helper
-                    .call("g", &[Val::I32(delta as i32)])
-                    .map_err(|e| self.throw_error("RuntimeError", e))?;
-                let old = match res.first() {
-                    Some(Val::I32(n)) => *n,
-                    _ => -1,
-                };
+                let old = mem.memory.borrow_mut().grow_pages(delta);
                 if old < 0 {
+                    mem.sync_wasm_to_js();
                     return Err(self
                         .range_error("WebAssembly.Memory.grow(): Unable to grow instance memory"));
                 }
-                let new_pages = mem
-                    .helper
-                    .memory_size(0)
-                    .map_err(|e| self.throw_error("RuntimeError", e))?;
+                let new_pages = mem.memory.borrow().pages_count();
                 // per spec, even grow(0) detaches the previous array buffer
                 mem.detach_and_replace_buffer(new_pages);
                 Ok(Value::Number(f64::from(old as u32)))
@@ -2901,6 +2881,7 @@ fn make_js_host_callback(callback: Value, func_type: FuncType) -> wasm::HostFn {
                 Ok(v) => js_args.push(v),
                 Err(err) => {
                     rt.wasm_state.host_exception = Some(rt.take_thrown(err));
+                    rt.wasm_state.sync_all_js_to_wasm();
                     return Err(JS_HOST_THROW_SENTINEL.to_string());
                 }
             }

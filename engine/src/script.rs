@@ -29621,6 +29621,60 @@ mod tests {
             Some("function|true|true|true|true|false|true|TypeError|true|7")
         );
     }
+
+    #[test]
+    fn wave11_wasm_zero_copy_memory_sync_host_callbacks_and_grow() {
+        let dom = Rc::new(RefCell::new(
+            Document::parse("<!doctype html><html><body></body></html>").expect("parse"),
+        ));
+        let mut runtime = ScriptRuntime::new(dom);
+        let result = runtime
+            .evaluate_script(
+                r#"(() => {
+                    // module importing memory and host callback, calling host cb between writes and memory.grow
+                    const wasm = new Uint8Array([
+                        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                        0x01, 0x0a, 0x02,
+                            0x60, 0x01, 0x7f, 0x01, 0x7f,
+                            0x60, 0x00, 0x01, 0x7f,
+                        0x02, 0x0e, 0x02,
+                            0x01, 0x65, 0x01, 0x6d, 0x02, 0x00, 0x01,
+                            0x01, 0x65, 0x01, 0x68, 0x00, 0x00,
+                        0x03, 0x02, 0x01, 0x01,
+                        0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x01,
+                        0x0a, 0x1a, 0x01, 0x18, 0x00,
+                            0x41, 0x00, 0x41, 0x2a, 0x36, 0x02, 0x00,
+                            0x41, 0x00, 0x10, 0x00, 0x1a,
+                            0x41, 0x01, 0x40, 0x00, 0x1a,
+                            0x41, 0x08, 0x28, 0x02, 0x00,
+                            0x0b,
+                    ]);
+                    const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+                    const buf0 = mem.buffer;
+                    const u8Before = new Uint8Array(buf0);
+                    u8Before[4] = 99;
+                    let seenInHost = -1;
+                    const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm), {
+                        e: {
+                            m: mem,
+                            h(addr) {
+                                const view = new Uint8Array(mem.buffer);
+                                seenInHost = view[addr] + view[4];
+                                view[8] = 77;
+                                return seenInHost;
+                            }
+                        }
+                    });
+                    const res = inst.exports.run();
+                    const u8After = new Uint8Array(mem.buffer);
+                    const lenAfterWasmGrow = u8After.byteLength;
+                    const prev = mem.grow(0);
+                    return [buf0.byteLength === 0, seenInHost, res, lenAfterWasmGrow, u8After.byteLength, prev, mem.buffer !== buf0].join('|');
+                })()"#,
+            )
+            .expect("eval wasm");
+        assert_eq!(result, "true|141|77|131072|0|2|true");
+    }
 }
 
 #[cfg(test)]

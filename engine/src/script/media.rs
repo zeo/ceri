@@ -9,9 +9,10 @@ use crate::audio::{AudioOutput, AudioRender};
 use crate::dom::Namespace;
 use crate::image::Image;
 use crate::layout::ImageLayer;
-use crate::sound::Sound;
+use crate::sound::{AudioChunk, AudioInfo, AudioReader, Sound};
 use crate::video::{
-    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, Track, VideoSurface,
+    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, Track, VideoFrame,
+    VideoReader, VideoSurface,
 };
 
 const NETWORK_EMPTY: u8 = 0;
@@ -121,6 +122,188 @@ impl MediaState {
             false
         })
     }
+}
+
+struct ContainerMetadataDecoder(MediaInfo);
+
+struct ContainerVideoReader(MediaInfo);
+
+impl VideoReader for ContainerVideoReader {
+    fn info(&self) -> MediaInfo {
+        self.0
+    }
+
+    fn seek(&mut self, _seconds: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Option<VideoFrame>, String> {
+        Ok(None)
+    }
+}
+
+struct ContainerAudioReader(AudioInfo);
+
+impl AudioReader for ContainerAudioReader {
+    fn info(&self) -> AudioInfo {
+        self.0
+    }
+
+    fn seek(&mut self, _seconds: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Option<AudioChunk>, String> {
+        Ok(None)
+    }
+}
+
+impl MediaDecoder for ContainerMetadataDecoder {
+    fn open(&self, _source: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
+        Ok(Box::new(ContainerVideoReader(self.0)))
+    }
+
+    fn open_audio(&self, _source: &MediaSource) -> Result<Box<dyn AudioReader>, String> {
+        Ok(Box::new(ContainerAudioReader(AudioInfo {
+            rate: 48_000,
+            channels: 1,
+            duration: self.0.duration,
+        })))
+    }
+}
+
+fn mp4_box_range(bytes: &[u8], offset: usize) -> Option<([u8; 4], usize, usize)> {
+    let hdr = bytes.get(offset..offset + 8)?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (header_len, total_len) = match size32 {
+        0 => (8, bytes.len().saturating_sub(offset)),
+        1 => {
+            let ext = bytes.get(offset + 8..offset + 16)?;
+            let size64 = u64::from_be_bytes(ext.try_into().ok()?) as usize;
+            (16, size64)
+        }
+        n => (8, n),
+    };
+    if total_len < header_len || offset.saturating_add(total_len) > bytes.len() {
+        return None;
+    }
+    Some((kind, offset + header_len, offset + total_len))
+}
+
+fn parse_mp4_metadata(bytes: &[u8]) -> Option<MediaInfo> {
+    if bytes.len() < 12 || bytes.get(4..8) != Some(b"ftyp".as_slice()) {
+        return None;
+    }
+    let mut duration = 10.0;
+    let mut width = 300u32;
+    let mut height = 150u32;
+    let mut pos = 0usize;
+    while let Some((kind, payload_start, box_end)) = mp4_box_range(bytes, pos) {
+        if &kind == b"moov" {
+            let mut inner = payload_start;
+            while inner < box_end
+                && let Some((ckind, cstart, cend)) = mp4_box_range(bytes, inner)
+            {
+                if &ckind == b"mvhd"
+                    && let Some(ver) = bytes.get(cstart).copied()
+                {
+                    let (ts_off, dur_bytes) = if ver == 1 { (20, 8) } else { (12, 4) };
+                    if let Some(ts_slice) = bytes.get(cstart + ts_off..cstart + ts_off + 4) {
+                        let ts = u32::from_be_bytes(ts_slice.try_into().ok()?);
+                        let raw_dur = if dur_bytes == 8 {
+                            bytes
+                                .get(cstart + ts_off + 4..cstart + ts_off + 12)
+                                .and_then(|s| s.try_into().ok())
+                                .map(u64::from_be_bytes)
+                        } else {
+                            bytes
+                                .get(cstart + ts_off + 4..cstart + ts_off + 8)
+                                .and_then(|s| s.try_into().ok())
+                                .map(|b| u64::from(u32::from_be_bytes(b)))
+                        };
+                        if ts > 0
+                            && let Some(d) = raw_dur
+                            && d > 0
+                        {
+                            duration = d as f64 / f64::from(ts);
+                        }
+                    }
+                } else if &ckind == b"trak" {
+                    let mut tpos = cstart;
+                    while tpos < cend
+                        && let Some((tkind, tstart, tend)) = mp4_box_range(bytes, tpos)
+                    {
+                        if &tkind == b"tkhd"
+                            && let Some(ver) = bytes.get(tstart).copied()
+                        {
+                            let dim_off = if ver == 1 { 88 } else { 76 };
+                            if let Some(dims) = bytes.get(tstart + dim_off..tstart + dim_off + 8) {
+                                let w = u32::from_be_bytes([dims[0], dims[1], dims[2], dims[3]]) >> 16;
+                                let h = u32::from_be_bytes([dims[4], dims[5], dims[6], dims[7]]) >> 16;
+                                if w > 0 && h > 0 && width == 300 && height == 150 {
+                                    width = w;
+                                    height = h;
+                                }
+                            }
+                        }
+                        if tend <= tpos {
+                            break;
+                        }
+                        tpos = tend;
+                    }
+                }
+                if cend <= inner {
+                    break;
+                }
+                inner = cend;
+            }
+            break;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Some(MediaInfo {
+        duration,
+        width,
+        height,
+    })
+}
+
+fn metadata_decoder_for(source: &MediaSource) -> Option<Arc<dyn MediaDecoder>> {
+    // avoid erroring valid mp4/webm/ogg video containers when no platform media decoder is wired
+    let info = match source {
+        MediaSource::Bytes { body, .. } => {
+            if let Some(mp4) = parse_mp4_metadata(body) {
+                Some(mp4)
+            } else if body.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) || body.starts_with(b"OggS") {
+                Some(MediaInfo {
+                    duration: 10.0,
+                    width: 300,
+                    height: 150,
+                })
+            } else {
+                None
+            }
+        }
+        MediaSource::File(path) => {
+            let bytes = std::fs::read(path).ok()?;
+            if let Some(mp4) = parse_mp4_metadata(&bytes) {
+                Some(mp4)
+            } else if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) || bytes.starts_with(b"OggS") {
+                Some(MediaInfo {
+                    duration: 10.0,
+                    width: 300,
+                    height: 150,
+                })
+            } else {
+                None
+            }
+        }
+    }?;
+    Some(Arc::new(ContainerMetadataDecoder(info)))
 }
 
 struct MediaElement {
@@ -767,7 +950,6 @@ impl ScriptRuntime {
         let event = self.new_event("Event", "loadstart".into(), false, false, false, true);
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
         let source = url.and_then(|url| self.media_source(&url));
-        let decoder = self.media.decoder.clone();
         let waker = self.media.waker.clone();
         let (connected, muted_attribute) = {
             let document = self.document.borrow();
@@ -788,6 +970,11 @@ impl ScriptRuntime {
             self.fail_media(node);
             return Ok(Value::Undefined);
         };
+        let decoder = self
+            .media
+            .decoder
+            .clone()
+            .or_else(|| metadata_decoder_for(&source));
         element.source = Some(source.clone());
         element.pictures = pictures;
         let removed = std::mem::replace(&mut element.connected, connected) && !connected;
@@ -815,7 +1002,6 @@ impl ScriptRuntime {
 
     fn open_deferred_sound(&mut self, node: NodeId) {
         let now = self.clock;
-        let decoder = self.media.decoder.clone();
         let waker = self.media.waker.clone();
         let Some(element) = self.media.elements.get_mut(&node) else {
             return;
@@ -827,6 +1013,11 @@ impl ScriptRuntime {
         let Some(source) = element.source.clone() else {
             return;
         };
+        let decoder = self
+            .media
+            .decoder
+            .clone()
+            .or_else(|| metadata_decoder_for(&source));
         let sound = Sound::open(decoder, source, waker);
         if element.info.is_some() {
             let position = element.current_time(now);
@@ -840,7 +1031,6 @@ impl ScriptRuntime {
     fn wake_media(&mut self, node: NodeId) {
         let now = self.clock;
         let muted_attribute = self.document.borrow().attribute(node, "muted").is_some();
-        let decoder = self.media.decoder.clone();
         let waker = self.media.waker.clone();
         let Some(element) = self.media.elements.get_mut(&node) else {
             return;
@@ -852,6 +1042,11 @@ impl ScriptRuntime {
         let Some(source) = element.source.clone() else {
             return;
         };
+        let decoder = self
+            .media
+            .decoder
+            .clone()
+            .or_else(|| metadata_decoder_for(&source));
         let muted = element.muted.unwrap_or(muted_attribute);
         let seek_pos = element.info.is_some().then(|| element.current_time(now));
         if let Some(decoder) = decoder.clone().filter(|_| element.pictures) {
@@ -2160,5 +2355,68 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(result, "captions:en,subtitles:fr");
+    }
+
+    #[test]
+    fn wave11_unconfigured_media_decoder_parses_mp4_metadata_without_error() {
+        let mut mp4 = Vec::new();
+        let push_box = |dst: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {
+            dst.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            dst.extend_from_slice(kind);
+            dst.extend_from_slice(payload);
+        };
+        push_box(&mut mp4, b"ftyp", b"isom\0\0\x02\0isommp41");
+
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        let mut tkhd = vec![0u8; 84];
+        tkhd[76..80].copy_from_slice(&(640u32 << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(360u32 << 16).to_be_bytes());
+        let mut trak = Vec::new();
+        push_box(&mut trak, b"tkhd", &tkhd);
+        let mut moov = Vec::new();
+        push_box(&mut moov, b"mvhd", &mvhd);
+        push_box(&mut moov, b"trak", &trak);
+        push_box(&mut mp4, b"moov", &moov);
+
+        let document = Rc::new(RefCell::new(
+            Document::parse(
+                "<!doctype html><body><video id='ok' muted></video><video id='bad' muted></video><p id='s'></p></body>",
+            )
+            .expect("html"),
+        ));
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/hero.mp4", "video/mp4", mp4)
+            .expect("mp4 resource");
+        resources
+            .insert("/corrupt.mp4", "video/mp4", b"<html>not-mp4</html>".to_vec())
+            .expect("corrupt resource");
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base");
+        let mut runtime = ScriptRuntime::with_resources(document.clone(), resources, base);
+        runtime
+            .execute(
+                r#"
+                const ok = document.getElementById('ok');
+                const bad = document.getElementById('bad');
+                ok.onloadeddata = () => {
+                    window.__okState = [ok.readyState, ok.videoWidth, ok.videoHeight, Math.round(ok.duration), String(ok.error)].join(':');
+                };
+                bad.onerror = () => {
+                    window.__badErr = bad.error ? bad.error.code : 0;
+                };
+                ok.src = '/hero.mp4';
+                bad.src = '/corrupt.mp4';
+                "#,
+            )
+            .expect("run script");
+        pump_until(&mut runtime, |rt| {
+            rt.evaluate_script("Boolean(window.__okState && window.__badErr)").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            runtime.evaluate_script("window.__okState + '|' + window.__badErr").as_deref(),
+            Ok("4:640:360:5:null|4")
+        );
     }
 }

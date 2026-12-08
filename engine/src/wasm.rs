@@ -222,6 +222,18 @@ impl Memory {
         })
     }
 
+    pub(crate) fn pages_count(&self) -> u32 {
+        self.pages()
+    }
+
+    pub(crate) fn swap_bytes(&mut self, bytes: &mut Vec<u8>) {
+        std::mem::swap(&mut self.data, bytes);
+    }
+
+    pub(crate) fn grow_pages(&mut self, delta: u32) -> i32 {
+        self.grow(delta)
+    }
+
     fn limits(&self) -> Limits {
         Limits {
             min: self.pages(),
