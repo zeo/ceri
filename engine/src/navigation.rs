@@ -15088,6 +15088,39 @@ A</div>
                     assert!(painted.is_ok(), "{target_owned} paint failed: {painted:?}");
                     let canvas = painted.unwrap();
                     let logs = browser.take_console_logs();
+                    if std::env::var("CERI_PROBE").is_ok() {
+                        let js = if target_owned.contains("preact") {
+                            r#"(() => {
+                                const mk = document.querySelector('._page_sqynl_1 .markup') || document.querySelector('.markup');
+                                const walk = (el, d) => {
+                                    if (!el || d > 3) return [];
+                                    const cs = getComputedStyle(el);
+                                    const out = [{d, tag: el.tagName, cls: el.className, rect: el.getBoundingClientRect(), txt: el.childNodes.length <= 2 ? el.textContent?.slice(0,40) : undefined, cs: {disp: cs.display, vis: cs.visibility, op: cs.opacity, col: cs.color, bg: cs.backgroundColor, zi: cs.zIndex, pos: cs.position, tf: cs.transform, pe: cs.pointerEvents}}];
+                                    for (const ch of [...el.children].slice(0, 8)) out.push(...walk(ch, d + 1));
+                                    return out;
+                                };
+                                return JSON.stringify(walk(mk, 0).slice(0, 30));
+                            })()"#
+                        } else {
+                            r#"(() => {
+                                const a = document.querySelector('.social-icons a');
+                                const svg = a?.querySelector('svg');
+                                const sr = a?.querySelector('.sr-only');
+                                const rg = document.querySelector('.right-group');
+                                const hdr = document.querySelector('header.header')?.firstElementChild;
+                                return JSON.stringify({
+                                    aRect: a?.getBoundingClientRect(),
+                                    svgRect: svg?.getBoundingClientRect(),
+                                    svgCs: svg ? {w: getComputedStyle(svg).width, h: getComputedStyle(svg).height, bs: getComputedStyle(svg).boxSizing} : null,
+                                    srRect: sr?.getBoundingClientRect(),
+                                    aBs: a ? getComputedStyle(a).boxSizing : null,
+                                    rgMinW: rg ? getComputedStyle(rg).minWidth : null,
+                                    hdrCols: hdr ? getComputedStyle(hdr).gridTemplateColumns : null
+                                });
+                            })()"#
+                        };
+                        eprintln!("PROBE {target_owned}: {}", browser.evaluate_script(js).unwrap_or_else(|e| format!("ERR {e}")));
+                    }
                     let errs: Vec<_> = logs.iter().filter(|(l, _)| l == "error").collect();
                     let metrics = browser.frame_metrics_json();
                     eprintln!(
