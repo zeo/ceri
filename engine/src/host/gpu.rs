@@ -162,6 +162,10 @@ pub struct GpuLimits {
     pub max_color_attachments: u32,
 }
 
+impl GpuLimits {
+    pub const MIN_DYNAMIC_OFFSET_ALIGNMENT: u64 = 256;
+}
+
 impl Default for GpuLimits {
     fn default() -> Self {
         Self {
@@ -1925,16 +1929,67 @@ pub enum GpuBindingResource {
     Sampler(GpuSampler),
 }
 
+pub const GPU_MIN_DYNAMIC_OFFSET_ALIGNMENT: u64 = GpuLimits::MIN_DYNAMIC_OFFSET_ALIGNMENT;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuBindGroupEntry {
     pub binding: u32,
     pub resource: GpuBindingResource,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuBindGroupExEntry {
+    pub binding: u32,
+    pub resource: GpuBindingResource,
+    pub has_dynamic_offset: bool,
+}
+
+impl From<GpuBindGroupEntry> for GpuBindGroupExEntry {
+    fn from(entry: GpuBindGroupEntry) -> Self {
+        Self {
+            binding: entry.binding,
+            resource: entry.resource,
+            has_dynamic_offset: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuBindGroupDescriptor {
     pub label: Option<String>,
     pub entries: Vec<GpuBindGroupEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuBindGroupExDescriptor {
+    pub label: Option<String>,
+    pub entries: Vec<GpuBindGroupExEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundBindGroup {
+    group_index: u32,
+    bind_group: GpuBindGroup,
+    dynamic_offsets: Vec<u64>,
+}
+
+fn upsert_bound_bind_group(
+    list: &mut Vec<BoundBindGroup>,
+    group_index: u32,
+    group: GpuBindGroup,
+    dynamic_offsets: &[u64],
+) {
+    if let Some(existing) = list.iter_mut().find(|b| b.group_index == group_index) {
+        existing.bind_group = group;
+        existing.dynamic_offsets.clear();
+        existing.dynamic_offsets.extend_from_slice(dynamic_offsets);
+    } else {
+        list.push(BoundBindGroup {
+            group_index,
+            bind_group: group,
+            dynamic_offsets: dynamic_offsets.to_vec(),
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2132,13 +2187,13 @@ pub struct GpuPipelineCacheStats {
 enum GpuCommand {
     ComputeDispatch {
         pipeline: GpuComputePipeline,
-        bind_groups: Vec<(u32, GpuBindGroup)>,
+        bind_groups: Vec<BoundBindGroup>,
         workgroups: [u32; 3],
         pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
     },
     ComputeDispatchIndirect {
         pipeline: GpuComputePipeline,
-        bind_groups: Vec<(u32, GpuBindGroup)>,
+        bind_groups: Vec<BoundBindGroup>,
         indirect_buffer: GpuBuffer,
         indirect_offset: u64,
         pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
@@ -2246,7 +2301,7 @@ enum RenderDrawKind {
 #[derive(Clone, Debug)]
 struct RenderDrawOp {
     pipeline: GpuRenderPipeline,
-    bind_groups: Vec<(u32, GpuBindGroup)>,
+    bind_groups: Vec<BoundBindGroup>,
     vertex_buffer: Option<(GpuBuffer, u64)>,
     index_buffer: Option<(GpuBuffer, GpuIndexFormat, u64)>,
     viewport: Option<[f32; 4]>,
@@ -2311,7 +2366,7 @@ pub struct GpuRenderBundleEncoder {
     depth_stencil_format: Option<GpuTextureFormat>,
     sample_count: u32,
     pipeline: Option<GpuRenderPipeline>,
-    bind_groups: Vec<(u32, GpuBindGroup)>,
+    bind_groups: Vec<BoundBindGroup>,
     vertex_buffer: Option<(GpuBuffer, u64)>,
     index_buffer: Option<(GpuBuffer, GpuIndexFormat, u64)>,
     ops: Vec<RenderDrawOp>,
@@ -2323,15 +2378,16 @@ impl GpuRenderBundleEncoder {
     }
 
     pub fn set_bind_group(&mut self, group_index: u32, group: GpuBindGroup) {
-        if let Some((_, existing)) = self
-            .bind_groups
-            .iter_mut()
-            .find(|(idx, _)| *idx == group_index)
-        {
-            *existing = group;
-        } else {
-            self.bind_groups.push((group_index, group));
-        }
+        upsert_bound_bind_group(&mut self.bind_groups, group_index, group, &[]);
+    }
+
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        group_index: u32,
+        group: GpuBindGroup,
+        dynamic_offsets: &[u64],
+    ) {
+        upsert_bound_bind_group(&mut self.bind_groups, group_index, group, dynamic_offsets);
     }
 
     pub fn set_vertex_buffer(&mut self, buffer: GpuBuffer, offset: u64) {
@@ -2730,7 +2786,7 @@ impl GpuCommandEncoder {
 pub struct GpuComputePass<'a> {
     encoder: &'a mut GpuCommandEncoder,
     pipeline: Option<GpuComputePipeline>,
-    bind_groups: Vec<(u32, GpuBindGroup)>,
+    bind_groups: Vec<BoundBindGroup>,
     active_pipeline_stats: Option<(PipelineStatisticsQuery, u32)>,
 }
 
@@ -2740,15 +2796,16 @@ impl GpuComputePass<'_> {
     }
 
     pub fn set_bind_group(&mut self, group_index: u32, group: GpuBindGroup) {
-        if let Some((_, existing)) = self
-            .bind_groups
-            .iter_mut()
-            .find(|(idx, _)| *idx == group_index)
-        {
-            *existing = group;
-        } else {
-            self.bind_groups.push((group_index, group));
-        }
+        upsert_bound_bind_group(&mut self.bind_groups, group_index, group, &[]);
+    }
+
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        group_index: u32,
+        group: GpuBindGroup,
+        dynamic_offsets: &[u64],
+    ) {
+        upsert_bound_bind_group(&mut self.bind_groups, group_index, group, dynamic_offsets);
     }
 
     pub fn begin_pipeline_statistics_query(
@@ -2801,7 +2858,7 @@ pub struct GpuRenderPass<'a> {
     color_attachments: Vec<GpuRenderPassColorAttachment>,
     depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
     pipeline: Option<GpuRenderPipeline>,
-    bind_groups: Vec<(u32, GpuBindGroup)>,
+    bind_groups: Vec<BoundBindGroup>,
     vertex_buffer: Option<(GpuBuffer, u64)>,
     index_buffer: Option<(GpuBuffer, GpuIndexFormat, u64)>,
     viewport: Option<[f32; 4]>,
@@ -2820,15 +2877,16 @@ impl GpuRenderPass<'_> {
     }
 
     pub fn set_bind_group(&mut self, group_index: u32, group: GpuBindGroup) {
-        if let Some((_, existing)) = self
-            .bind_groups
-            .iter_mut()
-            .find(|(idx, _)| *idx == group_index)
-        {
-            *existing = group;
-        } else {
-            self.bind_groups.push((group_index, group));
-        }
+        upsert_bound_bind_group(&mut self.bind_groups, group_index, group, &[]);
+    }
+
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        group_index: u32,
+        group: GpuBindGroup,
+        dynamic_offsets: &[u64],
+    ) {
+        upsert_bound_bind_group(&mut self.bind_groups, group_index, group, dynamic_offsets);
     }
 
     pub fn set_vertex_buffer(&mut self, buffer: GpuBuffer, offset: u64) {
@@ -3192,6 +3250,7 @@ mod wgsl {
         UniformStruct(StructDef),
         Texture2dF32,
         Texture3dF32,
+        Texture2dMultisampledF32,
         StorageTexture2dRgba8Write,
         StorageTexture3dRgba8Write,
         Sampler,
@@ -4191,6 +4250,20 @@ mod wgsl {
                         ));
                     }
                     BindingKind::Texture3dF32
+                }
+                "texture_2d_multisampled" => {
+                    self.expect(&Token::LAngle)?;
+                    let elem = self.parse_scalar()?;
+                    self.expect(&Token::RAngle)?;
+                    if elem != ScalarType::F32 {
+                        return Err("wgsl texture_2d_multisampled supports f32 only".to_string());
+                    }
+                    if b >= MAX_SRV_SLOTS {
+                        return Err(format!(
+                            "wgsl texture binding {b} exceeds limit {MAX_SRV_SLOTS}"
+                        ));
+                    }
+                    BindingKind::Texture2dMultisampledF32
                 }
                 "texture_storage_2d" => {
                     self.expect(&Token::LAngle)?;
@@ -5313,12 +5386,19 @@ mod wgsl {
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn lower_compute_to_hlsl(kernel: &ComputeKernel) -> Result<String, String> {
+    pub(super) struct LoweredFragment {
+        pub(super) hlsl: String,
+        pub(super) srvs: Vec<BindingDecl>,
+        pub(super) cbs: Vec<(u32, u32)>,
+        pub(super) samplers: Vec<(u32, u32)>,
+        pub(super) uavs: Vec<(u32, u32)>,
+    }
+
+    #[cfg(target_os = "windows")]
+    fn emit_hlsl_struct_defs(bindings: &[BindingDecl], out: &mut String) {
         use std::fmt::Write;
-        let mut out = String::new();
-        out.push_str("struct _w_atomic_cas_u32 { uint old_value; bool exchanged; };\n");
         let mut emitted_structs: Vec<&str> = Vec::new();
-        for decl in &kernel.bindings {
+        for decl in bindings {
             if let BindingKind::UniformStruct(def) = &decl.kind
                 && !emitted_structs.contains(&def.name.as_str())
             {
@@ -5335,6 +5415,182 @@ mod wgsl {
                 out.push_str("};\n");
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn emit_hlsl_non_uav_binding_decl(
+        decl: &BindingDecl,
+        out: &mut String,
+    ) -> Result<bool, String> {
+        use std::fmt::Write;
+        let ident = hlsl_ident(&decl.name);
+        match &decl.kind {
+            BindingKind::StorageRead(_) => {
+                if decl.binding >= MAX_SRV_SLOTS {
+                    return Err(format!(
+                        "storage read binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "ByteAddressBuffer {ident} : register(t{});",
+                    decl.binding
+                );
+                Ok(true)
+            }
+            BindingKind::UniformVec4(ScalarType::U32) => {
+                if decl.binding >= MAX_CB_SLOTS {
+                    return Err(format!(
+                        "uniform binding {} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "cbuffer _cb_{} : register(b{}) {{ uint4 {ident}; }};",
+                    decl.binding, decl.binding
+                );
+                Ok(true)
+            }
+            BindingKind::UniformVec4(ScalarType::F32) => {
+                if decl.binding >= MAX_CB_SLOTS {
+                    return Err(format!(
+                        "uniform binding {} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "cbuffer _cb_{} : register(b{}) {{ float4 {ident}; }};",
+                    decl.binding, decl.binding
+                );
+                Ok(true)
+            }
+            BindingKind::UniformStruct(def) => {
+                if decl.binding >= MAX_CB_SLOTS {
+                    return Err(format!(
+                        "uniform binding {} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "cbuffer _cb_{} : register(b{}) {{ {} {ident}; }};",
+                    decl.binding,
+                    decl.binding,
+                    hlsl_ident(&def.name)
+                );
+                Ok(true)
+            }
+            BindingKind::Texture2dF32 => {
+                if decl.binding >= MAX_SRV_SLOTS {
+                    return Err(format!(
+                        "texture binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "Texture2D<float4> {ident} : register(t{});",
+                    decl.binding
+                );
+                Ok(true)
+            }
+            BindingKind::Texture3dF32 => {
+                if decl.binding >= MAX_SRV_SLOTS {
+                    return Err(format!(
+                        "texture binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "Texture3D<float4> {ident} : register(t{});",
+                    decl.binding
+                );
+                Ok(true)
+            }
+            BindingKind::Texture2dMultisampledF32 => {
+                if decl.binding >= MAX_SRV_SLOTS {
+                    return Err(format!(
+                        "texture binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "Texture2DMS<float4> {ident} : register(t{});",
+                    decl.binding
+                );
+                Ok(true)
+            }
+            BindingKind::Sampler => {
+                if decl.binding >= MAX_SAMPLER_SLOTS {
+                    return Err(format!(
+                        "sampler binding {} exceeds d3d11 sampler slot limit {MAX_SAMPLER_SLOTS}",
+                        decl.binding
+                    ));
+                }
+                let _ = writeln!(out, "SamplerState {ident} : register(s{});", decl.binding);
+                Ok(true)
+            }
+            BindingKind::StorageReadWrite(_)
+            | BindingKind::StorageAtomicU32
+            | BindingKind::StorageTexture2dRgba8Write
+            | BindingKind::StorageTexture3dRgba8Write => Ok(false),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn emit_hlsl_dim_and_len_inits(bindings: &[BindingDecl], out: &mut String) {
+        use std::fmt::Write;
+        for decl in bindings {
+            let ident = hlsl_ident(&decl.name);
+            match decl.kind {
+                BindingKind::StorageRead(_)
+                | BindingKind::StorageReadWrite(_)
+                | BindingKind::StorageAtomicU32 => {
+                    let _ = writeln!(
+                        out,
+                        "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
+                        decl.name, decl.name, decl.name
+                    );
+                }
+                BindingKind::Texture2dF32 | BindingKind::StorageTexture2dRgba8Write => {
+                    let _ = writeln!(
+                        out,
+                        "    uint2 _dim_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y);",
+                        decl.name, decl.name, decl.name
+                    );
+                }
+                BindingKind::Texture3dF32 | BindingKind::StorageTexture3dRgba8Write => {
+                    let _ = writeln!(
+                        out,
+                        "    uint3 _dim_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y, _dim_{}.z);",
+                        decl.name, decl.name, decl.name, decl.name
+                    );
+                }
+                BindingKind::Texture2dMultisampledF32 => {
+                    let _ = writeln!(
+                        out,
+                        "    uint2 _dim_{}; uint _samples_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y, _samples_{});",
+                        decl.name, decl.name, decl.name, decl.name, decl.name
+                    );
+                }
+                BindingKind::UniformVec4(_)
+                | BindingKind::UniformStruct(_)
+                | BindingKind::Sampler => {}
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn lower_compute_to_hlsl(kernel: &ComputeKernel) -> Result<String, String> {
+        use std::fmt::Write;
+        let mut out = String::new();
+        out.push_str("struct _w_atomic_cas_u32 { uint old_value; bool exchanged; };\n");
+        emit_hlsl_struct_defs(&kernel.bindings, &mut out);
         for wvar in &kernel.workgroup_vars {
             let hlsl_ty = if wvar.elem == ScalarType::F32 {
                 "float"
@@ -5349,21 +5605,11 @@ mod wgsl {
             );
         }
         for decl in &kernel.bindings {
+            if emit_hlsl_non_uav_binding_decl(decl, &mut out)? {
+                continue;
+            }
             let ident = hlsl_ident(&decl.name);
             match &decl.kind {
-                BindingKind::StorageRead(_) => {
-                    if decl.binding >= MAX_SRV_SLOTS {
-                        return Err(format!(
-                            "storage read binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(
-                        out,
-                        "ByteAddressBuffer {ident} : register(t{});",
-                        decl.binding
-                    );
-                }
                 BindingKind::StorageReadWrite(_) | BindingKind::StorageAtomicU32 => {
                     if decl.binding >= MAX_UAV_SLOTS {
                         return Err(format!(
@@ -5374,73 +5620,6 @@ mod wgsl {
                     let _ = writeln!(
                         out,
                         "RWByteAddressBuffer {ident} : register(u{});",
-                        decl.binding
-                    );
-                }
-                BindingKind::UniformVec4(ScalarType::U32) => {
-                    if decl.binding >= MAX_CB_SLOTS {
-                        return Err(format!(
-                            "uniform binding {} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(
-                        out,
-                        "cbuffer _cb_{} : register(b{}) {{ uint4 {ident}; }};",
-                        decl.binding, decl.binding
-                    );
-                }
-                BindingKind::UniformVec4(ScalarType::F32) => {
-                    if decl.binding >= MAX_CB_SLOTS {
-                        return Err(format!(
-                            "uniform binding {} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(
-                        out,
-                        "cbuffer _cb_{} : register(b{}) {{ float4 {ident}; }};",
-                        decl.binding, decl.binding
-                    );
-                }
-                BindingKind::UniformStruct(def) => {
-                    if decl.binding >= MAX_CB_SLOTS {
-                        return Err(format!(
-                            "uniform binding {} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(
-                        out,
-                        "cbuffer _cb_{} : register(b{}) {{ {} {ident}; }};",
-                        decl.binding,
-                        decl.binding,
-                        hlsl_ident(&def.name)
-                    );
-                }
-                BindingKind::Texture2dF32 => {
-                    if decl.binding >= MAX_SRV_SLOTS {
-                        return Err(format!(
-                            "texture binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(
-                        out,
-                        "Texture2D<float4> {ident} : register(t{});",
-                        decl.binding
-                    );
-                }
-                BindingKind::Texture3dF32 => {
-                    if decl.binding >= MAX_SRV_SLOTS {
-                        return Err(format!(
-                            "texture binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(
-                        out,
-                        "Texture3D<float4> {ident} : register(t{});",
                         decl.binding
                     );
                 }
@@ -5470,15 +5649,7 @@ mod wgsl {
                         decl.binding
                     );
                 }
-                BindingKind::Sampler => {
-                    if decl.binding >= MAX_SAMPLER_SLOTS {
-                        return Err(format!(
-                            "sampler binding {} exceeds d3d11 sampler slot limit {MAX_SAMPLER_SLOTS}",
-                            decl.binding
-                        ));
-                    }
-                    let _ = writeln!(out, "SamplerState {ident} : register(s{});", decl.binding);
-                }
+                _ => {}
             }
         }
         let mut sig_params: Vec<String> = Vec::new();
@@ -5533,35 +5704,7 @@ mod wgsl {
             }
             out.push_str("    GroupMemoryBarrierWithGroupSync();\n");
         }
-        for decl in &kernel.bindings {
-            let ident = hlsl_ident(&decl.name);
-            match decl.kind {
-                BindingKind::StorageRead(_)
-                | BindingKind::StorageReadWrite(_)
-                | BindingKind::StorageAtomicU32 => {
-                    let _ = writeln!(
-                        out,
-                        "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
-                        decl.name, decl.name, decl.name
-                    );
-                }
-                BindingKind::Texture2dF32 | BindingKind::StorageTexture2dRgba8Write => {
-                    let _ = writeln!(
-                        out,
-                        "    uint2 _dim_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y);",
-                        decl.name, decl.name, decl.name
-                    );
-                }
-                BindingKind::Texture3dF32 | BindingKind::StorageTexture3dRgba8Write => {
-                    let _ = writeln!(
-                        out,
-                        "    uint3 _dim_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y, _dim_{}.z);",
-                        decl.name, decl.name, decl.name, decl.name
-                    );
-                }
-                _ => {}
-            }
-        }
+        emit_hlsl_dim_and_len_inits(&kernel.bindings, &mut out);
         let mut locals = std::collections::HashMap::new();
         for stmt in &kernel.body {
             emit_stmt(
@@ -5586,15 +5729,34 @@ mod wgsl {
         pos_param: Option<&str>,
         bindings: &[BindingDecl],
         stmts: &[Stmt],
-    ) -> Result<(String, Vec<(u32, u32)>), String> {
+    ) -> Result<LoweredFragment, String> {
         use std::fmt::Write;
         let out_targets = target_count.clamp(1, 4);
         let mut out = String::new();
         out.push_str("struct _w_atomic_cas_u32 { uint old_value; bool exchanged; };\n");
+        emit_hlsl_struct_defs(bindings, &mut out);
+        let mut srvs: Vec<BindingDecl> = Vec::new();
+        let mut cbs: Vec<(u32, u32)> = Vec::new();
+        let mut samplers: Vec<(u32, u32)> = Vec::new();
         let mut uav_bindings: Vec<(u32, u32)> = Vec::new();
         let mut next_uav_slot = out_targets as u32;
         for decl in bindings {
-            if matches!(
+            if uniform_binding == Some((decl.group, decl.binding)) {
+                continue;
+            }
+            if emit_hlsl_non_uav_binding_decl(decl, &mut out)? {
+                match &decl.kind {
+                    BindingKind::StorageRead(_)
+                    | BindingKind::Texture2dF32
+                    | BindingKind::Texture3dF32
+                    | BindingKind::Texture2dMultisampledF32 => srvs.push(decl.clone()),
+                    BindingKind::UniformVec4(_) | BindingKind::UniformStruct(_) => {
+                        cbs.push((decl.group, decl.binding));
+                    }
+                    BindingKind::Sampler => samplers.push((decl.group, decl.binding)),
+                    _ => {}
+                }
+            } else if matches!(
                 decl.kind,
                 BindingKind::StorageAtomicU32 | BindingKind::StorageReadWrite(_)
             ) {
@@ -5640,19 +5802,12 @@ mod wgsl {
             let _ = writeln!(out, "    float4 {} = i.pos;", hlsl_ident(pos));
             locals.insert(pos.to_string(), LocalType::Vec4);
         }
-        for decl in bindings {
-            if matches!(
-                decl.kind,
-                BindingKind::StorageAtomicU32 | BindingKind::StorageReadWrite(_)
-            ) {
-                let ident = hlsl_ident(&decl.name);
-                let _ = writeln!(
-                    out,
-                    "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
-                    decl.name, decl.name, decl.name
-                );
-            }
-        }
+        let init_decls: Vec<BindingDecl> = bindings
+            .iter()
+            .filter(|d| uniform_binding != Some((d.group, d.binding)))
+            .cloned()
+            .collect();
+        emit_hlsl_dim_and_len_inits(&init_decls, &mut out);
         for stmt in stmts {
             emit_stmt(stmt, bindings, &[], &mut locals, &mut out, 1)?;
         }
@@ -5685,7 +5840,13 @@ mod wgsl {
                 color[0], color[1], color[2], color[3]
             );
         }
-        Ok((out, uav_bindings))
+        Ok(LoweredFragment {
+            hlsl: out,
+            srvs,
+            cbs,
+            samplers,
+            uavs: uav_bindings,
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -5701,6 +5862,7 @@ mod wgsl {
                 BindingKind::UniformStruct(_)
                 | BindingKind::Texture2dF32
                 | BindingKind::Texture3dF32
+                | BindingKind::Texture2dMultisampledF32
                 | BindingKind::StorageTexture2dRgba8Write
                 | BindingKind::StorageTexture3dRgba8Write
                 | BindingKind::Sampler => None,
@@ -5716,6 +5878,13 @@ mod wgsl {
                     BindingKind::Texture3dF32 | BindingKind::StorageTexture3dRgba8Write
                 )
         })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_texture_ms(bindings: &[BindingDecl], name: &str) -> bool {
+        bindings
+            .iter()
+            .any(|d| d.name == name && matches!(d.kind, BindingKind::Texture2dMultisampledF32))
     }
 
     #[cfg(target_os = "windows")]
@@ -5920,21 +6089,32 @@ mod wgsl {
                 other => format!("({}).{field}", emit_expr(other, bindings, workgroup_vars)?),
             },
             Expr::ArrayLength(name) => format!("_len_{name}"),
-            Expr::TextureDimensions { texture, level } => match level {
-                None => format!("_dim_{texture}"),
-                Some(lvl) => {
-                    let l = emit_expr(lvl, bindings, workgroup_vars)?;
-                    if is_texture_3d(bindings, texture) {
-                        format!(
-                            "uint3(max(1u, _dim_{texture}.x >> (uint)({l})), max(1u, _dim_{texture}.y >> (uint)({l})), max(1u, _dim_{texture}.z >> (uint)({l})))"
-                        )
-                    } else {
-                        format!(
-                            "uint2(max(1u, _dim_{texture}.x >> (uint)({l})), max(1u, _dim_{texture}.y >> (uint)({l})))"
-                        )
+            Expr::TextureDimensions { texture, level } => {
+                if is_texture_ms(bindings, texture) {
+                    if level.is_some() {
+                        return Err(
+                            "wgsl textureDimensions on texture_2d_multisampled does not accept mip level"
+                                .to_string(),
+                        );
+                    }
+                    return Ok(format!("_dim_{texture}"));
+                }
+                match level {
+                    None => format!("_dim_{texture}"),
+                    Some(lvl) => {
+                        let l = emit_expr(lvl, bindings, workgroup_vars)?;
+                        if is_texture_3d(bindings, texture) {
+                            format!(
+                                "uint3(max(1u, _dim_{texture}.x >> (uint)({l})), max(1u, _dim_{texture}.y >> (uint)({l})), max(1u, _dim_{texture}.z >> (uint)({l})))"
+                            )
+                        } else {
+                            format!(
+                                "uint2(max(1u, _dim_{texture}.x >> (uint)({l})), max(1u, _dim_{texture}.y >> (uint)({l})))"
+                            )
+                        }
                     }
                 }
-            },
+            }
             Expr::TextureLoad {
                 texture,
                 coords,
@@ -5943,7 +6123,11 @@ mod wgsl {
                 let c = emit_expr(coords, bindings, workgroup_vars)?;
                 let l = emit_expr(level, bindings, workgroup_vars)?;
                 let ident = hlsl_ident(texture);
-                if is_texture_3d(bindings, texture) {
+                if is_texture_ms(bindings, texture) {
+                    format!(
+                        "(((uint)({l}) < _samples_{texture}) ? {ident}.Load(int2((int)(({c}).x), (int)(({c}).y)), (int)({l})) : float4(0.0f, 0.0f, 0.0f, 0.0f))"
+                    )
+                } else if is_texture_3d(bindings, texture) {
                     format!(
                         "{ident}.Load(int4((int)(({c}).x), (int)(({c}).y), (int)(({c}).z), (int)({l})))"
                     )
@@ -5957,6 +6141,12 @@ mod wgsl {
                 coords,
                 level,
             } => {
+                if is_texture_ms(bindings, texture) {
+                    return Err(
+                        "wgsl textureSampleLevel is not supported on multisampled textures"
+                            .to_string(),
+                    );
+                }
                 let c = emit_expr(coords, bindings, workgroup_vars)?;
                 let l = emit_expr(level, bindings, workgroup_vars)?;
                 let tex_id = hlsl_ident(texture);
@@ -6616,6 +6806,7 @@ mod wgsl {
         pub(super) height: u32,
         pub(super) depth: u32,
         pub(super) mip_level_count: u32,
+        pub(super) sample_count: u32,
         pub(super) view_dimension: super::GpuTextureViewDimension,
         pub(super) format: super::GpuTextureFormat,
         pub(super) writable: bool,
@@ -6745,6 +6936,8 @@ mod wgsl {
         bindings: &[BindingDecl],
         stmts: &[Stmt],
         buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
+        textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        samplers: &std::collections::HashMap<String, super::GpuSamplerDescriptor>,
     ) -> Result<(), String> {
         let kernel = ComputeKernel {
             entry_point: String::new(),
@@ -6772,17 +6965,8 @@ mod wgsl {
             frames: vec![ExecFrame::Block { stmts, pc: 0 }],
             steps: 0,
         };
-        let mut textures = std::collections::HashMap::new();
-        let samplers = std::collections::HashMap::new();
         let mut wg_mem = std::collections::HashMap::new();
-        match step_invocation(
-            &kernel,
-            &mut inv,
-            buffers,
-            &mut textures,
-            &samplers,
-            &mut wg_mem,
-        )? {
+        match step_invocation(&kernel, &mut inv, buffers, textures, samplers, &mut wg_mem)? {
             StepStop::Done => Ok(()),
             StepStop::Barrier => Err("barriers are not valid in fragment shaders".to_string()),
         }
@@ -7734,7 +7918,15 @@ mod wgsl {
                 let tex = textures
                     .get(texture)
                     .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
-                if tex.view_dimension == super::GpuTextureViewDimension::D3 {
+                if tex.sample_count > 1 {
+                    if level.is_some() {
+                        return Err(
+                            "wgsl textureDimensions on texture_2d_multisampled does not accept mip level"
+                                .to_string(),
+                        );
+                    }
+                    Value::UVec2([tex.width, tex.height])
+                } else if tex.view_dimension == super::GpuTextureViewDimension::D3 {
                     let (mw, mh, md) = tex.mip_dims_3d(lvl);
                     Value::UVec3([mw, mh, md])
                 } else {
@@ -7757,6 +7949,25 @@ mod wgsl {
                 let tex = textures
                     .get(texture)
                     .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
+                if tex.sample_count > 1 {
+                    let c = c_val.as_uvec2()?;
+                    if c[0] >= tex.width || c[1] >= tex.height || lvl >= tex.sample_count {
+                        return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                    }
+                    let Some(sub) = tex.subresources.first() else {
+                        return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                    };
+                    let bpp = tex.format.bytes_per_pixel() as usize;
+                    let at = (((c[1] as usize) * (tex.width as usize) + (c[0] as usize))
+                        * (tex.sample_count as usize)
+                        + (lvl as usize))
+                        * bpp;
+                    if at + bpp > sub.len() {
+                        return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                    }
+                    let rgba = super::decode_pixel_slice(tex.format, &sub[at..at + bpp]);
+                    return Ok(Value::Vec4(rgba));
+                }
                 if lvl >= tex.mip_level_count {
                     return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
                 }
@@ -7802,6 +8013,12 @@ mod wgsl {
                 let tex = textures
                     .get(texture)
                     .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
+                if tex.sample_count > 1 {
+                    return Err(
+                        "wgsl textureSampleLevel is not supported on multisampled textures"
+                            .to_string(),
+                    );
+                }
                 let samp = samplers
                     .get(sampler)
                     .ok_or_else(|| format!("unknown wgsl sampler '{sampler}'"))?;
@@ -7961,6 +8178,120 @@ enum ShaderArtifact {
     RawHlslUnsupported,
 }
 
+fn validate_bound_group(
+    bound_group: &BoundBindGroup,
+    bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
+) -> Result<(), String> {
+    let entries = bind_groups
+        .get(&bound_group.bind_group.id())
+        .ok_or_else(|| format!("unknown bind group {}", bound_group.bind_group.id()))?;
+    let expected = entries.iter().filter(|e| e.has_dynamic_offset).count();
+    if bound_group.dynamic_offsets.len() != expected {
+        return Err(format!(
+            "bind group {} expects {expected} dynamic offsets, got {}",
+            bound_group.group_index,
+            bound_group.dynamic_offsets.len()
+        ));
+    }
+    let mut dyn_idx = 0usize;
+    for entry in entries {
+        if !entry.has_dynamic_offset {
+            continue;
+        }
+        let dyn_off = bound_group.dynamic_offsets[dyn_idx];
+        dyn_idx += 1;
+        if !dyn_off.is_multiple_of(GPU_MIN_DYNAMIC_OFFSET_ALIGNMENT) {
+            return Err(format!(
+                "dynamic offset {dyn_off} at group {} binding {} must be {GPU_MIN_DYNAMIC_OFFSET_ALIGNMENT}-byte aligned",
+                bound_group.group_index, entry.binding
+            ));
+        }
+        let GpuBindingResource::Buffer {
+            buffer,
+            offset,
+            size,
+        } = entry.resource
+        else {
+            return Err("dynamic offset specified on non-buffer binding".to_string());
+        };
+        if offset > buffer.size() {
+            return Err("bind group buffer offset exceeds buffer size".to_string());
+        }
+        let len = size.unwrap_or(buffer.size() - offset);
+        let eff_offset = offset
+            .checked_add(dyn_off)
+            .ok_or_else(|| "dynamic buffer offset overflow".to_string())?;
+        if eff_offset
+            .checked_add(len)
+            .is_none_or(|end| end > buffer.size())
+        {
+            return Err(format!(
+                "dynamic buffer binding range {eff_offset}..+{len} exceeds buffer size {}",
+                buffer.size()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_bound_groups(
+    bound: &[BoundBindGroup],
+    bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
+) -> Result<(), String> {
+    for group in bound {
+        validate_bound_group(group, bind_groups)?;
+    }
+    Ok(())
+}
+
+fn resolve_bound_entry(
+    bound: &[BoundBindGroup],
+    bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
+    group: u32,
+    binding: u32,
+    missing_group_msg: &str,
+    missing_binding_msg: &str,
+) -> Result<GpuBindingResource, String> {
+    let bound_group = bound
+        .iter()
+        .find(|b| b.group_index == group)
+        .ok_or_else(|| missing_group_msg.to_string())?;
+    let entries = bind_groups
+        .get(&bound_group.bind_group.id())
+        .ok_or_else(|| format!("unknown bind group {}", bound_group.bind_group.id()))?;
+    let mut dyn_idx = 0usize;
+    for entry in entries {
+        if entry.binding == binding {
+            if entry.has_dynamic_offset {
+                let dyn_off = *bound_group.dynamic_offsets.get(dyn_idx).ok_or_else(|| {
+                    format!("missing dynamic offset for group {group} binding {binding}")
+                })?;
+                if let GpuBindingResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                } = entry.resource
+                {
+                    let len = size.unwrap_or(buffer.size().saturating_sub(offset));
+                    let eff_offset = offset
+                        .checked_add(dyn_off)
+                        .ok_or_else(|| "dynamic buffer offset overflow".to_string())?;
+                    return Ok(GpuBindingResource::Buffer {
+                        buffer,
+                        offset: eff_offset,
+                        size: Some(len),
+                    });
+                }
+            }
+            return Ok(entry.resource.clone());
+        }
+        if entry.has_dynamic_offset {
+            dyn_idx += 1;
+        }
+    }
+    Err(missing_binding_msg.to_string())
+}
+
 trait GpuBackend: Send {
     fn create_buffer(&mut self, id: u64, desc: &GpuBufferDescriptor) -> Result<(), String>;
     fn destroy_buffer(&mut self, id: u64);
@@ -8035,7 +8366,7 @@ trait GpuBackend: Send {
     fn submit(
         &mut self,
         commands: &[GpuCommand],
-        bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+        bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
     ) -> Result<(), String>;
 }
 
@@ -9158,7 +9489,7 @@ mod software {
         fn submit(
             &mut self,
             commands: &[GpuCommand],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
         ) -> Result<(), String> {
             for cmd in commands {
                 match cmd {
@@ -9435,11 +9766,12 @@ mod software {
         fn submit_compute(
             &mut self,
             pipeline: GpuComputePipeline,
-            bound: &[(u32, GpuBindGroup)],
+            bound: &[BoundBindGroup],
             workgroups: [u32; 3],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
         ) -> Result<(), String> {
+            validate_bound_groups(bound, bind_groups)?;
             if let Some((pq, idx)) = pipeline_stats_query {
                 self.validate_pipeline_stats_slot(pq, idx)?;
             }
@@ -9456,6 +9788,7 @@ mod software {
                 height: u32,
                 depth: u32,
                 mip_level_count: u32,
+                sample_count: u32,
                 view_dimension: GpuTextureViewDimension,
                 format: GpuTextureFormat,
                 writable: bool,
@@ -9466,23 +9799,17 @@ mod software {
             let mut owned_textures: Vec<OwnedComputeTex> = Vec::new();
             let mut owned_samplers: HashMap<String, GpuSamplerDescriptor> = HashMap::new();
             for decl in &kernel.bindings {
-                let group_id = bound
-                    .iter()
-                    .find(|(g, _)| *g == decl.group)
-                    .map(|(_, id)| id.id())
-                    .ok_or_else(|| format!("missing bind group {}", decl.group))?;
-                let entries = bind_groups
-                    .get(&group_id)
-                    .ok_or_else(|| format!("unknown bind group {group_id}"))?;
-                let entry = entries
-                    .iter()
-                    .find(|e| e.binding == decl.binding)
-                    .ok_or_else(|| {
-                        format!("missing binding {} in group {}", decl.binding, decl.group)
-                    })?;
+                let resource = resolve_bound_entry(
+                    bound,
+                    bind_groups,
+                    decl.group,
+                    decl.binding,
+                    &format!("missing bind group {}", decl.group),
+                    &format!("missing binding {} in group {}", decl.binding, decl.group),
+                )?;
                 match &decl.kind {
                     wgsl::BindingKind::Texture2dF32 => {
-                        let GpuBindingResource::Texture(tex_handle) = entry.resource else {
+                        let GpuBindingResource::Texture(tex_handle) = resource else {
                             return Err(
                                 "compute texture_2d binding expects Texture resource".to_string()
                             );
@@ -9509,6 +9836,7 @@ mod software {
                             height: tex.height,
                             depth: 1,
                             mip_level_count: tex.mip_level_count,
+                            sample_count: 1,
                             view_dimension: tex.view_dimension,
                             format: tex.format,
                             writable: false,
@@ -9516,7 +9844,7 @@ mod software {
                         });
                     }
                     wgsl::BindingKind::Texture3dF32 => {
-                        let GpuBindingResource::Texture(tex_handle) = entry.resource else {
+                        let GpuBindingResource::Texture(tex_handle) = resource else {
                             return Err(
                                 "compute texture_3d binding expects Texture resource".to_string()
                             );
@@ -9542,14 +9870,50 @@ mod software {
                             height: tex.height,
                             depth: tex.array_layers,
                             mip_level_count: tex.mip_level_count,
+                            sample_count: 1,
                             view_dimension: GpuTextureViewDimension::D3,
                             format: tex.format,
                             writable: false,
                             subresources: tex.subresources.clone(),
                         });
                     }
+                    wgsl::BindingKind::Texture2dMultisampledF32 => {
+                        let GpuBindingResource::Texture(tex_handle) = resource else {
+                            return Err(
+                                "compute texture_2d_multisampled binding expects Texture resource"
+                                    .to_string(),
+                            );
+                        };
+                        let tex = self
+                            .textures
+                            .get(&tex_handle.id())
+                            .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                        if !tex.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
+                            || tex.sample_count <= 1
+                            || tex.format.is_depth()
+                            || tex.view_dimension != GpuTextureViewDimension::D2
+                        {
+                            return Err(
+                                "compute texture_2d_multisampled requires MSAA 2d color texture with TEXTURE_BINDING"
+                                    .to_string(),
+                            );
+                        }
+                        owned_textures.push(OwnedComputeTex {
+                            name: decl.name.clone(),
+                            tex_id: tex_handle.id(),
+                            width: tex.width,
+                            height: tex.height,
+                            depth: 1,
+                            mip_level_count: 1,
+                            sample_count: tex.sample_count,
+                            view_dimension: GpuTextureViewDimension::D2,
+                            format: tex.format,
+                            writable: false,
+                            subresources: vec![tex.level0().to_vec()],
+                        });
+                    }
                     wgsl::BindingKind::StorageTexture2dRgba8Write => {
-                        let GpuBindingResource::StorageTexture(tex_handle) = entry.resource else {
+                        let GpuBindingResource::StorageTexture(tex_handle) = resource else {
                             return Err(
                                 "compute texture_storage_2d binding expects StorageTexture resource"
                                     .to_string(),
@@ -9575,6 +9939,7 @@ mod software {
                             height: tex.height,
                             depth: 1,
                             mip_level_count: 1,
+                            sample_count: 1,
                             view_dimension: GpuTextureViewDimension::D2,
                             format: tex.format,
                             writable: true,
@@ -9582,7 +9947,7 @@ mod software {
                         });
                     }
                     wgsl::BindingKind::StorageTexture3dRgba8Write => {
-                        let GpuBindingResource::StorageTexture(tex_handle) = entry.resource else {
+                        let GpuBindingResource::StorageTexture(tex_handle) = resource else {
                             return Err(
                                 "compute texture_storage_3d binding expects StorageTexture resource"
                                     .to_string(),
@@ -9615,6 +9980,7 @@ mod software {
                             height: tex.height,
                             depth: tex.array_layers,
                             mip_level_count: 1,
+                            sample_count: 1,
                             view_dimension: GpuTextureViewDimension::D3,
                             format: tex.format,
                             writable: true,
@@ -9622,7 +9988,7 @@ mod software {
                         });
                     }
                     wgsl::BindingKind::Sampler => {
-                        let GpuBindingResource::Sampler(samp_handle) = entry.resource else {
+                        let GpuBindingResource::Sampler(samp_handle) = resource else {
                             return Err(
                                 "compute sampler binding expects Sampler resource".to_string()
                             );
@@ -9639,7 +10005,7 @@ mod software {
                             buffer,
                             offset,
                             size,
-                        } = entry.resource
+                        } = resource
                         else {
                             return Err("compute binding expects a buffer resource".to_string());
                         };
@@ -9708,6 +10074,7 @@ mod software {
                             height: owned.height,
                             depth: owned.depth,
                             mip_level_count: owned.mip_level_count,
+                            sample_count: owned.sample_count,
                             view_dimension: owned.view_dimension,
                             format: owned.format,
                             writable: owned.writable,
@@ -10442,7 +10809,7 @@ mod software {
             ops: &[RenderDrawOp],
             occlusion_resets: &[(GpuQuerySet, u32)],
             pipeline_stats_resets: &[(PipelineStatisticsQuery, u32)],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
         ) -> Result<(), String> {
             if color_attachments.is_empty() || color_attachments.len() > 4 {
                 return Err(format!(
@@ -10779,12 +11146,13 @@ mod software {
             targets: &mut [SwTexture],
             mut depth_tex: Option<&mut SwTexture>,
             ops: &[RenderDrawOp],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             occlusion_deltas: &mut Vec<(u64, u32, u64)>,
             pipeline_stats_deltas: &mut Vec<(u64, u32, GpuPipelineStatistics)>,
         ) -> Result<(), String> {
             let (tw, th, tsc) = (targets[0].width, targets[0].height, targets[0].sample_count);
             for op in ops {
+                validate_bound_groups(&op.bind_groups, bind_groups)?;
                 if let Some((pq, idx)) = op.pipeline_stats_query {
                     self.validate_pipeline_stats_slot(pq, idx)?;
                 }
@@ -11114,79 +11482,198 @@ mod software {
             pos_param: Option<&str>,
             frag_bindings: &[wgsl::BindingDecl],
             frag_stmts: &[wgsl::Stmt],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             viewport: [f32; 4],
             bounds: [u32; 4],
         ) -> Result<(u64, u64), String> {
             let tsc = targets[0].sample_count;
             let [vx, vy, vw, vh] = viewport;
             let [min_x, min_y, max_x, max_y] = bounds;
+            struct OwnedFragTex {
+                name: String,
+                width: u32,
+                height: u32,
+                depth: u32,
+                mip_level_count: u32,
+                sample_count: u32,
+                view_dimension: GpuTextureViewDimension,
+                format: GpuTextureFormat,
+                subresources: Vec<Vec<u8>>,
+            }
             let mut frag_slices: Vec<(String, u64, usize, usize, wgsl::BindingKind, Vec<u8>)> =
                 Vec::new();
+            let mut frag_textures: Vec<OwnedFragTex> = Vec::new();
+            let mut frag_samplers: HashMap<String, GpuSamplerDescriptor> = HashMap::new();
             if !frag_stmts.is_empty() {
                 for decl in frag_bindings {
-                    if !matches!(
-                        decl.kind,
+                    let resource = resolve_bound_entry(
+                        &op.bind_groups,
+                        bind_groups,
+                        decl.group,
+                        decl.binding,
+                        &format!("missing fragment bind group {}", decl.group),
+                        &format!(
+                            "missing fragment binding {} in group {}",
+                            decl.binding, decl.group
+                        ),
+                    )?;
+                    match &decl.kind {
+                        wgsl::BindingKind::Texture2dF32 => {
+                            let GpuBindingResource::Texture(tex_handle) = resource else {
+                                return Err("fragment texture_2d binding expects Texture resource"
+                                    .to_string());
+                            };
+                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                                format!("unknown bound texture {}", tex_handle.id())
+                            })?;
+                            if !tex.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
+                                || tex.sample_count != 1
+                                || tex.format.is_depth()
+                                || tex.view_dimension == GpuTextureViewDimension::D3
+                            {
+                                return Err(
+                                    "fragment texture_2d requires non-MSAA 2d color texture with TEXTURE_BINDING"
+                                        .to_string(),
+                                );
+                            }
+                            let mip_count = tex.mip_level_count as usize;
+                            frag_textures.push(OwnedFragTex {
+                                name: decl.name.clone(),
+                                width: tex.width,
+                                height: tex.height,
+                                depth: 1,
+                                mip_level_count: tex.mip_level_count,
+                                sample_count: 1,
+                                view_dimension: tex.view_dimension,
+                                format: tex.format,
+                                subresources: tex.subresources[..mip_count].to_vec(),
+                            });
+                        }
+                        wgsl::BindingKind::Texture3dF32 => {
+                            let GpuBindingResource::Texture(tex_handle) = resource else {
+                                return Err("fragment texture_3d binding expects Texture resource"
+                                    .to_string());
+                            };
+                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                                format!("unknown bound texture {}", tex_handle.id())
+                            })?;
+                            if !tex.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
+                                || tex.sample_count != 1
+                                || tex.format.is_depth()
+                                || tex.view_dimension != GpuTextureViewDimension::D3
+                            {
+                                return Err(
+                                    "fragment texture_3d requires non-MSAA 3d color texture with TEXTURE_BINDING"
+                                        .to_string(),
+                                );
+                            }
+                            frag_textures.push(OwnedFragTex {
+                                name: decl.name.clone(),
+                                width: tex.width,
+                                height: tex.height,
+                                depth: tex.array_layers,
+                                mip_level_count: tex.mip_level_count,
+                                sample_count: 1,
+                                view_dimension: GpuTextureViewDimension::D3,
+                                format: tex.format,
+                                subresources: tex.subresources.clone(),
+                            });
+                        }
+                        wgsl::BindingKind::Texture2dMultisampledF32 => {
+                            let GpuBindingResource::Texture(tex_handle) = resource else {
+                                return Err(
+                                    "fragment texture_2d_multisampled binding expects Texture resource"
+                                        .to_string(),
+                                );
+                            };
+                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                                format!("unknown bound texture {}", tex_handle.id())
+                            })?;
+                            if !tex.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
+                                || tex.sample_count <= 1
+                                || tex.format.is_depth()
+                                || tex.view_dimension != GpuTextureViewDimension::D2
+                            {
+                                return Err(
+                                    "fragment texture_2d_multisampled requires MSAA 2d color texture with TEXTURE_BINDING"
+                                        .to_string(),
+                                );
+                            }
+                            frag_textures.push(OwnedFragTex {
+                                name: decl.name.clone(),
+                                width: tex.width,
+                                height: tex.height,
+                                depth: 1,
+                                mip_level_count: 1,
+                                sample_count: tex.sample_count,
+                                view_dimension: GpuTextureViewDimension::D2,
+                                format: tex.format,
+                                subresources: vec![tex.level0().to_vec()],
+                            });
+                        }
+                        wgsl::BindingKind::Sampler => {
+                            let GpuBindingResource::Sampler(samp_handle) = resource else {
+                                return Err(
+                                    "fragment sampler binding expects Sampler resource".to_string()
+                                );
+                            };
+                            let samp =
+                                self.samplers
+                                    .get(&samp_handle.id())
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        format!("unknown bound sampler {}", samp_handle.id())
+                                    })?;
+                            frag_samplers.insert(decl.name.clone(), samp);
+                        }
                         wgsl::BindingKind::StorageAtomicU32
-                            | wgsl::BindingKind::StorageReadWrite(_)
-                    ) {
-                        continue;
+                        | wgsl::BindingKind::StorageReadWrite(_)
+                        | wgsl::BindingKind::StorageRead(_)
+                        | wgsl::BindingKind::UniformVec4(_)
+                        | wgsl::BindingKind::UniformStruct(_) => {
+                            let GpuBindingResource::Buffer {
+                                buffer,
+                                offset,
+                                size,
+                            } = resource
+                            else {
+                                return Err(
+                                    "fragment buffer binding expects buffer resource".to_string()
+                                );
+                            };
+                            let buf = self.buffers.get(&buffer.id()).ok_or_else(|| {
+                                format!("unknown fragment buffer {}", buffer.id())
+                            })?;
+                            let start = usize::try_from(offset).map_err(|_| {
+                                "fragment buffer binding offset overflow".to_string()
+                            })?;
+                            if start > buf.data.len() {
+                                return Err("fragment buffer binding offset exceeds buffer size"
+                                    .to_string());
+                            }
+                            let len = match size {
+                                Some(s) => usize::try_from(s).map_err(|_| {
+                                    "fragment buffer binding size overflow".to_string()
+                                })?,
+                                None => buf.data.len() - start,
+                            };
+                            let end = start
+                                .checked_add(len)
+                                .filter(|&e| e <= buf.data.len())
+                                .ok_or_else(|| {
+                                    "fragment buffer binding range exceeds buffer size".to_string()
+                                })?;
+                            frag_slices.push((
+                                decl.name.clone(),
+                                buffer.id(),
+                                start,
+                                end,
+                                decl.kind.clone(),
+                                buf.data[start..end].to_vec(),
+                            ));
+                        }
+                        _ => {}
                     }
-                    let group_id = op
-                        .bind_groups
-                        .iter()
-                        .find(|(g, _)| *g == decl.group)
-                        .map(|(_, id)| id.id())
-                        .ok_or_else(|| format!("missing fragment bind group {}", decl.group))?;
-                    let entries = bind_groups
-                        .get(&group_id)
-                        .ok_or_else(|| format!("unknown fragment bind group {group_id}"))?;
-                    let entry = entries
-                        .iter()
-                        .find(|e| e.binding == decl.binding)
-                        .ok_or_else(|| {
-                            format!(
-                                "missing fragment binding {} in group {}",
-                                decl.binding, decl.group
-                            )
-                        })?;
-                    let GpuBindingResource::Buffer {
-                        buffer,
-                        offset,
-                        size,
-                    } = entry.resource
-                    else {
-                        return Err("fragment storage binding expects buffer resource".to_string());
-                    };
-                    let buf = self.buffers.get(&buffer.id()).ok_or_else(|| {
-                        format!("unknown fragment storage buffer {}", buffer.id())
-                    })?;
-                    let start = usize::try_from(offset)
-                        .map_err(|_| "fragment buffer binding offset overflow".to_string())?;
-                    if start > buf.data.len() {
-                        return Err(
-                            "fragment buffer binding offset exceeds buffer size".to_string()
-                        );
-                    }
-                    let len = match size {
-                        Some(s) => usize::try_from(s)
-                            .map_err(|_| "fragment buffer binding size overflow".to_string())?,
-                        None => buf.data.len() - start,
-                    };
-                    let end = start
-                        .checked_add(len)
-                        .filter(|&e| e <= buf.data.len())
-                        .ok_or_else(|| {
-                            "fragment buffer binding range exceeds buffer size".to_string()
-                        })?;
-                    frag_slices.push((
-                        decl.name.clone(),
-                        buffer.id(),
-                        start,
-                        end,
-                        decl.kind.clone(),
-                        buf.data[start..end].to_vec(),
-                    ));
                 }
             }
             let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
@@ -11203,6 +11690,23 @@ mod software {
                         wgsl::BoundBufferSlice {
                             bytes: slice.as_mut_slice(),
                             kind: kind.clone(),
+                        },
+                    );
+                }
+                let mut frag_tex_map: HashMap<String, wgsl::BoundTextureSlice<'_>> = HashMap::new();
+                for owned in &mut frag_textures {
+                    frag_tex_map.insert(
+                        owned.name.clone(),
+                        wgsl::BoundTextureSlice {
+                            width: owned.width,
+                            height: owned.height,
+                            depth: owned.depth,
+                            mip_level_count: owned.mip_level_count,
+                            sample_count: owned.sample_count,
+                            view_dimension: owned.view_dimension,
+                            format: owned.format,
+                            writable: false,
+                            subresources: owned.subresources.as_mut_slice(),
                         },
                     );
                 }
@@ -11246,6 +11750,8 @@ mod software {
                                         frag_bindings,
                                         frag_stmts,
                                         &mut frag_map,
+                                        &mut frag_tex_map,
+                                        &frag_samplers,
                                     )?;
                                 }
                             }
@@ -11256,8 +11762,12 @@ mod software {
                     }
                 }
             }
-            for (_, buf_id, start, end, _, data) in frag_slices {
-                if let Some(buf) = self.buffers.get_mut(&buf_id) {
+            for (_, buf_id, start, end, kind, data) in frag_slices {
+                if matches!(
+                    kind,
+                    wgsl::BindingKind::StorageAtomicU32 | wgsl::BindingKind::StorageReadWrite(_)
+                ) && let Some(buf) = self.buffers.get_mut(&buf_id)
+                {
                     buf.data[start..end].copy_from_slice(&data);
                 }
             }
@@ -11616,43 +12126,45 @@ mod software {
             mut depth_tex: Option<&mut SwTexture>,
             op: &RenderDrawOp,
             pipe: &SwRenderPipeline,
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             viewport: [f32; 4],
             bounds: [u32; 4],
             uv_scale: [f32; 2],
             uv_offset: [f32; 2],
         ) -> Result<(u64, u64), String> {
             let tsc = targets[0].sample_count;
-            let group_id = op
-                .bind_groups
-                .iter()
-                .find(|(g, _)| *g == 0)
-                .map(|(_, id)| id.id())
-                .ok_or_else(|| "textured quad requires bind group 0".to_string())?;
-            let entries = bind_groups
-                .get(&group_id)
-                .ok_or_else(|| format!("unknown bind group {group_id}"))?;
-            let src_tex_handle = entries
-                .iter()
-                .find_map(|e| match e.resource {
-                    GpuBindingResource::Texture(tex) if e.binding == 0 => Some(tex),
-                    _ => None,
-                })
-                .ok_or_else(|| "textured quad missing texture at binding 0".to_string())?;
+            let GpuBindingResource::Texture(src_tex_handle) = resolve_bound_entry(
+                &op.bind_groups,
+                bind_groups,
+                0,
+                0,
+                "textured quad requires bind group 0",
+                "textured quad missing texture at binding 0",
+            )?
+            else {
+                return Err("textured quad missing texture at binding 0".to_string());
+            };
             let src_tex = self
                 .textures
                 .get(&src_tex_handle.id())
                 .ok_or_else(|| "unknown sampled source texture".to_string())?;
+            if src_tex.sample_count != 1 {
+                return Err("sampled render quad requires single-sampled texture".to_string());
+            }
             let default_sampler = GpuSamplerDescriptor::default();
-            let sampler = match entries.iter().find_map(|e| match e.resource {
-                GpuBindingResource::Sampler(s) if e.binding == 1 => Some(s),
-                _ => None,
-            }) {
-                Some(handle) => self
+            let sampler = match resolve_bound_entry(
+                &op.bind_groups,
+                bind_groups,
+                0,
+                1,
+                "textured quad requires bind group 0",
+                "missing sampler",
+            ) {
+                Ok(GpuBindingResource::Sampler(handle)) => self
                     .samplers
                     .get(&handle.id())
                     .ok_or_else(|| format!("unknown gpu sampler {}", handle.id()))?,
-                None => &default_sampler,
+                _ => &default_sampler,
             };
             let [vx, vy, vw, vh] = viewport;
             let [min_x, min_y, max_x, max_y] = bounds;
@@ -11722,7 +12234,7 @@ mod software {
             mut depth_tex: Option<&mut SwTexture>,
             op: &RenderDrawOp,
             pipe: &SwRenderPipeline,
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             viewport: [f32; 4],
             bounds: [u32; 4],
             array_layer: u32,
@@ -11731,26 +12243,24 @@ mod software {
             expected_dim: GpuTextureViewDimension,
         ) -> Result<(u64, u64), String> {
             let tsc = targets[0].sample_count;
-            let group_id = op
-                .bind_groups
-                .iter()
-                .find(|(g, _)| *g == 0)
-                .map(|(_, id)| id.id())
-                .ok_or_else(|| "subresource sample requires bind group 0".to_string())?;
-            let entries = bind_groups
-                .get(&group_id)
-                .ok_or_else(|| format!("unknown bind group {group_id}"))?;
-            let src_tex_handle = entries
-                .iter()
-                .find_map(|e| match e.resource {
-                    GpuBindingResource::Texture(tex) if e.binding == 0 => Some(tex),
-                    _ => None,
-                })
-                .ok_or_else(|| "subresource sample missing texture at binding 0".to_string())?;
+            let GpuBindingResource::Texture(src_tex_handle) = resolve_bound_entry(
+                &op.bind_groups,
+                bind_groups,
+                0,
+                0,
+                "subresource sample requires bind group 0",
+                "subresource sample missing texture at binding 0",
+            )?
+            else {
+                return Err("subresource sample missing texture at binding 0".to_string());
+            };
             let src_tex = self
                 .textures
                 .get(&src_tex_handle.id())
                 .ok_or_else(|| "unknown sampled source texture".to_string())?;
+            if src_tex.sample_count != 1 {
+                return Err("sampled render quad requires single-sampled texture".to_string());
+            }
             if src_tex.view_dimension != expected_dim {
                 return Err(format!(
                     "render pipeline expects {expected_dim:?} texture, got {:?}",
@@ -11758,15 +12268,19 @@ mod software {
                 ));
             }
             let default_sampler = GpuSamplerDescriptor::default();
-            let sampler = match entries.iter().find_map(|e| match e.resource {
-                GpuBindingResource::Sampler(s) if e.binding == 1 => Some(s),
-                _ => None,
-            }) {
-                Some(handle) => self
+            let sampler = match resolve_bound_entry(
+                &op.bind_groups,
+                bind_groups,
+                0,
+                1,
+                "subresource sample requires bind group 0",
+                "missing sampler",
+            ) {
+                Ok(GpuBindingResource::Sampler(handle)) => self
                     .samplers
                     .get(&handle.id())
                     .ok_or_else(|| format!("unknown gpu sampler {}", handle.id()))?,
-                None => &default_sampler,
+                _ => &default_sampler,
             };
             let mip_u32 = mip_level.max(0.0).round() as u32;
             let [vx, vy, vw, vh] = viewport;
@@ -11840,24 +12354,19 @@ mod software {
 
         fn read_uniform_vec4(
             &self,
-            bound: &[(u32, GpuBindGroup)],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bound: &[BoundBindGroup],
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             group: u32,
             binding: u32,
         ) -> Result<[f32; 4], String> {
-            let group_id = bound
-                .iter()
-                .find(|(g, _)| *g == group)
-                .map(|(_, id)| id.id())
-                .ok_or_else(|| format!("missing uniform bind group {group}"))?;
-            let entries = bind_groups
-                .get(&group_id)
-                .ok_or_else(|| format!("unknown bind group {group_id}"))?;
-            let GpuBindingResource::Buffer { buffer, offset, .. } = entries
-                .iter()
-                .find(|e| e.binding == binding)
-                .map(|e| &e.resource)
-                .ok_or_else(|| format!("missing uniform binding {binding}"))?
+            let GpuBindingResource::Buffer { buffer, offset, .. } = resolve_bound_entry(
+                bound,
+                bind_groups,
+                group,
+                binding,
+                &format!("missing uniform bind group {group}"),
+                &format!("missing uniform binding {binding}"),
+            )?
             else {
                 return Err("uniform binding requires buffer resource".to_string());
             };
@@ -11865,7 +12374,7 @@ mod software {
                 .buffers
                 .get(&buffer.id())
                 .ok_or_else(|| format!("unknown uniform buffer {}", buffer.id()))?;
-            let at = usize::try_from(*offset)
+            let at = usize::try_from(offset)
                 .map_err(|_| "uniform buffer offset overflow".to_string())?;
             let end = at
                 .checked_add(16)
@@ -11892,8 +12401,8 @@ mod d3d11 {
         D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
         D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         D3D_SHADER_MACRO, D3D11_SRV_DIMENSION_BUFFEREX, D3D11_SRV_DIMENSION_TEXTURE2D,
-        D3D11_SRV_DIMENSION_TEXTURE2DARRAY, D3D11_SRV_DIMENSION_TEXTURE3D,
-        D3D11_SRV_DIMENSION_TEXTURECUBE, ID3DBlob,
+        D3D11_SRV_DIMENSION_TEXTURE2DARRAY, D3D11_SRV_DIMENSION_TEXTURE2DMS,
+        D3D11_SRV_DIMENSION_TEXTURE3D, D3D11_SRV_DIMENSION_TEXTURECUBE, ID3DBlob,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_INDEX_BUFFER,
@@ -11924,14 +12433,15 @@ mod d3d11 {
         D3D11_STENCIL_OP_DECR_SAT, D3D11_STENCIL_OP_INCR, D3D11_STENCIL_OP_INCR_SAT,
         D3D11_STENCIL_OP_INVERT, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE,
         D3D11_STENCIL_OP_ZERO, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV,
-        D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEX3D_SRV, D3D11_TEX3D_UAV, D3D11_TEXCUBE_SRV,
-        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_MODE,
-        D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC,
-        D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UAV_DIMENSION_TEXTURE3D,
-        D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
-        D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Asynchronous, ID3D11BlendState, ID3D11Buffer,
-        ID3D11ComputeShader, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-        ID3D11Device1, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query,
+        D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEX2DMS_SRV, D3D11_TEX3D_SRV, D3D11_TEX3D_UAV,
+        D3D11_TEXCUBE_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR,
+        D3D11_TEXTURE_ADDRESS_MODE, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC,
+        D3D11_TEXTURE3D_DESC, D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D,
+        D3D11_UAV_DIMENSION_TEXTURE3D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+        D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_VIEWPORT, ID3D11Asynchronous, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader,
+        ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11Device1,
+        ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query,
         ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
         ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11Texture3D, ID3D11UnorderedAccessView,
         ID3D11VertexShader,
@@ -12171,8 +12681,11 @@ mod d3d11 {
         staging: bool,
         uav: Option<ID3D11UnorderedAccessView>,
         srv: Option<ID3D11ShaderResourceView>,
-        // shadow buffers for cross-usage or offset constant/vertex/index binds on fl11.0
-        shadow_cb: Option<(u32, ID3D11Buffer)>,
+        // shadow views/buffers keyed by effective slice (offset, width/elements) so multiple
+        // dynamic or sub-slice bindings into the same buffer never overwrite each other
+        shadow_cbs: HashMap<(u64, u32), ID3D11Buffer>,
+        shadow_srvs: HashMap<(u32, u32), ID3D11ShaderResourceView>,
+        shadow_uavs: HashMap<(u32, u32), ID3D11UnorderedAccessView>,
         shadow_vb: Option<ID3D11Buffer>,
         shadow_ib: Option<ID3D11Buffer>,
         // cpu mirror for pure constant buffers so partial writes and offset binds stay lossless
@@ -12284,6 +12797,9 @@ mod d3d11 {
         depth_format: Option<GpuTextureFormat>,
         sample_count: u32,
         uniform_binding: Option<(u32, u32)>,
+        ps_srv_bindings: Vec<wgsl::BindingDecl>,
+        ps_cb_bindings: Vec<(u32, u32)>,
+        ps_samp_bindings: Vec<(u32, u32)>,
         ps_uav_bindings: Vec<(u32, u32)>,
         uses_texture: bool,
         expected_texture_dim: Option<GpuTextureViewDimension>,
@@ -12513,6 +13029,30 @@ mod d3d11 {
             }
         }
 
+        fn get_or_create_shadow_cb(
+            device: &ID3D11Device,
+            buf: &mut D3dBuffer,
+            offset: u64,
+            cb_width: u32,
+        ) -> Result<ID3D11Buffer, String> {
+            if let Some(cb) = buf.shadow_cbs.get(&(offset, cb_width)) {
+                return Ok(cb.clone());
+            }
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: cb_width,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut created = None;
+            // safety: allocates shadow constant buffer aligned to 16 bytes
+            unsafe { device.CreateBuffer(&desc, None, Some(&mut created)) }
+                .map_err(|e| format!("CreateBuffer shadow cb failed: {e}"))?;
+            let cb = created.ok_or_else(|| "shadow cb returned none".to_string())?;
+            buf.shadow_cbs.insert((offset, cb_width), cb.clone());
+            Ok(cb)
+        }
+
         fn resolve_cb(
             &mut self,
             buf_id: u64,
@@ -12556,29 +13096,11 @@ mod d3d11 {
             } else if offset == 0 && len == logical_size {
                 // fast path: full gpu-side copy for offset-0 storage+uniform buffers
                 let mut buf = self.buffers.remove(&buf_id).unwrap();
-                let cb = match &buf.shadow_cb {
-                    Some((w, cb)) if *w == cb_width => cb.clone(),
-                    _ => {
-                        let desc = D3D11_BUFFER_DESC {
-                            ByteWidth: cb_width,
-                            Usage: D3D11_USAGE_DEFAULT,
-                            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                            ..Default::default()
-                        };
-                        let mut created = None;
-                        // safety: allocates shadow constant buffer aligned to 16 bytes
-                        let r =
-                            unsafe { self.device.CreateBuffer(&desc, None, Some(&mut created)) };
-                        if let Err(e) = r {
-                            self.buffers.insert(buf_id, buf);
-                            return Err(format!("CreateBuffer shadow cb failed: {e}"));
-                        }
-                        let Some(cb) = created else {
-                            self.buffers.insert(buf_id, buf);
-                            return Err("shadow cb returned none".to_string());
-                        };
-                        buf.shadow_cb = Some((cb_width, cb.clone()));
-                        cb
+                let cb = match Self::get_or_create_shadow_cb(&self.device, &mut buf, 0, cb_width) {
+                    Ok(cb) => cb,
+                    Err(e) => {
+                        self.buffers.insert(buf_id, buf);
+                        return Err(e);
                     }
                 };
                 let src_box = D3D11_BOX {
@@ -12610,28 +13132,11 @@ mod d3d11 {
             let mut padded = vec![0u8; cb_width as usize];
             padded[..bytes.len()].copy_from_slice(&bytes);
             let mut buf = self.buffers.remove(&buf_id).unwrap();
-            let cb = match &buf.shadow_cb {
-                Some((w, cb)) if *w == cb_width => cb.clone(),
-                _ => {
-                    let desc = D3D11_BUFFER_DESC {
-                        ByteWidth: cb_width,
-                        Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                        ..Default::default()
-                    };
-                    let mut created = None;
-                    // safety: allocates shadow constant buffer aligned to 16 bytes
-                    let r = unsafe { self.device.CreateBuffer(&desc, None, Some(&mut created)) };
-                    if let Err(e) = r {
-                        self.buffers.insert(buf_id, buf);
-                        return Err(format!("CreateBuffer shadow cb failed: {e}"));
-                    }
-                    let Some(cb) = created else {
-                        self.buffers.insert(buf_id, buf);
-                        return Err("shadow cb returned none".to_string());
-                    };
-                    buf.shadow_cb = Some((cb_width, cb.clone()));
-                    cb
+            let cb = match Self::get_or_create_shadow_cb(&self.device, &mut buf, offset, cb_width) {
+                Ok(cb) => cb,
+                Err(e) => {
+                    self.buffers.insert(buf_id, buf);
+                    return Err(e);
                 }
             };
             // safety: padded covers the entire shadow constant buffer byte width
@@ -12641,6 +13146,129 @@ mod d3d11 {
             }
             self.buffers.insert(buf_id, buf);
             Ok(cb)
+        }
+
+        fn resolve_storage_range(
+            buf: &D3dBuffer,
+            offset: u64,
+            size: Option<u64>,
+        ) -> Result<(u32, u32, bool), String> {
+            if offset > buf.logical_size {
+                return Err("storage buffer binding offset exceeds buffer size".to_string());
+            }
+            let len = size.unwrap_or(buf.logical_size - offset);
+            let end = offset
+                .checked_add(len)
+                .filter(|&e| e <= buf.logical_size)
+                .ok_or_else(|| "storage buffer binding range exceeds buffer size".to_string())?;
+            if offset == 0 && end == buf.logical_size {
+                return Ok((0, buf.byte_width / 4, true));
+            }
+            if !offset.is_multiple_of(4) {
+                return Err("storage buffer slice offset must be 4-byte aligned".to_string());
+            }
+            if len < 4 {
+                return Err("storage buffer slice must be at least 4 bytes".to_string());
+            }
+            let first_elem = u32::try_from(offset / 4)
+                .map_err(|_| "storage buffer slice offset overflow".to_string())?;
+            let num_elems = u32::try_from(len / 4)
+                .map_err(|_| "storage buffer slice element count overflow".to_string())?;
+            Ok((first_elem, num_elems, false))
+        }
+
+        fn resolve_storage_srv(
+            &mut self,
+            buf_id: u64,
+            offset: u64,
+            size: Option<u64>,
+        ) -> Result<ID3D11ShaderResourceView, String> {
+            let buf = self
+                .buffers
+                .get_mut(&buf_id)
+                .ok_or_else(|| format!("unknown storage buffer {buf_id}"))?;
+            let full_srv = buf
+                .srv
+                .clone()
+                .ok_or_else(|| "storage buffer missing srv".to_string())?;
+            let (first_elem, num_elems, is_full) = Self::resolve_storage_range(buf, offset, size)?;
+            if is_full {
+                return Ok(full_srv);
+            }
+            if let Some(cached) = buf.shadow_srvs.get(&(first_elem, num_elems)) {
+                return Ok(cached.clone());
+            }
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D11_SRV_DIMENSION_BUFFEREX,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    BufferEx: D3D11_BUFFEREX_SRV {
+                        FirstElement: first_elem,
+                        NumElements: num_elems,
+                        Flags: D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32,
+                    },
+                },
+            };
+            let mut srv_out = None;
+            // safety: buffer was created with allow_raw_views and shader_resource bind flag
+            unsafe {
+                self.device.CreateShaderResourceView(
+                    &buf.resource,
+                    Some(&srv_desc),
+                    Some(&mut srv_out),
+                )
+            }
+            .map_err(|e| format!("d3d11 CreateShaderResourceView slice failed: {e}"))?;
+            let srv = srv_out.ok_or_else(|| "shadow srv returned none".to_string())?;
+            buf.shadow_srvs.insert((first_elem, num_elems), srv.clone());
+            Ok(srv)
+        }
+
+        fn resolve_storage_uav(
+            &mut self,
+            buf_id: u64,
+            offset: u64,
+            size: Option<u64>,
+        ) -> Result<ID3D11UnorderedAccessView, String> {
+            let buf = self
+                .buffers
+                .get_mut(&buf_id)
+                .ok_or_else(|| format!("unknown storage buffer {buf_id}"))?;
+            let full_uav = buf
+                .uav
+                .clone()
+                .ok_or_else(|| "storage buffer missing uav".to_string())?;
+            let (first_elem, num_elems, is_full) = Self::resolve_storage_range(buf, offset, size)?;
+            if is_full {
+                return Ok(full_uav);
+            }
+            if let Some(cached) = buf.shadow_uavs.get(&(first_elem, num_elems)) {
+                return Ok(cached.clone());
+            }
+            let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D11_BUFFER_UAV {
+                        FirstElement: first_elem,
+                        NumElements: num_elems,
+                        Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+                    },
+                },
+            };
+            let mut uav_out = None;
+            // safety: buffer was created with allow_raw_views and unordered_access bind flag
+            unsafe {
+                self.device.CreateUnorderedAccessView(
+                    &buf.resource,
+                    Some(&uav_desc),
+                    Some(&mut uav_out),
+                )
+            }
+            .map_err(|e| format!("d3d11 CreateUnorderedAccessView slice failed: {e}"))?;
+            let uav = uav_out.ok_or_else(|| "shadow uav returned none".to_string())?;
+            buf.shadow_uavs.insert((first_elem, num_elems), uav.clone());
+            Ok(uav)
         }
 
         fn read_buffer_unchecked(
@@ -12898,7 +13526,9 @@ mod d3d11 {
                     staging: staging_only,
                     uav,
                     srv,
-                    shadow_cb: None,
+                    shadow_cbs: HashMap::new(),
+                    shadow_srvs: HashMap::new(),
+                    shadow_uavs: HashMap::new(),
                     shadow_vb: None,
                     shadow_ib: None,
                     cb_shadow: is_pure_cb.then(|| vec![0u8; byte_width as usize]),
@@ -13252,44 +13882,53 @@ mod d3d11 {
             } else {
                 None
             };
-            let srv = if !is_depth
-                && desc.sample_count == 1
-                && desc.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
-            {
-                let srv_desc = match desc.view_dimension {
-                    GpuTextureViewDimension::D2 => D3D11_SHADER_RESOURCE_VIEW_DESC {
+            let srv = if !is_depth && desc.usage.contains(GpuTextureUsage::TEXTURE_BINDING) {
+                let srv_desc = if desc.sample_count > 1 {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC {
                         Format: fmt,
-                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DMS,
                         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: desc.mip_level_count,
+                            Texture2DMS: D3D11_TEX2DMS_SRV {
+                                UnusedField_NothingToDefine: 0,
                             },
                         },
-                    },
-                    GpuTextureViewDimension::D2Array => D3D11_SHADER_RESOURCE_VIEW_DESC {
-                        Format: fmt,
-                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
-                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: desc.mip_level_count,
-                                FirstArraySlice: 0,
-                                ArraySize: desc.depth_or_array_layers,
+                    }
+                } else {
+                    match desc.view_dimension {
+                        GpuTextureViewDimension::D2 => D3D11_SHADER_RESOURCE_VIEW_DESC {
+                            Format: fmt,
+                            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D11_TEX2D_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: desc.mip_level_count,
+                                },
                             },
                         },
-                    },
-                    GpuTextureViewDimension::Cube => D3D11_SHADER_RESOURCE_VIEW_DESC {
-                        Format: fmt,
-                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURECUBE,
-                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                            TextureCube: D3D11_TEXCUBE_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: desc.mip_level_count,
+                        GpuTextureViewDimension::D2Array => D3D11_SHADER_RESOURCE_VIEW_DESC {
+                            Format: fmt,
+                            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: desc.mip_level_count,
+                                    FirstArraySlice: 0,
+                                    ArraySize: desc.depth_or_array_layers,
+                                },
                             },
                         },
-                    },
-                    GpuTextureViewDimension::D3 => unreachable!(),
+                        GpuTextureViewDimension::Cube => D3D11_SHADER_RESOURCE_VIEW_DESC {
+                            Format: fmt,
+                            ViewDimension: D3D11_SRV_DIMENSION_TEXTURECUBE,
+                            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCube: D3D11_TEXCUBE_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: desc.mip_level_count,
+                                },
+                            },
+                        },
+                        GpuTextureViewDimension::D3 => unreachable!(),
+                    }
                 };
                 let mut srv_out = None;
                 // safety: texture created with shader_resource bind flag
@@ -13986,6 +14625,9 @@ VSOut vs_main(VSIn i) {
                 src
             };
 
+            let mut ps_srv_bindings: Vec<wgsl::BindingDecl> = Vec::new();
+            let mut ps_cb_bindings: Vec<(u32, u32)> = Vec::new();
+            let mut ps_samp_bindings: Vec<(u32, u32)> = Vec::new();
             let mut ps_uav_bindings: Vec<(u32, u32)> = Vec::new();
             let (vs_bc, ps_bc, vertex_stride, uniform_binding, uses_texture, expected_texture_dim) =
                 match artifact {
@@ -14164,7 +14806,7 @@ VSOut vs_main(VSIn i) {
                             return Err("render entry point mismatch in wgsl module".to_string());
                         }
                         let ps_src = if !stmts.is_empty() {
-                            let (src, uavs) = wgsl::lower_fragment_to_hlsl(
+                            let lowered = wgsl::lower_fragment_to_hlsl(
                                 colors,
                                 target_count,
                                 *uniform_binding,
@@ -14172,8 +14814,11 @@ VSOut vs_main(VSIn i) {
                                 bindings,
                                 stmts,
                             )?;
-                            ps_uav_bindings = uavs;
-                            src
+                            ps_srv_bindings = lowered.srvs;
+                            ps_cb_bindings = lowered.cbs;
+                            ps_samp_bindings = lowered.samplers;
+                            ps_uav_bindings = lowered.uavs;
+                            lowered.hlsl
                         } else if let Some((_, bind)) = uniform_binding {
                             if *bind >= wgsl::MAX_CB_SLOTS {
                                 return Err(format!(
@@ -14280,6 +14925,9 @@ VSOut vs_main(VSIn i) {
                     depth_format: desc.depth_stencil.map(|ds| ds.format),
                     sample_count: desc.sample_count,
                     uniform_binding,
+                    ps_srv_bindings,
+                    ps_cb_bindings,
+                    ps_samp_bindings,
                     ps_uav_bindings,
                     uses_texture,
                     expected_texture_dim,
@@ -14291,7 +14939,7 @@ VSOut vs_main(VSIn i) {
         fn submit(
             &mut self,
             commands: &[GpuCommand],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
         ) -> Result<(), String> {
             for cmd in commands {
                 match cmd {
@@ -15421,15 +16069,114 @@ VSOut vs_main(VSIn i) {
             Ok((buf.resource.clone(), offset_u32))
         }
 
+        fn resolve_wgsl_srv(
+            &mut self,
+            decl: &wgsl::BindingDecl,
+            resource: GpuBindingResource,
+            stage: &str,
+        ) -> Result<(u32, Option<ID3D11ShaderResourceView>), String> {
+            if decl.binding >= wgsl::MAX_SRV_SLOTS {
+                return Err(format!(
+                    "{stage} srv slot {} exceeds d3d11 limit {}",
+                    decl.binding,
+                    wgsl::MAX_SRV_SLOTS
+                ));
+            }
+            let srv = match &decl.kind {
+                wgsl::BindingKind::Texture2dF32 => {
+                    let GpuBindingResource::Texture(tex_handle) = resource else {
+                        return Err(format!(
+                            "{stage} texture_2d binding expects Texture resource"
+                        ));
+                    };
+                    let tex = self
+                        .textures
+                        .get(&tex_handle.id())
+                        .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                    if tex.sample_count != 1
+                        || tex.format.is_depth()
+                        || tex.view_dimension == GpuTextureViewDimension::D3
+                    {
+                        return Err(format!(
+                            "{stage} texture_2d requires non-MSAA 2d color texture"
+                        ));
+                    }
+                    tex.srv.clone().ok_or_else(|| {
+                        format!("{stage} texture_2d missing TEXTURE_BINDING usage")
+                    })?
+                }
+                wgsl::BindingKind::Texture3dF32 => {
+                    let GpuBindingResource::Texture(tex_handle) = resource else {
+                        return Err(format!(
+                            "{stage} texture_3d binding expects Texture resource"
+                        ));
+                    };
+                    let tex = self
+                        .textures
+                        .get(&tex_handle.id())
+                        .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                    if tex.sample_count != 1
+                        || tex.format.is_depth()
+                        || tex.view_dimension != GpuTextureViewDimension::D3
+                    {
+                        return Err(format!(
+                            "{stage} texture_3d requires non-MSAA 3d color texture"
+                        ));
+                    }
+                    tex.srv.clone().ok_or_else(|| {
+                        format!("{stage} texture_3d missing TEXTURE_BINDING usage")
+                    })?
+                }
+                wgsl::BindingKind::Texture2dMultisampledF32 => {
+                    let GpuBindingResource::Texture(tex_handle) = resource else {
+                        return Err(format!(
+                            "{stage} texture_2d_multisampled binding expects Texture resource"
+                        ));
+                    };
+                    let tex = self
+                        .textures
+                        .get(&tex_handle.id())
+                        .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                    if tex.sample_count <= 1
+                        || tex.format.is_depth()
+                        || tex.view_dimension != GpuTextureViewDimension::D2
+                    {
+                        return Err(format!(
+                            "{stage} texture_2d_multisampled requires MSAA 2d color texture"
+                        ));
+                    }
+                    tex.srv.clone().ok_or_else(|| {
+                        format!("{stage} texture_2d_multisampled missing TEXTURE_BINDING usage")
+                    })?
+                }
+                wgsl::BindingKind::StorageRead(_) => {
+                    let GpuBindingResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } = resource
+                    else {
+                        return Err(format!("{stage} binding requires buffer resource"));
+                    };
+                    self.resolve_storage_srv(buffer.id(), offset, size)?
+                }
+                _ => {
+                    return Err(format!("unexpected srv binding kind {:?}", decl.kind));
+                }
+            };
+            Ok((decl.binding, Some(srv)))
+        }
+
         #[cfg_attr(debug_assertions, inline(never))]
         fn submit_compute(
             &mut self,
             pipeline: GpuComputePipeline,
-            bound: &[(u32, GpuBindGroup)],
+            bound: &[BoundBindGroup],
             dispatch: ComputeDispatch,
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
             pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
         ) -> Result<(), String> {
+            validate_bound_groups(bound, bind_groups)?;
             let stats_query = if let Some((pq, idx)) = pipeline_stats_query {
                 let set = self
                     .pipeline_stats_queries
@@ -15471,11 +16218,19 @@ VSOut vs_main(VSIn i) {
 
             if decls.is_empty() {
                 // raw hlsl compute shader: bind all group-0 resources by slot and usage
-                if let Some((_, gid)) = bound.iter().find(|(g, _)| *g == 0)
-                    && let Some(entries) = bind_groups.get(&gid.id())
+                if let Some(bound_group) = bound.iter().find(|b| b.group_index == 0)
+                    && let Some(entries) = bind_groups.get(&bound_group.bind_group.id())
                 {
                     for entry in entries {
-                        match entry.resource {
+                        let resource = resolve_bound_entry(
+                            bound,
+                            bind_groups,
+                            0,
+                            entry.binding,
+                            "missing bind group 0",
+                            "missing binding in group 0",
+                        )?;
+                        match resource {
                             GpuBindingResource::Buffer {
                                 buffer,
                                 offset,
@@ -15498,8 +16253,9 @@ VSOut vs_main(VSIn i) {
                                             wgsl::MAX_UAV_SLOTS
                                         ));
                                     }
-                                    let uav = self.buffers.get(&buffer.id()).unwrap().uav.clone();
-                                    uavs.push((entry.binding, uav));
+                                    let uav =
+                                        self.resolve_storage_uav(buffer.id(), offset, size)?;
+                                    uavs.push((entry.binding, Some(uav)));
                                 } else if is_uniform {
                                     if entry.binding >= wgsl::MAX_CB_SLOTS {
                                         return Err(format!(
@@ -15566,78 +16322,20 @@ VSOut vs_main(VSIn i) {
                 }
             } else {
                 for decl in &decls {
-                    let group_id = bound
-                        .iter()
-                        .find(|(g, _)| *g == decl.group)
-                        .map(|(_, id)| id.id())
-                        .ok_or_else(|| format!("missing bind group {}", decl.group))?;
-                    let entries = bind_groups
-                        .get(&group_id)
-                        .ok_or_else(|| format!("unknown bind group {group_id}"))?;
-                    let entry = entries
-                        .iter()
-                        .find(|e| e.binding == decl.binding)
-                        .ok_or_else(|| {
-                            format!("missing binding {} in group {}", decl.binding, decl.group)
-                        })?;
+                    let resource = resolve_bound_entry(
+                        bound,
+                        bind_groups,
+                        decl.group,
+                        decl.binding,
+                        &format!("missing bind group {}", decl.group),
+                        &format!("missing binding {} in group {}", decl.binding, decl.group),
+                    )?;
                     match &decl.kind {
-                        wgsl::BindingKind::Texture2dF32 => {
-                            if decl.binding >= wgsl::MAX_SRV_SLOTS {
-                                return Err(format!(
-                                    "compute srv slot {} exceeds d3d11 limit {}",
-                                    decl.binding,
-                                    wgsl::MAX_SRV_SLOTS
-                                ));
-                            }
-                            let GpuBindingResource::Texture(tex_handle) = entry.resource else {
-                                return Err("compute texture_2d binding expects Texture resource"
-                                    .to_string());
-                            };
-                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
-                                format!("unknown bound texture {}", tex_handle.id())
-                            })?;
-                            if tex.sample_count != 1
-                                || tex.format.is_depth()
-                                || tex.view_dimension == GpuTextureViewDimension::D3
-                            {
-                                return Err(
-                                    "compute texture_2d requires non-MSAA 2d color texture"
-                                        .to_string(),
-                                );
-                            }
-                            let srv = tex.srv.clone().ok_or_else(|| {
-                                "compute texture_2d missing TEXTURE_BINDING usage".to_string()
-                            })?;
-                            srvs.push((decl.binding, Some(srv)));
-                        }
-                        wgsl::BindingKind::Texture3dF32 => {
-                            if decl.binding >= wgsl::MAX_SRV_SLOTS {
-                                return Err(format!(
-                                    "compute srv slot {} exceeds d3d11 limit {}",
-                                    decl.binding,
-                                    wgsl::MAX_SRV_SLOTS
-                                ));
-                            }
-                            let GpuBindingResource::Texture(tex_handle) = entry.resource else {
-                                return Err("compute texture_3d binding expects Texture resource"
-                                    .to_string());
-                            };
-                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
-                                format!("unknown bound texture {}", tex_handle.id())
-                            })?;
-                            if tex.sample_count != 1
-                                || tex.format.is_depth()
-                                || tex.view_dimension != GpuTextureViewDimension::D3
-                            {
-                                return Err(
-                                    "compute texture_3d requires non-MSAA 3d color texture"
-                                        .to_string(),
-                                );
-                            }
-                            let srv = tex.srv.clone().ok_or_else(|| {
-                                "compute texture_3d missing TEXTURE_BINDING usage".to_string()
-                            })?;
-                            srvs.push((decl.binding, Some(srv)));
+                        wgsl::BindingKind::Texture2dF32
+                        | wgsl::BindingKind::Texture3dF32
+                        | wgsl::BindingKind::Texture2dMultisampledF32
+                        | wgsl::BindingKind::StorageRead(_) => {
+                            srvs.push(self.resolve_wgsl_srv(decl, resource, "compute")?);
                         }
                         wgsl::BindingKind::StorageTexture2dRgba8Write => {
                             if decl.binding >= wgsl::MAX_UAV_SLOTS {
@@ -15647,8 +16345,7 @@ VSOut vs_main(VSIn i) {
                                     wgsl::MAX_UAV_SLOTS
                                 ));
                             }
-                            let GpuBindingResource::StorageTexture(tex_handle) = entry.resource
-                            else {
+                            let GpuBindingResource::StorageTexture(tex_handle) = resource else {
                                 return Err(
                                     "compute texture_storage_2d binding expects StorageTexture resource"
                                         .to_string(),
@@ -15679,8 +16376,7 @@ VSOut vs_main(VSIn i) {
                                     wgsl::MAX_UAV_SLOTS
                                 ));
                             }
-                            let GpuBindingResource::StorageTexture(tex_handle) = entry.resource
-                            else {
+                            let GpuBindingResource::StorageTexture(tex_handle) = resource else {
                                 return Err(
                                     "compute texture_storage_3d binding expects StorageTexture resource"
                                         .to_string(),
@@ -15711,7 +16407,7 @@ VSOut vs_main(VSIn i) {
                                     wgsl::MAX_SAMPLER_SLOTS
                                 ));
                             }
-                            let GpuBindingResource::Sampler(samp_handle) = entry.resource else {
+                            let GpuBindingResource::Sampler(samp_handle) = resource else {
                                 return Err(
                                     "compute sampler binding expects Sampler resource".to_string()
                                 );
@@ -15725,61 +16421,44 @@ VSOut vs_main(VSIn i) {
                                     })?;
                             samps.push((decl.binding, Some(state)));
                         }
-                        _ => {
+                        wgsl::BindingKind::StorageReadWrite(_)
+                        | wgsl::BindingKind::StorageAtomicU32 => {
+                            if decl.binding >= wgsl::MAX_UAV_SLOTS {
+                                return Err(format!(
+                                    "compute uav slot {} exceeds d3d11 limit {}",
+                                    decl.binding,
+                                    wgsl::MAX_UAV_SLOTS
+                                ));
+                            }
                             let GpuBindingResource::Buffer {
                                 buffer,
                                 offset,
                                 size,
-                            } = entry.resource
+                            } = resource
                             else {
                                 return Err("compute binding requires buffer resource".to_string());
                             };
-                            match &decl.kind {
-                                wgsl::BindingKind::StorageRead(_) => {
-                                    if decl.binding >= wgsl::MAX_SRV_SLOTS {
-                                        return Err(format!(
-                                            "compute srv slot {} exceeds d3d11 limit {}",
-                                            decl.binding,
-                                            wgsl::MAX_SRV_SLOTS
-                                        ));
-                                    }
-                                    let srv = self
-                                        .buffers
-                                        .get(&buffer.id())
-                                        .and_then(|b| b.srv.clone())
-                                        .ok_or_else(|| "storage buffer missing srv".to_string())?;
-                                    srvs.push((decl.binding, Some(srv)));
-                                }
-                                wgsl::BindingKind::StorageReadWrite(_)
-                                | wgsl::BindingKind::StorageAtomicU32 => {
-                                    if decl.binding >= wgsl::MAX_UAV_SLOTS {
-                                        return Err(format!(
-                                            "compute uav slot {} exceeds d3d11 limit {}",
-                                            decl.binding,
-                                            wgsl::MAX_UAV_SLOTS
-                                        ));
-                                    }
-                                    let uav = self
-                                        .buffers
-                                        .get(&buffer.id())
-                                        .and_then(|b| b.uav.clone())
-                                        .ok_or_else(|| "storage buffer missing uav".to_string())?;
-                                    uavs.push((decl.binding, Some(uav)));
-                                }
-                                wgsl::BindingKind::UniformVec4(_)
-                                | wgsl::BindingKind::UniformStruct(_) => {
-                                    if decl.binding >= wgsl::MAX_CB_SLOTS {
-                                        return Err(format!(
-                                            "compute cb slot {} exceeds d3d11 limit {}",
-                                            decl.binding,
-                                            wgsl::MAX_CB_SLOTS
-                                        ));
-                                    }
-                                    let cb = self.resolve_cb(buffer.id(), offset, size)?;
-                                    cbs.push((decl.binding, Some(cb)));
-                                }
-                                _ => {}
+                            let uav = self.resolve_storage_uav(buffer.id(), offset, size)?;
+                            uavs.push((decl.binding, Some(uav)));
+                        }
+                        wgsl::BindingKind::UniformVec4(_) | wgsl::BindingKind::UniformStruct(_) => {
+                            if decl.binding >= wgsl::MAX_CB_SLOTS {
+                                return Err(format!(
+                                    "compute cb slot {} exceeds d3d11 limit {}",
+                                    decl.binding,
+                                    wgsl::MAX_CB_SLOTS
+                                ));
                             }
+                            let GpuBindingResource::Buffer {
+                                buffer,
+                                offset,
+                                size,
+                            } = resource
+                            else {
+                                return Err("compute binding requires buffer resource".to_string());
+                            };
+                            let cb = self.resolve_cb(buffer.id(), offset, size)?;
+                            cbs.push((decl.binding, Some(cb)));
                         }
                     }
                 }
@@ -15906,7 +16585,7 @@ VSOut vs_main(VSIn i) {
             ops: &[RenderDrawOp],
             occlusion_resets: &[(GpuQuerySet, u32)],
             pipeline_stats_resets: &[(PipelineStatisticsQuery, u32)],
-            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
         ) -> Result<(), String> {
             if color_attachments.is_empty() || color_attachments.len() > 4 {
                 return Err(format!(
@@ -16107,7 +16786,9 @@ VSOut vs_main(VSIn i) {
             }
             let draw_res = (|| -> Result<(), String> {
                 let mut had_ps_uavs = false;
+                let mut had_ps_srvs = false;
                 for op in ops {
+                    validate_bound_groups(&op.bind_groups, bind_groups)?;
                     let (
                         vs,
                         ps,
@@ -16120,6 +16801,9 @@ VSOut vs_main(VSIn i) {
                         ds_fmt,
                         pipe_sc,
                         uniform_binding,
+                        ps_srv_bindings,
+                        ps_cb_bindings,
+                        ps_samp_bindings,
                         ps_uav_bindings,
                         uses_texture,
                         expected_texture_dim,
@@ -16140,6 +16824,9 @@ VSOut vs_main(VSIn i) {
                             p.depth_format,
                             p.sample_count,
                             p.uniform_binding,
+                            p.ps_srv_bindings.clone(),
+                            p.ps_cb_bindings.clone(),
+                            p.ps_samp_bindings.clone(),
                             p.ps_uav_bindings.clone(),
                             p.uses_texture,
                             p.expected_texture_dim,
@@ -16306,60 +16993,78 @@ VSOut vs_main(VSIn i) {
                         )?),
                         _ => None,
                     };
-                    let ps_cb = if let Some((grp, bind)) = uniform_binding {
+                    let mut ps_cbs: Vec<(u32, ID3D11Buffer)> = Vec::new();
+                    if let Some((grp, bind)) = uniform_binding {
                         if bind >= wgsl::MAX_CB_SLOTS {
                             return Err(format!(
                                 "render cb slot {bind} exceeds d3d11 limit {}",
                                 wgsl::MAX_CB_SLOTS
                             ));
                         }
-                        let gid = op
-                            .bind_groups
-                            .iter()
-                            .find(|(g, _)| *g == grp)
-                            .map(|(_, id)| id.id())
-                            .ok_or_else(|| format!("missing uniform bind group {grp}"))?;
-                        let entries = bind_groups
-                            .get(&gid)
-                            .ok_or_else(|| format!("unknown bind group {gid}"))?;
                         let GpuBindingResource::Buffer {
                             buffer,
                             offset,
                             size,
-                        } = entries
-                            .iter()
-                            .find(|e| e.binding == bind)
-                            .map(|e| &e.resource)
-                            .ok_or_else(|| format!("missing uniform binding {bind}"))?
+                        } = resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            grp,
+                            bind,
+                            &format!("missing uniform bind group {grp}"),
+                            &format!("missing uniform binding {bind}"),
+                        )?
                         else {
                             return Err("uniform binding requires buffer".to_string());
                         };
-                        let cb = self.resolve_cb(buffer.id(), *offset, *size)?;
-                        Some((bind, cb))
-                    } else {
-                        None
-                    };
+                        let cb = self.resolve_cb(buffer.id(), offset, size)?;
+                        ps_cbs.push((bind, cb));
+                    }
+                    for &(grp, bind) in &ps_cb_bindings {
+                        if bind >= wgsl::MAX_CB_SLOTS {
+                            return Err(format!(
+                                "render cb slot {bind} exceeds d3d11 limit {}",
+                                wgsl::MAX_CB_SLOTS
+                            ));
+                        }
+                        let GpuBindingResource::Buffer {
+                            buffer,
+                            offset,
+                            size,
+                        } = resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            grp,
+                            bind,
+                            &format!("missing fragment cb bind group {grp}"),
+                            &format!("missing fragment cb binding {bind} in group {grp}"),
+                        )?
+                        else {
+                            return Err("fragment cb binding requires buffer".to_string());
+                        };
+                        let cb = self.resolve_cb(buffer.id(), offset, size)?;
+                        ps_cbs.push((bind, cb));
+                    }
                     let ps_tex = if uses_texture {
-                        let gid = op
-                            .bind_groups
-                            .iter()
-                            .find(|(g, _)| *g == 0)
-                            .map(|(_, id)| id.id())
-                            .ok_or_else(|| "textured quad requires bind group 0".to_string())?;
-                        let entries = bind_groups
-                            .get(&gid)
-                            .ok_or_else(|| format!("unknown bind group {gid}"))?;
-                        let tex_handle = entries
-                            .iter()
-                            .find_map(|e| match e.resource {
-                                GpuBindingResource::Texture(tex) if e.binding == 0 => Some(tex),
-                                _ => None,
-                            })
-                            .ok_or_else(|| "textured quad missing texture binding 0".to_string())?;
+                        let GpuBindingResource::Texture(tex_handle) = resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            0,
+                            0,
+                            "textured quad requires bind group 0",
+                            "textured quad missing texture binding 0",
+                        )?
+                        else {
+                            return Err("textured quad missing texture binding 0".to_string());
+                        };
                         let tex_entry = self
                             .textures
                             .get(&tex_handle.id())
                             .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                        if tex_entry.sample_count != 1 {
+                            return Err(
+                                "sampled render quad requires single-sampled texture".to_string()
+                            );
+                        }
                         if let Some(expected_dim) = expected_texture_dim
                             && tex_entry.view_dimension != expected_dim
                         {
@@ -16371,21 +17076,68 @@ VSOut vs_main(VSIn i) {
                         let srv = tex_entry.srv.clone().ok_or_else(|| {
                             "source texture missing TEXTURE_BINDING usage".to_string()
                         })?;
-                        let samp = match entries.iter().find_map(|e| match e.resource {
-                            GpuBindingResource::Sampler(s) if e.binding == 1 => Some(s),
-                            _ => None,
-                        }) {
-                            Some(handle) => self
+                        let samp = match resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            0,
+                            1,
+                            "textured quad requires bind group 0",
+                            "missing sampler",
+                        ) {
+                            Ok(GpuBindingResource::Sampler(handle)) => self
                                 .samplers
                                 .get(&handle.id())
                                 .cloned()
                                 .ok_or_else(|| format!("unknown gpu sampler {}", handle.id()))?,
-                            None => self.sampler.clone(),
+                            _ => self.sampler.clone(),
                         };
                         Some((srv, samp))
                     } else {
                         None
                     };
+                    let mut ps_srvs: Vec<(u32, Option<ID3D11ShaderResourceView>)> = Vec::new();
+                    for decl in &ps_srv_bindings {
+                        let resource = resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            decl.group,
+                            decl.binding,
+                            &format!("missing fragment srv bind group {}", decl.group),
+                            &format!(
+                                "missing fragment srv binding {} in group {}",
+                                decl.binding, decl.group
+                            ),
+                        )?;
+                        ps_srvs.push(self.resolve_wgsl_srv(decl, resource, "fragment")?);
+                    }
+                    let mut ps_samps: Vec<(u32, ID3D11SamplerState)> = Vec::new();
+                    for &(grp, bind) in &ps_samp_bindings {
+                        if bind >= wgsl::MAX_SAMPLER_SLOTS {
+                            return Err(format!(
+                                "fragment sampler slot {bind} exceeds d3d11 limit {}",
+                                wgsl::MAX_SAMPLER_SLOTS
+                            ));
+                        }
+                        let GpuBindingResource::Sampler(samp_handle) = resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            grp,
+                            bind,
+                            &format!("missing fragment sampler bind group {grp}"),
+                            &format!("missing fragment sampler binding {bind} in group {grp}"),
+                        )?
+                        else {
+                            return Err(
+                                "fragment sampler binding expects Sampler resource".to_string()
+                            );
+                        };
+                        let state = self
+                            .samplers
+                            .get(&samp_handle.id())
+                            .cloned()
+                            .ok_or_else(|| format!("unknown gpu sampler {}", samp_handle.id()))?;
+                        ps_samps.push((bind, state));
+                    }
 
                     let occ_query = if let Some((qs, idx)) = op.occlusion_query {
                         let set = self.query_sets.get(&qs.id()).ok_or_else(|| {
@@ -16421,37 +17173,35 @@ VSOut vs_main(VSIn i) {
 
                     let mut ps_uavs: Vec<Option<ID3D11UnorderedAccessView>> = Vec::new();
                     for &(grp, bind) in &ps_uav_bindings {
-                        let gid = op
-                            .bind_groups
-                            .iter()
-                            .find(|(g, _)| *g == grp)
-                            .map(|(_, id)| id.id())
-                            .ok_or_else(|| format!("missing fragment uav bind group {grp}"))?;
-                        let entries = bind_groups
-                            .get(&gid)
-                            .ok_or_else(|| format!("unknown fragment bind group {gid}"))?;
-                        let GpuBindingResource::Buffer { buffer, .. } = entries
-                            .iter()
-                            .find(|e| e.binding == bind)
-                            .map(|e| &e.resource)
-                            .ok_or_else(|| {
-                                format!("missing fragment uav binding {bind} in group {grp}")
-                            })?
+                        let GpuBindingResource::Buffer {
+                            buffer,
+                            offset,
+                            size,
+                        } = resolve_bound_entry(
+                            &op.bind_groups,
+                            bind_groups,
+                            grp,
+                            bind,
+                            &format!("missing fragment uav bind group {grp}"),
+                            &format!("missing fragment uav binding {bind} in group {grp}"),
+                        )?
                         else {
                             return Err(
                                 "fragment uav binding requires storage buffer resource".to_string()
                             );
                         };
-                        let uav = self
-                            .buffers
-                            .get(&buffer.id())
-                            .and_then(|b| b.uav.clone())
-                            .ok_or_else(|| "fragment storage buffer missing uav".to_string())?;
+                        let uav = self.resolve_storage_uav(buffer.id(), offset, size)?;
                         ps_uavs.push(Some(uav));
                     }
 
                     // safety: binds validated render pipeline state and issues draw
                     unsafe {
+                        if had_ps_srvs && !uses_texture && ps_srvs.is_empty() {
+                            let null_srvs: [Option<ID3D11ShaderResourceView>; MAX_SRV_SLOTS] =
+                                Default::default();
+                            self.context.PSSetShaderResources(0, Some(&null_srvs));
+                            had_ps_srvs = false;
+                        }
                         if !ps_uavs.is_empty() {
                             self.context.OMSetRenderTargetsAndUnorderedAccessViews(
                                 Some(&rtvs),
@@ -16490,7 +17240,7 @@ VSOut vs_main(VSIn i) {
                         }
                         self.context.VSSetShader(&vs, None);
                         self.context.PSSetShader(&ps, None);
-                        if let Some((slot, cb)) = &ps_cb {
+                        for (slot, cb) in &ps_cbs {
                             self.context
                                 .PSSetConstantBuffers(*slot, Some(&[Some(cb.clone())]));
                         }
@@ -16498,6 +17248,18 @@ VSOut vs_main(VSIn i) {
                             self.context
                                 .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
                             self.context.PSSetSamplers(0, Some(&[Some(samp.clone())]));
+                            had_ps_srvs = true;
+                        }
+                        if !ps_srvs.is_empty() {
+                            for (slot, srv) in &ps_srvs {
+                                self.context
+                                    .PSSetShaderResources(*slot, Some(std::slice::from_ref(srv)));
+                            }
+                            had_ps_srvs = true;
+                        }
+                        for (slot, samp) in &ps_samps {
+                            self.context
+                                .PSSetSamplers(*slot, Some(&[Some(samp.clone())]));
                         }
                         if let Some((_, _, q)) = &occ_query {
                             self.context.Begin(q);
@@ -16755,7 +17517,7 @@ struct DeviceState {
     compute_pipeline_cache: HashMap<ComputePipelineCacheKey, GpuComputePipeline>,
     render_pipeline_cache: HashMap<RenderPipelineCacheKey, GpuRenderPipeline>,
     pipeline_cache_stats: GpuPipelineCacheStats,
-    bind_groups: HashMap<u64, Vec<GpuBindGroupEntry>>,
+    bind_groups: HashMap<u64, Vec<GpuBindGroupExEntry>>,
     buffer_maps: HashMap<u64, BufferMapEntry>,
     backend: Box<dyn GpuBackend>,
 }
@@ -17432,11 +18194,11 @@ impl GpuDevice {
             }
             let forbidden = GpuTextureUsage::STORAGE_BINDING
                 | GpuTextureUsage::COPY_SRC
-                | GpuTextureUsage::COPY_DST
-                | GpuTextureUsage::TEXTURE_BINDING;
+                | GpuTextureUsage::COPY_DST;
             if desc.usage.0 & forbidden.0 != 0 {
                 return Err(
-                    "multisampled gpu texture only supports RENDER_ATTACHMENT usage".to_string(),
+                    "multisampled gpu texture only supports RENDER_ATTACHMENT and TEXTURE_BINDING usage"
+                        .to_string(),
                 );
             }
         }
@@ -17707,6 +18469,17 @@ impl GpuDevice {
     }
 
     pub fn create_bind_group(&self, desc: &GpuBindGroupDescriptor) -> Result<GpuBindGroup, String> {
+        let ex = GpuBindGroupExDescriptor {
+            label: desc.label.clone(),
+            entries: desc.entries.iter().cloned().map(Into::into).collect(),
+        };
+        self.create_bind_group_ex(&ex)
+    }
+
+    pub fn create_bind_group_ex(
+        &self,
+        desc: &GpuBindGroupExDescriptor,
+    ) -> Result<GpuBindGroup, String> {
         let mut state = self.lock();
         let max_bindings = state.limits.max_bindings_per_bind_group;
         if desc.entries.len() > max_bindings as usize {
@@ -17734,6 +18507,15 @@ impl GpuDevice {
                     offset,
                     size,
                 } => {
+                    if entry.has_dynamic_offset
+                        && !buffer.usage().contains(GpuBufferUsage::UNIFORM)
+                        && !buffer.usage().contains(GpuBufferUsage::STORAGE)
+                    {
+                        return Err(
+                            "dynamic bind group buffer entry requires UNIFORM or STORAGE usage"
+                                .to_string(),
+                        );
+                    }
                     if offset > buffer.size() {
                         return Err(format!(
                             "bind group buffer offset {offset} exceeds buffer size {}",
@@ -17752,6 +18534,12 @@ impl GpuDevice {
                     }
                 }
                 GpuBindingResource::StorageTexture(tex) => {
+                    if entry.has_dynamic_offset {
+                        return Err(
+                            "dynamic bind group offset is not supported on storage textures"
+                                .to_string(),
+                        );
+                    }
                     if !tex.usage().contains(GpuTextureUsage::STORAGE_BINDING)
                         || tex.format() != GpuTextureFormat::Rgba8Unorm
                         || tex.sample_count() != 1
@@ -17763,20 +18551,31 @@ impl GpuDevice {
                     }
                 }
                 GpuBindingResource::Texture(tex) => {
-                    if !tex.usage().contains(GpuTextureUsage::TEXTURE_BINDING)
-                        || tex.sample_count() != 1
-                    {
+                    if entry.has_dynamic_offset {
                         return Err(
-                            "bind group Texture requires single-sampled texture with TEXTURE_BINDING"
-                                .to_string(),
+                            "dynamic bind group offset is not supported on textures".to_string()
+                        );
+                    }
+                    if !tex.usage().contains(GpuTextureUsage::TEXTURE_BINDING) {
+                        return Err(
+                            "bind group Texture requires texture with TEXTURE_BINDING".to_string()
                         );
                     }
                 }
-                GpuBindingResource::Sampler(_) => {}
+                GpuBindingResource::Sampler(_) => {
+                    if entry.has_dynamic_offset {
+                        return Err(
+                            "dynamic bind group offset is not supported on samplers".to_string()
+                        );
+                    }
+                }
             }
         }
+        // store ascending by binding index so dynamic offsets match webgpu binding order
+        let mut sorted = desc.entries.clone();
+        sorted.sort_by_key(|e| e.binding);
         let id = state.alloc_id();
-        state.bind_groups.insert(id, desc.entries.clone());
+        state.bind_groups.insert(id, sorted);
         Ok(GpuBindGroup(id))
     }
 
@@ -18025,11 +18824,11 @@ fn ensure_buffer_unmapped(
 fn validate_no_mapped_buffers(
     maps: &HashMap<u64, BufferMapEntry>,
     command_buffers: &[GpuCommandBuffer],
-    bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+    bind_groups: &HashMap<u64, Vec<GpuBindGroupExEntry>>,
 ) -> Result<(), String> {
-    let check_groups = |groups: &[(u32, GpuBindGroup)], ctx: &str| -> Result<(), String> {
-        for (_, bg) in groups {
-            if let Some(entries) = bind_groups.get(&bg.id()) {
+    let check_groups = |groups: &[BoundBindGroup], ctx: &str| -> Result<(), String> {
+        for group in groups {
+            if let Some(entries) = bind_groups.get(&group.bind_group.id()) {
                 for entry in entries {
                     if let GpuBindingResource::Buffer { buffer, .. } = entry.resource {
                         ensure_buffer_unmapped(maps, buffer.id(), ctx)?;
@@ -20097,11 +20896,10 @@ mod tests {
             );
         }
 
-        // msaa texture with forbidden copy/storage/sampled usages rejected
+        // msaa texture with forbidden copy/storage usages rejected while sampled render attachment succeeds
         for bad_usage in [
             GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
             GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::STORAGE_BINDING,
-            GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::TEXTURE_BINDING,
         ] {
             assert!(
                 device
@@ -20117,6 +20915,19 @@ mod tests {
                     .is_err()
             );
         }
+        assert!(
+            device
+                .create_texture(&GpuTextureDescriptor {
+                    label: None,
+                    width: 4,
+                    height: 4,
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::TEXTURE_BINDING,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 4,
+                })
+                .is_ok()
+        );
 
         // resolve_target on single-sampled target and pipeline sample_count mismatch rejected
         let single_rt = device
@@ -25485,6 +26296,1012 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
 
         (px1, px2, st, occ)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DynamicAndMsaaOutput {
+        compute_out: Vec<u8>,
+        render_pixels: Vec<u8>,
+        bundle_pixels: Vec<u8>,
+        frag_storage: Vec<u8>,
+        msaa_samples: Vec<u8>,
+        frag_msaa_out: Vec<u8>,
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_dynamic_offsets_and_msaa_texture_load_parity(
+        opts: GpuAdapterOptions,
+    ) -> DynamicAndMsaaOutput {
+        let adapter = HostGpu::request_adapter(&opts).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // dynamic offsets across compute (uniform + storage read + storage read_write)
+        let ubo = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("dyn-ubo".into()),
+                size: 512,
+                usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("dyn-ubo");
+        let mut ubo_bytes = vec![0u8; 512];
+        for (i, v) in [10.0f32, 20.0, 30.0, 40.0].iter().enumerate() {
+            ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [100.0f32, 200.0, 300.0, 400.0].iter().enumerate() {
+            ubo_bytes[256 + i * 4..256 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue
+            .write_buffer(ubo, 0, &ubo_bytes)
+            .expect("write dyn-ubo");
+
+        let src_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("dyn-src".into()),
+                size: 512,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("dyn-src");
+        let mut src_bytes = vec![0u8; 512];
+        for (i, v) in [1u32, 2, 3, 4].iter().enumerate() {
+            src_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [5u32, 6, 7, 8].iter().enumerate() {
+            src_bytes[256 + i * 4..256 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue
+            .write_buffer(src_buf, 0, &src_bytes)
+            .expect("write dyn-src");
+
+        let dst_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("dyn-dst".into()),
+                size: 512,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::COPY_SRC
+                    | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("dyn-dst");
+        queue
+            .write_buffer(dst_buf, 0, &vec![0u8; 512])
+            .expect("clear dyn-dst");
+
+        let cs_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<uniform> params: vec4<f32>;
+                @group(0) @binding(1) var<storage, read> src_words: array<u32>;
+                @group(0) @binding(2) var<storage, read_write> dst_words: array<u32>;
+
+                @compute @workgroup_size(4, 1, 1)
+                fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                    let i = gid.x;
+                    if (i < arrayLength(&dst_words) && i < arrayLength(&src_words)) {
+                        let bias = u32(params.x);
+                        dst_words[i] = src_words[i] + bias + i;
+                    }
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("cs_mod");
+        let cs_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: cs_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("cs_pipe");
+
+        // pass entries in non-ascending binding order; dynamic offsets must still match ascending bindings (0, 1, 2)
+        let dyn_bg = device
+            .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                label: Some("dyn-bg".into()),
+                entries: vec![
+                    GpuBindGroupExEntry {
+                        binding: 2,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: dst_buf,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: true,
+                    },
+                    GpuBindGroupExEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: ubo,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: true,
+                    },
+                    GpuBindGroupExEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: src_buf,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: true,
+                    },
+                ],
+            })
+            .expect("dyn-bg");
+
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(cs_pipe);
+                cp.set_bind_group_with_offsets(0, dyn_bg, &[0, 0, 0]);
+                cp.dispatch_workgroups(1, 1, 1);
+                cp.set_bind_group_with_offsets(0, dyn_bg, &[256, 256, 256]);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit(&[enc.finish()]).expect("submit dyn compute");
+        }
+        let compute_out = device.read_buffer(dst_buf, 0, 512).expect("read dyn-dst");
+        let word_at = |bytes: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(
+            (0..4)
+                .map(|i| word_at(&compute_out, i * 4))
+                .collect::<Vec<_>>(),
+            vec![11, 13, 15, 17]
+        );
+        assert_eq!(
+            (0..4)
+                .map(|i| word_at(&compute_out, 256 + i * 4))
+                .collect::<Vec<_>>(),
+            vec![105, 107, 109, 111]
+        );
+
+        // two dynamic slices of the same buffer bound concurrently in one dispatch
+        let dual_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("dual-ubo".into()),
+                size: 512,
+                usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("dual-ubo");
+        let mut dual_bytes = vec![0u8; 512];
+        dual_bytes[0..4].copy_from_slice(&3.0f32.to_le_bytes());
+        dual_bytes[256..260].copy_from_slice(&7.0f32.to_le_bytes());
+        queue
+            .write_buffer(dual_buf, 0, &dual_bytes)
+            .expect("write dual");
+        let dual_out = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("dual-out".into()),
+                size: 16,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("dual-out");
+        let dual_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<uniform> a: vec4<f32>;
+                @group(0) @binding(1) var<uniform> b: vec4<f32>;
+                @group(0) @binding(2) var<storage, read_write> out_w: array<u32>;
+
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) _gid: vec3<u32>) {
+                    out_w[0] = u32(a.x);
+                    out_w[1] = u32(b.x);
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("dual_mod");
+        let dual_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: dual_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("dual_pipe");
+        let dual_bg = device
+            .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupExEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: dual_buf,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: true,
+                    },
+                    GpuBindGroupExEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: dual_buf,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: true,
+                    },
+                    GpuBindGroupExEntry {
+                        binding: 2,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: dual_out,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: false,
+                    },
+                ],
+            })
+            .expect("dual_bg");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(dual_pipe);
+                cp.set_bind_group_with_offsets(0, dual_bg, &[0, 256]);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit(&[enc.finish()]).expect("submit dual");
+        }
+        let dual_words = device.read_buffer(dual_out, 0, 16).expect("read dual-out");
+        assert_eq!(word_at(&dual_words, 0), 3);
+        assert_eq!(word_at(&dual_words, 4), 7);
+
+        let (render_pixels, bundle_pixels, frag_storage) =
+            assert_dynamic_offsets_render_and_bundle_parity(&device, &queue);
+        let (msaa_samples, frag_msaa_out, ms_tex, ms_cs_pipe, ms_bg, ms_out) =
+            assert_msaa_texture_load_parity(&device, &queue);
+        assert_dynamic_offsets_and_msaa_negative_validation(
+            &device,
+            &queue,
+            cs_pipe,
+            dyn_bg,
+            (ms_tex, ms_cs_pipe, ms_bg, ms_out),
+        );
+        DynamicAndMsaaOutput {
+            compute_out,
+            render_pixels,
+            bundle_pixels,
+            frag_storage,
+            msaa_samples,
+            frag_msaa_out,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn read_le_word(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_dynamic_offsets_render_and_bundle_parity(
+        device: &GpuDevice,
+        queue: &GpuQueue,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        // render pass + render bundle with dynamic uniform and fragment storage offsets
+        let rp_ubo = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("rp-ubo".into()),
+                size: 512,
+                usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("rp-ubo");
+        let mut rp_ubo_bytes = vec![0u8; 512];
+        for (i, c) in [1.0f32, 0.0, 0.0, 1.0].iter().enumerate() {
+            rp_ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        for (i, c) in [0.0f32, 0.0, 1.0, 1.0].iter().enumerate() {
+            rp_ubo_bytes[256 + i * 4..256 + i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        queue
+            .write_buffer(rp_ubo, 0, &rp_ubo_bytes)
+            .expect("write rp-ubo");
+
+        let frag_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("rp-frag".into()),
+                size: 512,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::COPY_SRC
+                    | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("rp-frag");
+        queue
+            .write_buffer(frag_buf, 0, &vec![0u8; 512])
+            .expect("clear frag_buf");
+
+        let rp_shader = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<uniform> tint: vec4<f32>;
+                @vertex fn vs_main() {}
+                @fragment fn fs_main() {
+                    return tint;
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("rp_shader");
+        let rp_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: rp_shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("rp_pipe");
+
+        let frag_shader = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<uniform> tint: vec4<f32>;
+                @group(1) @binding(0) var<storage, read_write> out_slots: array<atomic<u32>>;
+                @vertex fn vs_main() {}
+                @fragment fn fs_main(@builtin(position) pos: vec4<f32>) {
+                    let x = u32(pos.x);
+                    if (x < arrayLength(&out_slots)) {
+                        atomicAdd(&out_slots[x], 1u);
+                    }
+                    return tint;
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("frag_shader");
+        let frag_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: frag_shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("frag_pipe");
+
+        let rp_bg = device
+            .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupExEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: rp_ubo,
+                        offset: 0,
+                        size: Some(16),
+                    },
+                    has_dynamic_offset: true,
+                }],
+            })
+            .expect("rp_bg");
+        let frag_uav_bg = device
+            .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupExEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: frag_buf,
+                        offset: 0,
+                        size: Some(16),
+                    },
+                    has_dynamic_offset: true,
+                }],
+            })
+            .expect("frag_uav_bg");
+
+        let rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("dyn-rt".into()),
+                width: 4,
+                height: 2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("rt");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                    texture: rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                });
+                rp.set_pipeline(frag_pipe);
+                rp.set_viewport(0.0, 0.0, 2.0, 2.0);
+                rp.set_scissor_rect(0, 0, 2, 2);
+                rp.set_bind_group_with_offsets(0, rp_bg, &[0]);
+                rp.set_bind_group_with_offsets(1, frag_uav_bg, &[0]);
+                rp.draw(3, 0);
+
+                rp.set_viewport(2.0, 0.0, 2.0, 2.0);
+                rp.set_scissor_rect(2, 0, 2, 2);
+                rp.set_bind_group_with_offsets(0, rp_bg, &[256]);
+                rp.set_bind_group_with_offsets(1, frag_uav_bg, &[256]);
+                rp.draw(3, 0);
+            }
+            queue.submit(&[enc.finish()]).expect("submit dyn render");
+        }
+        let render_pixels = device.read_texture(rt).expect("read dyn rt");
+        assert_eq!(&render_pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&render_pixels[8..12], &[0, 0, 255, 255]);
+        let frag_storage = device.read_buffer(frag_buf, 0, 512).expect("read frag_buf");
+        assert_eq!(read_le_word(&frag_storage, 0), 2);
+        assert_eq!(read_le_word(&frag_storage, 4), 2);
+        assert_eq!(read_le_word(&frag_storage, 256 + 8), 2);
+        assert_eq!(read_le_word(&frag_storage, 256 + 12), 2);
+
+        // render bundle dynamic offsets
+        let bundle_rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("bundle-dyn-rt".into()),
+                width: 4,
+                height: 2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("bundle_rt");
+        let mut be = device
+            .create_render_bundle_encoder(&GpuRenderBundleEncoderDescriptor {
+                label: None,
+                color_format: GpuTextureFormat::Rgba8Unorm,
+                depth_stencil_format: None,
+                sample_count: 1,
+            })
+            .expect("bundle encoder");
+        be.set_pipeline(rp_pipe);
+        be.set_bind_group_with_offsets(0, rp_bg, &[256]);
+        be.draw(3, 0);
+        be.set_bind_group_with_offsets(0, rp_bg, &[0]);
+        be.draw(3, 0);
+        let bundle = be.finish();
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                    texture: bundle_rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                });
+                rp.execute_bundles(&[&bundle]).expect("execute dyn bundle");
+            }
+            queue.submit(&[enc.finish()]).expect("submit dyn bundle");
+        }
+        let bundle_pixels = device.read_texture(bundle_rt).expect("read bundle_rt");
+        assert_eq!(&bundle_pixels[0..4], &[255, 0, 0, 255]);
+        (render_pixels, bundle_pixels, frag_storage)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_msaa_texture_load_parity(
+        device: &GpuDevice,
+        queue: &GpuQueue,
+    ) -> (
+        Vec<u8>,
+        Vec<u8>,
+        GpuTexture,
+        GpuComputePipeline,
+        GpuBindGroup,
+        GpuBuffer,
+    ) {
+        // multisampled texture rendering (partial pixel coverage) + texture_2d_multisampled<f32> compute & fragment loads
+        let ms_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa4-sampled".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::TEXTURE_BINDING,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("ms_tex");
+        let tri_vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("half-cover-vb".into()),
+                size: 144,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("tri_vb");
+        // quad covering y_screen in [0.0, 1.5] (y_ndc in [0.25, 1.0]): row y=1 gets samples 0 and 1 green, 2 and 3 remain clear black
+        let verts: [f32; 36] = [
+            -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.25, 0.0, 1.0, 0.0,
+            1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.25, 0.0, 1.0, 0.0, 1.0, -1.0, 0.25, 0.0, 1.0,
+            0.0, 1.0,
+        ];
+        let mut vb_bytes = Vec::with_capacity(144);
+        for v in verts {
+            vb_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        queue
+            .write_buffer(tri_vb, 0, &vb_bytes)
+            .expect("write tri_vb");
+        let tri_shader = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles,
+            ))
+            .expect("tri_shader");
+        let tri_pipe = device
+            .create_render_pipeline_ex(&GpuRenderPipelineExDescriptor {
+                label: None,
+                module: tri_shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                targets: vec![GpuColorTargetState {
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    blend: GpuBlendState::Replace,
+                    write_mask: GpuColorWrite::ALL,
+                }],
+                topology: GpuPrimitiveTopology::TriangleList,
+                depth_stencil: None,
+                sample_count: 4,
+            })
+            .expect("tri_pipe");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                    texture: ms_tex,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                });
+                rp.set_pipeline(tri_pipe);
+                rp.set_vertex_buffer(tri_vb, 0);
+                rp.draw(6, 0);
+            }
+            queue.submit(&[enc.finish()]).expect("render ms_tex");
+        }
+
+        let ms_out = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("msaa-load-out".into()),
+                size: 64,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::COPY_SRC
+                    | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("ms_out");
+        let ms_cs = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var ms_tex: texture_2d_multisampled<f32>;
+                @group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) _gid: vec3<u32>) {
+                    let d = textureDimensions(ms_tex);
+                    out_buf[0] = d.x;
+                    out_buf[1] = d.y;
+                    for (var s: u32 = 0u; s < 4u; s = s + 1u) {
+                        let c = textureLoad(ms_tex, vec2<u32>(1u, 1u), s);
+                        out_buf[2u + s] = u32(round(c.g * 255.0));
+                    }
+                    let oob = textureLoad(ms_tex, vec2<u32>(1u, 1u), 7u);
+                    out_buf[6] = u32(round((oob.r + oob.g + oob.b + oob.a) * 255.0));
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("ms_cs");
+        let ms_cs_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: ms_cs,
+                entry_point: "main".to_string(),
+            })
+            .expect("ms_cs_pipe");
+        let ms_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(ms_tex),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: ms_out,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("ms_bg");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(ms_cs_pipe);
+                cp.set_bind_group(0, ms_bg);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit(&[enc.finish()]).expect("dispatch ms_cs");
+        }
+        let msaa_samples = device.read_buffer(ms_out, 0, 28).expect("read ms_out");
+        assert_eq!(read_le_word(&msaa_samples, 0), 4);
+        assert_eq!(read_le_word(&msaa_samples, 4), 4);
+        assert_eq!(read_le_word(&msaa_samples, 8), 255);
+        assert_eq!(read_le_word(&msaa_samples, 12), 255);
+        assert_eq!(read_le_word(&msaa_samples, 16), 0);
+        assert_eq!(read_le_word(&msaa_samples, 20), 0);
+        assert_eq!(read_le_word(&msaa_samples, 24), 0);
+
+        // fragment shader texture_2d_multisampled<f32> textureLoad parity
+        let frag_ms_out = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("frag-ms-out".into()),
+                size: 16,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("frag_ms_out");
+        let frag_ms_rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 1,
+                height: 1,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("frag_ms_rt");
+        let frag_ms_shader = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var ms_tex: texture_2d_multisampled<f32>;
+                @group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+                @vertex fn vs_main() {}
+                @fragment fn fs_main() {
+                    let s0 = textureLoad(ms_tex, vec2<u32>(1u, 1u), 0u);
+                    let s2 = textureLoad(ms_tex, vec2<u32>(1u, 1u), 2u);
+                    out_buf[0] = u32(round(s0.g * 255.0));
+                    out_buf[1] = u32(round(s2.g * 255.0));
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("frag_ms_shader");
+        let frag_ms_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: frag_ms_shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("frag_ms_pipe");
+        let frag_ms_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(ms_tex),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: frag_ms_out,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("frag_ms_bg");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                    texture: frag_ms_rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                });
+                rp.set_pipeline(frag_ms_pipe);
+                rp.set_bind_group(0, frag_ms_bg);
+                rp.draw(3, 0);
+            }
+            queue.submit(&[enc.finish()]).expect("frag msaa submit");
+        }
+        let frag_msaa_out = device
+            .read_buffer(frag_ms_out, 0, 8)
+            .expect("read frag_ms_out");
+        assert_eq!(read_le_word(&frag_msaa_out, 0), 255);
+        assert_eq!(read_le_word(&frag_msaa_out, 4), 0);
+        (
+            msaa_samples,
+            frag_msaa_out,
+            ms_tex,
+            ms_cs_pipe,
+            ms_bg,
+            ms_out,
+        )
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_dynamic_offsets_and_msaa_negative_validation(
+        device: &GpuDevice,
+        queue: &GpuQueue,
+        cs_pipe: GpuComputePipeline,
+        dyn_bg: GpuBindGroup,
+        ms: (GpuTexture, GpuComputePipeline, GpuBindGroup, GpuBuffer),
+    ) {
+        let (ms_tex, ms_cs_pipe, ms_bg, ms_out) = ms;
+        // negative validations for dynamic offsets & multisampled texture constraints
+        let copy_only = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: 64,
+                usage: GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("copy_only");
+        assert!(
+            device
+                .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                    label: None,
+                    entries: vec![GpuBindGroupExEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: copy_only,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                        has_dynamic_offset: true,
+                    }],
+                })
+                .is_err(),
+            "dynamic offset on non-uniform/non-storage buffer must fail"
+        );
+        assert!(
+            device
+                .create_bind_group_ex(&GpuBindGroupExDescriptor {
+                    label: None,
+                    entries: vec![GpuBindGroupExEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(ms_tex),
+                        has_dynamic_offset: true,
+                    }],
+                })
+                .is_err(),
+            "dynamic offset on texture must fail"
+        );
+
+        let submit_dyn = |bg: GpuBindGroup, offsets: &[u64]| -> Result<(), String> {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(cs_pipe);
+                cp.set_bind_group_with_offsets(0, bg, offsets);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit(&[enc.finish()])
+        };
+        assert!(submit_dyn(dyn_bg, &[]).is_err(), "missing dynamic offsets");
+        assert!(
+            submit_dyn(dyn_bg, &[0, 0]).is_err(),
+            "too few dynamic offsets"
+        );
+        assert!(
+            submit_dyn(dyn_bg, &[0, 0, 0, 0]).is_err(),
+            "extra dynamic offsets"
+        );
+        assert!(
+            submit_dyn(dyn_bg, &[128, 0, 0]).is_err(),
+            "unaligned uniform offset"
+        );
+        assert!(
+            submit_dyn(dyn_bg, &[0, 64, 0]).is_err(),
+            "unaligned storage offset"
+        );
+        assert!(
+            submit_dyn(dyn_bg, &[512, 0, 0]).is_err(),
+            "out of bounds dynamic offset"
+        );
+
+        // mismatch between 1x and 4x textures and invalid msaa wgsl ops rejected
+        let tex_1x = device
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::TEXTURE_BINDING | GpuTextureUsage::COPY_DST,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("tex_1x");
+        let bg_1x = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(tex_1x),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: ms_out,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("bg_1x");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(ms_cs_pipe);
+                cp.set_bind_group(0, bg_1x);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            assert!(
+                queue.submit(&[enc.finish()]).is_err(),
+                "1x texture bound to texture_2d_multisampled must fail"
+            );
+        }
+        let tex2d_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var tex: texture_2d<f32>;
+                @group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) _gid: vec3<u32>) {
+                    let c = textureLoad(tex, vec2<u32>(0u, 0u), 0u);
+                    out_buf[0] = u32(c.r);
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("tex2d_mod");
+        let tex2d_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: tex2d_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("tex2d_pipe");
+        {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(tex2d_pipe);
+                cp.set_bind_group(0, ms_bg);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            assert!(
+                queue.submit(&[enc.finish()]).is_err(),
+                "msaa texture bound to texture_2d must fail"
+            );
+        }
+        let bad_dims_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var ms: texture_2d_multisampled<f32>;
+                @group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) _gid: vec3<u32>) {
+                    let d = textureDimensions(ms, 0u);
+                    out_buf[0] = d.x;
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("bad_dims_mod");
+        let bad_sample_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var ms: texture_2d_multisampled<f32>;
+                @group(0) @binding(1) var samp: sampler;
+                @group(0) @binding(2) var<storage, read_write> out_buf: array<u32>;
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) _gid: vec3<u32>) {
+                    let c = textureSampleLevel(ms, samp, vec2<f32>(0.5, 0.5), 0.0);
+                    out_buf[0] = u32(c.r);
+                }
+                "#
+                .to_string(),
+            ))
+            .expect("bad_sample_mod");
+        let run_bad_ms_cs = |module: GpuShaderModule, bg: GpuBindGroup| -> bool {
+            let Ok(pipe) = device.create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module,
+                entry_point: "main".to_string(),
+            }) else {
+                return true;
+            };
+            let mut enc = device.create_command_encoder();
+            {
+                let mut cp = enc.begin_compute_pass();
+                cp.set_pipeline(pipe);
+                cp.set_bind_group(0, bg);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit(&[enc.finish()]).is_err()
+        };
+        let samp = device
+            .create_sampler(&GpuSamplerDescriptor::default())
+            .expect("samp");
+        let ms_samp_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(ms_tex),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Sampler(samp),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 2,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: ms_out,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("ms_samp_bg");
+        assert!(
+            run_bad_ms_cs(bad_dims_mod, ms_bg),
+            "textureDimensions with mip level on msaa texture must fail"
+        );
+        assert!(
+            run_bad_ms_cs(bad_sample_mod, ms_samp_bg),
+            "textureSampleLevel on msaa texture must fail"
+        );
+    }
+
+    #[test]
+    fn gpu_dynamic_bind_group_offsets_and_multisampled_texture_load_match_across_backends() {
+        let sw = assert_dynamic_offsets_and_msaa_texture_load_parity(GpuAdapterOptions::software());
+        let _ = &sw;
+        #[cfg(target_os = "windows")]
+        {
+            let warp =
+                assert_dynamic_offsets_and_msaa_texture_load_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw, warp, "dynamic offsets and msaa texture load sw vs warp");
+        }
     }
 
     #[test]

@@ -430,8 +430,24 @@ fn read_frame_into(reader: &mut impl Read, buf: &mut Vec<u8>) -> Result<u8, IpcE
             "incoming frame length {len} exceeds limit {limit}"
         )));
     }
-    buf.resize(len, 0);
-    reader.read_exact(buf).map_err(IpcError::from_io)?;
+    buf.clear();
+    if len <= IPC_PIPE_BUF_SIZE {
+        buf.resize(len, 0);
+        reader.read_exact(buf).map_err(IpcError::from_io)?;
+        return Ok(tag);
+    }
+    // read large frames in bounded chunks so truncated headers cannot force an early 64 mib alloc
+    let mut filled = 0usize;
+    while filled < len {
+        let step = (len - filled).min(IPC_PIPE_BUF_SIZE);
+        buf.resize(filled + step, 0);
+        if let Err(err) = reader.read_exact(&mut buf[filled..filled + step]) {
+            buf.clear();
+            buf.shrink_to(IPC_PIPE_BUF_SIZE);
+            return Err(IpcError::from_io(err));
+        }
+        filled += step;
+    }
     Ok(tag)
 }
 
@@ -2017,6 +2033,78 @@ fn worker_bridge_capabilities(grants: Vec<WireGrant>) -> Capabilities {
     Capabilities::new(all)
 }
 
+fn decode_host_message(tag: u8, payload: &[u8]) -> Result<HostMessage, IpcError> {
+    let limit = frame_size_limit(tag)?;
+    if payload.len() > limit {
+        return Err(IpcError::Protocol(format!(
+            "incoming host frame length {} exceeds limit {limit}",
+            payload.len()
+        )));
+    }
+    match tag {
+        FRAME_RENDER_REQ => {
+            let bytes: [u8; 8] = payload.try_into().map_err(|_| {
+                IpcError::Protocol(format!(
+                    "invalid render request frame length {}",
+                    payload.len()
+                ))
+            })?;
+            Ok(HostMessage::Render {
+                request_id: u64::from_le_bytes(bytes),
+            })
+        }
+        FRAME_JSON => {
+            let message: HostMessage = serde_json::from_slice(payload)
+                .map_err(|error| IpcError::Protocol(format!("invalid host message: {error}")))?;
+            if let HostMessage::Init {
+                width,
+                height,
+                scale,
+                ..
+            } = &message
+            {
+                let valid_dims = width.is_finite()
+                    && height.is_finite()
+                    && scale.is_finite()
+                    && *width > 0.0
+                    && *height > 0.0
+                    && *scale > 0.0
+                    && *width <= 16384.0
+                    && *height <= 16384.0
+                    && *scale <= 64.0;
+                if !valid_dims {
+                    return Err(IpcError::Protocol(format!(
+                        "invalid init viewport {width}x{height}@{scale}"
+                    )));
+                }
+            }
+            Ok(message)
+        }
+        FRAME_SERVICE_REQ => {
+            decode_service_frame(payload, false).map(|frame| HostMessage::Service(Box::new(frame)))
+        }
+        other => Err(IpcError::Protocol(format!(
+            "unexpected host frame tag {other}"
+        ))),
+    }
+}
+
+fn decode_worker_message(tag: u8, payload: &[u8]) -> Result<WorkerMessage, IpcError> {
+    if tag != FRAME_JSON {
+        return Err(IpcError::Protocol(format!(
+            "unexpected worker json frame tag {tag}"
+        )));
+    }
+    let limit = frame_size_limit(FRAME_JSON)?;
+    if payload.len() > limit {
+        return Err(IpcError::Protocol(format!(
+            "incoming worker frame length {} exceeds limit {limit}",
+            payload.len()
+        )));
+    }
+    serde_json::from_slice(payload).map_err(|error| IpcError::Protocol(error.to_string()))
+}
+
 #[inline(never)]
 fn recv_host_message(
     channel: &SharedChannel,
@@ -2027,27 +2115,9 @@ fn recv_host_message(
         Err(IpcError::Disconnected(_)) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    match tag {
-        FRAME_RENDER_REQ => {
-            let bytes: [u8; 8] = rx_buf
-                .as_slice()
-                .try_into()
-                .map_err(|_| format!("invalid render request frame length {}", rx_buf.len()))?;
-            Ok(Some(HostMessage::Render {
-                request_id: u64::from_le_bytes(bytes),
-            }))
-        }
-        FRAME_JSON => {
-            let message = serde_json::from_slice(rx_buf)
-                .map_err(|error| format!("invalid host message: {error}"))?;
-            Ok(Some(message))
-        }
-        FRAME_SERVICE_REQ => {
-            let frame = decode_service_frame(rx_buf, false).map_err(|error| error.to_string())?;
-            Ok(Some(HostMessage::Service(Box::new(frame))))
-        }
-        other => Err(format!("unexpected host frame tag {other}")),
-    }
+    decode_host_message(tag, rx_buf)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 #[inline(never)]
@@ -4245,6 +4315,7 @@ impl SandboxedRenderer {
         if let Some(reader) = self.reader.take() {
             reader.close_and_join();
         }
+        self.rx_buf = Vec::new();
     }
 
     pub fn shutdown(&mut self) {
@@ -4419,8 +4490,7 @@ impl SandboxedRenderer {
                     continue;
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
-                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    let reply = decode_worker_message(FRAME_JSON, &self.rx_buf)?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             callbacks += 1;
@@ -4522,8 +4592,7 @@ impl SandboxedRenderer {
                     return Ok(true);
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
-                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    let reply = decode_worker_message(FRAME_JSON, &self.rx_buf)?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             callbacks += 1;
@@ -4712,8 +4781,7 @@ impl SandboxedRenderer {
                     res?;
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
-                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    let reply = decode_worker_message(FRAME_JSON, &self.rx_buf)?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             callbacks += 1;
@@ -9147,6 +9215,482 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert!(
             output.status.success(),
             "isolated 50-cycle storm test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_ipc_control_and_frame_fuzz_corpus() {
+        let mut rx = Vec::new();
+        let mut base = RenderedFrame {
+            sequence: 1,
+            revision: 1,
+            base_revision: None,
+            viewport: Size {
+                width: 4.0,
+                height: 2.0,
+            },
+            scale: 1.0,
+            width: 4,
+            height: 2,
+            background: [12, 34, 56],
+            fullscreen: false,
+            title: Some("seed".into()),
+            rgba: vec![0xAAu8; 32],
+            dirty_rects: Vec::new(),
+            full_frame: true,
+        };
+
+        // verify valid control frames decode and reject non-zero reserved header bytes
+        let valid_init = HostMessage::Init {
+            epoch: 1,
+            width: 240.0,
+            height: 160.0,
+            scale: 1.5,
+            see_through: false,
+            content_security_policy: None,
+            locale: None,
+            runtime_name: Some("ceri".into()),
+            runtime_state: Some("ok".into()),
+            runtime_session: Some("s1".into()),
+            window_label: "win0".into(),
+            enable_host_bridge: false,
+            enable_script_dialogs: false,
+            grants: Vec::new(),
+        };
+        let init_json = serde_json::to_vec(&valid_init).expect("serialize init");
+        assert!(matches!(
+            decode_host_message(FRAME_JSON, &init_json),
+            Ok(HostMessage::Init { epoch: 1, .. })
+        ));
+        let ready_json = serde_json::to_vec(&WorkerMessage::Ready {
+            pid: 42,
+            sandboxed: true,
+        })
+        .expect("serialize ready");
+        assert!(matches!(
+            decode_worker_message(FRAME_JSON, &ready_json),
+            Ok(WorkerMessage::Ready { pid: 42, .. })
+        ));
+        assert!(decode_worker_message(FRAME_RGBA, &ready_json).is_err());
+
+        for (w, h, s) in [
+            (0.0, 100.0, 1.0),
+            (-1.0, 100.0, 1.0),
+            (20_000.0, 100.0, 1.0),
+            (f32::NAN, 100.0, 1.0),
+            (100.0, 0.0, 1.0),
+            (100.0, f32::INFINITY, 1.0),
+            (100.0, 100.0, 0.0),
+            (100.0, 100.0, -2.0),
+            (100.0, 100.0, 128.0),
+        ] {
+            let bad = serde_json::to_vec(&HostMessage::Init {
+                epoch: 1,
+                width: w,
+                height: h,
+                scale: s,
+                see_through: false,
+                content_security_policy: None,
+                locale: None,
+                runtime_name: None,
+                runtime_state: None,
+                runtime_session: None,
+                window_label: "w".into(),
+                enable_host_bridge: false,
+                enable_script_dialogs: false,
+                grants: Vec::new(),
+            })
+            .expect("serialize bad init");
+            assert!(decode_host_message(FRAME_JSON, &bad).is_err());
+        }
+
+        // truncated streams with lying multi-megabyte headers must not pre-allocate full size
+        for claimed in [IPC_PIPE_BUF_SIZE + 1, 16 * 1024 * 1024, MAX_BINARY_FRAME] {
+            for body_len in [0usize, 19, 512] {
+                let mut pkt = Vec::with_capacity(HEADER_LEN + body_len);
+                pkt.push(FRAME_RGBA);
+                pkt.extend_from_slice(&[0, 0, 0]);
+                pkt.extend_from_slice(&(claimed as u32).to_le_bytes());
+                pkt.resize(HEADER_LEN + body_len, 0x5Au8);
+                rx.clear();
+                rx.shrink_to(1024);
+                let err = read_frame_into(&mut Cursor::new(&pkt), &mut rx);
+                assert!(err.is_err());
+                assert!(rx.is_empty());
+                assert!(
+                    rx.capacity() <= IPC_PIPE_BUF_SIZE,
+                    "lying length {claimed} leaked capacity {}",
+                    rx.capacity()
+                );
+            }
+        }
+
+        for tag in 0..=255u8 {
+            let mut hdr = [tag, 1, 0, 0, 8, 0, 0, 0];
+            assert!(read_frame_into(&mut Cursor::new(&hdr), &mut rx).is_err());
+            hdr[1] = 0;
+            hdr[2] = 2;
+            assert!(read_frame_into(&mut Cursor::new(&hdr), &mut rx).is_err());
+        }
+        for len in 0..=16usize {
+            if len != 8 {
+                let payload = vec![0u8; len];
+                assert!(decode_host_message(FRAME_RENDER_REQ, &payload).is_err());
+            }
+        }
+
+        let valid_rgba = encode_rgba_frame(5, &base).expect("encode rgba");
+        let valid_cmd = encode_command_invoke(
+            9,
+            &CommandCall {
+                window: "win0".into(),
+                origin: APP_ORIGIN.into(),
+                command: "ping".into(),
+                payload: "{}".into(),
+                body: Some(vec![1, 2, 3, 4]),
+                headers: vec![("x-k".into(), "v".into())],
+            },
+        )
+        .expect("encode cmd");
+        let valid_res = encode_resource_reply(
+            11,
+            &ResourceReply::Ok {
+                mime_type: "text/plain".into(),
+                body: b"hello".to_vec(),
+            },
+        );
+        let mut valid_srv_head = Vec::new();
+        let meta = br#"{"mime_type":"image/png","frame_index":0,"complete_frames_only":true}"#;
+        let blob = [0x89u8, b'P', b'N', b'G'];
+        encode_service_header_into(
+            ServiceHeader {
+                request_id: 3,
+                epoch: 1,
+                kind: SERVICE_IMAGE_DECODE,
+                ok: true,
+                is_response: false,
+            },
+            meta,
+            blob.len(),
+            &mut valid_srv_head,
+        )
+        .expect("encode service hdr");
+        let mut valid_srv = valid_srv_head;
+        valid_srv.extend_from_slice(&blob);
+
+        let mut trailing_cmd = valid_cmd.clone();
+        trailing_cmd.push(0x99);
+        assert!(decode_command_invoke(&trailing_cmd).is_err());
+        let mut trailing_res = valid_res.clone();
+        trailing_res.push(0x99);
+        assert!(decode_resource_reply(&trailing_res).is_err());
+
+        let seeds: &[&[u8]] = &[
+            &init_json,
+            &ready_json,
+            &valid_rgba,
+            &valid_cmd,
+            &valid_res,
+            &valid_srv,
+        ];
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        let mut wire = Vec::new();
+        let mut mutated = Vec::new();
+        for iter in 0..1500usize {
+            let base_seed = seeds[iter % seeds.len()];
+            mutated.clear();
+            mutated.extend_from_slice(base_seed);
+            let mode = next_u64() % 5;
+            if mode == 0 && !mutated.is_empty() {
+                let cut = (next_u64() as usize) % mutated.len();
+                mutated.truncate(cut);
+            } else if mode == 1 {
+                for _ in 0..1 + (next_u64() as usize % 6) {
+                    if !mutated.is_empty() {
+                        let pos = (next_u64() as usize) % mutated.len();
+                        mutated[pos] ^= (next_u64() as u8).max(1);
+                    }
+                }
+            } else if mode == 2 {
+                let extra = 1 + (next_u64() as usize % 32);
+                for _ in 0..extra {
+                    mutated.push(next_u64() as u8);
+                }
+            } else if mode == 3 {
+                mutated.clear();
+                let len = (next_u64() as usize) % 64;
+                for _ in 0..len {
+                    mutated.push(next_u64() as u8);
+                }
+            } else if mutated.len() >= 8 {
+                let pos = (next_u64() as usize) % (mutated.len() - 4);
+                mutated[pos..pos + 4].copy_from_slice(&(u32::MAX - 3).to_le_bytes());
+            }
+
+            wire.clear();
+            wire.push(
+                [
+                    FRAME_JSON,
+                    FRAME_RGBA,
+                    FRAME_RGBA_DELTA,
+                    FRAME_COMMAND,
+                    FRAME_RESOURCE,
+                    FRAME_RENDER_REQ,
+                    FRAME_SERVICE_REQ,
+                    FRAME_SERVICE_RESP,
+                    250,
+                ][iter % 9],
+            );
+            wire.extend_from_slice(&[if iter % 17 == 0 { 1 } else { 0 }, 0, 0]);
+            let wire_len = if iter % 11 == 0 {
+                (MAX_BINARY_FRAME as u32).saturating_add((next_u64() as u32) & 0xff)
+            } else {
+                mutated.len() as u32
+            };
+            wire.extend_from_slice(&wire_len.to_le_bytes());
+            wire.extend_from_slice(&mutated);
+
+            let _ = read_frame_into(&mut Cursor::new(&wire), &mut rx);
+            let tag = wire[0];
+            let _ = decode_host_message(tag, &mutated);
+            let _ = decode_worker_message(tag, &mutated);
+            let _ = decode_service_frame(&mutated, iter % 2 == 0);
+            let _ = decode_command_invoke(&mutated);
+            let _ = decode_resource_reply(&mutated);
+            let _ = apply_rgba_delta_from_wire(&mut base, 1, &mutated);
+            let mut slot = None;
+            let _ = decode_rgba_frame_into(&mutated, Some(1), &mut slot);
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_multi_window_backpressure_and_recovery_isolated() {
+        let baseline_handles = current_process_handle_or_fd_count();
+        let make_broker = |idx: u32| -> Arc<dyn HostResourceBroker> {
+            let html = format!(
+                r#"<title>WIN-{idx}</title>
+                <h1 id="hdr">READY-{idx}</h1>
+                <script>
+                    window.ceri.listen("flood", (ev) => {{
+                        for (let i = 0; i < 320; i++) {{
+                            window.ceri.emit("flood-item", {{ win: {idx}, seq: i }});
+                        }}
+                        document.getElementById("hdr").textContent = "FLOODED-{idx}-" + ev.payload.round;
+                    }});
+                </script>"#
+            );
+            Arc::new(MapBroker::new().insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                html.into_bytes(),
+            ))
+        };
+
+        struct MultiWindowBridge;
+        impl HostCommandBridge for MultiWindowBridge {
+            fn permits(&self, _w: &str, _o: &str, _c: &str) -> bool {
+                true
+            }
+            fn invoke(&self, _call: CommandCall) -> Result<String, CommandError> {
+                Ok("null".into())
+            }
+        }
+        let bridge: Arc<dyn HostCommandBridge> = Arc::new(MultiWindowBridge);
+
+        let mut pool = SandboxedRendererPool::with_max_windows(3);
+        let labels = ["win0", "win1", "win2"];
+        for (idx, label) in labels.iter().enumerate() {
+            let mut cfg = test_worker_config(Size {
+                width: 240.0,
+                height: 160.0,
+            });
+            cfg.window_label = (*label).to_string();
+            cfg.max_restarts = 1;
+            cfg.focused = idx == 0;
+            let bridges = RendererBridges {
+                commands: Some(bridge.clone()),
+                dialogs: None,
+            };
+            pool.open_window(cfg, make_broker(idx as u32), bridges)
+                .expect("open multi window");
+            assert!(
+                pool.window_mut(label)
+                    .unwrap()
+                    .navigate("https://app.ceri.invalid/")
+                    .expect("navigate")
+                    .ok
+            );
+            assert_eq!(pool.window_epoch(label), Some(1));
+        }
+
+        // saturate every window page-event queue beyond MAX_QUEUED_PAGE_EVENTS before draining
+        for (idx, label) in labels.iter().enumerate() {
+            let outcome = pool
+                .emit_to(label, "flood", &format!(r#"{{"round":1,"win":{idx}}}"#))
+                .expect("emit flood");
+            assert!(
+                outcome.error.is_none(),
+                "unexpected flood error on {label}: {:?}",
+                outcome.error
+            );
+        }
+
+        let png = png_from_rgba(
+            2,
+            2,
+            &[
+                255, 40, 80, 255, 10, 200, 30, 255, 40, 80, 255, 255, 0, 0, 0, 255,
+            ],
+        );
+        let img_req = ImageDecodeIpcRequest {
+            mime_type: "image/png".into(),
+            data: png,
+            frame_index: 0,
+            complete_frames_only: true,
+        };
+
+        for (idx, label) in labels.iter().enumerate() {
+            let mult = (idx as u32) + 2;
+            let bias = (idx as u32) + 1;
+            let gpu_res = pool
+                .run_gpu_compute_at_epoch(
+                    label,
+                    1,
+                    &make_pool_gpu_request(mult, bias, [1, 2, 3, 4]),
+                )
+                .expect("gpu compute under queued backpressure");
+            assert_eq!(gpu_res.epoch, 1);
+            assert_eq!(
+                decode_u32_words(&gpu_res.output),
+                vec![
+                    mult + bias,
+                    2 * mult + bias,
+                    3 * mult + bias,
+                    4 * mult + bias
+                ]
+            );
+
+            let decoded = pool
+                .decode_image_at_epoch(label, 1, &img_req)
+                .expect("image decode under queued backpressure");
+            assert_eq!(decoded.epoch, 1);
+            assert_eq!((decoded.width, decoded.height), (2, 2));
+            assert_eq!(&decoded.rgba[0..4], &[255, 40, 80, 255]);
+
+            let frame = pool
+                .window_mut(label)
+                .unwrap()
+                .render()
+                .expect("render under queued backpressure")
+                .expect("frame present");
+            assert_eq!((frame.width, frame.height), (240, 160));
+        }
+
+        // bounded queue drops oldest 64 events per window, keeping latest 256 per window
+        let drained = pool.drain_page_events();
+        assert_eq!(drained.len(), labels.len() * MAX_QUEUED_PAGE_EVENTS);
+        let mut counts = [0usize; 3];
+        let mut min_seqs = [u64::MAX; 3];
+        let mut max_seqs = [0u64; 3];
+        for ev in &drained {
+            assert_eq!(ev.name, "flood-item");
+            let v: serde_json::Value = serde_json::from_str(&ev.payload).expect("json payload");
+            let w = v["win"].as_u64().expect("win") as usize;
+            let seq = v["seq"].as_u64().expect("seq");
+            counts[w] += 1;
+            min_seqs[w] = min_seqs[w].min(seq);
+            max_seqs[w] = max_seqs[w].max(seq);
+        }
+        assert_eq!(counts, [MAX_QUEUED_PAGE_EVENTS; 3]);
+        assert_eq!(min_seqs, [64, 64, 64]);
+        assert_eq!(max_seqs, [319, 319, 319]);
+
+        // terminate win0 mid-flight and verify win0 recovers on epoch 2 while siblings stay at epoch 1
+        pool.window_mut("win0")
+            .unwrap()
+            .terminate_child()
+            .expect("kill win0");
+        let fenced = pool
+            .run_gpu_compute_at_epoch("win0", 1, &make_pool_gpu_request(2, 1, [1, 2, 3, 4]))
+            .expect_err("fenced win0 gpu call must fail across crash");
+        assert!(fenced.contains("fenced"), "unexpected error: {fenced}");
+        assert_eq!(pool.window_epoch("win0"), Some(2));
+        assert_eq!(pool.window_epoch("win1"), Some(1));
+        assert_eq!(pool.window_epoch("win2"), Some(1));
+
+        let recovered_gpu = pool
+            .run_gpu_compute("win0", &make_pool_gpu_request(2, 1, [1, 2, 3, 4]))
+            .expect("win0 recovers on epoch 2");
+        assert_eq!(recovered_gpu.epoch, 2);
+        assert_eq!(decode_u32_words(&recovered_gpu.output), vec![3, 5, 7, 9]);
+
+        let win1_gpu = pool
+            .run_gpu_compute_at_epoch("win1", 1, &make_pool_gpu_request(3, 2, [1, 2, 3, 4]))
+            .expect("win1 stays alive at epoch 1");
+        assert_eq!(decode_u32_words(&win1_gpu.output), vec![5, 8, 11, 14]);
+        let win2_img = pool
+            .decode_image_at_epoch("win2", 1, &img_req)
+            .expect("win2 stays alive at epoch 1");
+        assert_eq!((win2_img.width, win2_img.height), (2, 2));
+
+        pool.window_mut("win0").unwrap().shutdown();
+        assert_eq!(pool.window("win0").unwrap().rx_buffer_capacity(), 0);
+
+        pool.shutdown_all();
+        assert!(pool.is_empty());
+        assert_eq!(pool.active_worker_count(), 0);
+
+        if let (Some(before), Some(after)) =
+            (baseline_handles, current_process_handle_or_fd_count())
+        {
+            #[cfg(target_os = "linux")]
+            assert!(
+                after <= before + 4,
+                "linux fd leak after multi-window backpressure recovery: before={before} after={after}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                after <= before + 16,
+                "windows handle leak after multi-window backpressure recovery: before={before} after={after}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_ipc_fuzzing_and_multi_window_backpressure_recovery() {
+        if std::env::var_os("CERI_MULTI_BP_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            assert_multi_window_backpressure_and_recovery_isolated();
+            return;
+        }
+        assert_ipc_control_and_frame_fuzz_corpus();
+        let exe = std::env::current_exe().expect("test executable");
+        let output = crate::sandbox::run_isolated_command_output(
+            exe.as_os_str(),
+            &[
+                std::ffi::OsStr::new("--exact"),
+                std::ffi::OsStr::new("renderer::tests::sandboxed_renderer_pool_ipc_fuzzing_and_multi_window_backpressure_recovery"),
+                std::ffi::OsStr::new("--test-threads=1"),
+                std::ffi::OsStr::new("--nocapture"),
+            ],
+            &[(
+                std::ffi::OsStr::new("CERI_MULTI_BP_ISOLATED"),
+                std::ffi::OsStr::new("1"),
+            )],
+        )
+        .expect("spawn isolated multi-window backpressure test");
+        assert!(
+            output.status.success(),
+            "isolated multi-window backpressure test failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
