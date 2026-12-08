@@ -16940,3 +16940,1267 @@ mod css_text_decoration_l4_and_emphasis {
         assert_eq!(count_color_pixels(&canvas, 20..60, 40..100, is_blue), 0);
     }
 }
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_html_doc(html: &str, width: f32, height: f32) -> Canvas {
+    let doc = Document::parse(html).expect("doc");
+    let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+    layout(&doc, &sheet, Size { width, height }).paint()
+}
+
+mod css_scroll_snap_and_overscroll {
+    use super::*;
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn host_scrolled(
+        html: &str,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> (EngineHost, ceri_engine::NodeId) {
+        let mut host = open_host(html, viewport);
+        host.input(InputEvent::Scroll {
+            x,
+            y,
+            delta_x: dx,
+            delta_y: dy,
+        })
+        .expect("scroll input");
+        let scroller = {
+            let doc = host.browser().document().expect("document");
+            let doc = doc.borrow();
+            doc.find_element_by_id("s").expect("#s")
+        };
+        (host, scroller)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn layout_scrolled(
+        html: &str,
+        w: f32,
+        h: f32,
+        id: &str,
+        offset: (f32, f32),
+    ) -> (Document, LayoutDocument, ceri_engine::NodeId) {
+        let browser = open_browser(html);
+        let node = {
+            let doc = browser.document().expect("doc");
+            let found = doc.borrow().find_element_by_id(id).expect("target element");
+            let _ = &doc;
+            found
+        };
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: w,
+                height: h,
+            },
+        );
+        if offset != (0.0, 0.0) {
+            // move via wheel delta from top so both layout and rescroll paths settle scroll snap
+            host.input(InputEvent::Scroll {
+                x: w * 0.5,
+                y: h * 0.5,
+                delta_x: offset.0,
+                delta_y: offset.1,
+            })
+            .expect("scroll");
+        }
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: w,
+                height: h,
+            })
+            .expect("layout");
+        let doc = host.browser().document().expect("doc").borrow().clone();
+        let _ = render_frame(&mut host);
+        (doc, (*laid).clone(), node)
+    }
+
+    #[test]
+    fn scroll_snap_y_mandatory_snaps_to_nearest_start_center_end() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            .card { width: 200px; height: 100px; }
+            #c1 { background: #ff0000; scroll-snap-align: start; }
+            #c2 { height: 60px; background: #00aa00; scroll-snap-align: center; }
+            #c3 { background: #0000ff; scroll-snap-align: end; }
+        </style>
+        <div id="s"><div id="c1" class="card"></div><div id="c2" class="card"></div><div id="c3" class="card"></div></div>"#;
+        let (mut host, s) = host_scrolled(
+            html,
+            Size {
+                width: 240.0,
+                height: 140.0,
+            },
+            50.0,
+            50.0,
+            0.0,
+            75.0,
+        );
+        let layout_doc = host
+            .browser_mut()
+            .layout(Size {
+                width: 240.0,
+                height: 140.0,
+            })
+            .expect("layout");
+        let off = layout_doc.scroll_offset(s).expect("scroller offset");
+        // c2 sits at y=[100,160] with center 130; 100px snapport center 50 -> scroll y = 80
+        assert!(
+            (off.1 - 80.0).abs() < 1.0,
+            "expected snap near center 80, got {off:?}"
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 40, 50)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn scroll_snap_x_mandatory_and_horizontal_scrolling() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 100px; height: 80px; overflow-x: auto; scrollbar-width: none; display: flex; scroll-snap-type: x mandatory; }
+            .item { flex: 0 0 100px; width: 100px; height: 80px; scroll-snap-align: none start; }
+        </style>
+        <div id="s"><div class="item">a</div><div class="item">b</div><div class="item">c</div></div>"#;
+        let (_doc, laid, s) = layout_scrolled(html, 120.0, 100.0, "s", (135.0, 0.0));
+        let off = laid.scroll_offset(s).expect("offset");
+        assert!(
+            (off.0 - 100.0).abs() < 1.0,
+            "expected horizontal snap at 100, got {off:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_snap_block_and_inline_axes_follow_writing_mode_and_rtl() {
+        let vertical_html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { writing-mode: vertical-lr; width: 100px; height: 100px; overflow: auto; scrollbar-width: none; display: flex; flex-direction: column; scroll-snap-type: block mandatory; }
+            .col { flex: 0 0 100px; width: 100px; height: 100px; scroll-snap-align: start none; }
+        </style>
+        <div id="s"><div class="col">1</div><div class="col">2</div><div class="col">3</div></div>"#;
+        let (_doc, laid_v, s_v) = layout_scrolled(vertical_html, 120.0, 120.0, "s", (165.0, 0.0));
+        let off_v = laid_v.scroll_offset(s_v).expect("vertical block snap");
+        assert!(
+            (off_v.0 - 200.0).abs() < 1.0,
+            "vertical-lr block snaps horizontally to 200: {off_v:?}"
+        );
+
+        let rtl_html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { direction: rtl; width: 100px; height: 80px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: inline mandatory; }
+            #track { display: flex; direction: rtl; width: 240px; height: 80px; }
+            .card { flex: 0 0 80px; width: 80px; height: 80px; scroll-snap-align: none start; }
+        </style>
+        <div id="s"><div id="track"><div class="card">1</div><div class="card">2</div><div class="card">3</div></div></div>"#;
+        let doc = Document::parse(rtl_html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid_r = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 120.0,
+                height: 100.0,
+            },
+        );
+        let s_r = doc.find_element_by_id("s").expect("#s");
+        // card edge in rtl snaps right-to-right (start -> right): card 2 occupies [80..160], aligning right edge 160 to 100 at x=60
+        let settled = laid_r
+            .settle_scroll_delta(50.0, 40.0, 75.0, 0.0)
+            .expect("settled");
+        assert_eq!(settled.0, s_r);
+        assert!(
+            (settled.1.0 - 60.0).abs() < 1.0,
+            "expected rtl inline snap x=60, got {:?}",
+            settled.1
+        );
+    }
+
+    #[test]
+    fn scroll_snap_both_2d_grid_snaps_nearest_point() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 100px; height: 100px; overflow: auto; scroll-snap-type: both mandatory; }
+            #grid { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 100px 100px; width: 200px; height: 200px; }
+            .cell { width: 100px; height: 100px; scroll-snap-align: start; }
+        </style>
+        <div id="s"><div id="grid"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div></div>"#;
+        let (_doc, laid, s) = layout_scrolled(html, 120.0, 120.0, "s", (85.0, 90.0));
+        let off = laid.scroll_offset(s).expect("2d snap offset");
+        assert!(
+            (off.0 - 100.0).abs() < 1.0 && (off.1 - 100.0).abs() < 1.0,
+            "got {off:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_snap_proximity_threshold_snaps_only_near_target() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 120px; overflow-y: auto; scroll-snap-type: y proximity; }
+            .row { width: 200px; height: 120px; scroll-snap-align: start; }
+        </style>
+        <div id="s"><div class="row"></div><div class="row"></div><div class="row"></div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 140.0,
+            },
+        );
+        // threshold is snapport height / 3 = 40px: 60 is >40 from 0 and 120, so stays 60; 105 is <=40 from 120, so snaps to 120
+        let far = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 60.0)
+            .expect("far");
+        assert!(
+            (far.1.1 - 60.0).abs() < 1.0,
+            "far proximity kept 60, got {:?}",
+            far.1
+        );
+        let near = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 105.0)
+            .expect("near");
+        assert!(
+            (near.1.1 - 120.0).abs() < 1.0,
+            "near proximity snapped to 120, got {:?}",
+            near.1
+        );
+    }
+
+    #[test]
+    fn scroll_snap_stop_always_vs_normal_on_directional_scroll() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            .card { width: 200px; height: 100px; scroll-snap-align: start; }
+            #stop { scroll-snap-stop: always; }
+        </style>
+        <div id="s"><div class="card"></div><div id="stop" class="card"></div><div class="card"></div><div class="card"></div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+        );
+        // delta 280 from 0 passes #stop at y=100, so scroll-snap-stop: always stops at y=100
+        let stopped = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 280.0)
+            .expect("stop always");
+        assert!(
+            (stopped.1.1 - 100.0).abs() < 1.0,
+            "must stop at always item 100, got {:?}",
+            stopped.1
+        );
+        let (host, s) = host_scrolled(
+            html,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+            50.0,
+            50.0,
+            0.0,
+            280.0,
+        );
+        drop(host);
+        let _ = s;
+    }
+
+    #[test]
+    fn scroll_padding_physical_logical_and_percentage_offsets_snapport() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; scroll-padding-block-start: 20%; }
+            .card { width: 200px; height: 100px; scroll-snap-align: start; }
+            #c2 { height: 60px; }
+        </style>
+        <div id="s"><div class="card"></div><div id="c2" class="card"></div><div class="card"></div></div>"#;
+        let (_doc, laid, s) = layout_scrolled(html, 220.0, 120.0, "s", (0.0, 90.0));
+        let off = laid.scroll_offset(s).expect("scroll padding offset");
+        // card 2 top=100 minus 20% of 100px height (=20) -> scroll y = 80
+        assert!(
+            (off.1 - 80.0).abs() < 1.0,
+            "expected 80 with 20% scroll-padding, got {off:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_margin_physical_logical_and_negative_values() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #s { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            .card { width: 200px; height: 100px; scroll-snap-align: start; }
+            #c2 { scroll-margin-block-start: 15px; }
+            #c3 { scroll-margin-top: -10px; }
+        </style>
+        <div id="s"><div class="card"></div><div id="c2" class="card"></div><div id="c3" class="card"></div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+        );
+        // c2 top=100 with margin-top 15 -> area start=85
+        let at_c2 = laid.settle_scroll_delta(50.0, 50.0, 0.0, 80.0).expect("c2");
+        assert!(
+            (at_c2.1.1 - 85.0).abs() < 1.0,
+            "expected 85, got {:?}",
+            at_c2.1
+        );
+        // c3 top=200 with margin-top -10 -> area start=210 (clamped to max_y=200)
+        let at_c3 = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 195.0)
+            .expect("c3");
+        assert!(
+            (at_c3.1.1 - 200.0).abs() < 1.0,
+            "expected 200, got {:?}",
+            at_c3.1
+        );
+    }
+
+    #[test]
+    fn overscroll_behavior_auto_chains_to_ancestor_scroller() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 200px; height: 200px; overflow-y: auto; }
+            #inner { width: 180px; height: 100px; overflow-y: auto; overscroll-behavior: auto; }
+            .fill { height: 220px; }
+        </style>
+        <div id="outer"><div id="inner"><div class="fill"></div></div><div class="fill"></div></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 240.0,
+                height: 240.0,
+            },
+        );
+        host.input(InputEvent::Scroll {
+            x: 50.0,
+            y: 50.0,
+            delta_x: 0.0,
+            delta_y: 120.0,
+        })
+        .expect("scroll inner to bottom");
+        let outer = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            doc.find_element_by_id("outer").expect("#outer")
+        };
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: 240.0,
+                height: 240.0,
+            })
+            .expect("layout");
+        let chained = laid
+            .settle_scroll_delta(50.0, 50.0, 0.0, 40.0)
+            .expect("chained scroll");
+        assert_eq!(chained.0, outer);
+        assert!(
+            (chained.1.1 - 40.0).abs() < 1.0,
+            "outer must scroll +40, got {:?}",
+            chained.1
+        );
+    }
+
+    #[test]
+    fn overscroll_behavior_contain_and_none_stop_scroll_chaining() {
+        for mode in ["contain", "none"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    #outer {{ width: 200px; height: 200px; overflow-y: auto; }}
+                    #inner {{ width: 180px; height: 100px; overflow-y: auto; overscroll-behavior: {mode}; }}
+                    .fill {{ height: 220px; }}
+                </style>
+                <div id="outer"><div id="inner"><div class="fill"></div></div><div class="fill"></div></div>"#
+            );
+            let mut host = open_host(
+                &html,
+                Size {
+                    width: 240.0,
+                    height: 240.0,
+                },
+            );
+            host.input(InputEvent::Scroll {
+                x: 50.0,
+                y: 50.0,
+                delta_x: 0.0,
+                delta_y: 120.0,
+            })
+            .expect("scroll inner to bottom");
+            let laid = host
+                .browser_mut()
+                .layout(Size {
+                    width: 240.0,
+                    height: 240.0,
+                })
+                .expect("layout");
+            assert!(
+                laid.settle_scroll_delta(50.0, 50.0, 0.0, 40.0).is_none(),
+                "overscroll-behavior: {mode} must block chaining to #outer"
+            );
+        }
+    }
+
+    #[test]
+    fn overscroll_behavior_per_axis_and_logical_x_y_inline_block() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 120px; height: 120px; overflow: auto; }
+            #wide { width: 400px; height: 400px; }
+            #inner { width: 100px; height: 100px; overflow: auto; overscroll-behavior-block: contain; overscroll-behavior-inline: auto; }
+            #content { width: 200px; height: 200px; }
+        </style>
+        <div id="outer"><div id="inner"><div id="content"></div></div><div id="wide"></div></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 200.0,
+                height: 200.0,
+            },
+        );
+        host.input(InputEvent::Scroll {
+            x: 50.0,
+            y: 50.0,
+            delta_x: 120.0,
+            delta_y: 120.0,
+        })
+        .expect("scroll inner to bottom-right");
+        let outer = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            doc.find_element_by_id("outer").expect("#outer")
+        };
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: 200.0,
+                height: 200.0,
+            })
+            .expect("layout");
+        // diagonal scroll (30, 30): y is blocked by block:contain, x chains to #outer
+        let res = laid
+            .settle_scroll_delta(50.0, 50.0, 30.0, 30.0)
+            .expect("horizontal chains");
+        assert_eq!(res.0, outer);
+        assert!(
+            (res.1.0 - 30.0).abs() < 1.0 && res.1.1.abs() < 0.01,
+            "expected (30,0), got {:?}",
+            res.1
+        );
+    }
+
+    #[test]
+    fn overscroll_behavior_non_overflowing_auto_container_traps_scroll() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 200px; height: 200px; overflow-y: auto; }
+            #inner { width: 180px; height: 100px; overflow: auto; overscroll-behavior: contain; }
+            #small { height: 40px; }
+            #tall { height: 400px; }
+        </style>
+        <div id="outer"><div id="inner"><div id="small"></div></div><div id="tall"></div></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 240.0,
+                height: 240.0,
+            },
+        );
+        host.input(InputEvent::Scroll {
+            x: 50.0,
+            y: 50.0,
+            delta_x: 0.0,
+            delta_y: 80.0,
+        })
+        .expect("scroll");
+        let doc = host.browser().document().expect("doc");
+        let outer = doc.borrow().find_element_by_id("outer").expect("#outer");
+        drop(doc);
+        let laid = host
+            .browser_mut()
+            .layout(Size {
+                width: 240.0,
+                height: 240.0,
+            })
+            .expect("layout");
+        assert_eq!(laid.scroll_offset(outer), Some((0.0, 0.0)));
+        assert!(laid.settle_scroll_delta(50.0, 50.0, 0.0, 80.0).is_none());
+    }
+
+    #[test]
+    fn scroll_snap_shorthand_and_longhand_supports_and_rejection() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const good = [
+                    ["scroll-snap-type", "none"],
+                    ["scroll-snap-type", "x mandatory"],
+                    ["scroll-snap-type", "both proximity"],
+                    ["scroll-snap-type", "block mandatory"],
+                    ["scroll-snap-align", "center start"],
+                    ["scroll-snap-stop", "always"],
+                    ["scroll-padding", "10px 20% auto 4px"],
+                    ["scroll-padding-inline-start", "12px"],
+                    ["scroll-margin", "-10px 8px"],
+                    ["scroll-margin-block-end", "4px"],
+                    ["overscroll-behavior", "contain none"],
+                    ["overscroll-behavior-inline", "contain"]
+                ];
+                const bad = [
+                    ["scroll-snap-type", "mandatory"],
+                    ["scroll-snap-type", "x y"],
+                    ["scroll-snap-align", "start end center"],
+                    ["scroll-snap-stop", "auto"],
+                    ["scroll-padding-top", "-5px"],
+                    ["scroll-margin-left", "10%"],
+                    ["scroll-margin-left", "auto"],
+                    ["overscroll-behavior", "auto contain none"]
+                ];
+                const fail = [];
+                for (const [p, v] of good) if (!CSS.supports(p, v)) fail.push("+" + p + ":" + v);
+                for (const [p, v] of bad) if (CSS.supports(p, v)) fail.push("-" + p + ":" + v);
+                document.getElementById("out").textContent = fail.length ? fail.join(",") : "PASS";
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scroll_snap_nested_containers_isolate_descendant_snap_areas() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #outer { width: 200px; height: 100px; overflow-y: auto; scrollbar-width: none; scroll-snap-type: y mandatory; }
+            #o1 { width: 200px; height: 100px; scroll-snap-align: start; }
+            #inner { width: 150px; height: 100px; overflow-y: auto; scrollbar-width: none; }
+            .sub { height: 60px; scroll-snap-align: start; }
+            #o2 { height: 100px; scroll-snap-align: start; }
+        </style>
+        <div id="outer">
+            <div id="o1"><div id="inner"><div class="sub"></div><div class="sub"></div></div></div>
+            <div id="o2"></div>
+        </div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let outer = doc.find_element_by_id("outer").expect("#outer");
+        let laid = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 120.0,
+            },
+        );
+        // scrolling #outer outside #inner (190 > 150) snaps to #o2 at y=100, never .sub at y=60
+        let res = laid
+            .settle_scroll_delta(190.0, 50.0, 0.0, 65.0)
+            .expect("outer snap");
+        assert_eq!(res.0, outer);
+        assert!(
+            (res.1.1 - 100.0).abs() < 1.0,
+            "expected #o2 snap 100, got {:?}",
+            res.1
+        );
+    }
+}
+
+mod css_light_dark_and_color_scheme {
+    use super::*;
+    use ceri_engine::{ColorScheme, UserPreferences};
+
+    #[test]
+    fn light_dark_follows_user_preference_with_light_dark_scheme() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            :root { color-scheme: light dark; }
+            #box { width: 60px; height: 60px; background-color: light-dark(#ff0000, #00aa00); }
+        </style><div id="box"></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 80.0,
+                height: 80.0,
+            },
+        );
+        let light = render_frame(&mut host);
+        assert_eq!(&pixel_at(&light, 20, 20)[..3], &[255, 0, 0]);
+        host.input(InputEvent::PreferencesChanged(UserPreferences {
+            color_scheme: ColorScheme::Dark,
+            ..UserPreferences::default()
+        }))
+        .expect("prefs dark");
+        let dark = render_frame(&mut host);
+        assert_eq!(&pixel_at(&dark, 20, 20)[..3], &[0, 170, 0]);
+        host.input(InputEvent::PreferencesChanged(UserPreferences {
+            color_scheme: ColorScheme::Light,
+            ..UserPreferences::default()
+        }))
+        .expect("prefs light");
+        let back = render_frame(&mut host);
+        assert_eq!(&pixel_at(&back, 20, 20)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn color_scheme_forces_light_or_dark_regardless_of_host_preference() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #d { width: 40px; height: 40px; color-scheme: dark; background-color: light-dark(#ff0000, #00aa00); }
+            #l { width: 40px; height: 40px; color-scheme: light; background-color: light-dark(#ff0000, #00aa00); }
+            #n { width: 40px; height: 40px; color-scheme: normal; background-color: light-dark(#ff0000, #00aa00); }
+        </style><div id="d"></div><div id="l"></div><div id="n"></div>"#;
+        let mut browser = open_browser(html);
+        browser.set_user_preferences(UserPreferences {
+            color_scheme: ColorScheme::Dark,
+            ..UserPreferences::default()
+        });
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 60.0,
+                height: 140.0,
+            },
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 90)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn color_scheme_inherits_and_overrides_in_subtrees() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #p { color-scheme: dark; }
+            #child { width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }
+            #reset { color-scheme: light; width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }
+        </style><div id="p"><div id="child"></div><div id="reset"></div></div>"#;
+        let canvas = paint_html_doc(html, 60.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn light_dark_works_regardless_of_declaration_order_and_with_var() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #a { --bg: light-dark(#ff0000, #0000ff); background: var(--bg); color-scheme: dark; width: 40px; height: 40px; }
+            #b { color: light-dark(#ff0000, #00aa00); color-scheme: dark; background: currentColor; width: 40px; height: 40px; }
+        </style><div id="a"></div><div id="b"></div>"#;
+        let canvas = paint_html_doc(html, 60.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn meta_color_scheme_sets_root_default_and_css_overrides() {
+        let meta_dark = r#"<head><meta name="color-scheme" content="dark"></head>
+            <style>* { margin: 0; } #box { width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }</style>
+            <div id="box"></div>"#;
+        let c1 = paint_html_doc(meta_dark, 60.0, 60.0);
+        assert_eq!(&pixel_at(&c1, 10, 10)[..3], &[0, 170, 0]);
+
+        let css_override = r#"<head><meta name="color-scheme" content="dark"></head>
+            <style>* { margin: 0; } :root { color-scheme: light; } #box { width: 40px; height: 40px; background: light-dark(#ff0000, #00aa00); }</style>
+            <div id="box"></div>"#;
+        let c2 = paint_html_doc(css_override, 60.0, 60.0);
+        assert_eq!(&pixel_at(&c2, 10, 10)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn color_scheme_only_keyword_parsing_and_mixed_schemes() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const ok = ["normal", "light", "dark", "light dark", "only light", "only dark", "light only", "dark light only", "custom-theme"];
+                const bad = ["only", "light only dark", "only only light", "normal light", "none", "10px"];
+                const fail = [];
+                for (const v of ok) if (!CSS.supports("color-scheme", v)) fail.push("+" + v);
+                for (const v of bad) if (CSS.supports("color-scheme", v)) fail.push("-" + v);
+                document.getElementById("out").textContent = fail.length ? fail.join(",") : "PASS";
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn light_dark_inside_gradients_color_mix_shadows_and_currentcolor() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { color-scheme: dark; }
+            #mix { width: 40px; height: 40px; background: color-mix(in srgb, light-dark(#ff0000, #00ff00) 50%, #0000ff); }
+            #grad { width: 40px; height: 40px; background-image: linear-gradient(to right, light-dark(#ff0000, #00aa00), light-dark(#ff0000, #00aa00)); }
+            #sh { width: 20px; height: 20px; background: #ffffff; box-shadow: 25px 0 0 0 light-dark(#ff0000, #0000ff); }
+        </style><div id="wrap"><div id="mix"></div><div id="grad"></div><div id="sh"></div></div>"#;
+        let canvas = paint_html_doc(html, 80.0, 120.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 128, 128]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 30, 90)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn color_scheme_switches_system_colors_canvas_and_canvastext() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #l { color-scheme: light; width: 40px; height: 40px; background: Canvas; }
+            #d { color-scheme: dark; width: 40px; height: 40px; background: Canvas; }
+            #c { color-scheme: dark; width: 40px; height: 40px; background: light-dark(black, CanvasText); }
+        </style><div id="l"></div><div id="d"></div><div id="c"></div>"#;
+        let canvas = paint_html_doc(html, 60.0, 140.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[18, 18, 18]);
+        assert_eq!(&pixel_at(&canvas, 10, 90)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn light_dark_at_supports_and_invalid_arg_fallback() {
+        assert_script_pass(
+            r#"<style>#t { color: rgb(0, 128, 0); color: light-dark(red, invalid_color); }</style>
+            <div id="t"></div><div id="out"></div>
+            <script>
+                const ok = CSS.supports("color", "light-dark(red, blue)")
+                    && CSS.supports("background-color", "light-dark(#fff, oklch(0.5 0.2 120))")
+                    && !CSS.supports("color", "light-dark(red)")
+                    && !CSS.supports("color", "light-dark(red, 10px)")
+                    && !CSS.supports("color", "light-dark(red, green, blue)");
+                const c = getComputedStyle(document.getElementById("t")).color;
+                document.getElementById("out").textContent = (ok && c === "rgb(0, 128, 0)") ? "PASS" : ("FAIL:" + ok + ":" + c);
+            </script>"#,
+        );
+    }
+}
+
+mod css_image_set {
+    use super::*;
+
+    fn svg_box(color: &str, w: u32, h: u32) -> Vec<u8> {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><rect width='{w}' height='{h}' fill='{color}'/></svg>"
+        )
+        .into_bytes()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn host_with_images(html: &str, scale: f32, viewport: Size) -> EngineHost {
+        let mut resources = bundle(html);
+        resources
+            .insert("/1x.svg", "image/svg+xml", svg_box("#ff0000", 40, 40))
+            .expect("1x svg");
+        resources
+            .insert("/2x.svg", "image/svg+xml", svg_box("#00aa00", 40, 40))
+            .expect("2x svg");
+        resources
+            .insert("/3x.svg", "image/svg+xml", svg_box("#0000ff", 40, 40))
+            .expect("3x svg");
+        resources
+            .insert("/big2x.svg", "image/svg+xml", svg_box("#00ff00", 20, 20))
+            .expect("big 2x svg");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/index.html")
+            .expect("navigate");
+        EngineHost::with_scale(browser, viewport, scale)
+    }
+
+    #[test]
+    fn image_set_selects_1x_at_dpr1_and_2x_at_dpr2_and_live_scale_change() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #box { width: 40px; height: 40px; background-image: image-set(url("/1x.svg") 1x, url("/2x.svg") 2x); }
+        </style><div id="box"></div>"#;
+        let mut host = host_with_images(
+            html,
+            1.0,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let c1 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c1, 20, 20)[..3], &[255, 0, 0]);
+        host.input(InputEvent::ScaleChanged(2.0)).expect("scale 2x");
+        let c2 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c2, 40, 40)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn image_set_selects_least_greater_at_fractional_dpr_and_highest_below() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #box { width: 40px; height: 40px; background-image: image-set(url("/1x.svg") 1x, url("/2x.svg") 2x); }
+        </style><div id="box"></div>"#;
+        let mut h15 = host_with_images(
+            html,
+            1.5,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let c15 = render_frame(&mut h15);
+        assert_eq!(&pixel_at(&c15, 30, 30)[..3], &[0, 170, 0]);
+
+        let mut h30 = host_with_images(
+            html,
+            3.0,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let c30 = render_frame(&mut h30);
+        assert_eq!(&pixel_at(&c30, 60, 60)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn image_set_units_dppx_dpi_dpcm_and_omitted_default_1x() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #a { width: 20px; height: 20px; background-image: image-set(url("/1x.svg"), url("/2x.svg") 192dpi); }
+            #b { width: 20px; height: 20px; background-image: image-set(url("/1x.svg") 1dppx, url("/3x.svg") 113.3858dpcm); }
+        </style><div id="a"></div><div id="b"></div>"#;
+        let mut host = host_with_images(
+            html,
+            2.0,
+            Size {
+                width: 40.0,
+                height: 60.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 20, 20)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c, 20, 60)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn image_set_string_url_syntax_and_webkit_alias_and_gradients() {
+        let mut resources = bundle(
+            r#"<link rel="stylesheet" href="/css/theme.css">
+            <style>* { margin: 0; padding: 0; } #g { width: 30px; height: 30px; background-image: -webkit-image-set(linear-gradient(#ff0000, #ff0000) 1x, linear-gradient(#0000ff, #0000ff) 2x); }</style>
+            <div id="s"></div><div id="g"></div>"#,
+        );
+        resources
+            .insert(
+                "/css/theme.css",
+                "text/css",
+                b"#s { width: 30px; height: 30px; background-image: image-set(\"red.svg\" 1x, 'green.svg' 2x); }".to_vec(),
+            )
+            .expect("css");
+        resources
+            .insert("/css/red.svg", "image/svg+xml", svg_box("#ff0000", 30, 30))
+            .expect("red");
+        resources
+            .insert(
+                "/css/green.svg",
+                "image/svg+xml",
+                svg_box("#00aa00", 30, 30),
+            )
+            .expect("green");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/index.html")
+            .expect("nav");
+        let mut host = EngineHost::with_scale(
+            browser,
+            Size {
+                width: 40.0,
+                height: 80.0,
+            },
+            2.0,
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 30, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c, 30, 90)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn image_set_type_filtering_skips_unsupported_formats() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #a { width: 30px; height: 30px; background-image: image-set(url("/1x.svg") 2x type("image/avif"), url("/2x.svg") type("image/svg+xml") 2x); }
+            #b { width: 30px; height: 30px; background-image: image-set("data:image/png;base64,iVBOR" 2x type("image/jxl"), url("/3x.svg") 1x type("image/svg+xml")); }
+        </style><div id="a"></div><div id="b"></div>"#;
+        let mut host = host_with_images(
+            html,
+            2.0,
+            Size {
+                width: 40.0,
+                height: 80.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 30, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c, 30, 90)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn image_set_scales_intrinsic_size_for_auto_background_size() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #box { width: 40px; height: 40px; background-repeat: no-repeat; background-size: auto; background-image: image-set(url("/1x.svg") 1x, url("/big2x.svg") 2x); }
+        </style><div id="box"></div>"#;
+        // big2x.svg has natural 20x20 pixels at 2x resolution -> 10x10 CSS px
+        let mut host = host_with_images(
+            html,
+            2.0,
+            Size {
+                width: 50.0,
+                height: 50.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 10, 10)[..3], &[0, 255, 0]);
+        assert_eq!(&pixel_at(&c, 30, 30)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn image_set_works_with_mask_image_and_shorthand_background() {
+        let data_half_1x = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='40'%3E%3Crect%20width='40'%20height='40'%20fill='white'/%3E%3C/svg%3E";
+        let data_half_2x = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='40'%3E%3Crect%20width='20'%20height='40'%20fill='white'/%3E%3C/svg%3E";
+        let html = format!(
+            r#"<style>
+                * {{ margin: 0; padding: 0; }}
+                body {{ background: #ffffff; }}
+                #bg {{ width: 40px; height: 20px; background: image-set(url("/1x.svg") 1x, url("/2x.svg") 2x) no-repeat #ff0000; }}
+                #mk {{ width: 40px; height: 20px; background: #0000ff; mask-image: image-set("{data_half_1x}" 1x, "{data_half_2x}" 2x); mask-repeat: no-repeat; mask-size: auto; }}
+            </style><div id="bg"></div><div id="mk"></div>"#
+        );
+        let mut host = host_with_images(
+            &html,
+            2.0,
+            Size {
+                width: 50.0,
+                height: 50.0,
+            },
+        );
+        let c = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c, 20, 20)[..3], &[0, 170, 0]);
+        // mask is 40x40 at 2x -> 20x20 CSS px, left half (0..10 CSS = 0..20 phys) opaque blue, right white
+        assert_eq!(&pixel_at(&c, 10, 50)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&c, 50, 50)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn image_set_at_supports_0x_valid_syntax_and_invalid_fallbacks() {
+        assert_script_pass(
+            r#"<style>#f { background-image: linear-gradient(red, red); background-image: image-set("bad" -2x); }</style>
+            <div id="f"></div><div id="out"></div>
+            <script>
+                const ok = CSS.supports("background-image", 'image-set("a.png" 1x, "b.png" 2x)')
+                    && CSS.supports("background-image", 'image-set("a.png" 0x, "b.png" 1x)')
+                    && CSS.supports("background-image", 'image-set(url("a.png") type("image/png") 96dpi)')
+                    && CSS.supports("mask-image", '-webkit-image-set("a.png" 1dppx)')
+                    && !CSS.supports("background-image", 'image-set()')
+                    && !CSS.supports("background-image", 'image-set("a.png" -1x)')
+                    && !CSS.supports("background-image", 'image-set(image-set("a.png" 1x) 1x)')
+                    && !CSS.supports("background-image", 'image-set("a.png" type(image/png))');
+                const bg = getComputedStyle(document.getElementById("f")).backgroundImage;
+                document.getElementById("out").textContent = (ok && bg.includes("linear-gradient")) ? "PASS" : ("FAIL:" + ok + ":" + bg);
+            </script>"#,
+        );
+    }
+}
+
+mod css_quotes_and_typed_attr {
+    use super::*;
+
+    fn collect_text_by_id(doc: &Document, laid: &LayoutDocument, id: &str) -> String {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&laid.root];
+        let mut found = None;
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                found = Some(b);
+                break;
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        let target = found.unwrap_or_else(|| panic!("missing box for #{id}"));
+        let mut out = String::new();
+        let mut sub = vec![target];
+        while let Some(b) = sub.pop() {
+            for run in &b.text {
+                out.push_str(&run.text);
+            }
+            for ch in b.children.iter().rev() {
+                sub.push(ch);
+            }
+        }
+        out
+    }
+
+    fn layout_box_rect(
+        doc: &Document,
+        laid: &LayoutDocument,
+        id: &str,
+    ) -> (ceri_engine::Rect, f32) {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&laid.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return (b.rect, b.opacity);
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("missing box for #{id}");
+    }
+
+    #[test]
+    fn quotes_html_q_element_nesting_and_lang_auto_quotes() {
+        let html = r#"<style>#hidden { display: none; }</style>
+            <div id="en"><q>outer <q>inner</q></q></div>
+            <div id="hidden"><q>ignored</q></div>
+            <div id="fr" lang="fr"><q>bonjour</q></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let en = collect_text_by_id(&doc, &laid, "en");
+        assert_eq!(en, "\u{201c}outer \u{2018}inner\u{2019}\u{201d}");
+        let fr = collect_text_by_id(&doc, &laid, "fr");
+        assert_eq!(fr, "\u{00ab}\u{00a0}bonjour\u{00a0}\u{00bb}");
+    }
+
+    #[test]
+    fn quotes_custom_pairs_and_clamping_last_pair() {
+        let html = r#"<style>#wrap { quotes: "[" "]" "<" ">"; }</style>
+            <div id="wrap"><q>a <q>b <q>c</q></q></q></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let text = collect_text_by_id(&doc, &laid, "wrap");
+        assert_eq!(text, "[a <b <c>>]");
+    }
+
+    #[test]
+    fn quotes_none_and_no_open_no_close_quote_depth_control() {
+        let html = r#"<style>
+            #w { quotes: "[" "]" "(" ")"; }
+            .skip::before { content: no-open-quote; }
+            .skip::after { content: no-close-quote; }
+            .q::before { content: open-quote; }
+            .q::after { content: close-quote; }
+            #none { quotes: none; }
+            #unmatched::after { content: close-quote; }
+        </style>
+        <div id="w"><span id="unmatched">z</span><span class="skip"><span class="q">mid</span></span><span id="none"><q>flat</q></span></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let text = collect_text_by_id(&doc, &laid, "w");
+        // unmatched close-quote inserts nothing; .skip advances depth 0->1 silently so .q gets () ; quotes:none emits ""
+        assert_eq!(text, "z(mid)flat");
+    }
+
+    #[test]
+    fn quotes_author_before_after_mixed_with_counters_and_attr() {
+        let html = r#"<style>
+            #list { counter-reset: item; quotes: "<<" ">>"; }
+            .row { counter-increment: item; }
+            .row::before { content: counter(item) ":" attr(data-k) " " open-quote; }
+            .row::after { content: close-quote; }
+        </style>
+        <div id="list"><div class="row" data-k="A">one</div><div class="row" data-k="B">two</div></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let text = collect_text_by_id(&doc, &laid, "list");
+        assert_eq!(text, "1:A <<one>>2:B <<two>>");
+    }
+
+    #[test]
+    fn attr_omitted_and_raw_string_fallback_vs_non_content_restriction() {
+        let html = r#"<style>
+            * { margin: 0; }
+            #c1::before { content: attr(data-msg, "fallback"); }
+            #c2::before { content: attr(data-missing); }
+            #box { width: 40px; height: 20px; width: attr(data-w); }
+            #box2 { width: 40px; height: 20px; width: attr(data-w raw-string, 90px); }
+        </style>
+        <div id="c1"></div><div id="c2">end</div><div id="box" data-w="120px"></div><div id="box2" data-w="120px"></div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(collect_text_by_id(&doc, &laid, "c1"), "fallback");
+        assert_eq!(collect_text_by_id(&doc, &laid, "c2"), "end");
+        // omitted / raw-string produces a string token, not a length, so #box stays 40px and #box2 keeps 40px (raw-string succeeds as string, fails width grammar)
+        assert_eq!(layout_box_rect(&doc, &laid, "box").0.width, 400.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "box2").0.width, 400.0);
+    }
+
+    #[test]
+    fn attr_unit_types_px_em_percent_and_calc() {
+        let html = r#"<style>
+            * { margin: 0; }
+            #wrap { width: 200px; font-size: 20px; }
+            #px { height: 10px; width: attr(data-w px); }
+            #em { height: 10px; width: attr(data-w em); }
+            #pct { height: 10px; width: attr(data-w %); }
+            #clc { height: 10px; width: calc(attr(data-w px) + 15px); }
+            #bad { height: 10px; width: attr(data-w px, 35px); }
+        </style>
+        <div id="wrap">
+            <div id="px" data-w="75"></div>
+            <div id="em" data-w="3"></div>
+            <div id="pct" data-w="25"></div>
+            <div id="clc" data-w="45"></div>
+            <div id="bad" data-w="75px"></div>
+        </div>"#;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(layout_box_rect(&doc, &laid, "px").0.width, 75.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "em").0.width, 60.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "pct").0.width, 50.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "clc").0.width, 60.0);
+        // "75px" is invalid for unit `px` (expects bare number), falling back to 35px
+        assert_eq!(layout_box_rect(&doc, &laid, "bad").0.width, 35.0);
+    }
+
+    #[test]
+    fn attr_number_integer_and_color_types_with_fallback() {
+        let html = r##"<style>
+            * { margin: 0; }
+            #op { width: 20px; height: 20px; opacity: attr(data-op number, 0.25); }
+            #flex { display: flex; }
+            #a { width: 30px; height: 20px; order: attr(data-ord integer, 5); background: attr(data-bg color, #ff0000); }
+            #b { width: 30px; height: 20px; order: 2; background: #00aa00; }
+        </style>
+        <div id="op" data-op="0.5"></div>
+        <div id="flex"><div id="a" data-ord="notint" data-bg="#0000ff"></div><div id="b"></div></div>"##;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert!((layout_box_rect(&doc, &laid, "op").1 - 0.5).abs() < 1e-4);
+        let (ra, _) = layout_box_rect(&doc, &laid, "a");
+        let (rb, _) = layout_box_rect(&doc, &laid, "b");
+        // data-ord="notint" falls back to integer 5, placing #a after #b (order 2)
+        assert!(ra.x > rb.x, "a.x={} should be after b.x={}", ra.x, rb.x);
+        let canvas = paint_html_doc(html, 80.0, 60.0);
+        assert_eq!(&pixel_at(&canvas, 15, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 45, 30)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn attr_type_function_syntax_length_color_angle_universal() {
+        let html = r##"<style>
+            * { margin: 0; }
+            #len { height: 20px; width: attr(data-w type(<length>), 10px); }
+            #col { width: 20px; height: 20px; background: attr(data-c type(<color>), #00aa00); }
+            #uni { height: 20px; width: attr(data-u type(*), 15px); }
+            #fb { width: 20px; height: 20px; background: attr(data-c type(<color>), #ff0000); }
+        </style>
+        <div id="len" data-w="88px"></div>
+        <div id="col" data-c="#0000ff"></div>
+        <div id="uni" data-u="55px"></div>
+        <div id="fb" data-c="badcolor"></div>"##;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(layout_box_rect(&doc, &laid, "len").0.width, 88.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "uni").0.width, 55.0);
+        let canvas = paint_html_doc(html, 100.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 10, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 70)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn attr_cache_isolation_across_same_class_siblings() {
+        let html = r##"<style>
+            * { margin: 0; }
+            .same { height: 20px; width: attr(data-w px); background: attr(data-c color, #ff0000); }
+        </style>
+        <div id="s1" class="same" data-w="25" data-c="#ff0000"></div>
+        <div id="s2" class="same" data-w="95" data-c="#00aa00"></div>"##;
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        assert_eq!(layout_box_rect(&doc, &laid, "s1").0.width, 25.0);
+        assert_eq!(layout_box_rect(&doc, &laid, "s2").0.width, 95.0);
+        let canvas = paint_html_doc(html, 120.0, 60.0);
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 30)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn attr_through_var_and_live_attribute_mutation_updates_layout() {
+        let html = r#"<style>
+            * { margin: 0; }
+            #b { --val: attr(data-w px, 20px); width: var(--val); height: 20px; background: #0000ff; }
+        </style><div id="b" data-w="30"></div>"#;
+        let mut host = open_host(
+            html,
+            Size {
+                width: 200.0,
+                height: 60.0,
+            },
+        );
+        let w1 = {
+            let laid = host
+                .browser_mut()
+                .layout(Size {
+                    width: 200.0,
+                    height: 60.0,
+                })
+                .expect("l1");
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            layout_box_rect(&doc, &laid, "b").0.width
+        };
+        assert_eq!(w1, 30.0);
+        set_attr(&mut host, "b", "data-w", "110");
+        let w2 = {
+            let laid = host
+                .browser_mut()
+                .layout(Size {
+                    width: 200.0,
+                    height: 60.0,
+                })
+                .expect("l2");
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            layout_box_rect(&doc, &laid, "b").0.width
+        };
+        assert_eq!(w2, 110.0);
+    }
+
+    #[test]
+    fn quotes_and_typed_attr_at_supports_and_inheritance() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const ok = CSS.supports("quotes", "auto")
+                    && CSS.supports("quotes", "none")
+                    && CSS.supports("quotes", '"[" "]" "<" ">"')
+                    && !CSS.supports("quotes", '"single"')
+                    && !CSS.supports("quotes", "bogus")
+                    && CSS.supports("content", "attr(data-s)")
+                    && CSS.supports("width", "attr(data-w px)")
+                    && CSS.supports("color", "attr(data-c type(<color>), red)")
+                    && CSS.supports("width", "attr(data-w type(*))")
+                    && !CSS.supports("width", "attr(data-c color)")
+                    && !CSS.supports("width", "attr(data-w bogus)")
+                    && !CSS.supports("width", 'attr(data-w type("<length>"))');
+                document.getElementById("out").textContent = ok ? "PASS" : "FAIL";
+            </script>"#,
+        );
+    }
+}

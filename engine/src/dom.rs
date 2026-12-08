@@ -774,6 +774,8 @@ pub struct Document {
     has_bidi_content: bool,
     // true once any element carries an inline scroll/view timeline declaration
     has_inline_scroll_timeline: bool,
+    // true once any <q> element is created in the document, avoiding quote walks otherwise
+    has_quote_element: bool,
     // custom properties registered via register_property (CSS.registerProperty)
     registered_properties: Vec<crate::css::PropertyRegistration>,
     // active view transition snapshot state machine, boxed to keep document compact
@@ -1004,6 +1006,7 @@ impl Document {
             has_inline_content_visibility: false,
             has_bidi_content: false,
             has_inline_scroll_timeline: false,
+            has_quote_element: false,
             registered_properties: Vec::new(),
             view_transition: None,
             next_view_transition_id: 1,
@@ -1152,6 +1155,11 @@ impl Document {
                 .is_some_and(style_mentions_scroll_timeline)
         {
             self.has_inline_scroll_timeline = true;
+        }
+        if !self.has_quote_element
+            && matches!(&kind, NodeKind::Element(element) if element.name == "q")
+        {
+            self.has_quote_element = true;
         }
         if !self.has_bidi_content {
             match &kind {
@@ -1676,6 +1684,11 @@ impl Document {
         self.has_inline_scroll_timeline
     }
 
+    #[inline]
+    pub(crate) fn has_quote_element(&self) -> bool {
+        self.has_quote_element
+    }
+
     pub fn register_property(
         &mut self,
         name: &str,
@@ -2084,6 +2097,25 @@ impl Document {
             })
             .filter_map(|(_, element)| element.attr("content").map(str::to_string))
             .collect()
+    }
+
+    // document color-scheme hint from the first <meta name="color-scheme"> in head
+    pub(crate) fn meta_color_scheme(&self) -> Option<&str> {
+        let root = self.document_element()?;
+        let head = self
+            .element_children(root)
+            .find(|&child| self.element(child).is_some_and(|el| el.name == "head"))
+            .unwrap_or(root);
+        self.element_children(head)
+            .filter_map(|child| self.element(child))
+            .filter(|el| {
+                el.name == "meta"
+                    && el
+                        .attr("name")
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case("color-scheme"))
+            })
+            .filter_map(|el| el.attr("content").map(str::trim))
+            .find(|value| !value.is_empty())
     }
 
     pub fn track_range(&mut self, range: &SharedRange) {

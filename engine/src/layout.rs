@@ -238,6 +238,8 @@ pub struct LayoutBox {
     pub(crate) selection_color: Option<Color>,
     pub(crate) scroll_content: Size,
     pub(crate) scroll_offset: (f32, f32),
+    pub(crate) overscroll_behavior: [crate::css::OverscrollBehavior; 2],
+    pub(crate) scroll_snap: Option<Box<ScrollSnapBox>>,
     // the shapes an outer svg element draws in its content box
     pub(crate) svg: Option<Rc<crate::svg::Scene>>,
     pub(crate) scrollbar: Scrollbar,
@@ -311,6 +313,8 @@ impl Clone for LayoutBox {
             selection_color: self.selection_color,
             scroll_content: self.scroll_content,
             scroll_offset: self.scroll_offset,
+            overscroll_behavior: self.overscroll_behavior,
+            scroll_snap: self.scroll_snap.clone(),
             svg: self.svg.clone(),
             scrollbar: self.scrollbar.clone(),
             stable_gutter: self.stable_gutter,
@@ -338,6 +342,30 @@ pub(crate) enum BoxFlowMeta {
     RowBaseline(f32),
     BottomMarginNeg(f32),
     SelfCollapsing(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SnapTargetPoint {
+    pub(crate) x: Option<f32>,
+    pub(crate) y: Option<f32>,
+    pub(crate) x_range: (f32, f32),
+    pub(crate) y_range: (f32, f32),
+    pub(crate) area: Rect,
+    pub(crate) stop: crate::css::ScrollSnapStop,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScrollSnapBox {
+    pub(crate) snap_type: crate::css::ScrollSnapType,
+    pub(crate) writing_mode: crate::css::WritingMode,
+    pub(crate) rtl: bool,
+    pub(crate) align: crate::css::ScrollSnapAlignPair,
+    pub(crate) stop: crate::css::ScrollSnapStop,
+    pub(crate) padding: crate::css::Edges,
+    pub(crate) font_size: f32,
+    pub(crate) margin: ResolvedEdges,
+    pub(crate) targets: Vec<SnapTargetPoint>,
+    pub(crate) snapport: Rect,
 }
 
 #[derive(Clone)]
@@ -1410,7 +1438,15 @@ impl<'a> Subject<'a> {
         if self.generated.is_some() {
             return [None, None];
         }
-        if stylesheet.has_css_counters() {
+        if has_content_snapshot() {
+            if let Some(pair) = lookup_css_content(self.node) {
+                return pair;
+            }
+            if !self.document.has_shadow_roots() {
+                return [None, None];
+            }
+        }
+        if stylesheet.has_css_counters() || self.document.has_quote_element() {
             return [PseudoElement::Before, PseudoElement::After].map(|pseudo| {
                 let ctx = StyleContext {
                     document: self.document,
@@ -1877,6 +1913,7 @@ pub fn layout_with_state(
         stylesheet.populate_custom_properties(document, &mut computed_state);
     }
     let style_state = &computed_state;
+    let _color_scheme_pass = crate::css::enter_color_scheme_pass(style_state);
     let _styles = crate::css::memoize_styles();
     stylesheet.sync_starting_styles(document, style_state);
     let root_font = root_font_size(document, stylesheet, viewport, style_state);
@@ -1884,8 +1921,7 @@ pub fn layout_with_state(
         viewport,
         root_font_size: root_font,
     });
-    let _counters = stylesheet
-        .has_css_counters()
+    let _counters = (stylesheet.has_css_counters() || document.has_quote_element())
         .then(|| CounterSnapshotGuard::install(document, stylesheet, style_state, root_font));
     let _answers = keep_answers(document, stylesheet, style_state);
     let mut root = LayoutBox {
@@ -1945,6 +1981,8 @@ pub fn layout_with_state(
             height: viewport.height,
         },
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
+        scroll_snap: None,
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: false,
@@ -1982,6 +2020,8 @@ pub fn layout_with_state(
         };
         root.scrollbar =
             scrollbar_for(stylesheet, (document, html), &style, font_size, style_state);
+        root.overscroll_behavior = style.overscroll_behavior;
+        root.scroll_snap = scroll_snap_container_for(&style, font_size);
     }
     let requested_root_scroll = style_state
         .scroll_offsets
@@ -5772,6 +5812,65 @@ impl LayoutDocument {
         find_scroll_box(&self.root, node, (0.0, 0.0))
     }
 
+    pub fn scroll_offset(&self, node: NodeId) -> Option<(f32, f32)> {
+        find_scroll_offset(&self.root, node)
+    }
+
+    // simulates directional wheel scrolling with overscroll-behavior chaining and scroll-snap settlement
+    pub fn settle_scroll_delta(
+        &self,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Option<(NodeId, (f32, f32))> {
+        let mut chain = Vec::new();
+        collect_scroll_chain(
+            &self.root,
+            x,
+            y,
+            Some(self.root.rect),
+            (0.0, 0.0),
+            &mut chain,
+        );
+        let mut rem_x = if delta_x.is_finite() { delta_x } else { 0.0 };
+        let mut rem_y = if delta_y.is_finite() { delta_y } else { 0.0 };
+        for layout in chain.into_iter().rev() {
+            let (max_x, max_y) = user_scroll_range(layout);
+            let cur = layout.scroll_offset;
+            let can_x = (rem_x > 0.0 && cur.0 < max_x - 0.01) || (rem_x < 0.0 && cur.0 > 0.01);
+            let can_y = (rem_y > 0.0 && cur.1 < max_y - 0.01) || (rem_y < 0.0 && cur.1 > 0.01);
+            if can_x || can_y {
+                let raw = (
+                    if can_x {
+                        (cur.0 + rem_x).clamp(0.0, max_x)
+                    } else {
+                        cur.0
+                    },
+                    if can_y {
+                        (cur.1 + rem_y).clamp(0.0, max_y)
+                    } else {
+                        cur.1
+                    },
+                );
+                let settled = settle_container_scroll_snap(layout, raw, max_x, max_y, Some(cur));
+                return Some((layout.node, settled));
+            }
+            if rem_x != 0.0 && layout.overscroll_behavior[0] != crate::css::OverscrollBehavior::Auto
+            {
+                rem_x = 0.0;
+            }
+            if rem_y != 0.0 && layout.overscroll_behavior[1] != crate::css::OverscrollBehavior::Auto
+            {
+                rem_y = 0.0;
+            }
+            if rem_x == 0.0 && rem_y == 0.0 {
+                return None;
+            }
+        }
+        None
+    }
+
     // maps a pointer over a scrollbar thumb to the drag state that moves it
     pub(crate) fn thumb_drag_at(&self, x: f32, y: f32) -> Option<ThumbDrag> {
         thumb_drag_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
@@ -7397,8 +7496,476 @@ fn scroll_target_box(
                 offset: layout.scroll_offset,
             });
         }
+        // a non-overflowing scroll container with overscroll-behavior != auto on both axes stops scroll chaining
+        if layout.overflow == Overflow::Auto
+            && layout.overscroll_behavior[0] != crate::css::OverscrollBehavior::Auto
+            && layout.overscroll_behavior[1] != crate::css::OverscrollBehavior::Auto
+        {
+            return Some(ScrollTarget {
+                node: layout.node,
+                max_x: 0.0,
+                max_y: 0.0,
+                offset: (0.0, 0.0),
+            });
+        }
     }
     None
+}
+
+fn find_scroll_offset(layout: &LayoutBox, node: NodeId) -> Option<(f32, f32)> {
+    if layout.node == node {
+        return Some(layout.scroll_offset);
+    }
+    layout
+        .children
+        .iter()
+        .find_map(|child| find_scroll_offset(child, node))
+}
+
+fn collect_scroll_chain<'a>(
+    layout: &'a LayoutBox,
+    x: f32,
+    y: f32,
+    clip: Option<Rect>,
+    ancestor_offset: (f32, f32),
+    out: &mut Vec<&'a LayoutBox>,
+) -> bool {
+    if !layout.visible {
+        return false;
+    }
+    if let Some(clip) = clip
+        && !contains_point(clip, x, y)
+    {
+        return false;
+    }
+    let Some((x, y)) = local_point(layout, ancestor_offset, x, y) else {
+        return false;
+    };
+    let clip = if layout.transform.is_some() {
+        None
+    } else {
+        clip
+    };
+    let visual_offset = visual_offset_for(layout, ancestor_offset);
+    let rect = visual_rect_for(layout, ancestor_offset);
+    if !inside_clip_path(layout, rect, x, y) {
+        return false;
+    }
+    let inside_layout = contains_point(rect, x, y) && inside_corners(rect, layout.radii, x, y);
+    let is_scroll_container = layout.is_document() || layout.overflow == Overflow::Auto;
+    if is_scroll_container && inside_layout {
+        out.push(layout);
+    }
+    if inside_overflow_corners(layout, rect, x, y) {
+        let child_clip = if layout.overflow.clips() || layout.is_document() {
+            intersect_rect(
+                clip,
+                translate_rect(overflow_clip_rect(layout), visual_offset),
+            )
+        } else {
+            clip
+        };
+        for index in paint_order(&layout.children).into_iter().rev() {
+            if collect_scroll_chain(
+                &layout.children[index],
+                x,
+                y,
+                child_clip,
+                visual_offset,
+                out,
+            ) {
+                return true;
+            }
+        }
+    }
+    inside_layout
+}
+
+fn scroll_snap_for(style: &Style, font_size: f32) -> Option<Box<ScrollSnapBox>> {
+    let data = style.scroll_snap?.data();
+    Some(Box::new(ScrollSnapBox {
+        snap_type: data.snap_type,
+        writing_mode: style.writing_mode,
+        rtl: style.rtl,
+        align: data.align,
+        stop: data.stop,
+        padding: data.padding,
+        font_size,
+        margin: ResolvedEdges {
+            top: data.margin.top.resolve(0.0, font_size).unwrap_or(0.0),
+            right: data.margin.right.resolve(0.0, font_size).unwrap_or(0.0),
+            bottom: data.margin.bottom.resolve(0.0, font_size).unwrap_or(0.0),
+            left: data.margin.left.resolve(0.0, font_size).unwrap_or(0.0),
+        },
+        targets: Vec::new(),
+        snapport: Rect::default(),
+    }))
+}
+
+fn scroll_snap_container_for(style: &Style, font_size: f32) -> Option<Box<ScrollSnapBox>> {
+    let mut snap = scroll_snap_for(style, font_size)?;
+    snap.align = crate::css::ScrollSnapAlignPair::default();
+    snap.margin = ResolvedEdges::default();
+    Some(snap)
+}
+
+fn scroll_container_snapport(layout: &LayoutBox, snap: &ScrollSnapBox) -> Rect {
+    let scrollport = scrollbar_metrics(layout).scrollport;
+    let border = layout.border.widths;
+    let port_x = scrollport.x + border.left;
+    let port_y = scrollport.y + border.top;
+    let port_w = (scrollport.width - border.left - border.right).max(0.0);
+    let port_h = (scrollport.height - border.top - border.bottom).max(0.0);
+    let resolve = |len: crate::css::Length, basis: f32| {
+        len.resolve(basis, snap.font_size).unwrap_or(0.0).max(0.0)
+    };
+    let pad_left = resolve(snap.padding.left, port_w);
+    let pad_right = resolve(snap.padding.right, port_w);
+    let pad_top = resolve(snap.padding.top, port_h);
+    let pad_bottom = resolve(snap.padding.bottom, port_h);
+    Rect {
+        x: port_x + pad_left,
+        y: port_y + pad_top,
+        width: (port_w - pad_left - pad_right).max(0.0),
+        height: (port_h - pad_top - pad_bottom).max(0.0),
+    }
+}
+
+fn resolve_snap_axis(
+    align: crate::css::ScrollSnapAlign,
+    start_is_low: bool,
+    area_start: f32,
+    area_len: f32,
+    port_start: f32,
+    port_len: f32,
+    max_scroll: f32,
+) -> Option<(f32, (f32, f32))> {
+    use crate::css::ScrollSnapAlign;
+    let effective = match (align, start_is_low) {
+        (ScrollSnapAlign::None, _) => return None,
+        (ScrollSnapAlign::Start, false) => ScrollSnapAlign::End,
+        (ScrollSnapAlign::End, false) => ScrollSnapAlign::Start,
+        (other, _) => other,
+    };
+    let raw = match effective {
+        ScrollSnapAlign::None => return None,
+        ScrollSnapAlign::Start => area_start - port_start,
+        ScrollSnapAlign::End => area_start + area_len - (port_start + port_len),
+        ScrollSnapAlign::Center => area_start + area_len * 0.5 - (port_start + port_len * 0.5),
+    };
+    let point = raw.clamp(0.0, max_scroll);
+    let range = if area_len > port_len + 0.5 {
+        let low = (area_start - port_start).clamp(0.0, max_scroll);
+        let high = (area_start + area_len - (port_start + port_len)).clamp(0.0, max_scroll);
+        (low.min(high), low.max(high))
+    } else {
+        (point, point)
+    };
+    Some((point, range))
+}
+
+struct SnapCollectContext {
+    writing_mode: crate::css::WritingMode,
+    rtl: bool,
+    snap_x: bool,
+    snap_y: bool,
+    snapport: Rect,
+    max_x: f32,
+    max_y: f32,
+}
+
+fn collect_snap_targets(
+    children: &[Rc<LayoutBox>],
+    shift: (f32, f32),
+    visual: (f32, f32),
+    ctx: &SnapCollectContext,
+    out: &mut Vec<SnapTargetPoint>,
+) {
+    for child in children {
+        if child.position == Position::Fixed {
+            continue;
+        }
+        let rx = child.rect.x + shift.0 + visual.0 + child.visual_offset.0;
+        let ry = child.rect.y + shift.1 + visual.1 + child.visual_offset.1;
+        if let Some(item) = child.scroll_snap.as_deref() {
+            let (x_align, x_start_low, y_align, y_start_low) = if ctx.writing_mode.is_horizontal() {
+                (item.align.inline, !ctx.rtl, item.align.block, true)
+            } else {
+                (
+                    item.align.block,
+                    ctx.writing_mode == crate::css::WritingMode::VerticalLr,
+                    item.align.inline,
+                    !ctx.rtl,
+                )
+            };
+            let area = Rect {
+                x: rx - item.margin.left,
+                y: ry - item.margin.top,
+                width: (child.rect.width + item.margin.left + item.margin.right).max(0.0),
+                height: (child.rect.height + item.margin.top + item.margin.bottom).max(0.0),
+            };
+            let px = ctx
+                .snap_x
+                .then(|| {
+                    resolve_snap_axis(
+                        x_align,
+                        x_start_low,
+                        area.x,
+                        area.width,
+                        ctx.snapport.x,
+                        ctx.snapport.width,
+                        ctx.max_x,
+                    )
+                })
+                .flatten();
+            let py = ctx
+                .snap_y
+                .then(|| {
+                    resolve_snap_axis(
+                        y_align,
+                        y_start_low,
+                        area.y,
+                        area.height,
+                        ctx.snapport.y,
+                        ctx.snapport.height,
+                        ctx.max_y,
+                    )
+                })
+                .flatten();
+            if px.is_some() || py.is_some() {
+                out.push(SnapTargetPoint {
+                    x: px.map(|v| v.0),
+                    y: py.map(|v| v.0),
+                    x_range: px.map_or((0.0, 0.0), |v| v.1),
+                    y_range: py.map_or((0.0, 0.0), |v| v.1),
+                    area,
+                    stop: item.stop,
+                });
+            }
+        }
+        if !matches!(child.overflow, Overflow::Auto | Overflow::Hidden) {
+            let next_shift = (shift.0 + child.child_shift.0, shift.1 + child.child_shift.1);
+            let next_visual = (
+                visual.0 + child.visual_offset.0,
+                visual.1 + child.visual_offset.1,
+            );
+            collect_snap_targets(&child.children, next_shift, next_visual, ctx, out);
+        }
+    }
+}
+
+fn pick_1d_snap(
+    targets: &[SnapTargetPoint],
+    is_x: bool,
+    req_axis: f32,
+    cross_req: f32,
+    snapport: Rect,
+    from_axis: Option<f32>,
+    proximity: f32,
+) -> f32 {
+    let view_cross_min = if is_x { snapport.y } else { snapport.x } + cross_req;
+    let view_cross_max = view_cross_min
+        + if is_x {
+            snapport.height
+        } else {
+            snapport.width
+        };
+    let coord = |t: &SnapTargetPoint| if is_x { t.x } else { t.y };
+    let range = |t: &SnapTargetPoint| if is_x { t.x_range } else { t.y_range };
+    let overlaps_cross = |t: &SnapTargetPoint| {
+        if is_x {
+            t.area.y + t.area.height > view_cross_min && t.area.y < view_cross_max
+        } else {
+            t.area.x + t.area.width > view_cross_min && t.area.x < view_cross_max
+        }
+    };
+    let use_overlap = targets
+        .iter()
+        .any(|t| coord(t).is_some() && overlaps_cross(t));
+    if let Some(from) = from_axis {
+        let delta = req_axis - from;
+        if delta > 0.5 {
+            let blocked = targets
+                .iter()
+                .filter(|t| !use_overlap || overlaps_cross(t))
+                .filter(|t| t.stop == crate::css::ScrollSnapStop::Always)
+                .filter_map(coord)
+                .filter(|&s| from + 0.5 < s && s <= req_axis + 0.5)
+                .min_by(f32::total_cmp);
+            if let Some(s) = blocked {
+                return s;
+            }
+        } else if delta < -0.5 {
+            let blocked = targets
+                .iter()
+                .filter(|t| !use_overlap || overlaps_cross(t))
+                .filter(|t| t.stop == crate::css::ScrollSnapStop::Always)
+                .filter_map(coord)
+                .filter(|&s| req_axis - 0.5 <= s && s < from - 0.5)
+                .max_by(f32::total_cmp);
+            if let Some(s) = blocked {
+                return s;
+            }
+        }
+    }
+    let best = targets
+        .iter()
+        .filter(|t| (!use_overlap || overlaps_cross(t)) && coord(t).is_some())
+        .map(|t| {
+            let r = range(t);
+            req_axis.clamp(r.0, r.1)
+        })
+        .min_by(|a, b| {
+            (a - req_axis)
+                .abs()
+                .total_cmp(&(b - req_axis).abs())
+                .then_with(|| a.total_cmp(b))
+        });
+    match best {
+        Some(val) if (val - req_axis).abs() <= proximity => val,
+        _ => req_axis,
+    }
+}
+
+fn settle_container_scroll_snap(
+    layout: &LayoutBox,
+    requested: (f32, f32),
+    max_x: f32,
+    max_y: f32,
+    from: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let req = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+    let Some(snap) = layout.scroll_snap.as_deref() else {
+        return req;
+    };
+    let [snap_x, snap_y] = snap.snap_type.axis.axes(snap.writing_mode);
+    if (!snap_x && !snap_y) || snap.targets.is_empty() {
+        return req;
+    }
+    let is_prox = snap.snap_type.strictness == crate::css::ScrollSnapStrictness::Proximity;
+    let prox_x = if snap_x && is_prox {
+        snap.snapport.width / 3.0
+    } else {
+        f32::INFINITY
+    };
+    let prox_y = if snap_y && is_prox {
+        snap.snapport.height / 3.0
+    } else {
+        f32::INFINITY
+    };
+    if snap_x && !snap_y {
+        return (
+            pick_1d_snap(
+                &snap.targets,
+                true,
+                req.0,
+                req.1,
+                snap.snapport,
+                from.map(|f| f.0),
+                prox_x,
+            ),
+            req.1,
+        );
+    }
+    if snap_y && !snap_x {
+        return (
+            req.0,
+            pick_1d_snap(
+                &snap.targets,
+                false,
+                req.1,
+                req.0,
+                snap.snapport,
+                from.map(|f| f.1),
+                prox_y,
+            ),
+        );
+    }
+    let has_2d = snap.targets.iter().any(|t| t.x.is_some() && t.y.is_some());
+    if !has_2d {
+        return (
+            pick_1d_snap(
+                &snap.targets,
+                true,
+                req.0,
+                req.1,
+                snap.snapport,
+                from.map(|f| f.0),
+                prox_x,
+            ),
+            pick_1d_snap(
+                &snap.targets,
+                false,
+                req.1,
+                req.0,
+                snap.snapport,
+                from.map(|f| f.1),
+                prox_y,
+            ),
+        );
+    }
+    if let Some(from) = from {
+        let passed_always = snap
+            .targets
+            .iter()
+            .filter(|t| {
+                t.stop == crate::css::ScrollSnapStop::Always && t.x.is_some() && t.y.is_some()
+            })
+            .filter_map(|t| {
+                let (px, py) = (t.x?, t.y?);
+                let dx = req.0 - from.0;
+                let dy = req.1 - from.1;
+                let pass_x = if dx > 0.5 {
+                    from.0 + 0.5 < px && px <= req.0 + 0.5
+                } else if dx < -0.5 {
+                    req.0 - 0.5 <= px && px < from.0 - 0.5
+                } else {
+                    true
+                };
+                let pass_y = if dy > 0.5 {
+                    from.1 + 0.5 < py && py <= req.1 + 0.5
+                } else if dy < -0.5 {
+                    req.1 - 0.5 <= py && py < from.1 - 0.5
+                } else {
+                    true
+                };
+                (pass_x && pass_y && (px - from.0).hypot(py - from.1) > 0.5).then_some((px, py))
+            })
+            .min_by(|a, b| {
+                (a.0 - from.0)
+                    .hypot(a.1 - from.1)
+                    .total_cmp(&(b.0 - from.0).hypot(b.1 - from.1))
+            });
+        if let Some(pt) = passed_always {
+            return pt;
+        }
+    }
+    let best = snap
+        .targets
+        .iter()
+        .filter(|t| t.x.is_some() || t.y.is_some())
+        .map(|t| {
+            let cx = if t.x.is_some() {
+                req.0.clamp(t.x_range.0, t.x_range.1)
+            } else {
+                req.0
+            };
+            let cy = if t.y.is_some() {
+                req.1.clamp(t.y_range.0, t.y_range.1)
+            } else {
+                req.1
+            };
+            (cx, cy)
+        })
+        .min_by(|a, b| {
+            (a.0 - req.0)
+                .hypot(a.1 - req.1)
+                .total_cmp(&(b.0 - req.0).hypot(b.1 - req.1))
+        });
+    match best {
+        Some((bx, by)) if (bx - req.0).abs() <= prox_x && (by - req.1).abs() <= prox_y => (bx, by),
+        _ => req,
+    }
 }
 
 fn find_scroll_box(
@@ -8218,14 +8785,17 @@ fn layout_element_fresh_with_style(
             effective_overflow(style).0,
             Overflow::Auto | Overflow::Hidden
         )
-        && input.node.own().is_some_and(|id| {
-            input
-                .context
-                .style_state
-                .scroll_offsets
-                .get(&id)
-                .is_some_and(|&(x, y)| x != 0.0 || y != 0.0)
-        });
+        && (style
+            .scroll_snap
+            .is_some_and(|s| s.data().snap_type.axis != crate::css::ScrollSnapAxis::None)
+            || input.node.own().is_some_and(|id| {
+                input
+                    .context
+                    .style_state
+                    .scroll_offsets
+                    .get(&id)
+                    .is_some_and(|&(x, y)| x != 0.0 || y != 0.0)
+            }));
     if style.overflow_axes()[1] != Overflow::Auto {
         if !may_clamp_scroll {
             return layout_element_with_gutter(input, style, 0.0, None);
@@ -9699,6 +10269,8 @@ fn layout_skipped_element_box(
         inline: false,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: BoxFlowMeta::None,
@@ -10050,6 +10622,8 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         inline: false,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: if self_collapsing {
@@ -10272,6 +10846,8 @@ fn anonymous_box(
         selection_color: None,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
+        scroll_snap: None,
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: false,
@@ -11757,6 +12333,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         selection_color: None,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: BoxFlowMeta::None,
@@ -12838,6 +13416,8 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         selection_color: None,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: grid_flow_meta,
@@ -13998,6 +14578,8 @@ fn layout_vertical_block_element(
         inline: false,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: BoxFlowMeta::None,
@@ -15072,6 +15654,8 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
             height: final_rect.height,
         },
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: baseline_offset.map_or(BoxFlowMeta::None, BoxFlowMeta::RowBaseline),
@@ -15110,19 +15694,27 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
 }
 
 type CounterSnapshotMap = HashMap<NodeId, std::collections::BTreeMap<String, Vec<i32>>>;
+type ContentSnapshotMap = HashMap<NodeId, [Option<String>; 2]>;
 
 thread_local! {
     static COUNTER_SNAPSHOT: std::cell::RefCell<Option<CounterSnapshotMap>> =
         const { std::cell::RefCell::new(None) };
+    static CONTENT_SNAPSHOT: std::cell::RefCell<Option<ContentSnapshotMap>> =
+        const { std::cell::RefCell::new(None) };
+    static HAS_CONTENT_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct CounterSnapshotGuard {
     previous: Option<CounterSnapshotMap>,
+    previous_content: Option<ContentSnapshotMap>,
+    previous_has_content: bool,
 }
 
 impl Drop for CounterSnapshotGuard {
     fn drop(&mut self) {
         COUNTER_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.previous.take());
+        CONTENT_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.previous_content.take());
+        HAS_CONTENT_SNAPSHOT.with(|flag| flag.set(self.previous_has_content));
     }
 }
 
@@ -15136,7 +15728,9 @@ impl CounterSnapshotGuard {
         root_font: f32,
     ) -> Self {
         let mut map = HashMap::default();
+        let mut content_map = HashMap::default();
         let mut scopes: Vec<(usize, String, i32)> = Vec::new();
+        let mut quote_depth: usize = 0;
         let root_parent = ParentStyle {
             font_size: root_font,
             color: Color::BLACK,
@@ -15152,12 +15746,103 @@ impl CounterSnapshotGuard {
                 child,
                 0,
                 &root_parent,
+                None,
                 &mut scopes,
+                &mut quote_depth,
                 &mut map,
+                &mut content_map,
             );
         }
         let previous = COUNTER_SNAPSHOT.with(|slot| slot.borrow_mut().replace(map));
-        Self { previous }
+        let previous_content = CONTENT_SNAPSHOT.with(|slot| slot.borrow_mut().replace(content_map));
+        let previous_has_content = HAS_CONTENT_SNAPSHOT.with(|flag| flag.replace(true));
+        Self {
+            previous,
+            previous_content,
+            previous_has_content,
+        }
+    }
+}
+
+fn eval_quote_step(
+    kind: crate::css::QuoteKind,
+    quotes: crate::css::Quotes,
+    lang: Option<&str>,
+    quote_depth: &mut usize,
+) -> Option<String> {
+    match kind {
+        crate::css::QuoteKind::Open => {
+            let (open, _) = quotes.resolve_pair(*quote_depth, lang);
+            *quote_depth += 1;
+            Some(open)
+        }
+        crate::css::QuoteKind::Close => {
+            if *quote_depth > 0 {
+                *quote_depth -= 1;
+                let (_, close) = quotes.resolve_pair(*quote_depth, lang);
+                Some(close)
+            } else {
+                Some(String::new())
+            }
+        }
+        crate::css::QuoteKind::NoOpen => {
+            *quote_depth += 1;
+            None
+        }
+        crate::css::QuoteKind::NoClose => {
+            *quote_depth = quote_depth.saturating_sub(1);
+            None
+        }
+    }
+}
+
+struct PseudoSnapshotTarget<'a> {
+    document: &'a Document,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    node: NodeId,
+    pseudo_parent: &'a ParentStyle,
+    element_quotes: crate::css::Quotes,
+    lang: Option<&'a str>,
+}
+
+fn eval_generated_pseudo_snapshot(
+    target: &PseudoSnapshotTarget<'_>,
+    counters: &CounterSnapshotMap,
+    pseudo: PseudoElement,
+    quote_depth: &mut usize,
+) -> Option<String> {
+    let ctx = StyleContext {
+        document: target.document,
+        node: target.node,
+        pseudo: Some(pseudo),
+        parent_font_size: target.pseudo_parent.font_size,
+        parent_color: target.pseudo_parent.color,
+        parent_weight: target.pseudo_parent.weight,
+        parent_text: target.pseudo_parent.text.clone(),
+        state: target.style_state,
+    };
+    let mut quote_fn = |kind: crate::css::QuoteKind, pseudo_quotes: Option<crate::css::Quotes>| {
+        eval_quote_step(
+            kind,
+            pseudo_quotes.unwrap_or(target.element_quotes),
+            target.lang,
+            quote_depth,
+        )
+    };
+    match target.stylesheet.evaluate_content_with_quotes(
+        ctx,
+        &|name| {
+            counters
+                .get(&target.node)
+                .and_then(|c| c.get(name))
+                .cloned()
+                .unwrap_or_default()
+        },
+        &mut quote_fn,
+    ) {
+        ContentResult::Text(text) => Some(text),
+        ContentResult::Normal | ContentResult::None => None,
     }
 }
 
@@ -15169,14 +15854,21 @@ fn walk_css_counters(
     node: NodeId,
     parent_depth: usize,
     parent: &ParentStyle,
+    inherited_lang: Option<&str>,
     scopes: &mut Vec<(usize, String, i32)>,
+    quote_depth: &mut usize,
     out: &mut CounterSnapshotMap,
+    content_out: &mut ContentSnapshotMap,
 ) {
     let style =
         stylesheet.style_for_rc(Subject::new(document, node).style_context(parent, style_state));
     if style.display == Display::None {
         return;
     }
+    let own_lang = document
+        .element(node)
+        .and_then(|el| el.attr("lang").or_else(|| el.attr("xml:lang")));
+    let effective_lang = own_lang.or(inherited_lang);
     if let Some(ops_handle) = style.counter_ops {
         let ops = ops_handle.data();
         for op in &ops.reset {
@@ -15225,6 +15917,21 @@ fn walk_css_counters(
         text: parent.text.child(&style),
         opacity: 1.0,
     };
+    let may_gen = stylesheet.may_have_generated_content(document, node, style_state);
+    let snap_target = PseudoSnapshotTarget {
+        document,
+        stylesheet,
+        style_state,
+        node,
+        pseudo_parent: &child_parent,
+        element_quotes: style.quotes,
+        lang: effective_lang,
+    };
+    let before = may_gen
+        .then(|| {
+            eval_generated_pseudo_snapshot(&snap_target, out, PseudoElement::Before, quote_depth)
+        })
+        .flatten();
     let before_children = scopes.len();
     for child in document.element_children(node) {
         walk_css_counters(
@@ -15234,11 +15941,35 @@ fn walk_css_counters(
             child,
             parent_depth + 1,
             &child_parent,
+            effective_lang,
             scopes,
+            quote_depth,
             out,
+            content_out,
         );
     }
     scopes.truncate(before_children);
+    let after = may_gen
+        .then(|| {
+            eval_generated_pseudo_snapshot(&snap_target, out, PseudoElement::After, quote_depth)
+        })
+        .flatten();
+    if before.is_some() || after.is_some() {
+        content_out.insert(node, [before, after]);
+    }
+}
+
+#[inline]
+fn has_content_snapshot() -> bool {
+    HAS_CONTENT_SNAPSHOT.with(std::cell::Cell::get)
+}
+
+fn lookup_css_content(node: NodeId) -> Option<[Option<String>; 2]> {
+    CONTENT_SNAPSHOT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|map| map.get(&node).cloned())
+    })
 }
 
 fn lookup_css_counter(node: NodeId, name: &str, list_ordinal: i32) -> Vec<i32> {
@@ -16801,6 +17532,8 @@ fn layout_multicol_element(
         inline: false,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: BoxFlowMeta::None,
@@ -17698,6 +18431,8 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         selection_color: None,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: BoxFlowMeta::None,
@@ -19523,6 +20258,8 @@ fn finalize_subgrid(
         selection_color: None,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: sub.style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(&sub.style, sub.font_size),
         svg: None,
         stable_gutter: sub.style.scrollbar_gutter,
         flow_meta: sub_flow_meta,
@@ -22195,6 +22932,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         selection_color: None,
         scroll_content: Size::default(),
         scroll_offset: (0.0, 0.0),
+        overscroll_behavior: style.overscroll_behavior,
+        scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: BoxFlowMeta::None,
@@ -24613,12 +25352,46 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
     layout.scroll_content.height = layout.scroll_content.height.max(scrollport.height);
     let max_x = (layout.scroll_content.width - scrollport.width).max(0.0);
     let max_y = (layout.scroll_content.height - scrollport.height).max(0.0);
+    let has_snap = layout
+        .scroll_snap
+        .as_deref()
+        .is_some_and(|s| s.snap_type.axis != crate::css::ScrollSnapAxis::None);
+    if has_snap {
+        let (snapport, targets) = {
+            let snap = layout.scroll_snap.as_deref().unwrap();
+            let snapport = scroll_container_snapport(layout, snap);
+            let [snap_x, snap_y] = snap.snap_type.axis.axes(snap.writing_mode);
+            let mut targets = Vec::new();
+            let ctx = SnapCollectContext {
+                writing_mode: snap.writing_mode,
+                rtl: snap.rtl,
+                snap_x,
+                snap_y,
+                snapport,
+                max_x,
+                max_y,
+            };
+            collect_snap_targets(
+                &layout.children,
+                layout.child_shift,
+                (0.0, 0.0),
+                &ctx,
+                &mut targets,
+            );
+            (snapport, targets)
+        };
+        if let Some(snap) = layout.scroll_snap.as_mut() {
+            snap.snapport = snapport;
+            snap.targets = targets;
+        }
+    }
     let requested = style_state
         .scroll_offsets
         .get(&layout.node)
         .copied()
         .unwrap_or_default();
-    let offset = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+    let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+    let offset = settle_container_scroll_snap(layout, clamped, max_x, max_y, None);
     layout.scroll_offset = offset;
     let scrollport = scrollbar_metrics(layout).scrollport;
     let scroll_area = Rect {
@@ -24682,7 +25455,14 @@ pub(crate) fn rescroll(
             let max_x = (layout.scroll_content.width - scrollport.width).max(0.0);
             let max_y = (layout.scroll_content.height - scrollport.height).max(0.0);
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
-            let offset = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+            let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+            let offset = settle_container_scroll_snap(
+                layout,
+                clamped,
+                max_x,
+                max_y,
+                Some(layout.scroll_offset),
+            );
             if offset != layout.scroll_offset {
                 return true;
             }
@@ -24701,7 +25481,14 @@ pub(crate) fn rescroll(
             let max_x = (layout.scroll_content.width - scrollport.width).max(0.0);
             let max_y = (layout.scroll_content.height - scrollport.height).max(0.0);
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
-            let offset = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+            let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+            let offset = settle_container_scroll_snap(
+                layout,
+                clamped,
+                max_x,
+                max_y,
+                Some(layout.scroll_offset),
+            );
             if offset != layout.scroll_offset {
                 if layout
                     .children
@@ -28710,6 +29497,8 @@ impl LayoutBox {
             selection_color,
             scroll_content,
             scroll_offset,
+            overscroll_behavior: _,
+            scroll_snap: _,
             svg,
             scrollbar,
             stable_gutter,

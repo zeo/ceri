@@ -13443,7 +13443,10 @@ fn background_placement(
     background: &BackgroundLayer,
     font_size: f32,
 ) -> Rect {
-    let (natural_width, natural_height) = natural.unwrap_or((area.width, area.height));
+    let (natural_width, natural_height) = natural.map_or((area.width, area.height), |(w, h)| {
+        let scale = background.resolution.max(1e-3);
+        (w / scale, h / scale)
+    });
     let (width, height) = match background.size {
         BackgroundSize::Auto => (natural_width, natural_height),
         BackgroundSize::Cover | BackgroundSize::Contain => {
@@ -16403,6 +16406,8 @@ mod tests {
                     height: 24.0,
                 },
                 scroll_offset: (0.0, 0.0),
+                overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
+                scroll_snap: None,
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
@@ -17113,6 +17118,8 @@ mod tests {
                     height: 10.0,
                 },
                 scroll_offset: (0.0, 0.0),
+                overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
+                scroll_snap: None,
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
@@ -17296,6 +17303,8 @@ mod tests {
                     height: 28.0,
                 },
                 scroll_offset: (0.0, 0.0),
+                overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
+                scroll_snap: None,
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
