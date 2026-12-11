@@ -12459,6 +12459,57 @@ A</div>
     }
 
     #[test]
+    fn a_scrollbar_part_rule_can_name_the_bar_along_one_axis() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                .box { width: 200px; height: 100px; overflow: scroll }
+                .box > div { width: 600px; height: 400px }
+                #both::-webkit-scrollbar { width: 10px; height: 10px }
+                #both::-webkit-scrollbar:horizontal { height: 30px }
+                #both::-webkit-scrollbar-thumb { background: rgb(1, 2, 3) }
+                #both::-webkit-scrollbar-thumb:vertical { background: rgb(4, 5, 6) }
+                #one::-webkit-scrollbar:vertical { width: 20px }
+                #gone::-webkit-scrollbar { width: 12px; height: 12px }
+                #gone::-webkit-scrollbar:horizontal { display: none }
+            </style>
+            <div class="box" id="both"><div></div></div><div class="box" id="one"><div></div></div>
+            <div class="box" id="gone"><div></div></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let bars = browser
+            .evaluate_script(
+                r#"["both", "one", "gone"].map((id) => {
+                    const box = document.getElementById(id);
+                    return [box.offsetWidth - box.clientWidth, box.offsetHeight - box.clientHeight];
+                }).join(" ")"#,
+            )
+            .expect("the script should run");
+        assert_eq!(bars, "10,30 20,15 12,0");
+        let layout = browser
+            .layout(Size {
+                width: 800.0,
+                height: 600.0,
+            })
+            .expect("layout should build");
+        let crate::layout::Scrollbar::Styled(parts) = &layout.body().children[0].scrollbar else {
+            panic!("the first box should have styled bars");
+        };
+        let thumbs = (
+            parts.thumb.0.as_ref().map(|style| style.background),
+            parts.thumb.1.as_ref().map(|style| style.background),
+        );
+        assert_eq!(
+            thumbs,
+            (
+                Some(crate::css::Color::opaque(4, 5, 6)),
+                Some(crate::css::Color::opaque(1, 2, 3))
+            )
+        );
+    }
+
+    #[test]
     fn a_stylesheet_that_leaves_something_open_ends_with_itself() {
         let mut resources = bundle(
             r##"<style>:root { --unclosed: 1px; </style>

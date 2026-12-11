@@ -8047,7 +8047,8 @@ struct RuleIndex {
     after: Option<Box<BucketSet>>,
     backdrop: Option<Box<BucketSet>>,
     by_pseudo: HashMap<PseudoElement, BucketSet>,
-    has_vt_pseudos: bool,
+    // some rule names a pseudo-element that another one asked for falls back to
+    has_fallback_pseudos: bool,
 }
 
 impl RuleIndex {
@@ -8126,8 +8127,11 @@ impl RuleIndex {
                                 | PseudoElement::ViewTransitionImagePair(ViewTransitionTarget::Any)
                                 | PseudoElement::ViewTransitionOld(ViewTransitionTarget::Any)
                                 | PseudoElement::ViewTransitionNew(ViewTransitionTarget::Any)
+                                | PseudoElement::Scrollbar
+                                | PseudoElement::ScrollbarTrack
+                                | PseudoElement::ScrollbarThumb
                         ) {
-                            index.has_vt_pseudos = true;
+                            index.has_fallback_pseudos = true;
                         }
                         index.by_pseudo.entry(pseudo).or_default()
                     }
@@ -8190,7 +8194,7 @@ impl RuleIndex {
 
     #[inline]
     fn wildcard_buckets(&self, pseudo: Option<PseudoElement>) -> Option<&BucketSet> {
-        if !self.has_vt_pseudos {
+        if !self.has_fallback_pseudos {
             return None;
         }
         let wild = pseudo.and_then(PseudoElement::wildcard_fallback)?;
@@ -13635,7 +13639,7 @@ impl Stylesheet {
                 });
             });
         }
-        if self.indexes.index.has_vt_pseudos
+        if self.indexes.index.has_fallback_pseudos
             && let Some(buckets) = self.indexes.index.wildcard_buckets(pseudo)
         {
             self.collect_matched_rules_in_buckets(
@@ -13789,7 +13793,7 @@ impl Stylesheet {
                 push_rule_declarations(rule, specificity, proximity, values);
             });
         }
-        if self.indexes.index.has_vt_pseudos
+        if self.indexes.index.has_fallback_pseudos
             && let Some(buckets) = self.indexes.index.wildcard_buckets(pseudo)
         {
             self.collect_declarations_in_buckets(
@@ -16020,6 +16024,8 @@ struct CompoundSelector {
     pseudo_element: Option<PseudoElement>,
     shadow_pseudo: Option<ShadowPseudo>,
     part_hover: bool,
+    // :horizontal or :vertical after a scrollbar part, which names the bar along that axis
+    part_horizontal: Option<bool>,
     vt_only_child: bool,
 }
 
@@ -16120,6 +16126,11 @@ pub(crate) enum PseudoElement {
     ScrollbarTrack,
     ScrollbarThumb,
     ScrollbarCorner,
+    // the same parts of the horizontal bar, which layout asks for and no rule names: a rule
+    // names the part and narrows it with :horizontal or :vertical
+    HorizontalScrollbar,
+    HorizontalScrollbarTrack,
+    HorizontalScrollbarThumb,
     // the box a modal dialog lays over the page beneath it
     Backdrop,
     // css view transitions level 1 pseudo-element tree
@@ -16163,6 +16174,9 @@ impl PseudoElement {
             Self::ViewTransitionImagePair(t) => (16 << 27) | t.key(),
             Self::ViewTransitionOld(t) => (17 << 27) | t.key(),
             Self::ViewTransitionNew(t) => (18 << 27) | t.key(),
+            Self::HorizontalScrollbar => 19,
+            Self::HorizontalScrollbarTrack => 20,
+            Self::HorizontalScrollbarThumb => 21,
         }
     }
 }
@@ -16194,9 +16208,9 @@ impl PseudoElement {
             Self::Marker => "::marker",
             Self::SliderTrack => "::-webkit-slider-runnable-track",
             Self::SliderThumb => "::-webkit-slider-thumb",
-            Self::Scrollbar => "::-webkit-scrollbar",
-            Self::ScrollbarTrack => "::-webkit-scrollbar-track",
-            Self::ScrollbarThumb => "::-webkit-scrollbar-thumb",
+            Self::Scrollbar | Self::HorizontalScrollbar => "::-webkit-scrollbar",
+            Self::ScrollbarTrack | Self::HorizontalScrollbarTrack => "::-webkit-scrollbar-track",
+            Self::ScrollbarThumb | Self::HorizontalScrollbarThumb => "::-webkit-scrollbar-thumb",
             Self::ScrollbarCorner => "::-webkit-scrollbar-corner",
             Self::Backdrop => "::backdrop",
             Self::ViewTransition => "::view-transition",
@@ -16222,6 +16236,9 @@ impl PseudoElement {
             Self::ViewTransitionNew(ViewTransitionTarget::Named(_)) => {
                 Some(Self::ViewTransitionNew(ViewTransitionTarget::Any))
             }
+            Self::HorizontalScrollbar => Some(Self::Scrollbar),
+            Self::HorizontalScrollbarTrack => Some(Self::ScrollbarTrack),
+            Self::HorizontalScrollbarThumb => Some(Self::ScrollbarThumb),
             _ => None,
         }
     }
@@ -16252,6 +16269,18 @@ impl PseudoElement {
                 | Self::ScrollbarTrack
                 | Self::ScrollbarThumb
                 | Self::ScrollbarCorner
+                | Self::HorizontalScrollbar
+                | Self::HorizontalScrollbarTrack
+                | Self::HorizontalScrollbarThumb
+        )
+    }
+
+    fn is_horizontal_bar(self) -> bool {
+        matches!(
+            self,
+            Self::HorizontalScrollbar
+                | Self::HorizontalScrollbarTrack
+                | Self::HorizontalScrollbarThumb
         )
     }
 }
@@ -16657,7 +16686,13 @@ impl Selector {
         last.compound.shadow_pseudo.is_none()
             && pseudo_matches(last.compound.pseudo_element, pseudo)
             && (!last.compound.part_hover
-                || pseudo.is_some_and(|part| state.hovered_part == Some((node, part))))
+                || pseudo.is_some_and(|part| {
+                    let part = part.wildcard_fallback().unwrap_or(part);
+                    state.hovered_part == Some((node, part))
+                }))
+            && last.compound.part_horizontal.is_none_or(|horizontal| {
+                horizontal == pseudo.is_some_and(PseudoElement::is_horizontal_bar)
+            })
             && (!last.compound.vt_only_child || VT_ONLY_CHILD.with(std::cell::Cell::get))
             && self.matches_part_element(self.parts.len() - 1, element, document, node, state)
     }
@@ -17050,6 +17085,7 @@ impl CompoundSelector {
             u32::from(self.id.is_some()) + pseudo_specificity.0 + shadow_specificity.0,
             (self.classes.len() + self.attributes.len()) as u32
                 + u32::from(self.part_hover)
+                + u32::from(self.part_horizontal.is_some())
                 + u32::from(self.vt_only_child)
                 + pseudo_specificity.1
                 + shadow_specificity.1,
@@ -18089,6 +18125,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
         pseudo_element: None,
         shadow_pseudo: None,
         part_hover: false,
+        part_horizontal: None,
         vt_only_child: false,
     };
     let start = *cursor;
@@ -18264,6 +18301,14 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         .is_some_and(PseudoElement::is_control_part)
                 {
                     selector.part_hover = true;
+                    continue;
+                }
+                if matches!(name.as_str(), "horizontal" | "vertical")
+                    && selector
+                        .pseudo_element
+                        .is_some_and(PseudoElement::is_control_part)
+                {
+                    selector.part_horizontal = Some(name == "horizontal");
                     continue;
                 }
                 if name == "only-child"

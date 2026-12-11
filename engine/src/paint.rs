@@ -12965,11 +12965,16 @@ fn paint_scrollbars(
                 let Some(track) = track.map(|track| translate_rect(track, offset)) else {
                     continue;
                 };
-                surface(PseudoElement::Scrollbar, &parts.bar, track);
-                if let Some(style) = &parts.track {
+                let (bar, own_track, thumb) = if vertical {
+                    (&parts.bar.0, &parts.track.0, &parts.thumb.0)
+                } else {
+                    (&parts.bar.1, &parts.track.1, &parts.thumb.1)
+                };
+                surface(PseudoElement::Scrollbar, bar, track);
+                if let Some(style) = own_track {
                     surface(PseudoElement::ScrollbarTrack, style, track);
                 }
-                if let (Some(style), Some(placement)) = (&parts.thumb, placed(vertical)) {
+                if let (Some(style), Some(placement)) = (thumb, placed(vertical)) {
                     surface(PseudoElement::ScrollbarThumb, style, placement.thumb);
                 }
             }

@@ -6049,9 +6049,10 @@ pub(crate) enum Scrollbar {
 pub(crate) struct ScrollbarParts {
     // the vertical bar's width and the horizontal bar's height
     pub(crate) thickness: (f32, f32),
-    pub(crate) bar: Style,
-    pub(crate) track: Option<Style>,
-    pub(crate) thumb: Option<Style>,
+    // each as (the vertical bar's, the horizontal bar's)
+    pub(crate) bar: (Style, Style),
+    pub(crate) track: (Option<Style>, Option<Style>),
+    pub(crate) thumb: (Option<Style>, Option<Style>),
     pub(crate) corner: Option<Style>,
 }
 
@@ -6121,7 +6122,7 @@ fn styled_scrollbar_for(
 ) -> Scrollbar {
     let parent_text = SharedText::of(&inherited_text(style));
     let matched = |pseudo: PseudoElement| {
-        if !stylesheet.styles_pseudo(pseudo) {
+        if !stylesheet.styles_pseudo(pseudo.wildcard_fallback().unwrap_or(pseudo)) {
             return None;
         }
         let context = StyleContext {
@@ -6137,10 +6138,15 @@ fn styled_scrollbar_for(
         (!stylesheet.declared_values(context.clone()).is_empty())
             .then(|| stylesheet.style_for(context))
     };
-    let Some(bar) = matched(PseudoElement::Scrollbar) else {
+    // a rule for one bar alone leaves the other as the element's own style would draw it
+    let bars = (
+        matched(PseudoElement::Scrollbar),
+        matched(PseudoElement::HorizontalScrollbar),
+    );
+    let (Some(bar), Some(across)) = (bars.0.or(bars.1), bars.1.or(bars.0)) else {
         return Scrollbar::Native;
     };
-    if bar.display == Display::None {
+    if bar.display == Display::None && across.display == Display::None {
         return Scrollbar::Hidden;
     }
     let size = |length: Length| {
@@ -6148,11 +6154,24 @@ fn styled_scrollbar_for(
             .resolve(0.0, font_size)
             .map_or(SCROLLBAR_THICKNESS, |size| size.max(0.0))
     };
+    let shown = |style: &Style, length: Length| {
+        if style.display == Display::None {
+            0.0
+        } else {
+            size(length)
+        }
+    };
     Scrollbar::Styled(Box::new(ScrollbarParts {
-        thickness: (size(bar.width), size(bar.height)),
-        bar,
-        track: matched(PseudoElement::ScrollbarTrack),
-        thumb: matched(PseudoElement::ScrollbarThumb),
+        thickness: (shown(&bar, bar.width), shown(&across, across.height)),
+        bar: (bar, across),
+        track: (
+            matched(PseudoElement::ScrollbarTrack),
+            matched(PseudoElement::HorizontalScrollbarTrack),
+        ),
+        thumb: (
+            matched(PseudoElement::ScrollbarThumb),
+            matched(PseudoElement::HorizontalScrollbarThumb),
+        ),
         corner: matched(PseudoElement::ScrollbarCorner),
     }))
 }
