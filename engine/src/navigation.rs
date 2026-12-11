@@ -2288,11 +2288,12 @@ impl Browser {
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
-        let (stylesheet_sources, script_sources) = {
+        let (stylesheet_sources, sheet_nodes, script_sources) = {
             let document = document.borrow();
             let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
             (
                 sheet_sources(&document),
+                document.stylesheet_elements(),
                 document
                     .script_elements()
                     .into_iter()
@@ -2303,13 +2304,18 @@ impl Browser {
         // a stylesheet that fails to load is left out and the page renders without it
         let load = |url: &AppUrl| self.load_subresource(url);
         let mut failed_sheets = Vec::new();
+        let mut parsed_links = Vec::new();
         let sheets = stylesheet_sources
             .into_iter()
-            .map(|source| {
+            .zip(sheet_nodes)
+            .map(|(source, (node, _))| {
                 let text = load_sheet(&load, &url, &source, &policies).unwrap_or_else(|error| {
                     failed_sheets.push(format!("stylesheet failed to load: {error}"));
                     None
                 });
+                if matches!(source.1, StylesheetSource::External(_)) {
+                    parsed_links.push((node, text.is_some()));
+                }
                 (source, text.unwrap_or_default())
             })
             .collect::<Vec<_>>();
@@ -2333,6 +2339,7 @@ impl Browser {
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
         runtime.set_layout_inputs(layout_inputs.clone());
         runtime.load_document_images();
+        runtime.announce_parsed_links(parsed_links);
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
                 .set_history_state_serialized(state)
@@ -12370,6 +12377,19 @@ A</div>
                     style: pre.style instanceof CSSStyleDeclaration,
                     tag: Object.prototype.toString.call(document.querySelectorAll("td")) === "[object NodeList]",
                     illegal: (() => { try { new NodeList(); return false; } catch (error) { return error instanceof TypeError; } })(),
+                    polyfilled: (() => {
+                        NodeList.prototype.forEach = Array.prototype.forEach;
+                        NodeList.prototype[Symbol.iterator] = Array.prototype.values;
+                        HTMLCollection.prototype[Symbol.iterator] = Array.prototype.values;
+                        let seen = 0;
+                        document.querySelectorAll("td, th").forEach(() => seen++);
+                        for (const _ of document.body.childNodes) seen++;
+                        seen += [...document.querySelectorAll("td, th")].length;
+                        seen += [...document.getElementById("tr").children].length;
+                        pre.style.width = "12px";
+                        return seen > 6 && pre.style.width === "12px"
+                            && pre.style.getPropertyValue("width") === "12px";
+                    })(),
                 }).filter(([, ok]) => !ok).map(([name]) => name).join()"#,
             )
             .expect("the script should run");
@@ -12422,6 +12442,20 @@ A</div>
                     media: link.media === "" && link.sheet.media.mediaText === "",
                     disabled: link.disabled === false && link.sheet.disabled === false,
                     icon: document.querySelector("[rel=icon]").sheet === null,
+                    foreign: (() => {
+                        const other = document.createElement("link");
+                        other.rel = "stylesheet";
+                        other.href = "https://other.invalid/a.css";
+                        document.head.append(other);
+                        try {
+                            other.sheet.cssRules;
+                            return false;
+                        } catch (error) {
+                            other.remove();
+                            return error.name === "SecurityError" && link.sheet.cssRules.length === 1
+                                && document.styleSheets.length === 3;
+                        }
+                    })(),
                 }).filter(([, ok]) => !ok).map(([name]) => name).join()"##,
             )
             .expect("the script should run");
@@ -12507,6 +12541,59 @@ A</div>
                 Some(crate::css::Color::opaque(1, 2, 3))
             )
         );
+    }
+
+    #[test]
+    fn a_stylesheet_under_a_media_attribute_loads_and_imports_like_any_other() {
+        let mut resources = bundle(
+            r##"<style>div { width: 40px; height: 1px }</style>
+            <link rel="stylesheet" href="/late.css" media="print" onload="this.media='all'">
+            <link rel="stylesheet" href="/outer.css" media="screen">
+            <link id="missing" rel="stylesheet" href="/missing.css">
+            <div id="late"></div><div id="imported"></div><div id="outer"></div>
+            <script>
+                window.seen = [];
+                for (const link of document.querySelectorAll("link")) {
+                    for (const type of ["load", "error"]) {
+                        link.addEventListener(type, () => seen.push(type + link.getAttribute("href")));
+                    }
+                }
+            </script>"##,
+        );
+        for (path, text) in [
+            ("/late.css", "#late { width: 50px }"),
+            (
+                "/outer.css",
+                "@import url(/inner.css);\n#outer { width: 70px }",
+            ),
+            ("/inner.css", "#imported { width: 60px }"),
+        ] {
+            resources
+                .insert(path, "text/css", text.as_bytes().to_vec())
+                .expect("stylesheet should be accepted");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let _ = browser.advance_time(50);
+        assert_eq!(
+            browser.evaluate_script("seen.join()").as_deref(),
+            Ok("load/late.css,load/outer.css,error/missing.css")
+        );
+        let layout = browser
+            .layout(Size {
+                width: 600.0,
+                height: 400.0,
+            })
+            .expect("layout should build");
+        let widths: Vec<_> = layout
+            .body()
+            .children
+            .iter()
+            .map(|child| child.rect.width)
+            .collect();
+        assert_eq!(widths, [50.0, 60.0, 70.0]);
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub(super) enum Native {
     ScriptElement(crate::dom::NodeId),
     // an inserted or updated stylesheet link's fetch and load/error event, as a task
     LinkElement(crate::dom::NodeId, u64),
+    ParsedLink(NodeId, bool),
     Headers(super::HeadersMember),
     // a dialog reporting that it closed
     DialogClose(crate::dom::NodeId),
@@ -4256,6 +4257,7 @@ impl ScriptRuntime {
             Native::ImageDeliver(node, generation) => self.deliver_image(*node, *generation),
             Native::ScriptElement(node) => self.run_script_element(*node),
             Native::LinkElement(node, generation) => self.run_link_element(*node, *generation),
+            Native::ParsedLink(node, loaded) => self.run_parsed_link(*node, *loaded),
             Native::Headers(member) => self.call_headers(*member, this, arguments),
             Native::DialogClose(node) => self.deliver_dialog_close(*node),
             Native::PopoverToggle(node) => self.deliver_popover_toggle(*node),

@@ -387,6 +387,30 @@ impl ScriptRuntime {
             || document.shadow_host(root).is_some())
     }
 
+    // whether the node is a link whose stylesheet comes from another origin, whose rules a
+    // page may not read; the app's own files origin answers a link that asks with crossorigin
+    fn loads_across_origins(&self, node: NodeId) -> bool {
+        let document = self.document.borrow();
+        let Some(element) = document.element(node).filter(|el| el.name == "link") else {
+            return false;
+        };
+        let Some(href) = element.attr("href").map(str::trim) else {
+            return false;
+        };
+        if href
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            return false;
+        }
+        let Some(url) = self.resolve_document_url(href) else {
+            return false;
+        };
+        let origin = url.origin();
+        origin != self.location.borrow().origin()
+            && !(element.attr("crossorigin").is_some() && origin == crate::navigation::FILES_ORIGIN)
+    }
+
     // the sheet of a style element or stylesheet link, the same object each time
     pub(super) fn style_sheet_of(&mut self, node: NodeId) -> Value {
         if !self.owns_style_sheet(node) {
@@ -654,6 +678,18 @@ impl ScriptRuntime {
         let Some(state) = Self::sheet_state(&this) else {
             return Err(self.type_error("Illegal invocation"));
         };
+        if matches!(
+            member,
+            M::CssRules | M::InsertRule | M::AddRule | M::DeleteRule | M::RemoveRule
+        ) && state
+            .owner
+            .is_some_and(|node| self.loads_across_origins(node))
+        {
+            return Err(self.throw_value(dom_exception(
+                "SecurityError",
+                "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules",
+            )));
+        }
         match member {
             M::CssRules => {
                 let rules = self.sheet_rule_list(&state);

@@ -277,6 +277,22 @@ impl ScriptRuntime {
         }
         let loaded = self.load_stylesheet_link(node);
         self.report_refusals();
+        self.run_parsed_link(node, loaded)
+    }
+
+    // the stylesheet links the parser made, each with whether its sheet loaded, fire load or
+    // error once the page's scripts have had their turn
+    pub(crate) fn announce_parsed_links(&mut self, links: Vec<(NodeId, bool)>) {
+        for (node, loaded) in links {
+            self.schedule_native_task(Native::ParsedLink(node, loaded));
+        }
+    }
+
+    pub(super) fn run_parsed_link(
+        &mut self,
+        node: NodeId,
+        loaded: bool,
+    ) -> Result<Value, ScriptError> {
         let event_type = if loaded { "load" } else { "error" };
         let event = self.new_event("Event", event_type.to_string(), false, false, false, true);
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
