@@ -1,0 +1,145 @@
+// what the rest of the script runtime sees of media elements in a build without the media
+// feature: audio and video elements are plain elements that load and play nothing
+
+use super::object::ObjectHandle;
+use super::realm::Builder;
+use super::*;
+use crate::image::Image;
+use crate::layout::ImageLayer;
+use crate::video::{MediaDecoder, MediaEncoder, VideoSurface};
+
+#[derive(Default)]
+pub(super) struct MediaState {}
+
+impl MediaState {
+    pub(super) fn trace(&self, _tracer: &mut super::heap::Tracer) {}
+
+    pub(super) fn take_reap_detached(
+        &mut self,
+        _candidates: &[NodeId],
+        _document: &Document,
+    ) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextTrackMember {}
+
+pub(super) struct TextTrackInterfaces;
+
+#[derive(Clone, Debug)]
+pub(super) enum Cue {}
+
+pub(super) fn create_text_tracks(
+    _build: &Builder,
+    _event_target: &ObjectHandle,
+    _object_prototype: &ObjectHandle,
+    _globals: &mut Vec<(&'static str, Value)>,
+) -> TextTrackInterfaces {
+    TextTrackInterfaces
+}
+
+impl ScriptRuntime {
+    pub(crate) fn set_media_decoder(
+        &mut self,
+        _decoder: Option<Arc<dyn MediaDecoder>>,
+        _waker: Option<crate::bridge::Waker>,
+    ) {
+    }
+
+    pub fn set_media_encoder(&mut self, _encoder: Option<Arc<dyn MediaEncoder>>) {}
+
+    pub(super) fn construct_audio_element(
+        &mut self,
+        _arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        Err(self.type_error("Audio is not available in this build"))
+    }
+
+    pub(super) fn forget_media(&mut self, _gone: impl Fn(NodeId) -> bool) {}
+
+    pub(super) fn is_media_element(&self, _node: NodeId) -> bool {
+        false
+    }
+
+    pub(crate) fn media_playing(&self) -> bool {
+        false
+    }
+
+    pub(super) fn media_has_active_audio(&self) -> bool {
+        false
+    }
+
+    pub(super) fn sync_media_mute(&mut self) {}
+
+    pub(crate) fn video_layers(&self) -> Vec<ImageLayer> {
+        Vec::new()
+    }
+
+    pub(crate) fn video_size(&self, _node: NodeId) -> (u32, u32) {
+        (0, 0)
+    }
+
+    pub(crate) fn video_content(&self, _node: NodeId) -> Option<Arc<Image>> {
+        None
+    }
+
+    pub(crate) fn video_surface(&self, _node: NodeId) -> Option<Arc<dyn VideoSurface>> {
+        None
+    }
+
+    pub(crate) fn mark_planes(&self, _planes: &[crate::paint::Plane]) {}
+
+    pub(super) fn deliver_media_cue(
+        &mut self,
+        _node: NodeId,
+        _generation: u64,
+        cue: Cue,
+    ) -> Result<Value, ScriptError> {
+        match cue {}
+    }
+
+    pub(super) fn load_media_if_referenced(&mut self, _node: NodeId) {}
+
+    pub(super) fn load_media(&mut self, _node: NodeId) {}
+
+    pub(super) fn deliver_media_load(
+        &mut self,
+        _node: NodeId,
+        _generation: u64,
+    ) -> Result<Value, ScriptError> {
+        Ok(Value::Undefined)
+    }
+
+    pub(super) fn pump_media(&mut self) -> usize {
+        0
+    }
+
+    pub(super) fn media_member(
+        &mut self,
+        _node: NodeId,
+        _name: &str,
+        _access: interfaces::Access,
+        _arguments: &[Value],
+    ) -> Result<Option<Value>, ScriptError> {
+        Ok(None)
+    }
+
+    pub(super) fn construct_vtt_cue(
+        &mut self,
+        _arguments: Vec<Value>,
+        _new_target: Value,
+    ) -> Result<Value, ScriptError> {
+        Ok(Value::Undefined)
+    }
+
+    pub(super) fn call_text_track(
+        &mut self,
+        member: TextTrackMember,
+        _this: Value,
+        _arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match member {}
+    }
+}

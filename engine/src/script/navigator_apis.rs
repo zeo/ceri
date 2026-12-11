@@ -692,6 +692,7 @@ impl ScriptRuntime {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "webgpu")]
     #[test]
     fn capture_service_workers_and_webgpu_answer_that_ceri_has_none() {
         let document =

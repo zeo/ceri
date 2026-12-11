@@ -9230,6 +9230,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn a_video_plays_its_frames_to_the_end_by_the_page_clock() {
         let mut resources = bundle(
@@ -9271,6 +9272,7 @@ mod tests {
         assert_eq!(pixel_at(&canvas, 20, 10), [180, 0, 0, 255]);
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn a_video_frame_callback_runs_once_with_the_frame_shown_and_quality_counts_frames() {
         let mut resources = bundle(
@@ -9306,6 +9308,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn a_playing_video_shown_as_a_plane_leaves_its_box_clear_and_new_frames_unpainted() {
         let mut resources = bundle(
@@ -9383,6 +9386,7 @@ mod tests {
         assert_ne!(pixel_at(&painted, 30, 15)[0], 0);
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn a_rounded_video_plane_gives_up_its_box_by_corner_coverage() {
         let mut resources = bundle(
@@ -9415,6 +9419,7 @@ mod tests {
         assert!(0 < edge && edge < 255, "{edge}");
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn a_detached_video_seeks_to_the_frame_drawn_into_a_canvas() {
         let mut resources = bundle(
@@ -9459,6 +9464,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn an_audio_element_streams_a_wave_file_through_its_clock() {
         let mut resources = bundle(
@@ -15973,6 +15979,7 @@ A</div>
         }
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn wave6_web_mode_media_and_webgl() {
         struct MediaProvider;

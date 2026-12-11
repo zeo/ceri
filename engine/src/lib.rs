@@ -1,3 +1,10 @@
+// a build that leaves a web api out keeps the engine code only that api reached, which the
+// linker drops from the executable
+#![cfg_attr(
+    not(all(feature = "webgpu", feature = "media", feature = "webcodecs")),
+    allow(dead_code)
+)]
+
 #[cfg(feature = "mimalloc")]
 struct Allocator;
 

@@ -13,8 +13,13 @@ path = "src/lib.rs"
 [features]
 # mimalloc as the allocator of every program built on the engine, which cuts script and layout
 # time by a fifth to a third; a program with an allocator of its own turns it off
-default = ["mimalloc"]
+default = ["mimalloc", "webgpu", "media", "webcodecs"]
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+# web apis an app may leave out to ship a smaller executable; without one its globals are
+# absent from pages, as in a browser that lacks the api
+webgpu = []
+media = []
+webcodecs = ["media"]
 windowed = ["dep:softbuffer", "dep:winit"]
 native-http = ["dep:ureq"]
 # works out again every cascade, box and width taken from an earlier layout and panics where

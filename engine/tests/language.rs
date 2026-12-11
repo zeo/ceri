@@ -2637,6 +2637,7 @@ fn canvas_smoothing_samples_like_chromium() {
     ]);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn documents_import_and_adopt_nodes() {
     check(&[
@@ -4407,6 +4408,7 @@ fn streams_compression_formats_validation_and_url_can_parse() {
     );
 }
 
+#[cfg(feature = "webgpu")]
 #[test]
 fn webgpu_compute_indirect_storage_texture_and_buffer_lifecycle() {
     let document = Document::parse("<p id='status'></p>").expect("document");
@@ -4600,6 +4602,7 @@ fn webgpu_compute_indirect_storage_texture_and_buffer_lifecycle() {
     );
 }
 
+#[cfg(feature = "webgpu")]
 #[test]
 fn webgpu_render_to_texture_depth_sampler_and_msaa4() {
     let document = Document::parse("<p id='status'></p>").expect("document");
@@ -4828,6 +4831,7 @@ fn webgpu_render_to_texture_depth_sampler_and_msaa4() {
     );
 }
 
+#[cfg(feature = "webcodecs")]
 #[test]
 fn webcodecs_video_audio_roundtrip_and_lifecycle() {
     let document = Document::parse("<p id='status'></p>").expect("document");
@@ -5000,6 +5004,7 @@ fn webcodecs_video_audio_roundtrip_and_lifecycle() {
     );
 }
 
+#[cfg(feature = "webcodecs")]
 #[test]
 fn webcodecs_image_decoder_bmp_and_animated_gif() {
     // 2-frame 2x1 gif89a: frame 0 red (100ms), frame 1 blue (200ms), netscape loop 3 (4 plays)
@@ -5133,6 +5138,7 @@ fn window_print_events_host_handler_and_reentrancy() {
     );
 }
 
+#[cfg(feature = "webgpu")]
 #[test]
 fn webgpu_cross_device_validation_and_invalid_wgsl() {
     let document = Document::parse("<p id='status'></p>").expect("document");
@@ -5256,6 +5262,7 @@ fn webgpu_cross_device_validation_and_invalid_wgsl() {
     );
 }
 
+#[cfg(feature = "webgpu")]
 #[test]
 fn webgpu_canvas_context_configure_render_present_and_unconfigure() {
     let document = Document::parse(
@@ -5409,6 +5416,7 @@ fn abort_signal_any_timeout_edge_cases_and_guard_listeners() {
     );
 }
 
+#[cfg(feature = "webcodecs")]
 #[test]
 fn image_bitmap_crop_options_video_frame_and_worker_offscreen_transfer() {
     let mut bundle = ResourceBundle::default();
@@ -5520,6 +5528,7 @@ fn image_bitmap_crop_options_video_frame_and_worker_offscreen_transfer() {
     );
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn web_audio_dsp_nodes_and_audio_worklet_end_to_end() {
     use ceri_engine::{AudioDevice, AudioOutput, AudioRender};
@@ -5876,6 +5885,7 @@ fn image_bitmap_rejects_oversized_resize_and_extreme_crop_without_panicking() {
     );
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn web_audio_convolver_and_waveshaper_nodes_end_to_end() {
     use ceri_engine::{AudioDevice, AudioOutput, AudioRender};
@@ -6004,6 +6014,7 @@ fn web_audio_convolver_and_waveshaper_nodes_end_to_end() {
     );
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
     let document =
@@ -6389,6 +6400,7 @@ fn view_transition_document_lifecycle_snapshots_and_skip() {
     );
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn audio_buffer_source_detune_and_worklet_port_roundtrip() {
     struct CaptureDevice(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
@@ -6482,6 +6494,7 @@ fn audio_buffer_source_detune_and_worklet_port_roundtrip() {
     assert_eq!(runtime.logs(), &["1|1200|true|4|42"]);
 }
 
+#[cfg(feature = "webgpu")]
 #[test]
 fn webgpu_hdr_formats_query_set_and_indirect_validation() {
     let document =
@@ -6919,6 +6932,7 @@ fn subtle_crypto_ed25519_x25519_rsa_pss_oaep_vectors() {
     );
 }
 
+#[cfg(feature = "webgpu")]
 #[test]
 fn webgpu_mrt_stencil_and_3d_textures_across_adapters() {
     for mode in ["default", "software"] {
@@ -7623,6 +7637,7 @@ fn subtle_crypto_ecdsa_ecdh_p384_vectors() {
     assert_eq!(runtime.logs(), &["true|true|true|true|true|true"]);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn web_audio_biquad_frequency_response_and_panner_listener() {
     struct CaptureDevice(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
@@ -7779,4 +7794,35 @@ fn web_audio_biquad_frequency_response_and_panner_listener() {
     // center passthrough (in_l=0.5, in_r=0.5) * 0.5 = 0.25 per channel
     assert!((pcm[0] - 0.25).abs() < 1e-3, "linear-center L={}", pcm[0]);
     assert!((pcm[1] - 0.25).abs() < 1e-3, "linear-center R={}", pcm[1]);
+}
+
+// a web api left out of the build is missing from pages rather than present and broken
+#[test]
+fn web_apis_exist_exactly_when_their_feature_is_built() {
+    let found = run(r#"const canvas = document.createElement("canvas");
+        const has = (name) => typeof globalThis[name] !== "undefined";
+        console.log(
+            "gpu" in navigator && navigator.gpu !== undefined,
+            has("GPUAdapter"),
+            canvas.getContext("webgpu") !== null,
+        );
+        console.log(
+            has("AudioContext"),
+            has("Audio"),
+            has("HTMLVideoElement"),
+            has("MediaRecorder"),
+            has("VTTCue"),
+            typeof canvas.captureStream === "function",
+            typeof document.createElement("video").play === "function",
+        );
+        console.log(has("VideoDecoder"), has("VideoFrame"), has("ImageDecoder"));"#)
+    .expect("feature probe");
+    let row = |built: bool, count: usize| vec![built.to_string(); count].join(" ");
+    let expected = [
+        row(cfg!(feature = "webgpu"), 3),
+        row(cfg!(feature = "media"), 7),
+        row(cfg!(feature = "webcodecs"), 3),
+    ]
+    .join("\n");
+    assert_eq!(found, expected);
 }

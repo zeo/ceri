@@ -3,6 +3,7 @@
 
 use crate::assets::{AssetOrigin, AssetRoute, RequestTarget};
 use crate::sandbox::{SandboxedChild, SandboxedCommand};
+#[cfg(feature = "webcodecs")]
 use crate::video::DesktopVideo;
 use ceri_engine::{
     APP_ORIGIN, AccessibilityAction, AccessibilityNode, AppUrl, Browser, Capabilities, CommandCall,
@@ -2475,6 +2476,7 @@ fn worker_send_service_response(
     sent
 }
 
+#[cfg(feature = "webcodecs")]
 #[inline(never)]
 fn worker_exec_image_decode(meta: &[u8], blob: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
     let req: WireImageDecodeReq =
@@ -2517,6 +2519,7 @@ fn worker_exec_image_decode(meta: &[u8], blob: Vec<u8>) -> Result<(Vec<u8>, Vec<
     Ok((resp_meta, decoded.rgba))
 }
 
+#[cfg(feature = "webgpu")]
 #[inline(never)]
 fn worker_exec_gpu_compute(meta: &[u8], input: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
     let req: WireGpuComputeReq =
@@ -2664,6 +2667,7 @@ fn worker_exec_gpu_compute(meta: &[u8], input: Vec<u8>) -> Result<(Vec<u8>, Vec<
     Ok((resp_meta, output))
 }
 
+#[cfg(feature = "webcodecs")]
 #[inline(never)]
 fn worker_exec_video_decode(
     meta: &[u8],
@@ -2820,8 +2824,11 @@ fn worker_handle_service(
         ))
     } else {
         match kind {
+            #[cfg(feature = "webcodecs")]
             SERVICE_IMAGE_DECODE => worker_exec_image_decode(&frame.meta, frame.blob),
+            #[cfg(feature = "webgpu")]
             SERVICE_GPU_COMPUTE => worker_exec_gpu_compute(&frame.meta, frame.blob),
+            #[cfg(feature = "webcodecs")]
             SERVICE_VIDEO_DECODE => worker_exec_video_decode(&frame.meta, frame.blob),
             SERVICE_PRINT_PDF => worker_exec_print_pdf(host, &frame.meta),
             other => Err(format!("unknown ipc service kind {other}")),
@@ -7616,6 +7623,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "webgpu", feature = "webcodecs"))]
     #[test]
     fn sandboxed_pool_routes_image_gpu_video_and_print_services_with_epoch_fencing_and_crash_recovery()
      {
@@ -8100,6 +8108,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    #[cfg(all(feature = "webgpu", feature = "webcodecs"))]
     #[test]
     fn sandboxed_pool_multi_window_video_webgpu_a11y_isolation_stress() {
         let gpu_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
@@ -8549,6 +8558,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         ));
     }
 
+    #[cfg(all(feature = "webgpu", feature = "webcodecs"))]
     #[test]
     fn sandboxed_renderer_pool_ipc_backpressure_slow_consumer_and_frame_fuzzing() {
         assert_ipc_wire_decoder_fuzz_corpus();
@@ -9665,6 +9675,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    #[cfg(all(feature = "webgpu", feature = "webcodecs"))]
     #[test]
     fn sandboxed_renderer_pool_ipc_fuzzing_and_multi_window_backpressure_recovery() {
         if std::env::var_os("CERI_MULTI_BP_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1"))

@@ -1,4 +1,5 @@
 use crate::assets::{AssetOrigin, AssetRoute, EmbeddedAssets, RequestTarget};
+#[cfg(feature = "media")]
 use crate::audio::DesktopAudio;
 use crate::autostart::Autostart;
 use crate::commands::{CommandRoutes, Commands};
@@ -15,6 +16,7 @@ use crate::notification::Notifier;
 use crate::shortcut::{GlobalShortcuts, ShortcutState};
 use crate::taskbar::{Progress, Taskbar};
 use crate::tray::{Tray, TrayConfig, TrayEvent};
+#[cfg(feature = "media")]
 use crate::video::DesktopVideo;
 use ceri_engine::{
     APP_ORIGIN, AppUrl, Browser, Capabilities, CommandCall, CommandError, EngineHost,
@@ -1064,8 +1066,9 @@ fn attach_browser_runtime(browser: Box<Browser>, bridge: HostBridge) -> Box<Brow
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn attach_browser_devices(browser: Box<Browser>) -> Box<Browser> {
-    let browser = (*browser)
-        .with_clipboard_provider(Rc::new(DesktopClipboard::default()))
+    let browser = (*browser).with_clipboard_provider(Rc::new(DesktopClipboard::default()));
+    #[cfg(feature = "media")]
+    let browser = browser
         .with_audio_device(Rc::new(DesktopAudio))
         .with_media_decoder(Arc::new(DesktopVideo));
     Box::new(browser)

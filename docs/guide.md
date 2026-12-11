@@ -61,6 +61,20 @@ fn main() {
 
 and the app hands the files over with `App::new().assets(ceri::embedded_assets!())`. Cargo rebuilds when anything under the folder changes. A `--ceri-assets` folder on the command line still wins over the compiled-in files.
 
+An app ships only the web APIs it uses. `webgpu`, `media` (audio and video elements, Web Audio, media streams and `MediaRecorder`) and `webcodecs` (which needs `media`) are Cargo features of `ceri`, all on by default:
+
+```toml
+[dependencies]
+ceri = { git = "https://github.com/zeo/ceri", default-features = false, features = ["mimalloc", "media"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+```
+
+An API left out is missing from pages the way it is in a browser without it: no `navigator.gpu`, a `null` `"webgpu"` context, no `AudioContext`, `HTMLVideoElement` or `VideoDecoder`, and `<video>` and `<audio>` are plain elements. With all three off the Windows executable is 2.8 MB smaller (25.2 MB against 28.0 MB before link-time optimization across crates, which takes off another 0.7 MB). Cargo reads the release profile from the app's own workspace, not from ceri's, so an app repeats the three lines above. `opt-level = "s"` cuts a further fifth of the file and costs up to 70% more time on paint-heavy pages; it suits an app that is mostly forms and text.
+
 The same build script can give a Windows executable its file icon, version details and a Common Controls v6 manifest, written as a resource file the MSVC linker takes directly, so no `rc.exe` is needed:
 
 ```rust

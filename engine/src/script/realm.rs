@@ -4255,6 +4255,7 @@ impl ScriptRuntime {
             Native::DialogClose(node) => self.deliver_dialog_close(*node),
             Native::PopoverToggle(node) => self.deliver_popover_toggle(*node),
             Native::MediaLoad(node, generation) => self.deliver_media_load(*node, *generation),
+            #[cfg_attr(not(feature = "media"), allow(unreachable_code))]
             Native::MediaCue(cue) => {
                 let (node, generation, cue) = (**cue).clone();
                 self.deliver_media_cue(node, generation, cue)

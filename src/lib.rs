@@ -1,3 +1,10 @@
+// a build that leaves a web api out keeps host code only that api reached, which the linker
+// drops from the executable
+#![cfg_attr(
+    not(all(feature = "webgpu", feature = "media", feature = "webcodecs")),
+    allow(dead_code, unused_imports)
+)]
+
 pub mod assets;
 #[cfg(target_os = "linux")]
 pub mod atspi;
@@ -5,6 +12,7 @@ pub mod autostart;
 pub mod launch;
 pub mod nsaccessibility;
 
+#[cfg(feature = "media")]
 mod audio;
 mod chromium;
 mod commands;
@@ -28,6 +36,7 @@ pub mod sandbox;
 mod shortcut;
 mod taskbar;
 mod tray;
+#[cfg(feature = "media")]
 mod video;
 
 pub use ceri_engine::{
@@ -65,6 +74,7 @@ pub use tray::{MenuItem, Tray, TrayConfig, TrayEvent};
 // warms hardware video decoding on a background thread when an app knows a window will play
 // video, keeping tray-only and non-video apps free of gpu and media libraries
 pub fn warm_video() {
+    #[cfg(feature = "media")]
     video::warm_gpu();
 }
 

@@ -1,6 +1,10 @@
 mod animations;
 mod arrays;
 mod ast;
+#[cfg(feature = "media")]
+mod audio;
+#[cfg(not(feature = "media"))]
+#[path = "script/off/audio.rs"]
 mod audio;
 mod base64;
 mod bigint;
@@ -56,7 +60,15 @@ pub(crate) use jsstr::JsStr;
 mod lexer;
 mod locale;
 mod locale_data;
+#[cfg(feature = "media")]
 mod media;
+#[cfg(not(feature = "media"))]
+#[path = "script/off/media.rs"]
+mod media;
+#[cfg(feature = "media")]
+mod mediarecorder;
+#[cfg(not(feature = "media"))]
+#[path = "script/off/mediarecorder.rs"]
 mod mediarecorder;
 mod modules;
 mod notifications;
@@ -93,8 +105,16 @@ mod urls;
 mod viewtransitions;
 mod vm;
 mod wasm_api;
+#[cfg(feature = "webcodecs")]
+mod webcodecs;
+#[cfg(not(feature = "webcodecs"))]
+#[path = "script/off/webcodecs.rs"]
 mod webcodecs;
 mod webgl;
+#[cfg(feature = "webgpu")]
+mod webgpu;
+#[cfg(not(feature = "webgpu"))]
+#[path = "script/off/webgpu.rs"]
 mod webgpu;
 mod websocket;
 mod xhr;
@@ -5993,6 +6013,7 @@ impl ScriptRuntime {
                 .service_workers
                 .clone()
                 .map_or(Value::Undefined, Value::Object),
+            #[cfg(feature = "webgpu")]
             "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
             "userActivation" => {
                 Value::Object(self.intrinsics.navigator_apis.user_activation.clone())
@@ -6153,6 +6174,7 @@ impl ScriptRuntime {
             "reportValidity" => bound(Builtin::ElementReportValidity),
             "setCustomValidity" => bound(Builtin::ElementSetCustomValidity),
             "getContext" if is_named("canvas") => bound(Builtin::CanvasGetContext),
+            #[cfg(feature = "media")]
             "captureStream" if is_named("canvas") => bound(Builtin::CanvasCaptureStream),
             "appendChild" => bound(Builtin::ElementAppendChild),
             "append" => bound(Builtin::ElementAppend),
@@ -10695,9 +10717,12 @@ impl ScriptRuntime {
                     _ => Ok(Value::Null),
                 }
             }
+            #[cfg(feature = "media")]
             Builtin::CanvasCaptureStream(handle) => {
                 Ok(Value::Object(self.new_canvas_media_stream(handle.id)))
             }
+            #[cfg(not(feature = "media"))]
+            Builtin::CanvasCaptureStream(_) => Ok(Value::Undefined),
             Builtin::CanvasMethod(method) => {
                 let (context, name) = *method;
                 self.call_canvas_method(&context, name, &arguments)
@@ -23076,6 +23101,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn nodes_inherit_from_their_interfaces_and_keep_expandos() {
         let document = document(

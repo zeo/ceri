@@ -21,8 +21,13 @@ path = "src/bin/ceri_bundle/main.rs"
 [features]
 # mimalloc as the allocator, faster for script and layout; an app that settles lower on the
 # system allocator depends on ceri with default-features = false
-default = ["mimalloc"]
+default = ["mimalloc", "webgpu", "media", "webcodecs"]
 mimalloc = ["ceri-engine/mimalloc"]
+# web apis an app may leave out to ship a smaller executable: webgpu, media (audio and video
+# elements, web audio, media streams and recording) and webcodecs, which needs media
+webgpu = ["ceri-engine/webgpu"]
+media = ["ceri-engine/media"]
+webcodecs = ["media", "ceri-engine/webcodecs"]
 
 [dependencies]
 ceri-build = { path = "build" }

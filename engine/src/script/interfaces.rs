@@ -726,6 +726,7 @@ static INTERFACES: &[Interface] = &[
             ("width", ReadWrite),
             ("height", ReadWrite),
             ("getContext", Method(1)),
+            #[cfg(feature = "media")]
             ("captureStream", Method(0)),
             ("toDataURL", Method(0)),
             ("toBlob", Method(1)),
@@ -811,6 +812,7 @@ static INTERFACES: &[Interface] = &[
             ("decode", Method(0)),
         ],
     },
+    #[cfg(feature = "media")]
     Interface {
         name: "HTMLMediaElement",
         parent: "HTMLElement",
@@ -858,6 +860,7 @@ static INTERFACES: &[Interface] = &[
             ("track", ReadOnly),
         ],
     },
+    #[cfg(feature = "media")]
     Interface {
         name: "HTMLVideoElement",
         parent: "HTMLMediaElement",
@@ -871,6 +874,7 @@ static INTERFACES: &[Interface] = &[
             ("getVideoPlaybackQuality", Method(0)),
         ],
     },
+    #[cfg(feature = "media")]
     Interface {
         name: "HTMLAudioElement",
         parent: "HTMLMediaElement",
@@ -1130,7 +1134,12 @@ pub(super) fn create(
         prototypes.insert(interface.name, prototype);
     }
     // the legacy factories share their element's prototype rather than owning one
-    for (name, element) in [("Image", "HTMLImageElement"), ("Audio", "HTMLAudioElement")] {
+    let factories = [
+        ("Image", "HTMLImageElement"),
+        #[cfg(feature = "media")]
+        ("Audio", "HTMLAudioElement"),
+    ];
+    for (name, element) in factories {
         let factory = build.function(Native::DomConstructor(name), name, 0);
         factory.borrow_mut().define(
             "prototype".to_string(),
@@ -1180,7 +1189,9 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "iframe" => "HTMLIFrameElement",
                 "a" => "HTMLAnchorElement",
                 "img" => "HTMLImageElement",
+                #[cfg(feature = "media")]
                 "video" => "HTMLVideoElement",
+                #[cfg(feature = "media")]
                 "audio" => "HTMLAudioElement",
                 "track" => "HTMLTrackElement",
                 "label" => "HTMLLabelElement",
