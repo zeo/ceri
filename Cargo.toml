@@ -83,5 +83,5 @@ ceri-engine = { path = "engine", default-features = false, features = ["windowed
 
 [profile.release]
 codegen-units = 1
-lto = "thin"
+lto = "fat"
 strip = "symbols"
