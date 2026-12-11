@@ -1346,12 +1346,22 @@ fn run_live_engine_worker(
     let mut nav = NavTracker::capture(&host);
     // longer than the second a live readout or a clock waits between its frames
     const REST_AFTER: Duration = Duration::from_secs(5);
+    // a render that failed leaves the page stale, and asking again at once would fail the
+    // same way for as long as the page lives
+    const RETRY_AFTER: Duration = Duration::from_secs(1);
+    let mut failed_at: Option<Instant> = None;
     loop {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
         // lands all tick apart, so a page renders at most once per frame slot
-        let slot = (!deferred.is_empty() || (host.is_dirty() && !announced))
-            .then(|| last_frame.map_or(Duration::ZERO, |at| frame.saturating_sub(at.elapsed())));
+        let retry = failed_at.map_or(Duration::ZERO, |at| {
+            RETRY_AFTER.saturating_sub(at.elapsed())
+        });
+        let slot = (!deferred.is_empty() || (host.is_dirty() && !announced)).then(|| {
+            last_frame
+                .map_or(Duration::ZERO, |at| frame.saturating_sub(at.elapsed()))
+                .max(retry)
+        });
         // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
         let hold_for_first_frame =
             last_frame.is_none() && host.is_dirty() && nav_at.elapsed() < Duration::from_millis(200);
@@ -1507,6 +1517,7 @@ fn run_live_engine_worker(
         if is_nav_cmd {
             nav_at = last_tick;
             last_frame = None;
+            failed_at = None;
         }
         host.browser.flush_inspector();
         if let Some(event) = event {
@@ -1534,6 +1545,7 @@ fn run_live_engine_worker(
             }
             if let EngineWorkerEvent::Frame { result, .. } = &event {
                 announced = false;
+                failed_at = result.is_err().then_some(started);
                 if matches!(result, Ok(Some(_))) {
                     if last_frame.is_none() {
                         last_tick = Instant::now();
@@ -1561,7 +1573,11 @@ fn run_live_engine_worker(
         if console_broken {
             break;
         }
-        if host.is_dirty() && !announced && last_frame.is_none_or(|at| at.elapsed() >= frame) {
+        if host.is_dirty()
+            && !announced
+            && last_frame.is_none_or(|at| at.elapsed() >= frame)
+            && failed_at.is_none_or(|at| at.elapsed() >= RETRY_AFTER)
+        {
             announced = true;
             if !send(EngineWorkerEvent::Invalidated) {
                 break;
@@ -6453,6 +6469,37 @@ mod tests {
         assert!(worker.is_alive());
         worker.trim_memory().expect("trim memory");
         worker.shutdown();
+    }
+
+    #[test]
+    fn a_render_that_keeps_failing_is_not_asked_for_again_at_once() {
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 100.0,
+                height: 80.0,
+            },
+            || Ok(Browser::new(bundle("<p>never loaded</p>"))),
+            Arc::new(|| {}),
+        )
+        .expect("spawn the page");
+        // a host renders whenever the worker says the page is stale
+        worker.render().expect("send render");
+        let until = Instant::now() + Duration::from_millis(600);
+        let mut failures = 0;
+        while Instant::now() < until {
+            for event in worker.poll() {
+                match event {
+                    EngineWorkerEvent::Invalidated => {
+                        worker.render().expect("send render");
+                    }
+                    EngineWorkerEvent::Frame { result: Err(_), .. } => failures += 1,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(failures > 0, "a page with nothing loaded cannot render");
+        assert!(failures <= 2, "rendered {failures} times in 600 ms");
     }
 
     #[test]
