@@ -265,9 +265,12 @@ impl Memory {
             .ok_or_else(|| "WebAssembly memory size overflowed".to_string())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn shared_store(&self) -> Option<&Arc<SharedBytes>> {
         self.shared.as_ref()
+    }
+
+    pub(crate) fn max_pages(&self) -> Option<u32> {
+        self.max_pages
     }
 
     pub(crate) fn pages_count(&self) -> u32 {

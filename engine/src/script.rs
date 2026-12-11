@@ -898,6 +898,12 @@ enum CloneValue {
         view: SharedView,
         max: Option<usize>,
     },
+    // compiled again from these bytes where it arrives
+    WasmModule(Arc<[u8]>),
+    WasmMemory {
+        view: SharedView,
+        max_pages: u32,
+    },
     TypedArray(typed::ElementKind, Vec<u8>),
     TypedView {
         kind: typed::ElementKind,
@@ -15259,6 +15265,13 @@ fn clone_object_class(
                 pixels: bitmap.pixels.clone(),
             }
         }
+        ObjectClass::Wasm(wasm) => match wasm_api::clone_wasm_object(&wasm) {
+            Some(_) if context.for_storage => {
+                return Err(data_clone_error("a WebAssembly object cannot be stored"));
+            }
+            Some(cloned) => cloned,
+            None => return Err(data_clone_error("value is not cloneable")),
+        },
         ObjectClass::Error => {
             let read = |key: &str| {
                 let mut current = Some(object.clone());
@@ -15484,6 +15497,10 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
         CloneValue::SharedBytes { view, max } => Value::Bytes(Rc::new(RefCell::new(
             ByteBuffer::shared(view.store.clone(), *max, view.fixed_len),
         ))),
+        CloneValue::WasmModule(bytes) => wasm_api::revive_wasm_module(bytes.clone())?,
+        CloneValue::WasmMemory { view, max_pages } => {
+            wasm_api::revive_wasm_memory(view, *max_pages)?
+        }
         CloneValue::Date(time) => {
             Value::Object(new_object(JsObject::with_class(ObjectClass::Date(*time))))
         }
@@ -15694,6 +15711,10 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
         CloneValue::SharedBytes { view, max } => Value::Bytes(Rc::new(RefCell::new(
             ByteBuffer::shared(view.store, max, view.fixed_len),
         ))),
+        CloneValue::WasmModule(bytes) => wasm_api::revive_wasm_module(bytes)?,
+        CloneValue::WasmMemory { view, max_pages } => {
+            wasm_api::revive_wasm_memory(&view, max_pages)?
+        }
         CloneValue::BigInt(digits) => Value::BigInt(Rc::new(
             bigint::BigInt::parse(&digits)
                 .ok_or_else(|| data_clone_error("BigInt digits are invalid"))?,
@@ -16105,8 +16126,12 @@ fn write_clone_value(
             writer.write_u8(10);
             writer.write_bytes(bytes, MAX_IDB_VALUE_BYTES, "structured clone bytes")?;
         }
-        CloneValue::SharedBytes { .. } => {
-            return Err(storage_invalid("a SharedArrayBuffer cannot be stored"));
+        CloneValue::SharedBytes { .. }
+        | CloneValue::WasmModule(_)
+        | CloneValue::WasmMemory { .. } => {
+            return Err(storage_invalid(
+                "a value shared between threads cannot be stored",
+            ));
         }
         CloneValue::TypedArray(typed::ElementKind::Uint8, bytes) => {
             writer.write_u8(11);
@@ -28920,6 +28945,160 @@ mod tests {
             .execute("status.textContent = 'left waiting: ' + Atomics.notify(words, 0);")
             .expect("notify should run");
         assert_eq!(text(&document).as_deref(), Some("left waiting: 0"));
+    }
+
+    // a module importing the shared memory env.mem (one page, at most two) that exports
+    // add(n), n atomic adds of one to the word at 0, grow(pages), wait(address, expected)
+    // without a timeout and notify(address, count); written out as a script array literal
+    fn threads_module_literal() -> String {
+        fn section(id: u8, payload: &[u8]) -> Vec<u8> {
+            [&[id, payload.len() as u8], payload].concat()
+        }
+        let bodies: [&[u8]; 4] = [
+            &[
+                0, 0x03, 0x40, 0x41, 0, 0x41, 1, 0xfe, 0x1e, 2, 0, 0x1a, 0x20, 0, 0x41, 1, 0x6b,
+                0x22, 0, 0x0d, 0, 0x0b, 0x0b,
+            ],
+            &[0, 0x20, 0, 0x40, 0, 0x0b],
+            &[0, 0x20, 0, 0x20, 1, 0x42, 0x7f, 0xfe, 0x01, 2, 0, 0x0b],
+            &[0, 0x20, 0, 0x20, 1, 0xfe, 0x00, 2, 0, 0x0b],
+        ];
+        let mut exports = vec![4];
+        let mut code = vec![4];
+        for (index, (name, body)) in ["add", "grow", "wait", "notify"]
+            .iter()
+            .zip(bodies)
+            .enumerate()
+        {
+            exports.push(name.len() as u8);
+            exports.extend(name.bytes());
+            exports.extend([0, index as u8]);
+            code.push(body.len() as u8);
+            code.extend(body);
+        }
+        let module = [
+            b"\0asm\x01\0\0\0".to_vec(),
+            section(
+                1,
+                &[
+                    3, 0x60, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+                ],
+            ),
+            section(2, b"\x01\x03env\x03mem\x02\x03\x01\x02"),
+            section(3, &[4, 0, 1, 2, 2]),
+            section(7, &exports),
+            section(10, &code),
+        ]
+        .concat();
+        format!("{module:?}")
+    }
+
+    #[test]
+    fn a_shared_wasm_memory_is_a_shared_array_buffer_that_outlives_growth() {
+        let document = document("<p id='status'>idle</p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        let script = r#"
+            const seen = [];
+            const show = () => (document.getElementById("status").textContent = seen.join("|"));
+            const attempt = (call) => {
+                try { return call(); } catch (error) { return error.name; }
+            };
+            const memory = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+            const first = memory.buffer;
+            seen.push(first instanceof SharedArrayBuffer, first === memory.buffer, first.byteLength, first.growable);
+            seen.push(attempt(() => new WebAssembly.Memory({ initial: 1, shared: true })));
+            const module = new WebAssembly.Module(new Uint8Array(BYTES));
+            const { add, grow, wait, notify } = new WebAssembly.Instance(module, { env: { mem: memory } }).exports;
+            const unshared = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+            seen.push(attempt(() => new WebAssembly.Instance(module, { env: { mem: unshared } })));
+            add(5);
+            const words = new Int32Array(first);
+            seen.push(Atomics.load(words, 0), grow(1), memory.buffer === first, first.byteLength);
+            seen.push(memory.buffer.byteLength, memory.buffer === memory.buffer, attempt(() => memory.grow(1)));
+            add(2);
+            seen.push(words[0], new Int32Array(memory.buffer)[0]);
+            // the window thread may not sleep, in wasm as in script
+            seen.push(attempt(() => wait(8, 0)), notify(8, 1));
+            Atomics.waitAsync(words, 2, 0).value.then((value) => { seen.push(value); show(); });
+            seen.push(notify(8, 1));
+            const copy = structuredClone({ module, memory });
+            seen.push(copy.module instanceof WebAssembly.Module, copy.module !== module);
+            seen.push(copy.memory instanceof WebAssembly.Memory, new Int32Array(copy.memory.buffer)[0]);
+            seen.push(WebAssembly.Module.exports(copy.module).length, copy.memory.buffer.byteLength);
+            try {
+                structuredClone(unshared);
+            } catch (error) {
+                seen.push(error.message.includes("DataCloneError: value is not cloneable"));
+            }
+            show();
+            "#
+        .replace("BYTES", &threads_module_literal());
+        runtime.execute(&script).expect("script should run");
+        runtime.pump().expect("the pump should run");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some(
+                "true|true|65536|false|TypeError|LinkError|5|1|false|65536|131072|true\
+                 |RangeError|7|7|RuntimeError|0|1|true|true|true|7|4|131072|true|ok"
+            )
+        );
+    }
+
+    #[test]
+    fn two_workers_run_one_wasm_module_against_one_shared_memory() {
+        let document = document("<p id='status'>idle</p>");
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/wasm-worker.js",
+                "text/javascript",
+                br#"self.onmessage = (event) => {
+                    const { module, memory, adds } = event.data;
+                    const instance = new WebAssembly.Instance(module, { env: { mem: memory } });
+                    instance.exports.add(adds);
+                    postMessage(instance.exports.wait(8, 0));
+                };"#
+                .to_vec(),
+            )
+            .expect("worker resource should be accepted");
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base URL should parse");
+        let mut runtime = ScriptRuntime::with_resources(document.clone(), resources, base);
+        let script = r#"
+            const status = document.getElementById("status");
+            const memory = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+            const module = new WebAssembly.Module(new Uint8Array(BYTES));
+            const words = new Int32Array(memory.buffer);
+            const replies = [];
+            for (let i = 0; i < 2; i++) {
+                const worker = new Worker("/wasm-worker.js");
+                worker.onmessage = (event) => {
+                    replies.push(event.data);
+                    if (replies.length === 2) status.textContent = Atomics.load(words, 0) + "|" + replies;
+                };
+                worker.postMessage({ module, memory, adds: 20000 });
+            }
+            "#
+        .replace("BYTES", &threads_module_literal());
+        runtime
+            .execute(&script)
+            .expect("worker construction should execute");
+        let text = |document: &Rc<RefCell<Document>>| {
+            let status = document.borrow().find_element_by_id("status").unwrap();
+            document.borrow().element_text_content(status)
+        };
+        // each worker ends asleep in wasm, and a notify from script is what wakes it
+        for _ in 0..10000 {
+            runtime.pump().expect("worker pump should execute");
+            runtime
+                .execute("Atomics.notify(words, 2);")
+                .expect("notify should run");
+            if text(&document).as_deref() != Some("idle") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(text(&document).as_deref(), Some("40000|0,0"));
     }
 
     #[test]

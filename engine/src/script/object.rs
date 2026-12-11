@@ -3266,6 +3266,11 @@ impl JsObject {
                 ObjectClass::BigInt(_) => intrinsics.bigint_prototype.clone(),
                 ObjectClass::Promise => intrinsics.promise_prototype.clone(),
                 ObjectClass::ImageBitmap(_) => intrinsics.hosts["ImageBitmap"].clone(),
+                ObjectClass::Wasm(object) => match object.as_ref() {
+                    super::wasm_api::WasmObject::Module(_) => intrinsics.wasm.module.clone(),
+                    super::wasm_api::WasmObject::Memory(_) => intrinsics.wasm.memory.clone(),
+                    _ => intrinsics.object_prototype.clone(),
+                },
                 ObjectClass::TypedArray(kind) => {
                     let index = super::typed::ELEMENT_KINDS
                         .iter()

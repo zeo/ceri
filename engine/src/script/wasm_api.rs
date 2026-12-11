@@ -221,12 +221,14 @@ struct ModuleMeta {
 }
 
 pub(super) struct WasmModuleState {
-    bytes: Rc<[u8]>,
+    // held so that a module posted to a worker hands its bytes over without a copy
+    bytes: Arc<[u8]>,
     meta: ModuleMeta,
 }
 
 pub(super) struct WasmMemoryState {
     memory: Rc<RefCell<Memory>>,
+    shared: Option<Arc<SharedBytes>>,
     buffer: RefCell<BytesHandle>,
     last_pages: Cell<u32>,
     in_wasm: Cell<bool>,
@@ -235,25 +237,43 @@ pub(super) struct WasmMemoryState {
 impl WasmMemoryState {
     fn from_core(memory: Rc<RefCell<Memory>>, initial_pages: u32) -> Result<Rc<Self>, String> {
         let actual_pages = memory.borrow().pages_count();
-        let mut initial_bytes = Vec::new();
-        memory.borrow_mut().swap_bytes(&mut initial_bytes);
-        let buffer = Rc::new(RefCell::new(ByteBuffer {
-            bytes: initial_bytes,
-            max: None,
-            detached: false,
-            shared: None,
-        }));
+        let shared = memory.borrow().shared_store().cloned();
+        let buffer = match &shared {
+            Some(store) => Self::shared_buffer(store, actual_pages),
+            None => {
+                let mut initial_bytes = Vec::new();
+                memory.borrow_mut().swap_bytes(&mut initial_bytes);
+                Rc::new(RefCell::new(ByteBuffer {
+                    bytes: initial_bytes,
+                    max: None,
+                    detached: false,
+                    shared: None,
+                }))
+            }
+        };
         let _ = initial_pages;
         Ok(Rc::new(Self {
             memory,
+            shared,
             buffer: RefCell::new(buffer),
             last_pages: Cell::new(actual_pages),
             in_wasm: Cell::new(false),
         }))
     }
 
+    // a fixed-length SharedArrayBuffer over the pages the memory has now
+    fn shared_buffer(store: &Arc<SharedBytes>, pages: u32) -> BytesHandle {
+        let length = pages as usize * PAGE_SIZE;
+        Rc::new(RefCell::new(ByteBuffer::shared(
+            store.clone(),
+            None,
+            Some(length),
+        )))
+    }
+
     fn sync_js_to_wasm(&self) {
-        if self.in_wasm.get() {
+        // wasm and script both reach a shared memory in its store, so nothing moves
+        if self.in_wasm.get() || self.shared.is_some() {
             return;
         }
         let expected = self.last_pages.get() as usize * PAGE_SIZE;
@@ -305,6 +325,9 @@ impl WasmMemoryState {
     }
 
     fn detach_and_replace_buffer(&self, new_pages: u32) {
+        if self.shared.is_some() {
+            return;
+        }
         self.in_wasm.set(false);
         let mut fresh = Vec::new();
         self.memory.borrow_mut().swap_bytes(&mut fresh);
@@ -325,6 +348,14 @@ impl WasmMemoryState {
     }
 
     fn current_buffer(&self) -> BytesHandle {
+        if let Some(store) = &self.shared {
+            // any thread may have grown the memory; the buffer handed out before keeps its
+            // length and a longer one takes its place
+            let pages = self.memory.borrow().pages_count();
+            if pages != self.last_pages.replace(pages) {
+                *self.buffer.borrow_mut() = Self::shared_buffer(store, pages);
+            }
+        }
         self.sync_wasm_to_js();
         self.buffer.borrow().clone()
     }
@@ -902,7 +933,12 @@ fn read_ref_type(reader: &mut BinReader<'_>) -> Result<ValueType, String> {
 }
 
 fn read_limits(reader: &mut BinReader<'_>) -> Result<Limits, String> {
-    match reader.read_u8()? {
+    let flag = reader.read_u8()?;
+    read_flagged_limits(reader, flag)
+}
+
+fn read_flagged_limits(reader: &mut BinReader<'_>, flag: u8) -> Result<Limits, String> {
+    match flag {
         0x00 => Ok(Limits {
             min: reader.read_u32()?,
             max: None,
@@ -923,16 +959,18 @@ fn read_limits(reader: &mut BinReader<'_>) -> Result<Limits, String> {
 }
 
 fn read_memory_type(reader: &mut BinReader<'_>) -> Result<MemoryType, String> {
-    let limits = read_limits(reader)?;
+    let flag = reader.read_u8()?;
+    if flag == 0x02 {
+        return Err("shared WebAssembly memory must declare a maximum".to_string());
+    }
+    let shared = flag == 0x03;
+    let limits = read_flagged_limits(reader, if shared { 0x01 } else { flag })?;
     if limits.min > SPEC_MAX_MEMORY_PAGES
         || limits.max.is_some_and(|max| max > SPEC_MAX_MEMORY_PAGES)
     {
         return Err("WebAssembly memory limits exceed 65536 pages".to_string());
     }
-    Ok(MemoryType {
-        limits,
-        shared: false,
-    })
+    Ok(MemoryType { limits, shared })
 }
 
 fn read_table_type(reader: &mut BinReader<'_>) -> Result<TableType, String> {
@@ -1034,6 +1072,14 @@ fn push_limits(out: &mut Vec<u8>, limits: Limits) {
             push_u32_leb(out, limits.min);
             push_u32_leb(out, max);
         }
+    }
+}
+
+fn push_memory_type(out: &mut Vec<u8>, ty: MemoryType) {
+    let flag = out.len();
+    push_limits(out, ty.limits);
+    if ty.shared {
+        out[flag] = 0x03;
     }
 }
 
@@ -1186,7 +1232,7 @@ fn parse_module_meta(bytes: &[u8]) -> Result<(ModuleMeta, Vec<u8>), String> {
                             MetaImportDesc::Memory(mut mt) => {
                                 buf.push(0x02);
                                 mt.limits.min = mt.limits.min.min(HOST_MAX_MEMORY_PAGES);
-                                push_limits(&mut buf, mt.limits);
+                                push_memory_type(&mut buf, mt);
                             }
                             MetaImportDesc::Global(gt) => {
                                 buf.push(0x03);
@@ -1253,7 +1299,7 @@ fn parse_module_meta(bytes: &[u8]) -> Result<(ModuleMeta, Vec<u8>), String> {
                     push_u32_leb(&mut buf, defined.len() as u32);
                     for mut mt in defined {
                         mt.limits.min = mt.limits.min.min(HOST_MAX_MEMORY_PAGES);
-                        push_limits(&mut buf, mt.limits);
+                        push_memory_type(&mut buf, mt);
                     }
                     rewritten_payload = Some(buf);
                 }
@@ -1363,8 +1409,22 @@ fn validate_wasm_bytes(bytes: &[u8]) -> Result<ModuleMeta, String> {
             }
             MetaImportDesc::Memory(mut mt) => {
                 mt.limits.min = mt.limits.min.min(HOST_MAX_MEMORY_PAGES);
-                let mem = Rc::new(RefCell::new(Memory::new(mt.limits)?));
-                dummy.add_memory(imp.module.clone(), imp.name.clone(), mem);
+                let mem = match mt.limits.max {
+                    // validation never grows the stand-in, so it reserves no room to grow
+                    Some(max) if mt.shared => {
+                        let bytes = mt.limits.min as usize * PAGE_SIZE;
+                        let store = SharedBytes::new(bytes, bytes).ok_or_else(|| {
+                            "WebAssembly shared memory allocation failed".to_string()
+                        })?;
+                        Memory::from_shared(store, max)
+                    }
+                    _ => Memory::new(mt.limits)?,
+                };
+                dummy.add_memory(
+                    imp.module.clone(),
+                    imp.name.clone(),
+                    Rc::new(RefCell::new(mem)),
+                );
             }
             MetaImportDesc::Global(gt) => {
                 let global = Rc::new(RefCell::new(Global::new(
@@ -1599,6 +1659,39 @@ fn wasm_func_of(value: &Value) -> Option<Rc<WasmFuncState>> {
     }
 }
 
+// a module is cloned as its bytes and a shared memory as its store; nothing else of
+// WebAssembly can cross to another thread
+pub(super) fn clone_wasm_object(object: &WasmObject) -> Option<CloneValue> {
+    match object {
+        WasmObject::Module(module) => Some(CloneValue::WasmModule(module.bytes.clone())),
+        WasmObject::Memory(memory) => Some(CloneValue::WasmMemory {
+            view: SharedView {
+                store: memory.shared.clone()?,
+                fixed_len: None,
+            },
+            max_pages: memory.memory.borrow().max_pages()?,
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn revive_wasm_module(bytes: Arc<[u8]>) -> Result<Value, ScriptError> {
+    let meta = validate_wasm_bytes(&bytes).map_err(data_clone_error)?;
+    let state = WasmObject::Module(Rc::new(WasmModuleState { bytes, meta }));
+    Ok(Value::Object(new_object(JsObject::with_class(
+        ObjectClass::Wasm(Rc::new(state)),
+    ))))
+}
+
+pub(super) fn revive_wasm_memory(view: &SharedView, max_pages: u32) -> Result<Value, ScriptError> {
+    let memory = Memory::from_shared(view.store.clone(), max_pages);
+    let state =
+        WasmMemoryState::from_core(Rc::new(RefCell::new(memory)), 0).map_err(data_clone_error)?;
+    Ok(Value::Object(new_object(JsObject::with_class(
+        ObjectClass::Wasm(Rc::new(WasmObject::Memory(state))),
+    ))))
+}
+
 fn wasm_object_of(value: &Value) -> Option<Rc<WasmObject>> {
     let Value::Object(obj) = value else {
         return None;
@@ -1827,7 +1920,7 @@ impl ScriptRuntime {
         let meta =
             validate_wasm_bytes(&bytes).map_err(|err| self.throw_error("CompileError", err))?;
         let state = Rc::new(WasmModuleState {
-            bytes: Rc::from(bytes),
+            bytes: Arc::from(bytes),
             meta,
         });
         let proto = prototype.unwrap_or_else(|| self.intrinsics.wasm.module.clone());
@@ -2741,10 +2834,19 @@ impl ScriptRuntime {
         {
             return Err(self.range_error("WebAssembly.Memory(): invalid memory limits"));
         }
-        let core_mem = Memory::new(Limits {
+        let shared = self.get_property(&desc, "shared")?.truthy();
+        if shared && maximum.is_none() {
+            return Err(self.type_error("WebAssembly.Memory(): a shared memory requires 'maximum'"));
+        }
+        let limits = Limits {
             min: initial,
             max: maximum,
-        })
+        };
+        let core_mem = if shared {
+            Memory::new_shared(limits)
+        } else {
+            Memory::new(limits)
+        }
         .map_err(|e| self.range_error(e))?;
         let state = WasmMemoryState::from_core(Rc::new(RefCell::new(core_mem)), initial)
             .map_err(|e| self.range_error(e))?;
