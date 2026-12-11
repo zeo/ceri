@@ -929,7 +929,10 @@ fn read_memory_type(reader: &mut BinReader<'_>) -> Result<MemoryType, String> {
     {
         return Err("WebAssembly memory limits exceed 65536 pages".to_string());
     }
-    Ok(MemoryType { limits })
+    Ok(MemoryType {
+        limits,
+        shared: false,
+    })
 }
 
 fn read_table_type(reader: &mut BinReader<'_>) -> Result<TableType, String> {

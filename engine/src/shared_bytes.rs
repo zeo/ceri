@@ -102,6 +102,15 @@ impl SharedBytes {
         self.base.as_ptr() as usize
     }
 
+    // adds delta bytes and returns the length before, or None past the capacity
+    pub(crate) fn grow_by(&self, delta: usize) -> Option<usize> {
+        self.len
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |len| {
+                len.checked_add(delta).filter(|next| *next <= self.capacity)
+            })
+            .ok()
+    }
+
     // raises the length to at least len; false past the capacity
     pub(crate) fn grow_to(&self, len: usize) -> bool {
         if len > self.capacity {
@@ -148,6 +157,16 @@ impl SharedBytes {
         };
         for (cell, byte) in cells.iter().zip(bytes) {
             cell.store(*byte, Ordering::Relaxed);
+        }
+        true
+    }
+
+    pub(crate) fn fill(&self, offset: usize, len: usize, value: u8) -> bool {
+        let Some(cells) = self.span(offset, len) else {
+            return false;
+        };
+        for cell in cells {
+            cell.store(value, Ordering::Relaxed);
         }
         true
     }
@@ -418,12 +437,14 @@ mod tests {
         assert!(store.write(1, &[7, 8, 9]));
         assert!(!store.write(2, &[1, 2, 3]));
         assert_eq!(store.read_vec(0, 4), Some(vec![0, 7, 8, 9]));
-        assert!(store.grow_to(8) && store.grow_to(6) && !store.grow_to(9));
+        assert_eq!(store.grow_by(4), Some(4));
+        assert_eq!(store.grow_by(1), None);
+        assert!(store.grow_to(6) && !store.grow_to(9));
         assert_eq!(store.len(), 8);
         assert!(store.copy_within(1, 2, 3));
         assert_eq!(store.read_vec(0, 6), Some(vec![0, 7, 7, 8, 9, 0]));
-        assert!(store.copy_within(2, 1, 3) && !store.copy_within(6, 0, 3));
-        assert_eq!(store.read_vec(0, 8), Some(vec![0, 7, 8, 9, 9, 0, 0, 0]));
+        assert!(store.copy_within(2, 1, 3) && store.fill(6, 2, 5) && !store.fill(7, 2, 5));
+        assert_eq!(store.read_vec(0, 8), Some(vec![0, 7, 8, 9, 9, 0, 5, 5]));
         let mut out = [0; 2];
         assert!(store.read(6, &mut out) && !store.read(7, &mut out));
         assert!(SharedBytes::new(9, 8).is_none());

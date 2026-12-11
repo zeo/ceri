@@ -1,7 +1,12 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::shared_bytes::{AtomicOp, SharedBytes, WaitOutcome, plain_atomic};
 
 static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -173,6 +178,7 @@ pub(crate) struct GlobalType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryType {
     pub(crate) limits: Limits,
+    pub(crate) shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,15 +196,56 @@ pub(crate) enum ExportKind {
     Global(u32),
 }
 
+const OUT_OF_BOUNDS: &str = "WebAssembly memory access out of bounds";
+
 #[derive(Clone)]
 pub(crate) struct Memory {
+    // left empty by a shared memory, so its accesses miss here and go on to the store
     data: Vec<u8>,
     max_pages: Option<u32>,
+    shared: Option<Arc<SharedBytes>>,
 }
 
 impl Memory {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(limits: Limits) -> Result<Self, String> {
+        Ok(Self {
+            data: vec![0; Self::initial_bytes(limits)?],
+            max_pages: limits.max,
+            shared: None,
+        })
+    }
+
+    // a shared memory never moves, so the room for its maximum is taken at once
+    pub(crate) fn new_shared(limits: Limits) -> Result<Self, String> {
+        let byte_len = Self::initial_bytes(limits)?;
+        let max = limits
+            .max
+            .ok_or_else(|| "shared WebAssembly memory must declare a maximum".to_string())?;
+        let capacity = max.min(MAX_WASM_MEMORY_PAGES) as usize * PAGE_SIZE;
+        let store = SharedBytes::new(byte_len, capacity)
+            .ok_or_else(|| "WebAssembly shared memory allocation failed".to_string())?;
+        Ok(Self::from_shared(store, max))
+    }
+
+    // another handle on a shared memory, for the thread its store was sent to
+    pub(crate) fn from_shared(store: Arc<SharedBytes>, max_pages: u32) -> Self {
+        Self {
+            data: Vec::new(),
+            max_pages: Some(max_pages),
+            shared: Some(store),
+        }
+    }
+
+    fn of_type(ty: MemoryType) -> Result<Self, String> {
+        if ty.shared {
+            Self::new_shared(ty.limits)
+        } else {
+            Self::new(ty.limits)
+        }
+    }
+
+    fn initial_bytes(limits: Limits) -> Result<usize, String> {
         if limits.min > SPEC_MAX_MEMORY_PAGES
             || limits.max.is_some_and(|max| max > SPEC_MAX_MEMORY_PAGES)
         {
@@ -213,13 +260,14 @@ impl Memory {
                 limits.min
             ));
         }
-        let byte_len = (limits.min as usize)
+        (limits.min as usize)
             .checked_mul(PAGE_SIZE)
-            .ok_or_else(|| "WebAssembly memory size overflowed".to_string())?;
-        Ok(Self {
-            data: vec![0; byte_len],
-            max_pages: limits.max,
-        })
+            .ok_or_else(|| "WebAssembly memory size overflowed".to_string())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn shared_store(&self) -> Option<&Arc<SharedBytes>> {
+        self.shared.as_ref()
     }
 
     pub(crate) fn pages_count(&self) -> u32 {
@@ -234,18 +282,35 @@ impl Memory {
         self.grow(delta)
     }
 
-    fn limits(&self) -> Limits {
-        Limits {
-            min: self.pages(),
-            max: self.max_pages,
+    fn ty(&self) -> MemoryType {
+        MemoryType {
+            limits: Limits {
+                min: self.pages(),
+                max: self.max_pages,
+            },
+            shared: self.shared.is_some(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.shared {
+            Some(store) => store.len(),
+            None => self.data.len(),
         }
     }
 
     fn pages(&self) -> u32 {
-        (self.data.len() / PAGE_SIZE) as u32
+        (self.len() / PAGE_SIZE) as u32
     }
 
     fn grow(&mut self, delta: u32) -> i32 {
+        if let Some(store) = &self.shared {
+            // past the reserved room the store refuses, which is the host limit at work
+            return (delta as usize)
+                .checked_mul(PAGE_SIZE)
+                .and_then(|bytes| store.grow_by(bytes))
+                .map_or(-1, |old| (old / PAGE_SIZE) as i32);
+        }
         let old = self.pages();
         let Some(new_pages) = old.checked_add(delta) else {
             return -1;
@@ -264,26 +329,71 @@ impl Memory {
         old as i32
     }
 
-    fn slice(&self, addr: u64, len: usize) -> Result<&[u8], String> {
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| "WebAssembly memory access out of bounds".to_string())?;
-        if end > self.data.len() as u64 {
-            return Err("WebAssembly memory access out of bounds".to_string());
+    fn check(&self, addr: u64, len: usize) -> Result<(), String> {
+        if addr.saturating_add(len as u64) > self.len() as u64 {
+            return Err(OUT_OF_BOUNDS.to_string());
         }
-        let start = addr as usize;
-        Ok(&self.data[start..start + len])
+        Ok(())
     }
 
-    fn slice_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| "WebAssembly memory access out of bounds".to_string())?;
-        if end > self.data.len() as u64 {
-            return Err("WebAssembly memory access out of bounds".to_string());
+    fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+        let end = addr.saturating_add(out.len() as u64);
+        if end <= self.data.len() as u64 {
+            out.copy_from_slice(&self.data[addr as usize..end as usize]);
+            return Ok(());
         }
-        let start = addr as usize;
-        Ok(&mut self.data[start..start + len])
+        self.read_shared(addr, out)
+    }
+
+    #[cold]
+    fn read_shared(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+        match (&self.shared, usize::try_from(addr)) {
+            (Some(store), Ok(addr)) if store.read(addr, out) => Ok(()),
+            _ => Err(OUT_OF_BOUNDS.to_string()),
+        }
+    }
+
+    fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String> {
+        let end = addr.saturating_add(bytes.len() as u64);
+        if end <= self.data.len() as u64 {
+            self.data[addr as usize..end as usize].copy_from_slice(bytes);
+            return Ok(());
+        }
+        self.write_shared(addr, bytes)
+    }
+
+    #[cold]
+    fn write_shared(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
+        match (&self.shared, usize::try_from(addr)) {
+            (Some(store), Ok(addr)) if store.write(addr, bytes) => Ok(()),
+            _ => Err(OUT_OF_BOUNDS.to_string()),
+        }
+    }
+
+    // the bulk operations below are given ranges already checked against len
+    fn bytes(&self, start: usize, end: usize) -> Cow<'_, [u8]> {
+        match &self.shared {
+            Some(store) => Cow::Owned(store.read_vec(start, end - start).unwrap_or_default()),
+            None => Cow::Borrowed(&self.data[start..end]),
+        }
+    }
+
+    fn copy_within(&mut self, from: usize, to: usize, len: usize) {
+        match &self.shared {
+            Some(store) => {
+                store.copy_within(from, to, len);
+            }
+            None => self.data.copy_within(from..from + len, to),
+        }
+    }
+
+    fn fill(&mut self, start: usize, end: usize, value: u8) {
+        match &self.shared {
+            Some(store) => {
+                store.fill(start, end - start, value);
+            }
+            None => self.data[start..end].fill(value),
+        }
     }
 }
 
@@ -545,6 +655,19 @@ struct MemArg {
 
 #[derive(Clone, Debug)]
 enum Instr {
+    AtomicNotify(MemArg),
+    AtomicWait {
+        arg: MemArg,
+        wide: bool,
+    },
+    AtomicFence,
+    // a load, store or read-modify-write of width bytes, carried as an i64 when wide
+    Atomic {
+        op: AtomicOp,
+        arg: MemArg,
+        wide: bool,
+        width: u8,
+    },
     Unreachable,
     Nop,
     Block {
@@ -1187,7 +1310,14 @@ fn link_module_resources(
                 tables.push(table.clone());
             }
             (ImportDesc::Memory(required), ImportValue::Memory(memory)) => {
-                if !memory.borrow().limits().matches(&required.limits) {
+                let actual = memory.borrow().ty();
+                if actual.shared != required.shared {
+                    return Err(format!(
+                        "WebAssembly import {}.{} memory sharing incompatible",
+                        import.module, import.name
+                    ));
+                }
+                if !actual.limits.matches(&required.limits) {
                     return Err(format!(
                         "WebAssembly import {}.{} memory limits incompatible",
                         import.module, import.name
@@ -1223,7 +1353,7 @@ fn link_module_resources(
         )?)));
     }
     for memory_type in std::mem::take(&mut parsed.defined_memories) {
-        memories.push(Rc::new(RefCell::new(Memory::new(memory_type.limits)?)));
+        memories.push(Rc::new(RefCell::new(Memory::of_type(memory_type)?)));
     }
     Ok(LinkedResources {
         functions,
@@ -1270,7 +1400,7 @@ fn build_module_store(
         match data.mode {
             DataMode::Active { mem_index, offset } => {
                 let base = eval_const_i32(offset, &linked.globals)? as u32 as u64;
-                let mem_len = linked.memories[mem_index as usize].borrow().data.len() as u64;
+                let mem_len = linked.memories[mem_index as usize].borrow().len() as u64;
                 let end = base
                     .checked_add(data.bytes.len() as u64)
                     .ok_or_else(|| "WebAssembly data segment out of bounds".to_string())?;
@@ -1347,7 +1477,7 @@ fn build_module_store(
         }
         for (mem_index, base, bytes) in active_data {
             let mut memory = store_mut.memories[mem_index].borrow_mut();
-            memory.data[base..base + bytes.len()].copy_from_slice(&bytes);
+            memory.write(base as u64, &bytes)?;
         }
     }
     Ok(Module { inner, store })
@@ -1518,8 +1648,9 @@ impl Module {
             .memories
             .get(index as usize)
             .ok_or_else(|| "WebAssembly memory index out of range".to_string())?;
-        let mem = mem.borrow();
-        Ok(mem.slice(u64::from(offset), len)?.to_vec())
+        let mut bytes = vec![0; len];
+        mem.borrow().read(u64::from(offset), &mut bytes)?;
+        Ok(bytes)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1529,10 +1660,7 @@ impl Module {
             .memories
             .get(index as usize)
             .ok_or_else(|| "WebAssembly memory index out of range".to_string())?;
-        let mut mem = mem.borrow_mut();
-        mem.slice_mut(u64::from(offset), data.len())?
-            .copy_from_slice(data);
-        Ok(())
+        mem.borrow_mut().write(u64::from(offset), data)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1904,6 +2032,10 @@ impl Module {
             | Instr::TableInit { .. }
             | Instr::ElemDrop(_)
             | Instr::TableCopy { .. } => self.exec_bulk(instr, stack),
+            Instr::AtomicNotify(_)
+            | Instr::AtomicWait { .. }
+            | Instr::AtomicFence
+            | Instr::Atomic { .. } => self.exec_atomic(instr, stack),
             Instr::RefNull(_)
             | Instr::RefIsNull
             | Instr::RefFunc(_)
@@ -2207,6 +2339,103 @@ impl Module {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn exec_atomic(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
+        let store = self.store.borrow();
+        let result = match instr {
+            Instr::AtomicNotify(arg) => {
+                let count = pop_i32(stack) as u32;
+                let addr = atomic_addr(pop_i32(stack), arg.offset, 4)?;
+                let mem = store.memories[0].borrow();
+                mem.check(addr, 4)?;
+                // nothing can wait on an unshared memory
+                let woken = mem
+                    .shared
+                    .as_ref()
+                    .map_or(0, |shared| shared.notify(addr as usize, count as usize));
+                Val::I32(woken as i32)
+            }
+            Instr::AtomicWait { arg, wide } => {
+                let timeout = pop_i64(stack);
+                let (expected, width) = if *wide {
+                    (pop_i64(stack) as u64, 8)
+                } else {
+                    (u64::from(pop_i32(stack) as u32), 4)
+                };
+                let addr = atomic_addr(pop_i32(stack), arg.offset, width)?;
+                let shared = {
+                    let mem = store.memories[0].borrow();
+                    mem.check(addr, width)?;
+                    mem.shared.clone()
+                };
+                drop(store);
+                let Some(shared) = shared else {
+                    return Err("WebAssembly atomic wait expected shared memory".to_string());
+                };
+                // a negative timeout waits without end
+                let timeout = u64::try_from(timeout).ok().map(Duration::from_nanos);
+                Val::I32(match shared.wait(addr as usize, width, expected, timeout) {
+                    Some(WaitOutcome::Woken) => 0,
+                    Some(WaitOutcome::NotEqual) => 1,
+                    Some(WaitOutcome::TimedOut) => 2,
+                    Some(WaitOutcome::Stopped) => {
+                        return Err("WebAssembly atomic wait ended with its thread".to_string());
+                    }
+                    None => {
+                        return Err("WebAssembly atomic wait cannot block this thread".to_string());
+                    }
+                })
+            }
+            Instr::Atomic {
+                op,
+                arg,
+                wide,
+                width,
+            } => {
+                let pop = |stack: &mut Vec<Val>| {
+                    if *wide {
+                        pop_i64(stack) as u64
+                    } else {
+                        u64::from(pop_i32(stack) as u32)
+                    }
+                };
+                let replacement = if *op == AtomicOp::CompareExchange {
+                    pop(stack)
+                } else {
+                    0
+                };
+                let operand = if *op == AtomicOp::Load { 0 } else { pop(stack) };
+                let width = usize::from(*width);
+                let addr = atomic_addr(pop_i32(stack), arg.offset, width)?;
+                let mut mem = store.memories[0].borrow_mut();
+                mem.check(addr, width)?;
+                let mem = &mut *mem;
+                let start = addr as usize;
+                let held = match &mem.shared {
+                    Some(shared) => shared
+                        .atomic(start, width, *op, operand, replacement)
+                        .ok_or_else(|| OUT_OF_BOUNDS.to_string())?,
+                    None => plain_atomic(
+                        &mut mem.data[start..start + width],
+                        *op,
+                        operand,
+                        replacement,
+                    ),
+                };
+                if *op == AtomicOp::Store {
+                    return Ok(());
+                }
+                if *wide {
+                    Val::I64(held as i64)
+                } else {
+                    Val::I32(held as u32 as i32)
+                }
+            }
+            _ => return Ok(()),
+        };
+        push_val(stack, result)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exec_bulk(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
         match instr {
             Instr::MemoryInit {
@@ -2220,8 +2449,9 @@ impl Module {
                 let seg = &store.data_segments[*data_index as usize];
                 let mut mem = store.memories[*mem_index as usize].borrow_mut();
                 let (s_end, d_end) =
-                    checked_copy_bounds(s, d, n, seg.len(), mem.data.len(), "memory.init")?;
-                mem.data[d as usize..d_end].copy_from_slice(&seg[s as usize..s_end]);
+                    checked_copy_bounds(s, d, n, seg.len(), mem.len(), "memory.init")?;
+                debug_assert_eq!(d_end - d as usize, s_end - s as usize);
+                mem.write(d, &seg[s as usize..s_end])?;
             }
             Instr::DataDrop(data_index) => {
                 self.store.borrow_mut().data_segments[*data_index as usize].clear();
@@ -2233,21 +2463,15 @@ impl Module {
                 let store = self.store.borrow();
                 if dst_mem == src_mem {
                     let mut mem = store.memories[*dst_mem as usize].borrow_mut();
-                    let len = mem.data.len();
-                    let (s_end, _) = checked_copy_bounds(s, d, n, len, len, "memory.copy")?;
-                    mem.data.copy_within(s as usize..s_end, d as usize);
+                    let len = mem.len();
+                    checked_copy_bounds(s, d, n, len, len, "memory.copy")?;
+                    mem.copy_within(s as usize, d as usize, n as usize);
                 } else {
                     let src = store.memories[*src_mem as usize].borrow();
                     let mut dst = store.memories[*dst_mem as usize].borrow_mut();
-                    let (s_end, d_end) = checked_copy_bounds(
-                        s,
-                        d,
-                        n,
-                        src.data.len(),
-                        dst.data.len(),
-                        "memory.copy",
-                    )?;
-                    dst.data[d as usize..d_end].copy_from_slice(&src.data[s as usize..s_end]);
+                    let (s_end, _) =
+                        checked_copy_bounds(s, d, n, src.len(), dst.len(), "memory.copy")?;
+                    dst.write(d, &src.bytes(s as usize, s_end))?;
                 }
             }
             Instr::MemoryFill(mem_index) => {
@@ -2257,8 +2481,8 @@ impl Module {
                 let store = self.store.borrow();
                 let mut mem = store.memories[*mem_index as usize].borrow_mut();
                 let (_, d_end) =
-                    checked_copy_bounds(0, d, n, n as usize, mem.data.len(), "memory.fill")?;
-                mem.data[d as usize..d_end].fill(val);
+                    checked_copy_bounds(0, d, n, n as usize, mem.len(), "memory.fill")?;
+                mem.fill(d as usize, d_end, val);
             }
             Instr::TableInit {
                 elem_index,
@@ -2574,16 +2798,14 @@ impl Module {
 
     fn load_array<const N: usize>(&self, addr: u64) -> Result<[u8; N], String> {
         let store = self.store.borrow();
-        let mem = store.memories[0].borrow();
-        let slice = mem.slice(addr, N)?;
-        Ok(slice.try_into().expect("exact slice length"))
+        let mut bytes = [0; N];
+        store.memories[0].borrow().read(addr, &mut bytes)?;
+        Ok(bytes)
     }
 
     fn store_bytes(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
         let store = self.store.borrow();
-        let mut mem = store.memories[0].borrow_mut();
-        mem.slice_mut(addr, bytes.len())?.copy_from_slice(bytes);
-        Ok(())
+        store.memories[0].borrow_mut().write(addr, bytes)
     }
 }
 
@@ -3025,6 +3247,14 @@ struct ExecFrame {
 
 fn effective_addr(base: i32, offset: u32) -> u64 {
     u64::from(base as u32) + u64::from(offset)
+}
+
+fn atomic_addr(base: i32, offset: u32, width: usize) -> Result<u64, String> {
+    let addr = effective_addr(base, offset);
+    if !addr.is_multiple_of(width as u64) {
+        return Err("WebAssembly unaligned atomic access".to_string());
+    }
+    Ok(addr)
 }
 
 fn push_val(stack: &mut Vec<Val>, val: Val) -> Result<(), String> {
@@ -4239,15 +4469,20 @@ impl<'a> Validator<'a> {
     }
 
     fn read_memarg(&self, reader: &mut Reader<'_>, max_align: u32) -> Result<MemArg, String> {
+        let (align, arg) = self.read_aligned_memarg(reader)?;
+        if align > max_align {
+            return Err("WebAssembly memory alignment exceeds natural width".to_string());
+        }
+        Ok(arg)
+    }
+
+    fn read_aligned_memarg(&self, reader: &mut Reader<'_>) -> Result<(u32, MemArg), String> {
         if self.ctx.memory_count == 0 {
             return Err("WebAssembly memory instruction without a declared memory".to_string());
         }
         let align = reader.read_u32()?;
         let offset = reader.read_u32()?;
-        if align > max_align {
-            return Err("WebAssembly memory alignment exceeds natural width".to_string());
-        }
-        Ok(MemArg { offset })
+        Ok((align, MemArg { offset }))
     }
 
     fn validate_load(
@@ -4834,6 +5069,87 @@ impl<'a> Validator<'a> {
     }
 
     #[inline(never)]
+    fn decode_prefix_fe(&mut self, reader: &mut Reader<'_>) -> Result<(), String> {
+        use ValueType::{I32, I64};
+        let sub = reader.read_u32()?;
+        if sub == 0x03 {
+            if reader.read_u8()? != 0 {
+                return Err("WebAssembly atomic.fence reserved byte must be zero".to_string());
+            }
+            self.code.push(Instr::AtomicFence);
+            return Ok(());
+        }
+        // each family lists its seven forms in this order of value type and access width
+        const FORMS: [(ValueType, u8); 7] = [
+            (I32, 4),
+            (I64, 8),
+            (I32, 1),
+            (I32, 2),
+            (I64, 1),
+            (I64, 2),
+            (I64, 4),
+        ];
+        let family = match sub {
+            0x00..=0x02 => None,
+            0x10..=0x16 => Some((AtomicOp::Load, 0x10)),
+            0x17..=0x1d => Some((AtomicOp::Store, 0x17)),
+            0x1e..=0x24 => Some((AtomicOp::Add, 0x1e)),
+            0x25..=0x2b => Some((AtomicOp::Sub, 0x25)),
+            0x2c..=0x32 => Some((AtomicOp::And, 0x2c)),
+            0x33..=0x39 => Some((AtomicOp::Or, 0x33)),
+            0x3a..=0x40 => Some((AtomicOp::Xor, 0x3a)),
+            0x41..=0x47 => Some((AtomicOp::Exchange, 0x41)),
+            0x48..=0x4e => Some((AtomicOp::CompareExchange, 0x48)),
+            other => return Err(format!("unsupported WebAssembly 0xfe sub-opcode {other}")),
+        };
+        let (ty, width) = match family {
+            Some((_, first)) => FORMS[(sub - first) as usize],
+            None if sub == 0x02 => (I64, 8),
+            None => (I32, 4),
+        };
+        // unlike a plain access, an atomic one must state exactly its natural alignment
+        let (align, arg) = self.read_aligned_memarg(reader)?;
+        if align != width.trailing_zeros() {
+            return Err("WebAssembly atomic alignment must equal natural width".to_string());
+        }
+        let wide = ty == I64;
+        match family {
+            None if sub == 0x00 => {
+                self.pop_expect(I32)?;
+                self.pop_expect(I32)?;
+                self.push_val(Some(I32));
+                self.code.push(Instr::AtomicNotify(arg));
+            }
+            None => {
+                self.pop_expect(I64)?;
+                self.pop_expect(ty)?;
+                self.pop_expect(I32)?;
+                self.push_val(Some(I32));
+                self.code.push(Instr::AtomicWait { arg, wide });
+            }
+            Some((op, _)) => {
+                if op == AtomicOp::CompareExchange {
+                    self.pop_expect(ty)?;
+                }
+                if op != AtomicOp::Load {
+                    self.pop_expect(ty)?;
+                }
+                self.pop_expect(I32)?;
+                if op != AtomicOp::Store {
+                    self.push_val(Some(ty));
+                }
+                self.code.push(Instr::Atomic {
+                    op,
+                    arg,
+                    wide,
+                    width,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn decode_fc_memory(&mut self, sub: u32, reader: &mut Reader<'_>) -> Result<(), String> {
         match sub {
             8 => {
@@ -5370,6 +5686,7 @@ fn decode_and_validate(
             0x45..=0xc4 => v.decode_numeric(opcode)?,
             0xd0..=0xd2 => v.decode_ref(opcode, &mut reader)?,
             0xfc => v.decode_prefix_fc(&mut reader)?,
+            0xfe => v.decode_prefix_fe(&mut reader)?,
             0xfd => v.decode_prefix_fd(&mut reader)?,
             other => return Err(format!("unsupported WebAssembly opcode 0x{other:02x}")),
         }
@@ -5510,7 +5827,12 @@ fn parse_const_expr(reader: &mut Reader<'_>) -> Result<ConstExpr, String> {
 }
 
 fn parse_limits(reader: &mut Reader<'_>) -> Result<Limits, String> {
-    match reader.read_u8()? {
+    let flag = reader.read_u8()?;
+    parse_flagged_limits(reader, flag)
+}
+
+fn parse_flagged_limits(reader: &mut Reader<'_>, flag: u8) -> Result<Limits, String> {
+    match flag {
         0x00 => Ok(Limits {
             min: reader.read_u32()?,
             max: None,
@@ -5537,13 +5859,19 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<TableType, String> {
 }
 
 fn parse_memory_type(reader: &mut Reader<'_>) -> Result<MemoryType, String> {
-    let limits = parse_limits(reader)?;
+    let flag = reader.read_u8()?;
+    if flag == 0x02 {
+        return Err("shared WebAssembly memory must declare a maximum".to_string());
+    }
+    // bit 1 of the flag marks a memory of the threads proposal as shared
+    let shared = flag == 0x03;
+    let limits = parse_flagged_limits(reader, if shared { 0x01 } else { flag })?;
     if limits.min > SPEC_MAX_MEMORY_PAGES
         || limits.max.is_some_and(|max| max > SPEC_MAX_MEMORY_PAGES)
     {
         return Err("WebAssembly memory limits exceed 65536 pages".to_string());
     }
-    Ok(MemoryType { limits })
+    Ok(MemoryType { limits, shared })
 }
 
 fn parse_global_type(reader: &mut Reader<'_>) -> Result<GlobalType, String> {
@@ -8960,5 +9288,467 @@ mod tests {
                 .expect("typed select with 2 types")
                 .contains("one value type")
         );
+    }
+    type TestFunc<'a> = (&'a str, &'a [u8], &'a [u8], Vec<u8>);
+
+    // a module over one memory, defined or imported as env.mem, exporting each function
+    fn memory_module(memory: &[u8], imported: bool, funcs: &[TestFunc<'_>]) -> Vec<u8> {
+        let index = |i: usize| {
+            let mut out = Vec::new();
+            leb_u32(i as u32, &mut out);
+            out
+        };
+        let types: Vec<_> = funcs.iter().map(|f| func_type(f.1, f.2)).collect();
+        let mut sections = vec![section(1, &vec_bytes(&types))];
+        if imported {
+            let mut import = name_bytes("env");
+            import.extend(name_bytes("mem"));
+            import.push(0x02);
+            import.extend_from_slice(memory);
+            sections.push(section(2, &vec_bytes(&[import])));
+        }
+        let indices: Vec<_> = (0..funcs.len()).map(index).collect();
+        sections.push(section(3, &vec_bytes(&indices)));
+        if !imported {
+            sections.push(section(5, &vec_bytes(&[memory.to_vec()])));
+        }
+        let exports: Vec<_> = funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| export_entry(f.0, 0, i as u32))
+            .collect();
+        sections.push(section(7, &vec_bytes(&exports)));
+        let bodies: Vec<_> = funcs.iter().map(|f| body_bytes(&[], &f.3)).collect();
+        sections.push(section(10, &vec_bytes(&bodies)));
+        assemble(&sections)
+    }
+
+    const I32: u8 = 0x7f;
+    const I64: u8 = 0x7e;
+    const SHARED_ONE_PAGE: [u8; 3] = [0x03, 1, 1];
+
+    fn thread_funcs() -> Vec<TestFunc<'static>> {
+        vec![
+            ("load8", &[I32], &[I32], vec![0x20, 0, 0xfe, 0x12, 0, 0]),
+            ("load16", &[I32], &[I32], vec![0x20, 0, 0xfe, 0x13, 1, 0]),
+            (
+                "store64",
+                &[I32, I64],
+                &[],
+                vec![0x20, 0, 0x20, 1, 0xfe, 0x18, 3, 0],
+            ),
+            (
+                "wait32",
+                &[I32, I32, I64],
+                &[I32],
+                vec![0x20, 0, 0x20, 1, 0x20, 2, 0xfe, 0x01, 2, 0],
+            ),
+            (
+                "wait64",
+                &[I32, I64, I64],
+                &[I32],
+                vec![0x20, 0, 0x20, 1, 0x20, 2, 0xfe, 0x02, 3, 0],
+            ),
+            (
+                "notify",
+                &[I32, I32],
+                &[I32],
+                vec![0x20, 0, 0x20, 1, 0xfe, 0x00, 2, 0],
+            ),
+            ("fence", &[], &[], vec![0xfe, 0x03, 0]),
+            ("grow", &[I32], &[I32], vec![0x20, 0, 0x40, 0]),
+            ("size", &[], &[I32], vec![0x3f, 0]),
+            ("load32", &[I32], &[I32], vec![0x20, 0, 0x28, 2, 0]),
+            (
+                "store32",
+                &[I32, I32],
+                &[],
+                vec![0x20, 0, 0x20, 1, 0x36, 2, 0],
+            ),
+            (
+                "fill",
+                &[I32, I32, I32],
+                &[],
+                vec![0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 0x0b, 0],
+            ),
+            (
+                "copy",
+                &[I32, I32, I32],
+                &[],
+                vec![0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 0x0a, 0, 0],
+            ),
+            // adds one to the word at 0, atomically, as many times as its argument says
+            (
+                "add_loop",
+                &[I32],
+                &[],
+                vec![
+                    0x03, 0x40, 0x41, 0, 0x41, 1, 0xfe, 0x1e, 2, 0, 0x1a, 0x20, 0, 0x41, 1, 0x6b,
+                    0x22, 0, 0x0d, 0, 0x0b,
+                ],
+            ),
+            (
+                "spin",
+                &[],
+                &[],
+                vec![
+                    0x03, 0x40, 0x41, 0, 0x41, 1, 0xfe, 0x1e, 2, 0, 0x1a, 0x0c, 0, 0x0b,
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_atomic_access_matches_its_plain_form_on_shared_and_unshared_memory() {
+        let families = [
+            (0x10, AtomicOp::Load),
+            (0x17, AtomicOp::Store),
+            (0x1e, AtomicOp::Add),
+            (0x25, AtomicOp::Sub),
+            (0x2c, AtomicOp::And),
+            (0x33, AtomicOp::Or),
+            (0x3a, AtomicOp::Xor),
+            (0x41, AtomicOp::Exchange),
+            (0x48, AtomicOp::CompareExchange),
+        ];
+        let forms = [
+            (false, 4usize),
+            (true, 8),
+            (false, 1),
+            (false, 2),
+            (true, 1),
+            (true, 2),
+            (true, 4),
+        ];
+        let mut ops = Vec::new();
+        for (first, op) in families {
+            for (form, (wide, width)) in forms.into_iter().enumerate() {
+                let mut code = vec![0x20, 0];
+                if op != AtomicOp::Load {
+                    code.extend([0x20, 1]);
+                }
+                if op == AtomicOp::CompareExchange {
+                    code.extend([0x20, 2]);
+                }
+                code.extend([0xfe, first + form as u8, width.trailing_zeros() as u8, 0]);
+                // a store leaves nothing, so its function hands back the operand
+                if op == AtomicOp::Store {
+                    code.extend([0x20, 1]);
+                }
+                ops.push((
+                    format!("op{:02x}", first + form as u8),
+                    op,
+                    wide,
+                    width,
+                    code,
+                ));
+            }
+        }
+        let funcs: Vec<TestFunc<'_>> = ops
+            .iter()
+            .map(|(name, _, wide, _, code)| {
+                let (params, results): (&[u8], &[u8]) = if *wide {
+                    (&[I32, I64, I64], &[I64])
+                } else {
+                    (&[I32, I32, I32], &[I32])
+                };
+                (name.as_str(), params, results, code.clone())
+            })
+            .collect();
+        assert_eq!(funcs.len(), 63);
+        let seed = 0x8877_6655_4433_2211_u64;
+        let replacement = 0x0123_4567_89ab_cdef_u64;
+        for memory in [&[0x00, 1][..], &SHARED_ONE_PAGE] {
+            let m = Module::instantiate(&memory_module(memory, false, &funcs))
+                .expect("every atomic instruction validates");
+            for (name, op, wide, width, _) in &ops {
+                // the second round hands compareExchange the value it will find
+                for operand in [0xf0e1_d2c3_b4a5_9687_u64, seed] {
+                    let typed = |value: u64| {
+                        if *wide {
+                            Val::I64(value as i64)
+                        } else {
+                            Val::I32(value as u32 as i32)
+                        }
+                    };
+                    m.write_memory(0, 16, &seed.to_le_bytes()).unwrap();
+                    let mut model = seed.to_le_bytes();
+                    let held = plain_atomic(&mut model[..*width], *op, operand, replacement);
+                    let expected = if *op == AtomicOp::Store {
+                        operand
+                    } else {
+                        held
+                    };
+                    let result = m
+                        .call(name, &[Val::I32(16), typed(operand), typed(replacement)])
+                        .unwrap();
+                    assert_eq!(result, vec![typed(expected)], "{name} {op:?} {width}");
+                    assert_eq!(m.read_memory(0, 16, 8).unwrap(), model, "{name} {op:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_accesses_trap_when_unaligned_or_out_of_bounds_and_reject_other_alignments() {
+        for memory in [&[0x00, 1][..], &SHARED_ONE_PAGE] {
+            let m = Module::instantiate(&memory_module(memory, false, &thread_funcs())).unwrap();
+            let trap = |name: &str, arguments: &[Val]| m.call(name, arguments).unwrap_err();
+            assert_eq!(m.call("load8", &[Val::I32(65535)]), Ok(vec![Val::I32(0)]));
+            assert!(trap("load16", &[Val::I32(3)]).contains("unaligned atomic"));
+            assert!(trap("store64", &[Val::I32(4), Val::I64(1)]).contains("unaligned atomic"));
+            assert!(trap("notify", &[Val::I32(2), Val::I32(1)]).contains("unaligned atomic"));
+            let wait = [Val::I32(6), Val::I32(0), Val::I64(0)];
+            assert!(trap("wait32", &wait).contains("unaligned atomic"));
+            assert!(trap("load8", &[Val::I32(65536)]).contains("out of bounds"));
+            assert!(trap("load16", &[Val::I32(-2)]).contains("out of bounds"));
+            assert!(trap("store64", &[Val::I32(65536), Val::I64(1)]).contains("out of bounds"));
+            assert!(trap("notify", &[Val::I32(65536), Val::I32(1)]).contains("out of bounds"));
+            let wait = [Val::I32(65536), Val::I64(0), Val::I64(0)];
+            assert!(trap("wait64", &wait).contains("out of bounds"));
+            assert_eq!(m.call("fence", &[]), Ok(vec![]));
+            let spun = m.call_with_fuel("spin", &[], 500).unwrap_err();
+            assert!(spun.contains("fuel exhausted"), "unexpected error: {spun}");
+        }
+        let invalid = |code: Vec<u8>| {
+            Module::instantiate(&memory_module(
+                &SHARED_ONE_PAGE,
+                false,
+                &[("f", &[I32], &[I32], code)],
+            ))
+            .err()
+            .expect("the function must not validate")
+        };
+        for align in [0, 2] {
+            let error = invalid(vec![0x20, 0, 0xfe, 0x13, align, 0]);
+            assert!(
+                error.contains("atomic alignment"),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(invalid(vec![0x20, 0, 0xfe, 0x4f, 2, 0]).contains("0xfe sub-opcode 79"));
+        assert!(invalid(vec![0x20, 0, 0xfe, 0x03, 1]).contains("reserved byte"));
+        // the operand of a 64-bit store is not an i32
+        assert!(
+            Module::instantiate(&memory_module(
+                &SHARED_ONE_PAGE,
+                false,
+                &[(
+                    "f",
+                    &[I32, I32],
+                    &[],
+                    vec![0x20, 0, 0x20, 1, 0xfe, 0x18, 3, 0]
+                )],
+            ))
+            .is_err()
+        );
+        let no_memory = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[I32], &[I32])])),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(
+                10,
+                &vec_bytes(&[body_bytes(&[], &[0x20, 0, 0xfe, 0x10, 2, 0])]),
+            ),
+        ]);
+        assert!(Module::instantiate(&no_memory).is_err());
+    }
+
+    #[test]
+    fn shared_memory_needs_a_maximum_and_links_only_to_shared_imports() {
+        let define = |memory: &[u8]| Module::instantiate(&memory_module(memory, false, &[]));
+        assert!(
+            define(&[0x02, 1])
+                .err()
+                .unwrap()
+                .contains("must declare a maximum")
+        );
+        assert!(
+            define(&[0x03, 2, 1])
+                .err()
+                .unwrap()
+                .contains("minimum exceeds maximum")
+        );
+        assert!(
+            define(&[0x04, 1])
+                .err()
+                .unwrap()
+                .contains("limits flag 0x04")
+        );
+        let shared_table = assemble(&[section(4, &vec_bytes(&[vec![0x70, 0x03, 1, 1]]))]);
+        assert!(
+            Module::instantiate(&shared_table)
+                .err()
+                .unwrap()
+                .contains("limits flag 0x03")
+        );
+        assert!(Memory::new_shared(Limits { min: 1, max: None }).is_err());
+
+        let limits = Limits {
+            min: 1,
+            max: Some(2),
+        };
+        let link = |memory: &[u8], given: Memory| {
+            let mut imports = Imports::default();
+            imports.add_memory("env", "mem", Rc::new(RefCell::new(given)));
+            Module::instantiate_with_imports(
+                &memory_module(memory, true, &thread_funcs()),
+                &imports,
+            )
+        };
+        let unshared_given = link(&[0x03, 1, 2], Memory::new(limits).unwrap());
+        assert!(
+            unshared_given
+                .err()
+                .unwrap()
+                .contains("memory sharing incompatible")
+        );
+        let shared_given = link(&[0x01, 1, 2], Memory::new_shared(limits).unwrap());
+        assert!(
+            shared_given
+                .err()
+                .unwrap()
+                .contains("memory sharing incompatible")
+        );
+        let too_small = link(&[0x03, 2, 2], Memory::new_shared(limits).unwrap());
+        assert!(
+            too_small
+                .err()
+                .unwrap()
+                .contains("memory limits incompatible")
+        );
+
+        let m = link(&[0x03, 1, 2], Memory::new_shared(limits).unwrap()).unwrap();
+        assert_eq!(m.call("grow", &[Val::I32(1)]), Ok(vec![Val::I32(1)]));
+        assert_eq!(m.call("grow", &[Val::I32(1)]), Ok(vec![Val::I32(-1)]));
+        assert_eq!(m.call("size", &[]), Ok(vec![Val::I32(2)]));
+        // plain and bulk accesses reach the grown page of the shared store
+        m.call("store32", &[Val::I32(131068), Val::I32(0x0403_0201)])
+            .unwrap();
+        m.call("fill", &[Val::I32(8), Val::I32(7), Val::I32(4)])
+            .unwrap();
+        m.call("copy", &[Val::I32(10), Val::I32(131068), Val::I32(4)])
+            .unwrap();
+        assert_eq!(
+            m.call("load32", &[Val::I32(131068)]),
+            Ok(vec![Val::I32(0x0403_0201)])
+        );
+        assert_eq!(m.read_memory(0, 8, 6).unwrap(), [7, 7, 1, 2, 3, 4]);
+        assert!(
+            m.call("load32", &[Val::I32(131069)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            m.call("fill", &[Val::I32(131070), Val::I32(1), Val::I32(3)])
+                .is_err()
+        );
+
+        // an active data segment lands in a shared memory the module defines
+        let mut data = vec![0x00, 0x41, 3, 0x0b];
+        data.extend(vec_bytes(&[vec![9], vec![8]]));
+        let with_data = assemble(&[
+            section(5, &vec_bytes(&[SHARED_ONE_PAGE.to_vec()])),
+            section(11, &vec_bytes(&[data])),
+        ]);
+        let m = Module::instantiate(&with_data).unwrap();
+        assert_eq!(m.read_memory(0, 2, 4).unwrap(), [0, 9, 8, 0]);
+    }
+
+    #[test]
+    fn waits_trap_on_unshared_memory_and_on_a_thread_that_may_not_block() {
+        let unshared = Module::instantiate(&memory_module(&[0x00, 1], false, &thread_funcs()));
+        let unshared = unshared.unwrap();
+        let wait32 = [Val::I32(8), Val::I32(0), Val::I64(0)];
+        let wait64 = [Val::I32(8), Val::I64(0), Val::I64(0)];
+        for (name, arguments) in [("wait32", &wait32), ("wait64", &wait64)] {
+            let trap = unshared.call(name, arguments).unwrap_err();
+            assert!(
+                trap.contains("expected shared memory"),
+                "unexpected error: {trap}"
+            );
+        }
+        assert_eq!(
+            unshared.call("notify", &[Val::I32(8), Val::I32(9)]),
+            Ok(vec![Val::I32(0)])
+        );
+        // a test thread stands for the window thread here, having never asked to block
+        let shared = Module::instantiate(&memory_module(&SHARED_ONE_PAGE, false, &thread_funcs()));
+        let trap = shared.unwrap().call("wait32", &wait32).unwrap_err();
+        assert!(
+            trap.contains("cannot block this thread"),
+            "unexpected error: {trap}"
+        );
+    }
+
+    #[test]
+    fn threads_share_one_memory_for_atomic_adds_and_wake_each_other() {
+        use crate::shared_bytes::allow_blocking;
+        use std::sync::atomic::AtomicBool;
+        const ADDS: i32 = 20_000;
+        let limits = Limits {
+            min: 1,
+            max: Some(1),
+        };
+        let store = Memory::new_shared(limits)
+            .unwrap()
+            .shared_store()
+            .expect("a shared memory has a store")
+            .clone();
+        let bytes = memory_module(&SHARED_ONE_PAGE, true, &thread_funcs());
+        let instantiate = |store: &Arc<SharedBytes>| {
+            let memory = Memory::from_shared(store.clone(), 1);
+            let mut imports = Imports::default();
+            imports.add_memory("env", "mem", Rc::new(RefCell::new(memory)));
+            Module::instantiate_with_imports(&bytes, &imports).expect("the module links")
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let adders: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let m = instantiate(&store);
+                        m.call("add_loop", &[Val::I32(ADDS)]).unwrap();
+                    })
+                })
+                .collect();
+            for adder in adders {
+                adder.join().expect("an adding thread finishes");
+            }
+            let main = instantiate(&store);
+            assert_eq!(
+                main.call("load32", &[Val::I32(0)]),
+                Ok(vec![Val::I32(2 * ADDS)])
+            );
+
+            let sleeper = scope.spawn(|| {
+                allow_blocking(stop.clone());
+                let m = instantiate(&store);
+                // a result is the code the wait left, or the message of its trap
+                let wait = |name: &str, addr: i32, expected: Val, timeout: i64| {
+                    let arguments = [Val::I32(addr), expected, Val::I64(timeout)];
+                    match m.call(name, &arguments).as_deref() {
+                        Ok([Val::I32(code)]) => Ok(*code),
+                        Ok(other) => Err(format!("unexpected results {other:?}")),
+                        Err(trap) => Err(trap.to_string()),
+                    }
+                };
+                // the timed wait sits at an address the other thread never notifies
+                let results = [
+                    wait("wait32", 8, Val::I32(1), -1),
+                    wait("wait64", 16, Val::I64(0), 1_000_000),
+                    wait("wait32", 8, Val::I32(0), -1),
+                ];
+                // only the stop flag ends this last wait
+                let stopped = wait("wait64", 8, Val::I64(0), -1);
+                (results, stopped)
+            });
+            while main.call("notify", &[Val::I32(8), Val::I32(1)]) != Ok(vec![Val::I32(1)]) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(true, Ordering::Release);
+            let (results, stopped) = sleeper.join().expect("the sleeping thread finishes");
+            assert_eq!(results, [Ok(1), Ok(2), Ok(0)]);
+            assert!(stopped.unwrap_err().contains("ended with its thread"));
+        });
     }
 }
