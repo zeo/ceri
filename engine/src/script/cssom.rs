@@ -371,18 +371,25 @@ impl ScriptRuntime {
         ))
     }
 
-    // the sheet of a style element in the document, the same object each time
+    // whether the node is a style element or a stylesheet link in a document or shadow tree
+    pub(super) fn owns_style_sheet(&self, node: NodeId) -> bool {
+        let document = self.document.borrow();
+        let root = document.tree_root(node);
+        document.element(node).is_some_and(|element| {
+            element.name == "style"
+                || (element.name == "link"
+                    && element.attr("href").is_some()
+                    && element.attr("rel").is_some_and(|rel| {
+                        rel.split_ascii_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                    }))
+        }) && (matches!(document.kind(root), Some(crate::dom::NodeKind::Document))
+            || document.shadow_host(root).is_some())
+    }
+
+    // the sheet of a style element or stylesheet link, the same object each time
     pub(super) fn style_sheet_of(&mut self, node: NodeId) -> Value {
-        let connected = {
-            let document = self.document.borrow();
-            let root = document.tree_root(node);
-            document
-                .element(node)
-                .is_some_and(|element| element.name == "style")
-                && (matches!(document.kind(root), Some(crate::dom::NodeKind::Document))
-                    || document.shadow_host(root).is_some())
-        };
-        if !connected {
+        if !self.owns_style_sheet(node) {
             return Value::Null;
         }
         if let Some(sheet) = self.sheet_objects.borrow().get(&node) {
@@ -394,7 +401,8 @@ impl ScriptRuntime {
         Value::Object(sheet)
     }
 
-    // the sheets of the style elements in a document or shadow root, in tree order
+    // the sheets of the style elements and stylesheet links in a document or shadow root, in
+    // tree order
     pub(super) fn style_sheets_of(&mut self, root: NodeId) -> Value {
         let nodes: Vec<NodeId> = {
             let document = self.document.borrow();
@@ -403,7 +411,7 @@ impl ScriptRuntime {
                 .filter(|&node| {
                     document
                         .element(node)
-                        .is_some_and(|element| element.name == "style")
+                        .is_some_and(|element| matches!(element.name.as_str(), "style" | "link"))
                 })
                 .collect()
         };
@@ -418,11 +426,29 @@ impl ScriptRuntime {
     fn sheet_rule_list(&self, state: &SheetState) -> Vec<String> {
         match state.owner {
             Some(node) => {
-                let document = self.document.borrow();
-                match document.cssom_rules(node) {
-                    Some(rules) => rules.clone(),
-                    None => split_rules(&document.text_content(node)),
+                if let Some(rules) = self.document.borrow().cssom_rules(node) {
+                    return rules.clone();
                 }
+                let href = {
+                    let document = self.document.borrow();
+                    match document.element(node) {
+                        Some(element) if element.name == "link" => element.attr("href"),
+                        _ => return split_rules(&document.text_content(node)),
+                    }
+                    .map(str::to_string)
+                };
+                // a link's rules are the text its stylesheet loaded as
+                self.refresh_stylesheet();
+                let inputs = self.layout_inputs.as_ref().map(|inputs| inputs.borrow());
+                let loaded =
+                    inputs
+                        .iter()
+                        .flat_map(|inputs| &inputs.sheets)
+                        .find(|((_, source, _), _)| {
+                            matches!(source, crate::dom::StylesheetSource::External(reference)
+                            if Some(reference) == href.as_ref())
+                        });
+                loaded.map_or_else(Vec::new, |(_, text)| split_rules(text))
             }
             None => state.rules.borrow().clone(),
         }
@@ -741,7 +767,17 @@ impl ScriptRuntime {
                     ),
                 ]))
             }
-            M::Href => Ok(Value::Null),
+            M::Href => Ok(state
+                .owner
+                .and_then(|node| {
+                    let document = self.document.borrow();
+                    let element = document.element(node).filter(|el| el.name == "link")?;
+                    element.attr("href").map(str::to_string)
+                })
+                .map_or(Value::Null, |href| {
+                    let resolved = self.resolve_document_url(&href);
+                    Value::String(resolved.map_or(href, |url| url.to_string()).into())
+                })),
             M::Title => Ok(state
                 .owner
                 .and_then(|node| {

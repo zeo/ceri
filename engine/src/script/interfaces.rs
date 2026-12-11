@@ -893,7 +893,14 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLLinkElement",
         parent: "HTMLElement",
-        members: &[("href", Url("href")), ("rel", Attr("rel")), ("relList", ReadOnly)],
+        members: &[
+            ("href", Url("href")),
+            ("rel", Attr("rel")),
+            ("relList", ReadOnly),
+            ("sheet", ReadOnly),
+            ("media", Attr("media")),
+            ("disabled", ReadWrite),
+        ],
     },
     Interface {
         name: "HTMLStyleElement",
@@ -2144,6 +2151,15 @@ impl ScriptRuntime {
                 }
             }
             ("sheet", Access::Get) => self.style_sheet_of(node),
+            ("disabled", Access::Get) if self.owns_style_sheet(node) => {
+                Value::Bool(self.document.borrow().sheet_disabled(node))
+            }
+            ("disabled", Access::Set) if self.owns_style_sheet(node) => {
+                self.document
+                    .borrow_mut()
+                    .set_sheet_disabled(node, first.truthy());
+                Value::Undefined
+            }
             ("contentWindow", Access::Get) | ("contentDocument", Access::Get) if !on_document => {
                 Value::Null
             }

@@ -5251,6 +5251,13 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
         .stylesheet_elements()
         .into_iter()
         .map(|(node, source)| {
+            // rules a script wrote into a link's sheet stand in for what the link loaded
+            let source = match (&source, document.cssom_rules(node)) {
+                (StylesheetSource::External(_), Some(rules)) => {
+                    StylesheetSource::Cssom(rules.join("\n"))
+                }
+                _ => source,
+            };
             (
                 document.attribute(node, "nonce").map(str::to_string),
                 source,
@@ -5260,9 +5267,9 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
         .collect()
 }
 
-// a sheet's text as it joins the others in one text: whatever it leaves open is closed, so
-// it ends where it ends, and it sits inside its element's media query when that has one
-fn sealed_sheet(mut text: String, media: Option<&str>) -> String {
+// a sheet's text with whatever it leaves open closed, so that joined to the others in one
+// text it ends where it ends
+fn sealed_sheet(mut text: String) -> String {
     let bytes = text.as_bytes();
     let mut closers = Vec::new();
     let mut quote = None;
@@ -5318,13 +5325,7 @@ fn sealed_sheet(mut text: String, media: Option<&str>) -> String {
         Some(false) => text.push_str("{}"),
         None => {}
     }
-    match media.map(str::trim) {
-        None | Some("") => text,
-        Some(media) if media.eq_ignore_ascii_case("all") => text,
-        // a query that could close the block around the sheet is not a query
-        Some(media) if media.contains(['{', '}', ';']) => String::new(),
-        Some(media) => format!("@media {media} {{\n{text}\n}}"),
-    }
+    text
 }
 
 // one style element's or stylesheet link's text with its imports spliced in, or none when the
@@ -5332,7 +5333,7 @@ fn sealed_sheet(mut text: String, media: Option<&str>) -> String {
 fn load_sheet(
     load: LoadResource,
     base: &AppUrl,
-    (nonce, source, media): &SheetSource,
+    (nonce, source, _): &SheetSource,
     policies: &Policies,
 ) -> Result<Option<String>, NavigationError> {
     let element = Initiator {
@@ -5370,7 +5371,7 @@ fn load_sheet(
             expand_imports(load, text, &url, 0, policies)
         }
     };
-    Ok(Some(sealed_sheet(text, media.as_deref())))
+    Ok(Some(sealed_sheet(text)))
 }
 
 // a byte offset in a document as the devtools protocol's zero-based line and UTF-16 column
@@ -5383,11 +5384,20 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
     (line as u32, column as u32)
 }
 
+// the sheets as one text, each inside its element's media query when that has one
 fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
     sheets
         .iter()
-        .map(|(_, text)| text.as_str())
-        .filter(|text| !text.is_empty())
+        .filter(|(_, text)| !text.is_empty())
+        .filter_map(|((_, _, media), text)| {
+            Some(match media.as_deref().map(str::trim) {
+                None | Some("") => std::borrow::Cow::Borrowed(text.as_str()),
+                Some(media) if media.eq_ignore_ascii_case("all") => text.as_str().into(),
+                // a query that could close the block around the sheet is not a query
+                Some(media) if media.contains(['{', '}', ';']) => return None,
+                Some(media) => format!("@media {media} {{\n{text}\n}}").into(),
+            })
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -12364,6 +12374,88 @@ A</div>
             )
             .expect("the script should run");
         assert_eq!(wrong, "");
+    }
+
+    #[test]
+    fn a_stylesheet_link_has_a_sheet_scripts_can_read_write_and_turn_off() {
+        let mut resources = bundle(
+            r##"<style>div { width: 40px; height: 1px }</style>
+            <link id="link" rel="stylesheet" href="/linked.css"><link rel="icon" href="/icon.png">
+            <div id="linked"></div><div id="added"></div>"##,
+        );
+        resources
+            .insert(
+                "/linked.css",
+                "text/css",
+                b"#linked { width: 60px }".to_vec(),
+            )
+            .expect("stylesheet should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let widths = |browser: &Browser| -> Vec<f32> {
+            browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 400.0,
+                })
+                .expect("layout should build")
+                .body()
+                .children
+                .iter()
+                .map(|child| child.rect.width)
+                .collect()
+        };
+        assert_eq!(widths(&browser), [60.0, 40.0]);
+        let wrong = browser
+            .evaluate_script(
+                r##"const link = document.getElementById("link");
+                const sheets = [...document.styleSheets];
+                Object.entries({
+                    sheet: link.sheet instanceof CSSStyleSheet && link.sheet === link.sheet,
+                    owner: link.sheet.ownerNode === link,
+                    href: link.sheet.href === "https://app.ceri.invalid/linked.css",
+                    rules: link.sheet.cssRules.length === 1
+                        && link.sheet.cssRules[0].selectorText === "#linked",
+                    listed: sheets.length === 3 && sheets[2] === link.sheet,
+                    media: link.media === "" && link.sheet.media.mediaText === "",
+                    disabled: link.disabled === false && link.sheet.disabled === false,
+                    icon: document.querySelector("[rel=icon]").sheet === null,
+                }).filter(([, ok]) => !ok).map(([name]) => name).join()"##,
+            )
+            .expect("the script should run");
+        assert_eq!(wrong, "");
+        let step = |browser: &mut Browser, script: &str| {
+            browser
+                .evaluate_script(script)
+                .expect("the script should run");
+            widths(browser)
+        };
+        let link = r#"document.getElementById("link")"#;
+        assert_eq!(
+            step(&mut browser, &format!("{link}.disabled = true")),
+            [40.0, 40.0]
+        );
+        assert_eq!(
+            step(&mut browser, &format!("{link}.sheet.disabled = false")),
+            [60.0, 40.0]
+        );
+        assert_eq!(
+            step(&mut browser, &format!(r#"{link}.media = "print""#)),
+            [40.0, 40.0]
+        );
+        assert_eq!(
+            step(&mut browser, &format!(r#"{link}.media = "screen""#)),
+            [60.0, 40.0]
+        );
+        assert_eq!(
+            step(
+                &mut browser,
+                &format!(r##"{link}.sheet.insertRule("#added {{ width: 70px }}", 1)"##)
+            ),
+            [60.0, 70.0]
+        );
     }
 
     #[test]
