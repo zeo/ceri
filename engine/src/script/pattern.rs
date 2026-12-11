@@ -90,6 +90,9 @@ enum Property {
     EmojiModifierBase,
     RegionalIndicator,
     Han,
+    IdStart,
+    IdContinue,
+    Diacritic,
     Category(super::pattern_unicode::Category),
     Script(super::pattern_unicode::Script),
 }
@@ -449,6 +452,9 @@ fn property_ranges(property: Property, negated: bool) -> Vec<(u32, u32)> {
         Property::RegionalIndicator => vec![(0x1f1e6, 0x1f1ff)],
         Property::EmojiModifier => vec![(0x1f3fb, 0x1f3ff)],
         Property::WhiteSpace => space_ranges(),
+        Property::IdStart => crate::unicode_tables::ID_START.to_vec(),
+        Property::IdContinue => crate::unicode_tables::ID_CONTINUE.to_vec(),
+        Property::Diacritic => super::pattern_unicode::diacritic_ranges(),
         Property::Category(category) => super::pattern_unicode::category_ranges(category),
         Property::Script(script) => super::pattern_unicode::script_ranges(script),
         _ => {
@@ -1408,6 +1414,9 @@ impl<'a> Parser<'a> {
             "Emoji_Component" | "EComp" => Ok(Property::EmojiComponent),
             "Emoji_Modifier_Base" | "EBase" => Ok(Property::EmojiModifierBase),
             "Script=Han" | "sc=Han" | "Script_Extensions=Han" | "scx=Han" => Ok(Property::Han),
+            "ID_Start" | "IDS" => Ok(Property::IdStart),
+            "ID_Continue" | "IDC" => Ok(Property::IdContinue),
+            "Diacritic" | "Dia" => Ok(Property::Diacritic),
             _ => match super::pattern_unicode::parse_category(name) {
                 Some(category) => Ok(Property::Category(category)),
                 None => match super::pattern_unicode::parse_script(name) {
@@ -3037,6 +3046,20 @@ fn is_emoji_base(cp: u32) -> bool {
     )
 }
 
+fn in_table(ranges: &[(u32, u32)], value: u32) -> bool {
+    ranges
+        .binary_search_by(|&(first, last)| {
+            if last < value {
+                std::cmp::Ordering::Less
+            } else if first > value {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
 fn has_property(property: Property, value: u32) -> bool {
     let Some(character) = char::from_u32(value) else {
         return matches!(property, Property::Any);
@@ -3080,6 +3103,9 @@ fn has_property(property: Property, value: u32) -> bool {
         Property::EmojiModifierBase => is_emoji_base(value),
         Property::RegionalIndicator => matches!(value, 0x1f1e6..=0x1f1ff),
         Property::Han => is_han(value),
+        Property::IdStart => in_table(crate::unicode_tables::ID_START, value),
+        Property::IdContinue => in_table(crate::unicode_tables::ID_CONTINUE, value),
+        Property::Diacritic => super::pattern_unicode::is_diacritic(value),
         Property::Category(category) => super::pattern_unicode::matches_category(category, value),
         Property::Script(script) => super::pattern_unicode::matches_script(script, value),
     }
@@ -3297,6 +3323,31 @@ mod tests {
         );
         assert_eq!(whole("^.$", "", "\u{1f600}"), None);
         assert_eq!(whole("\\p{Lu}+", "u", "abcDEF"), Some("DEF".to_string()));
+        assert_eq!(
+            whole(
+                r"\p{ID_Start}\p{ID_Continue}*",
+                "u",
+                "1 \u{e9}t\u{e9}9_\u{200d}\u{b7}-"
+            ),
+            Some("\u{e9}t\u{e9}9_\u{200d}\u{b7}".to_string())
+        );
+        assert_eq!(whole(r"\p{IDS}+", "u", "_$1a"), Some("a".to_string()));
+        assert_eq!(
+            whole(r"[^\p{IDC}]+", "u", "ab -+c"),
+            Some(" -+".to_string())
+        );
+        assert_eq!(
+            whole(r"\p{Diacritic}+", "u", "e\u{301}\u{308}^x"),
+            Some("\u{301}\u{308}^".to_string())
+        );
+        assert_eq!(
+            whole(r"\P{Dia}+", "u", "\u{300}ab\u{b4}"),
+            Some("ab".to_string())
+        );
+        assert_eq!(
+            whole(r"[\p{Dia}--\p{ASCII}]+", "v", "^`\u{a8}\u{b8}x"),
+            Some("\u{a8}\u{b8}".to_string())
+        );
         assert_eq!(
             whole("\\u{1F600}", "u", "x\u{1f600}"),
             Some("\u{1f600}".to_string())
