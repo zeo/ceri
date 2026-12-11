@@ -5243,9 +5243,9 @@ fn is_html(resource: &Resource) -> bool {
 }
 
 pub(crate) type LoadResource<'a> = &'a dyn Fn(&AppUrl) -> Result<Resource, NavigationError>;
-pub(crate) type SheetSource = (Option<String>, StylesheetSource);
+pub(crate) type SheetSource = (Option<String>, StylesheetSource, Option<String>);
 
-// the stylesheet elements a document has, with their nonces, in tree order
+// the stylesheet elements a document has, with their nonces and media, in tree order
 pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
     document
         .stylesheet_elements()
@@ -5254,9 +5254,77 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
             (
                 document.attribute(node, "nonce").map(str::to_string),
                 source,
+                document.attribute(node, "media").map(str::to_string),
             )
         })
         .collect()
+}
+
+// a sheet's text as it joins the others in one text: whatever it leaves open is closed, so
+// it ends where it ends, and it sits inside its element's media query when that has one
+fn sealed_sheet(mut text: String, media: Option<&str>) -> String {
+    let bytes = text.as_bytes();
+    let mut closers = Vec::new();
+    let mut quote = None;
+    let mut comment = false;
+    // whether a rule has begun at the top level without reaching its block, and with an @
+    let mut prelude = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        at += 1;
+        if comment {
+            if byte == b'*' && bytes.get(at) == Some(&b'/') {
+                comment = false;
+                at += 1;
+            }
+        } else if byte == b'\\' {
+            at += 1;
+        } else if let Some(open) = quote {
+            // a string left open ends with its line
+            if byte == open || byte == b'\n' {
+                quote = None;
+            }
+        } else if byte == b'/' && bytes.get(at) == Some(&b'*') {
+            comment = true;
+            at += 1;
+        } else {
+            match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'{' | b'(' | b'[' => {
+                    if byte == b'{' && closers.is_empty() {
+                        prelude = None;
+                    }
+                    closers.push(byte + 1 + u8::from(byte != b'('));
+                }
+                b'}' | b')' | b']' if closers.last() == Some(&byte) => {
+                    closers.pop();
+                }
+                b';' if closers.is_empty() => prelude = None,
+                _ if closers.is_empty() && prelude.is_none() && !byte.is_ascii_whitespace() => {
+                    prelude = Some(byte == b'@');
+                }
+                _ => {}
+            }
+        }
+    }
+    if comment {
+        text.push_str("*/");
+    }
+    text.extend(quote.map(char::from));
+    text.extend(closers.into_iter().rev().map(char::from));
+    match prelude {
+        Some(true) => text.push(';'),
+        Some(false) => text.push_str("{}"),
+        None => {}
+    }
+    match media.map(str::trim) {
+        None | Some("") => text,
+        Some(media) if media.eq_ignore_ascii_case("all") => text,
+        // a query that could close the block around the sheet is not a query
+        Some(media) if media.contains(['{', '}', ';']) => String::new(),
+        Some(media) => format!("@media {media} {{\n{text}\n}}"),
+    }
 }
 
 // one style element's or stylesheet link's text with its imports spliced in, or none when the
@@ -5264,26 +5332,20 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
 fn load_sheet(
     load: LoadResource,
     base: &AppUrl,
-    (nonce, source): &SheetSource,
+    (nonce, source, media): &SheetSource,
     policies: &Policies,
 ) -> Result<Option<String>, NavigationError> {
     let element = Initiator {
         nonce: nonce.as_deref(),
         parser_inserted: true,
     };
-    match source {
-        StylesheetSource::Cssom(text) => Ok(Some(text.clone())),
+    let text = match source {
+        StylesheetSource::Cssom(text) => text.clone(),
         StylesheetSource::Inline(source) => {
             if !policies.permits(policies.inline(Directive::StyleElem, source, element)) {
                 return Ok(None);
             }
-            Ok(Some(expand_imports(
-                load,
-                source.clone(),
-                base,
-                0,
-                policies,
-            )))
+            expand_imports(load, source.clone(), base, 0, policies)
         }
         StylesheetSource::External(reference) => {
             let url = base.resolve(reference)?;
@@ -5305,9 +5367,10 @@ fn load_sheet(
                     .ok()
                     .map(|absolute| absolute.to_string())
             });
-            Ok(Some(expand_imports(load, text, &url, 0, policies)))
+            expand_imports(load, text, &url, 0, policies)
         }
-    }
+    };
+    Ok(Some(sealed_sheet(text, media.as_deref())))
 }
 
 // a byte offset in a document as the devtools protocol's zero-based line and UTF-16 column
@@ -12260,6 +12323,98 @@ A</div>
             document.element_text_content(status).as_deref(),
             Some("settings,3,true:denied")
         );
+    }
+
+    #[test]
+    fn a_stylesheet_that_leaves_something_open_ends_with_itself() {
+        let mut resources = bundle(
+            r##"<style>:root { --unclosed: 1px; </style>
+            <style>#inline { width: 50px; }</style>
+            <style>#string::after { content: "open</style>
+            <style>#comment { width: 1px } /* open</style>
+            <style>#bare</style>
+            <style>@import url(/missing.css)</style>
+            <link rel="stylesheet" href="/open.css">
+            <link rel="stylesheet" href="/later.css">
+            <div id="inline" style="height: 1px"></div><div id="linked" style="height: 1px"></div>
+            <div id="var" style="height: 1px; width: var(--unclosed)"></div>"##,
+        );
+        resources
+            .insert(
+                "/open.css",
+                "text/css",
+                b"@media screen { #linked:not(.x { width: 5px".to_vec(),
+            )
+            .expect("stylesheet should be accepted");
+        resources
+            .insert(
+                "/later.css",
+                "text/css",
+                b"#linked { width: 60px; }".to_vec(),
+            )
+            .expect("stylesheet should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let layout = browser
+            .layout(Size {
+                width: 600.0,
+                height: 400.0,
+            })
+            .expect("layout should build");
+        let widths: Vec<_> = layout
+            .body()
+            .children
+            .iter()
+            .map(|child| child.rect.width)
+            .collect();
+        assert_eq!(widths, [50.0, 60.0, 1.0]);
+    }
+
+    #[test]
+    fn a_stylesheet_applies_only_where_its_media_attribute_matches() {
+        let mut resources = bundle(
+            r##"<style>div { width: 40px; height: 1px }</style>
+            <link rel="stylesheet" href="/wide.css" media="print">
+            <link rel="stylesheet" href="/screen.css" media="screen and (min-width: 100px)">
+            <style media="print">#third { width: 60px }</style>
+            <style media="all">#fourth { width: 70px }</style>
+            <style media="screen { } #fifth { width: 80px } @media screen">#fifth { width: 80px }</style>
+            <div id="first"></div><div id="second"></div><div id="third"></div><div id="fourth"></div><div id="fifth"></div>"##,
+        );
+        resources
+            .insert("/wide.css", "text/css", b"#first { width: 60px }".to_vec())
+            .expect("stylesheet should be accepted");
+        resources
+            .insert(
+                "/screen.css",
+                "text/css",
+                b"#second { width: 50px }".to_vec(),
+            )
+            .expect("stylesheet should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let widths = |browser: &Browser| -> Vec<f32> {
+            browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 400.0,
+                })
+                .expect("layout should build")
+                .body()
+                .children
+                .iter()
+                .map(|child| child.rect.width)
+                .collect()
+        };
+        assert_eq!(widths(&browser), [40.0, 50.0, 40.0, 70.0, 40.0]);
+        browser
+            .evaluate_script(r#"document.querySelector("link").setAttribute("media", "screen")"#)
+            .expect("the write should run");
+        assert_eq!(widths(&browser), [60.0, 50.0, 40.0, 70.0, 40.0]);
     }
 
     #[test]
