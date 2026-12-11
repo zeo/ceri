@@ -6,10 +6,11 @@ use super::constants::*;
 use super::glsl::{self, Base, LANES, Lod, Module, SamplerKind, Stage, Textures, Ty};
 use super::raster::{
     Blend, Draw, Fetch, Link, Outcome, Pipeline, Source, Stage as DrawStage, StencilFace, Target,
-    View,
+    View, coverage_mask,
 };
 use super::texture::{
-    Bound, Format, Kind, Layout, Level, Params, Texture, channels, pack_pixel, pixel_size, unpack,
+    Bound, Format, Kind, Layout, Level, Params, SAMPLE_COUNT, Texture, channels, pack_pixel,
+    pixel_size, unpack,
 };
 use crate::hashing::HashMap;
 use std::collections::BTreeMap;
@@ -280,6 +281,8 @@ pub(crate) struct Context {
     pub(crate) alpha: bool,
     pub(crate) premultiplied: bool,
     pub(crate) preserve: bool,
+    // the drawing buffer is multisampled
+    pub(crate) antialias: bool,
     pub(crate) errors: Vec<u32>,
     pub(crate) lost: bool,
     next: u32,
@@ -359,6 +362,7 @@ pub(crate) struct Context {
 struct Taken {
     colors: Vec<Option<(Level, u32, Attachment)>>,
     depth_stencil: Option<(Level, Option<Attachment>)>,
+    multisampled: bool,
 }
 
 fn kind_index(kind: SamplerKind) -> usize {
@@ -535,8 +539,10 @@ impl Context {
         stencil: bool,
         premultiplied: bool,
         preserve: bool,
+        antialias: bool,
     ) -> Context {
-        let (color, depth_stencil) = Self::drawing_buffer(width, height, alpha, depth, stencil);
+        let (color, depth_stencil) =
+            Self::drawing_buffer(width, height, alpha, depth, stencil, antialias);
         let face = StencilFace {
             func: ALWAYS,
             reference: 0,
@@ -555,6 +561,7 @@ impl Context {
             alpha,
             premultiplied,
             preserve,
+            antialias,
             errors: Vec::new(),
             lost: false,
             next: 1,
@@ -648,12 +655,14 @@ impl Context {
         alpha: bool,
         depth: bool,
         stencil: bool,
+        antialias: bool,
     ) -> (Level, Option<Level>) {
+        let samples = if antialias { SAMPLE_COUNT } else { 1 };
         let color = Level::new(
             Format::sized(if alpha { RGBA8 } else { RGB8 }).expect("a color format"),
             width,
             height,
-            1,
+            samples,
         );
         let depth_format = match (depth, stencil) {
             (true, true) => Format::sized(DEPTH24_STENCIL8),
@@ -662,7 +671,7 @@ impl Context {
             (false, false) => None,
         };
         let depth_stencil = depth_format.map(|format| {
-            let mut level = Level::new(format, width, height, 1);
+            let mut level = Level::new(format, width, height, samples);
             level.fill([1.0, 0.0, 0.0, 1.0]);
             level
         });
@@ -680,7 +689,7 @@ impl Context {
             .as_ref()
             .is_some_and(|level| level.format.has_stencil());
         (self.color, self.depth_stencil) =
-            Self::drawing_buffer(width, height, self.alpha, depth, stencil);
+            Self::drawing_buffer(width, height, self.alpha, depth, stencil, self.antialias);
         self.width = width;
         self.height = height;
         self.dirty = true;
@@ -733,10 +742,17 @@ impl Context {
     // the drawing buffer's pixels, rows top to bottom and colors unpremultiplied
     pub(crate) fn image(&self) -> crate::image::Image {
         let (width, height) = (self.width, self.height);
+        let resolved;
+        let color = if self.antialias {
+            resolved = self.color.resolved();
+            &resolved
+        } else {
+            &self.color
+        };
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
         for y in (0..height).rev() {
             for x in 0..width {
-                let [r, g, b, a] = self.color.texel(x, y, 0);
+                let [r, g, b, a] = color.texel(x, y, 0);
                 let a = if self.alpha { a } else { 1.0 };
                 let (r, g, b) = if self.premultiplied && a > 0.0 && self.alpha {
                     (r / a, g / a, b / a)
@@ -1523,6 +1539,27 @@ impl Context {
         FRAMEBUFFER_COMPLETE
     }
 
+    // how many samples a pixel of a framebuffer holds, none when it is not multisampled
+    pub(crate) fn samples(&self, id: u32) -> u32 {
+        if id == 0 {
+            return if self.antialias { SAMPLE_COUNT } else { 0 };
+        }
+        self.framebuffers
+            .get(&id)
+            .and_then(|framebuffer| {
+                framebuffer
+                    .attachments
+                    .values()
+                    .find_map(|attachment| match attachment {
+                        Attachment::Renderbuffer(id) => {
+                            self.renderbuffers.get(id).map(|found| found.samples)
+                        }
+                        Attachment::Texture { .. } => None,
+                    })
+            })
+            .unwrap_or(0)
+    }
+
     pub(crate) fn color_renderable(&self, format: Format) -> bool {
         let has = |name: &str| self.extensions.contains(&name);
         match format.kind {
@@ -1559,6 +1596,7 @@ impl Context {
     // takes the draw framebuffer's images out of their owners
     fn take_draw_target(&mut self) -> Taken {
         let id = self.draw_framebuffer;
+        let multisampled = self.samples(id) > 0;
         if id == 0 {
             let color = std::mem::replace(
                 &mut self.color,
@@ -1573,6 +1611,7 @@ impl Context {
             return Taken {
                 colors,
                 depth_stencil: self.depth_stencil.take().map(|level| (level, None)),
+                multisampled,
             };
         }
         let framebuffer = &self.framebuffers[&id];
@@ -1598,6 +1637,7 @@ impl Context {
         Taken {
             colors,
             depth_stencil,
+            multisampled,
         }
     }
 
@@ -1714,9 +1754,12 @@ impl Context {
         let (color, depth, stencil) = (self.clear_color, self.clear_depth, self.clear_stencil);
         let mut taken = self.take_draw_target();
         let area = self.clear_area(&taken);
+        let multisampled = taken.multisampled;
         if mask & COLOR_BUFFER_BIT != 0 {
             for (level, layer, _) in taken.colors.iter_mut().flatten() {
-                fill_color(level, *layer, area, color, self.color_mask);
+                over_samples(level, area, multisampled, |level, area| {
+                    fill_color(level, *layer, area, color, self.color_mask)
+                });
             }
         }
         if let Some((level, _)) = &mut taken.depth_stencil {
@@ -1729,25 +1772,27 @@ impl Context {
             // every channel the buffer has is written, so the rectangle takes one value
             let whole = (write_depth || !level.format.has_depth())
                 && (write_stencil && write_mask == 255 || !level.format.has_stencil());
-            let clipped = [
-                area[0].max(0) as u32,
-                area[1].max(0) as u32,
-                area[2].clamp(0, level.width as i32) as u32,
-                area[3].clamp(0, level.height as i32) as u32,
-            ];
-            if whole && clipped[0] < clipped[2] && clipped[1] < clipped[3] {
-                level.fill_rect(0, clipped, [stored_depth, stencil_value as f32, 0.0, 1.0]);
-            } else if write_depth || write_stencil {
-                for_area(level, area, |texel| {
-                    if write_depth {
-                        texel[0] = stored_depth;
-                    }
-                    if write_stencil {
-                        let old = texel[1] as u32;
-                        texel[1] = ((old & !write_mask) | (stencil_value & write_mask)) as f32;
-                    }
-                });
-            }
+            over_samples(level, area, multisampled, |level, area| {
+                let clipped = [
+                    area[0].max(0) as u32,
+                    area[1].max(0) as u32,
+                    area[2].clamp(0, level.width as i32) as u32,
+                    area[3].clamp(0, level.height as i32) as u32,
+                ];
+                if whole && clipped[0] < clipped[2] && clipped[1] < clipped[3] {
+                    level.fill_rect(0, clipped, [stored_depth, stencil_value as f32, 0.0, 1.0]);
+                } else if write_depth || write_stencil {
+                    for_area(level, area, |texel| {
+                        if write_depth {
+                            texel[0] = stored_depth;
+                        }
+                        if write_stencil {
+                            let old = texel[1] as u32;
+                            texel[1] = ((old & !write_mask) | (stencil_value & write_mask)) as f32;
+                        }
+                    });
+                }
+            });
         }
         self.put_back(taken);
     }
@@ -1792,6 +1837,7 @@ impl Context {
         }
         let mut taken = self.take_draw_target();
         let area = self.clear_area(&taken);
+        let multisampled = taken.multisampled;
         match buffer {
             COLOR => {
                 if draw_buffer < 0 || draw_buffer as usize >= COLOR_ATTACHMENTS {
@@ -1805,7 +1851,9 @@ impl Context {
                         _ => kind == Base::Float,
                     };
                     if matching {
-                        fill_color(level, *layer, area, values, self.color_mask);
+                        over_samples(level, area, multisampled, |level, area| {
+                            fill_color(level, *layer, area, values, self.color_mask)
+                        });
                     } else {
                         self.error(INVALID_OPERATION);
                     }
@@ -1821,15 +1869,18 @@ impl Context {
                     let write_stencil = buffer != DEPTH && level.format.has_stencil();
                     let stored = level.format.store([depth.clamp(0.0, 1.0), 0.0, 0.0, 0.0])[0];
                     let write_mask = self.stencil[0].write_mask & 255;
-                    for_area(level, area, |texel| {
-                        if write_depth {
-                            texel[0] = stored;
-                        }
-                        if write_stencil {
-                            let old = texel[1] as u32;
-                            texel[1] = ((old & !write_mask) | ((stencil as u32 & 255) & write_mask))
-                                as f32;
-                        }
+                    over_samples(level, area, multisampled, |level, area| {
+                        for_area(level, area, |texel| {
+                            if write_depth {
+                                texel[0] = stored;
+                            }
+                            if write_stencil {
+                                let old = texel[1] as u32;
+                                texel[1] = ((old & !write_mask)
+                                    | ((stencil as u32 & 255) & write_mask))
+                                    as f32;
+                            }
+                        })
                     });
                 }
             }
@@ -1838,7 +1889,7 @@ impl Context {
         self.put_back(taken);
     }
 
-    // the level and size readPixels and the copies read from
+    // the level and size readPixels and the copies read from, a multisampled one resolved
     pub(crate) fn read_source(&mut self) -> Option<(Level, Option<Attachment>)> {
         self.flush_clear();
         let id = self.read_framebuffer;
@@ -1851,7 +1902,12 @@ impl Context {
                 self.error(INVALID_OPERATION);
                 return None;
             }
-            return Some((self.color.clone(), None));
+            let color = if self.antialias {
+                self.color.resolved()
+            } else {
+                self.color.clone()
+            };
+            return Some((color, None));
         }
         let framebuffer = &self.framebuffers[&id];
         let Some(&attachment) = framebuffer
@@ -1872,12 +1928,31 @@ impl Context {
                 self.textures[&id].level(face, level as usize)?.clone(),
                 layer,
             ),
-            Attachment::Renderbuffer(id) => (self.renderbuffers[&id].level.clone()?, 0),
+            Attachment::Renderbuffer(id) => {
+                let renderbuffer = &self.renderbuffers[&id];
+                let level = renderbuffer.level.as_ref()?;
+                if renderbuffer.samples > 0 {
+                    (level.resolved(), 0)
+                } else {
+                    (level.clone(), 0)
+                }
+            }
         };
         if layer > 0 {
             return Some((level.layer(layer), Some(attachment)));
         }
         Some((level, Some(attachment)))
+    }
+
+    // what readPixels and the copies read, which may not be a multisampled framebuffer
+    // object; the drawing buffer reads as resolved
+    fn pixel_source(&mut self) -> Option<Level> {
+        let (level, _) = self.read_source()?;
+        if self.read_framebuffer != 0 && self.samples(self.read_framebuffer) > 0 {
+            self.error(INVALID_OPERATION);
+            return None;
+        }
+        Some(level)
     }
 
     // the format and type readPixels accepts besides RGBA with UNSIGNED_BYTE
@@ -1912,7 +1987,7 @@ impl Context {
             self.error(INVALID_VALUE);
             return;
         }
-        let Some((level, _)) = self.read_source() else {
+        let Some(level) = self.pixel_source() else {
             return;
         };
         let source = level.format;
@@ -1993,7 +2068,7 @@ impl Context {
         height: i32,
         target: Format,
     ) -> Option<Vec<[f32; 4]>> {
-        let (level, _) = self.read_source()?;
+        let level = self.pixel_source()?;
         if !level.format.is_color() || level.format.is_integer() != target.is_integer() {
             self.error(INVALID_OPERATION);
             return None;
@@ -2046,6 +2121,13 @@ impl Context {
             self.error(INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
+        // nothing blits into a multisampled framebuffer, and one resolves only onto the same
+        // rectangle; the drawing buffer reads as already resolved
+        let resolving = self.read_framebuffer != 0 && self.samples(self.read_framebuffer) > 0;
+        if self.samples(self.draw_framebuffer) > 0 || (resolving && source != destination) {
+            self.error(INVALID_OPERATION);
+            return;
+        }
         let read_color = if mask & COLOR_BUFFER_BIT != 0 {
             self.read_source().map(|(level, _)| level)
         } else {
@@ -2053,7 +2135,11 @@ impl Context {
         };
         let read_depth = if mask & (DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT) != 0 {
             if self.read_framebuffer == 0 {
-                self.depth_stencil.clone()
+                if self.antialias {
+                    self.depth_stencil.as_ref().map(Level::resolved)
+                } else {
+                    self.depth_stencil.clone()
+                }
             } else {
                 let framebuffer = &self.framebuffers[&self.read_framebuffer];
                 let attachment = framebuffer
@@ -2066,6 +2152,9 @@ impl Context {
                     Attachment::Texture {
                         id, face, level, ..
                     } => self.textures[&id].level(face, level as usize).cloned(),
+                    Attachment::Renderbuffer(id) if resolving => {
+                        self.renderbuffers[&id].level.as_ref().map(Level::resolved)
+                    }
                     Attachment::Renderbuffer(id) => self.renderbuffers[&id].level.clone(),
                 })
             }
@@ -2074,6 +2163,18 @@ impl Context {
         };
         let scissor = self.scissor_box();
         let mut taken = self.take_draw_target();
+        // a resolve does not convert between color formats
+        if let (true, Some(from)) = (resolving, &read_color)
+            && taken
+                .colors
+                .iter()
+                .flatten()
+                .any(|(level, ..)| level.format.internal != from.format.internal)
+        {
+            self.put_back(taken);
+            self.error(INVALID_OPERATION);
+            return;
+        }
         let [sx0, sy0, sx1, sy1] = source.map(|value| value as f32);
         let [dx0, dy0, dx1, dy1] = destination;
         let (left, right) = (dx0.min(dx1), dx0.max(dx1));
@@ -2172,6 +2273,12 @@ impl Context {
             blend: has(Capability::Blend).then_some(self.blend),
             color_mask: self.color_mask,
             rasterizer_discard: has(Capability::RasterizerDiscard),
+            sample_mask: match self.sample_coverage {
+                _ if !has(Capability::SampleCoverage) => 0b1111,
+                (value, false) => coverage_mask(value),
+                (value, true) => !coverage_mask(value) & 0b1111,
+            },
+            alpha_to_coverage: has(Capability::SampleAlphaToCoverage),
         }
     }
 
@@ -2601,22 +2708,20 @@ impl Context {
                     .map(|(level, _)| (level.width, level.height))
             })
             .unwrap_or(self.draw_size());
+        let multisampled = taken.multisampled;
+        let view = |level, layer| view_of(level, layer, multisampled);
         let target = Target {
             width,
             height,
             colors: taken
                 .colors
                 .iter_mut()
-                .map(|entry| {
-                    entry
-                        .as_mut()
-                        .map(|(level, layer, _)| View::layer(level, *layer))
-                })
+                .map(|entry| entry.as_mut().map(|(level, layer, _)| view(level, *layer)))
                 .collect(),
             depth_stencil: taken
                 .depth_stencil
                 .as_mut()
-                .map(|(level, _)| View::layer(level, 0)),
+                .map(|(level, _)| view(level, 0)),
         };
         Some(draw.run(pipeline, target))
     }
@@ -2990,6 +3095,37 @@ fn is_known_format(format: u32) -> bool {
             | SRGB
             | SRGB_ALPHA_EXT
     )
+}
+
+// what a draw writes of an attachment: one layer, or every sample of a multisampled one
+fn view_of(level: &mut Level, layer: u32, multisampled: bool) -> View<'_> {
+    if multisampled {
+        View::samples(level)
+    } else {
+        View::layer(level, layer)
+    }
+}
+
+// runs a clear of an area of a level; a multisampled level keeps a pixel's samples side by
+// side, so it clears as a level that many times as wide
+fn over_samples(
+    level: &mut Level,
+    area: [i32; 4],
+    multisampled: bool,
+    clear: impl FnOnce(&mut Level, [i32; 4]),
+) {
+    let scale = if multisampled { SAMPLE_COUNT } else { 1 };
+    level.width *= scale;
+    clear(
+        level,
+        [
+            area[0] * scale as i32,
+            area[1],
+            area[2] * scale as i32,
+            area[3],
+        ],
+    );
+    level.width /= scale;
 }
 
 fn for_area(level: &mut Level, [x0, y0, x1, y1]: [i32; 4], mut apply: impl FnMut(&mut [f32; 4])) {
@@ -3380,7 +3516,7 @@ mod tests {
 
     #[test]
     fn a_program_draws_into_the_drawing_buffer() {
-        let mut gl = Context::new(false, 4, 4, true, true, false, true, false);
+        let mut gl = Context::new(false, 4, 4, true, true, false, true, false, false);
         let vertex = gl.create();
         gl.shaders.insert(
             vertex,
@@ -3465,5 +3601,364 @@ mod tests {
         let image = gl.present();
         assert_eq!(image.pixels[12].red, 255);
         assert!(gl.clear_pending);
+    }
+
+    // links a program whose one attribute, a vec4 at location 0, reads `vertices`
+    fn program(gl: &mut Context, vertex: &str, fragment: &str, vertices: &[f32]) {
+        let mut ids = Vec::new();
+        for (kind, source) in [(VERTEX_SHADER, vertex), (FRAGMENT_SHADER, fragment)] {
+            let id = gl.create();
+            gl.shaders.insert(
+                id,
+                Shader {
+                    kind,
+                    source: source.into(),
+                    module: None,
+                    compiled: false,
+                    log: String::new(),
+                    delete_pending: false,
+                    attached: 0,
+                },
+            );
+            gl.compile_shader(id);
+            ids.push(id);
+        }
+        let program = gl.create();
+        gl.programs.insert(
+            program,
+            Program {
+                shaders: ids,
+                ..Program::default()
+            },
+        );
+        gl.link_program(program);
+        assert!(
+            gl.programs[&program].link_status,
+            "{}",
+            gl.programs[&program].log
+        );
+        gl.program = program;
+        let buffer = gl.create();
+        gl.buffers.insert(
+            buffer,
+            Buffer {
+                data: Vec::new(),
+                usage: STATIC_DRAW,
+                element: None,
+            },
+        );
+        gl.bind_buffer(ARRAY_BUFFER, buffer);
+        let bytes = vertices
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        gl.buffer_data(ARRAY_BUFFER, bytes, STATIC_DRAW);
+        gl.current_vertex_array_mut().attribs[0] = AttribArray {
+            enabled: true,
+            buffer,
+            ..AttribArray::default()
+        };
+    }
+
+    const PLAIN_VERTEX: &str =
+        "attribute vec4 p; varying vec4 v; void main() { v = p; gl_Position = vec4(p.xyz, 1.0); }";
+
+    const WHITE: &str = "precision mediump float; void main() { gl_FragColor = vec4(1.0); }";
+    // red where the attribute's w is one and green where it is zero
+    const TINTED: &str = "precision mediump float; varying vec4 v; void main() { gl_FragColor = vec4(v.w, 1.0 - v.w, 0.0, 1.0); }";
+
+    fn context(antialias: bool) -> Context {
+        Context::new(true, 8, 8, true, true, false, true, true, antialias)
+    }
+
+    // two triangles over the rectangle, sharing its rising diagonal
+    fn quad([x0, y0, x1, y1]: [f32; 4], z: [f32; 2], w: f32) -> Vec<f32> {
+        [
+            [x0, y0, z[0], w],
+            [x1, y0, z[1], w],
+            [x1, y1, z[1], w],
+            [x0, y0, z[0], w],
+            [x1, y1, z[1], w],
+            [x0, y1, z[0], w],
+        ]
+        .concat()
+    }
+
+    // the red, green, blue and alpha bytes of a pixel of the read framebuffer
+    fn pixel(gl: &mut Context, x: i32, y: i32) -> [u8; 4] {
+        let mut out = [0_u8; 4];
+        gl.read_pixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, &mut out);
+        assert_eq!(gl.take_error(), NO_ERROR);
+        out
+    }
+
+    #[test]
+    fn an_edge_resolves_to_partial_coverage_only_when_antialiased() {
+        let half = [
+            -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+        ];
+        for antialias in [false, true] {
+            let mut gl = context(antialias);
+            assert_eq!(gl.samples(0), if antialias { 4 } else { 0 });
+            program(&mut gl, PLAIN_VERTEX, WHITE, &half);
+            gl.clear_color = [0.0, 0.0, 0.0, 1.0];
+            gl.clear(COLOR_BUFFER_BIT);
+            gl.draw(TRIANGLES, 0, 3, None, 1);
+            // inside and outside the triangle nothing is averaged
+            assert_eq!(pixel(&mut gl, 1, 1), [255; 4]);
+            assert_eq!(pixel(&mut gl, 6, 6), [0, 0, 0, 255]);
+            // the edge runs corner to corner through these pixels
+            for x in 0..8 {
+                let red = pixel(&mut gl, x, 7 - x)[0];
+                assert_eq!(red > 0 && red < 255, antialias, "{x}: {red}");
+            }
+            // what paint shows is the resolved buffer too
+            let shown = gl.present().pixels[3 * 8 + 3].red;
+            assert_eq!(shown > 0 && shown < 255, antialias);
+        }
+    }
+
+    #[test]
+    fn a_shared_edge_is_drawn_once_per_sample() {
+        let mut gl = context(true);
+        program(
+            &mut gl,
+            PLAIN_VERTEX,
+            "precision mediump float; void main() { gl_FragColor = vec4(0.25); }",
+            &quad([-1.0, -1.0, 1.0, 1.0], [0.0; 2], 1.0),
+        );
+        gl.set_enabled(Capability::Blend, true);
+        gl.blend.destination = [ONE; 2];
+        gl.clear(COLOR_BUFFER_BIT);
+        gl.draw(TRIANGLES, 0, 6, None, 1);
+        // a sample both triangles reached would hold twice as much, one neither reached none
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(pixel(&mut gl, x, y), [64; 4], "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn depth_is_tested_for_each_sample() {
+        // two sheets crossing on the vertical line through the middle of the pixels at x = 4
+        let slant = |sign: f32, w: f32| {
+            let z = |x: f32| sign * 0.5 * (x - 0.125);
+            quad([-1.0, -1.0, 1.0, 1.0], [z(-1.0), z(1.0)], w)
+        };
+        let sheets = [slant(1.0, 1.0), slant(-1.0, 0.0)].concat();
+        for antialias in [false, true] {
+            let mut gl = context(antialias);
+            program(&mut gl, PLAIN_VERTEX, TINTED, &sheets);
+            gl.set_enabled(Capability::DepthTest, true);
+            gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+            gl.draw(TRIANGLES, 0, 12, None, 1);
+            assert_eq!(pixel(&mut gl, 3, 2), [255, 0, 0, 255]);
+            assert_eq!(pixel(&mut gl, 5, 2), [0, 255, 0, 255]);
+            // the nearer sheet differs between the left and right samples of this pixel, and
+            // without samples one sheet takes all of it
+            let [red, green, ..] = pixel(&mut gl, 4, 2);
+            if antialias {
+                assert_eq!([red, green], [128, 128]);
+            } else {
+                assert!(
+                    [[255, 0], [0, 255]].contains(&[red, green]),
+                    "{red} {green}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lines_points_and_sample_coverage_cover_samples() {
+        let mut gl = context(true);
+        gl.clear_color = [0.0, 0.0, 0.0, 1.0];
+        // a line along the boundary of two rows of pixels takes half of each
+        program(
+            &mut gl,
+            PLAIN_VERTEX,
+            WHITE,
+            &[-0.5, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0],
+        );
+        gl.clear(COLOR_BUFFER_BIT);
+        gl.draw(LINES, 0, 2, None, 1);
+        assert_eq!(pixel(&mut gl, 3, 3)[0], 128);
+        assert_eq!(pixel(&mut gl, 3, 4)[0], 128);
+        assert_eq!(pixel(&mut gl, 3, 5)[0], 0);
+        assert_eq!(pixel(&mut gl, 1, 4)[0], 0);
+        // a point one pixel wide on a corner takes one sample of each pixel around it
+        gl.clear(COLOR_BUFFER_BIT);
+        gl.draw(POINTS, 0, 1, None, 1);
+        for (x, y) in [(1, 3), (2, 3), (1, 4), (2, 4)] {
+            assert_eq!(pixel(&mut gl, x, y)[0], 64, "{x},{y}");
+        }
+        assert_eq!(pixel(&mut gl, 3, 3)[0], 0);
+        // sampleCoverage keeps its share of the samples, or with invert the others
+        program(
+            &mut gl,
+            PLAIN_VERTEX,
+            WHITE,
+            &quad([-1.0, -1.0, 1.0, 1.0], [0.0; 2], 1.0),
+        );
+        gl.set_enabled(Capability::SampleCoverage, true);
+        for (coverage, expected) in [
+            ((0.25, false), 64),
+            ((0.25, true), 191),
+            ((1.0, false), 255),
+        ] {
+            gl.sample_coverage = coverage;
+            gl.clear(COLOR_BUFFER_BIT);
+            gl.draw(TRIANGLES, 0, 6, None, 1);
+            assert_eq!(pixel(&mut gl, 5, 2)[0], expected);
+        }
+        // alpha to coverage does the same from the fragment's alpha
+        gl.set_enabled(Capability::SampleCoverage, false);
+        gl.set_enabled(Capability::SampleAlphaToCoverage, true);
+        program(
+            &mut gl,
+            PLAIN_VERTEX,
+            "precision mediump float; void main() { gl_FragColor = vec4(1.0, 1.0, 1.0, 0.5); }",
+            &quad([-1.0, -1.0, 1.0, 1.0], [0.0; 2], 1.0),
+        );
+        gl.clear(COLOR_BUFFER_BIT);
+        gl.draw(TRIANGLES, 0, 6, None, 1);
+        assert_eq!(pixel(&mut gl, 5, 2)[0], 128);
+    }
+
+    #[test]
+    fn a_multisampled_renderbuffer_resolves_through_a_blit() {
+        let half = [
+            -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+        ];
+        // the same triangle on an antialiased drawing buffer, to compare with
+        let mut direct = context(true);
+        program(&mut direct, PLAIN_VERTEX, WHITE, &half);
+        direct.clear_color = [0.0, 0.0, 0.0, 1.0];
+        direct.clear(COLOR_BUFFER_BIT);
+        direct.draw(TRIANGLES, 0, 3, None, 1);
+
+        let mut gl = context(false);
+        let format = Format::sized(RGBA8).expect("rgba8");
+        let framebuffer = |gl: &mut Context, samples: u32| {
+            let id = gl.create();
+            gl.renderbuffers.insert(
+                id,
+                Renderbuffer {
+                    level: Some(Level::new(format, 8, 8, samples.max(1))),
+                    internal: RGBA8,
+                    samples,
+                    bound: true,
+                },
+            );
+            gl.framebuffers.insert(
+                id,
+                Framebuffer {
+                    attachments: BTreeMap::from([(
+                        COLOR_ATTACHMENT0,
+                        Attachment::Renderbuffer(id),
+                    )]),
+                    draw_buffers: vec![COLOR_ATTACHMENT0],
+                    read_buffer: COLOR_ATTACHMENT0,
+                    bound: true,
+                },
+            );
+            id
+        };
+        let (multisampled, single) = (framebuffer(&mut gl, SAMPLE_COUNT), framebuffer(&mut gl, 0));
+        gl.draw_framebuffer = multisampled;
+        gl.read_framebuffer = multisampled;
+        assert_eq!(gl.samples(multisampled), 4);
+        program(&mut gl, PLAIN_VERTEX, WHITE, &half);
+        gl.clear_color = [0.0, 0.0, 0.0, 1.0];
+        gl.clear(COLOR_BUFFER_BIT);
+        gl.draw(TRIANGLES, 0, 3, None, 1);
+        assert_eq!(gl.take_error(), NO_ERROR);
+        // its pixels are read only once resolved
+        let mut out = [0_u8; 4];
+        gl.read_pixels(0, 0, 1, 1, RGBA, UNSIGNED_BYTE, &mut out);
+        assert_eq!(gl.take_error(), INVALID_OPERATION);
+        // nothing blits into it, and it resolves only onto the same rectangle
+        gl.read_framebuffer = single;
+        gl.blit([0, 0, 8, 8], [0, 0, 8, 8], COLOR_BUFFER_BIT, NEAREST);
+        assert_eq!(gl.take_error(), INVALID_OPERATION);
+        gl.read_framebuffer = multisampled;
+        gl.draw_framebuffer = single;
+        gl.blit([0, 0, 8, 8], [0, 0, 4, 4], COLOR_BUFFER_BIT, NEAREST);
+        assert_eq!(gl.take_error(), INVALID_OPERATION);
+        gl.blit([0, 0, 8, 8], [0, 0, 8, 8], COLOR_BUFFER_BIT, NEAREST);
+        assert_eq!(gl.take_error(), NO_ERROR);
+        gl.read_framebuffer = single;
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(pixel(&mut gl, x, y), pixel(&mut direct, x, y), "{x},{y}");
+            }
+        }
+        assert_eq!(pixel(&mut gl, 3, 4)[0], 128);
+    }
+
+    // cargo test --release -p ceri-engine frame_times -- --ignored --nocapture
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn frame_times() {
+        let frame = |gl: &mut Context, count: i64| {
+            let mut best = f64::MAX;
+            for _ in 0..10 {
+                let start = std::time::Instant::now();
+                gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+                gl.draw(TRIANGLES, 0, count, None, 1);
+                gl.present();
+                best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            assert_eq!(gl.take_error(), NO_ERROR);
+            best
+        };
+        for antialias in [false, true] {
+            let mut gl = Context::new(true, 1280, 720, true, true, false, true, false, antialias);
+            // 50 blended quads over the whole buffer
+            let quad = [
+                [-1.0_f32, -1.0],
+                [1.0, -1.0],
+                [1.0, 1.0],
+                [-1.0, -1.0],
+                [1.0, 1.0],
+                [-1.0, 1.0],
+            ];
+            let quads: Vec<f32> = (0..50)
+                .flat_map(|_| quad)
+                .flat_map(|[x, y]| [x, y, 0.0, 1.0])
+                .collect();
+            program(
+                &mut gl,
+                PLAIN_VERTEX,
+                "precision mediump float; varying vec4 v; void main() { float w = sin(v.x * 40.0) * cos(v.y * 30.0); gl_FragColor = vec4(0.5 + 0.5 * w, v.x * v.y, sqrt(abs(v.x)), 0.1); }",
+                &quads,
+            );
+            gl.set_enabled(Capability::Blend, true);
+            gl.blend.source = [SRC_ALPHA; 2];
+            gl.blend.destination = [ONE_MINUS_SRC_ALPHA; 2];
+            println!("antialias {antialias}, fill: {:.1} ms", frame(&mut gl, 300));
+            // 20000 small depth-tested triangles
+            let mut triangles = Vec::new();
+            for index in 0..20_000_u32 {
+                let (column, row) = ((index % 200) as f32, (index / 200) as f32);
+                let (x, y) = (column / 100.0 - 1.0, row / 50.0 - 1.0);
+                let z = (index.wrapping_mul(2_654_435_761) >> 8) as f32 / 16_777_216.0 - 0.5;
+                triangles.extend([x, y, z, 1.0]);
+                triangles.extend([x + 0.02, y + 0.005, z, 1.0]);
+                triangles.extend([x + 0.004, y + 0.035, -z, 1.0]);
+            }
+            program(
+                &mut gl,
+                PLAIN_VERTEX,
+                "precision mediump float; varying vec4 v; void main() { gl_FragColor = vec4(v.xyz * 0.5 + 0.5, 1.0); }",
+                &triangles,
+            );
+            gl.set_enabled(Capability::Blend, false);
+            gl.set_enabled(Capability::DepthTest, true);
+            println!(
+                "antialias {antialias}, geometry: {:.1} ms",
+                frame(&mut gl, 60_000)
+            );
+        }
     }
 }

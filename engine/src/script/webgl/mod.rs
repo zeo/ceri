@@ -74,6 +74,7 @@ pub(crate) struct Options {
     stencil: bool,
     premultiplied: bool,
     preserve: bool,
+    antialias: bool,
     power: String,
     fail_if_caveat: bool,
     desynchronized: bool,
@@ -777,6 +778,7 @@ impl ScriptRuntime {
         let stencil = read("stencil", false)?;
         let premultiplied = read("premultipliedAlpha", true)?;
         let preserve = read("preserveDrawingBuffer", false)?;
+        let antialias = read("antialias", true)?;
         let fail_if_caveat = read("failIfMajorPerformanceCaveat", false)?;
         let desynchronized = read("desynchronized", false)?;
         let xr = read("xrCompatible", false)?;
@@ -802,6 +804,7 @@ impl ScriptRuntime {
             stencil,
             premultiplied,
             preserve,
+            antialias,
             power,
             fail_if_caveat,
             desynchronized,
@@ -840,6 +843,7 @@ impl ScriptRuntime {
             options.stencil,
             options.premultiplied,
             options.preserve,
+            options.antialias,
         );
         let context = Rc::new(RefCell::new(GlContext {
             gl,
@@ -1074,6 +1078,7 @@ impl ScriptRuntime {
                     options.stencil,
                     options.premultiplied,
                     options.preserve,
+                    options.antialias,
                 );
                 state.extensions.clear();
             }
@@ -1147,6 +1152,63 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some(
                 "true||true|true|color|0,255,0,255|0|1282|0|0,255,0,255|0,0,255,255|true|true|true|true||TypeError"
+            )
+        );
+    }
+
+    #[test]
+    fn script_sees_multisampling_where_it_was_asked_for() {
+        let document = crate::dom::Document::parse(r#"<canvas id="c" width="4" height="4"></canvas><canvas id="d" width="4" height="4"></canvas><p id="out"></p>"#).expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r##"
+                const seen = [];
+                const canvas = document.getElementById("c");
+                const gl = canvas.getContext("webgl2");
+                const plain = document.getElementById("d").getContext("webgl2", { antialias: false });
+                const state = (gl) => [gl.getContextAttributes().antialias, gl.getParameter(gl.SAMPLES), gl.getParameter(gl.SAMPLE_BUFFERS)].join();
+                seen.push(state(gl), state(plain));
+                // a renderbuffer asked for two samples gets four, and resolves onto a plain drawing buffer only
+                const pixel = new Uint8Array(4);
+                for (const context of [plain, gl]) {
+                    context.bindFramebuffer(context.FRAMEBUFFER, context.createFramebuffer());
+                    const renderbuffer = context.createRenderbuffer();
+                    context.bindRenderbuffer(context.RENDERBUFFER, renderbuffer);
+                    context.renderbufferStorageMultisample(context.RENDERBUFFER, 2, context.RGBA8, 4, 4);
+                    context.framebufferRenderbuffer(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.RENDERBUFFER, renderbuffer);
+                    seen.push(context.getRenderbufferParameter(context.RENDERBUFFER, context.RENDERBUFFER_SAMPLES), context.checkFramebufferStatus(context.FRAMEBUFFER) === context.FRAMEBUFFER_COMPLETE, state(context));
+                    context.clearColor(0, 1, 0, 1);
+                    context.clear(context.COLOR_BUFFER_BIT);
+                    context.readPixels(0, 0, 1, 1, context.RGBA, context.UNSIGNED_BYTE, pixel);
+                    seen.push(context.getError());
+                    context.bindFramebuffer(context.DRAW_FRAMEBUFFER, null);
+                    context.blitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, context.COLOR_BUFFER_BIT, context.NEAREST);
+                    seen.push(context.getError());
+                    context.bindFramebuffer(context.FRAMEBUFFER, null);
+                    context.readPixels(0, 0, 1, 1, context.RGBA, context.UNSIGNED_BYTE, pixel);
+                    seen.push(Array.from(pixel).join(), context.getError());
+                }
+                // a resized or restored drawing buffer keeps its samples
+                canvas.width = 2;
+                gl.clearColor(1, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                gl.readPixels(1, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+                seen.push(state(gl), Array.from(pixel).join());
+                const lose = gl.getExtension("WEBGL_lose_context");
+                lose.loseContext();
+                lose.restoreContext();
+                seen.push(state(gl), gl.getError());
+                document.getElementById("out").textContent = seen.join("|");
+                "##,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "true,4,1|false,0,0|4|true|false,4,1|1282|0|0,255,0,255|0|4|true|true,4,1|1282|1282|0,0,0,0|0|true,4,1|255,0,0,255|true,4,1|0"
             )
         );
     }

@@ -3,7 +3,7 @@
 // object as a TypeError
 
 use super::context::{self, Attachment, AttribArray, Capability, Setter};
-use super::texture::{Format, Kind as TexelKind, Level, Texture};
+use super::texture::{Format, Kind as TexelKind, Level, SAMPLE_COUNT, Texture};
 use super::*;
 use crate::script::typed::{ElementKind, byte_range, new_typed};
 
@@ -562,7 +562,7 @@ impl ScriptRuntime {
                 let options = &state.options;
                 Ok(self.object_from_entries(vec![
                     ("alpha".into(), Value::Bool(options.alpha)),
-                    ("antialias".into(), Value::Bool(false)),
+                    ("antialias".into(), Value::Bool(options.antialias)),
                     ("depth".into(), Value::Bool(options.depth)),
                     ("desynchronized".into(), Value::Bool(options.desynchronized)),
                     (
@@ -2674,18 +2674,20 @@ impl ScriptRuntime {
                     });
                     return undefined;
                 }
-                if samples > 0 && format.is_integer() {
+                if samples > 0 && (format.is_integer() || internal == DEPTH_STENCIL) {
                     gl.error(INVALID_OPERATION);
                     return undefined;
                 }
-                let mut level = Level::new(format, width as u32, height as u32, 1);
+                // any request for samples gets the four the rasterizer draws with
+                let samples = if samples > 0 { SAMPLE_COUNT } else { 0 };
+                let mut level = Level::new(format, width as u32, height as u32, samples.max(1));
                 if format.has_depth() || format.has_stencil() {
                     level.fill([1.0, 0.0, 0.0, 1.0]);
                 }
                 let renderbuffer = gl.renderbuffers.get_mut(&id).expect("bound");
                 renderbuffer.level = Some(level);
                 renderbuffer.internal = internal;
-                renderbuffer.samples = samples as u32;
+                renderbuffer.samples = samples;
                 undefined
             }
             "getRenderbufferParameter" => {
@@ -4427,8 +4429,8 @@ impl ScriptRuntime {
                 Value::String("ceri software rasterizer".into())
             }
             MAX_TEXTURE_MAX_ANISOTROPY_EXT if has("EXT_texture_filter_anisotropic") => number(16),
-            SAMPLE_BUFFERS => number(0),
-            SAMPLES => number(0),
+            SAMPLE_BUFFERS => number(u32::from(gl.samples(gl.draw_framebuffer) > 0)),
+            SAMPLES => number(gl.samples(gl.draw_framebuffer)),
             SAMPLE_ALPHA_TO_COVERAGE => flag(Capability::SampleAlphaToCoverage),
             SAMPLE_COVERAGE => flag(Capability::SampleCoverage),
             SAMPLE_COVERAGE_VALUE => number(gl.sample_coverage.0),

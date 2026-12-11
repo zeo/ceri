@@ -498,6 +498,10 @@ pub(crate) enum Texels {
     Floats(Vec<[f32; 4]>),
 }
 
+// the samples a pixel of a multisampled level has; such a level keeps them side by side, as
+// its `depth`, so it must be read through `resolved`
+pub(crate) const SAMPLE_COUNT: u32 = 4;
+
 // a run of a level's texels to read and write, such as a band of an attachment
 pub(crate) enum TexelsMut<'a> {
     Bytes(&'a mut [[u8; 4]]),
@@ -717,6 +721,72 @@ impl Level {
         match &mut self.texels {
             Texels::Bytes(texels) => TexelsMut::Bytes(&mut texels[range]),
             Texels::Floats(texels) => TexelsMut::Floats(&mut texels[range]),
+        }
+    }
+
+    // every sample of a multisampled level, to draw into
+    pub(crate) fn samples_mut(&mut self) -> TexelsMut<'_> {
+        match &mut self.texels {
+            Texels::Bytes(texels) => TexelsMut::Bytes(texels),
+            Texels::Floats(texels) => TexelsMut::Floats(texels),
+        }
+    }
+
+    // a multisampled level as one sample a pixel: the average of a color's samples, in
+    // linear light, and the first sample of a depth or stencil value
+    pub(crate) fn resolved(&self) -> Level {
+        let count = SAMPLE_COUNT as usize;
+        // pairwise, so four equal samples average to exactly their value
+        let mean = |samples: [[f32; 4]; 4]| -> [f32; 4] {
+            std::array::from_fn(|channel| {
+                (samples[0][channel]
+                    + samples[1][channel]
+                    + (samples[2][channel] + samples[3][channel]))
+                    * 0.25
+            })
+        };
+        let texels = match &self.texels {
+            Texels::Bytes(texels) if self.srgb() => Texels::Bytes(
+                texels
+                    .chunks_exact(count)
+                    .map(|samples| {
+                        to_bytes(
+                            mean(std::array::from_fn(|sample| {
+                                from_bytes(samples[sample], true)
+                            })),
+                            true,
+                        )
+                    })
+                    .collect(),
+            ),
+            Texels::Bytes(texels) => Texels::Bytes(
+                texels
+                    .chunks_exact(count)
+                    .map(|samples| {
+                        std::array::from_fn(|channel| {
+                            let sum: u32 = samples
+                                .iter()
+                                .map(|sample| u32::from(sample[channel]))
+                                .sum();
+                            ((sum + 2) / 4) as u8
+                        })
+                    })
+                    .collect(),
+            ),
+            Texels::Floats(texels) if self.format.is_color() => Texels::Floats(
+                texels
+                    .chunks_exact(count)
+                    .map(|samples| mean(std::array::from_fn(|sample| samples[sample])))
+                    .collect(),
+            ),
+            Texels::Floats(texels) => {
+                Texels::Floats(texels.iter().step_by(count).copied().collect())
+            }
+        };
+        Level {
+            depth: 1,
+            texels,
+            ..*self
         }
     }
 

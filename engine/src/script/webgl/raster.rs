@@ -5,7 +5,18 @@
 
 use super::constants::*;
 use super::glsl::{ALL, Base, LANES, Machine, Module, Textures};
-use super::texture::{Format, Kind, Level, TexelsMut, channels};
+use super::texture::{Format, Kind, Level, SAMPLE_COUNT, TexelsMut, channels};
+
+// where the samples of a multisampled pixel sit, in 256ths of a pixel from its center: the
+// rotated grid GPUs use for four samples
+const SAMPLE_OFFSETS: [(i64, i64); SAMPLE_COUNT as usize] =
+    [(-32, -96), (96, -32), (-96, 32), (32, 96)];
+
+// the samples a fragment keeps when only a fraction of its coverage is wanted, as
+// sampleCoverage and alpha to coverage ask
+pub(crate) fn coverage_mask(fraction: f32) -> u8 {
+    [0b0000, 0b0001, 0b1001, 0b1011, 0b1111][(fraction.clamp(0.0, 1.0) * 4.0).round() as usize]
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StencilFace {
@@ -41,6 +52,9 @@ pub(crate) struct Pipeline {
     pub(crate) blend: Option<Blend>,
     pub(crate) color_mask: [bool; 4],
     pub(crate) rasterizer_discard: bool,
+    // the samples of a multisampled pixel that fragments may reach
+    pub(crate) sample_mask: u8,
+    pub(crate) alpha_to_coverage: bool,
 }
 
 pub(crate) enum Source<'a> {
@@ -104,6 +118,8 @@ pub(crate) struct View<'a> {
     pub(crate) format: Format,
     pub(crate) width: u32,
     pub(crate) top: u32,
+    // how many samples each pixel holds, side by side
+    pub(crate) samples: u32,
 }
 
 impl<'a> View<'a> {
@@ -113,24 +129,37 @@ impl<'a> View<'a> {
             format,
             width,
             top: 0,
+            samples: 1,
             texels: level.plane_mut(layer),
         }
     }
 
-    #[inline]
-    fn at(&self, x: u32, y: u32) -> usize {
-        ((y - self.top) * self.width + x) as usize
+    // every sample of a multisampled level
+    pub(crate) fn samples(level: &'a mut Level) -> View<'a> {
+        let (format, width) = (level.format, level.width);
+        View {
+            format,
+            width,
+            top: 0,
+            samples: SAMPLE_COUNT,
+            texels: level.samples_mut(),
+        }
     }
 
     #[inline]
-    fn get(&self, x: u32, y: u32) -> [f32; 4] {
+    fn at(&self, x: u32, y: u32, sample: usize) -> usize {
+        ((y - self.top) * self.width + x) as usize * self.samples as usize + sample
+    }
+
+    #[inline]
+    fn get(&self, x: u32, y: u32, sample: usize) -> [f32; 4] {
         self.texels
-            .get(self.at(x, y), self.format.kind == Kind::Srgb)
+            .get(self.at(x, y, sample), self.format.kind == Kind::Srgb)
     }
 
     #[inline]
-    fn set(&mut self, x: u32, y: u32, value: [f32; 4]) {
-        let index = self.at(x, y);
+    fn set(&mut self, x: u32, y: u32, sample: usize, value: [f32; 4]) {
+        let index = self.at(x, y, sample);
         self.texels
             .set(index, value, self.format.kind == Kind::Srgb);
     }
@@ -160,23 +189,25 @@ impl<'a> Target<'a> {
             .max(2);
         let count = (height as usize).div_ceil(rows).max(1);
         let chunk = |view: View<'a>| {
-            let size = rows * view.width as usize;
+            let size = rows * view.width as usize * view.samples as usize;
             (
                 view.format,
                 view.width,
+                view.samples,
                 view.texels.chunks(size.max(1)).into_iter(),
             )
         };
         let mut colors: Vec<_> = colors.into_iter().map(|view| view.map(chunk)).collect();
         let mut depth = depth_stencil.map(chunk);
-        let next = |entry: &mut Option<(Format, u32, std::vec::IntoIter<TexelsMut<'a>>)>,
+        let next = |entry: &mut Option<(Format, u32, u32, std::vec::IntoIter<TexelsMut<'a>>)>,
                     top: u32| {
-            entry.as_mut().and_then(|(format, width, chunks)| {
+            entry.as_mut().and_then(|(format, width, samples, chunks)| {
                 chunks.next().map(|texels| View {
                     texels,
                     format: *format,
                     width: *width,
                     top,
+                    samples: *samples,
                 })
             })
         };
@@ -693,6 +724,11 @@ struct Fragments<'a, 't> {
     point_coord: usize,
     // the depth bits of the attachment, for polygon offset's unit
     depth_unit: f32,
+    multisampled: bool,
+    // on a multisampled target, the samples each lane of the quad being shaded covers
+    coverage: [u8; LANES],
+    // and how its depth changes over a pixel in x and y
+    slope: [f32; 2],
 }
 
 #[inline]
@@ -737,6 +773,12 @@ impl<'a, 't> Fragments<'a, 't> {
             Some(bits @ 1..=24) => 1.0 / ((1_u32 << bits) - 1) as f32,
             _ => 1.0 / 16_777_216.0,
         };
+        let multisampled = target
+            .colors
+            .iter()
+            .flatten()
+            .chain(&target.depth_stencil)
+            .any(|view| view.samples > 1);
         Fragments {
             draw,
             pipeline,
@@ -750,6 +792,9 @@ impl<'a, 't> Fragments<'a, 't> {
             front_facing: module.builtins["gl_FrontFacing"],
             point_coord: module.builtins["gl_PointCoord"],
             depth_unit,
+            multisampled,
+            coverage: [0; LANES],
+            slope: [0.0; 2],
         }
     }
 
@@ -805,7 +850,8 @@ impl<'a, 't> Fragments<'a, 't> {
     }
 
     // rasterizes one triangle in window space with 8 bits of subpixel precision and the
-    // top-left rule, so triangles that share an edge cover each pixel once
+    // top-left rule, so triangles that share an edge cover each pixel, or each sample of a
+    // multisampled one, once
     fn fill(&mut self, corners: [&Windowed; 3]) {
         const SUBPIXEL: f32 = 256.0;
         let fixed = |value: f32| (value * SUBPIXEL).round() as i64;
@@ -852,19 +898,25 @@ impl<'a, 't> Fragments<'a, 't> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let offset = self.pipeline.polygon_offset.map_or(0.0, |[factor, units]| {
+        let multisampled = self.multisampled;
+        let (dzdx, dzdy) = if self.pipeline.polygon_offset.is_some() || multisampled {
             // the depth slope from the plane through the three corners
             let (ax, ay, az) = (c[1].x - c[0].x, c[1].y - c[0].y, c[1].z - c[0].z);
             let (bx, by, bz) = (c[2].x - c[0].x, c[2].y - c[0].y, c[2].z - c[0].z);
             let determinant = ax * by - bx * ay;
-            let (dzdx, dzdy) = if determinant == 0.0 {
+            if determinant == 0.0 {
                 (0.0, 0.0)
             } else {
                 (
                     (az * by - bz * ay) / determinant,
                     (ax * bz - bx * az) / determinant,
                 )
-            };
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        self.slope = [dzdx, dzdy];
+        let offset = self.pipeline.polygon_offset.map_or(0.0, |[factor, units]| {
             factor * dzdx.abs().max(dzdy.abs()) + units * self.depth_unit
         });
         let half = (SUBPIXEL / 2.0) as i64;
@@ -885,11 +937,21 @@ impl<'a, 't> Fragments<'a, 't> {
                 let mut weights = [[0.0_f32; 3]; LANES];
                 for (lane, &(px, py)) in positions.iter().enumerate() {
                     let values = evaluate(px, py);
-                    let inside = px >= x0
-                        && px < x1
-                        && py >= y0
-                        && py < y1
-                        && values.iter().all(|&value| value >= 0);
+                    let inside = px >= x0 && px < x1 && py >= y0 && py < y1;
+                    let inside = if multisampled {
+                        let mut covered = 0_u8;
+                        for (sample, (ox, oy)) in SAMPLE_OFFSETS.iter().enumerate() {
+                            let within = edges
+                                .iter()
+                                .zip(values)
+                                .all(|(&(a, b, _), value)| value + a * ox + b * oy >= 0);
+                            covered |= u8::from(inside && within) << sample;
+                        }
+                        self.coverage[lane] = covered;
+                        covered != 0
+                    } else {
+                        inside && values.iter().all(|&value| value >= 0)
+                    };
                     if inside {
                         mask |= 1 << lane;
                     }
@@ -933,6 +995,9 @@ impl<'a, 't> Fragments<'a, 't> {
             }
         }
         let (start, end) = (self.window(start), self.window(end));
+        if self.multisampled {
+            return self.line_samples(&start, &end);
+        }
         let (dx, dy) = (end.x - start.x, end.y - start.y);
         let x_major = dx.abs() >= dy.abs();
         let length = if x_major { dx } else { dy };
@@ -984,6 +1049,78 @@ impl<'a, 't> Fragments<'a, 't> {
         }
     }
 
+    // a line on a multisampled target is the rectangle one pixel wide around it, covering
+    // the samples that fall inside
+    fn line_samples(&mut self, start: &Windowed, end: &Windowed) {
+        let (dx, dy) = (end.x - start.x, end.y - start.y);
+        let length = dx.hypot(dy);
+        if length == 0.0 {
+            return;
+        }
+        let x_major = dx.abs() >= dy.abs();
+        let (from, to) = if x_major {
+            (start.x, end.x)
+        } else {
+            (start.y, end.y)
+        };
+        let bounds = self.wide_bounds;
+        let (low, high) = if x_major {
+            (bounds[0], bounds[2])
+        } else {
+            (bounds[1], bounds[3])
+        };
+        // the rectangle reaches less than a pixel past the ends, and less than two to the
+        // sides of the pixel the line crosses a row or column in
+        let first = (from.min(to).floor() as i32 - 1).max(low);
+        let last = (from.max(to).floor() as i32 + 2).min(high);
+        let corners = [start, end, end];
+        self.slope = [0.0; 2];
+        for major in first..last {
+            let t = (major as f32 + 0.5 - from) / (to - from);
+            let crossing = if x_major {
+                start.y + t * dy
+            } else {
+                start.x + t * dx
+            };
+            let crossing = crossing.floor() as i32;
+            for minor in crossing - 2..=crossing + 2 {
+                let (x, y) = if x_major {
+                    (major, minor)
+                } else {
+                    (minor, major)
+                };
+                if x < bounds[0] || x >= bounds[2] || y < bounds[1] || y >= bounds[3] {
+                    continue;
+                }
+                // how far along the line a point is, and how far to its side
+                let place = |px: f32, py: f32| -> (f32, f32) {
+                    let (px, py) = (px - start.x, py - start.y);
+                    ((px * dx + py * dy) / length, (px * dy - py * dx) / length)
+                };
+                let mut covered = 0_u8;
+                for (sample, &(ox, oy)) in SAMPLE_OFFSETS.iter().enumerate() {
+                    let (along, across) = place(
+                        x as f32 + 0.5 + ox as f32 / 256.0,
+                        y as f32 + 0.5 + oy as f32 / 256.0,
+                    );
+                    let within = (0.0..length).contains(&along) && (-0.5..0.5).contains(&across);
+                    covered |= u8::from(within) << sample;
+                }
+                if covered == 0 {
+                    continue;
+                }
+                let positions = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
+                let weights = positions.map(|(px, py)| {
+                    let along = place(px as f32 + 0.5, py as f32 + 0.5).0 / length;
+                    let along = along.clamp(0.0, 1.0);
+                    [1.0 - along, along, 0.0]
+                });
+                self.coverage[0] = covered;
+                self.shade_quad(&positions, 1, &weights, &corners, true, 0.0, None);
+            }
+        }
+    }
+
     fn point(&mut self, shaded: &Shaded, place: usize) {
         let corner = Self::corner(shaded, place);
         let clip = corner.clip;
@@ -994,10 +1131,14 @@ impl<'a, 't> Fragments<'a, 't> {
         let center = self.window(corner);
         let (left, bottom) = (center.x - size / 2.0, center.y - size / 2.0);
         let bounds = self.wide_bounds;
-        let x0 = ((left - 0.5).ceil() as i32).max(bounds[0]);
-        let x1 = ((left + size - 0.5).ceil() as i32).min(bounds[2]);
-        let y0 = ((bottom - 0.5).ceil() as i32).max(bounds[1]);
-        let y1 = ((bottom + size - 0.5).ceil() as i32).min(bounds[3]);
+        let multisampled = self.multisampled;
+        // the pixels whose centers the square holds, or whose samples it may
+        let reach = if multisampled { 0.5 } else { 0.0 };
+        let x0 = ((left - 0.5 - reach).ceil() as i32).max(bounds[0]);
+        let x1 = ((left + size - 0.5 + reach).ceil() as i32).min(bounds[2]);
+        let y0 = ((bottom - 0.5 - reach).ceil() as i32).max(bounds[1]);
+        let y1 = ((bottom + size - 0.5 + reach).ceil() as i32).min(bounds[3]);
+        self.slope = [0.0; 2];
         let corners = [&center, &center, &center];
         let mut y = y0 & !1;
         while y < y1 {
@@ -1006,16 +1147,34 @@ impl<'a, 't> Fragments<'a, 't> {
                 let positions = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
                 let mut mask = 0;
                 for (lane, &(px, py)) in positions.iter().enumerate() {
-                    if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                    let mut inside = px >= x0 && px < x1 && py >= y0 && py < y1;
+                    if multisampled {
+                        let mut covered = 0_u8;
+                        for (sample, &(ox, oy)) in SAMPLE_OFFSETS.iter().enumerate() {
+                            let sx = px as f32 + 0.5 + ox as f32 / 256.0 - left;
+                            let sy = py as f32 + 0.5 + oy as f32 / 256.0 - bottom;
+                            let within = (0.0..size).contains(&sx) && (0.0..size).contains(&sy);
+                            covered |= u8::from(inside && within) << sample;
+                        }
+                        self.coverage[lane] = covered;
+                        inside = covered != 0;
+                    }
+                    if inside {
                         mask |= 1 << lane;
                     }
                 }
                 if mask != 0 {
                     let coords = positions.map(|(px, py)| {
-                        [
+                        let coord = [
                             (px as f32 + 0.5 - left) / size,
                             1.0 - (py as f32 + 0.5 - bottom) / size,
-                        ]
+                        ];
+                        // a pixel with only samples inside has its center outside the point
+                        if multisampled {
+                            coord.map(|value| value.clamp(0.0, 1.0))
+                        } else {
+                            coord
+                        }
                     });
                     self.shade_quad(
                         &positions,
@@ -1093,6 +1252,9 @@ impl<'a, 't> Fragments<'a, 't> {
                 }
             }
         }
+        if self.multisampled {
+            return self.shade_samples(positions, mask, &depths, front);
+        }
         // with no shader depth and no stencil, fragments that fail the depth test need no shading
         if self.draw.frag_depth.is_none()
             && self.pipeline.stencil.is_none()
@@ -1102,7 +1264,7 @@ impl<'a, 't> Fragments<'a, 't> {
         {
             for (lane, &(x, y)) in positions.iter().enumerate() {
                 if mask & (1 << lane) != 0
-                    && !depth_passes(func, depths[lane], view.get(x as u32, y as u32)[0])
+                    && !depth_passes(func, depths[lane], view.get(x as u32, y as u32, 0)[0])
                 {
                     mask &= !(1 << lane);
                 }
@@ -1127,11 +1289,142 @@ impl<'a, 't> Fragments<'a, 't> {
         }
     }
 
+    // the rest of a quad on a multisampled target: the shader runs once for a pixel, and
+    // each sample the primitive covers then takes its own depth through the tests and blends
+    // the pixel's color
+    fn shade_samples(
+        &mut self,
+        positions: &[(i32, i32); LANES],
+        mask: u8,
+        depths: &[f32; LANES],
+        front: bool,
+    ) {
+        let pipeline = self.pipeline;
+        let mut coverage = self.coverage;
+        for (lane, covered) in coverage.iter_mut().enumerate() {
+            *covered &= if mask & (1 << lane) != 0 {
+                pipeline.sample_mask
+            } else {
+                0
+            };
+        }
+        let slope = self.slope;
+        let depth_at = |lane: usize, sample: usize| -> f32 {
+            let (ox, oy) = SAMPLE_OFFSETS[sample];
+            (depths[lane] + slope[0] * ox as f32 / 256.0 + slope[1] * oy as f32 / 256.0)
+                .clamp(0.0, 1.0)
+        };
+        let samples = |covered: u8| {
+            (0..SAMPLE_COUNT as usize).filter(move |sample| covered >> sample & 1 != 0)
+        };
+        if self.draw.frag_depth.is_none()
+            && pipeline.stencil.is_none()
+            && let (Some(func), Some(view)) =
+                (pipeline.depth_test, self.target.depth_stencil.as_ref())
+            && view.format.has_depth()
+        {
+            for (lane, &(x, y)) in positions.iter().enumerate() {
+                for sample in samples(coverage[lane]) {
+                    let stored = view.get(x as u32, y as u32, sample)[0];
+                    if !depth_passes(func, depth_at(lane, sample), stored) {
+                        coverage[lane] &= !(1 << sample);
+                    }
+                }
+            }
+        }
+        if coverage == [0; LANES] {
+            return;
+        }
+        let module = self.draw.fragment.module;
+        let discarded = module.run(&mut self.machine, ALL);
+        // alpha to coverage reads the color going to the first draw buffer
+        let alpha = self
+            .draw
+            .outputs
+            .iter()
+            .find(|(_, buffer)| pipeline.alpha_to_coverage && *buffer == 0)
+            .map(|(slot, _)| slot + 3);
+        for lane in 0..LANES {
+            if discarded & (1 << lane) != 0 {
+                continue;
+            }
+            let mut covered = coverage[lane];
+            if let Some(slot) = alpha {
+                covered &= coverage_mask(self.machine.float(slot, lane));
+            }
+            let (x, y) = (positions[lane].0 as u32, positions[lane].1 as u32);
+            let mut kept = 0_u8;
+            for sample in samples(covered) {
+                let depth = match self.draw.frag_depth {
+                    Some(slot) => self.machine.float(slot, lane).clamp(0.0, 1.0),
+                    None => depth_at(lane, sample),
+                };
+                kept |= u8::from(self.test(x, y, sample, depth, front)) << sample;
+            }
+            self.passed += u64::from(kept.count_ones());
+            if kept == 0 || pipeline.color_mask == [false; 4] {
+                continue;
+            }
+            for &(slot, buffer) in &self.draw.outputs {
+                let Some(Some(level)) = self.target.colors.get_mut(buffer) else {
+                    continue;
+                };
+                // samples that hold the same color, as most of a pixel's do, blend alike
+                let mut last: Option<([f32; 4], [f32; 4])> = None;
+                for sample in samples(kept) {
+                    let destination = level.get(x, y, sample);
+                    let texel = match last {
+                        Some((seen, texel)) if seen == destination => texel,
+                        _ => color(
+                            &self.machine,
+                            pipeline,
+                            slot,
+                            lane,
+                            level.format,
+                            destination,
+                        ),
+                    };
+                    last = Some((destination, texel));
+                    level.set(x, y, sample, texel);
+                }
+            }
+        }
+    }
+
     // the stencil and depth tests, then blending and the color mask into every draw buffer
     fn write(&mut self, x: u32, y: u32, depth: f32, front: bool, lane: usize) {
+        if !self.test(x, y, 0, depth, front) {
+            return;
+        }
+        self.passed += 1;
+        let pipeline = self.pipeline;
+        if pipeline.color_mask == [false; 4] {
+            return;
+        }
+        for &(slot, buffer) in &self.draw.outputs {
+            let Some(Some(level)) = self.target.colors.get_mut(buffer) else {
+                continue;
+            };
+            let destination = level.get(x, y, 0);
+            let texel = color(
+                &self.machine,
+                pipeline,
+                slot,
+                lane,
+                level.format,
+                destination,
+            );
+            level.set(x, y, 0, texel);
+        }
+    }
+
+    // the stencil and depth tests of one sample, with what they write: whether the fragment
+    // goes on to the color buffers
+    #[inline]
+    fn test(&mut self, x: u32, y: u32, sample: usize, depth: f32, front: bool) -> bool {
         let pipeline = self.pipeline;
         if let Some(level) = self.target.depth_stencil.as_mut() {
-            let stored = level.get(x, y);
+            let stored = level.get(x, y, sample);
             let mut written = stored;
             let stencil_face = pipeline
                 .stencil
@@ -1146,8 +1439,8 @@ impl<'a, 't> Fragments<'a, 't> {
                     value & face.value_mask,
                 ) {
                     written[1] = stencil_op(face.fail, value, reference, face.write_mask);
-                    level.set(x, y, written);
-                    return;
+                    level.set(x, y, sample, written);
+                    return false;
                 }
             }
             let depth_ok = match pipeline.depth_test.filter(|_| level.format.has_depth()) {
@@ -1168,51 +1461,52 @@ impl<'a, 't> Fragments<'a, 't> {
                 written[0] = level.format.store([depth, 0.0, 0.0, 0.0])[0];
             }
             if written != stored {
-                level.set(x, y, written);
+                level.set(x, y, sample, written);
             }
             if !depth_ok {
-                return;
+                return false;
             }
         }
-        self.passed += 1;
-        let mask = pipeline.color_mask;
-        if mask == [false; 4] {
-            return;
-        }
-        for &(slot, buffer) in &self.draw.outputs {
-            let Some(Some(level)) = self.target.colors.get_mut(buffer) else {
-                continue;
-            };
-            let format = level.format;
-            let destination = level.get(x, y);
-            let source: [f32; 4] = std::array::from_fn(|channel| {
-                let word = self.machine.get(slot + channel, lane);
-                match format.kind {
-                    Kind::Int => word as i32 as f32,
-                    Kind::Uint => word as f32,
-                    _ => f32::from_bits(word),
-                }
-            });
-            let blended = match pipeline.blend.filter(|_| !format.is_integer()) {
-                Some(blend) => blend_color(
-                    &blend,
-                    source,
-                    destination,
-                    matches!(format.kind, Kind::Unorm | Kind::Srgb),
-                ),
-                None => source,
-            };
-            let stored = format.store(channels(format.base, blended));
-            let texel = std::array::from_fn(|channel| {
-                if mask[channel] {
-                    stored[channel]
-                } else {
-                    destination[channel]
-                }
-            });
-            level.set(x, y, texel);
-        }
+        true
     }
+}
+
+// what a fragment leaves in a draw buffer that holds `destination`: its output in `slot`
+// blended, rounded to the format and kept from the masked channels
+#[inline]
+fn color(
+    machine: &Machine,
+    pipeline: &Pipeline,
+    slot: usize,
+    lane: usize,
+    format: Format,
+    destination: [f32; 4],
+) -> [f32; 4] {
+    let source: [f32; 4] = std::array::from_fn(|channel| {
+        let word = machine.get(slot + channel, lane);
+        match format.kind {
+            Kind::Int => word as i32 as f32,
+            Kind::Uint => word as f32,
+            _ => f32::from_bits(word),
+        }
+    });
+    let blended = match pipeline.blend.filter(|_| !format.is_integer()) {
+        Some(blend) => blend_color(
+            &blend,
+            source,
+            destination,
+            matches!(format.kind, Kind::Unorm | Kind::Srgb),
+        ),
+        None => source,
+    };
+    let stored = format.store(channels(format.base, blended));
+    std::array::from_fn(|channel| {
+        if pipeline.color_mask[channel] {
+            stored[channel]
+        } else {
+            destination[channel]
+        }
+    })
 }
 
 fn depth_passes(func: u32, incoming: f32, stored: f32) -> bool {
@@ -1318,6 +1612,8 @@ mod tests {
             blend: None,
             color_mask: [true; 4],
             rasterizer_discard: false,
+            sample_mask: 0b1111,
+            alpha_to_coverage: false,
         }
     }
 
