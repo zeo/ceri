@@ -8,13 +8,14 @@ One small app built three ways (Electron, Tauri on WebView2, ceri) and a script 
 pwsh bench\bench.ps1
 ```
 
-It needs Node 22 with npm, Rust with the MSVC toolchain and PowerShell 7. The first build downloads Electron and NSIS. Each app opens its window a dozen times, above other windows, so leave the machine alone until the table prints: other work on it moves the launch times and the idle CPU. A full run with the defaults takes about three minutes after the builds.
+It needs Node 22 with npm, Rust with the MSVC toolchain and PowerShell 7. The first build downloads Electron and NSIS. Each app opens its window a dozen times, above other windows, so leave the machine alone until the table prints: other work on it moves the launch times and the idle CPU. A full run with the defaults takes about five minutes after the builds.
 
 | Parameter | Default | |
 | --- | --- | --- |
 | `-SkipBuild` | off | measure what the last run built |
 | `-Runs` | 10 | timed launches per app |
 | `-IdleSeconds` | 20 | length of the idle CPU window |
+| `-IdleWindows` | 3 | idle CPU windows measured back to back |
 
 The table goes to stdout. `bench\results.json` holds the same numbers with every launch time, the machine (CPU, RAM, Windows build, display scale), the date and the versions of Electron, Tauri, the WebView2 runtime and ceri.
 
@@ -42,7 +43,7 @@ After the rows are in, the script adds a 64 px block in the centre of the window
 
 **Working set** and **private bytes** are summed over the app's whole process tree five seconds after first paint, with the window left alone. For Tauri the tree includes the `msedgewebview2.exe` processes. Working set counts shared pages once per process, so it overstates the multi-process apps somewhat; private bytes does not have that problem. **Processes** is the size of that tree.
 
-**CPU over idle** is the kernel and user time the tree used during the idle window, which starts after the same five seconds. The tree is sampled about once a second, so a process that starts or exits inside the window still counts for what it used.
+**CPU over idle** is the kernel and user time the tree used during each idle window; the first starts after the same five seconds and the rest follow it. All three apps spend it in bursts, so the table gives the median window with the least and the most. The tree is sampled about once a second, so a process that starts or exits inside the window still counts for what it used.
 
 ## What was left at defaults
 

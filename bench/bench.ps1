@@ -2,7 +2,8 @@
 param(
     [switch]$SkipBuild,
     [int]$Runs = 10,
-    [int]$IdleSeconds = 20
+    [int]$IdleSeconds = 20,
+    [int]$IdleWindows = 3
 )
 
 $ErrorActionPreference = 'Stop'
@@ -248,19 +249,22 @@ function Measure-App($App) {
     $settled = Tree $id
     $webview = $settled | Where-Object Name -eq 'msedgewebview2.exe' | Select-Object -First 1
 
-    $first = @{}
-    $last = @{}
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        $done = $clock.Elapsed.TotalSeconds -ge $IdleSeconds
-        $late = $last.Count -gt 0
-        foreach ($process in Tree $id) {
-            $time = $process.KernelModeTime + $process.UserModeTime
-            if (-not $first.ContainsKey($process.ProcessId)) { $first[$process.ProcessId] = $late ? 0 : $time }
-            $last[$process.ProcessId] = $time
-        }
-        if (-not $done) { Start-Sleep -Milliseconds ([Math]::Clamp(($IdleSeconds - $clock.Elapsed.TotalSeconds) * 1000, 1, 1000)) }
-    } until ($done)
+    $idle = @(1..$IdleWindows | ForEach-Object {
+            $first = @{}
+            $last = @{}
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $done = $clock.Elapsed.TotalSeconds -ge $IdleSeconds
+                $late = $last.Count -gt 0
+                foreach ($process in Tree $id) {
+                    $time = $process.KernelModeTime + $process.UserModeTime
+                    if (-not $first.ContainsKey($process.ProcessId)) { $first[$process.ProcessId] = $late ? 0 : $time }
+                    $last[$process.ProcessId] = $time
+                }
+                if (-not $done) { Start-Sleep -Milliseconds ([Math]::Clamp(($IdleSeconds - $clock.Elapsed.TotalSeconds) * 1000, 1, 1000)) }
+            } until ($done)
+            [long][Math]::Round(($last.Keys | ForEach-Object { $last[$_] - $first[$_] } | Measure-Object -Sum).Sum / 10000)
+        } | Sort-Object)
     Stop-App $App
 
     [ordered]@{
@@ -271,7 +275,8 @@ function Measure-App($App) {
         workingSetBytes = [long]($settled | Measure-Object WorkingSetSize -Sum).Sum
         privateBytes    = [long]($settled | Measure-Object PrivatePageCount -Sum).Sum
         processes       = $settled.Count
-        idleCpuMs       = [long][Math]::Round(($last.Keys | ForEach-Object { $last[$_] - $first[$_] } | Measure-Object -Sum).Sum / 10000)
+        idleCpuMs       = $idle
+        idleCpuMedianMs = [long][Math]::Round(($idle[[Math]::Floor(($IdleWindows - 1) / 2)] + $idle[[Math]::Ceiling(($IdleWindows - 1) / 2)]) / 2)
         webview2        = $webview ? (Get-Item $webview.ExecutablePath).VersionInfo.ProductVersion : $null
     }
 }
@@ -305,6 +310,7 @@ $report = [ordered]@{
     }
     runs        = $Runs
     idleSeconds = $IdleSeconds
+    idleWindows = $IdleWindows
     results     = $results
 }
 foreach ($result in $results.Values) { $result.Remove('webview2') }
@@ -323,4 +329,4 @@ Row "Start to first paint, median of $Runs (min to max)" { '{0:N0} ms ({1:N0} to
 Row 'Working set' { & $megabytes $_.workingSetBytes }
 Row 'Private bytes' { & $megabytes $_.privateBytes }
 Row 'Processes' { $_.processes }
-Row "CPU over $IdleSeconds s idle" { '{0:N0} ms' -f $_.idleCpuMs }
+Row "CPU over $IdleSeconds s idle, median of $IdleWindows windows (min to max)" { '{0:N0} ms ({1:N0} to {2:N0})' -f $_.idleCpuMedianMs, $_.idleCpuMs[0], $_.idleCpuMs[-1] }
