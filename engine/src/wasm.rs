@@ -197,6 +197,7 @@ pub(crate) enum ExportKind {
 }
 
 const OUT_OF_BOUNDS: &str = "WebAssembly memory access out of bounds";
+pub(crate) const WAIT_STOPPED: &str = "WebAssembly atomic wait ended with its thread";
 
 #[derive(Clone)]
 pub(crate) struct Memory {
@@ -2381,7 +2382,7 @@ impl Module {
                     Some(WaitOutcome::NotEqual) => 1,
                     Some(WaitOutcome::TimedOut) => 2,
                     Some(WaitOutcome::Stopped) => {
-                        return Err("WebAssembly atomic wait ended with its thread".to_string());
+                        return Err(WAIT_STOPPED.to_string());
                     }
                     None => {
                         return Err("WebAssembly atomic wait cannot block this thread".to_string());

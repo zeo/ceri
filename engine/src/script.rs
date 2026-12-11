@@ -20310,6 +20310,13 @@ impl ScriptRuntime {
 
 impl Drop for ScriptRuntime {
     fn drop(&mut self) {
+        // a worker asleep in Atomics.wait hears nothing but its flag, so no page may go
+        // away and leave one waiting
+        for worker in &self.workers {
+            if let Ok(worker) = worker.try_borrow() {
+                worker.termination_flag.store(true, Ordering::Release);
+            }
+        }
         let id = std::mem::replace(&mut self.heap_id, 0);
         if id != 0 {
             heap::destroy_heap(id);
@@ -28896,7 +28903,7 @@ mod tests {
     }
 
     #[test]
-    fn terminating_a_worker_ends_its_atomics_wait() {
+    fn a_worker_asleep_in_atomics_wait_ends_with_terminate_or_with_its_page() {
         let document = document("<p id='status'>idle</p>");
         let mut resources = ResourceBundle::default();
         resources
@@ -28904,9 +28911,13 @@ mod tests {
                 "/sleeping-worker.js",
                 "text/javascript",
                 br#"self.onmessage = (event) => {
+                    const words = new Int32Array(event.data);
                     postMessage("sleeping");
-                    Atomics.wait(new Int32Array(event.data), 0, 0);
-                    postMessage("woke");
+                    try {
+                        Atomics.wait(words, 0, 0);
+                    } finally {
+                        Atomics.store(words, 1, 1);
+                    }
                 };"#
                 .to_vec(),
             )
@@ -28917,10 +28928,15 @@ mod tests {
             .execute(
                 r#"
                 const status = document.getElementById("status");
-                const words = new Int32Array(new SharedArrayBuffer(4));
-                const worker = new Worker("/sleeping-worker.js");
-                worker.onmessage = (event) => { status.textContent = event.data; };
-                worker.postMessage(words.buffer);
+                const words = new Int32Array(new SharedArrayBuffer(8));
+                globalThis.shared = words.buffer;
+                const start = () => {
+                    const worker = new Worker("/sleeping-worker.js");
+                    worker.onmessage = (event) => { status.textContent = event.data; };
+                    worker.postMessage(words.buffer);
+                    return worker;
+                };
+                const worker = start();
                 "#,
             )
             .expect("worker construction should execute");
@@ -28942,9 +28958,36 @@ mod tests {
             .expect("terminate should run");
         std::thread::sleep(std::time::Duration::from_millis(200));
         runtime
-            .execute("status.textContent = 'left waiting: ' + Atomics.notify(words, 0);")
+            .execute(
+                "status.textContent = Atomics.notify(words, 0) + ' waiting, ran on: ' + words[1];",
+            )
             .expect("notify should run");
-        assert_eq!(text(&document).as_deref(), Some("left waiting: 0"));
+        assert_eq!(text(&document).as_deref(), Some("0 waiting, ran on: 0"));
+
+        // a page that goes away takes a sleeping worker with it
+        runtime.execute("start();").expect("a second worker starts");
+        for _ in 0..5000 {
+            if runtime.pump().expect("worker pump should execute") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(text(&document).as_deref(), Some("sleeping"));
+        let Some(Value::Bytes(shared)) = runtime.lookup_global("shared") else {
+            panic!("the page keeps its shared buffer in a global");
+        };
+        let store = shared.borrow().shared.as_ref().unwrap().store.clone();
+        drop(shared);
+        drop(runtime);
+        // the store is released by the worker's thread only once that thread has ended
+        for _ in 0..2000 {
+            if Arc::strong_count(&store) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(store.notify(0, usize::MAX), 0);
     }
 
     // a module importing the shared memory env.mem (one page, at most two) that exports

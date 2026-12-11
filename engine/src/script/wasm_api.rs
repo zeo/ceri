@@ -2364,7 +2364,11 @@ impl ScriptRuntime {
         if let Some(thrown) = self.wasm_state.host_exception.take() {
             return Err(self.throw_value(thrown));
         }
-        let values = result.map_err(|err| self.throw_error("RuntimeError", err))?;
+        let values = result.map_err(|err| {
+            // script must not catch the end of its own thread and carry on
+            self.interrupted |= err.contains(crate::wasm::WAIT_STOPPED);
+            self.throw_error("RuntimeError", err)
+        })?;
         let owner_hint = func.instance.as_ref();
         match values.len() {
             0 => Ok(Value::Undefined),

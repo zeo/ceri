@@ -170,6 +170,8 @@ impl ScriptRuntime {
                 Some(WaitOutcome::NotEqual) => Ok(Value::String("not-equal".into())),
                 Some(WaitOutcome::TimedOut) => Ok(Value::String("timed-out".into())),
                 Some(WaitOutcome::Stopped) => {
+                    // script must not catch the end of its own thread and carry on
+                    self.interrupted = true;
                     Err(runtime_error("the worker was terminated while it waited"))
                 }
                 None => Err(self.type_error(cannot_block)),
