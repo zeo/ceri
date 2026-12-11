@@ -160,7 +160,7 @@ use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 
 type ElementHandle = Rc<NodeHandle>;
@@ -1628,6 +1628,7 @@ pub struct ScriptRuntime {
     next_async_eval_order: u64,
     crypto_keys: HashMap<usize, subtle::CryptoKeyData>,
     wasm_state: wasm_api::WasmRuntimeState,
+    async_waits: Vec<atomics::AsyncWait>,
     media_recorder: mediarecorder::MediaRecorderRuntimeState,
     test262_module_source: Option<ObjectHandle>,
     // one import.meta object per module, so what a module stores on it stays there
@@ -2939,6 +2940,7 @@ impl ScriptRuntime {
             next_async_eval_order: 0,
             crypto_keys: HashMap::default(),
             wasm_state: wasm_api::WasmRuntimeState::default(),
+            async_waits: Vec::new(),
             media_recorder: mediarecorder::MediaRecorderRuntimeState::default(),
             test262_module_source: None,
             import_metas: HashMap::default(),
@@ -5763,11 +5765,14 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
-    // workers post messages from their own threads, which the page only hears when pumped
+    // workers post messages from their own threads, which the page only hears when pumped,
+    // and a waitAsync promise is settled by the same pump
     pub fn has_live_workers(&self) -> bool {
-        self.workers
-            .iter()
-            .any(|worker| !worker.borrow().terminated)
+        !self.async_waits.is_empty()
+            || self
+                .workers
+                .iter()
+                .any(|worker| !worker.borrow().terminated)
     }
 
     // history entries were already added synchronously, so they reach the browser before any
@@ -6029,6 +6034,8 @@ impl ScriptRuntime {
                 self.location.borrow().origin().to_string().into(),
             )),
             "isSecureContext" => Ok(Value::Bool(true)),
+            // every page may share memory with its workers, which is what this reports
+            "crossOriginIsolated" => Ok(Value::Bool(true)),
             "outerWidth" => Ok(Value::Number(self.viewport.width as f64)),
             "outerHeight" => Ok(Value::Number(self.viewport.height as f64)),
             "screenX" | "screenY" | "screenLeft" | "screenTop" => Ok(Value::Number(0.0)),
@@ -7399,6 +7406,8 @@ impl ScriptRuntime {
             None
         };
         thread::spawn(move || {
+            // a worker may sleep in Atomics.wait, and terminate() has to end that sleep
+            crate::shared_bytes::allow_blocking(worker_termination_flag.clone());
             let document = match Document::parse("<html><body></body></html>") {
                 Ok(document) => Rc::new(RefCell::new(document)),
                 Err(error) => {
@@ -7462,8 +7471,26 @@ impl ScriptRuntime {
                 return;
             }
             while !worker_termination_flag.load(Ordering::Acquire) {
-                let Ok(command) = command_receiver.recv() else {
-                    break;
+                // a waitAsync promise settles from another thread's notify, which sends no
+                // message, so a worker holding one looks for it between short waits
+                let command = if runtime.async_waits.is_empty() {
+                    command_receiver
+                        .recv()
+                        .map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    command_receiver.recv_timeout(ASYNC_WAIT_POLL)
+                };
+                let command = match command {
+                    Ok(command) => command,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if runtime.settle_async_waits() > 0
+                            && let Err(error) = runtime.drain_microtasks()
+                        {
+                            let _ = event_sender.try_send(WorkerEvent::Error(error.message));
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 };
                 match command {
                     WorkerCommand::Terminate => break,
@@ -7519,7 +7546,8 @@ impl ScriptRuntime {
             + self.pump_fetches()?
             + self.pump_event_sources()?
             + self.pump_notices()?
-            + self.pump_media();
+            + self.pump_media()
+            + self.settle_async_waits();
         self.drain_microtasks()?;
         Ok(processed)
     }
@@ -17523,6 +17551,7 @@ fn normalize_blob_type(value: &str) -> String {
 }
 
 const MAX_TYPED_ARRAY_BYTES: usize = 16 * 1024 * 1024;
+const ASYNC_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 fn enumerable_object_properties(value: Value) -> Result<Vec<(String, Value)>, ScriptError> {
     let properties = match value.resolve() {
@@ -19974,6 +20003,7 @@ impl ScriptRuntime {
             next_async_eval_order: _,
             crypto_keys: _,
             wasm_state: _,
+            async_waits: _,
             media_recorder: _,
             test262_module_source: _,
             import_metas: _,
@@ -20185,6 +20215,9 @@ impl ScriptRuntime {
             gpu_ctx.trace(tracer);
         }
         self.wasm_state.trace(tracer);
+        for wait in &self.async_waits {
+            tracer.trace_promise(wait.promise());
+        }
         self.media_recorder.trace(tracer);
     }
 
@@ -28765,6 +28798,128 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("42|42|7|3|true|8")
         );
+    }
+
+    #[test]
+    fn a_worker_and_its_page_wake_each_other_through_a_shared_buffer() {
+        let document = document("<p id='status'>idle</p>");
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/waiting-worker.js",
+                "text/javascript",
+                br#"self.onmessage = (event) => {
+                    const words = new Int32Array(event.data);
+                    Atomics.store(words, 0, 42);
+                    const woken = Atomics.notify(words, 0);
+                    const slept = Atomics.wait(words, 1, 0);
+                    postMessage([crossOriginIsolated, woken, slept, Atomics.load(words, 1),
+                        Atomics.wait(words, 1, 0), Atomics.wait(words, 2, 0, 1)].join(" "));
+                };"#
+                .to_vec(),
+            )
+            .expect("worker resource should be accepted");
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base URL should parse");
+        let mut runtime = ScriptRuntime::with_resources(document.clone(), resources, base);
+        runtime
+            .execute(
+                r#"
+                const status = document.getElementById("status");
+                const words = new Int32Array(new SharedArrayBuffer(12));
+                const worker = new Worker("/waiting-worker.js");
+                const seen = [];
+                worker.onmessage = (event) => {
+                    seen.push(event.data);
+                    status.textContent = seen.join("|");
+                };
+                Atomics.waitAsync(words, 0, 0).value.then((value) => {
+                    seen.push(value, Atomics.load(words, 0));
+                    // the worker may not sleep yet, so the store and notify repeat until one lands
+                    const wake = () => {
+                        Atomics.store(words, 1, 7);
+                        if (Atomics.notify(words, 1) === 0 && seen.length < 3) setTimeout(wake, 1);
+                    };
+                    wake();
+                });
+                worker.postMessage(words.buffer);
+                "#,
+            )
+            .expect("worker construction should execute");
+        let text = |document: &Rc<RefCell<Document>>| {
+            let status = document.borrow().find_element_by_id("status").unwrap();
+            document.borrow().element_text_content(status)
+        };
+        for _ in 0..5000 {
+            runtime.pump().expect("worker pump should execute");
+            runtime.advance_time(1).expect("timers should run");
+            if text(&document).as_deref() != Some("idle") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // the worker's notify finds the page's waiter only if it arrived first, and its own
+        // sleep ends by the page's notify or by finding the value already changed
+        let text = text(&document).expect("the status has text");
+        assert!(
+            [
+                "ok|42|true 1 ok 7 not-equal timed-out",
+                "ok|42|true 1 not-equal 7 not-equal timed-out"
+            ]
+            .contains(&text.as_str()),
+            "unexpected status {text}"
+        );
+    }
+
+    #[test]
+    fn terminating_a_worker_ends_its_atomics_wait() {
+        let document = document("<p id='status'>idle</p>");
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/sleeping-worker.js",
+                "text/javascript",
+                br#"self.onmessage = (event) => {
+                    postMessage("sleeping");
+                    Atomics.wait(new Int32Array(event.data), 0, 0);
+                    postMessage("woke");
+                };"#
+                .to_vec(),
+            )
+            .expect("worker resource should be accepted");
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base URL should parse");
+        let mut runtime = ScriptRuntime::with_resources(document.clone(), resources, base);
+        runtime
+            .execute(
+                r#"
+                const status = document.getElementById("status");
+                const words = new Int32Array(new SharedArrayBuffer(4));
+                const worker = new Worker("/sleeping-worker.js");
+                worker.onmessage = (event) => { status.textContent = event.data; };
+                worker.postMessage(words.buffer);
+                "#,
+            )
+            .expect("worker construction should execute");
+        let text = |document: &Rc<RefCell<Document>>| {
+            let status = document.borrow().find_element_by_id("status").unwrap();
+            document.borrow().element_text_content(status)
+        };
+        for _ in 0..5000 {
+            if runtime.pump().expect("worker pump should execute") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(text(&document).as_deref(), Some("sleeping"));
+        // long enough for the worker to be asleep, then for a stopped sleeper to leave its queue
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        runtime
+            .execute("worker.terminate();")
+            .expect("terminate should run");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        runtime
+            .execute("status.textContent = 'left waiting: ' + Atomics.notify(words, 0);")
+            .expect("notify should run");
+        assert_eq!(text(&document).as_deref(), Some("left waiting: 0"));
     }
 
     #[test]

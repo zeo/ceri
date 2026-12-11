@@ -3,15 +3,23 @@
 // moves, so growing on one thread only raises the length the other threads read
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 // the wide atomics below read the same little-endian bytes the byte accessors write
 const _: () = assert!(cfg!(target_endian = "little"));
 
 // every atomic width up to eight bytes is aligned when its offset in the store is
 const STORE_ALIGN: usize = 8;
+
+// how long a blocked thread sleeps between looks at its stop flag
+const WAIT_SLICE: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AtomicOp {
@@ -24,6 +32,15 @@ pub(crate) enum AtomicOp {
     Xor,
     Exchange,
     CompareExchange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Woken,
+    NotEqual,
+    TimedOut,
+    // the thread's stop flag was raised while it slept
+    Stopped,
 }
 
 pub(crate) struct SharedBytes {
@@ -78,6 +95,11 @@ impl SharedBytes {
 
     pub(crate) fn len(&self) -> usize {
         self.len.load(Ordering::SeqCst)
+    }
+
+    // where the store lives, which names it in the waiter table
+    fn identity(&self) -> usize {
+        self.base.as_ptr() as usize
     }
 
     // raises the length to at least len; false past the capacity
@@ -196,6 +218,93 @@ impl SharedBytes {
             _ => return None,
         })
     }
+
+    // sleeps while the width bytes at offset hold expected, until a notify at that offset, the
+    // timeout, or the thread's stop flag; None when this thread may not block
+    pub(crate) fn wait(
+        &self,
+        offset: usize,
+        width: usize,
+        expected: u64,
+        timeout: Option<Duration>,
+    ) -> Option<WaitOutcome> {
+        let stop = BLOCKING.with(|blocking| blocking.borrow().clone())?;
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let key = (self.identity(), offset);
+        let mut queues = waiter_queues();
+        // the comparison runs under the table lock that notify takes, so a store followed by
+        // a notify cannot fall between the comparison and the enqueue
+        if self.atomic(offset, width, AtomicOp::Load, 0, 0) != Some(expected) {
+            return Some(WaitOutcome::NotEqual);
+        }
+        let waiter = Arc::new(Waiter::default());
+        queues.entry(key).or_default().push_back(waiter.clone());
+        loop {
+            if waiter.woken.load(Ordering::SeqCst) {
+                return Some(WaitOutcome::Woken);
+            }
+            let now = Instant::now();
+            let outcome = if stop.load(Ordering::Acquire) {
+                Some(WaitOutcome::Stopped)
+            } else if deadline.is_some_and(|deadline| now >= deadline) {
+                Some(WaitOutcome::TimedOut)
+            } else {
+                None
+            };
+            if let Some(outcome) = outcome {
+                remove_waiter(&mut queues, key, &waiter);
+                return Some(outcome);
+            }
+            let slice = deadline.map_or(WAIT_SLICE, |deadline| (deadline - now).min(WAIT_SLICE));
+            queues = waiter
+                .condvar
+                .wait_timeout(queues, slice)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    // queues a waiter that never blocks, for the caller to poll; None when the bytes do not
+    // hold expected
+    pub(crate) fn wait_async(
+        self: &Arc<Self>,
+        offset: usize,
+        width: usize,
+        expected: u64,
+    ) -> Option<AsyncWaiter> {
+        let mut queues = waiter_queues();
+        if self.atomic(offset, width, AtomicOp::Load, 0, 0) != Some(expected) {
+            return None;
+        }
+        let waiter = Arc::new(Waiter::default());
+        queues
+            .entry((self.identity(), offset))
+            .or_default()
+            .push_back(waiter.clone());
+        Some(AsyncWaiter {
+            store: self.clone(),
+            offset,
+            waiter,
+        })
+    }
+
+    // wakes up to count waiters at offset, oldest first, and returns how many
+    pub(crate) fn notify(&self, offset: usize, count: usize) -> usize {
+        let key = (self.identity(), offset);
+        let mut queues = waiter_queues();
+        let Some(queue) = queues.get_mut(&key) else {
+            return 0;
+        };
+        let woken = count.min(queue.len());
+        for waiter in queue.drain(..woken) {
+            waiter.woken.store(true, Ordering::SeqCst);
+            waiter.condvar.notify_one();
+        }
+        if queue.is_empty() {
+            queues.remove(&key);
+        }
+        woken
+    }
 }
 
 // what an atomic operation leaves in a little-endian slot no other thread can reach, with the
@@ -224,6 +333,79 @@ pub(crate) fn plain_atomic(slot: &mut [u8], op: AtomicOp, operand: u64, replacem
     };
     slot.copy_from_slice(&next.to_le_bytes()[..width]);
     held
+}
+
+#[derive(Default)]
+struct Waiter {
+    woken: AtomicBool,
+    condvar: Condvar,
+}
+
+// waiters by store address and byte offset in the store; a queued waiter's thread or its
+// AsyncWaiter holds the store, so an address is never reused while it has an entry
+type WaiterQueues = BTreeMap<(usize, usize), VecDeque<Arc<Waiter>>>;
+
+static WAITERS: Mutex<WaiterQueues> = Mutex::new(BTreeMap::new());
+
+fn waiter_queues() -> MutexGuard<'static, WaiterQueues> {
+    WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remove_waiter(queues: &mut WaiterQueues, key: (usize, usize), waiter: &Arc<Waiter>) {
+    if let Some(queue) = queues.get_mut(&key) {
+        queue.retain(|queued| !Arc::ptr_eq(queued, waiter));
+        if queue.is_empty() {
+            queues.remove(&key);
+        }
+    }
+}
+
+// a queued waiter owned by a thread that keeps running, as Atomics.waitAsync makes
+pub(crate) struct AsyncWaiter {
+    store: Arc<SharedBytes>,
+    offset: usize,
+    waiter: Arc<Waiter>,
+}
+
+impl AsyncWaiter {
+    pub(crate) fn woken(&self) -> bool {
+        self.waiter.woken.load(Ordering::SeqCst)
+    }
+
+    // leaves the queue on a timeout; false when a notify got there first
+    pub(crate) fn cancel(&self) -> bool {
+        let mut queues = waiter_queues();
+        if self.woken() {
+            return false;
+        }
+        remove_waiter(
+            &mut queues,
+            (self.store.identity(), self.offset),
+            &self.waiter,
+        );
+        true
+    }
+}
+
+impl Drop for AsyncWaiter {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+thread_local! {
+    // set on threads that may sleep in a wait; raising the flag ends a sleep in progress
+    static BLOCKING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+// lets this thread block in SharedBytes::wait until stop is raised; a worker thread calls it,
+// the thread that runs a window never does
+pub(crate) fn allow_blocking(stop: Arc<AtomicBool>) {
+    BLOCKING.with(|blocking| *blocking.borrow_mut() = Some(stop));
+}
+
+pub(crate) fn can_block() -> bool {
+    BLOCKING.with(|blocking| blocking.borrow().is_some())
 }
 
 #[cfg(test)]
@@ -290,5 +472,64 @@ mod tests {
             }
         });
         assert_eq!(store.atomic(4, 4, AtomicOp::Load, 0, 0), Some(80_000));
+    }
+
+    #[test]
+    fn wait_needs_a_blocking_thread_and_ends_on_notify_timeout_or_stop() {
+        let store = SharedBytes::new(8, 8).expect("a small store allocates");
+        assert_eq!(store.wait(0, 4, 0, None), None);
+        let timed_out = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let sleeper = scope.spawn(|| {
+                allow_blocking(Arc::new(AtomicBool::new(false)));
+                assert_eq!(store.wait(0, 4, 1, None), Some(WaitOutcome::NotEqual));
+                assert_eq!(
+                    store.wait(0, 4, 0, Some(Duration::from_millis(5))),
+                    Some(WaitOutcome::TimedOut)
+                );
+                timed_out.store(true, Ordering::SeqCst);
+                store.wait(0, 4, 0, None)
+            });
+            while !timed_out.load(Ordering::SeqCst) || store.notify(0, usize::MAX) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                sleeper.join().expect("the sleeper ends"),
+                Some(WaitOutcome::Woken)
+            );
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = scope.spawn({
+                let stop = stop.clone();
+                let store = &store;
+                move || {
+                    allow_blocking(stop);
+                    store.wait(4, 4, 0, None)
+                }
+            });
+            stop.store(true, Ordering::Release);
+            assert_eq!(
+                stopped.join().expect("the thread ends"),
+                Some(WaitOutcome::Stopped)
+            );
+        });
+        assert!(
+            waiter_queues()
+                .keys()
+                .all(|(store_id, _)| *store_id != store.identity())
+        );
+    }
+
+    #[test]
+    fn async_waiters_are_woken_in_order_or_cancelled() {
+        let store = SharedBytes::new(8, 8).expect("a small store allocates");
+        assert!(store.wait_async(0, 4, 1).is_none());
+        let first = store.wait_async(0, 4, 0).expect("the value matches");
+        let second = store.wait_async(0, 4, 0).expect("the value matches");
+        assert_eq!(store.notify(4, 1), 0);
+        assert_eq!(store.notify(0, 1), 1);
+        assert!(first.woken() && !second.woken());
+        assert!(!first.cancel() && second.cancel());
+        assert_eq!(store.notify(0, 1), 0);
     }
 }
