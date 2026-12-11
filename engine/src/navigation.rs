@@ -12659,6 +12659,47 @@ A</div>
     }
 
     #[test]
+    fn a_space_before_an_inline_that_keeps_its_spaces_is_drawn() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                span { font: 16px monospace }
+                i { font-style: normal }
+                .wrap i { white-space: pre-wrap }
+                .pre i { white-space: pre }
+                div { width: 120px; font: 16px monospace }
+            </style>
+            <p><span id="normal">Installing <i>rustup</i></span></p>
+            <p><span id="wrap" class="wrap">Installing <i>rustup</i></span></p>
+            <p><span id="pre" class="pre">Installing <i>rustup</i></span></p>
+            <p><span id="two">Installing&nbsp; <i>rustup</i></span></p>
+            <p><span id="kept" class="wrap">Installing <i> rustup</i></span></p>
+            <p><span id="line" class="pre">Installing <i>
+rustup</i></span></p>
+            <div id="narrow-normal">Installing <i>rustup</i></div>
+            <div id="narrow-wrap" class="wrap">Installing <i>rustup</i></div>
+            <div id="narrow-pre" class="pre">Installing <i>rustup</i></div>
+            <div id="narrow-nowrap">Installing <i style="white-space: nowrap">rustup</i></div>
+            <div id="one-line" style="white-space: nowrap">Installing <i style="white-space: pre">rustup</i></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let same = browser
+            .evaluate_script(
+                r#"const box = (id) => document.getElementById(id).getBoundingClientRect();
+                const normal = box("normal").width, narrow = box("narrow-normal").height;
+                [box("wrap").width === normal, box("pre").width === normal,
+                    box("kept").width === box("two").width, box("two").width > normal,
+                    box("line").width < normal,
+                    narrow > 30, box("narrow-wrap").height === narrow,
+                    box("narrow-pre").height === narrow,
+                    box("narrow-nowrap").height === narrow, box("one-line").height < narrow].join()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(same, ["true"; 10].join(","));
+    }
+
+    #[test]
     fn a_scrollbar_part_rule_can_name_the_bar_along_one_axis() {
         let mut browser = Browser::new(bundle(
             r##"<style>

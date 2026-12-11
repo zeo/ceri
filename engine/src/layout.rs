@@ -602,6 +602,8 @@ struct InlineLine {
     // whether the text appended so far ended on whitespace, which decides word joining
     trailing_space: bool,
     trailing_space_level: u8,
+    // whether the text that left the space pending lets a line end at it
+    trailing_space_wraps: bool,
     // the paragraph runs right to left
     rtl: bool,
     // pre-resolved paragraph bidi levels across text/inline boundaries when bidi is active
@@ -4352,6 +4354,7 @@ fn layout_document_children(
                 open_inlines: Vec::new(),
                 trailing_space: false,
                 trailing_space_level: 0,
+                trailing_space_wraps: false,
                 rtl: false,
                 bidi: None,
                 ellipsis: false,
@@ -9755,6 +9758,7 @@ fn layout_element_with_gutter(
     let mut line = InlineLine {
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
+        trailing_space_wraps: false,
         rtl: style.rtl,
         bidi: None,
         ellipsis,
@@ -11349,6 +11353,7 @@ fn layout_text_item(
         open_inlines: Vec::new(),
         trailing_space: false,
         trailing_space_level: u8::from(context.text.rtl),
+        trailing_space_wraps: false,
         rtl: context.text.rtl,
         bidi: None,
         ellipsis: false,
@@ -17386,6 +17391,7 @@ fn layout_multicol_element(
     let mut inline_line = InlineLine {
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
+        trailing_space_wraps: false,
         rtl: style.rtl,
         bidi: None,
         ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
@@ -27234,6 +27240,8 @@ struct TextUnit<'a> {
     space_before: bool,
     // whether the line may end just before it
     breakable: bool,
+    // the space before it came from text that wraps, so the line may end there even if this text does not wrap
+    wraps: bool,
 }
 
 impl TextPlacer {
@@ -27290,6 +27298,7 @@ impl TextPlacer {
     fn collapsed(&mut self, value: &str, text: &mut Vec<TextRun>, line: &mut InlineLine) {
         let keep_breaks = self.context.text.space_collapse == SpaceCollapse::PreserveBreaks;
         let mut pending_space = line.trailing_space;
+        let mut wraps = line.trailing_space && line.trailing_space_wraps;
         let mut units = self.source.offset;
         let mut rest = value;
         while !rest.is_empty() {
@@ -27303,6 +27312,7 @@ impl TextPlacer {
                         self.forced_break(text, line);
                     }
                     pending_space = false;
+                    wraps = false;
                 } else {
                     pending_space = true;
                     if let Some(levels) = &self.levels {
@@ -27329,6 +27339,7 @@ impl TextPlacer {
                         offset: units,
                         space_before: first && pending_space,
                         breakable: !first || pending_space,
+                        wraps: std::mem::take(&mut wraps),
                     },
                     text,
                     line,
@@ -27340,6 +27351,7 @@ impl TextPlacer {
         }
         if !value.is_empty() {
             line.trailing_space = pending_space;
+            line.trailing_space_wraps = self.context.text.wrap;
         }
     }
 
@@ -27348,10 +27360,14 @@ impl TextPlacer {
         let spaces_break = self.context.text.space_collapse == SpaceCollapse::BreakSpaces;
         let wrap = self.context.text.wrap;
         let mut units = self.source.offset;
+        // a collapsed space the text before left pending is drawn ahead of the first thing kept here
+        let mut pending_space = line.trailing_space && line.has_content();
+        let wraps = line.trailing_space_wraps;
         for (index, raw_segment) in value.split('\n').enumerate() {
             if index > 0 {
                 self.forced_break(text, line);
                 units += 1;
+                pending_space = false;
             }
             let had_cr = raw_segment.ends_with('\r');
             let segment = raw_segment.strip_suffix('\r').unwrap_or(raw_segment);
@@ -27362,6 +27378,9 @@ impl TextPlacer {
                     .find(|character: char| character != ' ' && character != '\t')
                     .unwrap_or(rest.len());
                 if space_end > 0 {
+                    if std::mem::take(&mut pending_space) {
+                        self.push(" ".to_string(), self.measure(" "), units, 0, line);
+                    }
                     // a tab advances to the next stop eight spaces apart
                     let space = self.space.max(0.1);
                     let mut shown = String::new();
@@ -27389,13 +27408,15 @@ impl TextPlacer {
                         TextUnit {
                             text: piece,
                             offset: units,
-                            space_before: false,
-                            breakable: wrap && (piece_index > 0 || after_space),
+                            space_before: pending_space,
+                            breakable: pending_space || wrap && (piece_index > 0 || after_space),
+                            wraps: pending_space && wraps,
                         },
                         text,
                         line,
                     );
                     units += piece.encode_utf16().count();
+                    pending_space = false;
                 }
                 after_space = false;
                 rest = &rest[word_end..];
@@ -27796,6 +27817,7 @@ impl TextPlacer {
             offset,
             space_before,
             breakable,
+            wraps,
         } = unit;
         let transformed = match self.context.text.transform {
             crate::css::TextTransform::None => std::borrow::Cow::Borrowed(source_text),
@@ -27921,7 +27943,7 @@ impl TextPlacer {
         }
         let active_visible = active_visible_owned.as_deref().unwrap_or(visible);
 
-        if self.context.text.wrap
+        if (self.context.text.wrap || wraps)
             && line.has_content()
             && line.overflows(line.used + space_width + active_width, content_width)
         {
@@ -33562,6 +33584,7 @@ mod tests {
             open_inlines: Vec::new(),
             trailing_space: false,
             trailing_space_level: 0,
+            trailing_space_wraps: false,
             rtl: false,
             bidi: None,
             ellipsis: false,
