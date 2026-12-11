@@ -15063,6 +15063,7 @@ A</div>
             "https://starlight.astro.build/",
             "https://preactjs.com/",
             "https://biomejs.dev/",
+            "https://stripe.com/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))

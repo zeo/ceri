@@ -6016,7 +6016,9 @@ unsafe fn populate_call_ic_scoped(
     is_method: bool,
     bound_this: Option<&Value>,
 ) {
-    if call_ic.is_null() || closure.code.max_pushes > 4095 {
+    // a cached scoped call binds arguments straight into slots, which parameter expressions
+    // cannot take: they read their arguments as an array
+    if call_ic.is_null() || closure.code.max_pushes > 4095 || !closure.code.simple_params {
         return;
     }
     let (flags, bound_bits) = if let Some(bt) = bound_this {
@@ -6333,6 +6335,7 @@ unsafe fn push_scoped_fast_frame_rust(
         let ctx = &mut (*run).ctx;
         let stack_ptr = ctx.stack_ptr;
         let code = &closure.code;
+        debug_assert!(code.simple_params);
         let mut slots = heap.alloc_scope_slots(code.layout.names.len(), false);
         fill_scoped_params(
             heap,
@@ -7481,6 +7484,7 @@ unsafe fn commit_tail_scoped_fast_frame(
     unsafe {
         let ctx = &mut (*run).ctx;
         let code = &closure.code;
+        debug_assert!(code.simple_params);
         let max_pushes = code.max_pushes as usize;
         let new_regs = caller_ret_base.add(1);
         let mut slots = heap.alloc_scope_slots(code.layout.names.len(), false);
@@ -7748,8 +7752,8 @@ unsafe fn try_tail_call_fast_frame_inner(
                             && let Value::Object(target_h) = &bound.target
                             && let Some(target_obj) = heap.object_ref(target_h)
                             && let ObjectClass::Function(closure) = &target_obj.class
-                            && closure.code.fast_call != 0
-                            && (closure.code.fast_call == 1 || !closure.code.layout.grows)
+                            && (closure.code.fast_call == 1
+                                || (closure.code.fast_call == 2 && !closure.code.layout.grows))
                             && let Some(entry_target) =
                                 resolve_closure_jit_entry(heap, &closure.code) =>
                     {
@@ -16161,5 +16165,46 @@ mod tests {
                 assign_sum
             )
         );
+    }
+    #[test]
+    fn tail_calls_into_parameter_expressions_pack_their_arguments() {
+        // each callee has parameter expressions, so it reads its arguments as an array; the
+        // callers are strict so their returns are tail calls, and every call is made hot
+        let callees = r#"
+            "use strict";
+            function withDefault(e, t = () => 1) { return e + t(); }
+            function three(a, b, c = () => 1) { return a + b + c(); }
+            function pattern({ a }, [b] = [2]) { return a * b; }
+            const holder = { m(e, t = () => 1) { return e + t(); } };
+            const bound = withDefault.bind(null);
+            const boundOne = three.bind(null, 10);
+        "#;
+        let cases = [
+            ("return withDefault(e);", "e + 1"),
+            ("return withDefault(e, () => 5);", "e + 5"),
+            ("return pattern({ a: e });", "e * 2"),
+            ("return holder.m(e);", "e + 1"),
+            ("return bound(e);", "e + 1"),
+            ("return boundOne(e);", "e + 11"),
+            ("return withDefault.call(null, e);", "e + 1"),
+            ("return withDefault.apply(null, [e]);", "e + 1"),
+        ];
+        for (tail, expected) in cases {
+            let out = run_js(&format!(
+                r#"{callees}
+                function via(e) {{ {tail} }}
+                function drive(from) {{
+                    let wrong = 0;
+                    for (let e = from; e < from + 100; e++) if (via(e) !== {expected}) wrong++;
+                    return wrong;
+                }}
+                let wrong = 0;
+                for (let from = 0; from < 400; from += 100) wrong += drive(from);
+                document.getElementById("out").textContent = String(wrong);
+            "#
+            ))
+            .unwrap_or_else(|error| panic!("{tail} threw {error}"));
+            assert_eq!(out, "0", "{tail}");
+        }
     }
 }
