@@ -331,6 +331,27 @@ mod os_mem {
             old_protect: *mut u32,
         ) -> i32;
         fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+        fn RtlAddFunctionTable(table: *const u8, count: u32, base: u64) -> u8;
+        fn RtlDeleteFunctionTable(table: *const u8) -> u8;
+    }
+
+    // a RUNTIME_FUNCTION for the whole slab and its UNWIND_INFO, which undoes the one frame
+    // every compiled function shares: 56 bytes of scratch under six pushed registers. no
+    // prologue is declared, as nothing unwinds from inside one
+    pub(super) const UNWIND_HEADER: usize = 32;
+    const UNWIND_INFO: [u8; 20] = [
+        1, 0, 7, 0, 0, 0x62, 0, 0xF0, 0, 0xE0, 0, 0xD0, 0, 0xC0, 0, 0x30, 0, 0x50, 0, 0,
+    ];
+
+    // tells the unwinder how to walk out of code in the slab, so a panic in a helper that
+    // compiled code called reaches the frames that entered it
+    pub(super) unsafe fn register_unwind(base: *mut u8, cap: usize) {
+        unsafe {
+            let words = [UNWIND_HEADER as u32, cap as u32, 12];
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), base, 12);
+            std::ptr::copy_nonoverlapping(UNWIND_INFO.as_ptr(), base.add(12), UNWIND_INFO.len());
+            RtlAddFunctionTable(base, 1, base as u64);
+        }
     }
 
     pub(super) fn alloc_rw(len: usize) -> Option<*mut u8> {
@@ -359,6 +380,7 @@ mod os_mem {
 
     pub(super) unsafe fn free_exec(ptr: *mut u8, _len: usize) {
         unsafe {
+            RtlDeleteFunctionTable(ptr);
             VirtualFree(ptr, 0, MEM_RELEASE);
         }
     }
@@ -383,6 +405,36 @@ mod os_mem {
         ) -> *mut u8;
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
         fn munmap(addr: *mut u8, len: usize) -> i32;
+        fn __register_frame(begin: *const u8);
+        fn __deregister_frame(begin: *const u8);
+    }
+
+    // an .eh_frame of one CIE and one FDE for the whole slab. the CIE describes the one frame
+    // every compiled function shares, from its frame pointer: the return address, the caller's
+    // rbp, then rbx and r12 to r15 below it
+    pub(super) const UNWIND_HEADER: usize = 80;
+    const CIE: [u8; 40] = [
+        36, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0, 0x0c, 6, 16, 0x90, 1, 0x86,
+        2, 0x83, 3, 0x8c, 4, 0x8d, 5, 0x8e, 6, 0x8f, 7, 0, 0, 0, 0, 0, 0,
+    ];
+
+    // tells the unwinder how to walk out of code in the slab, so a panic in a helper that
+    // compiled code called reaches the frames that entered it
+    pub(super) unsafe fn register_unwind(base: *mut u8, cap: usize) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(CIE.as_ptr(), base, CIE.len());
+            let fde = base.add(CIE.len());
+            fde.cast::<u32>().write(28);
+            fde.add(4).cast::<u32>().write(CIE.len() as u32 + 4);
+            fde.add(8)
+                .cast::<u64>()
+                .write(base as u64 + UNWIND_HEADER as u64);
+            fde.add(16)
+                .cast::<u64>()
+                .write((cap - UNWIND_HEADER) as u64);
+            // the rest of the header is zero: no augmentation data, padding, and the end mark
+            __register_frame(base);
+        }
     }
 
     pub(super) fn alloc_rw(len: usize) -> Option<*mut u8> {
@@ -415,6 +467,7 @@ mod os_mem {
 
     pub(super) unsafe fn free_exec(ptr: *mut u8, len: usize) {
         unsafe {
+            __deregister_frame(ptr);
             munmap(ptr, len);
         }
     }
@@ -430,10 +483,12 @@ struct ExecSlab {
 impl ExecSlab {
     fn new(cap: usize) -> Option<Self> {
         let base = os_mem::alloc_rw(cap)?;
+        // safety: the fresh allocation is writable and at least a page long
+        unsafe { os_mem::register_unwind(base, cap) };
         Some(Self {
             base,
             cap,
-            used: Cell::new(0),
+            used: Cell::new(os_mem::UNWIND_HEADER),
             rx_end: Cell::new(0),
         })
     }
@@ -489,7 +544,7 @@ impl JitPool {
         {
             return Some((slab.clone(), ptr));
         }
-        let need = (code.len().max(1) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let need = (os_mem::UNWIND_HEADER + code.len().max(1) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let slab = Rc::new(ExecSlab::new(SLAB_SIZE.max(need))?);
         let ptr = slab.alloc_slice(code)?;
         self.active = Some(slab.clone());
@@ -524,7 +579,7 @@ impl std::fmt::Debug for JitCode {
 
 impl JitCode {
     #[inline(always)]
-    pub(super) fn entry(&self) -> extern "sysv64" fn(*mut JitRun, *const u8) -> u32 {
+    pub(super) fn entry(&self) -> extern "sysv64-unwind" fn(*mut JitRun, *const u8) -> u32 {
         // safety: ptr starts with our sysv64 prologue inside an RX ExecSlab
         unsafe { std::mem::transmute(self.ptr) }
     }
@@ -1626,20 +1681,20 @@ unsafe fn try_dispatch_top(run: *mut JitRun, rt: &mut ScriptRuntime) -> u32 {
 }
 
 // leaf helpers never run js, reallocate vm_stack, or trigger gc
-extern "sysv64" fn helper_clone_in_place(ptr: *mut Value) {
+extern "sysv64-unwind" fn helper_clone_in_place(ptr: *mut Value) {
     unsafe {
         let copy = (*ptr).clone();
         std::ptr::write(ptr, copy);
     }
 }
 
-extern "sysv64" fn helper_drop_in_place(ptr: *mut Value) {
+extern "sysv64-unwind" fn helper_drop_in_place(ptr: *mut Value) {
     unsafe {
         drop_value_slow(std::ptr::read(ptr));
     }
 }
 
-extern "sysv64" fn helper_drop_range(mut cur: *mut Value, end: *mut Value) {
+extern "sysv64-unwind" fn helper_drop_range(mut cur: *mut Value, end: *mut Value) {
     unsafe {
         while cur < end {
             drop_slot_fast(cur);
@@ -1648,11 +1703,11 @@ extern "sysv64" fn helper_drop_range(mut cur: *mut Value, end: *mut Value) {
     }
 }
 
-extern "sysv64" fn helper_truthy_slow(ptr: *const Value) -> u32 {
+extern "sysv64-unwind" fn helper_truthy_slow(ptr: *const Value) -> u32 {
     unsafe { u32::from(super::operations::is_truthy(&*ptr)) }
 }
 
-extern "sysv64" fn helper_read_binding(slot_ptr: *const Value, out: *mut Value) -> u32 {
+extern "sysv64-unwind" fn helper_read_binding(slot_ptr: *const Value, out: *mut Value) -> u32 {
     unsafe {
         match &*slot_ptr {
             Value::Binding(cell) | Value::ConstBinding(cell) => {
@@ -1749,7 +1804,7 @@ unsafe fn ic_get_leaf_value(
     }
 }
 
-extern "sysv64" fn helper_ic_get_leaf_replace(
+extern "sysv64-unwind" fn helper_ic_get_leaf_replace(
     rt: *mut ScriptRuntime,
     heap: *const Heap,
     ic: *const PropIc,
@@ -1766,7 +1821,7 @@ extern "sysv64" fn helper_ic_get_leaf_replace(
     }
 }
 
-extern "sysv64" fn helper_ic_get_leaf_push(
+extern "sysv64-unwind" fn helper_ic_get_leaf_push(
     rt: *mut ScriptRuntime,
     heap: *const Heap,
     ic: *const PropIc,
@@ -1783,7 +1838,7 @@ extern "sysv64" fn helper_ic_get_leaf_push(
     }
 }
 
-extern "sysv64" fn helper_ic_get_leaf_method(
+extern "sysv64-unwind" fn helper_ic_get_leaf_method(
     rt: *mut ScriptRuntime,
     heap: *const Heap,
     ic: *const PropIc,
@@ -1801,7 +1856,7 @@ extern "sysv64" fn helper_ic_get_leaf_method(
     }
 }
 
-extern "sysv64" fn helper_ic_set_leaf(
+extern "sysv64-unwind" fn helper_ic_set_leaf(
     heap: *const Heap,
     ic: *const PropIc,
     obj_ptr: *mut Value,
@@ -1838,7 +1893,7 @@ extern "sysv64" fn helper_ic_set_leaf(
     }
 }
 
-extern "sysv64" fn helper_array_len_leaf(
+extern "sysv64-unwind" fn helper_array_len_leaf(
     heap: *const Heap,
     recv: *const Value,
     out: *mut Value,
@@ -1856,7 +1911,11 @@ extern "sysv64" fn helper_array_len_leaf(
     }
 }
 
-extern "sysv64" fn helper_str_len_leaf(recv: *const Value, out: *mut Value, replace: u32) -> u32 {
+extern "sysv64-unwind" fn helper_str_len_leaf(
+    recv: *const Value,
+    out: *mut Value,
+    replace: u32,
+) -> u32 {
     unsafe {
         let Value::String(text) = &*recv else {
             return 0;
@@ -1872,7 +1931,7 @@ extern "sysv64" fn helper_str_len_leaf(recv: *const Value, out: *mut Value, repl
     }
 }
 
-extern "sysv64" fn helper_split_regex_pop_leaf(
+extern "sysv64-unwind" fn helper_split_regex_pop_leaf(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     code: *const Code,
@@ -2167,7 +2226,7 @@ unsafe fn try_push_index_getter_fast(
     }
 }
 
-extern "sysv64" fn helper_get_index_push(
+extern "sysv64-unwind" fn helper_get_index_push(
     run: *mut JitRun,
     arr_ptr: *const Value,
     idx_ptr: *const Value,
@@ -2245,7 +2304,7 @@ unsafe fn drop_slot_fast(slot: *mut Value) {
     }
 }
 
-extern "sysv64" fn helper_get_index_replace(
+extern "sysv64-unwind" fn helper_get_index_replace(
     run: *mut JitRun,
     arr_ptr: *mut Value,
     idx_ptr: *mut Value,
@@ -2304,7 +2363,7 @@ extern "sysv64" fn helper_get_index_replace(
     }
 }
 
-extern "sysv64" fn helper_set_index_leaf(
+extern "sysv64-unwind" fn helper_set_index_leaf(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     obj_ptr: *mut Value,
@@ -2366,14 +2425,18 @@ extern "sysv64" fn helper_set_index_leaf(
     }
 }
 
-extern "sysv64" fn helper_new_object(rt: *const ScriptRuntime, heap: *const Heap, out: *mut Value) {
+extern "sysv64-unwind" fn helper_new_object(
+    rt: *const ScriptRuntime,
+    heap: *const Heap,
+    out: *mut Value,
+) {
     unsafe {
         let obj = (*rt).jit_new_object(&*heap);
         std::ptr::write(out, obj);
     }
 }
 
-extern "sysv64" fn helper_make_object(
+extern "sysv64-unwind" fn helper_make_object(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     code: *const Code,
@@ -2387,14 +2450,14 @@ extern "sysv64" fn helper_make_object(
     }
 }
 
-extern "sysv64" fn helper_new_array(heap: *const Heap, out: *mut Value) {
+extern "sysv64-unwind" fn helper_new_array(heap: *const Heap, out: *mut Value) {
     unsafe {
         let array = (*heap).alloc_array_fast(ArrayData::default());
         std::ptr::write(out, Value::Array(array));
     }
 }
 
-extern "sysv64" fn helper_make_array(
+extern "sysv64-unwind" fn helper_make_array(
     heap: *const Heap,
     src_ptr: *const Value,
     count: u32,
@@ -2416,7 +2479,7 @@ extern "sysv64" fn helper_make_array(
     }
 }
 
-extern "sysv64" fn helper_array_push(
+extern "sysv64-unwind" fn helper_array_push(
     heap: *const Heap,
     arr_ptr: *const Value,
     val_ptr: *const Value,
@@ -2435,7 +2498,7 @@ extern "sysv64" fn helper_array_push(
     }
 }
 
-extern "sysv64" fn helper_define_field(
+extern "sysv64-unwind" fn helper_define_field(
     heap: *const Heap,
     code: *const Code,
     name: u32,
@@ -2459,7 +2522,7 @@ extern "sysv64" fn helper_define_field(
     }
 }
 
-extern "sysv64" fn helper_define_accessor_leaf(
+extern "sysv64-unwind" fn helper_define_accessor_leaf(
     heap: *const Heap,
     code: *const Code,
     name: u32,
@@ -2495,7 +2558,7 @@ extern "sysv64" fn helper_define_accessor_leaf(
     }
 }
 
-extern "sysv64" fn helper_define_literal_method_leaf(
+extern "sysv64-unwind" fn helper_define_literal_method_leaf(
     heap: *const Heap,
     code: *const Code,
     name: u32,
@@ -2528,7 +2591,7 @@ extern "sysv64" fn helper_define_literal_method_leaf(
     }
 }
 
-extern "sysv64" fn helper_array_spread_leaf(
+extern "sysv64-unwind" fn helper_array_spread_leaf(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     dst_ptr: *const Value,
@@ -2613,7 +2676,7 @@ unsafe fn fast_frame_closure<'a>(heap: &'a Heap, ff: &FastFrame) -> Option<&'a R
     }
 }
 
-extern "sysv64" fn helper_free_fast_scope(heap: *const Heap, scope_raw: u64) {
+extern "sysv64-unwind" fn helper_free_fast_scope(heap: *const Heap, scope_raw: u64) {
     unsafe {
         (*heap).free_scope_fast(super::heap::ScopeRef::from_raw(scope_raw));
     }
@@ -2658,7 +2721,7 @@ unsafe fn fill_deep_scope_cache(ctx: &mut JitCtx, raw: u64, depth: u8) {
     }
 }
 
-extern "sysv64" fn helper_pop_deep_scope(run: *mut JitRun) {
+extern "sysv64-unwind" fn helper_pop_deep_scope(run: *mut JitRun) {
     unsafe {
         if let Some(save) = (*run).deep_scope_saves.pop() {
             let ctx = &mut (*run).ctx;
@@ -2670,7 +2733,7 @@ extern "sysv64" fn helper_pop_deep_scope(run: *mut JitRun) {
     }
 }
 
-extern "sysv64" fn helper_closure(run: *mut JitRun, child_idx: u32, out: *mut Value) {
+extern "sysv64-unwind" fn helper_closure(run: *mut JitRun, child_idx: u32, out: *mut Value) {
     unsafe {
         let ctx = &(*run).ctx;
         if ctx.fast_depth > 0 {
@@ -2708,7 +2771,7 @@ extern "sysv64" fn helper_closure(run: *mut JitRun, child_idx: u32, out: *mut Va
     }
 }
 
-extern "sysv64" fn helper_get_global_leaf(
+extern "sysv64-unwind" fn helper_get_global_leaf(
     rt: *const ScriptRuntime,
     code: *const Code,
     name: u32,
@@ -2737,7 +2800,7 @@ extern "sysv64" fn helper_get_global_leaf(
     }
 }
 
-extern "sysv64" fn helper_init_this_slot(
+extern "sysv64-unwind" fn helper_init_this_slot(
     _rt: *const ScriptRuntime,
     ctx: *const JitCtx,
     slot: u32,
@@ -2756,7 +2819,7 @@ extern "sysv64" fn helper_init_this_slot(
     }
 }
 
-extern "sysv64" fn helper_typeof_leaf(rt: *const ScriptRuntime, slot: *mut Value) {
+extern "sysv64-unwind" fn helper_typeof_leaf(rt: *const ScriptRuntime, slot: *mut Value) {
     unsafe {
         let val = std::ptr::read(slot);
         let res = (*rt).jit_typeof(&val);
@@ -2765,7 +2828,7 @@ extern "sysv64" fn helper_typeof_leaf(rt: *const ScriptRuntime, slot: *mut Value
     }
 }
 
-extern "sysv64" fn helper_push_handler(
+extern "sysv64-unwind" fn helper_push_handler(
     run: *mut JitRun,
     sp_offset: usize,
     catch: u32,
@@ -2803,7 +2866,7 @@ extern "sysv64" fn helper_push_handler(
     }
 }
 
-extern "sysv64" fn helper_pop_handler(run: *mut JitRun) {
+extern "sysv64-unwind" fn helper_pop_handler(run: *mut JitRun) {
     unsafe {
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
@@ -2819,7 +2882,7 @@ extern "sysv64" fn helper_pop_handler(run: *mut JitRun) {
     }
 }
 
-extern "sysv64" fn helper_completion_normal(run: *mut JitRun) {
+extern "sysv64-unwind" fn helper_completion_normal(run: *mut JitRun) {
     unsafe {
         let ctx = &mut (*run).ctx;
         if ctx.fast_depth > 0 {
@@ -2835,7 +2898,7 @@ extern "sysv64" fn helper_completion_normal(run: *mut JitRun) {
     }
 }
 
-extern "sysv64" fn helper_chain_start(run: *mut JitRun, sp_offset: usize) {
+extern "sysv64-unwind" fn helper_chain_start(run: *mut JitRun, sp_offset: usize) {
     unsafe {
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
@@ -2851,7 +2914,7 @@ extern "sysv64" fn helper_chain_start(run: *mut JitRun, sp_offset: usize) {
     }
 }
 
-extern "sysv64" fn helper_chain_end(run: *mut JitRun) {
+extern "sysv64-unwind" fn helper_chain_end(run: *mut JitRun) {
     unsafe {
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
@@ -2867,7 +2930,7 @@ extern "sysv64" fn helper_chain_end(run: *mut JitRun) {
     }
 }
 
-extern "sysv64" fn helper_args_iter(run: *mut JitRun, slot: *mut Value) {
+extern "sysv64-unwind" fn helper_args_iter(run: *mut JitRun, slot: *mut Value) {
     unsafe {
         ensure_materialized(run);
         let ctx = &mut (*run).ctx;
@@ -2878,7 +2941,7 @@ extern "sysv64" fn helper_args_iter(run: *mut JitRun, slot: *mut Value) {
     }
 }
 
-extern "sysv64" fn helper_get_iter_leaf(run: *mut JitRun, slot: *mut Value) -> u32 {
+extern "sysv64-unwind" fn helper_get_iter_leaf(run: *mut JitRun, slot: *mut Value) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
@@ -2893,7 +2956,7 @@ extern "sysv64" fn helper_get_iter_leaf(run: *mut JitRun, slot: *mut Value) -> u
     }
 }
 
-extern "sysv64" fn helper_iter_close_leaf(run: *mut JitRun, slot: *const Value) -> u32 {
+extern "sysv64-unwind" fn helper_iter_close_leaf(run: *mut JitRun, slot: *const Value) -> u32 {
     unsafe {
         if let Value::ArrayIter(iter_slot) = &*slot {
             let ctx = &mut (*run).ctx;
@@ -2907,7 +2970,7 @@ extern "sysv64" fn helper_iter_close_leaf(run: *mut JitRun, slot: *const Value) 
     }
 }
 
-extern "sysv64" fn helper_iter_rest_leaf(
+extern "sysv64-unwind" fn helper_iter_rest_leaf(
     rt: *mut ScriptRuntime,
     heap: *const Heap,
     iter_slot: *const Value,
@@ -2922,7 +2985,7 @@ extern "sysv64" fn helper_iter_rest_leaf(
     }
 }
 
-extern "sysv64" fn helper_nullish_chain(ctx: *mut JitCtx) {
+extern "sysv64-unwind" fn helper_nullish_chain(ctx: *mut JitCtx) {
     unsafe {
         let ctx = &mut *ctx;
         let rt = &mut *ctx.rt;
@@ -2957,7 +3020,11 @@ extern "sysv64" fn helper_nullish_chain(ctx: *mut JitCtx) {
     }
 }
 
-extern "sysv64" fn helper_exit_no_finally(ctx: *mut JitCtx, handlers: u32, scopes: u32) -> u32 {
+extern "sysv64-unwind" fn helper_exit_no_finally(
+    ctx: *mut JitCtx,
+    handlers: u32,
+    scopes: u32,
+) -> u32 {
     unsafe {
         let ctx = &mut *ctx;
         let rt = &mut *ctx.rt;
@@ -2985,7 +3052,7 @@ extern "sysv64" fn helper_exit_no_finally(ctx: *mut JitCtx, handlers: u32, scope
     }
 }
 
-extern "sysv64" fn helper_for_in_prepare_leaf(
+extern "sysv64-unwind" fn helper_for_in_prepare_leaf(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     slot: *mut Value,
@@ -3042,7 +3109,7 @@ extern "sysv64" fn helper_for_in_prepare_leaf(
     }
 }
 
-extern "sysv64" fn helper_new_regexp_leaf(
+extern "sysv64-unwind" fn helper_new_regexp_leaf(
     rt: *mut ScriptRuntime,
     code: *const Code,
     pattern: u32,
@@ -3065,7 +3132,7 @@ extern "sysv64" fn helper_new_regexp_leaf(
     }
 }
 
-extern "sysv64" fn helper_for_in_next_leaf(
+extern "sysv64-unwind" fn helper_for_in_next_leaf(
     heap: *const Heap,
     iter_slot: *const Value,
     out: *mut Value,
@@ -3111,7 +3178,7 @@ extern "sysv64" fn helper_for_in_next_leaf(
     }
 }
 
-extern "sysv64" fn helper_in_leaf(
+extern "sysv64-unwind" fn helper_in_leaf(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     left: *const Value,
@@ -3147,7 +3214,7 @@ extern "sysv64" fn helper_in_leaf(
     }
 }
 
-extern "sysv64" fn helper_str_eq(a: *const Value, b: *const Value) -> u32 {
+extern "sysv64-unwind" fn helper_str_eq(a: *const Value, b: *const Value) -> u32 {
     unsafe {
         if let (Value::String(sa), Value::String(sb)) = (&*a, &*b) {
             u32::from(sa == sb)
@@ -3157,11 +3224,11 @@ extern "sysv64" fn helper_str_eq(a: *const Value, b: *const Value) -> u32 {
     }
 }
 
-extern "sysv64" fn helper_str_eq_raw(a: *const u8, b: *const u8) -> u32 {
+extern "sysv64-unwind" fn helper_str_eq_raw(a: *const u8, b: *const u8) -> u32 {
     unsafe { u32::from(JsStr::eq_raw_headers(a, b)) }
 }
 
-extern "sysv64" fn helper_str_concat(
+extern "sysv64-unwind" fn helper_str_concat(
     l: *const Value,
     r: *const Value,
     out: *mut Value,
@@ -3271,7 +3338,11 @@ unsafe fn template_concat_heap(slice: &[Value]) -> Option<JsStr> {
     Some(JsStr::from(text))
 }
 
-extern "sysv64" fn helper_template_concat(src: *mut Value, count: u32, out: *mut Value) -> u32 {
+extern "sysv64-unwind" fn helper_template_concat(
+    src: *mut Value,
+    count: u32,
+    out: *mut Value,
+) -> u32 {
     unsafe {
         let n = count as usize;
         let slice = std::slice::from_raw_parts(src, n);
@@ -3330,7 +3401,7 @@ extern "sysv64" fn helper_template_concat(src: *mut Value, count: u32, out: *mut
     }
 }
 
-extern "sysv64" fn helper_push_scope(run: *mut JitRun, block: u32, is_var: u32) {
+extern "sysv64-unwind" fn helper_push_scope(run: *mut JitRun, block: u32, is_var: u32) {
     unsafe {
         ensure_materialized(run);
         let ctx = &mut (*run).ctx;
@@ -3363,7 +3434,7 @@ extern "sysv64" fn helper_push_scope(run: *mut JitRun, block: u32, is_var: u32) 
     }
 }
 
-extern "sysv64" fn helper_pop_scope(run: *mut JitRun) {
+extern "sysv64-unwind" fn helper_pop_scope(run: *mut JitRun) {
     unsafe {
         ensure_materialized(run);
         let ctx = &mut (*run).ctx;
@@ -3396,7 +3467,7 @@ extern "sysv64" fn helper_pop_scope(run: *mut JitRun) {
     }
 }
 
-extern "sysv64" fn helper_clone_scope(run: *mut JitRun) {
+extern "sysv64-unwind" fn helper_clone_scope(run: *mut JitRun) {
     unsafe {
         ensure_materialized(run);
         let ctx = &mut (*run).ctx;
@@ -3416,7 +3487,7 @@ extern "sysv64" fn helper_clone_scope(run: *mut JitRun) {
     }
 }
 
-extern "sysv64" fn helper_uninitialize(ctx: *mut JitCtx, index: u32, count: u32) -> u32 {
+extern "sysv64-unwind" fn helper_uninitialize(ctx: *mut JitCtx, index: u32, count: u32) -> u32 {
     unsafe {
         let ptr = (*ctx).scope_ptrs[0];
         if ptr.is_null() {
@@ -3436,7 +3507,7 @@ extern "sysv64" fn helper_uninitialize(ctx: *mut JitCtx, index: u32, count: u32)
     }
 }
 
-extern "sysv64" fn helper_end_finally_normal(run: *mut JitRun) -> u32 {
+extern "sysv64-unwind" fn helper_end_finally_normal(run: *mut JitRun) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
         if ctx.fast_depth > 0 {
@@ -3456,7 +3527,7 @@ extern "sysv64" fn helper_end_finally_normal(run: *mut JitRun) -> u32 {
     }
 }
 
-extern "sysv64" fn helper_safepoint(run: *mut JitRun, pc: usize) -> u32 {
+extern "sysv64-unwind" fn helper_safepoint(run: *mut JitRun, pc: usize) -> u32 {
     unsafe {
         let rt = sync_from_jit(run);
         let sampling = (*run).ctx.sampling != 0;
@@ -3474,7 +3545,7 @@ extern "sysv64" fn helper_safepoint(run: *mut JitRun, pc: usize) -> u32 {
     }
 }
 
-extern "sysv64" fn helper_reserve_headroom(run: *mut JitRun) -> u32 {
+extern "sysv64-unwind" fn helper_reserve_headroom(run: *mut JitRun) -> u32 {
     unsafe {
         let rt = sync_from_jit(run);
         sync_to_jit(run, rt, false);
@@ -3482,7 +3553,7 @@ extern "sysv64" fn helper_reserve_headroom(run: *mut JitRun) -> u32 {
     }
 }
 
-extern "sysv64" fn helper_tdz_reg(
+extern "sysv64-unwind" fn helper_tdz_reg(
     run: *mut JitRun,
     name_or_reg: u32,
     from_layout: u32,
@@ -3503,7 +3574,7 @@ extern "sysv64" fn helper_tdz_reg(
     }
 }
 
-extern "sysv64" fn helper_require_coercible_err(run: *mut JitRun, next_pc: usize) -> u32 {
+extern "sysv64-unwind" fn helper_require_coercible_err(run: *mut JitRun, next_pc: usize) -> u32 {
     unsafe {
         let rt = sync_from_jit(run);
         let top = (*run).ctx.top;
@@ -3513,7 +3584,11 @@ extern "sysv64" fn helper_require_coercible_err(run: *mut JitRun, next_pc: usize
     }
 }
 
-extern "sysv64" fn helper_step_op(run: *mut JitRun, op_pc: usize, refresh_scopes: u32) -> u32 {
+extern "sysv64-unwind" fn helper_step_op(
+    run: *mut JitRun,
+    op_pc: usize,
+    refresh_scopes: u32,
+) -> u32 {
     unsafe {
         let rt = sync_from_jit(run);
         let top = (*run).ctx.top;
@@ -5007,7 +5082,7 @@ unsafe fn try_fast_leaf_string_regexp(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_object_assign(
+extern "sysv64-unwind" fn leaf_call_object_assign(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5027,7 +5102,7 @@ extern "sysv64" fn leaf_call_object_assign(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_string_regexp(
+extern "sysv64-unwind" fn leaf_call_string_regexp(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5050,7 +5125,7 @@ extern "sysv64" fn leaf_call_string_regexp(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_object_math(
+extern "sysv64-unwind" fn leaf_call_object_math(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5067,7 +5142,7 @@ extern "sysv64" fn leaf_call_object_math(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_array(
+extern "sysv64-unwind" fn leaf_call_array(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5090,7 +5165,7 @@ extern "sysv64" fn leaf_call_array(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_collection(
+extern "sysv64-unwind" fn leaf_call_collection(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5113,7 +5188,7 @@ extern "sysv64" fn leaf_call_collection(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_string(
+extern "sysv64-unwind" fn leaf_call_string(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5135,7 +5210,7 @@ extern "sysv64" fn leaf_call_string(
 }
 
 #[inline(never)]
-extern "sysv64" fn leaf_call_dom(
+extern "sysv64-unwind" fn leaf_call_dom(
     ctx: *mut JitCtx,
     count: u32,
     method: u32,
@@ -5457,7 +5532,7 @@ unsafe fn try_rewrite_function_call_apply(
     }
 }
 
-extern "sysv64" fn helper_call_native(
+extern "sysv64-unwind" fn helper_call_native(
     run: *mut JitRun,
     count: u32,
     method: u32,
@@ -6402,7 +6477,7 @@ unsafe fn push_scoped_fast_frame_rust(
     }
 }
 
-extern "sysv64" fn helper_call_scoped_ic(
+extern "sysv64-unwind" fn helper_call_scoped_ic(
     run: *mut JitRun,
     count: u32,
     method: u32,
@@ -6864,7 +6939,7 @@ unsafe fn helper_call_bound(
     }
 }
 
-extern "sysv64" fn helper_call(
+extern "sysv64-unwind" fn helper_call(
     run: *mut JitRun,
     count: u32,
     method: u32,
@@ -7608,7 +7683,7 @@ unsafe fn try_tail_call_scoped_js(
     }
 }
 
-extern "sysv64" fn helper_tail_call_scoped_ic(
+extern "sysv64-unwind" fn helper_tail_call_scoped_ic(
     run: *mut JitRun,
     count: u32,
     op_pc: usize,
@@ -7897,7 +7972,7 @@ unsafe fn try_tail_call_fast_frame(
     }
 }
 
-extern "sysv64" fn helper_tail_call(
+extern "sysv64-unwind" fn helper_tail_call(
     run: *mut JitRun,
     count: u32,
     op_pc: usize,
@@ -8558,7 +8633,7 @@ unsafe fn helper_return_slow(run: *mut JitRun, next_pc: usize) -> u32 {
     }
 }
 
-extern "sysv64" fn helper_return(run: *mut JitRun, next_pc: usize) -> u32 {
+extern "sysv64-unwind" fn helper_return(run: *mut JitRun, next_pc: usize) -> u32 {
     unsafe {
         ensure_materialized(run);
         let ctx = &mut (*run).ctx;
@@ -8688,7 +8763,7 @@ extern "sysv64" fn helper_return(run: *mut JitRun, next_pc: usize) -> u32 {
     }
 }
 
-extern "sysv64" fn helper_ic_getter(
+extern "sysv64-unwind" fn helper_ic_getter(
     run: *mut JitRun,
     entry: *const MonoEntry,
     recv_ptr: *const Value,
@@ -8993,7 +9068,7 @@ extern "sysv64" fn helper_ic_getter(
     }
 }
 
-extern "sysv64" fn helper_get_prop_slow(
+extern "sysv64-unwind" fn helper_get_prop_slow(
     run: *mut JitRun,
     op_pc: usize,
     name: u32,
@@ -9046,7 +9121,7 @@ extern "sysv64" fn helper_get_prop_slow(
     }
 }
 
-extern "sysv64" fn helper_set_prop_slow(
+extern "sysv64-unwind" fn helper_set_prop_slow(
     run: *mut JitRun,
     next_pc: usize,
     name: u32,
@@ -9075,6 +9150,18 @@ extern "sysv64" fn helper_set_prop_slow(
                 STATUS_ERR
             }
         }
+    }
+}
+
+// held across a run of compiled code and forgotten when it returns, so it drops only when a
+// panic in a helper unwinds through. the stacks compiled code writes through raw pointers
+// may then hold slots a helper had moved out of, which the runtime leaks when it goes
+struct Unwound(*mut ScriptRuntime);
+
+impl Drop for Unwound {
+    fn drop(&mut self) {
+        // safety: the runtime outlives the run of compiled code this guards
+        unsafe { (*self.0).jit_unwound = true };
     }
 }
 
@@ -13731,7 +13818,9 @@ pub(super) fn run_jit_frame(
         unsafe { refresh_scope_cache(&mut run.ctx, rt) };
     }
     let entry = jit.entry();
+    let unwound = Unwound(rt);
     let status = entry(&mut run, target);
+    std::mem::forget(unwound);
     debug_assert_eq!(run.ctx.fast_depth, 0);
     *safepoint_at = run.ctx.safepoint_at;
     rt.steps = run.ctx.steps;
@@ -13747,7 +13836,7 @@ pub(super) fn run_jit_frame(
 pub(super) struct JitCallbackSession<'a> {
     rt: &'a mut ScriptRuntime,
     _heap_guard: super::heap::HeapGuard,
-    entry: extern "sysv64" fn(*mut JitRun, *const u8) -> u32,
+    entry: extern "sysv64-unwind" fn(*mut JitRun, *const u8) -> u32,
     target: *const u8,
     closure: &'a Rc<Closure>,
     callee: Value,
@@ -14157,7 +14246,9 @@ impl<'a> JitCallbackSession<'a> {
                     self.max_scope_depth,
                 );
             }
+            let unwound = Unwound(self.rt);
             let status = (self.entry)(&mut self.run, self.target);
+            std::mem::forget(unwound);
             debug_assert_eq!(self.run.ctx.fast_depth, 0);
             if status == STATUS_CALLBACK_DONE {
                 return Ok(std::mem::replace(
@@ -16205,6 +16296,49 @@ mod tests {
             ))
             .unwrap_or_else(|error| panic!("{tail} threw {error}"));
             assert_eq!(out, "0", "{tail}");
+        }
+    }
+    #[test]
+    fn a_panic_under_compiled_code_unwinds_to_whoever_entered_it() {
+        struct Panicking;
+        impl crate::navigation::ScriptDialogs for Panicking {
+            fn alert(&self, _title: &str, message: &str) {
+                panic!("alert {message}");
+            }
+            fn confirm(&self, _title: &str, _message: &str) -> bool {
+                false
+            }
+            fn prompt(&self, _title: &str, _message: &str, _default: &str) -> Option<String> {
+                None
+            }
+        }
+        // the alert comes from a hot function, from a callback a native runs inside one, and
+        // from a tail call, so the panic leaves helpers at different points of compiled code
+        let direct = "function hot(i) { if (i === 3000) alert('direct'); return i; }";
+        let nested = "function each(v) { if (v === 3000) alert('nested'); }
+            function hot(i) { [i].forEach(each); return i; }";
+        let tail = "'use strict'; function last(i) { return i === 3000 ? alert('tail') : i; }
+            function hot(i) { return last(i); }";
+        for (name, functions) in [("direct", direct), ("nested", nested), ("tail", tail)] {
+            let document = crate::dom::Document::parse("<p id='out'></p>").expect("doc");
+            let mut rt = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+            rt.set_script_dialogs(Some(Rc::new(Panicking)));
+            let source = format!(
+                "{functions}
+                function drive() {{ let s = 0; for (let i = 0; i < 4000; i++) s += hot(i); return s; }}
+                drive();"
+            );
+            let caught =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.execute(&source)));
+            let payload = caught.expect_err("the alert panics");
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                Some(format!("alert {name}").as_str())
+            );
+            assert!(rt.jit_unwound, "{name} did not run compiled");
+            drop(rt);
+            let out = run_js("document.getElementById('out').textContent = String(6 * 7);");
+            assert_eq!(out.as_deref(), Ok("42"), "{name}");
         }
     }
 }

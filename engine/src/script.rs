@@ -1478,6 +1478,12 @@ pub struct ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     fast_frames: Vec<jit::FastFrame>,
+    // a panic unwound out of compiled code, which leaves its stacks unfit to drop
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    jit_unwound: bool,
     // shared runtime value stack holding registers and operands of active frames
     vm_stack: Vec<Value>,
     // shared try/finally handler, optional-chain, pending-completion, and array-iter stacks
@@ -2828,6 +2834,11 @@ impl ScriptRuntime {
                 any(target_os = "windows", target_os = "linux")
             ))]
             fast_frames: Vec::new(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            jit_unwound: false,
             vm_stack: Vec::new(),
             vm_handlers: Vec::new(),
             vm_chains: Vec::new(),
@@ -19913,6 +19924,11 @@ impl ScriptRuntime {
                 any(target_os = "windows", target_os = "linux")
             ))]
                 fast_frames: _,
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                jit_unwound: _,
             vm_stack: _,
             vm_handlers: _,
             vm_chains: _,
@@ -20316,6 +20332,18 @@ impl Drop for ScriptRuntime {
             if let Ok(worker) = worker.try_borrow() {
                 worker.termination_flag.store(true, Ordering::Release);
             }
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if self.jit_unwound {
+            // safety: a vector of length zero drops no element
+            unsafe {
+                self.vm_stack.set_len(0);
+                self.vm_iters.set_len(0);
+            }
+            std::mem::forget(std::mem::take(&mut self.fast_frames));
         }
         let id = std::mem::replace(&mut self.heap_id, 0);
         if id != 0 {

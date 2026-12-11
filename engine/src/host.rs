@@ -6456,6 +6456,80 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_under_compiled_script_fails_its_page_and_spares_another() {
+        struct Panicking;
+        impl crate::ScriptDialogs for Panicking {
+            fn alert(&self, _title: &str, message: &str) {
+                panic!("alert {message}");
+            }
+            fn confirm(&self, _title: &str, _message: &str) -> bool {
+                false
+            }
+            fn prompt(&self, _title: &str, _message: &str, _default: &str) -> Option<String> {
+                None
+            }
+        }
+        let viewport = Size {
+            width: 100.0,
+            height: 80.0,
+        };
+        let mut other = EngineWorker::spawn_live(
+            viewport,
+            || Ok(Browser::new(bundle("<p id='out'>still here</p>"))),
+            Arc::new(|| {}),
+        )
+        .expect("spawn the other page");
+        other
+            .navigate("https://app.ceri.invalid/")
+            .expect("send nav");
+        let mut failing = EngineWorker::spawn_live(
+            viewport,
+            || {
+                Ok(Browser::new(bundle(
+                    "<script>
+                    function hot(i) { if (i === 3000) alert('from compiled code'); return i; }
+                    function drive() { let s = 0; for (let i = 0; i < 4000; i++) s += hot(i); return s; }
+                    drive();
+                    </script>",
+                ))
+                .with_script_dialogs(Rc::new(Panicking)))
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn the failing page");
+        failing
+            .navigate("https://app.ceri.invalid/")
+            .expect("send nav");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut failed = false;
+        while !failed && std::time::Instant::now() < deadline {
+            failed = failing.poll().iter().any(|event| {
+                matches!(
+                    event,
+                    EngineWorkerEvent::Failed(NavigationError::Script(message))
+                        if message.contains("alert from compiled code")
+                )
+            });
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failed, "the failing page should report its panic");
+        let request = other
+            .evaluate("document.getElementById('out').textContent")
+            .expect("send evaluate");
+        let mut answer = None;
+        while answer.is_none() && std::time::Instant::now() < deadline {
+            answer = other.poll().into_iter().find_map(|event| match event {
+                EngineWorkerEvent::Evaluated { id, result } if id == request => Some(result),
+                _ => None,
+            });
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(answer, Some(Ok("still here".to_string())));
+        assert!(other.is_alive());
+        other.shutdown();
+    }
+
+    #[test]
     fn worker_reports_panic_via_failed_event_and_clears_alive_flag() {
         let (tx, rx) = mpsc::channel();
         let panic_notify = Arc::new(move || {
