@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ceri = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+ceri-build = { path = "../../build" }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "symbols"

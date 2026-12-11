@@ -1,0 +1,21 @@
+{
+  "name": "bench-electron",
+  "productName": "bench",
+  "version": "0.1.0",
+  "description": "bench app on Electron",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "build": "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "ceri.bench.electron",
+    "files": ["main.js", "preload.js"],
+    "extraResources": [{ "from": "../web", "to": "web" }],
+    "win": { "target": "nsis" }
+  }
+}
