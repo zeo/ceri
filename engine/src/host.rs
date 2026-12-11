@@ -2286,6 +2286,7 @@ impl EngineHost {
                 }
             }
             InputEvent::PointerUp { x, y, button } => {
+                let pressed_here = self.pointer_buttons & button_mask(button) != 0;
                 self.pointer_buttons &= !button_mask(button);
                 self.browser.set_pointer_button(button_index(button), false);
                 if button == PointerButton::Primary {
@@ -2298,9 +2299,13 @@ impl EngineHost {
                 } else {
                     None
                 };
-                let handled = self.browser.dispatch_at(self.viewport, x, y, "pointerup")?;
+                let mut handled = self.browser.dispatch_at(self.viewport, x, y, "pointerup")?;
                 if let Some(drag) = &released {
                     self.browser.release_range(drag)?;
+                }
+                // the embedder sends Click for the primary button alone; the others click here
+                if button != PointerButton::Primary && pressed_here {
+                    handled |= self.browser.dispatch_at(self.viewport, x, y, "auxclick")?;
                 }
                 InputResult {
                     handled: handled || released.is_some(),
@@ -3078,6 +3083,59 @@ mod tests {
         assert_eq!(press(&mut host, 110.0), None);
         release(&mut host, 110.0);
         assert_eq!(status(&host).as_deref(), Some("close"));
+    }
+
+    #[test]
+    fn a_press_and_release_of_another_button_is_an_auxclick() {
+        let browser = Browser::new(bundle(
+            r#"<div id="box" style="width: 100px; height: 60px"></div><p id="status"></p>
+            <script>
+                const status = document.getElementById("status");
+                for (const type of ["mouseup", "auxclick", "click"]) {
+                    document.getElementById("box").addEventListener(type, (event) => {
+                        status.textContent += `${type}:${event.button}:${event.constructor.name} `;
+                    });
+                }
+            </script>"#,
+        ));
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 120.0,
+                height: 80.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/")
+            .expect("the page should load");
+        let mut send = |event: InputEvent| host.input(event).expect("input should be accepted");
+        let (x, y) = (10.0, 10.0);
+        for button in [PointerButton::Auxiliary, PointerButton::Secondary] {
+            send(InputEvent::PointerDown { x, y, button });
+            send(InputEvent::PointerUp { x, y, button });
+        }
+        // a release whose press this page never saw clicks nothing
+        send(InputEvent::PointerUp {
+            x,
+            y,
+            button: PointerButton::Auxiliary,
+        });
+        let button = PointerButton::Primary;
+        send(InputEvent::PointerDown { x, y, button });
+        send(InputEvent::PointerUp { x, y, button });
+        send(InputEvent::Click { x, y });
+        let document = host.browser().document().expect("document should exist");
+        let document = document.borrow();
+        let status = document
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some(
+                "mouseup:1:MouseEvent auxclick:1:PointerEvent mouseup:2:MouseEvent \
+                 auxclick:2:PointerEvent mouseup:1:MouseEvent mouseup:0:MouseEvent \
+                 click:0:PointerEvent "
+            )
+        );
     }
 
     #[test]
