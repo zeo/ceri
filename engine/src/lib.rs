@@ -348,6 +348,7 @@ mod script;
 mod segment;
 mod selection;
 mod shaping;
+mod shared_bytes;
 mod sound;
 mod svg;
 mod text;

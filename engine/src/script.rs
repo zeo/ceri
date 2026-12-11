@@ -146,8 +146,10 @@ use crate::navigation::{
     ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest, ResourceResponse,
     is_http_redirect, is_javascript, is_json, normalize_headers,
 };
+use crate::shared_bytes::SharedBytes;
 use crate::text::{next_word_boundary, previous_word_boundary};
 use crate::wasm;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -633,34 +635,123 @@ type BytesHandle = Rc<RefCell<ByteBuffer>>;
 
 // an ArrayBuffer's bytes, with the most it may grow to when resizable and whether a transfer
 // took its contents
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 struct ByteBuffer {
     bytes: Vec<u8>,
     max: Option<usize>,
     detached: bool,
+    // a SharedArrayBuffer keeps its bytes here, where other threads reach them, and leaves
+    // bytes empty
+    shared: Option<SharedView>,
+}
+
+#[derive(Clone, Debug)]
+struct SharedView {
+    store: Arc<SharedBytes>,
+    // a buffer over a WebAssembly memory keeps the length it was made with, any other follows
+    // its store
+    fixed_len: Option<usize>,
+}
+
+impl SharedView {
+    fn len(&self) -> usize {
+        self.fixed_len.unwrap_or_else(|| self.store.len())
+    }
+
+    fn in_bounds(&self, offset: usize, len: usize) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len())
+    }
 }
 
 impl From<Vec<u8>> for ByteBuffer {
     fn from(bytes: Vec<u8>) -> Self {
         ByteBuffer {
             bytes,
-            max: None,
-            detached: false,
+            ..ByteBuffer::default()
         }
     }
 }
 
-impl std::ops::Deref for ByteBuffer {
-    type Target = Vec<u8>;
-
-    fn deref(&self) -> &Vec<u8> {
-        &self.bytes
+impl ByteBuffer {
+    fn shared(store: Arc<SharedBytes>, max: Option<usize>, fixed_len: Option<usize>) -> Self {
+        ByteBuffer {
+            max,
+            shared: Some(SharedView { store, fixed_len }),
+            ..ByteBuffer::default()
+        }
     }
-}
 
-impl std::ops::DerefMut for ByteBuffer {
-    fn deref_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.bytes
+    fn len(&self) -> usize {
+        match &self.shared {
+            None => self.bytes.len(),
+            Some(view) => view.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    // the bytes in range: borrowed from an unshared buffer, copied out of a shared one, whose
+    // bytes another thread may be writing
+    fn slice(&self, range: std::ops::Range<usize>) -> Option<Cow<'_, [u8]>> {
+        match &self.shared {
+            None => self.bytes.get(range).map(Cow::Borrowed),
+            Some(view) => {
+                let len = range.end.checked_sub(range.start)?;
+                view.in_bounds(range.start, len)
+                    .then(|| view.store.read_vec(range.start, len))
+                    .flatten()
+                    .map(Cow::Owned)
+            }
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        self.slice(0..self.len()).unwrap_or_default().into_owned()
+    }
+
+    // up to eight bytes at offset, zero-padded, for one element
+    fn read_word(&self, offset: usize, size: usize) -> Option<[u8; 8]> {
+        let mut word = [0; 8];
+        match &self.shared {
+            None => word[..size].copy_from_slice(self.bytes.get(offset..offset + size)?),
+            Some(view) => {
+                if !view.in_bounds(offset, size) || !view.store.read(offset, &mut word[..size]) {
+                    return None;
+                }
+            }
+        }
+        Some(word)
+    }
+
+    // false when the bytes do not fit at offset, and then nothing is written
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        match &self.shared {
+            None => match offset
+                .checked_add(bytes.len())
+                .and_then(|end| self.bytes.get_mut(offset..end))
+            {
+                Some(slot) => {
+                    slot.copy_from_slice(bytes);
+                    true
+                }
+                None => false,
+            },
+            Some(view) => view.in_bounds(offset, bytes.len()) && view.store.write(offset, bytes),
+        }
+    }
+
+    // moves len bytes from one offset to another as memmove does; the caller checked both ends
+    fn copy_within(&mut self, from: usize, to: usize, len: usize) {
+        match &self.shared {
+            None => self.bytes.copy_within(from..from + len, to),
+            Some(view) => {
+                if view.in_bounds(from, len) && view.in_bounds(to, len) {
+                    view.store.copy_within(from, to, len);
+                }
+            }
+        }
     }
 }
 type WorkerHandle = Rc<RefCell<WorkerData>>;
@@ -3987,6 +4078,7 @@ impl ScriptRuntime {
                     bytes,
                     max: None,
                     detached: false,
+                    shared: None,
                 }));
                 self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
                 let value = typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length);
@@ -6933,9 +7025,8 @@ impl ScriptRuntime {
                 }
                 Ok(bytes
                     .borrow()
-                    .get(index as usize)
-                    .copied()
-                    .map(|byte| Value::Number(byte as f64))
+                    .read_word(index as usize, 1)
+                    .map(|word| Value::Number(word[0] as f64))
                     .unwrap_or(Value::Undefined))
             }
             Value::TypedArray(array) => {
@@ -11347,8 +11438,13 @@ impl ScriptRuntime {
                         ),
                     )));
                 }
-                fill_random(&mut buffer.borrow_mut()[start..end])
-                    .map_err(|error| runtime_error(format!("{fail}: {error}")))?;
+                let mut buffer = buffer.borrow_mut();
+                let Some(target) = buffer.bytes.get_mut(start..end) else {
+                    return Err(self.type_error(format!(
+                        "{fail}: The provided ArrayBufferView is backed by a SharedArrayBuffer"
+                    )));
+                };
+                fill_random(target).map_err(|error| runtime_error(format!("{fail}: {error}")))?;
                 Ok(Value::TypedArray(array))
             }
             Builtin::CryptoRandomUuid => {
@@ -17558,14 +17654,17 @@ fn uint8_array_view_len(array: &TypedArrayData) -> usize {
 }
 
 fn uint8_array_bytes(array: &TypedArrayData) -> Vec<u8> {
-    array.buffer.borrow()[typed::byte_range(array)].to_vec()
+    let buffer = array.buffer.borrow();
+    let bytes = buffer.slice(typed::byte_range(array));
+    bytes.unwrap_or_default().into_owned()
 }
 
 fn uint8_array_byte(array: &TypedArrayData, index: usize) -> Option<u8> {
     if index >= uint8_array_view_len(array) {
         return None;
     }
-    array.buffer.borrow().get(array.start + index).copied()
+    let word = array.buffer.borrow().read_word(array.start + index, 1)?;
+    Some(word[0])
 }
 
 fn set_uint8_array_byte(array: &TypedArrayHandle, index: usize, byte: u8) {
@@ -17575,7 +17674,7 @@ fn set_uint8_array_byte(array: &TypedArrayHandle, index: usize, byte: u8) {
         (range.start, range.end, array.buffer.clone())
     };
     if index < end - start {
-        buffer.borrow_mut()[start + index] = byte;
+        buffer.borrow_mut().write(start + index, &[byte]);
     }
 }
 
@@ -17596,7 +17695,10 @@ fn blob_parts_bytes(parts: Option<&Value>) -> Result<Vec<u8>, ScriptError> {
     let mut bytes = Vec::new();
     for part in parts {
         match part.resolve() {
-            Value::Bytes(part) => bytes.extend_from_slice(&part.borrow()),
+            Value::Bytes(part) => {
+                let part = part.borrow();
+                bytes.extend_from_slice(&part.slice(0..part.len()).unwrap_or_default());
+            }
             Value::TypedArray(part) => bytes.extend_from_slice(&uint8_array_bytes(&part.borrow())),
             Value::Blob(part) => bytes.extend_from_slice(&part.bytes),
             Value::File(part) => bytes.extend_from_slice(&part.bytes),
@@ -18670,7 +18772,7 @@ fn subtle_buffer_bytes(value: Option<&Value>) -> Result<Vec<u8>, String> {
                 if view.start > end {
                     return Err("DataView is out of bounds".to_string());
                 }
-                Ok(buf[view.start..end].to_vec())
+                Ok(buf.slice(view.start..end).unwrap_or_default().into_owned())
             } else {
                 Err("SubtleCrypto.digest expects an ArrayBuffer or Uint8Array".to_string())
             }

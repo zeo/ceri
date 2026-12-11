@@ -2602,10 +2602,10 @@ impl ScriptRuntime {
                 }
                 let byte_start = borrowed.start + elem_off * elem_size;
                 let byte_end = byte_start + count * elem_size;
-                if byte_end > buf.bytes.len() {
-                    return Err(self.range_error("TypedArray view exceeds buffer bounds"));
+                match buf.slice(byte_start..byte_end) {
+                    Some(bytes) => Ok(bytes.into_owned()),
+                    None => Err(self.range_error("TypedArray view exceeds buffer bounds")),
                 }
-                Ok(buf.bytes[byte_start..byte_end].to_vec())
             }
             Value::Object(obj) => {
                 let view_info = match &obj.borrow().class {

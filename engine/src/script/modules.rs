@@ -874,6 +874,7 @@ impl ScriptRuntime {
                     bytes,
                     max: None,
                     detached: false,
+                    shared: None,
                 }));
                 self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
                 typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length)

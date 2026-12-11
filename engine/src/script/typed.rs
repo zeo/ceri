@@ -252,9 +252,12 @@ pub(super) fn read_element(array: &TypedArrayData, index: usize) -> Option<Value
     let size = array.kind.size();
     let offset = array.start + index * size;
     let buffer = array.buffer.borrow();
-    buffer
-        .get(offset..offset + size)
-        .map(|bytes| array.kind.read_value(bytes))
+    match buffer.bytes.get(offset..offset + size) {
+        Some(bytes) => Some(array.kind.read_value(bytes)),
+        None => buffer
+            .read_word(offset, size)
+            .map(|word| array.kind.read_value(&word[..size])),
+    }
 }
 
 pub(super) fn write_element(array: &TypedArrayData, index: usize, value: &Value) {
@@ -264,8 +267,12 @@ pub(super) fn write_element(array: &TypedArrayData, index: usize, value: &Value)
     let size = array.kind.size();
     let offset = array.start + index * size;
     let bytes = array.kind.encode_value(value);
-    if let Some(slot) = array.buffer.borrow_mut().get_mut(offset..offset + size) {
-        slot.copy_from_slice(&bytes);
+    let mut buffer = array.buffer.borrow_mut();
+    match buffer.bytes.get_mut(offset..offset + size) {
+        Some(slot) => slot.copy_from_slice(&bytes),
+        None => {
+            buffer.write(offset, &bytes);
+        }
     }
 }
 
@@ -497,6 +504,21 @@ impl ScriptRuntime {
             return Err(self.range_error("Array buffer allocation failed"));
         }
         Ok(Rc::new(RefCell::new(vec![0; bytes as usize].into())))
+    }
+
+    // a SharedArrayBuffer's store is made at its maximum, since its bytes may never move
+    fn allocate_shared(
+        &mut self,
+        bytes: u64,
+        max: Option<usize>,
+    ) -> Result<BytesHandle, ScriptError> {
+        let store = (bytes <= MAX_TYPED_ARRAY_BYTES as u64)
+            .then(|| SharedBytes::new(bytes as usize, max.unwrap_or(bytes as usize)))
+            .flatten();
+        match store {
+            Some(store) => Ok(Rc::new(RefCell::new(ByteBuffer::shared(store, max, None)))),
+            None => Err(self.range_error("Array buffer allocation failed")),
+        }
     }
 
     fn allocate(&mut self, bytes: usize) -> Result<BytesHandle, ScriptError> {
@@ -1273,10 +1295,11 @@ impl ScriptRuntime {
                         let src_start = borrowed.start + start * size;
                         let src_end = src_start + count * size;
                         let dst_start = borrowed.start + to * size;
-                        borrowed
-                            .buffer
-                            .borrow_mut()
-                            .copy_within(src_start..src_end, dst_start);
+                        borrowed.buffer.borrow_mut().copy_within(
+                            src_start,
+                            dst_start,
+                            src_end - src_start,
+                        );
                     }
                 }
                 Ok(this)
@@ -1289,8 +1312,11 @@ impl ScriptRuntime {
                 for i in 0..(len / 2) {
                     let lo = base + i * size;
                     let hi = base + (len - 1 - i) * size;
-                    for b in 0..size {
-                        buffer.swap(lo + b, hi + b);
+                    if let (Some(low), Some(high)) =
+                        (buffer.read_word(lo, size), buffer.read_word(hi, size))
+                    {
+                        buffer.write(lo, &high[..size]);
+                        buffer.write(hi, &low[..size]);
                     }
                 }
                 Ok(this)
@@ -1360,11 +1386,14 @@ impl ScriptRuntime {
                 if max.is_some_and(|max| max > MAX_TYPED_ARRAY_BYTES as u64) {
                     return Err(self.range_error("Invalid array buffer max length"));
                 }
-                let buffer = self.allocate_u64(length)?;
-                buffer.borrow_mut().max = max.map(|m| m as usize);
-                if shared {
-                    self.set_buffer_flag(&buffer, super::realm::BUFFER_FLAG_SHARED);
-                }
+                let max = max.map(|max| max as usize);
+                let buffer = if shared {
+                    self.allocate_shared(length, max)?
+                } else {
+                    let buffer = self.allocate_u64(length)?;
+                    buffer.borrow_mut().max = max;
+                    buffer
+                };
                 if self.active_realm != 0
                     || !super::object::ObjectHandle::ptr_eq(&prototype, &default_proto)
                 {
@@ -1418,7 +1447,7 @@ impl ScriptRuntime {
                         self.range_error("ArrayBuffer.prototype.resize: Invalid length parameter")
                     );
                 }
-                buffer.borrow_mut().resize(length as usize, 0);
+                buffer.borrow_mut().bytes.resize(length as usize, 0);
                 Ok(Value::Undefined)
             }
             M::BufferTransfer(_) | M::BufferTransferImmutable => {
@@ -1455,6 +1484,7 @@ impl ScriptRuntime {
                     bytes,
                     max,
                     detached: false,
+                    shared: None,
                 }));
                 if to_immutable {
                     self.set_buffer_flag(&made, super::realm::BUFFER_FLAG_IMMUTABLE);
@@ -1511,9 +1541,8 @@ impl ScriptRuntime {
                 let src = bytes.borrow();
                 let copy_end = end.min(src.len());
                 let copy_len = copy_end.saturating_sub(start);
-                if copy_len > 0 {
-                    new_bytes.borrow_mut()[..copy_len]
-                        .copy_from_slice(&src[start..start + copy_len]);
+                if let Some(copied) = src.slice(start..start + copy_len) {
+                    new_bytes.borrow_mut().write(0, &copied);
                 }
                 Ok(made)
             }
@@ -1541,12 +1570,13 @@ impl ScriptRuntime {
                 if start > src.len() || start + new_len > src.len() {
                     return Err(self.range_error("ArrayBuffer shrank below slice range"));
                 }
-                let copied = src[start..start + new_len].to_vec();
+                let copied = src.bytes[start..start + new_len].to_vec();
                 drop(src);
                 let made = Rc::new(RefCell::new(ByteBuffer {
                     bytes: copied,
                     max: None,
                     detached: false,
+                    shared: None,
                 }));
                 self.set_buffer_flag(&made, super::realm::BUFFER_FLAG_IMMUTABLE);
                 Ok(Value::Bytes(made))
@@ -1577,7 +1607,9 @@ impl ScriptRuntime {
                         "SharedArrayBuffer.prototype.grow: Invalid length parameter",
                     ));
                 }
-                buffer.borrow_mut().resize(length as usize, 0);
+                if let Some(view) = &buffer.borrow().shared {
+                    view.store.grow_to(length as usize);
+                }
                 Ok(Value::Undefined)
             }
             M::SharedBufferSlice => {
@@ -1622,9 +1654,8 @@ impl ScriptRuntime {
                 let src = bytes.borrow();
                 let copy_end = end.min(src.len());
                 let copy_len = copy_end.saturating_sub(start);
-                if copy_len > 0 {
-                    new_bytes.borrow_mut()[..copy_len]
-                        .copy_from_slice(&src[start..start + copy_len]);
+                if let Some(copied) = src.slice(start..start + copy_len) {
+                    new_bytes.borrow_mut().write(0, &copied);
                 }
                 Ok(made)
             }
@@ -1757,7 +1788,11 @@ impl ScriptRuntime {
                 ));
                 let position = start + offset as usize;
                 if let M::ViewGet(_) = method {
-                    let mut bytes = buffer.borrow()[position..position + size].to_vec();
+                    let mut bytes = buffer
+                        .borrow()
+                        .slice(position..position + size)
+                        .unwrap_or_default()
+                        .into_owned();
                     if !little {
                         bytes.reverse();
                     }
@@ -1768,7 +1803,7 @@ impl ScriptRuntime {
                     if !little {
                         bytes.reverse();
                     }
-                    buffer.borrow_mut()[position..position + size].copy_from_slice(&bytes);
+                    buffer.borrow_mut().write(position, &bytes);
                     Ok(Value::Undefined)
                 }
             }
@@ -2279,6 +2314,51 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some(
                 "4|8|true|[object SharedArrayBuffer]|8|TypeError|true|false|true|4|1|false|false|TypeError|TypeError|true|2,3|10|true|false|0|255|true"
+            )
+        );
+    }
+    #[test]
+    fn views_over_a_shared_buffer_read_and_write_its_store() {
+        let document =
+            crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                const sab = new SharedArrayBuffer(8, { maxByteLength: 16 });
+                const bytes = new Uint8Array(sab);
+                const words = new Uint32Array(sab, 0, 2);
+                words[0] = 0x04030201;
+                bytes.set([9, 8], 4);
+                seen.push(bytes.join(), words[1], bytes.length);
+                sab.grow(12);
+                seen.push(bytes.length, words.length, bytes[11]);
+                bytes.copyWithin(1, 0, 3);
+                bytes.subarray(4, 8).reverse();
+                seen.push(bytes.slice(0, 8).join(), new Uint8Array(sab.slice(1, 3)).join());
+                const view = new DataView(sab, 4);
+                view.setUint16(6, 0x1234);
+                seen.push(view.getUint16(6), view.getUint8(7), view.byteLength);
+                seen.push(Atomics.add(words, 0, 1), Atomics.compareExchange(bytes, 10, 0x12, 7), bytes[10]);
+                seen.push(new TextDecoder().decode(new Uint8Array(sab, 0, 1)).length, new Blob([bytes]).size);
+                const text = new Uint8Array(new SharedArrayBuffer(4));
+                seen.push(new TextEncoder().encodeInto("hi", text).written, text.join());
+                for (const call of [() => sab.grow(4), () => new SharedArrayBuffer(1, { maxByteLength: 1e12 }),
+                                    () => crypto.getRandomValues(bytes)]) {
+                    try { call(); } catch (error) { seen.push(error.name); }
+                }
+                document.getElementById("out").textContent = seen.join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "1,2,3,4,9,8,0,0|2057|8|12|2|0|1,1,2,3,0,0,8,9|1,2|4660|52|8|50462977|18|7\
+                 |1|12|2|104,105,0,0|RangeError|RangeError|TypeError"
             )
         );
     }

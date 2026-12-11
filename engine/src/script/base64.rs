@@ -250,11 +250,11 @@ impl ScriptRuntime {
                 let array = array.borrow();
                 let buffer = array.buffer.borrow();
                 let bytes = buffer
-                    .get(super::typed::byte_range(&array))
+                    .slice(super::typed::byte_range(&array))
                     .unwrap_or_default();
                 Ok(Value::String(
                     match method {
-                        M::ToBase64 => to_base64(bytes, url, omit_padding),
+                        M::ToBase64 => to_base64(&bytes, url, omit_padding),
                         _ => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
                     }
                     .into(),
@@ -309,9 +309,7 @@ impl ScriptRuntime {
                 {
                     let array = array.borrow();
                     let mut buffer = array.buffer.borrow_mut();
-                    if let Some(target) = buffer.get_mut(start..start + decoded.bytes.len()) {
-                        target.copy_from_slice(&decoded.bytes);
-                    }
+                    buffer.write(start, &decoded.bytes);
                 }
                 if decoded.failed {
                     return Err(self.throw_error("SyntaxError", "the text is not valid"));

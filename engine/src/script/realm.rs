@@ -396,7 +396,6 @@ pub(super) type BufferObjectMap =
     HashMap<usize, (std::rc::Weak<RefCell<ByteBuffer>>, ObjectHandle)>;
 pub(super) type BufferFlagMap = HashMap<usize, (std::rc::Weak<RefCell<ByteBuffer>>, u8)>;
 
-pub(super) const BUFFER_FLAG_SHARED: u8 = 1;
 pub(super) const BUFFER_FLAG_IMMUTABLE: u8 = 2;
 
 pub(super) struct Intrinsics {
@@ -3179,7 +3178,7 @@ impl ScriptRuntime {
 
     #[inline]
     pub(super) fn is_shared_buffer(&self, bytes: &BytesHandle) -> bool {
-        (self.buffer_flags(bytes) & BUFFER_FLAG_SHARED) != 0
+        bytes.borrow().shared.is_some()
     }
 
     #[inline]

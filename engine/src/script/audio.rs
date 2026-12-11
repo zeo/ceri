@@ -1370,8 +1370,10 @@ fn worklet_exec_process(
         Some(Value::TypedArray(ta)) => {
             let view = ta.borrow();
             let buf = view.buffer.borrow();
-            let slice = buf.get(super::typed::byte_range(&view)).unwrap_or_default();
-            read_floats(slice)
+            let slice = buf
+                .slice(super::typed::byte_range(&view))
+                .unwrap_or_default();
+            read_floats(&slice)
         }
         _ => vec![0.0; channels * frames],
     };
@@ -1956,7 +1958,7 @@ impl BufferState {
         };
         let view = view.borrow();
         let bytes = view.buffer.borrow();
-        let Some(bytes) = bytes.get(super::typed::byte_range(&view)) else {
+        let Some(bytes) = bytes.slice(super::typed::byte_range(&view)) else {
             return;
         };
         let samples = &self.channels[channel];
@@ -1968,7 +1970,7 @@ impl BufferState {
         {
             return;
         }
-        self.channels[channel] = read_floats(bytes).into();
+        self.channels[channel] = read_floats(&bytes).into();
     }
 
     fn view(&mut self, channel: usize) -> TypedArrayHandle {
@@ -3591,7 +3593,7 @@ impl ScriptRuntime {
             );
             return Value::Promise(self.rejected_promise_value(error));
         };
-        let bytes = bytes.borrow().clone();
+        let bytes = bytes.borrow().to_vec();
         let rate = self.audio.context(id).rate;
         self.audio.next_decode += 1;
         let key = self.audio.next_decode;
@@ -3914,8 +3916,8 @@ impl ScriptRuntime {
                             let view = array.borrow();
                             let bytes = view.buffer.borrow();
                             read_floats(
-                                bytes
-                                    .get(super::typed::byte_range(&view))
+                                &bytes
+                                    .slice(super::typed::byte_range(&view))
                                     .unwrap_or_default(),
                             )
                         };
@@ -4058,8 +4060,8 @@ impl ScriptRuntime {
                     let view = freq_arr.borrow();
                     let bytes = view.buffer.borrow();
                     read_floats(
-                        bytes
-                            .get(super::typed::byte_range(&view))
+                        &bytes
+                            .slice(super::typed::byte_range(&view))
                             .unwrap_or_default(),
                     )
                 };
@@ -4092,7 +4094,7 @@ impl ScriptRuntime {
                     let view = mag_arr.borrow();
                     let range = super::typed::byte_range(&view);
                     let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.get_mut(range) {
+                    if let Some(window) = bytes.bytes.get_mut(range) {
                         write_floats(window, &mags);
                     }
                 }
@@ -4100,7 +4102,7 @@ impl ScriptRuntime {
                     let view = phase_arr.borrow();
                     let range = super::typed::byte_range(&view);
                     let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.get_mut(range) {
+                    if let Some(window) = bytes.bytes.get_mut(range) {
                         write_floats(window, &phases);
                     }
                 }
@@ -4287,7 +4289,7 @@ impl ScriptRuntime {
                 let view = arr.borrow();
                 let range = super::typed::byte_range(&view);
                 let mut bytes = view.buffer.borrow_mut();
-                if let Some(window) = bytes.get_mut(range) {
+                if let Some(window) = bytes.bytes.get_mut(range) {
                     write_floats(window, &out);
                 }
                 Ok(Value::Undefined)
@@ -4307,7 +4309,7 @@ impl ScriptRuntime {
                 let view = arr.borrow();
                 let range = super::typed::byte_range(&view);
                 let mut bytes = view.buffer.borrow_mut();
-                if let Some(window) = bytes.get_mut(range) {
+                if let Some(window) = bytes.bytes.get_mut(range) {
                     let mut guard = tap.lock().unwrap_or_else(PoisonError::into_inner);
                     if member == AudioMember::AnalyserGetByteFrequencyData {
                         guard.get_byte_frequency_data(window);
@@ -5273,7 +5275,7 @@ impl ScriptRuntime {
                 let target = target.borrow();
                 let range = super::typed::byte_range(&target);
                 let mut bytes = target.buffer.borrow_mut();
-                if let Some(window) = bytes.get_mut(range) {
+                if let Some(window) = bytes.bytes.get_mut(range) {
                     write_floats(window, &samples[start..]);
                 }
                 Ok(Value::Undefined)
@@ -5286,8 +5288,8 @@ impl ScriptRuntime {
                     let source = source.borrow();
                     let bytes = source.buffer.borrow();
                     read_floats(
-                        bytes
-                            .get(super::typed::byte_range(&source))
+                        &bytes
+                            .slice(super::typed::byte_range(&source))
                             .unwrap_or_default(),
                     )
                 };
@@ -5301,7 +5303,7 @@ impl ScriptRuntime {
                     let view = view.borrow();
                     let range = super::typed::byte_range(&view);
                     let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.get_mut(range) {
+                    if let Some(window) = bytes.bytes.get_mut(range) {
                         write_floats(window, &data);
                     }
                 }

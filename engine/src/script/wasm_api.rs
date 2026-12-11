@@ -241,6 +241,7 @@ impl WasmMemoryState {
             bytes: initial_bytes,
             max: None,
             detached: false,
+            shared: None,
         }));
         let _ = initial_pages;
         Ok(Rc::new(Self {
@@ -287,6 +288,7 @@ impl WasmMemoryState {
                 bytes: fresh,
                 max: None,
                 detached: false,
+                shared: None,
             }));
             *self.buffer.borrow_mut() = next;
             self.last_pages.set(pages);
@@ -316,6 +318,7 @@ impl WasmMemoryState {
             bytes: fresh,
             max: None,
             detached: false,
+            shared: None,
         }));
         *self.buffer.borrow_mut() = next;
         self.last_pages.set(new_pages);
@@ -1649,7 +1652,7 @@ impl ScriptRuntime {
                     ));
                 }
                 let range = super::typed::byte_range(&array);
-                Ok(array.buffer.borrow()[range].to_vec())
+                Ok(array.buffer.borrow().bytes[range].to_vec())
             }
             Value::Object(object) => match &object.borrow().class {
                 ObjectClass::DataView(view) => {
@@ -1661,7 +1664,7 @@ impl ScriptRuntime {
                     let buffer = view.buffer.borrow();
                     let range =
                         super::typed::view_range(&buffer, view.start, view.end, view.tracking, 1);
-                    Ok(range.map_or(Vec::new(), |(s, e)| buffer[s..e].to_vec()))
+                    Ok(range.map_or(Vec::new(), |(s, e)| buffer.bytes[s..e].to_vec()))
                 }
                 _ => Err(self.type_error(
                     "Argument 0 must be a buffer source (ArrayBuffer or ArrayBufferView)",
@@ -2487,6 +2490,7 @@ impl ScriptRuntime {
                             bytes: data.clone(),
                             max: None,
                             detached: false,
+                            shared: None,
                         })))
                     })
                     .collect();

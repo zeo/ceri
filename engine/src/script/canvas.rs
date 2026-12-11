@@ -2897,8 +2897,8 @@ impl ScriptRuntime {
                             array
                                 .buffer
                                 .borrow()
-                                .get(super::typed::byte_range(&array))
-                                .map(<[u8]>::to_vec)
+                                .slice(super::typed::byte_range(&array))
+                                .map(Cow::into_owned)
                         }
                         _ => None,
                     };
@@ -3012,7 +3012,9 @@ impl ScriptRuntime {
             let height = self.coerce_uint32(height)?;
             let array = array.borrow();
             let bytes = array.buffer.borrow();
-            let bytes = &bytes[super::typed::byte_range(&array)];
+            let bytes = bytes
+                .slice(super::typed::byte_range(&array))
+                .unwrap_or_default();
             let pixels = bytes.as_chunks::<4>().0.to_vec();
             return Ok(Some((width, height, pixels)));
         }
@@ -3421,8 +3423,8 @@ impl ScriptRuntime {
                 array
                     .buffer
                     .borrow()
-                    .get(super::typed::byte_range(&array))
-                    .map(<[u8]>::to_vec)
+                    .slice(super::typed::byte_range(&array))
+                    .map(Cow::into_owned)
             }
             _ => None,
         };

@@ -188,7 +188,9 @@ impl ScriptRuntime {
             Value::Bytes(bytes) => Ok(bytes.borrow().to_vec()),
             Value::TypedArray(array) => {
                 let array = array.borrow();
-                Ok(array.buffer.borrow()[super::typed::byte_range(&array)].to_vec())
+                let buffer = array.buffer.borrow();
+                let bytes = buffer.slice(super::typed::byte_range(&array));
+                Ok(bytes.unwrap_or_default().into_owned())
             }
             Value::Object(object) => match &object.borrow().class {
                 ObjectClass::DataView(view) => {
@@ -200,7 +202,8 @@ impl ScriptRuntime {
                     } = &**view;
                     let buffer = buffer.borrow();
                     let range = super::typed::view_range(&buffer, *start, *end, *tracking, 1);
-                    Ok(range.map_or(Vec::new(), |(start, end)| buffer[start..end].to_vec()))
+                    let bytes = range.and_then(|(start, end)| buffer.slice(start..end));
+                    Ok(bytes.unwrap_or_default().into_owned())
                 }
                 _ => Err(runtime_error(
                     "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'",
@@ -280,8 +283,9 @@ impl ScriptRuntime {
                     }
                     let mut encoded = [0u8; 4];
                     character.encode_utf8(&mut encoded);
-                    buffer.borrow_mut()[start + written..start + written + length]
-                        .copy_from_slice(&encoded[..length]);
+                    buffer
+                        .borrow_mut()
+                        .write(start + written, &encoded[..length]);
                     written += length;
                     read += character.len_utf16();
                 }

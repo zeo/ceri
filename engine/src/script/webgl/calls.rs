@@ -185,9 +185,9 @@ impl ScriptRuntime {
                 let bytes = array
                     .buffer
                     .borrow()
-                    .get(byte_range(&array))
-                    .map(<[u8]>::to_vec)
-                    .unwrap_or_default();
+                    .slice(byte_range(&array))
+                    .unwrap_or_default()
+                    .into_owned();
                 Some((bytes, array.kind.size(), Some(array.kind)))
             }
             Value::Object(object) => match &object.borrow().class {
@@ -202,7 +202,10 @@ impl ScriptRuntime {
                     let range =
                         super::super::typed::view_range(&buffer, *start, *end, *tracking, 1);
                     Some((
-                        range.map_or(Vec::new(), |(start, end)| buffer[start..end].to_vec()),
+                        range
+                            .and_then(|(start, end)| buffer.slice(start..end))
+                            .unwrap_or_default()
+                            .into_owned(),
                         1,
                         None,
                     ))
@@ -1181,8 +1184,9 @@ impl ScriptRuntime {
                     return undefined;
                 }
                 let start = range.start + destination_offset;
-                view.buffer.borrow_mut()[start..start + length]
-                    .copy_from_slice(&source[offset as usize..offset as usize + length]);
+                view.buffer
+                    .borrow_mut()
+                    .write(start, &source[offset as usize..offset as usize + length]);
                 undefined
             }
             "blendColor" => {
@@ -4016,7 +4020,7 @@ impl ScriptRuntime {
                 context.borrow_mut().gl.read_pixels(x, y, width, height, format, kind, &mut bytes[offset..]);
                 let view = view.borrow();
                 let range = byte_range(&view);
-                view.buffer.borrow_mut()[range].copy_from_slice(&bytes);
+                view.buffer.borrow_mut().write(range.start, &bytes);
                 Ok(Value::Undefined)
             }
             Value::Number(_) => {

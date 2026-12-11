@@ -117,12 +117,17 @@ pub(super) fn view_of(value: &Value) -> Option<View> {
 
 // TransferArrayBuffer: the bytes move to a fresh buffer and the old one is detached
 fn transfer(buffer: &BytesHandle) -> BytesHandle {
+    // a shared buffer never detaches, so its bytes stay where they are
+    if buffer.borrow().shared.is_some() {
+        return buffer.clone();
+    }
     let bytes = std::mem::take(&mut buffer.borrow_mut().bytes);
     buffer.borrow_mut().detached = true;
     Rc::new(RefCell::new(ByteBuffer {
         bytes,
         max: None,
         detached: false,
+        shared: None,
     }))
 }
 
@@ -141,9 +146,9 @@ fn queue_chunk(stream: &Rc<RefCell<Readable>>, buffer: BytesHandle, offset: usiz
 fn queue_copy(stream: &Rc<RefCell<Readable>>, buffer: &BytesHandle, offset: usize, length: usize) {
     let copy = buffer
         .borrow()
-        .get(offset..offset + length)
+        .slice(offset..offset + length)
         .unwrap_or_default()
-        .to_vec();
+        .into_owned();
     queue_chunk(stream, Rc::new(RefCell::new(copy.into())), 0, length);
 }
 
@@ -170,15 +175,14 @@ fn fill_head(stream: &mut Readable) -> bool {
         let count = remaining.min(*length);
         let Some(bytes) = buffer
             .borrow()
-            .get(*offset..*offset + count)
-            .map(<[u8]>::to_vec)
+            .slice(*offset..*offset + count)
+            .map(Cow::into_owned)
         else {
             break;
         };
         let at = head.offset + head.filled;
-        match head.buffer.borrow_mut().get_mut(at..at + count) {
-            Some(slot) => slot.copy_from_slice(&bytes),
-            None => break,
+        if !head.buffer.borrow_mut().write(at, &bytes) {
+            break;
         }
         if count == *length {
             source.chunks.pop_front();

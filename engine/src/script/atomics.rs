@@ -1,9 +1,10 @@
-// Atomics over integer typed arrays: with no SharedArrayBuffer every buffer belongs to one
-// agent, so the operations are plain reads and writes in the spec's order of checks, notify
-// wakes nobody and wait refuses, as browsers do for an unshared buffer
+// Atomics over integer typed arrays, in the spec's order of checks: on a SharedArrayBuffer the
+// operations are sequentially consistent against every thread that holds the buffer; an
+// unshared buffer belongs to one agent, so there they are plain reads and writes
 
 use super::typed::{ElementKind, typed_range};
 use super::*;
+use crate::shared_bytes::{AtomicOp, plain_atomic};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AtomicsOp {
@@ -172,19 +173,15 @@ impl ScriptRuntime {
                     "Atomics.wait and Atomics.waitAsync need a typed array over a SharedArrayBuffer",
                 ));
             }
-            AtomicsOp::Load => {
-                self.atomic_bounds(&array)?;
-                return Ok(
-                    super::typed::read_element(&array.borrow(), index).unwrap_or(Value::Undefined)
-                );
-            }
             _ => {}
         }
-        let operand = self.atomic_operand(kind, argument(2))?;
-        let replacement = if op == AtomicsOp::CompareExchange {
-            Some(self.atomic_operand(kind, argument(3))?)
-        } else {
-            None
+        let operand = match op {
+            AtomicsOp::Load => None,
+            _ => Some(self.atomic_operand(kind, argument(2))?),
+        };
+        let replacement = match op {
+            AtomicsOp::CompareExchange => Some(self.atomic_operand(kind, argument(3))?),
+            _ => None,
         };
         // the conversions may have detached or shrunk the buffer
         let (start, _) = self.atomic_bounds(&array)?;
@@ -193,38 +190,45 @@ impl ScriptRuntime {
         }
         let size = kind.size();
         let offset = start + index * size;
+        let word = |value: &Option<Value>| {
+            value
+                .as_ref()
+                .map_or(0, |value| little_word(&kind.encode_value(value)))
+        };
+        let (operand_word, replacement_word) = (word(&operand), word(&replacement));
+        let atomic_op = match op {
+            AtomicsOp::Load => AtomicOp::Load,
+            AtomicsOp::Store => AtomicOp::Store,
+            AtomicsOp::Exchange => AtomicOp::Exchange,
+            AtomicsOp::CompareExchange => AtomicOp::CompareExchange,
+            AtomicsOp::Add => AtomicOp::Add,
+            AtomicsOp::Sub => AtomicOp::Sub,
+            AtomicsOp::And => AtomicOp::And,
+            AtomicsOp::Or => AtomicOp::Or,
+            _ => AtomicOp::Xor,
+        };
         let buffer = array.borrow().buffer.clone();
         let mut buffer = buffer.borrow_mut();
-        let slot = &mut buffer[offset..offset + size];
-        let old = slot.to_vec();
-        let encoded = kind.encode_value(&operand);
-        let new = match op {
-            AtomicsOp::Store => {
-                slot.copy_from_slice(&encoded);
-                return Ok(operand);
+        // only a shared buffer has another thread to race with
+        let held = match &buffer.shared {
+            Some(view) if view.in_bounds(offset, size) => {
+                view.store
+                    .atomic(offset, size, atomic_op, operand_word, replacement_word)
             }
-            AtomicsOp::Exchange => encoded,
-            AtomicsOp::CompareExchange => {
-                if old == encoded {
-                    kind.encode_value(&replacement.expect("read above"))
-                } else {
-                    old.clone()
-                }
-            }
-            _ => {
-                let (left, right) = (little_word(&old), little_word(&encoded));
-                let word = match op {
-                    AtomicsOp::Add => left.wrapping_add(right),
-                    AtomicsOp::Sub => left.wrapping_sub(right),
-                    AtomicsOp::And => left & right,
-                    AtomicsOp::Or => left | right,
-                    _ => left ^ right,
-                };
-                word.to_le_bytes()[..size].to_vec()
-            }
+            Some(_) => None,
+            None => buffer
+                .bytes
+                .get_mut(offset..offset + size)
+                .map(|slot| plain_atomic(slot, atomic_op, operand_word, replacement_word)),
         };
-        slot.copy_from_slice(&new);
-        Ok(kind.read_value(&old))
+        drop(buffer);
+        let Some(held) = held else {
+            return Err(self.range_error("Invalid atomic access index"));
+        };
+        match (op, operand) {
+            (AtomicsOp::Store, Some(operand)) => Ok(operand),
+            _ => Ok(kind.read_value(&held.to_le_bytes()[..size])),
+        }
     }
 }
 
