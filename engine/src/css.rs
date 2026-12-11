@@ -2583,7 +2583,7 @@ struct Matching {
     reduced_motion: bool,
     root: Option<NodeId>,
     container_sizes: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
-    style_container_props: Shared<HashMap<NodeId, BTreeMap<String, String>>>,
+    style_container_props: Shared<HashMap<NodeId, CustomMap>>,
     top_layer: Shared<Vec<NodeId>>,
     forced: Shared<BTreeMap<NodeId, BTreeSet<&'static str>>>,
     user_interacted: Shared<BTreeSet<NodeId>>,
@@ -3008,7 +3008,7 @@ struct CustomPropertyPass {
     version: (u64, u64),
     since: u64,
     state: StyleState,
-    properties: Shared<HashMap<NodeId, BTreeMap<String, String>>>,
+    properties: Shared<HashMap<NodeId, CustomMap>>,
     root: Option<NodeId>,
 }
 
@@ -4041,7 +4041,7 @@ impl_empty_shared!(
     BTreeMap<NodeId, String>,
     BTreeMap<NodeId, (usize, usize, bool)>,
     BTreeMap<(NodeId, AnimatableProperty), TransitionState>,
-    HashMap<NodeId, BTreeMap<String, String>>,
+    HashMap<NodeId, CustomMap>,
     BTreeMap<NodeId, (u32, u32)>,
     BTreeMap<NodeId, u64>,
     BTreeMap<NodeId, Vec<ScriptAnimation>>,
@@ -4077,7 +4077,7 @@ pub(crate) struct StyleState {
     pub(crate) reduced_motion: bool,
     pub(crate) clock: u64,
     pub(crate) transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
-    pub(crate) custom_properties: Shared<HashMap<NodeId, BTreeMap<String, String>>>,
+    pub(crate) custom_properties: Shared<HashMap<NodeId, CustomMap>>,
     pub(crate) root: Option<NodeId>,
     // natural pixel sizes of decoded images, keyed by their element
     pub(crate) image_sizes: Shared<BTreeMap<NodeId, (u32, u32)>>,
@@ -10861,7 +10861,7 @@ impl Stylesheet {
         state: &mut StyleState,
         since: u64,
         cached_root: Option<NodeId>,
-        cached: &HashMap<NodeId, BTreeMap<String, String>>,
+        cached: &HashMap<NodeId, CustomMap>,
     ) -> bool {
         let written = document.written_since(since);
         if written.is_empty() {
@@ -11203,7 +11203,7 @@ impl Stylesheet {
         if (self.has_custom_animations || (self.has_animations && has_active_scroll_timelines()))
             && document
                 .element(node)
-                .is_some_and(|el| self.may_animate_element(document, node, el, state))
+                .is_some_and(|el| self.may_animate_element_kept(document, node, el, state))
         {
             let cascaded = self.cascaded_values(document, node, None, state);
             if cascaded.contains_key("animation") || cascaded.contains_key("animation-name") {
@@ -11488,6 +11488,11 @@ impl Stylesheet {
         // only cascades are asked for here, and they read none of what this pass writes
         let _styles = (!self.has_style_container_queries).then(memoize_styles);
         let shadows = document.has_shadow_roots();
+        let under = (
+            self.identity,
+            document.identity(),
+            document.registered_properties().len(),
+        );
         if self.has_registered_properties || document.has_registered_properties() {
             let regs = self.effective_registrations(document);
             let mut initial_map = BTreeMap::new();
@@ -11496,6 +11501,7 @@ impl Stylesheet {
                     initial_map.insert(name.to_string(), init.clone());
                 }
             }
+            let initial_map = begin_custom_maps(under, initial_map);
             for node in top {
                 self.populate_element_custom_properties_registered(
                     document,
@@ -11510,7 +11516,7 @@ impl Stylesheet {
                 );
             }
         } else {
-            let inherited = BTreeMap::new();
+            let inherited = begin_custom_maps(under, BTreeMap::new());
             for node in top {
                 self.populate_element_custom_properties(
                     document,
@@ -11522,6 +11528,7 @@ impl Stylesheet {
                 );
             }
         }
+        end_custom_maps();
         state.custom_properties = Shared::from_value(custom);
     }
 
@@ -11531,170 +11538,54 @@ impl Stylesheet {
         &self,
         document: &Document,
         node: NodeId,
-        inherited: &BTreeMap<String, String>,
+        inherited: &CustomMap,
         regs: &BTreeMap<&str, &PropertyRegistration>,
         parent_font_size: f32,
         is_top: bool,
         state: &StyleState,
         shadows: bool,
-        custom: &mut HashMap<NodeId, BTreeMap<String, String>>,
+        custom: &mut HashMap<NodeId, CustomMap>,
     ) {
-        let mut own: Option<BTreeMap<String, String>> = None;
-        // reset non-inherited registered properties to their initial value unless parent already matches
-        for (&name, &reg) in regs {
-            if reg.inherits {
-                continue;
-            }
-            let parent_val = inherited.get(name).map(String::as_str);
-            let init_val = reg.initial_value.as_deref();
-            if parent_val != init_val {
-                let properties = own.get_or_insert_with(|| inherited.clone());
-                match init_val {
-                    Some(v) => {
-                        properties.insert(name.to_string(), v.to_string());
-                    }
-                    None => {
-                        properties.remove(name);
-                    }
-                }
-            }
-        }
-        if is_top && !inherited.is_empty() && own.is_none() {
-            own = Some(inherited.clone());
-        }
-        let mut font_size = parent_font_size;
-        let check = shadows
+        // only a shadow tree's own sheets style what the document's index cannot answer for
+        let check = is_shadow_participant(document, node)
             || document.element(node).is_some_and(|element| {
                 self.may_declare_custom_property(document, node, element, state)
             });
-        let cascaded = if check {
-            Some(self.cascaded_values(document, node, None, state))
-        } else {
-            None
+        let cascaded = check.then(|| self.cascaded_values(document, node, None, state));
+        let font_size_raw = cascaded
+            .as_deref()
+            .and_then(|cascaded| cascaded.get("font-size"))
+            .map(|(_, _, raw)| raw.as_str());
+        let declared_custom = declared_custom_properties(cascaded.as_deref());
+        let make = || {
+            registered_custom_map(
+                inherited,
+                regs,
+                parent_font_size,
+                is_top,
+                font_size_raw,
+                &declared_custom,
+            )
         };
-        if let Some(cascaded) = &cascaded {
-            if let Some((_, _, fs_raw)) = cascaded.get("font-size")
-                && let Some(resolved_fs) =
-                    resolve_custom_value(fs_raw, own.as_ref().unwrap_or(inherited))
-                && let Some(len) = parse_length(&resolved_fs)
-                && let Some(px) = len.resolve(parent_font_size, parent_font_size)
-                && px > 0.0
-            {
-                font_size = px;
-            }
-            let mut declared_custom: Vec<(&str, &str)> = Vec::new();
-            for (property, (_, _, value)) in cascaded.iter() {
-                if property.starts_with("--") {
-                    declared_custom.push((property.as_str(), value.as_str()));
-                }
-            }
-            if !declared_custom.is_empty() {
-                let properties = own.get_or_insert_with(|| inherited.clone());
-                let fallback_for = |prop: &str| -> Option<String> {
-                    if let Some(&reg) = regs.get(prop) {
-                        if reg.inherits {
-                            inherited
-                                .get(prop)
-                                .cloned()
-                                .or_else(|| reg.initial_value.clone())
-                        } else {
-                            reg.initial_value.clone()
-                        }
-                    } else {
-                        inherited.get(prop).cloned()
-                    }
-                };
-                // stage raw declarations so sibling var(--other) references resolve on the same element
-                let mut staged = properties.clone();
-                for &(prop, raw) in &declared_custom {
-                    match raw.trim().to_ascii_lowercase().as_str() {
-                        "initial" => {
-                            if let Some(init) =
-                                regs.get(prop).and_then(|r| r.initial_value.as_ref())
-                            {
-                                staged.insert(prop.to_string(), init.clone());
-                            } else {
-                                staged.remove(prop);
-                            }
-                        }
-                        "inherit" => {
-                            if let Some(v) = inherited.get(prop) {
-                                staged.insert(prop.to_string(), v.clone());
-                            } else {
-                                staged.remove(prop);
-                            }
-                        }
-                        "unset" => match fallback_for(prop) {
-                            Some(v) => {
-                                staged.insert(prop.to_string(), v);
-                            }
-                            None => {
-                                staged.remove(prop);
-                            }
-                        },
-                        _ => {
-                            staged.insert(prop.to_string(), raw.to_string());
-                        }
-                    }
-                }
-                for &(prop, raw) in &declared_custom {
-                    let lower = raw.trim().to_ascii_lowercase();
-                    match lower.as_str() {
-                        "initial" => {
-                            if let Some(init) =
-                                regs.get(prop).and_then(|r| r.initial_value.as_ref())
-                            {
-                                properties.insert(prop.to_string(), init.clone());
-                            } else {
-                                properties.remove(prop);
-                            }
-                        }
-                        "inherit" => {
-                            if let Some(v) = inherited.get(prop) {
-                                properties.insert(prop.to_string(), v.clone());
-                            } else {
-                                properties.remove(prop);
-                            }
-                        }
-                        "unset" => match fallback_for(prop) {
-                            Some(v) => {
-                                properties.insert(prop.to_string(), v);
-                            }
-                            None => {
-                                properties.remove(prop);
-                            }
-                        },
-                        _ => {
-                            if let Some(&reg) = regs.get(prop) {
-                                let substituted = resolve_custom_value(raw, &staged);
-                                let validated = substituted.as_deref().and_then(|sub| {
-                                    validate_registered_value(&reg.syntax, sub, false, font_size)
-                                });
-                                match validated {
-                                    Some(canon) => {
-                                        properties.insert(prop.to_string(), canon);
-                                    }
-                                    None => match fallback_for(prop) {
-                                        Some(v) => {
-                                            properties.insert(prop.to_string(), v);
-                                        }
-                                        None => {
-                                            properties.remove(prop);
-                                        }
-                                    },
-                                }
-                            } else {
-                                properties.insert(prop.to_string(), raw.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // a registered value is checked against the font size and the viewport, and a font
+        // size may read the map, so neither kind of element shares
+        let shares = !declared_custom
+            .iter()
+            .any(|&(property, _)| regs.contains_key(property))
+            && font_size_raw.is_none_or(|raw| find_var_function(raw).is_none());
+        let (own, font_size) = if shares {
+            (
+                kept_custom_map(inherited, &declared_custom, is_top, || make().0),
+                custom_font_size(font_size_raw, inherited, parent_font_size),
+            )
+        } else {
+            let (own, font_size) = make();
+            (own.map(Rc::new), font_size)
+        };
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
             .has_style_container_queries
-            .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
+            .then(|| PopulatingAncestorGuard::push(node, (**properties).clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties_registered(
                 document, child, properties, regs, font_size, false, state, shadows, custom,
@@ -11717,40 +11608,29 @@ impl Stylesheet {
         &self,
         document: &Document,
         node: NodeId,
-        inherited: &BTreeMap<String, String>,
+        inherited: &CustomMap,
         state: &StyleState,
         shadows: bool,
-        custom: &mut HashMap<NodeId, BTreeMap<String, String>>,
+        custom: &mut HashMap<NodeId, CustomMap>,
     ) {
-        // most elements declare none and pass on the map they inherited as it is
-        let mut own = None;
-        let check = shadows
+        // only a shadow tree's own sheets style what the document's index cannot answer for
+        let check = is_shadow_participant(document, node)
             || document.element(node).is_some_and(|element| {
                 self.may_declare_custom_property(document, node, element, state)
             });
-        if check {
-            for (property, (_, _, value)) in
-                self.cascaded_values(document, node, None, state).iter()
-            {
-                if !property.starts_with("--") {
-                    continue;
-                }
-                let properties = own.get_or_insert_with(|| inherited.clone());
-                match value.trim().to_ascii_lowercase().as_str() {
-                    "initial" => {
-                        properties.remove(property);
-                    }
-                    "inherit" | "unset" => {}
-                    _ => {
-                        properties.insert(property.clone(), value.clone());
-                    }
-                }
-            }
-        }
+        let cascaded = check.then(|| self.cascaded_values(document, node, None, state));
+        let declared_custom = declared_custom_properties(cascaded.as_deref());
+        let own = if declared_custom.is_empty() {
+            None
+        } else {
+            kept_custom_map(inherited, &declared_custom, false, || {
+                custom_map(inherited, &declared_custom)
+            })
+        };
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
             .has_style_container_queries
-            .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
+            .then(|| PopulatingAncestorGuard::push(node, (**properties).clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties(
                 document, child, properties, state, shadows, custom,
@@ -14017,6 +13897,36 @@ impl Stylesheet {
         Some(sheet)
     }
 
+    // every element asks this of each of its ancestors, so a style pass keeps the answers
+    fn may_animate_element_kept(
+        &self,
+        document: &Document,
+        node: NodeId,
+        element: &Element,
+        state: &StyleState,
+    ) -> bool {
+        if !STYLE_MEMO.with(|memo| memo.borrow().is_some()) {
+            return self.may_animate_element(document, node, element, state);
+        }
+        let asked = (
+            Self::style_pass(),
+            self.identity,
+            std::ptr::from_ref(state) as usize,
+        );
+        let kept = MOTION_CHECKS.with(|checks| {
+            let mut checks = checks.borrow_mut();
+            if checks.0 != asked {
+                *checks = (asked, HashMap::default());
+            }
+            checks.1.get(&node).copied()
+        });
+        kept.unwrap_or_else(|| {
+            let answer = self.may_animate_element(document, node, element, state);
+            MOTION_CHECKS.with(|checks| checks.borrow_mut().1.insert(node, answer));
+            answer
+        })
+    }
+
     // a cheap check before a full cascade: only rules that declare motion, or inline style
     pub(crate) fn may_animate_element(
         &self,
@@ -14043,6 +13953,7 @@ impl Stylesheet {
         {
             return false;
         }
+        crate::profile::count("style: motion rules matched against an element");
         let elem_bloom = element.class_bloom();
         let ancestors = ancestor_bloom(document, node);
         let active_flags = active_state_flags(state);
@@ -29886,7 +29797,317 @@ struct InheritedCustomCache {
     scratch: Vec<NodeId>,
 }
 
+// what an element's own map is, if it needs one, and the font size its lengths resolve
+// against. With no registered property declared the map follows from the inherited map, the
+// registrations and the declarations alone, so elements that agree on those share one
+fn registered_custom_map(
+    inherited: &BTreeMap<String, String>,
+    regs: &BTreeMap<&str, &PropertyRegistration>,
+    parent_font_size: f32,
+    is_top: bool,
+    font_size_raw: Option<&str>,
+    declared_custom: &[(&str, &str)],
+) -> (Option<BTreeMap<String, String>>, f32) {
+    let mut own: Option<BTreeMap<String, String>> = None;
+    // reset non-inherited registered properties to their initial value unless parent already matches
+    for (&name, &reg) in regs {
+        if reg.inherits {
+            continue;
+        }
+        let parent_val = inherited.get(name).map(String::as_str);
+        let init_val = reg.initial_value.as_deref();
+        if parent_val != init_val {
+            let properties = own.get_or_insert_with(|| inherited.clone());
+            match init_val {
+                Some(v) => {
+                    properties.insert(name.to_string(), v.to_string());
+                }
+                None => {
+                    properties.remove(name);
+                }
+            }
+        }
+    }
+    if is_top && !inherited.is_empty() && own.is_none() {
+        own = Some(inherited.clone());
+    }
+    let font_size = custom_font_size(
+        font_size_raw,
+        own.as_ref().unwrap_or(inherited),
+        parent_font_size,
+    );
+    if !declared_custom.is_empty() {
+        let properties = own.get_or_insert_with(|| inherited.clone());
+        let fallback_for = |prop: &str| -> Option<String> {
+            if let Some(&reg) = regs.get(prop) {
+                if reg.inherits {
+                    inherited
+                        .get(prop)
+                        .cloned()
+                        .or_else(|| reg.initial_value.clone())
+                } else {
+                    reg.initial_value.clone()
+                }
+            } else {
+                inherited.get(prop).cloned()
+            }
+        };
+        // stage raw declarations so sibling var(--other) references resolve on the same
+        // element; only a registered property reads them
+        let stages = declared_custom
+            .iter()
+            .any(|&(prop, _)| regs.contains_key(prop));
+        let mut staged = if stages {
+            properties.clone()
+        } else {
+            BTreeMap::new()
+        };
+        for &(prop, raw) in declared_custom.iter().filter(|_| stages) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "initial" => {
+                    if let Some(init) = regs.get(prop).and_then(|r| r.initial_value.as_ref()) {
+                        staged.insert(prop.to_string(), init.clone());
+                    } else {
+                        staged.remove(prop);
+                    }
+                }
+                "inherit" => {
+                    if let Some(v) = inherited.get(prop) {
+                        staged.insert(prop.to_string(), v.clone());
+                    } else {
+                        staged.remove(prop);
+                    }
+                }
+                "unset" => match fallback_for(prop) {
+                    Some(v) => {
+                        staged.insert(prop.to_string(), v);
+                    }
+                    None => {
+                        staged.remove(prop);
+                    }
+                },
+                _ => {
+                    staged.insert(prop.to_string(), raw.to_string());
+                }
+            }
+        }
+        for &(prop, raw) in declared_custom {
+            let lower = raw.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "initial" => {
+                    if let Some(init) = regs.get(prop).and_then(|r| r.initial_value.as_ref()) {
+                        properties.insert(prop.to_string(), init.clone());
+                    } else {
+                        properties.remove(prop);
+                    }
+                }
+                "inherit" => {
+                    if let Some(v) = inherited.get(prop) {
+                        properties.insert(prop.to_string(), v.clone());
+                    } else {
+                        properties.remove(prop);
+                    }
+                }
+                "unset" => match fallback_for(prop) {
+                    Some(v) => {
+                        properties.insert(prop.to_string(), v);
+                    }
+                    None => {
+                        properties.remove(prop);
+                    }
+                },
+                _ => {
+                    if let Some(&reg) = regs.get(prop) {
+                        let substituted = resolve_custom_value(raw, &staged);
+                        let validated = substituted.as_deref().and_then(|sub| {
+                            validate_registered_value(&reg.syntax, sub, false, font_size)
+                        });
+                        match validated {
+                            Some(canon) => {
+                                properties.insert(prop.to_string(), canon);
+                            }
+                            None => match fallback_for(prop) {
+                                Some(v) => {
+                                    properties.insert(prop.to_string(), v);
+                                }
+                                None => {
+                                    properties.remove(prop);
+                                }
+                            },
+                        }
+                    } else {
+                        properties.insert(prop.to_string(), raw.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (own, font_size)
+}
+
+// the font size an element's registered lengths resolve against
+fn custom_font_size(
+    raw: Option<&str>,
+    properties: &BTreeMap<String, String>,
+    parent_font_size: f32,
+) -> f32 {
+    raw.and_then(|raw| resolve_custom_value(raw, properties))
+        .and_then(|resolved| parse_length(&resolved))
+        .and_then(|length| length.resolve(parent_font_size, parent_font_size))
+        .filter(|&px| px > 0.0)
+        .unwrap_or(parent_font_size)
+}
+
+// an element's own map where no property is registered
+fn custom_map(
+    inherited: &BTreeMap<String, String>,
+    declared_custom: &[(&str, &str)],
+) -> Option<BTreeMap<String, String>> {
+    // most elements declare none and pass on the map they inherited as it is
+    if declared_custom.is_empty() {
+        return None;
+    }
+    let mut properties = inherited.clone();
+    for &(property, value) in declared_custom {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "initial" => {
+                properties.remove(property);
+            }
+            "inherit" | "unset" => {}
+            _ => {
+                properties.insert(property.to_string(), value.to_string());
+            }
+        }
+    }
+    Some(properties)
+}
+
+// the custom properties an element's cascade declares, in an order that does not depend on
+// how the cascade happens to hold them
+fn declared_custom_properties(cascaded: Option<&Cascade>) -> Vec<(&str, &str)> {
+    let mut declared: Vec<(&str, &str)> = cascaded
+        .into_iter()
+        .flat_map(Cascade::iter)
+        .filter(|(property, _)| property.starts_with("--"))
+        .map(|(property, (_, _, value))| (property.as_str(), value.as_str()))
+        .collect();
+    declared.sort_unstable();
+    declared
+}
+
+pub(crate) type CustomMap = Rc<BTreeMap<String, String>>;
+
+// one map the last pass made, and what it was made from
+struct MadeCustomMap {
+    pass: u64,
+    inherited: CustomMap,
+    declared: Box<[(Box<str>, Box<str>)]>,
+    is_top: bool,
+    own: Option<CustomMap>,
+}
+
+// the maps of the last pass over a sheet and document. A page declares a few properties on
+// many elements under a root that declares thousands, and a pass that copied the inherited
+// map for each of them spent most of a layout doing so, so the next pass takes the same map
+// wherever what it is made from has not changed
+#[derive(Default)]
+struct KeptCustomMaps {
+    // the sheet, the document and how many properties the document has registered
+    under: (u64, u64, usize),
+    pass: u64,
+    initial: Option<CustomMap>,
+    made: HashMap<u64, Vec<MadeCustomMap>>,
+}
+
 thread_local! {
+    static KEPT_CUSTOM_MAPS: RefCell<KeptCustomMaps> = RefCell::default();
+}
+
+// starts a pass and gives the map its top elements inherit, the last pass's if it is equal
+fn begin_custom_maps(under: (u64, u64, usize), initial: BTreeMap<String, String>) -> CustomMap {
+    KEPT_CUSTOM_MAPS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.under != under {
+            *kept = KeptCustomMaps {
+                under,
+                ..KeptCustomMaps::default()
+            };
+        }
+        kept.pass += 1;
+        match &kept.initial {
+            Some(last) if **last == initial => last.clone(),
+            _ => kept.initial.insert(Rc::new(initial)).clone(),
+        }
+    })
+}
+
+// drops the maps the pass that just ended did not ask for
+fn end_custom_maps() {
+    KEPT_CUSTOM_MAPS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let pass = kept.pass;
+        kept.made.retain(|_, made| {
+            made.retain(|made| made.pass == pass);
+            !made.is_empty()
+        });
+    });
+}
+
+fn kept_custom_map(
+    inherited: &CustomMap,
+    declared: &[(&str, &str)],
+    is_top: bool,
+    make: impl FnOnce() -> Option<BTreeMap<String, String>>,
+) -> Option<CustomMap> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = crate::hashing::Fast::default();
+    Rc::as_ptr(inherited).hash(&mut hasher);
+    declared.hash(&mut hasher);
+    is_top.hash(&mut hasher);
+    let hash = hasher.finish();
+    let kept = KEPT_CUSTOM_MAPS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let pass = kept.pass;
+        let made = kept.made.get_mut(&hash)?.iter_mut().find(|made| {
+            Rc::ptr_eq(&made.inherited, inherited)
+                && made.is_top == is_top
+                && made.declared.len() == declared.len()
+                && made
+                    .declared
+                    .iter()
+                    .zip(declared)
+                    .all(|((property, value), declared)| (&**property, &**value) == *declared)
+        })?;
+        made.pass = pass;
+        Some(made.own.clone())
+    });
+    if let Some(kept) = kept {
+        return kept;
+    }
+    crate::profile::count("style: custom property map made");
+    let own = make().map(Rc::new);
+    KEPT_CUSTOM_MAPS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let pass = kept.pass;
+        kept.made.entry(hash).or_default().push(MadeCustomMap {
+            pass,
+            inherited: inherited.clone(),
+            declared: declared
+                .iter()
+                .map(|&(property, value)| (property.into(), value.into()))
+                .collect(),
+            is_top,
+            own: own.clone(),
+        });
+    });
+    own
+}
+
+// whether each element may animate, under the style pass, sheet and state asked in
+type MotionChecks = ((u64, u64, usize), HashMap<NodeId, bool>);
+
+thread_local! {
+    static MOTION_CHECKS: RefCell<MotionChecks> = RefCell::default();
     static INHERITED_CUSTOM_CACHE: RefCell<InheritedCustomCache> = const {
         RefCell::new(InheritedCustomCache {
             props_id: 0,
@@ -29912,7 +30133,7 @@ pub(crate) fn inherited_custom_properties<'a>(
         let mut current = Some(node);
         while let Some(candidate) = current {
             if let Some(map) = state.custom_properties.get(&candidate) {
-                return Some(map);
+                return Some(&**map);
             }
             current = document.composed_parent(candidate);
         }
@@ -30046,7 +30267,7 @@ pub(crate) fn inherited_custom_properties<'a>(
         resolved
     });
     let owner = owner?;
-    state.custom_properties.get(&owner)
+    state.custom_properties.get(&owner).map(|map| &**map)
 }
 
 fn resolve_custom_value<'a>(

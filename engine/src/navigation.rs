@@ -1202,7 +1202,7 @@ pub struct Browser {
     // each motion candidate's kept cascade at the last scan and the transitions it declared,
     // with the custom properties that scan read, so an element neither changed is not read again
     motion_nodes: HashMap<NodeId, MotionNode>,
-    motion_custom: Shared<HashMap<NodeId, BTreeMap<String, String>>>,
+    motion_custom: Shared<HashMap<NodeId, crate::css::CustomMap>>,
     host_runtime_info: Option<HostRuntimeInfo>,
     host_bridge: Option<crate::script::HostBridge>,
     waker: Option<crate::bridge::Waker>,
@@ -13505,6 +13505,116 @@ A</div>
         crate::profile::enable(false);
         assert!(taken, "the frame takes the layout the timer's read made");
         assert_eq!(layout.body().children[0].children[0].rect.width, 60.0);
+    }
+
+    #[test]
+    fn a_pass_over_custom_properties_copies_no_map_it_made_before() {
+        let items = r#"<p class="item">a</p>"#.repeat(200);
+        let mut browser = Browser::new(bundle(&format!(
+            r#"<style>
+            @property --angle {{ syntax: "<angle>"; inherits: false; initial-value: 0deg; }}
+            :root {{ --tone: rgb(255, 0, 0); --a: 1; --b: 2; --c: 3; }}
+            .item {{ --own: 1; color: var(--tone); }}
+            </style><div id="list">{items}</div><p id="note">n</p>"#
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        let tone = |browser: &Browser| {
+            let layout = browser.layout(viewport).expect("layout should build");
+            layout.body().children[0].children[0].text[0].color
+        };
+        assert_eq!(tone(&browser), Color::opaque(255, 0, 0));
+        let made = || {
+            crate::profile::phases()
+                .iter()
+                .find(|(name, ..)| *name == "style: custom property map made")
+                .map_or(0, |phase| phase.3)
+        };
+        crate::profile::enable(true);
+        // a write that declares nothing still sends the pass over every element again
+        browser
+            .evaluate_script(r#"document.getElementById("note").textContent = "m""#)
+            .expect("the write should run");
+        assert_eq!(tone(&browser), Color::opaque(255, 0, 0));
+        assert_eq!(made(), 0, "every element takes the map the last pass made");
+        browser
+            .evaluate_script(
+                r#"document.documentElement.style.setProperty("--tone", "rgb(0, 0, 255)")"#,
+            )
+            .expect("the write should run");
+        assert_eq!(tone(&browser), Color::opaque(0, 0, 255));
+        // the root's map, and one for the items under it, which all declare alike
+        assert!(made() <= 3, "made {} maps for 201 elements", made());
+        crate::profile::enable(false);
+    }
+
+    #[test]
+    fn a_registered_length_follows_a_font_size_that_reads_the_map() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            @property --wide { syntax: "<length>"; inherits: true; initial-value: 0px; }
+            body { margin: 0; --scale: 2; }
+            #text { font-size: calc(var(--scale) * 10px); --wide: 2em; width: var(--wide); height: 10px; }
+            </style><div id="text"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let width = |browser: &Browser| {
+            let layout = browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 400.0,
+                })
+                .expect("layout should build");
+            layout.body().children[0].rect.width
+        };
+        assert_eq!(width(&browser), 40.0);
+        browser
+            .evaluate_script(r#"document.body.style.setProperty("--scale", "3")"#)
+            .expect("the write should run");
+        assert_eq!(width(&browser), 60.0);
+    }
+
+    #[test]
+    fn an_element_asks_each_ancestor_about_motion_once_a_layout() {
+        let depth = 24;
+        let mut browser = Browser::new(bundle(&format!(
+            r#"<style>
+            @property --turn {{ syntax: "<number>"; inherits: true; initial-value: 0; }}
+            @keyframes turn {{ from {{ --turn: 0; }} to {{ --turn: 1; }} }}
+            div {{ animation-name: none; }}
+            #spinner {{ animation: turn 1s infinite; }}
+            </style><p id="spinner">s</p>{}leaf{}"#,
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        crate::profile::enable(true);
+        browser
+            .layout(Size {
+                width: 600.0,
+                height: 400.0,
+            })
+            .expect("layout should build");
+        let matched = crate::profile::phases()
+            .iter()
+            .find(|(name, ..)| *name == "style: motion rules matched against an element")
+            .map_or(0, |phase| phase.3);
+        crate::profile::enable(false);
+        assert!(matched > 0, "the page has rules that declare motion");
+        // without the kept answers this is the square of the depth
+        assert!(
+            matched <= 4 * depth as u64,
+            "matched motion rules {matched} times for {depth} nested elements"
+        );
     }
 
     #[test]
