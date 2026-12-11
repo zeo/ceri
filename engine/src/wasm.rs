@@ -340,6 +340,7 @@ impl Memory {
         Ok(())
     }
 
+    #[inline]
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
         let end = addr.saturating_add(out.len() as u64);
         if end <= self.data.len() as u64 {
@@ -357,6 +358,7 @@ impl Memory {
         }
     }
 
+    #[inline]
     fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String> {
         let end = addr.saturating_add(bytes.len() as u64);
         if end <= self.data.len() as u64 {
@@ -659,19 +661,6 @@ struct MemArg {
 
 #[derive(Clone, Debug)]
 enum Instr {
-    AtomicNotify(MemArg),
-    AtomicWait {
-        arg: MemArg,
-        wide: bool,
-    },
-    AtomicFence,
-    // a load, store or read-modify-write of width bytes, carried as an i64 when wide
-    Atomic {
-        op: AtomicOp,
-        arg: MemArg,
-        wide: bool,
-        width: u8,
-    },
     Unreachable,
     Nop,
     Block {
@@ -915,6 +904,19 @@ enum Instr {
         lane: u8,
     },
     V128Op(u8),
+    AtomicNotify(MemArg),
+    AtomicWait {
+        arg: MemArg,
+        wide: bool,
+    },
+    AtomicFence,
+    // a load, store or read-modify-write of width bytes, carried as an i64 when wide
+    Atomic {
+        op: AtomicOp,
+        arg: MemArg,
+        wide: bool,
+        width: u8,
+    },
 }
 
 enum ImportDesc {
