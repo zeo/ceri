@@ -17022,6 +17022,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "storage path is invalid"))?;
+    // pages of one origin share the file and its temporary names, each on a thread of its own
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let suffix = format!("{}-{}", std::process::id(), STORAGE_FORMAT_VERSION);
     let temporary = parent.join(format!(".{file_name}.{suffix}.tmp"));
     let backup = parent.join(format!(".{file_name}.{suffix}.bak"));
@@ -20409,6 +20414,37 @@ fn parse_dynamic_import_type(
 mod tests {
     use super::*;
     use crate::navigation::NavigationError;
+
+    #[test]
+    fn pages_saving_one_storage_file_at_once_all_succeed() {
+        let directory =
+            std::env::temp_dir().join(format!("ceri-storage-writers-{}", std::process::id()));
+        let path = directory.join("storage");
+        let writers: Vec<_> = (0..8u8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    (0..40).try_for_each(|_| atomic_write(&path, &[writer; 4096]))
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers
+            .into_iter()
+            .map(|writer| writer.join().expect("a writer should not panic"))
+            .collect();
+        let saved = fs::read(&path).expect("the file should be there");
+        let left: Vec<_> = fs::read_dir(&directory)
+            .expect("the directory should list")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        fs::remove_dir_all(&directory).expect("the directory should go");
+        for result in results {
+            result.expect("every save should succeed");
+        }
+        assert_eq!(saved.len(), 4096);
+        assert!(saved.iter().all(|&byte| byte == saved[0]), "one whole save");
+        assert_eq!(left.len(), 1, "no temporary file is left: {left:?}");
+    }
 
     fn document(source: &str) -> Rc<RefCell<Document>> {
         Rc::new(RefCell::new(
