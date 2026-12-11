@@ -974,6 +974,31 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "HTMLPreElement",
+        parent: "HTMLElement",
+        members: &[],
+    },
+    Interface {
+        name: "HTMLTableRowElement",
+        parent: "HTMLElement",
+        members: &[],
+    },
+    Interface {
+        name: "HTMLTableCellElement",
+        parent: "HTMLElement",
+        members: &[],
+    },
+    Interface {
+        name: "HTMLPictureElement",
+        parent: "HTMLElement",
+        members: &[],
+    },
+    Interface {
+        name: "HTMLSourceElement",
+        parent: "HTMLElement",
+        members: &[],
+    },
+    Interface {
         name: "HTMLUnknownElement",
         parent: "HTMLElement",
         members: &[],
@@ -1210,6 +1235,11 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "head" => "HTMLHeadElement",
                 "html" => "HTMLHtmlElement",
                 "table" => "HTMLTableElement",
+                "tr" => "HTMLTableRowElement",
+                "td" | "th" => "HTMLTableCellElement",
+                "pre" | "listing" | "xmp" => "HTMLPreElement",
+                "picture" => "HTMLPictureElement",
+                "source" => "HTMLSourceElement",
                 "fieldset" => "HTMLFieldSetElement",
                 "optgroup" => "HTMLOptGroupElement",
                 "slot" => "HTMLSlotElement",

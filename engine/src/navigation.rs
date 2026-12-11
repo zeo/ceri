@@ -12326,6 +12326,47 @@ A</div>
     }
 
     #[test]
+    fn interfaces_pages_test_for_are_globals_their_objects_are_instances_of() {
+        let mut browser = Browser::new(bundle(
+            r##"<pre id="pre" data-a="1"></pre><table><tr id="tr"><td id="td"></td><th id="th"></th></tr></table>
+            <picture id="picture"><source id="source"></picture>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let missing = browser
+            .evaluate_script(
+                r#"["NodeList", "HTMLCollection", "HTMLPreElement", "HTMLTableRowElement",
+                "HTMLTableCellElement", "HTMLPictureElement", "HTMLSourceElement", "DOMRectList",
+                "DOMStringMap", "CSSStyleDeclaration", "StyleSheetList"]
+                    .filter((name) => typeof globalThis[name] !== "function").join()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(missing, "");
+        let wrong = browser
+            .evaluate_script(
+                r#"const pre = document.getElementById("pre");
+                Object.entries({
+                    pre: pre instanceof HTMLPreElement,
+                    tr: document.getElementById("tr") instanceof HTMLTableRowElement,
+                    td: document.getElementById("td") instanceof HTMLTableCellElement,
+                    th: document.getElementById("th") instanceof HTMLTableCellElement,
+                    picture: document.getElementById("picture") instanceof HTMLPictureElement,
+                    source: document.getElementById("source") instanceof HTMLSourceElement,
+                    element: pre instanceof HTMLElement && !(pre instanceof HTMLTableRowElement),
+                    list: document.querySelectorAll("td") instanceof NodeList,
+                    each: (() => { let seen = 0; document.querySelectorAll("td, th").forEach(() => seen++); return seen === 2; })(),
+                    dataset: pre.dataset instanceof DOMStringMap && pre.dataset.a === "1",
+                    style: pre.style instanceof CSSStyleDeclaration,
+                    tag: Object.prototype.toString.call(document.querySelectorAll("td")) === "[object NodeList]",
+                    illegal: (() => { try { new NodeList(); return false; } catch (error) { return error instanceof TypeError; } })(),
+                }).filter(([, ok]) => !ok).map(([name]) => name).join()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(wrong, "");
+    }
+
+    #[test]
     fn a_stylesheet_that_leaves_something_open_ends_with_itself() {
         let mut resources = bundle(
             r##"<style>:root { --unclosed: 1px; </style>
