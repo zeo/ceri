@@ -54,14 +54,3 @@ li {
 li span {
   color: #6b7785;
 }
-
-#marker {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  z-index: 1;
-  width: 64px;
-  height: 64px;
-  margin: -32px 0 0 -32px;
-  background: rgb(18, 200, 90);
-}

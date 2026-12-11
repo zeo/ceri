@@ -1,8 +1,8 @@
-const greet = window.__TAURI__
-  ? (name) => window.__TAURI__.core.invoke("greet", { name })
-  : window.bench
-    ? window.bench.greet
-    : (name) => window.ceri.invoke("greet", { name });
+const call = (command, payload) =>
+  window.__TAURI__
+    ? window.__TAURI__.core.invoke(command, payload)
+    : (window.bench ?? window.ceri).invoke(command, payload);
+const greet = (name) => call("greet", { name });
 
 document.getElementById("greet").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -16,7 +16,7 @@ for (let i = 1; i <= 200; i++) {
   rows.append(row);
 }
 
-// the first-paint probe looks for this block, so it goes in after the rows it should be drawn with
-const marker = document.createElement("div");
-marker.id = "marker";
-document.body.append(marker);
+// the frame after this one can only start once the rows are drawn, and that is when the app says it painted
+requestAnimationFrame(() =>
+  requestAnimationFrame(() => call("painted", { visibility: document.visibilityState })),
+);

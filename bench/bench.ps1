@@ -3,11 +3,15 @@ param(
     [switch]$SkipBuild,
     [int]$Runs = 10,
     [int]$IdleSeconds = 20,
-    [int]$IdleWindows = 3
+    [int]$IdleWindows = 3,
+    [int]$ColdRuns = 0
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+
+$elevated = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+if ($ColdRuns -gt 0 -and -not $elevated) { throw '-ColdRuns empties the file cache of the whole machine, which needs an elevated PowerShell' }
 
 $repo = Split-Path $PSScriptRoot
 $out = Join-Path $PSScriptRoot 'out'
@@ -59,16 +63,16 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 public static class Probe
 {
     [StructLayout(LayoutKind.Sequential)]
     struct Rect { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct Point { public int X, Y; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct ProcessEntry
@@ -87,6 +91,7 @@ public static class Probe
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetCompressedFileSizeW(string path, out uint high);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
@@ -95,18 +100,47 @@ public static class Probe
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint relation);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
-    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
     [DllImport("user32.dll")] static extern IntPtr GetWindowLongPtrW(IntPtr window, int index);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wide, IntPtr low);
-    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
-    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
-    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct Privilege { public uint Count; public long Luid; public uint Attributes; }
+
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValueW(string system, string name, out long luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref Privilege state, uint length, IntPtr previous, IntPtr returned);
+    [DllImport("ntdll.dll")] static extern int NtSetSystemInformation(int kind, ref int value, int length);
+
+    // drops every file page no process has mapped, as a reboot would, so the next launch reads from disk
+    public static void EmptyFileCache()
+    {
+        IntPtr token;
+        var privilege = new Privilege { Count = 1, Attributes = 2 };
+        if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x28, out token)
+            || !LookupPrivilegeValueW(null, "SeProfileSingleProcessPrivilege", out privilege.Luid)
+            || !AdjustTokenPrivileges(token, false, ref privilege, 0, IntPtr.Zero, IntPtr.Zero)
+            || Marshal.GetLastWin32Error() != 0)
+            throw new InvalidOperationException("this process may not empty the file cache");
+        CloseHandle(token);
+        // memory list information, first the modified pages onto standby and then standby itself
+        foreach (int command in new[] { 3, 4 })
+        {
+            int value = command, status = NtSetSystemInformation(80, ref value, 4);
+            if (status != 0) throw new InvalidOperationException(string.Format("emptying the file cache failed with 0x{0:X8}", status));
+        }
+    }
 
     static readonly IntPtr PerMonitorV2 = new IntPtr(-4);
 
     public static double Scale;
     static IntPtr shown;
+
+    public static long OnDisk(string path)
+    {
+        uint high, low = GetCompressedFileSizeW(path, out high);
+        return ((long)high << 32) | low;
+    }
 
     public static void Close()
     {
@@ -157,44 +191,32 @@ public static class Probe
         return found;
     }
 
-    // milliseconds on the clock when the centre of the app's window first shows the page's marker
-    public static double WaitForPaint(Process root, Stopwatch clock, int timeoutMs)
+    // milliseconds on the clock when the app wrote to the pipe, and what it wrote: the page's visibility
+    public static KeyValuePair<double, string> WaitForPaint(Process root, Stopwatch clock, int timeoutMs, NamedPipeServerStream pipe)
     {
         if (!SetProcessDpiAwarenessContext(PerMonitorV2)) SetThreadDpiAwarenessContext(PerMonitorV2);
-        IntPtr screen = GetDC(IntPtr.Zero), window = IntPtr.Zero;
-        var centre = new Point();
-        uint colour = 0;
-        try
+        var painted = pipe.WaitForConnectionAsync().ContinueWith(
+            done => clock.Elapsed.TotalMilliseconds, TaskContinuationOptions.ExecuteSynchronously);
+        IntPtr window = IntPtr.Zero;
+        while (!painted.IsCompleted || window == IntPtr.Zero)
         {
-            while (clock.ElapsedMilliseconds < timeoutMs)
+            if (clock.ElapsedMilliseconds > timeoutMs)
+                throw new TimeoutException(string.Format(
+                    "{0} after {1} ms", painted.IsCompleted ? "no window" : "the page did not say it painted", timeoutMs));
+            if (window == IntPtr.Zero)
             {
-                if (window == IntPtr.Zero)
-                {
-                    window = MainWindow(Tree(root));
-                    if (window == IntPtr.Zero) { Thread.Sleep(1); continue; }
-                    Scale = GetDpiForWindow(window) / 96.0;
-                    shown = window;
-                }
-                // a window opened from a background script can land behind others, where the screen shows
-                // something else; one call is not enough, since the bit was seen missing after a call that succeeded
-                if ((GetWindowLongPtrW(window, -20).ToInt64() & 8) == 0) SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x13);
-                Rect client;
-                GetClientRect(window, out client);
-                centre = new Point { X = client.Right / 2, Y = client.Bottom / 2 };
-                ClientToScreen(window, ref centre);
-                colour = GetPixel(screen, centre.X, centre.Y);
-                if (Near(colour, 18) && Near(colour >> 8, 200) && Near(colour >> 16, 90)) return clock.Elapsed.TotalMilliseconds;
+                window = MainWindow(Tree(root));
+                if (window == IntPtr.Zero) { Thread.Sleep(1); continue; }
+                Scale = GetDpiForWindow(window) / 96.0;
+                shown = window;
             }
+            // a window opened from a background script can land behind others, where some engines stop drawing;
+            // one call is not enough, since the bit was seen missing after a call that succeeded
+            if ((GetWindowLongPtrW(window, -20).ToInt64() & 8) == 0) SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+            painted.Wait(50);
         }
-        finally { ReleaseDC(IntPtr.Zero, screen); }
-        throw new TimeoutException(string.Format(
-            "no marker after {0} ms: window 0x{1:X}, probed screen pixel {2},{3}, last colour rgb({4},{5},{6})",
-            timeoutMs, window.ToInt64(), centre.X, centre.Y, colour & 255, (colour >> 8) & 255, (colour >> 16) & 255));
-    }
-
-    static bool Near(uint channel, int wanted)
-    {
-        return Math.Abs((int)(channel & 255) - wanted) <= 3;
+        using (var reader = new StreamReader(pipe))
+            return new KeyValuePair<double, string>(painted.Result, reader.ReadToEnd());
     }
 }
 '@
@@ -218,10 +240,20 @@ function Stop-App($App) {
 
 function Start-App($App) {
     Stop-App $App
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $process = [Diagnostics.Process]::Start($App.exe, $App.arguments)
-    try { @{ id = $process.Id; ms = [Probe]::WaitForPaint($process, $clock, 30000) } }
+    $script:launch++
+    $name = "ceri-bench-$PID-$script:launch"
+    $env:BENCH_PAINTED = "\\.\pipe\$name"
+    $pipe = [IO.Pipes.NamedPipeServerStream]::new($name, 'In', 1, 'Byte', 'Asynchronous', 64, 64)
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $process = [Diagnostics.Process]::Start($App.exe, $App.arguments)
+        $painted = [Probe]::WaitForPaint($process, $clock, 30000, $pipe)
+    }
     catch { throw "$($App.exe): $($_.Exception.InnerException.Message)" }
+    finally { $pipe.Dispose() }
+    # a hidden page gets no frames, and its launch time and idle cpu would say nothing about the app
+    if ($painted.Value -ne 'visible') { throw "$($App.exe): the page is $($painted.Value), so its window is not being drawn" }
+    @{ id = $process.Id; ms = $painted.Key }
 }
 
 function Tree($Id) {
@@ -240,14 +272,29 @@ function Size($Path) {
     (Get-ChildItem $Path -Recurse -File | Measure-Object Length -Sum).Sum
 }
 
+function Median($Sorted) {
+    [Math]::Round(($Sorted[[Math]::Floor(($Sorted.Count - 1) / 2)] + $Sorted[[Math]::Ceiling(($Sorted.Count - 1) / 2)]) / 2, 1)
+}
+
 function Measure-App($App) {
     Start-App $App | Out-Null
     $paint = @(1..$Runs | ForEach-Object { (Start-App $App).ms } | Sort-Object)
+
+    $cold = @(1..$ColdRuns | Where-Object { $ColdRuns } | ForEach-Object {
+            Stop-App $App
+            [Probe]::EmptyFileCache()
+            (Start-App $App).ms
+        } | Sort-Object)
 
     $id = (Start-App $App).id
     Start-Sleep 5
     $settled = Tree $id
     $webview = $settled | Where-Object Name -eq 'msedgewebview2.exe' | Select-Object -First 1
+    # the runtime keeps a second name for most of its files under ResiliencyLinks, and one file is counted once;
+    # windows stores it compressed, so what it takes on disk is well under the length of its files
+    $runtime = $webview ? (Get-ChildItem (Split-Path $webview.ExecutablePath) -Recurse -File |
+            Where-Object { $_.LinkType -ne 'HardLink' -or $_.FullName -notmatch '\\ResiliencyLinks\\' } |
+            ForEach-Object { [Probe]::OnDisk($_.FullName) } | Measure-Object -Sum).Sum : 0
 
     $idle = @(1..$IdleWindows | ForEach-Object {
             $first = @{}
@@ -271,12 +318,15 @@ function Measure-App($App) {
         installerBytes  = (Get-Item $App.installer).Length
         unpackedBytes   = [long](Size $App.unpacked)
         paintMs         = @($paint | ForEach-Object { [Math]::Round($_, 1) })
-        paintMedianMs   = [Math]::Round(($paint[[Math]::Floor(($Runs - 1) / 2)] + $paint[[Math]::Ceiling(($Runs - 1) / 2)]) / 2, 1)
+        paintMedianMs   = Median $paint
+        coldPaintMs     = @($cold | ForEach-Object { [Math]::Round($_, 1) })
+        coldMedianMs    = $cold ? (Median $cold) : $null
         workingSetBytes = [long]($settled | Measure-Object WorkingSetSize -Sum).Sum
         privateBytes    = [long]($settled | Measure-Object PrivatePageCount -Sum).Sum
         processes       = $settled.Count
         idleCpuMs       = $idle
-        idleCpuMedianMs = [long][Math]::Round(($idle[[Math]::Floor(($IdleWindows - 1) / 2)] + $idle[[Math]::Ceiling(($IdleWindows - 1) / 2)]) / 2)
+        idleCpuMedianMs = [long](Median $idle)
+        runtimeBytes    = [long]$runtime
         webview2        = $webview ? (Get-Item $webview.ExecutablePath).VersionInfo.ProductVersion : $null
     }
 }
@@ -288,7 +338,7 @@ try {
 finally {
     foreach ($app in $apps.Values) { Stop-App $app }
     Remove-Item (@($data) + $profiles) -Recurse -Force -ErrorAction Ignore
-    Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER
+    Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER, Env:BENCH_PAINTED
 }
 
 $os = Get-CimInstance Win32_OperatingSystem
@@ -309,6 +359,7 @@ $report = [ordered]@{
         ceri     = "$((Select-String '^version = "([^"]+)"' "$repo\Cargo.toml").Matches[0].Groups[1].Value) ($revision$dirty)"
     }
     runs        = $Runs
+    coldRuns    = $ColdRuns
     idleSeconds = $IdleSeconds
     idleWindows = $IdleWindows
     results     = $results
@@ -325,7 +376,9 @@ $megabytes = { param($bytes) '{0:N1} MB' -f ($bytes / 1MB) }
 "| --- | $(($results.Keys | ForEach-Object { '---:' }) -join ' | ') |"
 Row 'Installer' { & $megabytes $_.installerBytes }
 Row 'Unpacked app on disk' { & $megabytes $_.unpackedBytes }
-Row "Start to first paint, median of $Runs (min to max)" { '{0:N0} ms ({1:N0} to {2:N0})' -f $_.paintMedianMs, $_.paintMs[0], $_.paintMs[-1] }
+Row 'On disk with the engine it draws with' { & $megabytes ($_.unpackedBytes + $_.runtimeBytes) }
+Row "Start to first paint, warm, median of $Runs (min to max)" { '{0:N0} ms ({1:N0} to {2:N0})' -f $_.paintMedianMs, $_.paintMs[0], $_.paintMs[-1] }
+if ($ColdRuns) { Row "Start to first paint with the file cache emptied, median of $ColdRuns (min to max)" { '{0:N0} ms ({1:N0} to {2:N0})' -f $_.coldMedianMs, $_.coldPaintMs[0], $_.coldPaintMs[-1] } }
 Row 'Working set' { & $megabytes $_.workingSetBytes }
 Row 'Private bytes' { & $megabytes $_.privateBytes }
 Row 'Processes' { $_.processes }

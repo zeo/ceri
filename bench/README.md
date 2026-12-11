@@ -8,7 +8,7 @@ One small app built three ways (Electron, Tauri on WebView2, ceri) and a script 
 pwsh bench\bench.ps1
 ```
 
-It needs Node 22 with npm, Rust with the MSVC toolchain and PowerShell 7. The first build downloads Electron and NSIS. Each app opens its window a dozen times, above other windows, so leave the machine alone until the table prints: other work on it moves the launch times and the idle CPU. A full run with the defaults takes about five minutes after the builds.
+It needs Node 22 with npm, Rust with the MSVC toolchain and PowerShell 7. The first build downloads Electron and NSIS. Each app opens its window a dozen times, above other windows, and the script fails if a page says it is hidden, so run it on a desktop that is showing and leave the machine alone until the table prints: other work on it moves the launch times and the idle CPU. A full run with the defaults takes about five minutes after the builds.
 
 | Parameter | Default | |
 | --- | --- | --- |
@@ -16,6 +16,7 @@ It needs Node 22 with npm, Rust with the MSVC toolchain and PowerShell 7. The fi
 | `-Runs` | 10 | timed launches per app |
 | `-IdleSeconds` | 20 | length of the idle CPU window |
 | `-IdleWindows` | 3 | idle CPU windows measured back to back |
+| `-ColdRuns` | 0 | launches timed with the file cache emptied first; needs an elevated PowerShell |
 
 The table goes to stdout. `bench\results.json` holds the same numbers with every launch time, the machine (CPU, RAM, Windows build, display scale), the date and the versions of Electron, Tauri, the WebView2 runtime and ceri.
 
@@ -31,15 +32,19 @@ pwsh bench\bench.ps1 -SkipBuild
 
 `web/` is the whole UI and all three apps load the same files: a heading with a gradient, a text field and a button that call one native command, `greet(name)`, and 200 rows built in JavaScript and laid out in a grid. `main.js` picks the bridge it finds: `window.__TAURI__`, the `window.bench` that Electron's preload exposes, or `window.ceri`.
 
-After the rows are in, the script adds a 64 px block in the centre of the window, coloured `rgb(18, 200, 90)` by the stylesheet. That block is what the first paint measurement looks for, so it can only show up in a frame that also holds the rows.
+After the rows are in, the script asks for an animation frame, asks for another from inside it, and from that second one calls a second command, `painted`, with `document.visibilityState`. Each app's `painted` writes that word to the named pipe in `BENCH_PAINTED` and does nothing when the variable is unset. That write is the first paint measurement.
 
 ## What each number means
 
 **Installer** is the size of the setup executable each builder writes: NSIS for Electron and Tauri, the `ceri_bundle` setup for ceri. Tauri's installer does not carry WebView2. It expects the runtime Windows 11 ships with and downloads it where it is missing.
 
+**On disk with the engine it draws with** adds the WebView2 runtime to Tauri's folder: the version folder of the `msedgewebview2.exe` the app actually started, each file counted once and at the size it takes on disk (Windows stores the runtime compressed; its files are 958 MB long and took 535 MB here). Windows 11 ships that runtime and every WebView2 app shares it, so this is what the app needs present, and less than that is new on a machine that has it. Electron and ceri carry their engines, so their number does not change.
+
 **Unpacked app on disk** is the app folder each builder leaves before it is packed: `win-unpacked` for Electron, `app` for ceri and the single executable for Tauri, which has no other files. Nothing is installed, so the numbers leave out each uninstaller and the WebView2 runtime that Tauri borrows from the system (several hundred MB, shared with every other WebView2 app).
 
-**Start to first paint** runs from just before `Process.Start` to the moment the screen pixel at the centre of the window's client area reads the marker colour, within 3 per channel. The script finds the window by walking the process tree, keeps it above other windows without giving it focus, and polls that one pixel with `GetPixel`. One poll took about 8 ms on the machine this was written on, and that is the resolution of the number. Every launch is a fresh process with no other instance running. Between launches the window is closed the way its close button would close it, so no app starts by recovering from a kill. One launch per app is thrown away first, so all three are measured with their files already in the file cache: this is a warm start, and a start after a reboot will be slower for all of them. The table gives the median with the fastest and slowest launch.
+**Start to first paint** runs from just before `Process.Start` to the moment the app connects to the pipe. A second animation frame cannot start until the first has been drawn with the rows in it, so the call comes after the engine has produced that frame; it is the engine's word and comes before the pixels reach the glass. An earlier version of this script read the screen pixel instead, and its medians were later by about 30 ms for Electron, 50 ms for ceri and 240 ms for Tauri, so numbers from the two methods do not compare. In ceri the call arrived 7 to 8 ms after a present in three logged launches. The script still finds the window by walking the process tree and keeps it above other windows without giving it focus, because an engine may stop drawing a covered window. Every launch is a fresh process with no other instance running. Between launches the window is closed the way its close button would close it, so no app starts by recovering from a kill. One launch per app is thrown away first, so all three are measured with their files already in the file cache: this is a warm start. The table gives the median with the fastest and slowest launch.
+
+**Start to first paint with the file cache emptied** is the same measurement after the script has dropped every file page that no running process has mapped, which is what a reboot leaves. It needs an elevated PowerShell, because it empties the cache for the whole machine, and it prints only with `-ColdRuns`. Files another running program has mapped stay in memory, so close other WebView2 and Electron apps first or Tauri and Electron start warmer than they would after a reboot.
 
 **Working set** and **private bytes** are summed over the app's whole process tree five seconds after first paint, with the window left alone. For Tauri the tree includes the `msedgewebview2.exe` processes. Working set counts shared pages once per process, so it overstates the multi-process apps somewhat; private bytes does not have that problem. **Processes** is the size of that tree.
 

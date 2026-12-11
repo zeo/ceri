@@ -1,7 +1,11 @@
 const { app, BrowserWindow, ipcMain } = require("electron");
+const net = require("node:net");
 const path = require("node:path");
 
-ipcMain.handle("greet", (_event, name) => `hello ${name}`);
+ipcMain.handle("greet", (_event, { name }) => `hello ${name}`);
+ipcMain.handle("painted", (_event, { visibility }) => {
+  if (process.env.BENCH_PAINTED) net.connect(process.env.BENCH_PAINTED).end(visibility);
+});
 
 app.whenReady().then(() => {
   const window = new BrowserWindow({
