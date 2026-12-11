@@ -12897,6 +12897,10 @@ impl ScriptRuntime {
                 return self.rejected_promise(error.message);
             }
         }
+        // a page opened from disk loads the files it refers to and reads none of them
+        if url.is_local() && destination == Directive::Connect {
+            return self.rejected_promise("Failed to fetch");
+        }
         let request = match ResourceRequest::new(
             url.clone(),
             options.method,

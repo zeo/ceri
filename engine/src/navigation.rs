@@ -52,6 +52,8 @@ pub const APP_ORIGIN: &str = "https://app.ceri.invalid";
 
 // files the app grants pages, served as subresources only: no document ever loads from it
 pub const FILES_ORIGIN: &str = "https://files.ceri.invalid";
+// what a page opened from disk has for an origin
+const LOCAL_ORIGIN: &str = "file://";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppUrl {
@@ -140,6 +142,60 @@ impl AppUrl {
         })
     }
 
+    // a file on this machine, which only a browser that opens local files navigates to and
+    // only a page opened from one refers to: no http page can name one
+    fn parse_local(input: &str) -> Result<Self, NavigationError> {
+        let invalid = || NavigationError::InvalidUrl(input.to_string());
+        let parsed = crate::weburl::Url::parse(input.trim(), None).ok_or_else(invalid)?;
+        if parsed.scheme() != "file" {
+            return Err(NavigationError::InsecureScheme);
+        }
+        if !matches!(parsed.hostname(), "" | "localhost") {
+            return Err(NavigationError::WrongOrigin);
+        }
+        let path = String::from_utf8_lossy(&crate::weburl::percent_decode(&parsed.pathname()))
+            .into_owned();
+        // a path naming another machine would have this one sign in to it
+        if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '\0']) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            files: false,
+            custom_origin: Some(LOCAL_ORIGIN.to_string()),
+            path,
+            query: parsed.query().unwrap_or_default().to_string(),
+            fragment: parsed
+                .hash()
+                .strip_prefix('#')
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.custom_origin.as_deref() == Some(LOCAL_ORIGIN)
+    }
+
+    // where the file a local url names is on disk
+    fn local_path(&self) -> Option<PathBuf> {
+        if !self.is_local() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let bytes = self.path.as_bytes();
+            let drive = bytes.len() >= 4
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && bytes[3] == b'/';
+            drive.then(|| PathBuf::from(self.path[1..].replace('/', "\\")))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(PathBuf::from(&self.path))
+        }
+    }
+
     pub fn origin(&self) -> &str {
         match &self.custom_origin {
             Some(origin) => origin.as_str(),
@@ -199,7 +255,9 @@ impl AppUrl {
 
     pub fn with_path(&self, path: &str) -> Result<Self, NavigationError> {
         let path = if path.is_empty() { "/" } else { path };
-        if self.custom_origin.is_some() {
+        if self.is_local() {
+            Self::parse_local(&format!("{LOCAL_ORIGIN}{path}"))
+        } else if self.custom_origin.is_some() {
             Self::parse_web(&format!("{}{path}", self.origin()))
         } else {
             Self::parse(&format!("{}{path}", self.origin()))
@@ -209,7 +267,8 @@ impl AppUrl {
     pub fn resolve(&self, reference: &str) -> Result<Self, NavigationError> {
         if self.custom_origin.is_some() {
             let trimmed = reference.trim();
-            if trimmed.starts_with("//") {
+            let local = self.is_local();
+            if trimmed.starts_with("//") && !local {
                 let candidate = format!("{}:{trimmed}", self.scheme());
                 return Self::parse_web(&candidate);
             }
@@ -221,6 +280,9 @@ impl AppUrl {
                 .ok_or_else(|| NavigationError::InvalidUrl(base_str))?;
             let resolved = crate::weburl::Url::parse(trimmed, Some(&base_web))
                 .ok_or_else(|| NavigationError::InvalidUrl(reference.to_string()))?;
+            if local && resolved.scheme() == "file" {
+                return Self::parse_local(&resolved.to_string());
+            }
             return Self::parse_web(&resolved.to_string());
         }
         if reference.contains("://") {
@@ -636,6 +698,90 @@ pub trait ResourceProvider {
     // thread, and the default refuses, so a page has no sockets the embedder did not give it
     fn connect_socket(&self, _url: &str) -> Option<SocketConnector> {
         None
+    }
+}
+
+// answers file urls from disk and leaves every other request to the embedder's provider
+struct LocalFiles {
+    inner: Option<Rc<dyn ResourceProvider>>,
+}
+
+fn read_local(url: &AppUrl) -> Result<Resource, NavigationError> {
+    let missing = || NavigationError::ResourceNotFound(url.path().to_string());
+    let path = url.local_path().ok_or_else(missing)?;
+    if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(missing());
+    }
+    let body = fs::read(&path).map_err(|_| missing())?;
+    Ok(Resource::new(mime_type_for(&path), body))
+}
+
+impl ResourceProvider for LocalFiles {
+    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+        if url.is_local() {
+            return read_local(url).map(Some);
+        }
+        self.inner
+            .as_ref()
+            .map_or(Ok(None), |inner| inner.provide(url))
+    }
+
+    fn provide_external(
+        &self,
+        request: &ExternalRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner
+            .as_ref()
+            .map_or(Ok(None), |inner| inner.provide_external(request))
+    }
+
+    fn spawn_external(&self, request: &ExternalRequest, report: ExternalReport) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.spawn_external(request, report))
+    }
+
+    fn provide_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<Resource>, NavigationError> {
+        if request.url().is_local() {
+            return match request.method() {
+                "GET" => read_local(request.url()).map(Some),
+                _ => Ok(None),
+            };
+        }
+        self.inner
+            .as_ref()
+            .map_or(Ok(None), |inner| inner.provide_request(request))
+    }
+
+    fn provide_response(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        if request.url().is_local() {
+            return self
+                .provide_request(request)
+                .map(|resource| resource.map(ResourceResponse::from_resource));
+        }
+        self.inner
+            .as_ref()
+            .map_or(Ok(None), |inner| inner.provide_response(request))
+    }
+
+    fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
+        if url.is_local() {
+            return url
+                .local_path()
+                .filter(|path| path.is_file())
+                .map(crate::MediaSource::File);
+        }
+        self.inner.as_ref()?.media(url)
+    }
+
+    fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+        self.inner.as_ref()?.connect_socket(url)
     }
 }
 
@@ -1156,6 +1302,7 @@ pub struct Browser {
     // the window shows the desktop wherever the page paints nothing
     see_through: bool,
     web_mode: bool,
+    local_files: bool,
     zoom: f32,
     muted: bool,
     user_stylesheet: Option<String>,
@@ -1605,6 +1752,7 @@ impl Browser {
             display: None,
             see_through: false,
             web_mode: false,
+            local_files: false,
             zoom: 1.0,
             muted: false,
             user_stylesheet: None,
@@ -1680,6 +1828,19 @@ impl Browser {
 
     pub fn is_web_mode(&self) -> bool {
         self.web_mode
+    }
+
+    // lets a browser in web mode navigate to file urls, whose pages load the files they refer
+    // to from disk; call it after the resource provider is set. A page from the network still
+    // cannot name a file, and no script reads one with fetch
+    pub fn with_local_files(mut self, enabled: bool) -> Self {
+        if enabled && !self.local_files {
+            self.resource_provider = Some(Rc::new(LocalFiles {
+                inner: self.resource_provider.take(),
+            }));
+        }
+        self.local_files = enabled;
+        self
     }
 
     pub fn with_file_picker(mut self, file_picker: Rc<dyn FilePicker>) -> Self {
@@ -2188,7 +2349,12 @@ impl Browser {
 
     pub fn navigate(&mut self, input: &str) -> Result<NavigationStatus, NavigationError> {
         let url = if self.web_mode {
-            AppUrl::parse_web(input)?
+            match AppUrl::parse_web(input) {
+                Err(NavigationError::InsecureScheme) if self.local_files => {
+                    AppUrl::parse_local(input)?
+                }
+                parsed => parsed?,
+            }
         } else {
             AppUrl::parse(input)?
         };
@@ -12594,6 +12760,270 @@ A</div>
             .map(|child| child.rect.width)
             .collect();
         assert_eq!(widths, [50.0, 60.0, 70.0]);
+    }
+
+    // a provider that answers http pages and counts what it is asked
+    struct SiteProvider {
+        page: String,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl ResourceProvider for SiteProvider {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            self.asked.borrow_mut().push(url.to_string());
+            Ok(match url.path() {
+                "/" => Some(Resource::new("text/html", self.page.clone().into_bytes())),
+                "/site.css" => Some(Resource::new("text/css", b"#site { width: 30px }".to_vec())),
+                _ => None,
+            })
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            if request.url().path() == "/moved" {
+                self.asked.borrow_mut().push(request.url().to_string());
+                let location = BTreeMap::from([("location".to_string(), self.page.clone())]);
+                return ResourceResponse::new(302, "text/plain", location, Vec::new()).map(Some);
+            }
+            self.provide_request(request)
+                .map(|resource| resource.map(ResourceResponse::from_resource))
+        }
+
+        fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+            self.asked.borrow_mut().push(url.to_string());
+            None
+        }
+    }
+
+    fn file_url(path: &Path) -> String {
+        let path = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        match path.starts_with('/') {
+            true => format!("file://{path}"),
+            false => format!("file:///{path}"),
+        }
+    }
+
+    // a folder of pages with a space in its name, as a user's own folders have
+    fn local_site(name: &str) -> PathBuf {
+        let site = std::env::temp_dir().join(format!("ceri local {name} {}", std::process::id()));
+        let _ = fs::remove_dir_all(&site);
+        let write = |name: &str, body: &[u8]| {
+            let path = site.join(name);
+            fs::create_dir_all(path.parent().expect("file has a folder")).expect("folder");
+            fs::write(path, body).expect("file should be written");
+        };
+        write(
+            "index.html",
+            br##"<!doctype html><link rel="stylesheet" href="look/page.css">
+            <body style="margin: 0"><div id="box"></div><img id="pic" src="pic.png">
+            <a id="next" href="sub/second.html?x=1#top">next</a>
+            <script src="./js/app.js"></script>
+            <script>
+                window.read = "pending";
+                fetch("secret.txt").then((r) => r.text()).then((t) => read = t, () => read = "refused");
+                const request = new XMLHttpRequest();
+                window.xhr = "pending";
+                request.onload = () => xhr = request.status + ":" + request.responseText;
+                request.onerror = () => xhr = "refused";
+                try { request.open("GET", "secret.txt"); request.send(); } catch (error) { xhr = "refused"; }
+            </script>"##,
+        );
+        write(
+            "look/page.css",
+            b"@import url(more.css); #box { width: 70px; height: 5px }",
+        );
+        write(
+            "look/more.css",
+            b"#pic { width: 20px; height: 10px; display: block }",
+        );
+        write("js/app.js", b"window.ran = 'app';");
+        write("secret.txt", b"canary");
+        write("sub/second.html", b"<!doctype html><p id=second>second</p>");
+        write("pic.png", &crate::png_from_rgba(2, 1, &[255; 8]));
+        site
+    }
+
+    #[test]
+    fn a_browser_opens_local_files_only_when_its_embedder_says_so() {
+        let site = local_site("opens");
+        let index = file_url(&site.join("index.html"));
+        let mut locked = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(SiteProvider {
+                page: String::new(),
+                asked: RefCell::default(),
+            }),
+        )
+        .with_web_mode(true);
+        assert_eq!(
+            locked.navigate(&index),
+            Err(NavigationError::InsecureScheme)
+        );
+        // an app's own pages stay on the app origin whatever the switch says
+        let mut app = Browser::new(bundle("<p>app</p>")).with_local_files(true);
+        assert_eq!(app.navigate(&index), Err(NavigationError::InsecureScheme));
+
+        let storage = site.join("storage");
+        fs::create_dir_all(&storage).expect("storage folder");
+        let provider = Rc::new(SiteProvider {
+            page: String::new(),
+            asked: RefCell::default(),
+        });
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), provider.clone())
+                .with_web_mode(true)
+                .with_local_files(true)
+                .with_storage_directory(&storage)
+                .expect("storage should open");
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        assert_eq!(browser.navigate(&index), Ok(NavigationStatus::Loaded));
+        let _ = browser.advance_time(50);
+        let seen = |browser: &mut Browser| {
+            browser
+                .evaluate_script(
+                    r#"localStorage.setItem("k", "v");
+                    const box = document.getElementById("box"), pic = document.getElementById("pic");
+                    [location.href === document.URL && location.protocol, ran, read, xhr,
+                        box.offsetWidth, pic.offsetWidth, pic.naturalWidth,
+                        localStorage.getItem("k")].join()"#,
+                )
+                .expect("the script should run")
+        };
+        let expected = "file:,app,refused,refused,70,20,2,v";
+        assert_eq!(seen(&mut browser), expected);
+        // a url is kept decoded, so it prints the spaces it was given escaped
+        let shown = |url: String| url.replace("%20", " ");
+        assert_eq!(
+            browser.current_url().map(|url| url.to_string()),
+            Some(shown(index.clone()))
+        );
+
+        browser.reload().expect("reload should work");
+        let _ = browser.advance_time(50);
+        assert_eq!(seen(&mut browser), expected);
+        let _ = browser.layout(viewport).expect("layout should build");
+        browser
+            .evaluate_script(r#"document.getElementById("next").click()"#)
+            .expect("the click should run");
+        let _ = browser.advance_time(50);
+        assert_eq!(
+            browser.current_url().map(|url| url.to_string()),
+            Some(format!(
+                "{}?x=1#top",
+                shown(file_url(&site.join("sub").join("second.html")))
+            ))
+        );
+        browser.back().expect("back should work");
+        let _ = browser.advance_time(50);
+        assert_eq!(seen(&mut browser), expected);
+        // a folder, a missing file and another machine's share open nothing
+        for target in [
+            file_url(&site),
+            file_url(&site.join("missing.html")),
+            "file://server/share/page.html".to_string(),
+            "file:////server/share/page.html".to_string(),
+        ] {
+            assert!(
+                !matches!(browser.navigate(&target), Ok(NavigationStatus::Loaded)),
+                "{target} should not load"
+            );
+        }
+        assert_eq!(*provider.asked.borrow(), Vec::<String>::new());
+        drop(browser);
+        let _ = fs::remove_dir_all(&site);
+    }
+
+    #[test]
+    fn a_page_from_the_network_cannot_name_a_local_file() {
+        let site = local_site("network");
+        let secret = file_url(&site.join("secret.txt"));
+        let script = file_url(&site.join("js").join("app.js"));
+        let sheet = file_url(&site.join("look").join("page.css"));
+        let picture = file_url(&site.join("pic.png"));
+        let page = format!(
+            r##"<!doctype html><link rel="stylesheet" href="{sheet}"><link rel="stylesheet" href="/site.css">
+            <body style="margin: 0"><div id="box"></div><div id="site" style="height: 1px"></div>
+            <img id="pic" src="{picture}"><video src="{secret}"></video><iframe src="{secret}"></iframe>
+            <script src="{script}"></script>
+            <script>
+                window.read = "pending";
+                fetch("{secret}").then((r) => r.text()).then((t) => read = t, () => read = "refused");
+                window.moved = "pending";
+                fetch("/moved").then((r) => r.text()).then((t) => moved = t, () => moved = "refused");
+                const late = new Image();
+                late.src = "{picture}";
+                window.late = late;
+                try {{ new WebSocket("{secret}"); }} catch (error) {{}}
+            </script>"##
+        );
+        let provider = Rc::new(SiteProvider {
+            page: secret.clone(),
+            asked: RefCell::default(),
+        });
+        let served = Rc::new(SiteProvider {
+            page,
+            asked: RefCell::default(),
+        });
+        for redirecting in [false, true] {
+            let provider = if redirecting {
+                provider.clone()
+            } else {
+                served.clone()
+            };
+            let mut browser =
+                Browser::with_resource_provider(ResourceBundle::default(), provider.clone())
+                    .with_web_mode(true)
+                    .with_local_files(true);
+            if redirecting {
+                // a redirect to a file is no way in either
+                assert!(!matches!(
+                    browser.navigate("https://site.test/moved"),
+                    Ok(NavigationStatus::Loaded)
+                ));
+                continue;
+            }
+            assert_eq!(
+                browser.navigate("https://site.test/"),
+                Ok(NavigationStatus::Loaded)
+            );
+            let _ = browser.advance_time(50);
+            assert_eq!(
+                browser
+                    .evaluate_script(
+                        r#"[typeof ran, read, moved, document.getElementById("box").offsetWidth,
+                            document.getElementById("site").offsetWidth,
+                            document.getElementById("pic").naturalWidth, late.naturalWidth].join()"#
+                    )
+                    .as_deref(),
+                Ok("undefined,refused,refused,800,30,0,0")
+            );
+            browser
+                .evaluate_script(&format!(r#"location.href = "{secret}""#))
+                .ok();
+            let _ = browser.advance_time(50);
+            assert_eq!(
+                browser.current_url().map(|url| url.to_string()).as_deref(),
+                Some("https://site.test/")
+            );
+            assert!(
+                provider
+                    .asked
+                    .borrow()
+                    .iter()
+                    .all(|url| !url.contains("file:")),
+                "{:?}",
+                provider.asked.borrow()
+            );
+        }
+        let _ = fs::remove_dir_all(&site);
     }
 
     #[test]
