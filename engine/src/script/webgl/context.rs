@@ -3740,6 +3740,36 @@ mod tests {
     }
 
     #[test]
+    fn bands_and_scissored_clears_reach_every_sample() {
+        // large enough to be drawn in bands on several threads
+        let mut gl = Context::new(true, 256, 256, true, true, false, true, true, true);
+        program(
+            &mut gl,
+            PLAIN_VERTEX,
+            "precision mediump float; void main() { gl_FragColor = vec4(0.25); }",
+            &quad([-1.0, -1.0, 1.0, 1.0], [0.0; 2], 1.0),
+        );
+        gl.set_enabled(Capability::Blend, true);
+        gl.blend.destination = [ONE; 2];
+        gl.clear(COLOR_BUFFER_BIT);
+        gl.draw(TRIANGLES, 0, 6, None, 1);
+        let mut out = vec![0_u8; 256 * 256 * 4];
+        gl.read_pixels(0, 0, 256, 256, RGBA, UNSIGNED_BYTE, &mut out);
+        assert_eq!(gl.take_error(), NO_ERROR);
+        assert!(out.iter().all(|&byte| byte == 64));
+        gl.set_enabled(Capability::ScissorTest, true);
+        gl.scissor = [10, 20, 30, 40];
+        gl.clear_color = [1.0, 0.0, 0.0, 1.0];
+        gl.clear(COLOR_BUFFER_BIT);
+        for (x, y) in [(10, 20), (39, 59)] {
+            assert_eq!(pixel(&mut gl, x, y), [255, 0, 0, 255], "{x},{y}");
+        }
+        for (x, y) in [(9, 20), (10, 19), (40, 59), (39, 60)] {
+            assert_eq!(pixel(&mut gl, x, y), [64; 4], "{x},{y}");
+        }
+    }
+
+    #[test]
     fn depth_is_tested_for_each_sample() {
         // two sheets crossing on the vertical line through the middle of the pixels at x = 4
         let slant = |sign: f32, w: f32| {
