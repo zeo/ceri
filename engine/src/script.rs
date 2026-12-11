@@ -653,6 +653,12 @@ struct SharedView {
     fixed_len: Option<usize>,
 }
 
+impl PartialEq for SharedView {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store) && self.fixed_len == other.fixed_len
+    }
+}
+
 impl SharedView {
     fn len(&self) -> usize {
         self.fixed_len.unwrap_or_else(|| self.store.len())
@@ -887,6 +893,11 @@ enum CloneValue {
     Date(f64),
     Set(Vec<CloneValue>),
     Bytes(Vec<u8>),
+    // a SharedArrayBuffer is cloned by handing over its store, so both sides see one memory
+    SharedBytes {
+        view: SharedView,
+        max: Option<usize>,
+    },
     TypedArray(typed::ElementKind, Vec<u8>),
     TypedView {
         kind: typed::ElementKind,
@@ -14286,7 +14297,7 @@ impl ScriptRuntime {
     }
 
     fn indexed_db_clone_value(&mut self, value: &Value) -> Result<Value, ScriptError> {
-        clone_payload(value, MAX_IDB_VALUE_BYTES)?.into_value()
+        clone_for_storage(value)?.into_value()
     }
 
     fn indexed_db_create_index(
@@ -14838,6 +14849,8 @@ struct CloneContext {
     seen: HashMap<CloneKey, usize>,
     table: Vec<CloneValue>,
     has_shared_or_cycle: bool,
+    // a clone bound for storage outlives the memory a SharedArrayBuffer shares
+    for_storage: bool,
 }
 
 impl CloneContext {
@@ -14849,6 +14862,7 @@ impl CloneContext {
             seen: HashMap::default(),
             table: Vec::new(),
             has_shared_or_cycle: false,
+            for_storage: false,
         }
     }
 
@@ -15057,7 +15071,20 @@ impl ScriptRuntime {
 }
 
 fn clone_payload(value: &Value, max_bytes: usize) -> Result<CloneValue, ScriptError> {
-    let mut context = CloneContext::new(max_bytes);
+    clone_in(value, CloneContext::new(max_bytes))
+}
+
+fn clone_for_storage(value: &Value) -> Result<CloneValue, ScriptError> {
+    clone_in(
+        value,
+        CloneContext {
+            for_storage: true,
+            ..CloneContext::new(MAX_IDB_VALUE_BYTES)
+        },
+    )
+}
+
+fn clone_in(value: &Value, mut context: CloneContext) -> Result<CloneValue, ScriptError> {
     let root = clone_value(value, &mut context, 0)?;
     if context.has_shared_or_cycle {
         Ok(CloneValue::Graph {
@@ -15265,9 +15292,20 @@ fn clone_binary_or_error_value(
                 Ok(id) => id,
                 Err(existing) => return Ok(CloneValue::Ref(existing)),
             };
-            let bytes = bytes.borrow().to_vec();
-            context.account_bytes(bytes.len())?;
-            context.table[id] = CloneValue::Bytes(bytes);
+            let buffer = bytes.borrow();
+            context.table[id] = match &buffer.shared {
+                Some(_) if context.for_storage => {
+                    return Err(data_clone_error("A SharedArrayBuffer cannot be stored"));
+                }
+                Some(view) => CloneValue::SharedBytes {
+                    view: view.clone(),
+                    max: buffer.max,
+                },
+                None => {
+                    context.account_bytes(buffer.len())?;
+                    CloneValue::Bytes(buffer.to_vec())
+                }
+            };
             Ok(CloneValue::Ref(id))
         }
         Value::TypedArray(array) => {
@@ -15415,6 +15453,9 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
             Rc::new(RefCell::new(collections::Collection::new(false))),
         )))),
         CloneValue::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.clone().into()))),
+        CloneValue::SharedBytes { view, max } => Value::Bytes(Rc::new(RefCell::new(
+            ByteBuffer::shared(view.store.clone(), *max, view.fixed_len),
+        ))),
         CloneValue::Date(time) => {
             Value::Object(new_object(JsObject::with_class(ObjectClass::Date(*time))))
         }
@@ -15622,6 +15663,9 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
             ))))
         }
         CloneValue::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.into()))),
+        CloneValue::SharedBytes { view, max } => Value::Bytes(Rc::new(RefCell::new(
+            ByteBuffer::shared(view.store, max, view.fixed_len),
+        ))),
         CloneValue::BigInt(digits) => Value::BigInt(Rc::new(
             bigint::BigInt::parse(&digits)
                 .ok_or_else(|| data_clone_error("BigInt digits are invalid"))?,
@@ -16032,6 +16076,9 @@ fn write_clone_value(
         CloneValue::Bytes(bytes) => {
             writer.write_u8(10);
             writer.write_bytes(bytes, MAX_IDB_VALUE_BYTES, "structured clone bytes")?;
+        }
+        CloneValue::SharedBytes { .. } => {
+            return Err(storage_invalid("a SharedArrayBuffer cannot be stored"));
         }
         CloneValue::TypedArray(typed::ElementKind::Uint8, bytes) => {
             writer.write_u8(11);
@@ -28618,6 +28665,105 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("1|1|1|2|3|10|5|8|2|4:text/plain|report.txt|oops")
+        );
+    }
+
+    #[test]
+    fn structured_clone_shares_a_shared_array_buffer_and_never_transfers_or_stores_it() {
+        let document = document("<p id='status'>idle</p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                const sab = new SharedArrayBuffer(4, { maxByteLength: 8 });
+                const source = { sab, view: new Uint16Array(sab, 2, 1), data: new DataView(sab) };
+                const copy = structuredClone(source);
+                new Uint8Array(sab)[3] = 2;
+                copy.data.setUint8(0, 9);
+                seen.push(copy.sab !== sab, copy.sab instanceof SharedArrayBuffer, copy.view.buffer === copy.sab);
+                seen.push(copy.view[0], new Uint8Array(sab)[0], copy.sab.growable, copy.sab.maxByteLength);
+                copy.sab.grow(8);
+                seen.push(sab.byteLength);
+                const { port1, port2 } = new MessageChannel();
+                port2.onmessage = (event) => {
+                    new Uint8Array(event.data)[1] = 5;
+                    seen.push(new Uint8Array(sab)[1]);
+                    document.getElementById("status").textContent = seen.join("|");
+                };
+                port1.postMessage(sab);
+                try {
+                    structuredClone(sab, { transfer: [sab] });
+                } catch (error) {
+                    seen.push(error.message.includes("SharedArrayBuffer at index 0 cannot be transferred"));
+                }
+                "#,
+            )
+            .expect("script should run");
+        runtime
+            .advance_time(1)
+            .expect("the message task should run");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("true|true|true|512|9|true|8|8|true|5")
+        );
+        let store = SharedBytes::new(1, 1).expect("a small store allocates");
+        let shared = Value::Bytes(Rc::new(RefCell::new(ByteBuffer::shared(store, None, None))));
+        assert_eq!(
+            clone_for_storage(&shared)
+                .expect_err("a shared buffer is not stored")
+                .message,
+            "DataCloneError: A SharedArrayBuffer cannot be stored"
+        );
+    }
+
+    #[test]
+    fn worker_writes_into_a_posted_shared_array_buffer() {
+        let document = document("<p id='status'>idle</p>");
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/shared-worker.js",
+                "text/javascript",
+                br#"self.onmessage = (event) => {
+                    const bytes = new Uint8Array(event.data.sab);
+                    bytes[0] += 40;
+                    event.data.view[0] = 7;
+                    postMessage({ sab: event.data.sab, seen: bytes[0] });
+                };"#
+                .to_vec(),
+            )
+            .expect("worker resource should be accepted");
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base URL should parse");
+        let mut runtime = ScriptRuntime::with_resources(document.clone(), resources, base);
+        runtime
+            .execute(
+                r#"
+                const status = document.getElementById("status");
+                const sab = new SharedArrayBuffer(8);
+                const bytes = new Uint8Array(sab);
+                bytes[0] = 2;
+                const worker = new Worker("/shared-worker.js");
+                worker.onmessage = (event) => {
+                    new Uint8Array(event.data.sab)[2] = 3;
+                    status.textContent = [event.data.seen, bytes[0], bytes[4], bytes[2],
+                        event.data.sab !== sab, sab.byteLength].join("|");
+                };
+                worker.postMessage({ sab, view: new Uint32Array(sab, 4, 1) });
+                "#,
+            )
+            .expect("worker construction should execute");
+        for _ in 0..5000 {
+            if runtime.pump().expect("worker pump should execute") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("42|42|7|3|true|8")
         );
     }
 
