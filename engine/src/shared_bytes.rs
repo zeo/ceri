@@ -105,7 +105,7 @@ impl SharedBytes {
     // adds delta bytes and returns the length before, or None past the capacity
     pub(crate) fn grow_by(&self, delta: usize) -> Option<usize> {
         self.len
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |len| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |len| {
                 len.checked_add(delta).filter(|next| *next <= self.capacity)
             })
             .ok()
