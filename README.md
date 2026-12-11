@@ -11,18 +11,23 @@ It is meant to replace Tauri and Electron for apps that want one process, a smal
 
 ## Numbers
 
-Windows x64, clip (a game clip recorder) as its Tauri release against its ceri port, 2026-11-20, at 1.5x:
+The same small app built three ways, Windows 11 x64 on a Ryzen 7 7800X3D at 1.5x, 2026-12-11: Electron 45.7.0, Tauri 2.13.0 on WebView2 158 and ceri at `228fc8c`, each at its framework's defaults. [bench/](bench/README.md) holds the three apps and the script, and `pwsh bench\bench.ps1` reruns it.
 
-| | Tauri on WebView2 | ceri |
-| --- | --- | --- |
-| Processes | 7 | 1 |
-| Working set | 376 MB | 179 MB |
-| Private bytes | 296 MB | 216 MB |
-| Window asked for to a drawn shell | 787 ms | 565 ms |
-| CPU over 20 s idle | 16 ms | 0 ms |
-| CPU to play a 6 s clip | 4.69 s | 4.08 s |
+| | Electron | Tauri (WebView2) | ceri |
+| --- | ---: | ---: | ---: |
+| Installer | 115.7 MB | 1.4 MB | 12.4 MB |
+| Unpacked app on disk | 357.6 MB | 8.8 MB | 26.5 MB |
+| Start to first paint, median of 10 (min to max) | 577 ms (542 to 693) | 889 ms (841 to 1,123) | 172 ms (154 to 180) |
+| Working set | 297.1 MB | 344.5 MB | 50.2 MB |
+| Private bytes | 156.1 MB | 176.6 MB | 30.6 MB |
+| Processes | 4 | 7 | 1 |
+| CPU over 20 s idle, median of 3 runs (min to max) | 31 ms (16 to 62) | 31 ms (0 to 453) | 0 ms (0 to 828) |
 
-All eight of clip's screens match the WebView2 build at 1x, 1.5x and 2x: no more than 0.5% of pixels differ by a CIEDE2000 distance over 2.0. The release `ceri.exe`, engine included, is 17 MB and needs only the Visual C++ runtime.
+Tauri is the smaller download and the smaller folder: it draws with the WebView2 runtime Windows already has, several hundred MB that its numbers leave out, where ceri and Electron carry their engines. Start is a warm one, timed from process creation to the page's own pixels on screen. Idle CPU comes in bursts for all three, so one 20 s window says little.
+
+An app that leaves out WebGPU, media and WebCodecs ships an executable 2.8 MB smaller; the [guide](docs/guide.md) has the Cargo features.
+
+All eight screens of clip (a game clip recorder ported from Tauri) match its WebView2 build at 1x, 1.5x and 2x: no more than 0.5% of pixels differ by a CIEDE2000 distance over 2.0. An app needs only the Visual C++ runtime.
 
 ## Build
 
