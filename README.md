@@ -11,19 +11,20 @@ It is meant to replace Tauri and Electron for apps that want one process, a smal
 
 ## Numbers
 
-The same small app built three ways, Windows 11 x64 on a Ryzen 7 7800X3D at 1.5x, 2026-12-11: Electron 45.7.0, Tauri 2.13.0 on WebView2 158 and ceri at `228fc8c`, each at its framework's defaults. [bench/](bench/README.md) holds the three apps and the script, and `pwsh bench\bench.ps1` reruns it.
+The same small app built three ways, Windows 11 x64 on a Ryzen 7 7800X3D at 1.5x, 2026-12-12: Electron 45.7.0, Tauri 2.13.0 on WebView2 158 and ceri at `b2b37d7`, each at its framework's defaults. [bench/](bench/README.md) holds the three apps and the script, and `pwsh bench\bench.ps1` reruns it.
 
 | | Electron | Tauri (WebView2) | ceri |
 | --- | ---: | ---: | ---: |
 | Installer | 115.7 MB | 1.4 MB | 12.4 MB |
-| Unpacked app on disk | 357.6 MB | 8.8 MB | 26.5 MB |
-| Start to first paint, median of 10 (min to max) | 577 ms (542 to 693) | 889 ms (841 to 1,123) | 172 ms (154 to 180) |
-| Working set | 297.1 MB | 344.5 MB | 50.2 MB |
-| Private bytes | 156.1 MB | 176.6 MB | 30.6 MB |
+| Unpacked app on disk | 357.6 MB | 8.8 MB | 26.6 MB |
+| On disk with the engine it draws with | 357.6 MB | 543.5 MB | 26.6 MB |
+| Start to first paint, warm, median of 10 (min to max) | 532 ms (518 to 542) | 590 ms (548 to 796) | 105 ms (100 to 108) |
+| Working set | 297.8 MB | 340.7 MB | 46.3 MB |
+| Private bytes | 153.5 MB | 178.9 MB | 28.5 MB |
 | Processes | 4 | 7 | 1 |
-| CPU over 20 s idle, median of 3 runs (min to max) | 31 ms (16 to 62) | 31 ms (0 to 453) | 0 ms (0 to 828) |
+| CPU over 20 s idle, median of 3 windows (min to max) | 16 ms (16 to 16) | 62 ms (31 to 78) | 0 ms (0 to 0) |
 
-Tauri is the smaller download and the smaller folder: it draws with the WebView2 runtime Windows already has, several hundred MB that its numbers leave out, where ceri and Electron carry their engines. Start is a warm one, timed from process creation to the page's own pixels on screen. Idle CPU comes in bursts for all three, so one 20 s window says little.
+Tauri is the smaller download and the smaller folder because it draws with the WebView2 runtime, which Windows 11 ships and every WebView2 app shares; the third row counts that runtime, 535 MB on disk here, where ceri and Electron carry their engines. Start is a warm one, timed from process creation to the page's own report that the frame holding its rows was drawn, which comes before the pixels reach the glass; the same launch with the file cache emptied needs an elevated run (`-ColdRuns`) and has not been measured. An earlier run of this table had one 20 s window in which ceri used 828 ms; it did not come back in these three windows or in four more minutes of watching the app each second, and its cause is not known.
 
 An app that leaves out WebGPU, media and WebCodecs ships an executable 2.8 MB smaller; the [guide](docs/guide.md) has the Cargo features.
 
