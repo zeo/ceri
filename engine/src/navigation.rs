@@ -12831,6 +12831,33 @@ A</div>
                 request.onload = () => xhr = request.status + ":" + request.responseText;
                 request.onerror = () => xhr = "refused";
                 try { request.open("GET", "secret.txt"); request.send(); } catch (error) { xhr = "refused"; }
+            </script>
+            <iframe id="frame" src="secret.txt"></iframe>
+            <script type="module">
+                const leaks = window.leaks = {};
+                const tried = (name, value) => leaks[name] = value;
+                import("./data.json", { with: { type: "json" } })
+                    .then((module) => tried("json", module.default.secret), () => tried("json", "refused"));
+                import("./look/more.css", { with: { type: "css" } })
+                    .then((module) => tried("css", module.default.cssRules.length), () => tried("css", "refused"));
+                caches.open("c").then((cache) => cache.add("secret.txt").then(() => cache.match("secret.txt")))
+                    .then((response) => response.text()).then((text) => tried("cache", text), () => tried("cache", "refused"));
+                const picture = new Image();
+                picture.onload = () => {
+                    const canvas = document.createElement("canvas");
+                    const context = canvas.getContext("2d");
+                    context.drawImage(picture, 0, 0);
+                    try { tried("canvas", context.getImageData(0, 0, 1, 1).data[0]); } catch (error) { tried("canvas", "refused"); }
+                };
+                picture.src = "pic.png";
+                const worker = (() => { try { return new Worker("js/worker.js"); } catch (error) { return null; } })();
+                if (worker) worker.onmessage = (event) => tried("worker", event.data); else tried("worker", "refused");
+                setTimeout(() => {
+                    try {
+                        const frame = document.getElementById("frame");
+                        tried("frame", frame.contentDocument ? frame.contentDocument.documentElement.textContent : "refused");
+                    } catch (error) { tried("frame", "refused"); }
+                }, 10);
             </script>"##,
         );
         write(
@@ -12843,6 +12870,11 @@ A</div>
         );
         write("js/app.js", b"window.ran = 'app';");
         write("secret.txt", b"canary");
+        write("data.json", br#"{"secret": "canary"}"#);
+        write(
+            "js/worker.js",
+            b"fetch('../secret.txt').then((r) => r.text()).then((t) => postMessage(t), () => postMessage('refused'));",
+        );
         write("sub/second.html", b"<!doctype html><p id=second>second</p>");
         write("pic.png", &crate::png_from_rgba(2, 1, &[255; 8]));
         site
@@ -12899,6 +12931,19 @@ A</div>
         };
         let expected = "file:,app,refused,refused,70,20,2,v";
         assert_eq!(seen(&mut browser), expected);
+        for _ in 0..5000 {
+            let _ = browser.pump();
+            if browser.evaluate_script("'worker' in leaks").as_deref() == Ok("true") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            browser.evaluate_script("JSON.stringify(leaks)").as_deref(),
+            Ok(
+                r#"{"json":"refused","css":"refused","cache":"refused","canvas":"refused","frame":"refused","worker":"refused"}"#
+            )
+        );
         // a url is kept decoded, so it prints the spaces it was given escaped
         let shown = |url: String| url.replace("%20", " ");
         assert_eq!(

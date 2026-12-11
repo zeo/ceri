@@ -4039,6 +4039,9 @@ impl ScriptRuntime {
             };
             return Ok((cached, promises));
         }
+        if url.is_local() && import_type.is_some() {
+            return Err(runtime_error("a local page cannot import a file as data"));
+        }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
         let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?

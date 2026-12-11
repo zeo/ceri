@@ -1028,6 +1028,10 @@ impl ScriptRuntime {
                 existing
             } else {
                 let (dependency_url, bytes) = loader.load_module_bytes(&url, target_ref, &kind)?;
+                // a json, text or bytes import would hand a local page any file it can name
+                if dependency_url.is_local() && kind != ast::ImportKind::Script {
+                    return Err(runtime_error("a local page cannot import a file as data"));
+                }
                 if let Some(resolved_req) = candidate_url {
                     self.resolved_module_urls
                         .insert(resolved_req.to_string(), dependency_url.clone());
