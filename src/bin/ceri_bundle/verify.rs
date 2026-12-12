@@ -14,6 +14,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 const SETUP_MAGIC: &[u8; 8] = b"CERIPACK";
+// the same payload with its x86 calls and jumps made absolute before it was packed
+pub(super) const SETUP_MAGIC_X86: &[u8; 8] = b"CERIPK86";
+
+// turns the relative target of each x86 call and jump into an absolute one, or back: the same
+// function called from many places then reads the same everywhere, which packs smaller
+pub(super) fn x86_branches(code: &mut [u8], absolute: bool) {
+    let mut at = 0;
+    while at + 5 <= code.len() {
+        if !matches!(code[at], 0xe8 | 0xe9) {
+            at += 1;
+            continue;
+        }
+        let target = u32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap());
+        let moved = match absolute {
+            true => target.wrapping_add(at as u32),
+            false => target.wrapping_sub(at as u32),
+        };
+        code[at + 1..at + 5].copy_from_slice(&moved.to_le_bytes());
+        at += 5;
+    }
+}
 const SETUP_TRAILER: usize = 24;
 const MAX_SETUP_HEADER_BYTES: usize = 4 * 1024 * 1024;
 const UNINSTALLER_NAME: &str = "uninstall.exe";
@@ -1160,7 +1181,8 @@ fn has_setup_trailer(exe: &[u8]) -> bool {
     let Some(start) = end.checked_sub(SETUP_TRAILER) else {
         return false;
     };
-    exe.get(start + 16..end) == Some(SETUP_MAGIC.as_slice())
+    exe.get(start + 16..end)
+        .is_some_and(|magic| magic == SETUP_MAGIC || magic == SETUP_MAGIC_X86)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -1172,7 +1194,8 @@ fn unpack_setup_exe(exe: &[u8]) -> Result<(SetupHeader, Vec<u8>), String> {
                 .ok_or("truncated setup exe")?..end,
         )
         .ok_or("truncated setup trailer")?;
-    if &trailer[16..] != SETUP_MAGIC {
+    let filtered = &trailer[16..] == SETUP_MAGIC_X86;
+    if !filtered && &trailer[16..] != SETUP_MAGIC {
         return Err("executable does not carry a packed setup payload".to_string());
     }
     let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
@@ -1186,6 +1209,9 @@ fn unpack_setup_exe(exe: &[u8]) -> Result<(SetupHeader, Vec<u8>), String> {
         .ok_or("setup payload is cut short")?;
     let mut payload = zlib_decompress(&exe[start..end - SETUP_TRAILER], unpacked)
         .map_err(|e| format!("setup payload decompress failed: {e}"))?;
+    if filtered {
+        x86_branches(&mut payload, false);
+    }
     let length = payload
         .get(..4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
@@ -1989,6 +2015,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: Vec::new(),
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
         let app_dir =
             macos::write_with_mtime_and_seed(&project, app, &mac_out, 1_700_000_000, Some(seed))
@@ -2480,6 +2507,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: Vec::new(),
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
         let mac_out = root.join("mac_matrix");
         std::fs::create_dir_all(&mac_out).unwrap();

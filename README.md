@@ -15,7 +15,7 @@ The same small app built three ways, Windows 11 x64 on a Ryzen 7 7800X3D at 1.5x
 
 | | Electron | Tauri (WebView2) | ceri |
 | --- | ---: | ---: | ---: |
-| Installer | 115.7 MB | 1.4 MB | 12.4 MB |
+| Installer | 115.7 MB | 1.4 MB | 12.0 MB |
 | Unpacked app on disk | 357.6 MB | 8.8 MB | 26.6 MB |
 | On disk with the engine it draws with | 357.6 MB | 543.5 MB | 26.6 MB |
 | Start to first paint, warm, median of 10 (min to max) | 532 ms (518 to 542) | 590 ms (548 to 796) | 105 ms (100 to 108) |
@@ -26,7 +26,7 @@ The same small app built three ways, Windows 11 x64 on a Ryzen 7 7800X3D at 1.5x
 
 Tauri is the smaller download and the smaller folder because it draws with the WebView2 runtime, which Windows 11 ships and every WebView2 app shares; the third row counts that runtime, 535 MB on disk here, where ceri and Electron carry their engines. Start is a warm one, timed from process creation to the page's own report that the frame holding its rows was drawn, which comes before the pixels reach the glass; the same launch with the file cache emptied needs an elevated run (`-ColdRuns`) and has not been measured. An earlier run of this table had one 20 s window in which ceri used 828 ms; it did not come back in these three windows or in four more minutes of watching the app each second, and its cause is not known.
 
-An app that leaves out WebGPU, media and WebCodecs ships an executable 2.8 MB smaller; the [guide](docs/guide.md) has the Cargo features.
+An app that leaves out WebGPU, media and WebCodecs in its `ceri.json` ships an executable 2.6 MB smaller and an 11.1 MB installer; the [guide](docs/guide.md) has the entry.
 
 All eight screens of clip (a game clip recorder ported from Tauri) match its WebView2 build at 1x, 1.5x and 2x: no more than 0.5% of pixels differ by a CIEDE2000 distance over 2.0. An app needs only the Visual C++ runtime.
 

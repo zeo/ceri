@@ -374,7 +374,7 @@ pub use bridge::{
     Capabilities, CommandCall, CommandError, CommandReply, CommandResult, CommandRouter, Grant,
 };
 pub use css::{Color, ColorScheme, Cursor, Display, Stylesheet};
-pub use deflate::{gzip, zlib_compress};
+pub use deflate::{gzip, zlib_compress, zlib_compress_thorough};
 pub use devtools::{devtools_serving, serve_devtools};
 pub use dom::{
     AccessibilityNode, Document, DomError, Element, Namespace, NodeId, NodeKind, ParseError,

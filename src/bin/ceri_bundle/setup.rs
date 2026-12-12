@@ -3,8 +3,9 @@
 // %LOCALAPPDATA%\Programs\<name> with a start menu entry and an entry under installed apps, then
 // starts the app; /S installs without starting it or showing errors
 
+use super::verify::{SETUP_MAGIC_X86, x86_branches};
 use super::{Project, app_files};
-use ceri_engine::{zlib_compress, zlib_decompress};
+use ceri_engine::{zlib_compress_thorough, zlib_decompress};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -210,11 +211,16 @@ fn canonical_pack_payload(header: &Header, body: &[u8]) -> Vec<u8> {
 }
 
 fn pack(header: &Header, body: &[u8]) -> Vec<u8> {
-    let payload = canonical_pack_payload(header, body);
-    let mut packed = zlib_compress(&payload);
+    let mut payload = canonical_pack_payload(header, body);
+    // the filter only pays where the files are x86 code, which is what this build packs
+    let filtered = cfg!(any(target_arch = "x86_64", target_arch = "x86"));
+    if filtered {
+        x86_branches(&mut payload, true);
+    }
+    let mut packed = zlib_compress_thorough(&payload);
     packed.extend((packed.len() as u64).to_le_bytes());
     packed.extend((payload.len() as u64).to_le_bytes());
-    packed.extend(MAGIC);
+    packed.extend(if filtered { SETUP_MAGIC_X86 } else { MAGIC });
     packed
 }
 
@@ -264,7 +270,8 @@ fn verify_embedded_signature(
 fn unpack(exe: &[u8]) -> Option<Result<(Header, Vec<u8>), String>> {
     let end = signature_start(exe).unwrap_or(exe.len());
     let trailer = exe.get(end.checked_sub(TRAILER)?..end)?;
-    if trailer[16..] != MAGIC[..] {
+    let filtered = trailer[16..] == SETUP_MAGIC_X86[..];
+    if !filtered && trailer[16..] != MAGIC[..] {
         return None;
     }
     let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
@@ -286,6 +293,9 @@ fn unpack(exe: &[u8]) -> Option<Result<(Header, Vec<u8>), String>> {
             .ok_or("the setup is cut short")?;
         let mut payload = zlib_decompress(&exe[start..end - TRAILER], unpacked)
             .map_err(|error| error.to_string())?;
+        if filtered {
+            x86_branches(&mut payload, false);
+        }
         let length = payload
             .get(..4)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
@@ -931,6 +941,23 @@ mod tests {
         let (unpacked, body) = unpack(&exe).unwrap().unwrap();
         assert_eq!(unpacked.files, header(Kind::Setup).files);
         assert_eq!(body, b"exeab");
+    }
+
+    #[test]
+    fn calls_and_jumps_come_back_as_they_went_in() {
+        // a call, a jump straight after it, a call cut short by the end, and a call whose
+        // target wraps
+        let code = [
+            0x90, 0xe8, 0x10, 0, 0, 0, 0xe9, 0xfb, 0xff, 0xff, 0xff, 0xe8, 0xe8, 0xff, 0xff, 0xff,
+            0xff, 0x41, 0xe8, 1, 2,
+        ];
+        let mut filtered = code;
+        x86_branches(&mut filtered, true);
+        assert_eq!(filtered[1..6], [0xe8, 0x11, 0, 0, 0]);
+        assert_eq!(filtered[6..11], [0xe9, 1, 0, 0, 0]);
+        assert_eq!(filtered[18..], code[18..]);
+        x86_branches(&mut filtered, false);
+        assert_eq!(filtered, code);
     }
 
     #[test]

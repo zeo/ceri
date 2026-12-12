@@ -9,11 +9,28 @@ const WINDOW: usize = 32 * 1024;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 const HASH_BITS: u32 = 15;
-// zlib's level 6 tuning
-const MAX_CHAIN: usize = 128;
-const GOOD_LENGTH: usize = 8;
-const LAZY_LENGTH: usize = 16;
-const NICE_LENGTH: usize = 128;
+// how hard the match search works, in zlib's terms
+#[derive(Clone, Copy)]
+struct Search {
+    max_chain: usize,
+    good_length: usize,
+    lazy_length: usize,
+    nice_length: usize,
+}
+
+// zlib's level 6 and level 9 tuning
+const USUAL: Search = Search {
+    max_chain: 128,
+    good_length: 8,
+    lazy_length: 16,
+    nice_length: 128,
+};
+const THOROUGH: Search = Search {
+    max_chain: 4096,
+    good_length: 32,
+    lazy_length: 258,
+    nice_length: 258,
+};
 const TOO_FAR: usize = 4096;
 const BLOCK_SYMBOLS: usize = 16 * 1024 - 1;
 
@@ -57,11 +74,20 @@ impl Writer {
 }
 
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    compress(data, USUAL)
+}
+
+// the same stream from a longer search, for what is packed once and downloaded often
+pub fn zlib_compress_thorough(data: &[u8]) -> Vec<u8> {
+    compress(data, THOROUGH)
+}
+
+fn compress(data: &[u8], search: Search) -> Vec<u8> {
     let mut writer = Writer::default();
     writer.bytes.extend_from_slice(&[0x78, 0x9c]);
     let mut block = Vec::with_capacity(BLOCK_SYMBOLS);
     let mut block_start = 0;
-    parse(data, |symbol, position| {
+    parse(data, search, |symbol, position| {
         block.push(symbol);
         if block.len() == BLOCK_SYMBOLS {
             write_block(&mut writer, &block, &data[block_start..position], false);
@@ -91,7 +117,7 @@ fn hash(data: &[u8], at: usize) -> usize {
 }
 
 // emits symbols in order, each with the input position just past what it covers
-fn parse(data: &[u8], mut emit: impl FnMut(Symbol, usize)) {
+fn parse(data: &[u8], search: Search, mut emit: impl FnMut(Symbol, usize)) {
     let mut head = vec![usize::MAX; 1 << HASH_BITS];
     let mut previous = vec![usize::MAX; WINDOW];
     let mut insert = |previous: &mut [usize], at: usize| -> usize {
@@ -108,9 +134,10 @@ fn parse(data: &[u8], mut emit: impl FnMut(Symbol, usize)) {
         let current = if at + MIN_MATCH <= data.len() {
             let candidate = insert(&mut previous, at);
             match waiting {
-                Some((length, _)) if length >= LAZY_LENGTH => None,
+                Some((length, _)) if length >= search.lazy_length => None,
                 _ => longest_match(
                     data,
+                    search,
                     at,
                     candidate,
                     &previous,
@@ -157,6 +184,7 @@ fn parse(data: &[u8], mut emit: impl FnMut(Symbol, usize)) {
 // the longest earlier match for the bytes at `at` that beats `floor`, as (length, distance)
 fn longest_match(
     data: &[u8],
+    search: Search,
     at: usize,
     mut candidate: usize,
     previous: &[usize],
@@ -164,10 +192,10 @@ fn longest_match(
 ) -> Option<(usize, usize)> {
     let limit = (data.len() - at).min(MAX_MATCH);
     let mut best = (floor, 0);
-    let mut chain = if floor >= GOOD_LENGTH {
-        MAX_CHAIN / 4
+    let mut chain = if floor >= search.good_length {
+        search.max_chain / 4
     } else {
-        MAX_CHAIN
+        search.max_chain
     };
     while candidate != usize::MAX && candidate < at && at - candidate < WINDOW && chain > 0 {
         if best.0 < limit && data[candidate + best.0] == data[at + best.0] {
@@ -178,7 +206,7 @@ fn longest_match(
                 .count();
             if length > best.0 {
                 best = (length, at - candidate);
-                if length >= NICE_LENGTH.min(limit) {
+                if length >= search.nice_length.min(limit) {
                     break;
                 }
             }
@@ -507,10 +535,13 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         for input in [&[][..], &[42][..], &[1, 2][..], &random, &text, &mixed] {
-            let stream = zlib_compress(input);
-            let output = crate::inflate::zlib_decompress(&stream, input.len() + 1)
-                .expect("the stream should inflate");
-            assert_eq!(output, input);
+            let streams = [zlib_compress(input), zlib_compress_thorough(input)];
+            for stream in &streams {
+                let output = crate::inflate::zlib_decompress(stream, input.len() + 1)
+                    .expect("the stream should inflate");
+                assert_eq!(output, input);
+            }
+            assert!(streams[1].len() <= streams[0].len());
         }
         assert!(zlib_compress(&text).len() < text.len() / 50);
         assert!(zlib_compress(&random).len() < random.len() + 64);
