@@ -208,6 +208,8 @@ pub(super) enum Native {
     PortConstructor,
     // an interface whose objects only the engine makes
     IllegalConstructor,
+    // reads one property of navigator, for the accessor Navigator.prototype has for it
+    NavigatorGetter(&'static str),
     QuadConstructor,
     Locale(super::locale::LocaleMember),
     DisplayNames(super::displaynames::DisplayMember),
@@ -364,6 +366,27 @@ impl fmt::Debug for Native {
         formatter.write_str("Native")
     }
 }
+
+// what navigator always answers, which pages also reach through a descriptor of its prototype
+const NAVIGATOR_GETTERS: &[&str] = &[
+    "language",
+    "languages",
+    "userAgent",
+    "appVersion",
+    "appName",
+    "appCodeName",
+    "product",
+    "productSub",
+    "vendor",
+    "vendorSub",
+    "platform",
+    "onLine",
+    "cookieEnabled",
+    "webdriver",
+    "pdfViewerEnabled",
+    "maxTouchPoints",
+    "hardwareConcurrency",
+];
 
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
 // as in browsers
@@ -2422,6 +2445,14 @@ fn init_intl_and_hosts(
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
     }
+    for name in NAVIGATOR_GETTERS {
+        build.getter(
+            &hosts["Navigator"],
+            name,
+            Native::NavigatorGetter(name),
+            None,
+        );
+    }
     let headers_proto = plain(object_prototype);
     build.value(
         &headers_proto,
@@ -4121,6 +4152,10 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match native {
             Native::Dom(member) => self.call_dom(*member, this, arguments),
+            Native::NavigatorGetter(name) => match this {
+                Value::Navigator => Ok(self.member_navigator(name)),
+                _ => Err(self.type_error("Illegal invocation")),
+            },
             Native::String(method) => self.call_string_method_slice(*method, &this, &arguments),
             // an index nothing was put at leaves a method as undefined
             Native::Array(method) => self

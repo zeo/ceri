@@ -22299,6 +22299,35 @@ mod tests {
     }
 
     #[test]
+    fn navigator_properties_have_getters_on_the_prototype() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const read = (name) => Object.getOwnPropertyDescriptor(Navigator.prototype, name);
+                const languages = read("languages");
+                let refused = false;
+                try { languages.get.call({}); } catch (error) { refused = error instanceof TypeError; }
+                document.getElementById("out").textContent = [
+                    typeof languages.get, languages.set, languages.configurable,
+                    languages.get.call(navigator)[0] === navigator.language,
+                    read("userAgent").get.call(navigator) === navigator.userAgent,
+                    read("hardwareConcurrency").get.call(navigator) === navigator.hardwareConcurrency,
+                    refused, read("serviceWorker"), Object.keys(navigator).length,
+                    navigator instanceof Navigator,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("function||true|true|true|true|true||0|true")
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
