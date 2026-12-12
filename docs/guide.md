@@ -193,6 +193,10 @@ if let Some(update) = updater.check()? {
 
 `check` downloads the signature, stops when its version is not newer than the running one (versions are numbers joined by dots), then downloads the build from the same address less `.sig` and keeps it only if the key compiled into the app signed those exact bytes for this app, operating system and architecture. Anything else is an error and nothing is written. It waits on the network, so call it from a `blocking_command` or a thread of the app's own. On Windows `install` runs the setup silently and returns when the files are replaced, so the new version is what starts next; the app chooses whether to restart itself. On Linux `install` returns an error naming the checked package at `update.path()`, since installing a package needs rights the app does not have.
 
+### Crash reports
+
+An app that panics, on any thread, leaves a text file under its per-user data folder in `crashes`: the version given to `App::version`, the operating system and architecture, the thread, the panic message with its source location, and a backtrace. A panic on the engine thread that the window recovers from is reported the same way. `ceri::crash::reports(identifier)` lists the files earlier runs left, oldest first, and the app reads, sends and deletes them as it sees fit; nothing is uploaded on its own. The newest 20 are kept. A report holds no page address or page content beyond what a panic message itself says. A fault that is not a Rust panic, such as an access violation in native code, leaves no report.
+
 ### Protocols
 
 `App::protocol` gives the app an origin of its own that a Rust handler answers, for data made on demand or too large to pass through a command: thumbnails, database rows, a file read in ranges.

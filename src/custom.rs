@@ -440,6 +440,7 @@ impl App {
         }
         let identifier = self.identifier.take().unwrap_or_else(|| "Ceri".to_string());
         check_identifier(&identifier)?;
+        crate::crash::record(&identifier, self.version.as_deref());
         for name in self.protocols.keys() {
             check_protocol_name(name)?;
         }

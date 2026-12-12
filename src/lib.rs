@@ -16,6 +16,7 @@ pub mod nsaccessibility;
 mod audio;
 mod chromium;
 mod commands;
+pub mod crash;
 mod custom;
 #[cfg(not(target_os = "windows"))]
 mod dbus;
