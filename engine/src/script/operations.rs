@@ -2633,6 +2633,10 @@ impl ScriptRuntime {
                 global.hidden.remove(key);
                 Ok(true)
             }
+            Value::Storage(storage) => {
+                storage.borrow_mut().values.remove(key);
+                Ok(true)
+            }
             _ => Ok(true),
         }
     }
@@ -3090,6 +3094,12 @@ impl ScriptRuntime {
                 }
                 Ok(entries)
             }
+            Value::Storage(storage) => Ok(storage
+                .borrow()
+                .values
+                .iter()
+                .map(|(key, item)| (key.clone(), Value::String(item.clone().into())))
+                .collect()),
             other => enumerable_object_properties(other.clone()),
         }
     }

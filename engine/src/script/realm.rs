@@ -3692,6 +3692,11 @@ impl ScriptRuntime {
                     Err(_) => None,
                 })
             }
+            Value::Storage(storage) => storage
+                .borrow()
+                .values
+                .get(key)
+                .map(|item| Property::data(Value::String(item.clone().into()))),
             _ => None,
         })
     }
@@ -3840,6 +3845,9 @@ impl ScriptRuntime {
                     .collect()
             }
             Value::TypedArray(_) => Vec::new(),
+            Value::Storage(storage) if !symbols => {
+                storage.borrow().values.keys().cloned().collect()
+            }
             Value::Window if !symbols => {
                 let global = self.global.borrow();
                 global

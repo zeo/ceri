@@ -6753,7 +6753,13 @@ impl ScriptRuntime {
                 "setItem" => Ok(Value::builtin(Builtin::StorageSetItem(storage))),
                 "removeItem" => Ok(Value::builtin(Builtin::StorageRemoveItem(storage))),
                 "clear" => Ok(Value::builtin(Builtin::StorageClear(storage))),
-                _ => Err(runtime_error(format!("storage has no property {property}"))),
+                // an item answers as a property under its key, behind the members above
+                _ => storage
+                    .borrow()
+                    .values
+                    .get(property)
+                    .map(|item| Value::String(item.clone().into()))
+                    .ok_or_else(|| runtime_error(format!("storage has no property {property}"))),
             },
             Value::CacheStorage(storage) => match property {
                 "open" => Ok(Value::builtin(Builtin::CacheStorageOpen(storage))),
@@ -7192,6 +7198,15 @@ impl ScriptRuntime {
             },
             Value::Dataset(handle) => {
                 self.set_element_attribute(&handle, &dataset_attribute_name(property), value_string)
+            }
+            // writing any property of a storage area sets the item of that key
+            Value::Storage(storage) => {
+                let item = vec![
+                    Value::String(property.into()),
+                    Value::String(value_string.into()),
+                ];
+                self.call_builtin(Rc::new(Builtin::StorageSetItem(storage)), item)?;
+                true
             }
             Value::ClassList(handle) if property == "value" => {
                 self.set_element_attribute(&handle, "class", value_string)
@@ -22606,6 +22621,38 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("1|true|number|||true")
+        );
+    }
+
+    #[test]
+    fn storage_items_are_properties_of_the_storage_area() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const before = "seen" in sessionStorage;
+                sessionStorage.seen = 1;
+                sessionStorage["b key"] = "two";
+                sessionStorage.length = 9;
+                const keys = Object.keys(sessionStorage).join(",");
+                const own = Object.getOwnPropertyDescriptor(sessionStorage, "seen");
+                const removed = delete sessionStorage.seen;
+                document.getElementById("out").textContent = [
+                    before, sessionStorage.getItem("b key"), sessionStorage["b key"], keys,
+                    own.value, own.enumerable, sessionStorage.hasOwnProperty("b key"),
+                    sessionStorage.length, sessionStorage.getItem("length"), removed,
+                    "seen" in sessionStorage, sessionStorage.seen, sessionStorage.getItem("seen"),
+                    typeof sessionStorage.getItem, "getItem" in sessionStorage,
+                    Object.keys(localStorage).length,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("false|two|two|b key,length,seen|1|true|true|2|9|true|false|||function|true|0")
         );
     }
 
