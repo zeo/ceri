@@ -27,6 +27,7 @@ use ceri_engine::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,7 +168,13 @@ pub struct App {
     local_storage_import: Option<(PathBuf, String)>,
     dev_url: Option<String>,
     devtools: bool,
+    protocols: Protocols,
 }
+
+// answers the requests pages make to a protocol's origin, by protocol name
+type Protocols = BTreeMap<String, Arc<ProtocolHandler>>;
+
+type ProtocolHandler = dyn Fn(&ExternalRequest) -> Result<ResourceResponse, String> + Send + Sync;
 
 type LaunchRequest = Box<dyn Fn(&AppHandle, Vec<OsString>, PathBuf) + Send + Sync>;
 
@@ -292,6 +299,18 @@ impl App {
     // runs; with single_instance a link reaches the running copy instead of a new one
     pub fn deep_link_scheme(mut self, scheme: impl Into<String>) -> Self {
         self.deep_link_schemes.push(scheme.into());
+        self
+    }
+
+    // answers what pages request from https://<name>.ceri.invalid in the app itself, for data
+    // that is made on demand or too large to pass through a command; the handler runs on the
+    // engine thread, and an error reaches the page as a failed request
+    pub fn protocol(
+        mut self,
+        name: impl Into<String>,
+        handler: impl Fn(&ExternalRequest) -> Result<ResourceResponse, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.protocols.insert(name.into(), Arc::new(handler));
         self
     }
 
@@ -421,6 +440,9 @@ impl App {
         }
         let identifier = self.identifier.take().unwrap_or_else(|| "Ceri".to_string());
         check_identifier(&identifier)?;
+        for name in self.protocols.keys() {
+            check_protocol_name(name)?;
+        }
         if let Some((directory, origin)) = self.local_storage_import.take() {
             let storage = launch::profile_path(&identifier)?.join("storage");
             let seeded = ceri_engine::seed_local_storage(&storage, || {
@@ -533,6 +555,7 @@ impl App {
                 content_security_policy: self.content_security_policy,
                 dev,
                 devtools: cfg!(debug_assertions) || self.devtools,
+                protocols: Arc::new(self.protocols),
             },
             &identifier,
             self.windows,
@@ -596,6 +619,7 @@ struct Bridge {
     content_security_policy: Option<String>,
     dev: Option<DevServer>,
     devtools: bool,
+    protocols: Arc<Protocols>,
 }
 
 impl Bridge {
@@ -838,6 +862,7 @@ fn run_app(
                 assets.clone(),
                 storage.clone(),
                 allowed.clone(),
+                bridge.protocols.clone(),
                 bridge.files.clone(),
                 bridge.host_bridge(&window.label, Some(&window.control)),
                 bridge.content_security_policy.clone(),
@@ -880,6 +905,7 @@ fn print_pdf_capture(
             assets,
             storage,
             allowed,
+            bridge.protocols.clone(),
             bridge.files.clone(),
             bridge.host_bridge(&config.label, None),
             bridge.content_security_policy.clone(),
@@ -928,6 +954,7 @@ fn capture(
             assets,
             storage,
             allowed,
+            bridge.protocols.clone(),
             bridge.files.clone(),
             bridge.host_bridge(&config.label, None),
             bridge.content_security_policy.clone(),
@@ -1028,6 +1055,7 @@ fn capture_sandboxed(
 fn create_packaged_browser(
     assets: Arc<AssetOrigin>,
     allowed_origins: Vec<String>,
+    protocols: Arc<Protocols>,
     files: FileScope,
     dev: Option<DevServer>,
 ) -> Box<Browser> {
@@ -1036,6 +1064,7 @@ fn create_packaged_browser(
         Rc::new(PackagedAssets {
             assets,
             allowed_origins,
+            protocols,
             files,
             dev,
         }),
@@ -1107,6 +1136,7 @@ fn build_browser(
     assets: Arc<AssetOrigin>,
     storage: PathBuf,
     allowed_origins: Vec<String>,
+    protocols: Arc<Protocols>,
     files: FileScope,
     bridge: HostBridge,
     content_security_policy: Option<String>,
@@ -1114,7 +1144,7 @@ fn build_browser(
 ) -> Result<Browser, String> {
     fs::create_dir_all(&storage)
         .map_err(|error| format!("could not create {}: {error}", storage.display()))?;
-    let browser = create_packaged_browser(assets, allowed_origins, files, dev);
+    let browser = create_packaged_browser(assets, allowed_origins, protocols, files, dev);
     let browser = attach_browser_storage(browser, &storage)?;
     let browser = attach_browser_runtime(browser, bridge);
     let browser = attach_browser_devices(browser);
@@ -1218,12 +1248,46 @@ fn allowed_origins(arguments: &[std::ffi::OsString]) -> Result<Vec<String>, Stri
     Ok(origins)
 }
 
+// a protocol's name is one dns label, and not one of the origins every app already has
+fn check_protocol_name(name: &str) -> Result<(), String> {
+    let label = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if !label {
+        return Err(format!(
+            "the protocol name {name:?} must be lowercase letters, digits and inner hyphens"
+        ));
+    }
+    if ["app", "files"].contains(&name) {
+        return Err(format!(
+            "the protocol name {name:?} is an origin ceri serves"
+        ));
+    }
+    Ok(())
+}
+
 // serves the packaged app through the asset origin policy
 struct PackagedAssets {
     assets: Arc<AssetOrigin>,
     allowed_origins: Vec<String>,
+    protocols: Arc<Protocols>,
     files: FileScope,
     dev: Option<DevServer>,
+}
+
+impl PackagedAssets {
+    // the handler for a request to https://<name>.ceri.invalid
+    fn protocol(&self, request: &ExternalRequest) -> Option<&ProtocolHandler> {
+        let name = request
+            .origin()
+            .strip_prefix("https://")?
+            .strip_suffix(".ceri.invalid")?;
+        self.protocols.get(name).map(Arc::as_ref)
+    }
 }
 
 impl ResourceProvider for PackagedAssets {
@@ -1267,6 +1331,11 @@ impl ResourceProvider for PackagedAssets {
         &self,
         request: &ExternalRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
+        if let Some(handler) = self.protocol(request) {
+            return handler(request)
+                .map(Some)
+                .map_err(NavigationError::ResourceProvider);
+        }
         if !self
             .allowed_origins
             .iter()
@@ -1278,6 +1347,10 @@ impl ResourceProvider for PackagedAssets {
     }
 
     fn spawn_external(&self, request: &ExternalRequest, report: ExternalReport) -> bool {
+        // a protocol is answered in place, by provide_external
+        if self.protocol(request).is_some() {
+            return false;
+        }
         if !self
             .allowed_origins
             .iter()
@@ -1387,6 +1460,7 @@ mod tests {
         let provider = PackagedAssets {
             assets: Arc::new(AssetOrigin::new(&root).expect("web root should exist")),
             allowed_origins: Vec::new(),
+            protocols: Default::default(),
             files: Default::default(),
             dev: None,
         };
@@ -1414,6 +1488,7 @@ mod tests {
         let embedded = PackagedAssets {
             assets: Arc::new(AssetOrigin::embedded(FILES)),
             allowed_origins: Vec::new(),
+            protocols: Default::default(),
             files: Default::default(),
             dev: None,
         };
@@ -1451,6 +1526,7 @@ mod tests {
         let provider = PackagedAssets {
             assets: Arc::new(AssetOrigin::new(&root).expect("web root should exist")),
             allowed_origins: vec!["https://api.example.test".to_string()],
+            protocols: Default::default(),
             files: Default::default(),
             dev: None,
         };
@@ -1475,6 +1551,99 @@ mod tests {
         )
         .expect("request should build");
         assert_eq!(allowed.origin(), "https://api.example.test");
+    }
+
+    #[test]
+    fn a_protocol_answers_its_own_origin_and_nothing_else() {
+        let root = std::env::current_dir()
+            .expect("working directory should resolve")
+            .join("web");
+        let mut protocols = super::Protocols::new();
+        protocols.insert(
+            "notes".to_string(),
+            Arc::new(|request: &ExternalRequest| {
+                let path = request
+                    .url()
+                    .trim_start_matches("https://notes.ceri.invalid");
+                if path == "/broken" {
+                    return Err("the note is gone".to_string());
+                }
+                ceri_engine::ResourceResponse::new(
+                    200,
+                    "text/plain",
+                    BTreeMap::new(),
+                    format!("{} {path}", request.method()),
+                )
+                .map_err(|error| error.to_string())
+            }),
+        );
+        let protocols = Arc::new(protocols);
+        let provider = PackagedAssets {
+            assets: Arc::new(AssetOrigin::new(&root).expect("web root should exist")),
+            allowed_origins: Vec::new(),
+            protocols: protocols.clone(),
+            files: Default::default(),
+            dev: None,
+        };
+        let request = |url: &str| {
+            ExternalRequest::new(url, "GET", BTreeMap::new(), Vec::new())
+                .expect("request should build")
+        };
+        let answer = provider
+            .provide_external(&request("https://notes.ceri.invalid/today?full=1"))
+            .expect("the handler should answer")
+            .expect("the protocol should be found");
+        assert_eq!(answer.body(), b"GET /today?full=1");
+        // a handler's error is a failed request, and it is never sent out to the network
+        assert!(
+            provider
+                .provide_external(&request("https://notes.ceri.invalid/broken"))
+                .is_err()
+        );
+        assert!(!provider.spawn_external(
+            &request("https://notes.ceri.invalid/today"),
+            Box::new(|_| {})
+        ));
+        for other in [
+            "https://other.ceri.invalid/today",
+            "https://notes.ceri.invalid.example.test/today",
+            "https://sub.notes.ceri.invalid/today",
+        ] {
+            assert!(
+                provider
+                    .provide_external(&request(other))
+                    .expect("a refusal is not an error")
+                    .is_none(),
+                "{other}"
+            );
+        }
+
+        let mut browser = *super::create_packaged_browser(
+            Arc::new(AssetOrigin::new(&root).expect("web root should exist")),
+            Vec::new(),
+            protocols,
+            Default::default(),
+            None,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the app page should load");
+        let read = browser
+            .evaluate_script(
+                r#"const request = new XMLHttpRequest();
+                request.open("GET", "https://notes.ceri.invalid/from-the-page", false);
+                request.send();
+                request.status + " " + request.responseText"#,
+            )
+            .expect("the script should run");
+        assert_eq!(read, "200 GET /from-the-page");
+
+        for name in ["notes", "a-1", "x"] {
+            assert!(super::check_protocol_name(name).is_ok(), "{name}");
+        }
+        for name in ["", "app", "files", "Notes", "a.b", "-a", "a-", "a/b", "a b"] {
+            assert!(super::check_protocol_name(name).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -1613,6 +1782,7 @@ mod tests {
             content_security_policy: None,
             dev: None,
             devtools: false,
+            protocols: Default::default(),
         };
         print_pdf_capture(
             &config,

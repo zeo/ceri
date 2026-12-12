@@ -48,7 +48,7 @@ pub use ceri_engine::{
     CodecCapabilities, CodecCapabilityDetail, CodecCapabilityMatrix, CommandCall, CommandError,
     DecodedAudioData, DecodedImageFrame, DecodedVideoFrame, DecoderQueueMetrics, DecoderQueueState,
     EncodedAudioChunk, EncodedAudioPacket, EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket,
-    EncoderQueueMetrics, EncoderQueueState, GainStage, GpuAdapter, GpuAdapterInfo,
+    EncoderQueueMetrics, EncoderQueueState, ExternalRequest, GainStage, GpuAdapter, GpuAdapterInfo,
     GpuAdapterOptions, GpuAddressMode, GpuBackendKind, GpuBindGroup, GpuBindGroupDescriptor,
     GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer, GpuBufferDescriptor,
     GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuCompareFunction, GpuComputePass,
@@ -61,9 +61,10 @@ pub use ceri_engine::{
     GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, Grant, HardwareAcceleration, HostGpu,
     HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo, LiveAnnouncement,
     LivePoliteness, MediaCodec, MediaEncoder, Monitor, NativeHandle, PrintDocument, PrintOptions,
-    PrintPage, PrintProvider, VideoDecoderConfig, VideoDecoderQueue, VideoDecoderSupport,
-    VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost, VideoEncoderSupport, WindowAction,
-    WindowConfig, WindowControl, WindowState, diff_accessibility_snapshots, png_from_rgba,
+    PrintPage, PrintProvider, ResourceResponse, VideoDecoderConfig, VideoDecoderQueue,
+    VideoDecoderSupport, VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost,
+    VideoEncoderSupport, WindowAction, WindowConfig, WindowControl, WindowState,
+    diff_accessibility_snapshots, png_from_rgba,
 };
 pub use custom::{App, AppHandle, run};
 pub use dialog::{FileDialog, FileFilter, MessageButtons, MessageDialog, MessageLevel};

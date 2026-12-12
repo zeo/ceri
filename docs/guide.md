@@ -180,6 +180,19 @@ Scrollbars behave like native scrollbars: the wheel scrolls from anywhere over t
 
 Beyond the page, an app gets the desktop parts most Tauri apps lean on: windows that can be frameless, transparent, shadowless, click-through, kept out of screen capture or opened without taking focus, and able to remember where they were; a tray icon with check items and submenus; the system's file, folder and message dialogs, with buttons named as the app likes; notifications, start at login, global shortcuts, deep links and a single instance; files dropped on a window; and the Windows high contrast palette, which pages see through `forced-colors`.
 
+### Protocols
+
+`App::protocol` gives the app an origin of its own that a Rust handler answers, for data made on demand or too large to pass through a command: thumbnails, database rows, a file read in ranges.
+
+```rust
+App::new().protocol("notes", |request| {
+    let body = load_note(request.url()).map_err(|error| error.to_string())?;
+    ResourceResponse::new(200, "text/plain", Default::default(), body).map_err(|error| error.to_string())
+})
+```
+
+The page reaches it at `https://notes.ceri.invalid/`, with `fetch`, `XMLHttpRequest`, or as the source of an image, script or stylesheet. The handler sees the method, headers and body, runs on the engine thread like a `command` handler, and an `Err` reaches the page as a failed request. A name is one lowercase DNS label; `app` and `files` are taken. The app's content security policy applies to these requests as to any other origin, so a policy with `connect-src` or `img-src` has to list the origin. Requests to a protocol never leave the process.
+
 The window takes its caption from `document.title`, its icon from the packaged favicon (or the PNG or SVG an app passes to `App::icon`), and remembers its position and size between launches under the per-user profile. If the engine thread stops, the window restarts it once and then shows the engine's own recovery document.
 
 JavaScript conformance is checked against a pinned `test262` subset in CI (`29,512` passed, `0` failed, `0` skipped of `29,512`; `100.00%`, with all `817` module tests unskipped and `conformance/test262/expected-failures.txt` empty), alongside `313` layout, CSS, SVG and DOM checks in `engine/tests/wpt_conformance.rs`.
