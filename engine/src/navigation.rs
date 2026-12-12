@@ -277,7 +277,7 @@ impl AppUrl {
             }
             let base_str = self.to_string();
             let base_web = crate::weburl::Url::parse(&base_str, None)
-                .ok_or_else(|| NavigationError::InvalidUrl(base_str))?;
+                .ok_or(NavigationError::InvalidUrl(base_str))?;
             let resolved = crate::weburl::Url::parse(trimmed, Some(&base_web))
                 .ok_or_else(|| NavigationError::InvalidUrl(reference.to_string()))?;
             if local && resolved.scheme() == "file" {

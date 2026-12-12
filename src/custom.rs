@@ -1157,6 +1157,7 @@ fn attach_browser_locale(browser: Box<Browser>) -> Box<Browser> {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
 fn build_browser(
     assets: Arc<AssetOrigin>,
     storage: PathBuf,

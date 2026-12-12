@@ -30918,8 +30918,8 @@ fn resolve_custom_value_into<'a>(
         // adjacent var() calls or token-adjacent var() substitutions cannot fuse into one CSS token
         if sub_start > 0
             && needs_var_separator(
-                output[..sub_start].as_bytes().last().copied(),
-                output[sub_start..].as_bytes(),
+                output.as_bytes()[..sub_start].last().copied(),
+                &output.as_bytes()[sub_start..],
             )
         {
             output.insert(sub_start, ' ');

@@ -11246,6 +11246,7 @@ fn paint_box_surface(
     paint_box_surface_with_runs(canvas, layout_box, None, images, clip, offset, rect, opacity)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_box_surface_with_runs(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
@@ -12560,6 +12561,7 @@ fn paint_inline_fragments(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_box_surface_clipped(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,

@@ -6656,8 +6656,9 @@ fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_deferred_abspos(
-    children: &mut Vec<Rc<LayoutBox>>,
+    children: &mut [Rc<LayoutBox>],
     deferred: &[DeferredAbspos],
     positioned_block: ContainingBlock,
     document: &Document,
@@ -9100,7 +9101,7 @@ fn viewport_propagated_style(
     if !is_html && !is_body {
         return (style, false);
     }
-    let mut adjusted = (*style).clone();
+    let mut adjusted = *style;
     adjusted.overflow = Overflow::Visible;
     adjusted.overflow_x = Overflow::Visible;
     adjusted.overflow_y = Overflow::Visible;
@@ -27015,11 +27016,11 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         place_float(input, &style, line);
         return;
     }
-    if !style.display.is_inline_level() {
-        if let Some(target) = split.as_deref_mut() {
-            target.place_block(input.node, style, &input.parent, text, line);
-            return;
-        }
+    if !style.display.is_inline_level()
+        && let Some(target) = split.as_deref_mut()
+    {
+        target.place_block(input.node, style, &input.parent, text, line);
+        return;
     }
     if matches!(
         style.display,

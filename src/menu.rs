@@ -236,11 +236,13 @@ mod platform {
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             // a menu command has no control behind it and a zero high word
-            if message == WM_COMMAND && lparam.0 == 0 && wparam.0 >> 16 == 0 {
-                if let Some(id) = chosen_id(&(*state).items, wparam.0 & 0xffff) {
-                    ((*state).chosen)(id);
-                    return LRESULT(0);
-                }
+            if message == WM_COMMAND
+                && lparam.0 == 0
+                && wparam.0 >> 16 == 0
+                && let Some(id) = chosen_id(&(*state).items, wparam.0 & 0xffff)
+            {
+                ((*state).chosen)(id);
+                return LRESULT(0);
             }
             let earlier = match message {
                 WM_NCDESTROY => detach(window).unwrap_or_default(),

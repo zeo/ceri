@@ -1213,8 +1213,8 @@ impl PropIc {
     #[inline]
     fn sync_mono(inner: &mut PropIcInner) {
         if let Some(entries) = inner.entries.as_deref() {
-            for i in 0..MONO_COUNT {
-                inner.mono.entries[i] = MonoEntry::from_ic_entry(&entries[i]);
+            for (mono, entry) in inner.mono.entries.iter_mut().zip(&entries[..MONO_COUNT]) {
+                *mono = MonoEntry::from_ic_entry(entry);
             }
         }
     }
@@ -2454,9 +2454,7 @@ impl JsObject {
         let shape_ptr = Rc::as_ptr(&self.shape);
         // safety: single-threaded VM, entries are read without re-entering PropIc
         let inner = unsafe { &*ic.0.get() };
-        let Some(entries) = inner.entries.as_deref() else {
-            return None;
-        };
+        let entries = inner.entries.as_deref()?;
         for entry in entries {
             match entry {
                 IcEntry::Empty => break,
@@ -2634,9 +2632,7 @@ impl JsObject {
         ic: &PropIc,
     ) -> Option<Value> {
         let inner = unsafe { &*ic.0.get() };
-        let Some(entries) = inner.entries.as_deref() else {
-            return None;
-        };
+        let entries = inner.entries.as_deref()?;
         for entry in entries {
             match entry {
                 IcEntry::Empty => break,
@@ -2665,9 +2661,7 @@ impl JsObject {
         ic: &PropIc,
     ) -> Option<Value> {
         let inner = unsafe { &*ic.0.get() };
-        let Some(entries) = inner.entries.as_deref() else {
-            return None;
-        };
+        let entries = inner.entries.as_deref()?;
         for entry in entries {
             match entry {
                 IcEntry::Empty => break,
