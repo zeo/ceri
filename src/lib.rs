@@ -34,6 +34,8 @@ pub mod print;
 pub mod renderer;
 pub mod sandbox;
 mod shortcut;
+#[doc(hidden)]
+pub mod signature;
 mod taskbar;
 mod tray;
 #[cfg(feature = "media")]
