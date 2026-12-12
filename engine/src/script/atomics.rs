@@ -415,7 +415,7 @@ mod tests {
                 seen.push(unequal.async, unequal.value, expired.async, expired.value);
                 const first = Atomics.waitAsync(words, 1, 0);
                 const second = Atomics.waitAsync(words, 1, 0, 60000);
-                const other = Atomics.waitAsync(new Int32Array(words.buffer, 8, 1), 0, 0, 1);
+                const other = Atomics.waitAsync(new Int32Array(words.buffer, 8, 1), 0, 0, 50);
                 seen.push(first.async, first.value instanceof Promise, Atomics.notify(words, 0));
                 first.value.then((value) => { seen.push("first " + value); show(); });
                 second.value.then((value) => { seen.push("second " + value); show(); });
@@ -426,8 +426,9 @@ mod tests {
                 "#,
             )
             .expect("script should run");
+        // the deadline is far enough off that a slow machine is still inside it here
         assert!(runtime.has_live_workers());
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(60));
         assert_eq!(runtime.pump().expect("the pump should run"), 1);
         assert!(!runtime.has_live_workers());
         let out = document.borrow().find_element_by_id("out").unwrap();
