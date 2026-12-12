@@ -1576,6 +1576,9 @@ pub struct ScriptRuntime {
     screen_object: RefCell<Option<Value>>,
     dom_implementation: RefCell<Option<Value>>,
     navigator_overrides: HashMap<String, Value>,
+    // set while a prototype's method looks up what its object does itself, so that the
+    // lookup passes over anything a script put on the object under the same name
+    builtins_only: Cell<bool>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -2939,6 +2942,7 @@ impl ScriptRuntime {
             screen_object: RefCell::new(None),
             dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
+            builtins_only: Cell::new(false),
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -6142,7 +6146,9 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn member_navigator(&self, property: &str) -> Value {
-        if let Some(value) = self.navigator_overrides.get(property) {
+        if !self.builtins_only.get()
+            && let Some(value) = self.navigator_overrides.get(property)
+        {
             return value.clone();
         }
         match property {
@@ -6424,9 +6430,13 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn member_history(history: &HistoryHandle, property: &str) -> Result<Value, ScriptError> {
+    fn member_history(
+        history: &HistoryHandle,
+        property: &str,
+        builtins_only: bool,
+    ) -> Result<Value, ScriptError> {
         let borrow = history.borrow();
-        if let Some(value) = borrow.overrides.get(property) {
+        if !builtins_only && let Some(value) = borrow.overrides.get(property) {
             return Ok(value.clone());
         }
         match property {
@@ -6757,7 +6767,9 @@ impl ScriptRuntime {
             Value::ClassList(handle) => self.member_token_list(handle, TokenAttr::Class, property),
             Value::RelList(handle) => self.member_token_list(handle, TokenAttr::Rel, property),
             Value::Location(url) => Self::member_location(&url, property),
-            Value::History(history) => Self::member_history(&history, property),
+            Value::History(history) => {
+                Self::member_history(&history, property, self.builtins_only.get())
+            }
             Value::Storage(storage) => match property {
                 "length" => Ok(Value::Number(storage.borrow().values.len() as f64)),
                 "key" => Ok(Value::builtin(Builtin::StorageKey(storage))),
@@ -6765,12 +6777,13 @@ impl ScriptRuntime {
                 "setItem" => Ok(Value::builtin(Builtin::StorageSetItem(storage))),
                 "removeItem" => Ok(Value::builtin(Builtin::StorageRemoveItem(storage))),
                 "clear" => Ok(Value::builtin(Builtin::StorageClear(storage))),
-                // an item answers as a property under its key, behind the members above
-                _ => storage
-                    .borrow()
-                    .values
-                    .get(property)
-                    .map(|item| Value::String(item.clone().into()))
+                // an item answers as a property under its key, unless the key names
+                // something the area inherits
+                _ => self
+                    .storage_items(&Value::Storage(storage))
+                    .into_iter()
+                    .find(|(key, _)| key == property)
+                    .map(|(_, item)| Value::String(item.into()))
                     .ok_or_else(|| runtime_error(format!("storage has no property {property}"))),
             },
             Value::CacheStorage(storage) => match property {
@@ -13478,7 +13491,8 @@ impl ScriptRuntime {
         property: &str,
     ) -> Result<Value, ScriptError> {
         let attr = kind.attr_name();
-        if let Some(Value::Object(own)) = handle.object.borrow().get(kind.own_key())
+        if !self.builtins_only.get()
+            && let Some(Value::Object(own)) = handle.object.borrow().get(kind.own_key())
             && let Some(value) = own.borrow().get(property)
         {
             return Ok(value.clone());
@@ -20130,6 +20144,7 @@ impl ScriptRuntime {
             screen_object: _,
             dom_implementation: _,
             navigator_overrides: _,
+            builtins_only: _,
             document_writes: _,
             scroll_offsets: _,
             cookies: _,
@@ -22602,7 +22617,7 @@ mod tests {
                     History.prototype.replaceState.call(history, { n: 1 }, ""), history.state.n,
                     typeof Response.prototype.text.call(objects.Response).then,
                     refuses(() => Storage.prototype.getItem.call(history, "k")),
-                    refuses(() => Performance.prototype.now.call({ now() { return 1; } })),
+                    refuses(() => DOMTokenList.prototype.add.call({ add() {} }, "x")),
                     refuses(() => History.prototype.go.call(undefined)),
                     DOMImplementation.prototype.createHTMLDocument
                         .call(document.implementation, "t").title,
@@ -22689,14 +22704,20 @@ mod tests {
                 sessionStorage.length = 9;
                 const keys = Object.keys(sessionStorage).join(",");
                 const own = Object.getOwnPropertyDescriptor(sessionStorage, "seen");
+                const walked = [];
+                for (const key in sessionStorage) walked.push(key);
+                const text = JSON.stringify(sessionStorage);
                 const removed = delete sessionStorage.seen;
+                sessionStorage.setItem("toString", "kept");
                 document.getElementById("out").textContent = [
                     before, sessionStorage.getItem("b key"), sessionStorage["b key"], keys,
                     own.value, own.enumerable, sessionStorage.hasOwnProperty("b key"),
                     sessionStorage.length, sessionStorage.getItem("length"), removed,
                     "seen" in sessionStorage, sessionStorage.seen, sessionStorage.getItem("seen"),
                     typeof sessionStorage.getItem, "getItem" in sessionStorage,
-                    Object.keys(localStorage).length,
+                    Object.keys(localStorage).length, walked.join(","), text,
+                    typeof sessionStorage.toString,
+                    sessionStorage.getItem("toString"),
                 ].join("|");
                 "#,
             )
@@ -22704,7 +22725,10 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("false|two|two|b key,length,seen|1|true|true|2|9|true|false|||function|true|0")
+            Some(
+                "false|two|two|b key,seen|1|true|true|3|9|true|false|||function|true|0\
+                 |b key,seen|{\"b key\":\"two\",\"seen\":\"1\"}|function|kept"
+            )
         );
     }
 
@@ -22759,12 +22783,12 @@ mod tests {
                 made.close();
                 const first = [made.title, made.body.children.length, made.body.lastElementChild.textContent.trim()];
                 made.write("<b>again</b>");
-                let refused = "";
-                try { document.write("<i>x</i>"); } catch (error) { refused = error.name; }
+                const ignored = document.write("<i>x</i>");
                 document.close();
                 document.getElementById("out").textContent = [
                     opened === made, emptied, partway, ...first, made.body.innerHTML,
-                    made.title, refused, document.querySelectorAll("i").length,
+                    made.title, ignored, document.open() === document,
+                    document.querySelectorAll("i").length, !!document.getElementById("out"),
                 ].join("|");
                 "#,
             )
@@ -22772,7 +22796,50 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("true||2|new|2|two|<b>again</b>||InvalidStateError|0")
+            Some("true||2|new|2|two|<b>again</b>|||true|0|true")
+        );
+    }
+
+    #[test]
+    fn a_prototype_method_reaches_past_what_a_script_put_on_the_object() {
+        let document = document(r#"<p id="out" class="a"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const out = document.getElementById("out");
+                const calls = [];
+                history.pushState = function (...rest) {
+                    calls.push("push");
+                    return History.prototype.pushState.apply(this, rest);
+                };
+                history.pushState({ n: 2 }, "");
+                out.classList.add = function (...names) {
+                    calls.push("add");
+                    return DOMTokenList.prototype.add.apply(this, names);
+                };
+                out.classList.add("b");
+                performance.now = function () {
+                    calls.push("now");
+                    return Performance.prototype.now.call(this);
+                };
+                const now = performance.now();
+                const implementation = document.implementation;
+                implementation.createHTMLDocument = function (title) {
+                    calls.push("make");
+                    return DOMImplementation.prototype.createHTMLDocument.call(this, title);
+                };
+                const made = implementation.createHTMLDocument("t");
+                out.textContent = [
+                    calls.join(","), history.state.n, out.className, typeof now, made.title,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("push,add,now,make|2|a b|number|t")
         );
     }
 

@@ -419,6 +419,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
     ("Blob", &["size", "type"]),
     ("File", &["name", "lastModified"]),
     ("AbortController", &["signal"]),
+    ("Storage", &["length"]),
 ];
 
 // interfaces whose objects answer their methods themselves, each with the interface it
@@ -495,21 +496,6 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     (
-        "Performance",
-        &[
-            ("now", 0),
-            ("mark", 1),
-            ("measure", 1),
-            ("getEntries", 0),
-            ("getEntriesByName", 1),
-            ("getEntriesByType", 1),
-            ("clearMarks", 0),
-            ("clearMeasures", 0),
-            ("clearResourceTimings", 0),
-            ("setResourceTimingBufferSize", 1),
-        ],
-    ),
-    (
         "DOMTokenList",
         &[
             ("add", 0),
@@ -555,15 +541,6 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     ("Navigator", &[("sendBeacon", 1)]),
-    (
-        "DOMImplementation",
-        &[
-            ("createHTMLDocument", 0),
-            ("createDocument", 2),
-            ("createDocumentType", 3),
-            ("hasFeature", 0),
-        ],
-    ),
     (
         "IDBFactory",
         &[("open", 1), ("deleteDatabase", 1), ("databases", 0)],
@@ -3544,7 +3521,12 @@ impl ScriptRuntime {
                 }) => value,
                 _ => Value::Null,
             }),
-            _ => self.get_property(value, name),
+            _ => {
+                self.builtins_only.set(true);
+                let member = self.get_property(value, name);
+                self.builtins_only.set(false);
+                member
+            }
         }
     }
 
@@ -3720,11 +3702,11 @@ impl ScriptRuntime {
                     configurable: true,
                 })
             }
-            Value::Storage(storage) => storage
-                .borrow()
-                .values
-                .get(key)
-                .map(|item| Property::data(Value::String(item.clone().into()))),
+            Value::Storage(_) => self
+                .storage_items(value)
+                .into_iter()
+                .find(|(item_key, _)| item_key == key)
+                .map(|(_, item)| Property::data(Value::String(item.into()))),
             _ => None,
         })
     }
@@ -3873,9 +3855,11 @@ impl ScriptRuntime {
                     .collect()
             }
             Value::TypedArray(_) => Vec::new(),
-            Value::Storage(storage) if !symbols => {
-                storage.borrow().values.keys().cloned().collect()
-            }
+            Value::Storage(_) if !symbols => self
+                .storage_items(value)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect(),
             Value::Window if !symbols => {
                 let global = self.global.borrow();
                 global

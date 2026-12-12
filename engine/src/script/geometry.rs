@@ -2085,7 +2085,7 @@ impl ScriptRuntime {
                 WindowMethod::PerformanceSetResourceTimingBufferSize,
             ),
         ];
-        let members: Vec<(String, Value)> = methods
+        let methods: Vec<(String, Value)> = methods
             .into_iter()
             .map(|(name, method)| {
                 let length = u32::from(!matches!(
@@ -2099,19 +2099,27 @@ impl ScriptRuntime {
                     self.native_function(Native::Window(method), name, length),
                 )
             })
-            .chain([
-                ("timeOrigin".to_string(), Value::Number(self.time_origin)),
-                ("timing".to_string(), timing),
-                ("navigation".to_string(), navigation),
-            ])
             .collect();
         let prototype = self.intrinsics.hosts["Performance"].clone();
         prototype
             .borrow_mut()
             .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
+        // the methods belong to the prototype, where a script that replaces one on the
+        // object still finds the original
+        for (name, method) in methods {
+            prototype
+                .borrow_mut()
+                .define(name, Property::hidden(method));
+        }
         let performance = self.new_event_target(prototype);
-        for (name, value) in members {
-            performance.borrow_mut().define(name, Property::data(value));
+        for (name, value) in [
+            ("timeOrigin", Value::Number(self.time_origin)),
+            ("timing", timing),
+            ("navigation", navigation),
+        ] {
+            performance
+                .borrow_mut()
+                .define(name.to_string(), Property::data(value));
         }
         Value::Object(performance)
     }

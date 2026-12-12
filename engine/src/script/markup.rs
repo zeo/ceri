@@ -273,13 +273,18 @@ impl ScriptRuntime {
             self.document_writes.remove(&root);
             return Ok(Value::Undefined);
         }
+        // the page's own document is left as it is: nothing here can put markup where its
+        // parser stands or build the page anew, and a script that goes on is worth more
+        // than one that stops
         if !made_by_script {
-            return Err(self.throw_value(super::dom_exception(
-                "InvalidStateError",
-                &format!(
-                    "Failed to execute '{name}' on 'Document': the page's own document cannot be written to."
-                ),
-            )));
+            self.push_console_entry(
+                "warn",
+                format!("document.{name} does nothing on the page's own document"),
+            );
+            return Ok(match name {
+                "open" => Value::Document,
+                _ => Value::Undefined,
+            });
         }
         let mut source = match name {
             "open" => String::new(),
@@ -364,37 +369,21 @@ impl ScriptRuntime {
         if let Some(existing) = self.dom_implementation.borrow().as_ref() {
             return existing.clone();
         }
-        let implementation = plain_object([
-            (
-                "createHTMLDocument".to_string(),
-                self.native_function(
-                    Native::Markup(MarkupMember::CreateHtmlDocument),
-                    "createHTMLDocument",
-                    0,
-                ),
-            ),
-            (
-                "createDocument".to_string(),
-                self.native_function(
-                    Native::Markup(MarkupMember::CreateDocument),
-                    "createDocument",
-                    2,
-                ),
-            ),
-            (
-                "createDocumentType".to_string(),
-                self.native_function(
-                    Native::Markup(MarkupMember::CreateDocumentType),
-                    "createDocumentType",
-                    3,
-                ),
-            ),
-            (
-                "hasFeature".to_string(),
-                self.native_function(Native::Markup(MarkupMember::HasFeature), "hasFeature", 0),
-            ),
-        ]);
-        let value = self.host_object(implementation, "DOMImplementation");
+        // the methods belong to the prototype, where a script that replaces one on the
+        // object still finds the original
+        let prototype = self.intrinsics.hosts["DOMImplementation"].clone();
+        for (name, member, length) in [
+            ("createHTMLDocument", MarkupMember::CreateHtmlDocument, 0),
+            ("createDocument", MarkupMember::CreateDocument, 2),
+            ("createDocumentType", MarkupMember::CreateDocumentType, 3),
+            ("hasFeature", MarkupMember::HasFeature, 0),
+        ] {
+            let method = self.native_function(Native::Markup(member), name, length);
+            prototype
+                .borrow_mut()
+                .define(name.to_string(), Property::hidden(method));
+        }
+        let value = self.host_object(plain_object([]), "DOMImplementation");
         *self.dom_implementation.borrow_mut() = Some(value.clone());
         value
     }

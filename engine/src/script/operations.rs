@@ -2756,6 +2756,21 @@ impl ScriptRuntime {
         }
     }
 
+    // the items of a storage area that show as its properties: those whose key names nothing
+    // the area inherits, such as getItem or length
+    pub(super) fn storage_items(&self, area: &Value) -> Vec<(String, String)> {
+        let Value::Storage(storage) = area else {
+            return Vec::new();
+        };
+        storage
+            .borrow()
+            .values
+            .iter()
+            .filter(|(key, _)| !self.inherits(area, key))
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect()
+    }
+
     // whether one of the value's prototypes has the property
     pub(super) fn inherits(&self, target: &Value, key: &str) -> bool {
         let mut current = self.prototype_of(target);
@@ -3094,11 +3109,10 @@ impl ScriptRuntime {
                 }
                 Ok(entries)
             }
-            Value::Storage(storage) => Ok(storage
-                .borrow()
-                .values
-                .iter()
-                .map(|(key, item)| (key.clone(), Value::String(item.clone().into())))
+            Value::Storage(_) => Ok(self
+                .storage_items(source)
+                .into_iter()
+                .map(|(key, item)| (key, Value::String(item.into())))
                 .collect()),
             other => enumerable_object_properties(other.clone()),
         }
@@ -3192,6 +3206,7 @@ impl ScriptRuntime {
             return self.own_enumerable_keys(value);
         }
         match value {
+            Value::Storage(_) => self.own_enumerable_keys(value),
             Value::Object(object) => {
                 // fast path: if no prototype in the chain has enumerable keys (the common case
                 // with Object.prototype), no shadowing is possible and no HashSet is needed
