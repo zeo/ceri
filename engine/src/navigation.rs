@@ -11779,6 +11779,24 @@ mod tests {
     }
 
     #[test]
+    fn an_element_holding_only_text_of_no_length_is_empty() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>p { display: block; margin: 0; height: 4px; width: 50px } p:empty { width: 10px }</style>
+            <p id="none"></p><p id="comment"><!-- c --></p><p id="space"> </p><p id="text"></p>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let widths = browser
+            .evaluate_script(
+                r#"document.getElementById("text").append("");
+                ["none", "comment", "space", "text"].map((id) => document.getElementById(id).offsetWidth).join()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(widths, "10,10,50,10");
+    }
+
+    #[test]
     fn kept_cascades_follow_classes_siblings_hover_and_inline_style() {
         let mut browser = Browser::new(bundle(
             r##"<style>#box { width: 50px; height: 20px } .wide #box { width: 70px }

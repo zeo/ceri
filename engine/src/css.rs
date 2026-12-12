@@ -17268,7 +17268,12 @@ impl PseudoClass {
                     .is_some_and(|position| pattern.matches(position))
             }
             Self::Empty => document.children(node).iter().all(|&child| {
-                matches!(document.kind(child), Some(crate::dom::NodeKind::Comment(_)))
+                use crate::dom::NodeKind;
+                match document.kind(child) {
+                    Some(NodeKind::Comment(_)) => true,
+                    Some(NodeKind::Text(text)) => text.is_empty(),
+                    _ => false,
+                }
             }),
             Self::PlaceholderShown => {
                 matches!(element.name.as_str(), "input" | "textarea")
