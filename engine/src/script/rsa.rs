@@ -143,8 +143,8 @@ impl BigUint {
     fn sub(&self, other: &Self) -> Self {
         let mut out = Vec::with_capacity(self.limbs.len());
         let mut borrow = 0u128;
-        for i in 0..self.limbs.len() {
-            let a = u128::from(self.limbs[i]);
+        for (i, &limb) in self.limbs.iter().enumerate() {
+            let a = u128::from(limb);
             let b = u128::from(*other.limbs.get(i).unwrap_or(&0)) + borrow;
             if a >= b {
                 out.push((a - b) as u64);

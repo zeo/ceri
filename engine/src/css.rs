@@ -22530,9 +22530,9 @@ pub(crate) fn apply_try_tactic(
             data.size_exprs.swap(0, 1);
             data.size_exprs.swap(2, 4);
             data.size_exprs.swap(3, 5);
-            for slot in 0..6 {
-                if let Some(expr) = data.size_exprs[slot].take() {
-                    data.size_exprs[slot] = Some(rewrite_anchor_expr(&expr, &map_side, &map_size));
+            for slot in data.size_exprs.iter_mut().take(6) {
+                if let Some(expr) = slot.take() {
+                    *slot = Some(rewrite_anchor_expr(&expr, &map_side, &map_size));
                 }
             }
             std::mem::swap(&mut style.align_self, &mut style.justify_self);
