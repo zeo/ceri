@@ -11998,6 +11998,47 @@ mod tests {
     }
 
     #[test]
+    fn kept_custom_properties_follow_what_a_registration_reads() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                @property --own { syntax: "<length>"; inherits: false; initial-value: 3px }
+                @property --em { syntax: "<length>"; inherits: true; initial-value: 0px }
+                #parent { --own: 9px }
+                #sized { --em: 2em; font-size: 10px }
+                b { display: block; height: 4px }
+                #parent b { width: var(--own) }
+                #sized b { width: var(--em) }
+            </style>
+            <div id="parent"></div><div id="sized"><b id="em"></b></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut read = |script: &str| {
+            browser
+                .evaluate_script(script)
+                .expect("the script should run")
+        };
+        assert_eq!(read(r#"document.getElementById("em").offsetWidth"#), "20");
+        // a child added under a parent that declares a property which does not inherit
+        assert_eq!(
+            read(
+                r#"const child = document.createElement("b");
+                document.getElementById("parent").append(child);
+                child.offsetWidth"#
+            ),
+            "3"
+        );
+        assert_eq!(
+            read(
+                r#"document.getElementById("sized").style.fontSize = "20px";
+                document.getElementById("em").offsetWidth"#
+            ),
+            "40"
+        );
+    }
+
+    #[test]
     fn kept_cascades_follow_classes_siblings_hover_and_inline_style() {
         let mut browser = Browser::new(bundle(
             r##"<style>#box { width: 50px; height: 20px } .wide #box { width: 70px }

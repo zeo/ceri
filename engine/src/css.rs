@@ -10867,14 +10867,15 @@ impl Stylesheet {
     }
 
     // what a kept pass is found again by: a shadow tree is written without the selector
-    // version hearing of it, so beside one any write asks what it reached
+    // version hearing of it and so is the font size a registered length reads, so beside
+    // either any write asks what it reached
     fn custom_property_key(&self, document: &Document) -> (u64, u64) {
         let any_write = !self.custom_props_follow_versions()
             || self.has_style_container_queries
             || document.has_registered_properties();
         if any_write {
             (document.version(), 0)
-        } else if document.has_shadow_roots() {
+        } else if document.has_shadow_roots() || self.has_registered_properties {
             (document.version(), document.custom_style_version())
         } else {
             (document.selector_version(), document.custom_style_version())
@@ -10961,8 +10962,13 @@ impl Stylesheet {
         state.root = cached_root;
         let shadows = document.has_shadow_roots();
         let unchanged = !dirty.iter().any(|&node| {
-            // a shadow tree's sheets and slots are not in the document's index
-            (shadows && document.shadow_host(document.tree_root(node)).is_some())
+            // a shadow tree's sheets and slots are not in the document's index, and they read
+            // the light tree under their host
+            (shadows
+                && (document.shadow_host(document.tree_root(node)).is_some()
+                    || document
+                        .ancestors(node)
+                        .any(|above| document.shadow_root(above).is_some())))
                 || document.element(node).is_some_and(|element| {
                     is_shadow_participant(document, node)
                         || self.may_declare_custom_property(document, node, element, state)
