@@ -761,33 +761,31 @@ fn predict(
     no_left: bool,
     no_top: bool,
 ) {
-    let top: Vec<i32> = (0..size)
-        .map(|x| i32::from(work[at - stride + x]))
-        .collect();
-    let left: Vec<i32> = (0..size)
-        .map(|y| i32::from(work[at + y * stride - 1]))
-        .collect();
+    let (mut top, mut left) = ([0_i32; 16], [0_i32; 16]);
+    for index in 0..size {
+        top[index] = i32::from(work[at - stride + index]);
+        left[index] = i32::from(work[at + index * stride - 1]);
+    }
+    let (top, left) = (&top[..size], &left[..size]);
     let corner = i32::from(work[at - stride - 1]);
     let shift = size.trailing_zeros();
+    let dc = match (no_top, no_left) {
+        (true, true) => 128,
+        (true, false) => ((left.iter().sum::<i32>() + (1 << (shift - 1))) >> shift) as u8,
+        (false, true) => ((top.iter().sum::<i32>() + (1 << (shift - 1))) >> shift) as u8,
+        (false, false) => {
+            ((top.iter().sum::<i32>() + left.iter().sum::<i32>() + (1 << shift)) >> (shift + 1))
+                as u8
+        }
+    };
     for y in 0..size {
-        for x in 0..size {
-            work[at + y * stride + x] = match mode {
+        let row = &mut work[at + y * stride..][..size];
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = match mode {
                 Mode::Vertical => top[x] as u8,
                 Mode::Horizontal => left[y] as u8,
                 Mode::TrueMotion => clip8(top[x] + left[y] - corner),
-                Mode::Dc => match (no_top, no_left) {
-                    (true, true) => 128,
-                    (true, false) => {
-                        ((left.iter().sum::<i32>() + (1 << (shift - 1))) >> shift) as u8
-                    }
-                    (false, true) => {
-                        ((top.iter().sum::<i32>() + (1 << (shift - 1))) >> shift) as u8
-                    }
-                    (false, false) => {
-                        ((top.iter().sum::<i32>() + left.iter().sum::<i32>() + (1 << shift))
-                            >> (shift + 1)) as u8
-                    }
-                },
+                Mode::Dc => dc,
             };
         }
     }
