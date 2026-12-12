@@ -11910,6 +11910,94 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_box_moves_a_has_answer_kept_from_a_write() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                b { display: block; height: 4px; width: 50px }
+                div:has(input:checked) > b { width: 21px }
+            </style>
+            <div><b id="b"></b><input type="checkbox" id="box"></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut width = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; document.getElementById("b").offsetWidth"#
+                ))
+                .expect("the script should run")
+        };
+        let append = r#"document.querySelector("div").append(document.createElement("i"))"#;
+        assert_eq!(width(append), "50");
+        assert_eq!(width(append), "50");
+        assert_eq!(
+            width(r#"document.getElementById("box").checked = true"#),
+            "21"
+        );
+        assert_eq!(width(append), "21");
+        assert_eq!(width(r#"document.getElementById("box").remove()"#), "50");
+    }
+
+    #[test]
+    fn custom_properties_are_kept_beside_a_shadow_root_and_a_registered_property() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                @property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }
+                .wide { --gap: 9px }
+                b { display: block; height: 4px; width: var(--gap) }
+            </style>
+            <div id="plain"></div><section id="at"><b id="b"></b></section><div id="host"></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut seen = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; document.getElementById("b").offsetWidth + "," + inner.offsetWidth"#
+                ))
+                .expect("the script should run")
+        };
+        let shadow = r#"globalThis.root = document.getElementById("host").attachShadow({ mode: "open" });
+            root.innerHTML = "<style>:host { --gap: 5px } u { display: block; width: var(--gap); height: 2px }</style><u></u>";
+            globalThis.inner = root.querySelector("u")"#;
+        assert_eq!(seen(shadow), "3,5");
+        crate::profile::enable(true);
+        assert_eq!(
+            seen(r#"document.getElementById("plain").textContent = "a""#),
+            "3,5"
+        );
+        assert_eq!(
+            seen(r#"document.getElementById("plain").className = "other""#),
+            "3,5"
+        );
+        let spared = crate::profile::phases();
+        assert_eq!(
+            seen(r#"document.getElementById("at").className = "wide""#),
+            "9,5"
+        );
+        assert_eq!(
+            seen(r#"root.querySelector("style").textContent += ":host { --gap: 7px }""#),
+            "9,7"
+        );
+        // the document's rule wins over the shadow tree's :host
+        assert_eq!(
+            seen(r#"document.getElementById("host").className = "wide""#),
+            "9,9"
+        );
+        crate::profile::enable(false);
+        let again = spared
+            .iter()
+            .find(|phase| phase.0 == "style: custom properties worked out again")
+            .map_or(0, |phase| phase.3);
+        assert_eq!(
+            again, 0,
+            "writes that declare nothing worked the properties out again"
+        );
+    }
+
+    #[test]
     fn kept_cascades_follow_classes_siblings_hover_and_inline_style() {
         let mut browser = Browser::new(bundle(
             r##"<style>#box { width: 50px; height: 20px } .wide #box { width: 70px }

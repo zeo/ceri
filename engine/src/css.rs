@@ -10765,16 +10765,12 @@ impl Stylesheet {
     // size it reads, so the last two are kept by the sheet, the document version and the state
     // they read; layout and transition sampling read different states
     pub(crate) fn populate_custom_properties(&self, document: &Document, state: &mut StyleState) {
+        // only a declaring element or one in or around a shadow tree adds to a pass, so the
+        // last one stands until a write reaches such an element
         let versioned = self.custom_props_follow_versions()
-            && !document.has_shadow_roots()
-            && !self.has_registered_properties
             && !self.has_style_container_queries
             && !document.has_registered_properties();
-        let document_key = if !versioned {
-            (document.version(), 0)
-        } else {
-            (document.selector_version(), document.custom_style_version())
-        };
+        let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
         let state_key = StyleState {
@@ -10870,6 +10866,21 @@ impl Stylesheet {
         });
     }
 
+    // what a kept pass is found again by: a shadow tree is written without the selector
+    // version hearing of it, so beside one any write asks what it reached
+    fn custom_property_key(&self, document: &Document) -> (u64, u64) {
+        let any_write = !self.custom_props_follow_versions()
+            || self.has_style_container_queries
+            || document.has_registered_properties();
+        if any_write {
+            (document.version(), 0)
+        } else if document.has_shadow_roots() {
+            (document.version(), document.custom_style_version())
+        } else {
+            (document.selector_version(), document.custom_style_version())
+        }
+    }
+
     fn custom_properties_unchanged_since(
         &self,
         document: &Document,
@@ -10948,10 +10959,14 @@ impl Stylesheet {
         }
         let saved_root = state.root;
         state.root = cached_root;
+        let shadows = document.has_shadow_roots();
         let unchanged = !dirty.iter().any(|&node| {
-            document.element(node).is_some_and(|element| {
-                self.may_declare_custom_property(document, node, element, state)
-            })
+            // a shadow tree's sheets and slots are not in the document's index
+            (shadows && document.shadow_host(document.tree_root(node)).is_some())
+                || document.element(node).is_some_and(|element| {
+                    is_shadow_participant(document, node)
+                        || self.may_declare_custom_property(document, node, element, state)
+                })
         });
         state.root = saved_root;
         unchanged
@@ -11026,13 +11041,7 @@ impl Stylesheet {
             return Some(animated);
         }
         let has_regs = self.has_registered_properties || document.has_registered_properties();
-        let versioned =
-            self.custom_props_follow_versions() && !document.has_shadow_roots() && !has_regs;
-        let document_key = if !versioned {
-            (document.version(), 0)
-        } else {
-            (document.selector_version(), document.custom_style_version())
-        };
+        let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
         let state_key = StyleState {
