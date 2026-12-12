@@ -6830,9 +6830,6 @@ impl ScriptRuntime {
                 "stream" => Ok(Value::builtin(Builtin::BlobStream(blob))),
                 _ => Err(runtime_error(format!("Blob has no property {property}"))),
             },
-            Value::BlobConstructor => {
-                Err(runtime_error(format!("Blob has no property {property}")))
-            }
             Value::File(file) => match property {
                 "size" => Ok(Value::Number(file.bytes.len() as f64)),
                 "type" => Ok(Value::String(file.mime_type.clone().into())),
@@ -6845,9 +6842,6 @@ impl ScriptRuntime {
                 "stream" => Ok(Value::builtin(Builtin::FileStream(file))),
                 _ => Err(runtime_error(format!("File has no property {property}"))),
             },
-            Value::FileConstructor => {
-                Err(runtime_error(format!("File has no property {property}")))
-            }
             Value::CanvasContext(context) => self.canvas_context_property(&context, property),
             Value::AbortController(controller) => match property {
                 "signal" => Ok(Value::AbortSignal(controller.borrow().signal.clone())),
@@ -6910,6 +6904,23 @@ impl ScriptRuntime {
                 "prototype" => Ok(Value::Object(self.intrinsics.hosts["Headers"].clone())),
                 _ => Err(runtime_error(format!("Headers has no property {property}"))),
             },
+            constructor @ (Value::FormDataConstructor
+            | Value::BlobConstructor
+            | Value::FileConstructor
+            | Value::AbortControllerConstructor
+            | Value::WorkerConstructor) => {
+                let name = match constructor {
+                    Value::FormDataConstructor => "FormData",
+                    Value::BlobConstructor => "Blob",
+                    Value::FileConstructor => "File",
+                    Value::AbortControllerConstructor => "AbortController",
+                    _ => "Worker",
+                };
+                match property {
+                    "prototype" => Ok(Value::Object(self.intrinsics.hosts[name].clone())),
+                    _ => Err(runtime_error(format!("{name} has no property {property}"))),
+                }
+            }
             Value::Request(request) => match property {
                 "url" => Ok(Value::String(request.url.to_string().into())),
                 "method" => Ok(Value::String(request.method.clone().into())),
@@ -22425,6 +22436,57 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("function|false||true|true|function|||true|321|321|1")
+        );
+    }
+
+    #[test]
+    fn form_data_blobs_files_abort_controllers_and_workers_have_prototypes() {
+        let document = document(r#"<p id="out"></p>"#);
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base should parse");
+        let mut runtime =
+            ScriptRuntime::with_resources(document.clone(), ResourceBundle::default(), base);
+        runtime
+            .execute(
+                r#"
+                const { entries, append, get } = FormData.prototype;
+                const form = new FormData();
+                append.call(form, "a", "1");
+                const blob = new Blob(["abc"], { type: "text/plain" });
+                const file = new File(["abcd"], "f.txt");
+                const size = Object.getOwnPropertyDescriptor(Blob.prototype, "size").get;
+                const controller = new AbortController();
+                const refuses = (call) => {
+                    try { call(); } catch (error) { return error instanceof TypeError; }
+                    return false;
+                };
+                document.getElementById("out").textContent = [
+                    get.call(form, "a"), [...entries.call(form)].join(";"),
+                    FormData.prototype[Symbol.iterator] === FormData.prototype.entries,
+                    FormData.prototype.constructor === FormData,
+                    Object.getPrototypeOf(form) === FormData.prototype,
+                    size.call(blob), size.call(file),
+                    Blob.prototype.slice.call(blob, 1).size,
+                    Object.getPrototypeOf(File.prototype) === Blob.prototype,
+                    Object.getOwnPropertyDescriptor(File.prototype, "name").get.call(file),
+                    Object.getOwnPropertyDescriptor(AbortController.prototype, "signal")
+                        .get.call(controller) === controller.signal,
+                    AbortController.prototype.abort.call(controller), controller.signal.aborted,
+                    typeof Worker.prototype.postMessage,
+                    refuses(() => get.call(blob, "a")), refuses(() => size.call(form)),
+                    refuses(() => Object.getOwnPropertyDescriptor(File.prototype, "name")
+                        .get.call(blob)),
+                    Object.prototype.toString.call(form), file instanceof Blob,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "1|a,1|true|true|true|3|4|2|true|f.txt|true||true|function|true|true|true\
+                 |[object FormData]|true"
+            )
         );
     }
 

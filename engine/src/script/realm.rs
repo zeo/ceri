@@ -216,6 +216,8 @@ pub(super) enum Native {
     // reads one property of an object of the named host interface, for the accessor that
     // interface's prototype has for it
     HostGetter(&'static str, &'static str),
+    // calls the named method of an object of the named host interface on that object
+    HostMethod(&'static str, &'static str),
     QuadConstructor,
     Locale(super::locale::LocaleMember),
     DisplayNames(super::displaynames::DisplayMember),
@@ -414,6 +416,49 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("Attr", &["name", "value", "ownerElement"]),
+    ("Blob", &["size", "type"]),
+    ("File", &["name", "lastModified"]),
+    ("AbortController", &["signal"]),
+];
+
+// interfaces whose objects answer their methods themselves, each with the interface it
+// inherits from and the methods its prototype has to hand out for calls through it
+type HostClass = (
+    &'static str,
+    Option<&'static str>,
+    &'static [(&'static str, u32)],
+);
+const HOST_CLASSES: &[HostClass] = &[
+    (
+        "FormData",
+        None,
+        &[
+            ("append", 2),
+            ("delete", 1),
+            ("get", 1),
+            ("getAll", 1),
+            ("has", 1),
+            ("set", 2),
+            ("keys", 0),
+            ("values", 0),
+            ("forEach", 1),
+            ("entries", 0),
+        ],
+    ),
+    (
+        "Blob",
+        None,
+        &[
+            ("slice", 0),
+            ("text", 0),
+            ("arrayBuffer", 0),
+            ("bytes", 0),
+            ("stream", 0),
+        ],
+    ),
+    ("File", Some("Blob"), &[]),
+    ("AbortController", None, &[("abort", 0)]),
+    ("Worker", None, &[("postMessage", 1), ("terminate", 0)]),
 ];
 
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
@@ -2527,6 +2572,32 @@ fn init_intl_and_hosts(
         build.value(&proto, "constructor", ctor);
         hosts.insert(name, proto);
     }
+    for (interface, parent, methods) in HOST_CLASSES {
+        let proto = plain(parent.map_or(object_prototype, |parent| &hosts[parent]));
+        build.value(&proto, "@@toStringTag", Value::String((*interface).into()));
+        let constructor = match *interface {
+            "FormData" => Value::FormDataConstructor,
+            "Blob" => Value::BlobConstructor,
+            "File" => Value::FileConstructor,
+            "AbortController" => Value::AbortControllerConstructor,
+            _ => Value::WorkerConstructor,
+        };
+        build.value(&proto, "constructor", constructor);
+        for (name, length) in *methods {
+            build.method(&proto, name, Native::HostMethod(interface, name), *length);
+        }
+        if *interface == "FormData" {
+            let entries = proto
+                .borrow()
+                .get("entries")
+                .cloned()
+                .expect("entries was just defined");
+            proto
+                .borrow_mut()
+                .define("@@iterator".to_string(), Property::hidden(entries));
+        }
+        hosts.insert(interface, proto);
+    }
     for (interface, names) in HOST_GETTERS {
         for name in *names {
             build.getter(
@@ -3329,6 +3400,18 @@ impl ScriptRuntime {
                     .is_some_and(|alive| Rc::ptr_eq(&alive, bytes))
             })
             .map(|(_, object)| object.clone())
+    }
+
+    fn is_host_instance(&self, value: &Value, interface: &str) -> bool {
+        let wanted = &self.intrinsics.hosts[interface];
+        let mut prototype = self.prototype_of(value);
+        while let Some(current) = prototype {
+            if ObjectHandle::ptr_eq(&current, wanted) {
+                return true;
+            }
+            prototype = current.borrow().prototype.clone();
+        }
+        false
     }
 
     pub(super) fn own_property_of(
@@ -4231,23 +4314,27 @@ impl ScriptRuntime {
                 Value::Navigator => Ok(self.member_navigator(name)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
-            Native::HostGetter(interface, name) => {
-                let belongs = self.prototype_of(&this).is_some_and(|prototype| {
-                    ObjectHandle::ptr_eq(&prototype, &self.intrinsics.hosts[*interface])
-                });
-                match &this {
-                    _ if !belongs => Err(self.type_error("Illegal invocation")),
-                    // an object keeps these as its own values, and reading it any other
-                    // way would come back to this getter
-                    Value::Object(_) => Ok(match self.own_property_of(&this, name)? {
-                        Some(Property {
-                            slot: Slot::Data(value),
-                            ..
-                        }) => value,
-                        _ => Value::Null,
-                    }),
-                    _ => self.get_property(&this, name),
+            Native::HostGetter(interface, name) => match &this {
+                _ if !self.is_host_instance(&this, interface) => {
+                    Err(self.type_error("Illegal invocation"))
                 }
+                // an object keeps these as its own values, and reading it any other way
+                // would come back to this getter
+                Value::Object(_) => Ok(match self.own_property_of(&this, name)? {
+                    Some(Property {
+                        slot: Slot::Data(value),
+                        ..
+                    }) => value,
+                    _ => Value::Null,
+                }),
+                _ => self.get_property(&this, name),
+            },
+            Native::HostMethod(interface, name) => {
+                if matches!(this, Value::Object(_)) || !self.is_host_instance(&this, interface) {
+                    return Err(self.type_error("Illegal invocation"));
+                }
+                let method = self.get_property(&this, name)?;
+                self.call_function(method, this, arguments)
             }
             Native::String(method) => self.call_string_method_slice(*method, &this, &arguments),
             // an index nothing was put at leaves a method as undefined
