@@ -7168,15 +7168,10 @@ impl Style {
             overscroll_behavior: [OverscrollBehavior::Auto; 2],
             cached_text: CachedTextId(None),
         };
-        match name {
-            // the canvas behind a page is white unless the page says otherwise
-            "body" => style.background = Color::WHITE,
-            // collapsing and spacing do not inherit into a table from outside it
-            "table" => {
-                style.border_spacing = (0.0, 0.0);
-                style.border_collapse = false;
-            }
-            _ => {}
+        // collapsing and spacing do not inherit into a table from outside it
+        if name == "table" {
+            style.border_spacing = (0.0, 0.0);
+            style.border_collapse = false;
         }
         style
     }

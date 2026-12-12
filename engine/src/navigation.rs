@@ -13434,6 +13434,31 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_body_has_no_background_of_its_own_over_the_white_canvas() {
+        let size = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let painted = |head: &str| {
+            let mut browser = Browser::new(bundle(&format!("{head}<p>x</p>")));
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let body = browser
+                .evaluate_script("getComputedStyle(document.body).backgroundColor")
+                .expect("the script should run");
+            assert_eq!(body, "rgba(0, 0, 0, 0)");
+            let canvas = browser.paint(size).expect("the page should paint");
+            pixel_at(&canvas, 150, 150)
+        };
+        assert_eq!(painted(""), [255, 255, 255, 255]);
+        assert_eq!(
+            painted("<style>html { background: rgb(24, 25, 27) }</style>"),
+            [24, 25, 27, 255]
+        );
+    }
+
+    #[test]
     fn a_stylesheet_that_leaves_something_open_ends_with_itself() {
         let mut resources = bundle(
             r##"<style>:root { --unclosed: 1px; </style>
