@@ -1168,27 +1168,37 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLAreaElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("alt", Attr("alt")),
+            ("coords", Attr("coords")),
+            ("shape", Attr("shape")),
+            ("target", Attr("target")),
+            ("download", Attr("download")),
+            ("ping", Attr("ping")),
+            ("rel", Attr("rel")),
+            ("referrerPolicy", Attr("referrerpolicy")),
+            ("href", Url("href")),
+        ],
     },
     Interface {
         name: "HTMLBRElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("clear", Attr("clear"))],
     },
     Interface {
         name: "HTMLBaseElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("href", Url("href")), ("target", Attr("target"))],
     },
     Interface {
         name: "HTMLDListElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("compact", Flag("compact"))],
     },
     Interface {
         name: "HTMLDataElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("value", Attr("value"))],
     },
     Interface {
         name: "HTMLDataListElement",
@@ -1198,27 +1208,40 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLEmbedElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("src", Url("src")),
+            ("type", Attr("type")),
+            ("width", Attr("width")),
+            ("height", Attr("height")),
+            ("align", Attr("align")),
+            ("name", Attr("name")),
+        ],
     },
     Interface {
         name: "HTMLHRElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("align", Attr("align")),
+            ("color", Attr("color")),
+            ("noShade", Flag("noshade")),
+            ("size", Attr("size")),
+            ("width", Attr("width")),
+        ],
     },
     Interface {
         name: "HTMLLegendElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align"))],
     },
     Interface {
         name: "HTMLMapElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("name", Attr("name"))],
     },
     Interface {
         name: "HTMLMenuElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("compact", Flag("compact"))],
     },
     Interface {
         name: "HTMLMeterElement",
@@ -1228,17 +1251,24 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLModElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("cite", Url("cite")), ("dateTime", Attr("datetime"))],
     },
     Interface {
         name: "HTMLObjectElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("data", Url("data")),
+            ("type", Attr("type")),
+            ("name", Attr("name")),
+            ("width", Attr("width")),
+            ("height", Attr("height")),
+            ("useMap", Attr("usemap")),
+        ],
     },
     Interface {
         name: "HTMLOutputElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("name", Attr("name"))],
     },
     Interface {
         name: "HTMLProgressElement",
@@ -1248,27 +1278,27 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLQuoteElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("cite", Url("cite"))],
     },
     Interface {
         name: "HTMLTableCaptionElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align"))],
     },
     Interface {
         name: "HTMLTableColElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align")), ("width", Attr("width"))],
     },
     Interface {
         name: "HTMLTableSectionElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align"))],
     },
     Interface {
         name: "HTMLTimeElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("dateTime", Attr("datetime"))],
     },
     Interface {
         name: "HTMLTitleElement",

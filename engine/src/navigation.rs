@@ -12939,6 +12939,22 @@ A</div>
                     title: document.title === "t",
                     named: Object.prototype.toString.call(document.createElement("br"))
                         === "[object HTMLBRElement]",
+                    reflected: (() => {
+                        const base = document.createElement("base");
+                        base.href = "/under/";
+                        base.target = "_top";
+                        const mod = document.createElement("del");
+                        mod.dateTime = "2026-12-12";
+                        const rule = document.createElement("hr");
+                        rule.noShade = true;
+                        const href = Object.getOwnPropertyDescriptor(HTMLBaseElement.prototype, "href");
+                        return base.getAttribute("href") === "/under/"
+                            && base.href === "https://app.ceri.invalid/under/"
+                            && base.getAttribute("target") === "_top"
+                            && mod.getAttribute("datetime") === "2026-12-12"
+                            && rule.hasAttribute("noshade") && rule.noShade === true
+                            && typeof href.get === "function" && typeof href.set === "function";
+                    })(),
                 };
                 wrong.concat(Object.entries(chains).filter(([, ok]) => !ok).map(([name]) => name))
                     .join()"#,
