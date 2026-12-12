@@ -2306,6 +2306,12 @@ impl EngineHost {
                 // the embedder sends Click for the primary button alone; the others click here
                 if button != PointerButton::Primary && pressed_here {
                     handled |= self.browser.dispatch_at(self.viewport, x, y, "auxclick")?;
+                    // the page's cue to open a menu of its own, there being no built-in one
+                    if button == PointerButton::Secondary {
+                        handled |= self
+                            .browser
+                            .dispatch_at(self.viewport, x, y, "contextmenu")?;
+                    }
                 }
                 InputResult {
                     handled: handled || released.is_some(),
@@ -3086,12 +3092,12 @@ mod tests {
     }
 
     #[test]
-    fn a_press_and_release_of_another_button_is_an_auxclick() {
+    fn a_press_and_release_of_another_button_is_an_auxclick_and_the_secondary_asks_for_a_menu() {
         let browser = Browser::new(bundle(
             r#"<div id="box" style="width: 100px; height: 60px"></div><p id="status"></p>
             <script>
                 const status = document.getElementById("status");
-                for (const type of ["mouseup", "auxclick", "click"]) {
+                for (const type of ["mouseup", "auxclick", "contextmenu", "click"]) {
                     document.getElementById("box").addEventListener(type, (event) => {
                         status.textContent += `${type}:${event.button}:${event.constructor.name} `;
                     });
@@ -3132,8 +3138,8 @@ mod tests {
             document.element_text_content(status).as_deref(),
             Some(
                 "mouseup:1:MouseEvent auxclick:1:PointerEvent mouseup:2:MouseEvent \
-                 auxclick:2:PointerEvent mouseup:1:MouseEvent mouseup:0:MouseEvent \
-                 click:0:PointerEvent "
+                 auxclick:2:PointerEvent contextmenu:2:PointerEvent mouseup:1:MouseEvent \
+                 mouseup:0:MouseEvent click:0:PointerEvent "
             )
         );
     }

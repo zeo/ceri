@@ -325,6 +325,7 @@ mod platform {
                 for row in [2, 3, 4, 5, 9] {
                     choose(row);
                 }
+                assert!(!GetMenu(window).is_invalid());
                 assert_eq!(*seen.lock().expect("seen"), ["open", "wrap"]);
                 attach(window, Vec::new(), Arc::new(|_| {}));
                 assert!(GetMenu(window).is_invalid());
