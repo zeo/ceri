@@ -190,13 +190,14 @@ impl ScriptRuntime {
                 let Some((url, text)) = load(&reference, self) else {
                     return false;
                 };
-                self.execute_module_reporting(&text, url, &mut loader)
+                self.execute_module_reporting(&text, url, None, &mut loader)
             }
             ScriptSource::InlineModule(text) => {
                 if !self.permits_script(node, Some(&text), None) {
                     return false;
                 }
-                self.execute_module_reporting(&text, base.clone(), &mut loader)
+                let key = self.inline_module_key();
+                self.execute_module_reporting(&text, base.clone(), Some(key), &mut loader)
             }
             ScriptSource::Inline(_) | ScriptSource::ImportMap(_) => Ok(()),
         };

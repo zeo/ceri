@@ -5286,17 +5286,19 @@ impl Browser {
                 Ok(())
             }
             ScriptSource::InlineModule(source) => {
-                runtime.execute_module_reporting(source, base.clone(), module_loader)
+                let key = runtime.inline_module_key();
+                runtime.execute_module_reporting(source, base.clone(), Some(key), module_loader)
             }
             ScriptSource::ExternalModule(reference) => {
-                let (loaded_url, resource) = if let Some((mime_type, body)) =
+                let (loaded_url, key, resource) = if let Some((mime_type, body)) =
                     crate::image::decode_data_url(reference.trim())
                 {
-                    (base.clone(), Resource::new(mime_type, body))
+                    let key = Some(reference.trim().to_string());
+                    (base.clone(), key, Resource::new(mime_type, body))
                 } else {
                     let url = base.resolve(reference)?;
                     let LoadedResource { url, resource } = self.load_subresource_with_url(&url)?;
-                    (url, resource)
+                    (url, None, resource)
                 };
                 if !is_javascript(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {
@@ -5306,7 +5308,7 @@ impl Browser {
                 }
                 let source = String::from_utf8(resource.body)
                     .map_err(|_| NavigationError::InvalidUtf8(loaded_url.path().to_string()))?;
-                runtime.execute_module_reporting(&source, loaded_url, module_loader)
+                runtime.execute_module_reporting(&source, loaded_url, key, module_loader)
             }
         };
         ran.map_err(|error| NavigationError::Script(error.to_string()))
@@ -14923,6 +14925,40 @@ rustup</i></span></p>
         // the root's map, and one for the items under it, which all declare alike
         assert!(made() <= 3, "made {} maps for 201 elements", made());
         crate::profile::enable(false);
+    }
+
+    #[test]
+    fn module_scripts_without_an_address_each_run_and_data_urls_import() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><p id="result"></p>
+            <script>window.seen = [];</script>
+            <script type="module">seen.push("inline one");</script>
+            <script type="module">seen.push("inline two");</script>
+            <script type="module" src="data:text/javascript,seen.push('data one')"></script>
+            <script type="module" src="data:text/javascript,seen.push('data two')"></script>
+            <script>
+              const five = "data:text/javascript,seen.push('evaluated'); export default 5";
+              import(five)
+                .then((first) => import(five).then((again) => seen.push("import " + first.default + " " + (first === again))))
+                .then(() => import("data:text/plain,nothing"))
+                .catch((error) => seen.push(error.message));
+              setTimeout(() => { document.getElementById("result").textContent = seen.join(", "); }, 50);
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(100).expect("time should advance");
+        let page = browser.page.as_ref().expect("page");
+        let document = page.document.borrow();
+        let result = document.find_element_by_id("result").expect("result");
+        assert_eq!(
+            document.element_text_content(result).as_deref(),
+            Some(
+                "inline one, inline two, data one, data two, evaluated, import 5 true, \
+                 a data: module has unsupported MIME type text/plain"
+            )
+        );
     }
 
     #[test]

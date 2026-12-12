@@ -1581,6 +1581,7 @@ pub struct ScriptRuntime {
     builtins_only: Cell<bool>,
     // document.readyState; a page that navigation loads starts at loading
     ready_state: Cell<&'static str>,
+    inline_modules: u64,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -2946,6 +2947,7 @@ impl ScriptRuntime {
             navigator_overrides: HashMap::default(),
             builtins_only: Cell::new(false),
             ready_state: Cell::new("complete"),
+            inline_modules: 0,
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -3599,7 +3601,7 @@ impl ScriptRuntime {
             provider: provider.as_deref(),
             policies: &policies,
         };
-        let outcome = self.execute_module_graph(source, url, &mut loader);
+        let outcome = self.execute_module_graph(source, url, None, &mut loader);
         self.clear_script_origin();
         if outcome.is_err() {
             self.pending_exception = None;
@@ -4019,14 +4021,23 @@ impl ScriptRuntime {
         self.pump_workers().map(|_| ())
     }
 
+    // the key a module script written in the page is kept under: each runs, however many
+    // share the page's address
+    pub(crate) fn inline_module_key(&mut self) -> String {
+        self.inline_modules += 1;
+        format!("inline:{}", self.inline_modules)
+    }
+
+    // key names a module that has no address of its own; what it imports resolves against url
     pub(crate) fn execute_module_reporting<L: ModuleSourceLoader>(
         &mut self,
         source: &str,
         url: AppUrl,
+        key: Option<String>,
         loader: &mut L,
     ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let outcome = self.execute_module_graph(source, url, loader);
+        let outcome = self.execute_module_graph(source, url, key, loader);
         self.clear_script_origin();
         if let Err(error) = outcome {
             self.report_exception(error);
@@ -4041,7 +4052,7 @@ impl ScriptRuntime {
         loader: &mut L,
     ) -> Result<ModuleNamespace, ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let namespace = self.execute_module_graph(source, url, loader)?;
+        let namespace = self.execute_module_graph(source, url, None, loader)?;
         self.drain_microtasks()?;
         Ok(namespace)
     }
@@ -4055,11 +4066,54 @@ impl ScriptRuntime {
     ) -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
         let reference = reference.string_value();
         let mapped = self.import_map.resolve(&reference, &base_url);
-        let url = base_url
-            .resolve(mapped.as_deref().unwrap_or(&reference))
-            .map_err(|error| runtime_error(error.to_string()))?;
+        let target = mapped.as_deref().unwrap_or(&reference);
         let import_type = parse_dynamic_import_type(attributes)?;
         let policies = self.content_security_policy();
+        if import_type.is_none()
+            && let Some((mime_type, body)) = crate::image::decode_data_url(target.trim())
+        {
+            let key = target.trim().to_string();
+            let check = policies.url(Directive::ScriptElem, &key, Initiator::default());
+            let permitted = self.permits(check);
+            self.report_refusals();
+            if !permitted {
+                return Err(runtime_error(
+                    "a data: module was refused by the content security policy",
+                ));
+            }
+            if let Some(cached) = self.module_cache.get(&key).cloned() {
+                let promises = self.start_cached_module_evaluation(&key, defer_phase);
+                return Ok((cached, promises));
+            }
+            let resource = Resource::new(mime_type, body);
+            if !is_javascript(&resource) {
+                return Err(runtime_error(format!(
+                    "a data: module has unsupported MIME type {}",
+                    resource.mime_type()
+                )));
+            }
+            let source = String::from_utf8(resource.body().to_vec())
+                .map_err(|_| runtime_error("a data: module is not UTF-8"))?;
+            let resources = self.resources.clone().unwrap_or_default();
+            let provider = self.resource_provider.clone();
+            let mut loader = RuntimeModuleLoader {
+                resources: &resources,
+                provider: provider.as_deref(),
+                policies: &policies,
+            };
+            let result = self.load_and_start_module_graph(
+                &source,
+                base_url,
+                Some(key),
+                &mut loader,
+                defer_phase,
+            );
+            self.report_refusals();
+            return result;
+        }
+        let url = base_url
+            .resolve(target)
+            .map_err(|error| runtime_error(error.to_string()))?;
         let refused = permit_module(&policies, &url);
         self.report_refusals();
         refused?;
@@ -4111,7 +4165,7 @@ impl ScriptRuntime {
                     policies: &policies,
                 };
                 let result =
-                    self.load_and_start_module_graph(&source, url, &mut loader, defer_phase);
+                    self.load_and_start_module_graph(&source, url, None, &mut loader, defer_phase);
                 self.report_refusals();
                 result
             }
@@ -20151,6 +20205,7 @@ impl ScriptRuntime {
             navigator_overrides: _,
             builtins_only: _,
             ready_state: _,
+            inline_modules: _,
             document_writes: _,
             scroll_offsets: _,
             cookies: _,

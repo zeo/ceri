@@ -160,9 +160,11 @@ impl ScriptRuntime {
         &mut self,
         source: &str,
         url: AppUrl,
+        key: Option<String>,
         loader: &mut L,
     ) -> Result<ModuleNamespace, ScriptError> {
-        let (namespace, promises) = self.load_and_start_module_graph(source, url, loader, false)?;
+        let (namespace, promises) =
+            self.load_and_start_module_graph(source, url, key, loader, false)?;
         for promise in &promises {
             promise.borrow_mut().handled = true;
         }
@@ -181,17 +183,20 @@ impl ScriptRuntime {
         Ok(namespace)
     }
 
+    // a module that has no address of its own, such as an inline one or one from a data: URL,
+    // is kept under the key given for it and resolves what it imports against url
     pub(super) fn load_and_start_module_graph<L: ModuleSourceLoader>(
         &mut self,
         source: &str,
         url: AppUrl,
+        key: Option<String>,
         loader: &mut L,
         defer_phase: bool,
     ) -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
-        let key = url.to_string();
+        let key = key.unwrap_or_else(|| url.to_string());
         if !self.module_cache.contains_key(&key) {
             let mut graph = ModuleGraph::default();
-            self.instantiate(&mut graph, source, url, loader)?;
+            self.instantiate(&mut graph, source, url, key.clone(), loader)?;
             self.link(&mut graph)?;
             let keys = graph.order.clone();
             for current in &keys {
@@ -906,9 +911,9 @@ impl ScriptRuntime {
         graph: &mut ModuleGraph,
         source: &str,
         url: AppUrl,
+        key: String,
         loader: &mut L,
     ) -> Result<(), ScriptError> {
-        let key = url.to_string();
         let module = parser::parse_module(source)?;
         let mut module = compiler::Compiler::new(source).compile_module(&module)?;
         module.code.set_url(&Rc::new(url.clone()));
@@ -1042,7 +1047,13 @@ impl ScriptRuntime {
                         let dependency_source = String::from_utf8(bytes).map_err(|_| {
                             runtime_error(format!("module {} is not UTF-8", dependency_url.path()))
                         })?;
-                        self.instantiate(graph, &dependency_source, dependency_url, loader)?;
+                        self.instantiate(
+                            graph,
+                            &dependency_source,
+                            dependency_url,
+                            dep.clone(),
+                            loader,
+                        )?;
                     } else {
                         self.instantiate_synthetic(graph, bytes, dependency_url, &kind)?;
                     }
