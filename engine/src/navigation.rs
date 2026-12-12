@@ -12013,6 +12013,52 @@ mod tests {
     }
 
     #[test]
+    fn custom_properties_are_kept_when_has_moves_only_rules_that_declare_none() {
+        let page = |rule: &str| {
+            let mut browser = Browser::new(bundle(&format!(
+                r##"<style>
+                    :root {{ --w: 10px }}
+                    {rule}
+                    b {{ display: block; height: 4px; width: var(--w) }}
+                </style>
+                <div id="plain"></div><section><b id="b"></b></section>"##
+            )));
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            browser
+        };
+        let seen = |browser: &mut Browser, script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; document.getElementById("b").offsetWidth + "," + document.getElementById("b").offsetHeight"#
+                ))
+                .expect("the script should run")
+        };
+        let again = || {
+            crate::profile::phases()
+                .iter()
+                .find(|phase| phase.0 == "style: custom properties worked out again")
+                .map_or(0, |phase| phase.3)
+        };
+        let toggle = r#"document.getElementById("plain").classList.toggle("on")"#;
+
+        let mut browser = page("html:has(.on) b { height: 6px }");
+        assert_eq!(seen(&mut browser, "0"), "10,4");
+        crate::profile::enable(true);
+        assert_eq!(seen(&mut browser, toggle), "10,6");
+        assert_eq!(seen(&mut browser, toggle), "10,4");
+        assert_eq!(again(), 0, "a :has() rule declaring nothing cost a pass");
+        crate::profile::enable(false);
+
+        // a rule that declares one through :has() is still followed
+        let mut browser = page("html:has(.on) section { --w: 30px }");
+        assert_eq!(seen(&mut browser, "0"), "10,4");
+        assert_eq!(seen(&mut browser, toggle), "30,4");
+        assert_eq!(seen(&mut browser, toggle), "10,4");
+    }
+
+    #[test]
     fn kept_custom_properties_follow_what_a_registration_reads() {
         let mut browser = Browser::new(bundle(
             r##"<style>

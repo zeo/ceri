@@ -7252,6 +7252,8 @@ pub struct Stylesheet {
     reads_unversioned: bool,
     // whether any rule declaring a custom property reads text nodes or the style attribute
     custom_props_read_unversioned: bool,
+    // how far a write can move which elements the rules declaring custom properties match
+    custom_props_reach: SelectorReach,
     reach: SelectorReach,
     // what an attribute change must touch for a sibling selector to see it, as the document
     // names its changes
@@ -9766,6 +9768,26 @@ impl Stylesheet {
                         .any(Selector::reads_unversioned)
                 })
         });
+        let custom_props_reach =
+            custom_rules
+                .iter()
+                .flat_map(|&index| {
+                    let rule = &rules[index];
+                    rule.selectors.iter().chain(
+                        rule_scope_slice(rule, &scope_chains)
+                            .iter()
+                            .flat_map(|scope| {
+                                scope
+                                    .start
+                                    .iter()
+                                    .flatten()
+                                    .chain(scope.end.iter().flatten())
+                            }),
+                    )
+                })
+                .map(Selector::reach)
+                .max()
+                .unwrap_or_default();
         let content_rules = generated_content_rules(&rules);
         let has_generated_content = !content_rules.is_empty();
         let has_transitions = rules
@@ -9874,6 +9896,7 @@ impl Stylesheet {
             media: media_lists(&rules),
             reads_unversioned: reads_unversioned(&rules, &scope_chains),
             custom_props_read_unversioned,
+            custom_props_reach,
             reach: selector_reach(&rules, &scope_chains),
             sibling_keys: sibling_keys(&rules, &scope_chains),
             cascades: RefCell::default(),
@@ -10898,7 +10921,10 @@ impl Stylesheet {
                 && cached_root.is_none_or(|root| document.is_connected(root));
         }
         let mut roots = Vec::with_capacity(written.len());
-        let mut reach = self.selector_reach();
+        // only the rules that declare a custom property decide where one is declared
+        let mut reach = self
+            .custom_props_reach
+            .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
         let has_written_element = written.iter().any(|&node| document.element(node).is_some());
         if reach == SelectorReach::Anywhere && has_written_element {
             let Some(has_roots) = self.has_reach(
