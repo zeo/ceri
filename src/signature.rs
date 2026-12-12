@@ -1082,6 +1082,59 @@ pub fn verify_artifact_signature_bytes(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
+pub fn sign_artifact_bytes_with_meta(
+    artifact_name: &str,
+    artifact_bytes: &[u8],
+    identifier: &str,
+    app_version: &str,
+    target_os: &str,
+    target_arch: &str,
+    source_date_epoch: Option<u64>,
+    seed: &[u8; 32],
+) -> Result<(DetachedSignatureEnvelope, Vec<u8>), String> {
+    let sha256_hex = hex_encode(&sha256(artifact_bytes));
+    let sha512_hex = hex_encode(&sha512(artifact_bytes));
+    let size = artifact_bytes.len() as u64;
+    let public_key = ed25519_public_key(seed);
+    let key_id = ed25519_key_id(&public_key);
+    let payload = detached_signing_payload(
+        "ed25519",
+        &key_id,
+        artifact_name,
+        identifier,
+        app_version,
+        target_os,
+        target_arch,
+        source_date_epoch,
+        size,
+        Some(&sha256_hex),
+        &sha512_hex,
+    )?;
+    let signature = ed25519_sign(seed, &payload);
+    let envelope = DetachedSignatureEnvelope {
+        version: DETACHED_SIG_VERSION,
+        algorithm: "ed25519".to_string(),
+        key_id,
+        artifact: artifact_name.to_string(),
+        identifier: identifier.to_string(),
+        app_version: app_version.to_string(),
+        target_os: target_os.to_string(),
+        target_arch: target_arch.to_string(),
+        source_date_epoch,
+        size,
+        sha256: Some(sha256_hex),
+        sha512: sha512_hex,
+        public_key: hex_encode(&public_key),
+        signature: hex_encode(&signature),
+    };
+    let mut json = serde_json::to_vec_pretty(&envelope)
+        .map_err(|e| format!("failed to serialize detached signature: {e}"))?;
+    json.push(b'\n');
+    Ok((envelope, json))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

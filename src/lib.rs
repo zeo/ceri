@@ -38,6 +38,7 @@ mod shortcut;
 pub mod signature;
 mod taskbar;
 mod tray;
+mod update;
 #[cfg(feature = "media")]
 mod video;
 
@@ -73,6 +74,7 @@ pub use print::PdfPrintProvider;
 pub use shortcut::{GlobalShortcuts, ShortcutState};
 pub use taskbar::Progress;
 pub use tray::{MenuItem, Tray, TrayConfig, TrayEvent};
+pub use update::{Update, Updater};
 
 // warms hardware video decoding on a background thread when an app knows a window will play
 // video, keeping tray-only and non-video apps free of gpu and media libraries

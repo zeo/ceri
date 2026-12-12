@@ -180,6 +180,19 @@ Scrollbars behave like native scrollbars: the wheel scrolls from anywhere over t
 
 Beyond the page, an app gets the desktop parts most Tauri apps lean on: windows that can be frameless, transparent, shadowless, click-through, kept out of screen capture or opened without taking focus, and able to remember where they were; a tray icon with check items and submenus; the system's file, folder and message dialogs, with buttons named as the app likes; notifications, start at login, global shortcuts, deep links and a single instance; files dropped on a window; and the Windows high contrast palette, which pages see through `forced-colors`.
 
+### Updates
+
+`ceri_bundle --sign-key` writes a `.sig` file beside the setup or package it builds. That file is the update feed: it names the app, the version, the target and the digest of the build, signed with the Ed25519 key. Upload both under a fixed https address and point the app at the `.sig`:
+
+```rust
+let updater = Updater::new("Notes", env!("CARGO_PKG_VERSION"), "https://example.com/notes/Notes-setup.exe.sig", PUBLIC_KEY_HEX)?;
+if let Some(update) = updater.check()? {
+    update.install()?;
+}
+```
+
+`check` downloads the signature, stops when its version is not newer than the running one (versions are numbers joined by dots), then downloads the build from the same address less `.sig` and keeps it only if the key compiled into the app signed those exact bytes for this app, operating system and architecture. Anything else is an error and nothing is written. It waits on the network, so call it from a `blocking_command` or a thread of the app's own. On Windows `install` runs the setup silently and returns when the files are replaced, so the new version is what starts next; the app chooses whether to restart itself. On Linux `install` returns an error naming the checked package at `update.path()`, since installing a package needs rights the app does not have.
+
 ### Protocols
 
 `App::protocol` gives the app an origin of its own that a Rust handler answers, for data made on demand or too large to pass through a command: thumbnails, database rows, a file read in ranges.
