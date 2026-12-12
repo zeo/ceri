@@ -259,6 +259,63 @@ impl ScriptRuntime {
         }
     }
 
+    // document.open, write, writeln and close, for a document a script made: what has been
+    // written since it was opened is parsed again as a whole each time, which leaves the
+    // tree a parser fed piece by piece would have built
+    pub(super) fn write_document(
+        &mut self,
+        root: NodeId,
+        made_by_script: bool,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if name == "close" {
+            self.document_writes.remove(&root);
+            return Ok(Value::Undefined);
+        }
+        if !made_by_script {
+            return Err(self.throw_value(super::dom_exception(
+                "InvalidStateError",
+                &format!(
+                    "Failed to execute '{name}' on 'Document': the page's own document cannot be written to."
+                ),
+            )));
+        }
+        let mut source = match name {
+            "open" => String::new(),
+            _ => self.document_writes.remove(&root).unwrap_or_default(),
+        };
+        if name != "open" {
+            for argument in arguments {
+                source.push_str(&self.coerce_string(argument.clone())?);
+            }
+            if name == "writeln" {
+                source.push('\n');
+            }
+        }
+        let parsed = {
+            let mut document = self.document.borrow_mut();
+            for child in document.children(root).to_vec() {
+                document.remove(child);
+            }
+            match name {
+                "open" => Ok(()),
+                _ => document.parse_document(&source, true).map(|parsed| {
+                    for child in document.children(parsed).to_vec() {
+                        document.remove(child);
+                        let _ = document.append_child(root, child);
+                    }
+                }),
+            }
+        };
+        parsed.map_err(|error| self.type_error(error.message))?;
+        self.document_writes.insert(root, source);
+        Ok(match name {
+            "open" => self.node_value(root),
+            _ => Value::Undefined,
+        })
+    }
+
     pub(super) fn named_node_map_object(
         &self,
         attrs: Vec<(String, String)>,

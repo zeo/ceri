@@ -470,6 +470,10 @@ static INTERFACES: &[Interface] = &[
         name: "Document",
         parent: "Node",
         members: &[
+            ("open", Method(0)),
+            ("write", Method(0)),
+            ("writeln", Method(0)),
+            ("close", Method(0)),
             ("doctype", ReadOnly),
             ("documentElement", ReadOnly),
             ("body", ReadOnly),
@@ -2407,6 +2411,14 @@ impl ScriptRuntime {
         }
         if let Some(value) = self.media_member(node, member.name(), member.access, arguments)? {
             return Ok(Some(value));
+        }
+        if on_document
+            && member.access == Access::Call
+            && matches!(member.name(), "open" | "write" | "writeln" | "close")
+        {
+            return self
+                .write_document(node, parsed_document, member.name(), arguments)
+                .map(Some);
         }
         if let Some(value) = self.call_dom_document_and_tree_native(
             member,

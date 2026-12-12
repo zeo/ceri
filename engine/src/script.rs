@@ -1576,6 +1576,8 @@ pub struct ScriptRuntime {
     screen_object: RefCell<Option<Value>>,
     dom_implementation: RefCell<Option<Value>>,
     navigator_overrides: HashMap<String, Value>,
+    // what has been written to each document a script made and opened, until it is closed
+    document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
     // document.cookie's name, value and expiry time, kept for the page's lifetime
     cookies: Vec<(String, String, Option<f64>)>,
@@ -2937,6 +2939,7 @@ impl ScriptRuntime {
             screen_object: RefCell::new(None),
             dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
+            document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
             cookies: Vec::new(),
@@ -20127,6 +20130,7 @@ impl ScriptRuntime {
             screen_object: _,
             dom_implementation: _,
             navigator_overrides: _,
+            document_writes: _,
             scroll_offsets: _,
             cookies: _,
             viewport: _,
@@ -22737,6 +22741,39 @@ mod tests {
         );
         assert!(object::is_private_key(TokenAttr::Class.own_key()));
         assert!(object::is_private_key(TokenAttr::Rel.own_key()));
+    }
+
+    #[test]
+    fn a_document_a_script_made_can_be_written_to() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const made = document.implementation.createHTMLDocument("old");
+                const opened = Document.prototype.open.call(made);
+                const emptied = made.documentElement;
+                made.write("<title>new</title><p id='a'>one", "</p><p>tw");
+                const partway = made.querySelectorAll("p").length;
+                made.writeln("o</p>");
+                made.close();
+                const first = [made.title, made.body.children.length, made.body.lastElementChild.textContent.trim()];
+                made.write("<b>again</b>");
+                let refused = "";
+                try { document.write("<i>x</i>"); } catch (error) { refused = error.name; }
+                document.close();
+                document.getElementById("out").textContent = [
+                    opened === made, emptied, partway, ...first, made.body.innerHTML,
+                    made.title, refused, document.querySelectorAll("i").length,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("true||2|new|2|two|<b>again</b>||InvalidStateError|0")
+        );
     }
 
     #[test]
