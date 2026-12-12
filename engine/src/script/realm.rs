@@ -209,6 +209,7 @@ pub(super) enum Native {
     // an interface whose objects only the engine makes
     IllegalConstructor,
     // reads one property of navigator, for the accessor Navigator.prototype has for it
+    HtmlCollectionLength,
     NavigatorGetter(&'static str),
     QuadConstructor,
     Locale(super::locale::LocaleMember),
@@ -2445,6 +2446,12 @@ fn init_intl_and_hosts(
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
     }
+    build.getter(
+        &hosts["HTMLCollection"],
+        "length",
+        Native::HtmlCollectionLength,
+        None,
+    );
     for name in NAVIGATOR_GETTERS {
         build.getter(
             &hosts["Navigator"],
@@ -4152,6 +4159,10 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match native {
             Native::Dom(member) => self.call_dom(*member, this, arguments),
+            Native::HtmlCollectionLength => match this {
+                Value::NodeList(nodes) => Ok(Value::Number(nodes.len() as f64)),
+                _ => Err(self.type_error("Illegal invocation")),
+            },
             Native::NavigatorGetter(name) => match this {
                 Value::Navigator => Ok(self.member_navigator(name)),
                 _ => Err(self.type_error("Illegal invocation")),

@@ -22328,6 +22328,35 @@ mod tests {
     }
 
     #[test]
+    fn document_doctype_and_html_collection_length_have_prototype_getters() {
+        let document = document(r#"<html><body><p id="out"></p><span></span></body></html>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const doctype = Object.getOwnPropertyDescriptor(Document.prototype, "doctype").get;
+                const lengthGetter = Object.getOwnPropertyDescriptor(HTMLCollection.prototype, "length").get;
+                const children = document.body.children;
+                const rejects = (getter, receiver) => {
+                    try { getter.call(receiver); } catch (error) { return error instanceof TypeError; }
+                    return false;
+                };
+                document.getElementById("out").textContent = [
+                    document.doctype === null, doctype.call(document) === document.doctype,
+                    lengthGetter.call(children), lengthGetter.call(children) === children.length,
+                    rejects(doctype, document.body), rejects(lengthGetter, { length: 2 }),
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("true|true|2|true|true|true")
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();

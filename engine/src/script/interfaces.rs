@@ -470,6 +470,7 @@ static INTERFACES: &[Interface] = &[
         name: "Document",
         parent: "Node",
         members: &[
+            ("doctype", ReadOnly),
             ("documentElement", ReadOnly),
             ("body", ReadOnly),
             ("head", ReadOnly),
@@ -2530,6 +2531,13 @@ impl ScriptRuntime {
             ("adoptedStyleSheets", Access::Set) => {
                 self.set_adopted_sheets(node, first.clone())?;
                 Value::Undefined
+            }
+            ("doctype", Access::Get) => {
+                if !on_document {
+                    return Err(self.type_error("Illegal invocation"));
+                }
+                // the parser discards doctype declarations
+                Value::Null
             }
             ("documentElement", Access::Get) if parsed_document => {
                 let element = self.document.borrow().document_element_of(node);
