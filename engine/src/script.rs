@@ -22443,6 +22443,11 @@ mod tests {
                     typeof read("queueMicrotask").value, read("queueMicrotask").get,
                     read("nothingNamedThis"), window.hasOwnProperty("devicePixelRatio"),
                     innerWidth, read("innerWidth").value, read("mine").value,
+                    read("document").get.call(window) === document,
+                    read("location").get() === location, read("navigator").get() === navigator,
+                    read("history").get() === history,
+                    read("localStorage").get() === localStorage,
+                    read("console").get, read("document").value,
                 ].join("|");
                 "#,
             )
@@ -22450,7 +22455,7 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("function|false||true|true|function|||true|321|321|1")
+            Some("function|false||true|true|function|||true|321|321|1|true|true|true|true|true||")
         );
     }
 

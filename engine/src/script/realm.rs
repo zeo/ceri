@@ -3669,27 +3669,46 @@ impl ScriptRuntime {
                         })
                     })
                 };
-                // what the window answers without storing it is its own too: a function as a
-                // value, anything else behind a getter, as browsers have them
-                stored.or_else(|| match self.member_window(key) {
-                    Ok(value) if is_callable(&value) => Some(Property {
-                        enumerable: true,
-                        ..Property::data(value)
-                    }),
-                    Ok(_) => {
-                        let getter = self.native_function(
-                            Native::WindowGetter(key.into()),
-                            &format!("get {key}"),
-                            0,
-                        );
-                        Some(Property {
-                            slot: Slot::accessor(Some(getter), None),
-                            enumerable: true,
-                            writable: false,
-                            configurable: true,
-                        })
-                    }
-                    Err(_) => None,
+                // the window's own objects sit behind getters in browsers, and so does
+                // everything it answers without storing it, bar functions
+                let behind_getter = match &stored {
+                    Some(Property {
+                        slot: Slot::Data(value),
+                        ..
+                    }) => matches!(
+                        (key, value),
+                        ("document", Value::Document)
+                            | ("navigator", Value::Navigator)
+                            | ("crypto", Value::Crypto)
+                            | ("location", Value::Location(_))
+                            | ("history", Value::History(_))
+                            | ("localStorage" | "sessionStorage", Value::Storage(_))
+                    ),
+                    Some(_) => false,
+                    None => match self.member_window(key) {
+                        Ok(value) if is_callable(&value) => {
+                            return Ok(Some(Property {
+                                enumerable: true,
+                                ..Property::data(value)
+                            }));
+                        }
+                        Ok(_) => true,
+                        Err(_) => return Ok(None),
+                    },
+                };
+                if !behind_getter {
+                    return Ok(stored);
+                }
+                let getter = self.native_function(
+                    Native::WindowGetter(key.into()),
+                    &format!("get {key}"),
+                    0,
+                );
+                Some(Property {
+                    slot: Slot::accessor(Some(getter), None),
+                    enumerable: true,
+                    writable: false,
+                    configurable: true,
                 })
             }
             Value::Storage(storage) => storage
@@ -4442,7 +4461,7 @@ impl ScriptRuntime {
                 Value::NodeList(nodes) => Ok(Value::Number(nodes.len() as f64)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
-            Native::WindowGetter(name) => self.member_window(name),
+            Native::WindowGetter(name) => self.get_property(&Value::Window, name),
             Native::NavigatorGetter(name) => match this {
                 Value::Navigator => Ok(self.member_navigator(name)),
                 _ => Err(self.type_error("Illegal invocation")),
