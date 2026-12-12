@@ -9273,10 +9273,26 @@ impl ScriptRuntime {
         source: String,
     ) -> Result<bool, ScriptError> {
         let node = handle.id;
-        if self.document.borrow().element(node).is_none() {
+        let Some(name) = self
+            .document
+            .borrow()
+            .element(node)
+            .map(|element| element.name.clone())
+        else {
             return Ok(false);
-        }
-        let fragment = self.parse_fragment(&source)?;
+        };
+        // these hold text alone: nothing in the string is a tag, and only a textarea and a
+        // title read character references
+        let fragment = match &*name {
+            "script" | "style" => {
+                let text =
+                    (!source.is_empty()).then(|| self.document.borrow_mut().create_text(source));
+                self.replace_children_quietly(node, text);
+                return Ok(true);
+            }
+            "textarea" | "title" => self.parse_fragment(&source.replace('<', "&lt;"))?,
+            _ => self.parse_fragment(&source)?,
+        };
         let target = self
             .document
             .borrow_mut()
@@ -22215,6 +22231,37 @@ mod tests {
             .execute("Promise.resolve().then(() => 1)")
             .expect("a later script runs");
         assert_eq!(runtime.evaluate_script("turns").expect("turns"), turns);
+    }
+
+    #[test]
+    fn inner_html_on_an_element_that_holds_text_alone_stores_the_string_as_text() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const source = "window.ran = 1 <t; r++) 3> 2; a &amp; b";
+                const seen = [];
+                for (const tag of ["script", "style", "textarea", "title", "div"]) {
+                    const element = document.createElement(tag);
+                    element.innerHTML = source;
+                    seen.push(element.textContent + "/" + element.children.length);
+                    element.innerHTML = "";
+                    seen.push(element.childNodes.length);
+                }
+                document.getElementById("out").textContent = seen.join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "window.ran = 1 <t; r++) 3> 2; a &amp; b/0|0|window.ran = 1 <t; r++) 3> 2; a &amp; b/0|0\
+                 |window.ran = 1 <t; r++) 3> 2; a & b/0|0|window.ran = 1 <t; r++) 3> 2; a & b/0|0\
+                 |window.ran = 1  2; a & b/1|0"
+            )
+        );
     }
 
     #[test]
