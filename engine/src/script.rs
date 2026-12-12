@@ -22491,6 +22491,66 @@ mod tests {
     }
 
     #[test]
+    fn host_prototypes_hand_out_the_methods_their_objects_answer() {
+        let document = document(r#"<p id="out" class="a"></p>"#);
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base should parse");
+        let mut runtime =
+            ScriptRuntime::with_resources(document.clone(), ResourceBundle::default(), base);
+        runtime
+            .execute(
+                r#"
+                const out = document.getElementById("out");
+                const objects = {
+                    FormData: new FormData(), Blob: new Blob([]), AbortController: new AbortController(),
+                    Request: new Request("/a"), Response: new Response("{}"), History: history,
+                    Performance: performance, DOMTokenList: out.classList,
+                    NodeList: document.querySelectorAll("p"),
+                    HTMLCollection: document.getElementsByTagName("p"), Storage: localStorage,
+                    CSSStyleDeclaration: out.style, Navigator: navigator, IDBFactory: indexedDB,
+                };
+                const absent = [];
+                for (const [name, object] of Object.entries(objects)) {
+                    const prototype = globalThis[name].prototype;
+                    for (const method of Object.getOwnPropertyNames(prototype)) {
+                        const described = Object.getOwnPropertyDescriptor(prototype, method);
+                        if (method !== "constructor" && typeof described.value === "function"
+                            && typeof object[method] !== "function") {
+                            absent.push(name + "." + method);
+                        }
+                    }
+                }
+                const refuses = (call) => {
+                    try { call(); } catch (error) { return error instanceof TypeError; }
+                    return false;
+                };
+                DOMTokenList.prototype.add.call(out.classList, "b", "c");
+                Storage.prototype.setItem.call(localStorage, "k", "v");
+                const seen = [];
+                NodeList.prototype.forEach.call(objects.NodeList, (node) => seen.push(node.id));
+                out.textContent = [
+                    absent.join(","), out.className,
+                    DOMTokenList.prototype.contains.call(out.classList, "c"),
+                    Storage.prototype.getItem.call(localStorage, "k"), seen.join(","),
+                    HTMLCollection.prototype.item.call(objects.HTMLCollection, 0) === out,
+                    typeof Performance.prototype.now.call(performance),
+                    Array.isArray(Performance.prototype.getEntries.call(performance)),
+                    History.prototype.replaceState.call(history, { n: 1 }, ""), history.state.n,
+                    typeof Response.prototype.text.call(objects.Response).then,
+                    refuses(() => Storage.prototype.getItem.call(history, "k")),
+                    refuses(() => Performance.prototype.now.call({ now() { return 1; } })),
+                    refuses(() => History.prototype.go.call(undefined)),
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("|a b c|true|v|out|true|number|true||1|function|true|true|true")
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();

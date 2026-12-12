@@ -422,16 +422,19 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
 ];
 
 // interfaces whose objects answer their methods themselves, each with the interface it
-// inherits from and the methods its prototype has to hand out for calls through it
-type HostClass = (
-    &'static str,
-    Option<&'static str>,
-    &'static [(&'static str, u32)],
-);
-const HOST_CLASSES: &[HostClass] = &[
+// inherits from
+const HOST_CLASSES: &[(&str, Option<&str>)] = &[
+    ("FormData", None),
+    ("Blob", None),
+    ("File", Some("Blob")),
+    ("AbortController", None),
+    ("Worker", None),
+];
+
+// the methods a prototype hands out for calls through it, which go to the object itself
+const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
     (
         "FormData",
-        None,
         &[
             ("append", 2),
             ("delete", 1),
@@ -447,7 +450,6 @@ const HOST_CLASSES: &[HostClass] = &[
     ),
     (
         "Blob",
-        None,
         &[
             ("slice", 0),
             ("text", 0),
@@ -456,9 +458,105 @@ const HOST_CLASSES: &[HostClass] = &[
             ("stream", 0),
         ],
     ),
-    ("File", Some("Blob"), &[]),
-    ("AbortController", None, &[("abort", 0)]),
-    ("Worker", None, &[("postMessage", 1), ("terminate", 0)]),
+    ("AbortController", &[("abort", 0)]),
+    ("Worker", &[("postMessage", 1), ("terminate", 0)]),
+    (
+        "Request",
+        &[
+            ("clone", 0),
+            ("text", 0),
+            ("json", 0),
+            ("arrayBuffer", 0),
+            ("bytes", 0),
+            ("blob", 0),
+            ("formData", 0),
+        ],
+    ),
+    (
+        "Response",
+        &[
+            ("clone", 0),
+            ("text", 0),
+            ("json", 0),
+            ("arrayBuffer", 0),
+            ("bytes", 0),
+            ("blob", 0),
+            ("formData", 0),
+        ],
+    ),
+    (
+        "History",
+        &[
+            ("back", 0),
+            ("forward", 0),
+            ("go", 0),
+            ("pushState", 2),
+            ("replaceState", 2),
+        ],
+    ),
+    (
+        "Performance",
+        &[
+            ("now", 0),
+            ("mark", 1),
+            ("measure", 1),
+            ("getEntries", 0),
+            ("getEntriesByName", 1),
+            ("getEntriesByType", 1),
+            ("clearMarks", 0),
+            ("clearMeasures", 0),
+        ],
+    ),
+    (
+        "DOMTokenList",
+        &[
+            ("add", 0),
+            ("remove", 0),
+            ("toggle", 1),
+            ("contains", 1),
+            ("replace", 2),
+            ("item", 1),
+            ("forEach", 1),
+            ("keys", 0),
+            ("values", 0),
+            ("entries", 0),
+            ("supports", 1),
+        ],
+    ),
+    (
+        "NodeList",
+        &[
+            ("item", 1),
+            ("forEach", 1),
+            ("keys", 0),
+            ("values", 0),
+            ("entries", 0),
+        ],
+    ),
+    ("HTMLCollection", &[("item", 1)]),
+    (
+        "Storage",
+        &[
+            ("getItem", 1),
+            ("setItem", 2),
+            ("removeItem", 1),
+            ("clear", 0),
+            ("key", 1),
+        ],
+    ),
+    (
+        "CSSStyleDeclaration",
+        &[
+            ("getPropertyValue", 1),
+            ("setProperty", 2),
+            ("removeProperty", 1),
+        ],
+    ),
+    ("Navigator", &[("sendBeacon", 1)]),
+    (
+        "IDBFactory",
+        &[("open", 1), ("deleteDatabase", 1), ("databases", 0)],
+    ),
 ];
 
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
@@ -2572,7 +2670,7 @@ fn init_intl_and_hosts(
         build.value(&proto, "constructor", ctor);
         hosts.insert(name, proto);
     }
-    for (interface, parent, methods) in HOST_CLASSES {
+    for (interface, parent) in HOST_CLASSES {
         let proto = plain(parent.map_or(object_prototype, |parent| &hosts[parent]));
         build.value(&proto, "@@toStringTag", Value::String((*interface).into()));
         let constructor = match *interface {
@@ -2583,21 +2681,27 @@ fn init_intl_and_hosts(
             _ => Value::WorkerConstructor,
         };
         build.value(&proto, "constructor", constructor);
-        for (name, length) in *methods {
-            build.method(&proto, name, Native::HostMethod(interface, name), *length);
-        }
-        if *interface == "FormData" {
-            let entries = proto
-                .borrow()
-                .get("entries")
-                .cloned()
-                .expect("entries was just defined");
-            proto
-                .borrow_mut()
-                .define("@@iterator".to_string(), Property::hidden(entries));
-        }
         hosts.insert(interface, proto);
     }
+    for (interface, methods) in HOST_METHODS {
+        for (name, length) in *methods {
+            build.method(
+                &hosts[interface],
+                name,
+                Native::HostMethod(interface, name),
+                *length,
+            );
+        }
+    }
+    let form_data = &hosts["FormData"];
+    let entries = form_data
+        .borrow()
+        .get("entries")
+        .cloned()
+        .expect("entries was just defined");
+    form_data
+        .borrow_mut()
+        .define("@@iterator".to_string(), Property::hidden(entries));
     for (interface, names) in HOST_GETTERS {
         for name in *names {
             build.getter(
@@ -3402,16 +3506,35 @@ impl ScriptRuntime {
             .map(|(_, object)| object.clone())
     }
 
-    fn is_host_instance(&self, value: &Value, interface: &str) -> bool {
+    // what an object of a host interface answers for a name itself, for the accessor or
+    // method its prototype has under that name
+    fn host_member(
+        &mut self,
+        value: &Value,
+        interface: &str,
+        name: &str,
+    ) -> Result<Value, ScriptError> {
         let wanted = &self.intrinsics.hosts[interface];
+        // an element collection is the same kind of value as a node list
+        let mut belongs = interface == "HTMLCollection" && matches!(value, Value::NodeList(_));
         let mut prototype = self.prototype_of(value);
-        while let Some(current) = prototype {
-            if ObjectHandle::ptr_eq(&current, wanted) {
-                return true;
-            }
+        while let Some(current) = prototype.filter(|_| !belongs) {
+            belongs = ObjectHandle::ptr_eq(&current, wanted);
             prototype = current.borrow().prototype.clone();
         }
-        false
+        match value {
+            _ if !belongs => Err(self.type_error("Illegal invocation")),
+            // an object keeps these as its own values, and reading it any other way would
+            // come back to its prototype
+            Value::Object(_) => Ok(match self.own_property_of(value, name)? {
+                Some(Property {
+                    slot: Slot::Data(value),
+                    ..
+                }) => value,
+                _ => Value::Null,
+            }),
+            _ => self.get_property(value, name),
+        }
     }
 
     pub(super) fn own_property_of(
@@ -4314,26 +4437,9 @@ impl ScriptRuntime {
                 Value::Navigator => Ok(self.member_navigator(name)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
-            Native::HostGetter(interface, name) => match &this {
-                _ if !self.is_host_instance(&this, interface) => {
-                    Err(self.type_error("Illegal invocation"))
-                }
-                // an object keeps these as its own values, and reading it any other way
-                // would come back to this getter
-                Value::Object(_) => Ok(match self.own_property_of(&this, name)? {
-                    Some(Property {
-                        slot: Slot::Data(value),
-                        ..
-                    }) => value,
-                    _ => Value::Null,
-                }),
-                _ => self.get_property(&this, name),
-            },
+            Native::HostGetter(interface, name) => self.host_member(&this, interface, name),
             Native::HostMethod(interface, name) => {
-                if matches!(this, Value::Object(_)) || !self.is_host_instance(&this, interface) {
-                    return Err(self.type_error("Illegal invocation"));
-                }
-                let method = self.get_property(&this, name)?;
+                let method = self.host_member(&this, interface, name)?;
                 self.call_function(method, this, arguments)
             }
             Native::String(method) => self.call_string_method_slice(*method, &this, &arguments),
