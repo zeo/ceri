@@ -22567,6 +22567,7 @@ mod tests {
                     NodeList: document.querySelectorAll("p"),
                     HTMLCollection: document.getElementsByTagName("p"), Storage: localStorage,
                     CSSStyleDeclaration: out.style, Navigator: navigator, IDBFactory: indexedDB,
+                    DOMImplementation: document.implementation,
                 };
                 const absent = [];
                 for (const [name, object] of Object.entries(objects)) {
@@ -22599,6 +22600,8 @@ mod tests {
                     refuses(() => Storage.prototype.getItem.call(history, "k")),
                     refuses(() => Performance.prototype.now.call({ now() { return 1; } })),
                     refuses(() => History.prototype.go.call(undefined)),
+                    DOMImplementation.prototype.createHTMLDocument
+                        .call(document.implementation, "t").title,
                 ].join("|");
                 "#,
             )
@@ -22606,7 +22609,7 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("|a b c|true|v|out|true|number|true||1|function|true|true|true")
+            Some("|a b c|true|v|out|true|number|true||1|function|true|true|true|t")
         );
     }
 

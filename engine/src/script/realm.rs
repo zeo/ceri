@@ -556,6 +556,15 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
     ),
     ("Navigator", &[("sendBeacon", 1)]),
     (
+        "DOMImplementation",
+        &[
+            ("createHTMLDocument", 0),
+            ("createDocument", 2),
+            ("createDocumentType", 3),
+            ("hasFeature", 0),
+        ],
+    ),
+    (
         "IDBFactory",
         &[("open", 1), ("deleteDatabase", 1), ("databases", 0)],
     ),
