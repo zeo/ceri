@@ -1695,7 +1695,7 @@ impl ScriptRuntime {
         let Some((name, value)) = attribute else {
             return Value::Null;
         };
-        self.object_from_entries(vec![
+        let attribute = self.object_from_entries(vec![
             ("name".to_string(), Value::String(name.clone().into())),
             ("localName".to_string(), Value::String(name.clone().into())),
             ("nodeName".to_string(), Value::String(name.into())),
@@ -1705,7 +1705,8 @@ impl ScriptRuntime {
             ("namespaceURI".to_string(), Value::Null),
             ("specified".to_string(), Value::Bool(true)),
             ("ownerElement".to_string(), self.node_value(element)),
-        ])
+        ]);
+        self.host_object(attribute, "Attr")
     }
 
     fn run_xpath(

@@ -259,7 +259,11 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn named_node_map_object(&self, attrs: Vec<(String, String)>) -> Value {
+    pub(super) fn named_node_map_object(
+        &self,
+        attrs: Vec<(String, String)>,
+        owner: Value,
+    ) -> Value {
         let len = attrs.len();
         let mut map = JsObject::with_prototype(
             Some(self.intrinsics.hosts["NamedNodeMap"].clone()),
@@ -277,7 +281,9 @@ impl ScriptRuntime {
                 ("namespaceURI".to_string(), Value::Null),
                 ("prefix".to_string(), Value::Null),
                 ("specified".to_string(), Value::Bool(true)),
+                ("ownerElement".to_string(), owner.clone()),
             ]);
+            let attr = self.host_object(attr, "Attr");
             map.define(index.to_string(), Property::data(attr.clone()));
             if !matches!(
                 name.as_str(),

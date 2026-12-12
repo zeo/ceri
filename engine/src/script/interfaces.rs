@@ -2606,11 +2606,13 @@ impl ScriptRuntime {
                     .element(node)
                     .map(|element| element.attrs.clone())
                     .unwrap_or_default();
+                let owner = self.node_value(node);
                 self.named_node_map_object(
                     attributes
                         .into_iter()
                         .map(|(name, value)| (name.to_string(), value.to_string()))
                         .collect(),
+                    owner,
                 )
             }
             ("content", Access::Get) => {

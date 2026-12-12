@@ -211,6 +211,9 @@ pub(super) enum Native {
     // reads one property of navigator, for the accessor Navigator.prototype has for it
     HtmlCollectionLength,
     NavigatorGetter(&'static str),
+    // reads one property of an object of the named host interface, for the accessor that
+    // interface's prototype has for it
+    HostGetter(&'static str, &'static str),
     QuadConstructor,
     Locale(super::locale::LocaleMember),
     DisplayNames(super::displaynames::DisplayMember),
@@ -389,9 +392,33 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "hardwareConcurrency",
 ];
 
+// properties pages reach through a descriptor of the prototype of the interface they are on
+const HOST_GETTERS: &[(&str, &[&str])] = &[
+    ("Request", &["url"]),
+    (
+        "ValidityState",
+        &[
+            "badInput",
+            "customError",
+            "patternMismatch",
+            "rangeOverflow",
+            "rangeUnderflow",
+            "stepMismatch",
+            "tooLong",
+            "tooShort",
+            "typeMismatch",
+            "valid",
+            "valueMissing",
+        ],
+    ),
+    ("Attr", &["name", "value", "ownerElement"]),
+];
+
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
 // as in browsers
 const HOST_INTERFACES: &[&str] = &[
+    "ValidityState",
+    "Attr",
     "History",
     "Navigator",
     "Performance",
@@ -2498,6 +2525,16 @@ fn init_intl_and_hosts(
         build.value(&proto, "constructor", ctor);
         hosts.insert(name, proto);
     }
+    for (interface, names) in HOST_GETTERS {
+        for name in *names {
+            build.getter(
+                &hosts[interface],
+                name,
+                Native::HostGetter(interface, name),
+                None,
+            );
+        }
+    }
     if let Some(named_node_map) = hosts.get("NamedNodeMap") {
         build.method(named_node_map, "@@iterator", Native::ArrayValues, 0);
         build.method(
@@ -4167,6 +4204,24 @@ impl ScriptRuntime {
                 Value::Navigator => Ok(self.member_navigator(name)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
+            Native::HostGetter(interface, name) => {
+                let belongs = self.prototype_of(&this).is_some_and(|prototype| {
+                    ObjectHandle::ptr_eq(&prototype, &self.intrinsics.hosts[*interface])
+                });
+                match &this {
+                    _ if !belongs => Err(self.type_error("Illegal invocation")),
+                    // an object keeps these as its own values, and reading it any other
+                    // way would come back to this getter
+                    Value::Object(_) => Ok(match self.own_property_of(&this, name)? {
+                        Some(Property {
+                            slot: Slot::Data(value),
+                            ..
+                        }) => value,
+                        _ => Value::Null,
+                    }),
+                    _ => self.get_property(&this, name),
+                }
+            }
             Native::String(method) => self.call_string_method_slice(*method, &this, &arguments),
             // an index nothing was put at leaves a method as undefined
             Native::Array(method) => self

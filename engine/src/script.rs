@@ -22357,6 +22357,50 @@ mod tests {
     }
 
     #[test]
+    fn requests_validity_states_and_attributes_have_getters_on_their_prototypes() {
+        let document = document(r#"<p id="out"></p><input id="field" required>"#);
+        let base = AppUrl::parse("https://app.ceri.invalid/").expect("base should parse");
+        let mut runtime =
+            ScriptRuntime::with_resources(document.clone(), ResourceBundle::default(), base);
+        runtime
+            .execute(
+                r#"
+                const getter = (owner, name) => Object.getOwnPropertyDescriptor(owner.prototype, name).get;
+                const refuses = (get) => {
+                    try { get.call({ url: "u", valid: true, name: "n" }); } catch (error) { return error instanceof TypeError; }
+                    return false;
+                };
+                const field = document.getElementById("field");
+                const request = new Request("/a");
+                const attribute = field.attributes[0];
+                const url = getter(Request, "url");
+                const valid = getter(ValidityState, "valid");
+                const missing = getter(ValidityState, "valueMissing");
+                const name = getter(Attr, "name");
+                document.getElementById("out").textContent = [
+                    url.call(request) === request.url, request.url,
+                    field.validity instanceof ValidityState, valid.call(field.validity),
+                    missing.call(field.validity), field.validity.valid,
+                    attribute instanceof Attr, name.call(attribute), attribute.name,
+                    getter(Attr, "value").call(field.attributes[1]),
+                    getter(Attr, "ownerElement").call(attribute) === field,
+                    refuses(url), refuses(valid), refuses(name),
+                    Object.prototype.toString.call(field.validity),
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "true|https://app.ceri.invalid/a|true|false|true|false|true|id|id||true\
+                 |true|true|true|[object ValidityState]"
+            )
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
