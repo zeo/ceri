@@ -1363,13 +1363,17 @@ fn run_live_engine_worker(
                 .max(retry)
         });
         // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
-        let hold_for_first_frame =
-            last_frame.is_none() && host.is_dirty() && nav_at.elapsed() < Duration::from_millis(200);
+        let hold_for_first_frame = last_frame.is_none()
+            && host.is_dirty()
+            && nav_at.elapsed() < Duration::from_millis(200);
         let wake_ms = if hold_for_first_frame {
             let remaining = Duration::from_millis(200)
                 .saturating_sub(nav_at.elapsed())
                 .as_millis() as u64;
-            Some(host.next_wake().map_or(remaining.max(1), |w| w.max(remaining.max(1))))
+            Some(
+                host.next_wake()
+                    .map_or(remaining.max(1), |w| w.max(remaining.max(1))),
+            )
         } else {
             host.next_wake()
         };
@@ -6485,8 +6489,10 @@ mod tests {
                 height: 80.0,
             },
             || {
-                Ok(Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Wave1Site))
-                    .with_web_mode(true))
+                Ok(
+                    Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Wave1Site))
+                        .with_web_mode(true),
+                )
             },
         )
         .expect("spawn wave1 worker");
@@ -6657,12 +6663,19 @@ mod tests {
                 width: 100.0,
                 height: 80.0,
             },
-            || Ok(Browser::with_resource_provider(ResourceBundle::default(), Rc::new(PanicSite))),
+            || {
+                Ok(Browser::with_resource_provider(
+                    ResourceBundle::default(),
+                    Rc::new(PanicSite),
+                ))
+            },
             panic_notify,
         )
         .expect("spawn panic worker");
         assert!(worker.is_alive());
-        worker.navigate("https://app.ceri.invalid/missing").expect("send nav");
+        worker
+            .navigate("https://app.ceri.invalid/missing")
+            .expect("send nav");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut events = Vec::new();
         while std::time::Instant::now() < deadline {
@@ -6692,10 +6705,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!worker.is_alive());
-        assert_eq!(
-            worker.render().unwrap_err(),
-            "engine worker is unavailable"
-        );
+        assert_eq!(worker.render().unwrap_err(), "engine worker is unavailable");
     }
 
     #[test]
@@ -6808,7 +6818,8 @@ mod tests {
         }
         let target_node_id = find_id(&tree, "target").expect("target node id");
         let inspected: serde_json::Value =
-            serde_json::from_str(&browser.inspect_node_json(target_node_id)).expect("inspected json");
+            serde_json::from_str(&browser.inspect_node_json(target_node_id))
+                .expect("inspected json");
         assert_eq!(inspected["id"].as_u64(), Some(target_node_id));
         assert_eq!(inspected["tag"].as_str(), Some("div"));
         assert_eq!(inspected["attrs"]["data-kind"].as_str(), Some("box"));
@@ -6839,8 +6850,12 @@ mod tests {
             },
             || {
                 let mut res = ResourceBundle::default();
-                res.insert("/", "text/html", "<html><body><p id='p'>ok</p></body></html>")
-                    .expect("insert");
+                res.insert(
+                    "/",
+                    "text/html",
+                    "<html><body><p id='p'>ok</p></body></html>",
+                )
+                .expect("insert");
                 Ok(Browser::new(res))
             },
         )
@@ -6921,9 +6936,8 @@ mod tests {
                     } => {
                         if !got_first_frame {
                             got_first_frame = true;
-                            let _ = worker.evaluate(
-                                "document.getElementById('p').textContent".to_string(),
-                            );
+                            let _ = worker
+                                .evaluate("document.getElementById('p').textContent".to_string());
                         }
                     }
                     EngineWorkerEvent::Evaluated {
@@ -6940,7 +6954,10 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(got_first_frame, "first frame must render without stalling");
-        assert!(saw_updated, "zero-delay timer should still fire after first frame");
+        assert!(
+            saw_updated,
+            "zero-delay timer should still fire after first frame"
+        );
         worker.shutdown();
     }
 
@@ -7007,8 +7024,14 @@ mod tests {
             }
             thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(frame1 && settled_frame, "initial and settled frames must land");
-        assert!(revealed, "explicit AdvanceTime steps should reach 650ms reveal");
+        assert!(
+            frame1 && settled_frame,
+            "initial and settled frames must land"
+        );
+        assert!(
+            revealed,
+            "explicit AdvanceTime steps should reach 650ms reveal"
+        );
         worker.shutdown();
     }
 }

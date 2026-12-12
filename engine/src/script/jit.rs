@@ -6970,8 +6970,7 @@ extern "sysv64-unwind" fn helper_call(
                         ObjectClass::Function(closure) => {
                             let fast_call = closure.code.fast_call;
                             if fast_call != 0
-                                && let Some(jit) =
-                                    closure.code.jit_code.get()
+                                && let Some(jit) = closure.code.jit_code.get()
                             {
                                 let entry_target = jit.target(closure.code.entry);
                                 if fast_call == 1 {

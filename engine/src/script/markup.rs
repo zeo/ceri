@@ -159,7 +159,10 @@ impl ScriptRuntime {
                     Value::Undefined | Value::Null => String::new(),
                     other => self.coerce_string(other)?,
                 };
-                if qname.chars().any(|ch| ch.is_whitespace() || "<>&\"'".contains(ch)) {
+                if qname
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || "<>&\"'".contains(ch))
+                {
                     return Err(self.throw_value(dom_exception(
                         "InvalidCharacterError",
                         "Failed to execute 'createDocument' on 'DOMImplementation': invalid qualified name",
@@ -188,7 +191,9 @@ impl ScriptRuntime {
             MarkupMember::CreateDocumentType => {
                 let qname = self.coerce_string(first)?;
                 if qname.is_empty()
-                    || qname.chars().any(|ch| ch.is_whitespace() || "<>&\"'".contains(ch))
+                    || qname
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || "<>&\"'".contains(ch))
                 {
                     return Err(self.throw_value(dom_exception(
                         "InvalidCharacterError",
@@ -196,10 +201,16 @@ impl ScriptRuntime {
                     )));
                 }
                 let public_id = self.coerce_string(
-                    arguments.get(1).cloned().unwrap_or(Value::String("".into())),
+                    arguments
+                        .get(1)
+                        .cloned()
+                        .unwrap_or(Value::String("".into())),
                 )?;
                 let system_id = self.coerce_string(
-                    arguments.get(2).cloned().unwrap_or(Value::String("".into())),
+                    arguments
+                        .get(2)
+                        .cloned()
+                        .unwrap_or(Value::String("".into())),
                 )?;
                 let doctype = plain_object([
                     ("name".to_string(), Value::String(qname.clone().into())),
@@ -317,11 +328,7 @@ impl ScriptRuntime {
             ),
             (
                 "hasFeature".to_string(),
-                self.native_function(
-                    Native::Markup(MarkupMember::HasFeature),
-                    "hasFeature",
-                    0,
-                ),
+                self.native_function(Native::Markup(MarkupMember::HasFeature), "hasFeature", 0),
             ),
         ]);
         let value = self.host_object(implementation, "DOMImplementation");

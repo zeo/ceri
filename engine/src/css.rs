@@ -9781,9 +9781,11 @@ impl Stylesheet {
             });
         let has_custom_animations = has_animations
             && keyframes.iter().any(|kf| {
-                kf.stops
-                    .iter()
-                    .any(|stop| stop.declarations.iter().any(|d| d.property.starts_with("--")))
+                kf.stops.iter().any(|stop| {
+                    stop.declarations
+                        .iter()
+                        .any(|d| d.property.starts_with("--"))
+                })
             });
         let has_container_queries = rules.iter().any(|rule| {
             rule.conditions
@@ -27581,7 +27583,10 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     let arguments = value[open + 1..].strip_suffix(')')?;
     let (prefixed, rest_name) = if let Some(rest) = name.strip_prefix("-webkit-") {
         (true, rest)
-    } else if let Some(rest) = name.strip_prefix("-moz-").or_else(|| name.strip_prefix("-o-")) {
+    } else if let Some(rest) = name
+        .strip_prefix("-moz-")
+        .or_else(|| name.strip_prefix("-o-"))
+    {
         (true, rest)
     } else {
         (false, name.as_str())
@@ -27714,7 +27719,9 @@ fn parse_legacy_linear_direction(value: &str) -> Option<GradientKind> {
     }
     if let Some(angle) = crate::transform::parse_angle(&lower) {
         // legacy prefixed linear-gradient angles start from east counter-clockwise
-        return Some(GradientKind::Linear((90.0 - angle.to_degrees()).rem_euclid(360.0)));
+        return Some(GradientKind::Linear(
+            (90.0 - angle.to_degrees()).rem_euclid(360.0),
+        ));
     }
     let (from_x, from_y) = parse_side_keywords(&lower)?;
     Some(gradient_kind_from_vector(-from_x, -from_y))
@@ -30859,12 +30866,7 @@ fn needs_var_separator(before: Option<u8>, after: &[u8]) -> bool {
 }
 
 fn push_var_literal(output: &mut String, prev_was_var: bool, literal: &str) {
-    if prev_was_var
-        && needs_var_separator(
-            output.as_bytes().last().copied(),
-            literal.as_bytes(),
-        )
-    {
+    if prev_was_var && needs_var_separator(output.as_bytes().last().copied(), literal.as_bytes()) {
         output.push(' ');
     }
     output.push_str(literal);
@@ -30945,7 +30947,8 @@ fn find_var_function(value: &str) -> Option<usize> {
         if open >= 3
             && bytes[open - 3..open].eq_ignore_ascii_case(b"var")
             && (open == 3
-                || !(bytes[open - 4].is_ascii_alphabetic() || matches!(bytes[open - 4], b'_' | b'-')))
+                || !(bytes[open - 4].is_ascii_alphabetic()
+                    || matches!(bytes[open - 4], b'_' | b'-')))
         {
             return Some(open - 3);
         }
@@ -36854,8 +36857,12 @@ mod tests {
     fn hidden_attribute_hides_replaced_inputs_and_controls() {
         let sheet = Stylesheet::parse("").expect("empty stylesheet should parse");
         let mut hidden_file = Element::new("input");
-        hidden_file.attrs.insert("type".to_string(), "file".to_string());
-        hidden_file.attrs.insert("hidden".to_string(), String::new());
+        hidden_file
+            .attrs
+            .insert("type".to_string(), "file".to_string());
+        hidden_file
+            .attrs
+            .insert("hidden".to_string(), String::new());
         let style = style_within(
             &sheet,
             &hidden_file,
@@ -36933,10 +36940,9 @@ mod tests {
 
     #[test]
     fn shadow_root_does_not_bypass_light_dom_cascade_cache() {
-        let mut document = Document::parse_markup(
-            "<div id='light' class='box'>ok</div><div id='host'></div>",
-        )
-        .unwrap();
+        let mut document =
+            Document::parse_markup("<div id='light' class='box'>ok</div><div id='host'></div>")
+                .unwrap();
         let host = document.find_element_by_id("host").unwrap();
         let shadow = document.attach_shadow(host, true).unwrap();
         let shadow_style = document.create_element("style");

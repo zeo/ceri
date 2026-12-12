@@ -234,10 +234,16 @@ impl ScriptRuntime {
                 rel.split_ascii_whitespace()
                     .any(|token| token.eq_ignore_ascii_case("stylesheet"))
             });
-            let href = element.attr("href").map(str::trim).filter(|s| !s.is_empty());
+            let href = element
+                .attr("href")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             match (is_sheet, href) {
                 (true, Some(href)) => {
-                    if href.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                    if href
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                    {
                         href.to_string()
                     } else if let Some(base) = &self.base_url {
                         base.resolve(href)
@@ -312,7 +318,11 @@ impl ScriptRuntime {
                 rel.split_ascii_whitespace()
                     .any(|token| token.eq_ignore_ascii_case("stylesheet"))
             });
-            let Some(href) = element.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(href) = element
+                .attr("href")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return false;
             };
             if !is_sheet {
@@ -325,7 +335,10 @@ impl ScriptRuntime {
             parser_inserted: false,
         };
         let policies = self.content_security_policy();
-        if href.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        if href
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
             let check = policies.url(crate::csp::Directive::StyleElem, &href, initiator);
             if !self.permits(check) {
                 return false;

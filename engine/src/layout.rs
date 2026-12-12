@@ -6700,8 +6700,7 @@ fn resolve_deferred_abspos(
                     pre_style: None,
                 })
             {
-                let mut rebuilt_box =
-                    Rc::try_unwrap(rebuilt).unwrap_or_else(|rc| (*rc).clone());
+                let mut rebuilt_box = Rc::try_unwrap(rebuilt).unwrap_or_else(|rc| (*rc).clone());
                 let dx = if style.inset.left == Length::Auto && style.inset.right == Length::Auto {
                     child.rect.x - rebuilt_box.rect.x
                 } else {
@@ -9630,7 +9629,8 @@ fn layout_element_with_gutter(
     } else {
         local_containing_block
     };
-    let mut deferred_cb = (!static_passthrough && explicit_height.is_none()).then(DeferredCbGuard::push);
+    let mut deferred_cb =
+        (!static_passthrough && explicit_height.is_none()).then(DeferredCbGuard::push);
     let _child_window = if track_viewport {
         child_viewport_window(
             node,
@@ -10118,8 +10118,8 @@ fn layout_element_with_gutter(
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.unwrap_or_else(|| {
                     let before_style = crate::css::moment_reports();
-                    let child_style = stylesheet
-                        .style_for_rc(child.style_context(effective_parent, style_state));
+                    let child_style =
+                        stylesheet.style_for_rc(child.style_context(effective_parent, style_state));
                     let child_momentary = crate::css::moment_reports() != before_style;
                     (child_style, child_momentary)
                 });
@@ -10137,7 +10137,9 @@ fn layout_element_with_gutter(
                     } else {
                         content_x
                     };
-                    flow_host.positioned.push((child, Some((static_x, static_y))));
+                    flow_host
+                        .positioned
+                        .push((child, Some((static_x, static_y))));
                     return;
                 }
                 if child_style.float != Float::None {
@@ -10223,8 +10225,7 @@ fn layout_element_with_gutter(
                     entries.push((child, pre_style, effective_parent.clone()));
                 },
             );
-            let raw_children: Vec<Child<'_>> =
-                entries.iter().map(|(child, _, _)| *child).collect();
+            let raw_children: Vec<Child<'_>> = entries.iter().map(|(child, _, _)| *child).collect();
             let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
             for (child_idx, (child, pre_style, effective_parent)) in entries.into_iter().enumerate()
             {
@@ -12157,8 +12158,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     None
                 } else {
                     let avail =
-                        (content_width - item.cross_margins(row) - item.cross_inner(row))
-                            .max(0.0);
+                        (content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0);
                     Some(intrinsic_width_of(item, false).min(avail))
                 }
             } else if !vertical
@@ -12181,22 +12181,21 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 })
             }
         };
-        item.base = match resolve_main(item.style.flex_basis)
-            .or_else(|| resolve_main(main_property))
-        {
-            Some(size) => to_content(size),
-            None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
-            None if row => intrinsic_width_of(item, false),
-            None => {
-                let cross = col_cross(item);
-                let measured = lay_out(item, None, cross);
-                let base = measured
-                    .as_ref()
-                    .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
-                item.layout = measured;
-                base
-            }
-        };
+        item.base =
+            match resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property)) {
+                Some(size) => to_content(size),
+                None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
+                None if row => intrinsic_width_of(item, false),
+                None => {
+                    let cross = col_cross(item);
+                    let measured = lay_out(item, None, cross);
+                    let base = measured
+                        .as_ref()
+                        .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
+                    item.layout = measured;
+                    base
+                }
+            };
         let min_property = if row {
             item.style.min_width
         } else {
@@ -17708,7 +17707,13 @@ fn layout_multicol_element(
                     );
                     inline_line.bidi = None;
                     inline_line.rtl = style.rtl;
-                    flush_segment(cols_host.seg_atoms, true, &mut cur_y, &mut text, &mut children);
+                    flush_segment(
+                        cols_host.seg_atoms,
+                        true,
+                        &mut cur_y,
+                        &mut text,
+                        &mut children,
+                    );
                     if let Some(spanner) = layout_element_rc(ElementLayoutInput {
                         node: child,
                         containing_x: content_x,
@@ -17779,7 +17784,13 @@ fn layout_multicol_element(
         cols_host.next_group,
         cols_host.seg_atoms,
     );
-    flush_segment(cols_host.seg_atoms, false, &mut cur_y, &mut text, &mut children);
+    flush_segment(
+        cols_host.seg_atoms,
+        false,
+        &mut cur_y,
+        &mut text,
+        &mut children,
+    );
 
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
     let final_content_height = explicit_height
@@ -26943,10 +26954,14 @@ impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
                 } else {
                     host.content_x
                 };
-                host.positioned
-                    .push((Subject::new(host.document, child.node), Some((static_x, static_y))));
+                host.positioned.push((
+                    Subject::new(host.document, child.node),
+                    Some((static_x, static_y)),
+                ));
             }
-            Self::Columns(host) => host.positioned.push(Subject::new(host.document, child.node)),
+            Self::Columns(host) => host
+                .positioned
+                .push(Subject::new(host.document, child.node)),
         }
     }
 
@@ -27952,13 +27967,8 @@ impl TextPlacer {
                 flush_line(line, text, content_x, content_width, self.context.align);
                 // the space that broke the line is not drawn at the start of the next
                 space_width = 0.0;
-            } else if flush_at_last_break(
-                line,
-                text,
-                content_x,
-                content_width,
-                self.context.align,
-            ) {
+            } else if flush_at_last_break(line, text, content_x, content_width, self.context.align)
+            {
                 // moving the unbreakable chain to the next line keeps leading punctuation attached
             }
         }
@@ -29592,7 +29602,11 @@ fn resolve_height(length: Length, containing_height: Option<f32>, font_size: f32
 
 // margins may be negative, and auto reads as zero until a layout mode gives it a size
 #[inline]
-pub(crate) fn resolve_margins(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
+pub(crate) fn resolve_margins(
+    edges: Edges,
+    containing_width: f32,
+    font_size: f32,
+) -> ResolvedEdges {
     let side = |length: Length| length.resolve(containing_width, font_size).unwrap_or(0.0);
     ResolvedEdges {
         top: side(edges.top),
@@ -35154,8 +35168,16 @@ mod tests {
 
         let b1: Vec<_> = l1.children.iter().filter(|c| c.tag == "::before").collect();
         let b2: Vec<_> = l2.children.iter().filter(|c| c.tag == "::before").collect();
-        assert_eq!(b1.len(), 1, "expected single ::before on l1 even with shadow root");
-        assert_eq!(b2.len(), 1, "expected single ::before on l2 even with shadow root");
+        assert_eq!(
+            b1.len(),
+            1,
+            "expected single ::before on l1 even with shadow root"
+        );
+        assert_eq!(
+            b2.len(),
+            1,
+            "expected single ::before on l2 even with shadow root"
+        );
         assert!((b1[0].rect.y - l1.rect.y).abs() < 0.5);
         assert!((b2[0].rect.y - l2.rect.y).abs() < 0.5);
         assert_eq!(b1[0].text[0].text.trim(), "1");
@@ -35216,8 +35238,16 @@ mod tests {
         let s1 = find_box_by_node(&result.root, doc.find_element_by_id("s1").unwrap()).unwrap();
         let s2 = find_box_by_node(&result.root, doc.find_element_by_id("s2").unwrap()).unwrap();
         let footer = find_box_by_node(&result.root, doc.find_element_by_id("f").unwrap()).unwrap();
-        assert!((s1.rect.height - 220.0).abs() < 0.5, "s1 rect={:?}", s1.rect);
-        assert!((s2.rect.height - 190.0).abs() < 0.5, "s2 rect={:?}", s2.rect);
+        assert!(
+            (s1.rect.height - 220.0).abs() < 0.5,
+            "s1 rect={:?}",
+            s1.rect
+        );
+        assert!(
+            (s2.rect.height - 190.0).abs() < 0.5,
+            "s2 rect={:?}",
+            s2.rect
+        );
         assert!(
             footer.rect.y >= s2.rect.y + s2.rect.height - 0.5,
             "footer y={} must follow s2 bottom {}",
@@ -35247,7 +35277,11 @@ mod tests {
         );
         let ic = find_box_by_node(&result.root, doc.find_element_by_id("ic").unwrap()).unwrap();
         let lbl = find_box_by_node(&result.root, doc.find_element_by_id("lbl").unwrap()).unwrap();
-        assert!(ic.rect.width > 10.0, "icon width must include ::before: {:?}", ic.rect);
+        assert!(
+            ic.rect.width > 10.0,
+            "icon width must include ::before: {:?}",
+            ic.rect
+        );
         assert!(
             lbl.rect.x >= ic.rect.x + ic.rect.width - 0.5,
             "label x={} must not overlap icon right {}",

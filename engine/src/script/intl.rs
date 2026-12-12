@@ -364,11 +364,7 @@ pub(super) enum IntlState {
     List(Rc<ListOptions>),
 }
 
-fn push_grouped_integer(
-    integer: &str,
-    separator: &str,
-    parts: &mut Vec<(&'static str, String)>,
-) {
+fn push_grouped_integer(integer: &str, separator: &str, parts: &mut Vec<(&'static str, String)>) {
     let mut start = 0;
     let first_len = integer.len() % 3;
     if first_len > 0 {

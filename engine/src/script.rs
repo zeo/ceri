@@ -6335,7 +6335,9 @@ impl ScriptRuntime {
             "origin" => Ok(Value::String(url.origin().to_string().into())),
             "protocol" => Ok(Value::String(format!("{}:", url.scheme()).into())),
             "host" => Ok(Value::String(url.host().to_string().into())),
-            "hostname" => Ok(Value::String(Self::url_hostname(url.host()).to_string().into())),
+            "hostname" => Ok(Value::String(
+                Self::url_hostname(url.host()).to_string().into(),
+            )),
             "port" => Ok(Value::String(Self::url_port(url.host()).to_string().into())),
             "pathname" => Ok(Value::String(url.path().to_string().into())),
             "search" => Ok(Value::String(
@@ -6875,15 +6877,11 @@ impl ScriptRuntime {
             },
             Value::RequestConstructor => match property {
                 "prototype" => Ok(Value::Object(self.intrinsics.hosts["Request"].clone())),
-                _ => Err(runtime_error(format!(
-                    "Request has no property {property}"
-                ))),
+                _ => Err(runtime_error(format!("Request has no property {property}"))),
             },
             Value::HeadersConstructor => match property {
                 "prototype" => Ok(Value::Object(self.intrinsics.hosts["Headers"].clone())),
-                _ => Err(runtime_error(format!(
-                    "Headers has no property {property}"
-                ))),
+                _ => Err(runtime_error(format!("Headers has no property {property}"))),
             },
             Value::Request(request) => match property {
                 "url" => Ok(Value::String(request.url.to_string().into())),
@@ -7270,8 +7268,7 @@ impl ScriptRuntime {
                 }
             }
             Value::Navigator => {
-                self.navigator_overrides
-                    .insert(property.to_string(), value);
+                self.navigator_overrides.insert(property.to_string(), value);
                 true
             }
             _ => false,
@@ -10081,7 +10078,9 @@ impl ScriptRuntime {
             | Builtin::RequestJson(_)
             | Builtin::RequestBytes(_)
             | Builtin::RequestBlob(_)
-            | Builtin::RequestFormData(_)) => self.call_builtin_fetch_crypto_headers(builtin, arguments),
+            | Builtin::RequestFormData(_)) => {
+                self.call_builtin_fetch_crypto_headers(builtin, arguments)
+            }
             builtin @ (Builtin::ResponseErrorConstructor
             | Builtin::ResponseJsonConstructor
             | Builtin::ResponseRedirectConstructor
@@ -13384,7 +13383,7 @@ impl ScriptRuntime {
             "supports" => Ok(Value::builtin(Builtin::TokenListSupports(handle, kind))),
             "toString" => Ok(Value::builtin(Builtin::TokenListToString(handle, kind))),
             "length" => Ok(Value::Number(
-                self.token_list_values(&handle, attr).len() as f64,
+                self.token_list_values(&handle, attr).len() as f64
             )),
             "value" => Ok(Value::String(
                 self.element_attribute(&handle, attr)
@@ -14432,7 +14431,9 @@ impl ScriptRuntime {
         if store_data.indexes.remove(&name).is_none() {
             return Err(runtime_error("index does not exist"));
         }
-        store_data.index_order.retain(|candidate| candidate != &name);
+        store_data
+            .index_order
+            .retain(|candidate| candidate != &name);
         Ok(Value::Undefined)
     }
 
@@ -19936,10 +19937,10 @@ impl ScriptRuntime {
                 any(target_os = "windows", target_os = "linux")
             ))]
                 fast_frames: _,
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    any(target_os = "windows", target_os = "linux")
-                ))]
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
                 jit_unwound: _,
             vm_stack: _,
             vm_handlers: _,
@@ -29958,26 +29959,29 @@ mod tests {
                 "##,
             )
             .expect("wave 3 script regressions should pass");
-        runtime.advance_time(10).expect("microtasks and rejections should drain");
+        runtime
+            .advance_time(10)
+            .expect("microtasks and rejections should drain");
         let out = doc.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
-            Some("true|true|true|true|a,c|b=2|updated|ok|number|/|integer:12,group:,,integer:345,decimal:.,fraction:6")
+            Some(
+                "true|true|true|true|a,c|b=2|updated|ok|number|/|integer:12,group:,,integer:345,decimal:.,fraction:6"
+            )
         );
         runtime
             .execute(r#"document.getElementById("out").textContent = String(rejectedCount);"#)
             .expect("rejectedCount should read back");
-        assert_eq!(
-            doc.borrow().element_text_content(out).as_deref(),
-            Some("2")
-        );
+        assert_eq!(doc.borrow().element_text_content(out).as_deref(), Some("2"));
     }
 
     #[test]
     fn wave4_dom_web_compat_regressions() {
         let doc = Rc::new(RefCell::new(
-            Document::parse(r#"<div id="target" data-x="ok"></div><outer-el></outer-el><p id="out"></p>"#)
-                .expect("doc"),
+            Document::parse(
+                r#"<div id="target" data-x="ok"></div><outer-el></outer-el><p id="out"></p>"#,
+            )
+            .expect("doc"),
         ));
         let mut runtime = ScriptRuntime::new(doc.clone());
         runtime
@@ -30110,7 +30114,9 @@ mod tests {
 
     #[test]
     fn wave9_storage_global_rel_list_and_wasm_streaming() {
-        let doc = document("<link id='l' rel='prefetch preload'><a id='a' rel='noopener'></a><div id='d' class='x'></div><p id='out'></p>");
+        let doc = document(
+            "<link id='l' rel='prefetch preload'><a id='a' rel='noopener'></a><div id='d' class='x'></div><p id='out'></p>",
+        );
         let mut runtime = ScriptRuntime::with_resources(
             doc.clone(),
             ResourceBundle::default(),

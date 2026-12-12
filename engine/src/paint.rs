@@ -11243,7 +11243,9 @@ fn paint_box_surface(
     rect: Rect,
     opacity: f32,
 ) -> Option<Rect> {
-    paint_box_surface_with_runs(canvas, layout_box, None, images, clip, offset, rect, opacity)
+    paint_box_surface_with_runs(
+        canvas, layout_box, None, images, clip, offset, rect, opacity,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1283,10 +1283,11 @@ impl PropIc {
         if inner.mono.entries[0].kind == MONO_ARRAY_LENGTH {
             return true;
         }
-        inner
-            .entries
-            .as_deref()
-            .is_some_and(|entries| entries.iter().any(|entry| matches!(entry, IcEntry::ArrayLength)))
+        inner.entries.as_deref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry, IcEntry::ArrayLength))
+        })
     }
 
     #[inline]

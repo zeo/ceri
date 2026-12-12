@@ -801,20 +801,21 @@ pub(super) fn inspect_node_json(page: &mut super::Page, raw_node_id: u64) -> Str
         })
     };
 
-    let mut pairs: Vec<(String, String)> = dom::call(page, node, styles::COMPUTED_STYLE, Vec::new())
-        .ok()
-        .and_then(|called| {
-            called.value.as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|pair| {
-                        let name = pair[0].as_str()?;
-                        let value = pair[1].as_str()?;
-                        Some((name.to_string(), value.to_string()))
-                    })
-                    .collect()
+    let mut pairs: Vec<(String, String)> =
+        dom::call(page, node, styles::COMPUTED_STYLE, Vec::new())
+            .ok()
+            .and_then(|called| {
+                called.value.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let name = pair[0].as_str()?;
+                            let value = pair[1].as_str()?;
+                            Some((name.to_string(), value.to_string()))
+                        })
+                        .collect()
+                })
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let computed: Vec<Json> = pairs
         .into_iter()

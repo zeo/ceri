@@ -2423,7 +2423,11 @@ fn init_intl_and_hosts(
         hosts.insert(*name, prototype);
     }
     let headers_proto = plain(object_prototype);
-    build.value(&headers_proto, "@@toStringTag", Value::String("Headers".into()));
+    build.value(
+        &headers_proto,
+        "@@toStringTag",
+        Value::String("Headers".into()),
+    );
     build.value(&headers_proto, "constructor", Value::HeadersConstructor);
     for (name, member, length) in [
         ("append", super::HeadersMember::Append, 2),
@@ -2438,11 +2442,8 @@ fn init_intl_and_hosts(
     ] {
         build.method(&headers_proto, name, Native::Headers(member), length);
     }
-    let entries_fn = Value::Object(build.function(
-        Native::Headers(super::HeadersMember::Entries),
-        "entries",
-        0,
-    ));
+    let entries_fn =
+        Value::Object(build.function(Native::Headers(super::HeadersMember::Entries), "entries", 0));
     headers_proto
         .borrow_mut()
         .define("entries".to_string(), Property::hidden(entries_fn.clone()));
@@ -5021,7 +5022,9 @@ impl ScriptRuntime {
                             let object = super::typed_object(array);
                             self.set_object_prototype(&object, prototype)?;
                         }
-                        Value::Array(array) if !self.set_array_prototype(array, prototype.clone()) => {
+                        Value::Array(array)
+                            if !self.set_array_prototype(array, prototype.clone()) =>
+                        {
                             return Err(self.type_error("#<Array> is not extensible"));
                         }
                         _ => {

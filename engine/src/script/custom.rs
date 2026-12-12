@@ -249,7 +249,11 @@ impl ScriptRuntime {
             return Err(self.type_error("Illegal constructor"));
         };
         let prototype = self.prototype_from_constructor(new_target)?;
-        let node = match self.custom_definitions[index].construction_stack.last().copied() {
+        let node = match self.custom_definitions[index]
+            .construction_stack
+            .last()
+            .copied()
+        {
             Some(Some(node)) => {
                 // later super() calls for the same upgrade find the marker and fail
                 *self.custom_definitions[index]

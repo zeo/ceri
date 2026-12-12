@@ -594,13 +594,11 @@ impl Policies {
             if directive.is_script() && sources.contains(&Source::StrictDynamic) {
                 return !element.parser_inserted;
             }
-            target
-                .as_ref()
-                .is_some_and(|target| {
-                    sources
-                        .iter()
-                        .any(|source| source.matches_url(target, &self.self_origin))
-                })
+            target.as_ref().is_some_and(|target| {
+                sources
+                    .iter()
+                    .any(|source| source.matches_url(target, &self.self_origin))
+            })
         })
     }
 

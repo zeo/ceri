@@ -2469,9 +2469,9 @@ impl ScriptRuntime {
                 };
                 let ok = resp_data.status >= 200 && resp_data.status < 300;
                 if !ok {
-                    return Err(
-                        self.type_error("WebAssembly streaming response has unsuccessful HTTP status")
-                    );
+                    return Err(self.type_error(
+                        "WebAssembly streaming response has unsuccessful HTTP status",
+                    ));
                 }
                 let ab = self.get_property(&response, "arrayBuffer")?;
                 self.call_function(ab, response, Vec::new())
@@ -2486,7 +2486,11 @@ impl ScriptRuntime {
                 } else {
                     M::Compile
                 };
-                self.call_wasm(&target, Value::Undefined, vec![bytes_val, (**import_obj).clone()])
+                self.call_wasm(
+                    &target,
+                    Value::Undefined,
+                    vec![bytes_val, (**import_obj).clone()],
+                )
             }
             M::ModuleExports | M::ModuleImports | M::ModuleCustomSections => {
                 self.call_wasm_module_static(member, arguments)

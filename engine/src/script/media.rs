@@ -239,8 +239,10 @@ fn parse_mp4_metadata(bytes: &[u8]) -> Option<MediaInfo> {
                         {
                             let dim_off = if ver == 1 { 88 } else { 76 };
                             if let Some(dims) = bytes.get(tstart + dim_off..tstart + dim_off + 8) {
-                                let w = u32::from_be_bytes([dims[0], dims[1], dims[2], dims[3]]) >> 16;
-                                let h = u32::from_be_bytes([dims[4], dims[5], dims[6], dims[7]]) >> 16;
+                                let w =
+                                    u32::from_be_bytes([dims[0], dims[1], dims[2], dims[3]]) >> 16;
+                                let h =
+                                    u32::from_be_bytes([dims[4], dims[5], dims[6], dims[7]]) >> 16;
                                 if w > 0 && h > 0 && width == 300 && height == 150 {
                                     width = w;
                                     height = h;
@@ -1260,14 +1262,7 @@ impl ScriptRuntime {
                 Some(v) if !matches!(v, Value::Undefined) => self.coerce_string(v.clone())?,
                 _ => String::new(),
             };
-            let track = self.create_text_track(
-                &kind,
-                &label,
-                &language,
-                "",
-                "hidden",
-                Some(node),
-            );
+            let track = self.create_text_track(&kind, &label, &language, "", "hidden", Some(node));
             let element = self
                 .media
                 .elements
@@ -1585,23 +1580,17 @@ impl ScriptRuntime {
                 _ => "subtitles".to_string(),
             };
             let label = doc.attribute(track_node, "label").unwrap_or("").to_string();
-            let language = doc.attribute(track_node, "srclang").unwrap_or("").to_string();
+            let language = doc
+                .attribute(track_node, "srclang")
+                .unwrap_or("")
+                .to_string();
             let id = doc.attribute(track_node, "id").unwrap_or("").to_string();
             let default_flag = doc.attribute(track_node, "default").is_some();
-            let parent = doc
-                .parent(track_node)
-                .filter(|&p| self.is_media_element(p));
+            let parent = doc.parent(track_node).filter(|&p| self.is_media_element(p));
             (kind, label, language, id, default_flag, parent)
         };
         let mode = if default_flag { "showing" } else { "disabled" };
-        let track = self.create_text_track(
-            &kind,
-            &label,
-            &language,
-            &id,
-            mode,
-            parent,
-        );
+        let track = self.create_text_track(&kind, &label, &language, &id, mode, parent);
         self.media.track_elements.insert(track_node, track.clone());
         track
     }
@@ -1629,9 +1618,18 @@ impl ScriptRuntime {
         ));
         {
             let mut obj = track.borrow_mut();
-            obj.define("kind".to_string(), Property::hidden(Value::String(kind.into())));
-            obj.define("label".to_string(), Property::hidden(Value::String(label.into())));
-            obj.define("language".to_string(), Property::hidden(Value::String(language.into())));
+            obj.define(
+                "kind".to_string(),
+                Property::hidden(Value::String(kind.into())),
+            );
+            obj.define(
+                "label".to_string(),
+                Property::hidden(Value::String(label.into())),
+            );
+            obj.define(
+                "language".to_string(),
+                Property::hidden(Value::String(language.into())),
+            );
             obj.define("id".to_string(), Property::hidden(Value::String(id.into())));
             obj.define(
                 "inBandMetadataTrackDispatchType".to_string(),
@@ -1745,18 +1743,45 @@ impl ScriptRuntime {
         {
             let mut obj = cue.borrow_mut();
             obj.define("id".to_string(), Property::data(Value::String("".into())));
-            obj.define("startTime".to_string(), Property::data(Value::Number(start)));
+            obj.define(
+                "startTime".to_string(),
+                Property::data(Value::Number(start)),
+            );
             obj.define("endTime".to_string(), Property::data(Value::Number(end)));
-            obj.define("pauseOnExit".to_string(), Property::data(Value::Bool(false)));
-            obj.define("text".to_string(), Property::data(Value::String(text.into())));
-            obj.define("vertical".to_string(), Property::data(Value::String("".into())));
+            obj.define(
+                "pauseOnExit".to_string(),
+                Property::data(Value::Bool(false)),
+            );
+            obj.define(
+                "text".to_string(),
+                Property::data(Value::String(text.into())),
+            );
+            obj.define(
+                "vertical".to_string(),
+                Property::data(Value::String("".into())),
+            );
             obj.define("snapToLines".to_string(), Property::data(Value::Bool(true)));
-            obj.define("line".to_string(), Property::data(Value::String("auto".into())));
-            obj.define("lineAlign".to_string(), Property::data(Value::String("start".into())));
-            obj.define("position".to_string(), Property::data(Value::String("auto".into())));
-            obj.define("positionAlign".to_string(), Property::data(Value::String("auto".into())));
+            obj.define(
+                "line".to_string(),
+                Property::data(Value::String("auto".into())),
+            );
+            obj.define(
+                "lineAlign".to_string(),
+                Property::data(Value::String("start".into())),
+            );
+            obj.define(
+                "position".to_string(),
+                Property::data(Value::String("auto".into())),
+            );
+            obj.define(
+                "positionAlign".to_string(),
+                Property::data(Value::String("auto".into())),
+            );
             obj.define("size".to_string(), Property::data(Value::Number(100.0)));
-            obj.define("align".to_string(), Property::data(Value::String("center".into())));
+            obj.define(
+                "align".to_string(),
+                Property::data(Value::String("center".into())),
+            );
             obj.define("onenter".to_string(), Property::data(Value::Null));
             obj.define("onexit".to_string(), Property::data(Value::Null));
         }
@@ -1861,7 +1886,8 @@ impl ScriptRuntime {
                             .map_or(0.0, |el| el.current_time(now));
                         let mut active = Vec::new();
                         for cue in cues {
-                            let start = self.get_property(&Value::Object(cue.clone()), "startTime")?;
+                            let start =
+                                self.get_property(&Value::Object(cue.clone()), "startTime")?;
                             let end = self.get_property(&Value::Object(cue.clone()), "endTime")?;
                             if let (Value::Number(s), Value::Number(e)) = (start, end)
                                 && s <= current_time
@@ -1893,7 +1919,9 @@ impl ScriptRuntime {
                             ));
                         };
                         let data = self.media.tracks.get_mut(&track_id).expect("checked");
-                        if let Some(pos) = data.cues.iter().position(|c| ObjectHandle::ptr_eq(c, &cue)) {
+                        if let Some(pos) =
+                            data.cues.iter().position(|c| ObjectHandle::ptr_eq(c, &cue))
+                        {
                             data.cues.remove(pos);
                             sync_indexed_properties(&data.cue_list, &data.cues);
                             Ok(Value::Undefined)
@@ -1941,7 +1969,10 @@ impl ScriptRuntime {
         }
     }
 
-    fn find_cue_list_cues(&mut self, cue_list: &ObjectHandle) -> Result<Vec<ObjectHandle>, ScriptError> {
+    fn find_cue_list_cues(
+        &mut self,
+        cue_list: &ObjectHandle,
+    ) -> Result<Vec<ObjectHandle>, ScriptError> {
         let now = self.clock;
         for data in self.media.tracks.values() {
             if ObjectHandle::ptr_eq(&data.cue_list, cue_list) {
@@ -1997,19 +2028,21 @@ pub(super) fn create_text_tracks(
     globals: &mut Vec<(&'static str, Value)>,
 ) -> TextTrackInterfaces {
     let native = |m| Native::TextTrack(m);
-    let accessor = |proto: &ObjectHandle, name: &str, get: TextTrackMember, set: Option<TextTrackMember>| {
-        let getter = Value::Object(build.function(native(get), &format!("get {name}"), 0));
-        let setter = set.map(|m| Value::Object(build.function(native(m), &format!("set {name}"), 1)));
-        proto.borrow_mut().define(
-            name.to_string(),
-            Property {
-                slot: Slot::accessor(Some(getter), setter),
-                enumerable: true,
-                writable: false,
-                configurable: true,
-            },
-        );
-    };
+    let accessor =
+        |proto: &ObjectHandle, name: &str, get: TextTrackMember, set: Option<TextTrackMember>| {
+            let getter = Value::Object(build.function(native(get), &format!("get {name}"), 0));
+            let setter =
+                set.map(|m| Value::Object(build.function(native(m), &format!("set {name}"), 1)));
+            proto.borrow_mut().define(
+                name.to_string(),
+                Property {
+                    slot: Slot::accessor(Some(getter), setter),
+                    enumerable: true,
+                    writable: false,
+                    configurable: true,
+                },
+            );
+        };
     let method = |proto: &ObjectHandle, name: &str, member: TextTrackMember, len: u32| {
         let func = build.function(native(member), name, len);
         proto.borrow_mut().define(
@@ -2031,16 +2064,32 @@ pub(super) fn create_text_tracks(
         Some(event_target.clone()),
         ObjectClass::Ordinary,
     ));
-    accessor(&text_track_list, "length", TextTrackMember::ListLength, None);
-    method(&text_track_list, "getTrackById", TextTrackMember::ListGetTrackById, 1);
+    accessor(
+        &text_track_list,
+        "length",
+        TextTrackMember::ListLength,
+        None,
+    );
+    method(
+        &text_track_list,
+        "getTrackById",
+        TextTrackMember::ListGetTrackById,
+        1,
+    );
     let list_values = build.function(native(TextTrackMember::ListValues), "values", 0);
     for key in ["values", "@@iterator"] {
-        text_track_list
-            .borrow_mut()
-            .define(key.to_string(), Property::hidden(Value::Object(list_values.clone())));
+        text_track_list.borrow_mut().define(
+            key.to_string(),
+            Property::hidden(Value::Object(list_values.clone())),
+        );
     }
     tag(&text_track_list, "TextTrackList");
-    let list_ctor = build.constructor(Native::IllegalConstructor, "TextTrackList", 0, &text_track_list);
+    let list_ctor = build.constructor(
+        Native::IllegalConstructor,
+        "TextTrackList",
+        0,
+        &text_track_list,
+    );
     globals.push(("TextTrackList", Value::Object(list_ctor)));
 
     let text_track = new_object(JsObject::with_prototype(
@@ -2054,7 +2103,12 @@ pub(super) fn create_text_tracks(
         Some(TextTrackMember::TrackModeSet),
     );
     accessor(&text_track, "cues", TextTrackMember::TrackCues, None);
-    accessor(&text_track, "activeCues", TextTrackMember::TrackActiveCues, None);
+    accessor(
+        &text_track,
+        "activeCues",
+        TextTrackMember::TrackActiveCues,
+        None,
+    );
     method(&text_track, "addCue", TextTrackMember::TrackAddCue, 1);
     method(&text_track, "removeCue", TextTrackMember::TrackRemoveCue, 1);
     tag(&text_track, "TextTrack");
@@ -2065,7 +2119,12 @@ pub(super) fn create_text_tracks(
         Some(object_prototype.clone()),
         ObjectClass::Ordinary,
     ));
-    accessor(&text_track_cue_list, "length", TextTrackMember::CueListLength, None);
+    accessor(
+        &text_track_cue_list,
+        "length",
+        TextTrackMember::CueListLength,
+        None,
+    );
     method(
         &text_track_cue_list,
         "getCueById",
@@ -2074,9 +2133,10 @@ pub(super) fn create_text_tracks(
     );
     let cue_values = build.function(native(TextTrackMember::CueListValues), "values", 0);
     for key in ["values", "@@iterator"] {
-        text_track_cue_list
-            .borrow_mut()
-            .define(key.to_string(), Property::hidden(Value::Object(cue_values.clone())));
+        text_track_cue_list.borrow_mut().define(
+            key.to_string(),
+            Property::hidden(Value::Object(cue_values.clone())),
+        );
     }
     tag(&text_track_cue_list, "TextTrackCueList");
     let cue_list_ctor = build.constructor(
@@ -2391,7 +2451,11 @@ mod tests {
             .insert("/hero.mp4", "video/mp4", mp4)
             .expect("mp4 resource");
         resources
-            .insert("/corrupt.mp4", "video/mp4", b"<html>not-mp4</html>".to_vec())
+            .insert(
+                "/corrupt.mp4",
+                "video/mp4",
+                b"<html>not-mp4</html>".to_vec(),
+            )
             .expect("corrupt resource");
         let base = AppUrl::parse("https://app.ceri.invalid/").expect("base");
         let mut runtime = ScriptRuntime::with_resources(document.clone(), resources, base);
@@ -2412,10 +2476,14 @@ mod tests {
             )
             .expect("run script");
         pump_until(&mut runtime, |rt| {
-            rt.evaluate_script("Boolean(window.__okState && window.__badErr)").as_deref() == Ok("true")
+            rt.evaluate_script("Boolean(window.__okState && window.__badErr)")
+                .as_deref()
+                == Ok("true")
         });
         assert_eq!(
-            runtime.evaluate_script("window.__okState + '|' + window.__badErr").as_deref(),
+            runtime
+                .evaluate_script("window.__okState + '|' + window.__badErr")
+                .as_deref(),
             Ok("4:640:360:5:null|4")
         );
     }

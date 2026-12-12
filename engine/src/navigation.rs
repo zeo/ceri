@@ -1233,8 +1233,11 @@ fn redirect_navigation_request(
     }
     let cache_mode = request.cache_mode().clone();
     let top_level = request.is_top_level();
-    ResourceRequest::new(target, method, headers, body)
-        .map(|request| request.with_cache_mode(cache_mode).with_top_level(top_level))
+    ResourceRequest::new(target, method, headers, body).map(|request| {
+        request
+            .with_cache_mode(cache_mode)
+            .with_top_level(top_level)
+    })
 }
 
 pub(crate) fn is_http_redirect(status: u16) -> bool {
@@ -1673,7 +1676,10 @@ impl Browser {
         runtime.set_host_muted(self.muted);
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_socket_waker(self.waker.clone());
-        if attach_bridge && !self.web_mode && let Some(bridge) = &self.host_bridge {
+        if attach_bridge
+            && !self.web_mode
+            && let Some(bridge) = &self.host_bridge
+        {
             runtime.set_host_bridge(bridge.clone(), APP_ORIGIN.to_string(), self.waker.clone());
         }
         if let Some(time_zone) = &self.time_zone {
@@ -2088,7 +2094,9 @@ impl Browser {
             return "null".to_string();
         };
         let document = page.document.borrow();
-        let root = document.document_element().unwrap_or_else(|| document.root());
+        let root = document
+            .document_element()
+            .unwrap_or_else(|| document.root());
         let mut budget = 1500usize;
         match dom_node_json(&document, root, 0, max_depth, &mut budget) {
             Some(tree) => tree.to_string(),
@@ -2199,8 +2207,10 @@ impl Browser {
         };
         if needs_merge {
             let mut inputs = page.layout_inputs.borrow_mut();
-            let text =
-                join_with_user_css(&joined_sheets(&inputs.sheets), self.user_stylesheet.as_deref());
+            let text = join_with_user_css(
+                &joined_sheets(&inputs.sheets),
+                self.user_stylesheet.as_deref(),
+            );
             let (parsed, _) = Stylesheet::parse_recovering(&text);
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
@@ -2492,8 +2502,7 @@ impl Browser {
             runtime.report(failure);
         }
         runtime.report_refusals();
-        let css_text =
-            join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
+        let css_text = join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
         let (parsed_stylesheet, dropped_rules) = Stylesheet::parse_recovering(&css_text);
         for dropped in dropped_rules {
             runtime.report(format!("dropped CSS rule: {dropped}"));
@@ -2587,8 +2596,10 @@ impl Browser {
         self.motion_read = None;
         if let Some(page) = &self.page {
             let mut inputs = page.layout_inputs.borrow_mut();
-            let text =
-                join_with_user_css(&joined_sheets(&inputs.sheets), self.user_stylesheet.as_deref());
+            let text = join_with_user_css(
+                &joined_sheets(&inputs.sheets),
+                self.user_stylesheet.as_deref(),
+            );
             let (parsed, _) = Stylesheet::parse_recovering(&text);
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
@@ -4756,7 +4767,8 @@ impl Browser {
         };
         self.last_paint_ms
             .set(started.elapsed().as_secs_f64() * 1000.0);
-        self.frame_count.set(self.frame_count.get().saturating_add(1));
+        self.frame_count
+            .set(self.frame_count.get().saturating_add(1));
         Ok((canvas, shown))
     }
 
@@ -5229,7 +5241,10 @@ impl Browser {
             }
             ScriptSource::External(reference) | ScriptSource::ExternalModule(reference) => {
                 let trimmed = reference.trim();
-                if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                if trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
                     policies.url(Directive::ScriptElem, trimmed, element)
                 } else {
                     let url = base.resolve(reference)?;
@@ -15933,16 +15948,12 @@ rustup</i></span></p>
                 .with_web_mode(true)
                 .with_see_through(true);
 
-        browser
-            .navigate("https://one.example/")
-            .expect("one loads");
+        browser.navigate("https://one.example/").expect("one loads");
         browser
             .evaluate_script("localStorage.setItem('k', 'v1'); sessionStorage.setItem('s', 's1')")
             .expect("storage set");
 
-        browser
-            .navigate("https://two.example/")
-            .expect("two loads");
+        browser.navigate("https://two.example/").expect("two loads");
         assert_eq!(
             browser.evaluate_script("localStorage.getItem('k')"),
             Ok("null".to_string())
@@ -16024,17 +16035,31 @@ rustup</i></span></p>
 
         browser.set_zoom(2.0);
         assert_eq!(browser.zoom(), 2.0);
-        assert_eq!(browser.evaluate_script("window.innerWidth").as_deref(), Ok("50"));
-        assert_eq!(browser.evaluate_script("window.devicePixelRatio").as_deref(), Ok("2"));
+        assert_eq!(
+            browser.evaluate_script("window.innerWidth").as_deref(),
+            Ok("50")
+        );
+        assert_eq!(
+            browser
+                .evaluate_script("window.devicePixelRatio")
+                .as_deref(),
+            Ok("2")
+        );
 
         let canvas = browser.paint(viewport).expect("paint at 2x zoom");
         assert_eq!(canvas.width(), 100);
         assert_eq!(canvas.height(), 100);
 
         // 40px button at 2x zoom spans 80x80 physical CSS pixels; (60, 60) would miss at 1x
-        assert!(browser.click_at(viewport, 60.0, 60.0).expect("zoomed click"));
+        assert!(
+            browser
+                .click_at(viewport, 60.0, 60.0)
+                .expect("zoomed click")
+        );
         assert_eq!(
-            browser.evaluate_script("Boolean(window.__clicked)").as_deref(),
+            browser
+                .evaluate_script("Boolean(window.__clicked)")
+                .as_deref(),
             Ok("true")
         );
     }
@@ -16071,9 +16096,18 @@ rustup</i></span></p>
         let _ = browser.paint(viewport).expect("paint");
 
         let logs = browser.take_console_logs();
-        assert!(logs.iter().any(|(lvl, msg)| lvl == "log" && msg.contains("boot 1")));
-        assert!(logs.iter().any(|(lvl, msg)| lvl == "warn" && msg.contains("heads up")));
-        assert!(logs.iter().any(|(lvl, msg)| lvl == "error" && msg.contains("oops")));
+        assert!(
+            logs.iter()
+                .any(|(lvl, msg)| lvl == "log" && msg.contains("boot 1"))
+        );
+        assert!(
+            logs.iter()
+                .any(|(lvl, msg)| lvl == "warn" && msg.contains("heads up"))
+        );
+        assert!(
+            logs.iter()
+                .any(|(lvl, msg)| lvl == "error" && msg.contains("oops"))
+        );
         assert!(browser.take_console_logs().is_empty());
 
         let metrics: serde_json::Value =
@@ -16088,7 +16122,11 @@ rustup</i></span></p>
         let metrics2: serde_json::Value =
             serde_json::from_str(&browser.frame_metrics_json()).expect("valid metrics json 2");
         assert_eq!(metrics2["layoutMs"].as_f64(), Some(first_layout_ms));
-        assert!(!logs.iter().any(|(_, msg)| msg.contains("missing HTMLDetailsElement")));
+        assert!(
+            !logs
+                .iter()
+                .any(|(_, msg)| msg.contains("missing HTMLDetailsElement"))
+        );
 
         let dom: serde_json::Value =
             serde_json::from_str(&browser.dom_tree_json(6)).expect("valid dom json");
@@ -16119,7 +16157,10 @@ rustup</i></span></p>
                 request: &ResourceRequest,
             ) -> Result<Option<ResourceResponse>, NavigationError> {
                 let path = request.url().path().to_string();
-                self.0.lock().unwrap().push((path.clone(), request.is_top_level()));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), request.is_top_level()));
                 match path.as_str() {
                     "/start" => {
                         let mut headers = BTreeMap::new();
@@ -16148,9 +16189,11 @@ rustup</i></span></p>
                 }
             }
         }
-        let mut browser =
-            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(TopLevelProbe(seen.clone())))
-                .with_web_mode(true);
+        let mut browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(TopLevelProbe(seen.clone())),
+        )
+        .with_web_mode(true);
         browser.navigate("https://site.test/start").expect("nav");
         let _ = browser.advance_time(20);
         let recorded = seen.lock().unwrap().clone();
@@ -16523,7 +16566,10 @@ rustup</i></span></p>
         let mut browser =
             Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
                 .with_web_mode(true);
-        let viewport = Size { width: 1000.0, height: 600.0 };
+        let viewport = Size {
+            width: 1000.0,
+            height: 600.0,
+        };
         browser.set_viewport(viewport, 1.0);
         browser.navigate("https://example.test/").expect("nav");
         browser.layout(viewport).expect("layout");
@@ -16542,7 +16588,10 @@ rustup</i></span></p>
         let v: serde_json::Value = serde_json::from_str(&json).expect("json");
         assert_eq!(v["twx"].as_str(), Some("0"));
         let svg_w = v["svg"]["width"].as_f64().unwrap();
-        assert!((svg_w - 46.0 * 583.0 / 245.0).abs() < 0.5, "svg width={svg_w}");
+        assert!(
+            (svg_w - 46.0 * 583.0 / 245.0).abs() < 0.5,
+            "svg width={svg_w}"
+        );
         let nav_x = v["nav"]["left"].as_f64().unwrap();
         let nav_y = v["nav"]["top"].as_f64().unwrap();
         assert!((nav_x - 400.0).abs() < 0.5, "nav left={nav_x}");
@@ -16550,7 +16599,10 @@ rustup</i></span></p>
         let g1_top = v["g1"]["top"].as_f64().unwrap();
         let g2_top = v["g2"]["top"].as_f64().unwrap();
         let g3_top = v["g3"]["top"].as_f64().unwrap();
-        assert!((g1_top - g2_top).abs() < 0.5 && (g2_top - g3_top).abs() < 0.5, "grid tops={g1_top},{g2_top},{g3_top}");
+        assert!(
+            (g1_top - g2_top).abs() < 0.5 && (g2_top - g3_top).abs() < 0.5,
+            "grid tops={g1_top},{g2_top},{g3_top}"
+        );
         assert!(v["g2"]["left"].as_f64().unwrap() >= v["g1"]["right"].as_f64().unwrap() - 0.1);
         assert!(v["g3"]["left"].as_f64().unwrap() >= v["g2"]["right"].as_f64().unwrap() - 0.1);
     }
@@ -16623,9 +16675,13 @@ rustup</i></span></p>
                 )?))
             }
         }
-        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
-            .with_web_mode(true);
-        let viewport = Size { width: 400.0, height: 300.0 };
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Provider))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
         browser.set_viewport(viewport, 1.0);
         browser.navigate("https://example.test/").expect("nav");
         browser.layout(viewport).expect("layout");
@@ -17113,7 +17169,10 @@ rustup</i></span></p>
             .expect("navigate should succeed");
         let logs = browser.take_console_logs();
         assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
-        assert_eq!(browser.evaluate_script("String(window.__ran)").as_deref(), Ok("42"));
+        assert_eq!(
+            browser.evaluate_script("String(window.__ran)").as_deref(),
+            Ok("42")
+        );
         let layout_before = browser.layout(viewport).expect("layout before trim");
         let box_node = browser
             .document()
@@ -17121,12 +17180,17 @@ rustup</i></span></p>
             .borrow()
             .find_element_by_id("box")
             .unwrap();
-        let rect = find_node_box(&layout_before.root, box_node).expect("styled box").rect;
+        let rect = find_node_box(&layout_before.root, box_node)
+            .expect("styled box")
+            .rect;
         assert_eq!(rect.width, 120.0);
         assert_eq!(rect.height, 40.0);
 
         browser.trim_runtime();
-        assert_eq!(browser.evaluate_script("bump({ v: 99 })").as_deref(), Ok("100"));
+        assert_eq!(
+            browser.evaluate_script("bump({ v: 99 })").as_deref(),
+            Ok("100")
+        );
         assert!(browser.paint(viewport).is_ok());
     }
 
@@ -17173,7 +17237,12 @@ rustup</i></span></p>
                         BTreeMap::new(),
                         b"#box { width: 140px; height: 48px; }".to_vec(),
                     ),
-                    _ => ResourceResponse::new(404, "text/plain", BTreeMap::new(), b"missing".to_vec()),
+                    _ => ResourceResponse::new(
+                        404,
+                        "text/plain",
+                        BTreeMap::new(),
+                        b"missing".to_vec(),
+                    ),
                 };
                 Ok(Some(res?))
             }
@@ -17191,7 +17260,9 @@ rustup</i></span></p>
             .expect("navigate should succeed");
         let _ = browser.advance_time(50);
         assert_eq!(
-            browser.evaluate_script("window.__events.join(',')").as_deref(),
+            browser
+                .evaluate_script("window.__events.join(',')")
+                .as_deref(),
             Ok("ok-load,bad-err")
         );
         let layout = browser.layout(viewport).expect("layout should succeed");

@@ -787,10 +787,7 @@ impl ScriptRuntime {
             let mut high = 0usize;
             // safety: reads the current thread's stack bounds from the TEB
             unsafe {
-                windows::Win32::System::Threading::GetCurrentThreadStackLimits(
-                    &mut low,
-                    &mut high,
-                );
+                windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
             }
             if low > 0 && here > low {
                 return here.saturating_sub(low) >= NATIVE_STACK_MARGIN;

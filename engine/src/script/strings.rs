@@ -745,7 +745,9 @@ impl ScriptRuntime {
             None
         };
         let pos_arg = match method {
-            M::Includes | M::IndexOf | M::StartsWith => Some(self.string_integer(arguments.get(1), 0.0)?),
+            M::Includes | M::IndexOf | M::StartsWith => {
+                Some(self.string_integer(arguments.get(1), 0.0)?)
+            }
             M::EndsWith => Some(self.string_integer(arguments.get(1), length as f64)?),
             M::LastIndexOf => None,
             _ => unreachable!(),
@@ -1410,10 +1412,7 @@ mod tests {
         let wide = JsStr::new(&format!("{}\u{1f600}tail", "x".repeat(80)));
         assert_eq!(wide.utf16_len(), 86);
         assert!(!wide.is_ascii_cached());
-        assert_eq!(
-            wide.with_utf16_units(|u| u.len()),
-            86
-        );
+        assert_eq!(wide.with_utf16_units(|u| u.len()), 86);
         assert_eq!(utf16_slice_js(&wide, 80, 82).as_str(), "\u{1f600}");
         assert_eq!(
             unit_at_js(&wide, 82).map(|v| v.string_value()),

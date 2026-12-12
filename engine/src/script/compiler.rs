@@ -471,7 +471,11 @@ impl JitSlot {
         unsafe {
             *self.code.get() = compiled.map(Box::new);
         }
-        self.state.set(if unsafe { (*self.code.get()).is_some() } { 2 } else { 1 });
+        self.state.set(if unsafe { (*self.code.get()).is_some() } {
+            2
+        } else {
+            1
+        });
     }
 
     pub(super) fn clear(&self) {
