@@ -22583,6 +22583,33 @@ mod tests {
     }
 
     #[test]
+    fn performance_is_an_event_target() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                let heard = 0;
+                const listen = EventTarget.prototype.addEventListener;
+                listen.call(performance, "resourcetimingbufferfull", () => { heard += 1; });
+                performance.dispatchEvent(new Event("resourcetimingbufferfull"));
+                document.getElementById("out").textContent = [
+                    heard, performance instanceof EventTarget, typeof performance.now(),
+                    performance.setResourceTimingBufferSize(1000),
+                    Performance.prototype.clearResourceTimings.call(performance),
+                    Object.keys(performance).includes("timeOrigin"),
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("1|true|number|||true")
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();

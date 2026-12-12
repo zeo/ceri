@@ -126,6 +126,8 @@ pub(crate) enum WindowMethod {
     PerformanceEntriesByType,
     PerformanceClearMarks,
     PerformanceClearMeasures,
+    PerformanceClearResourceTimings,
+    PerformanceSetResourceTimingBufferSize,
     RequestIdleCallback,
     CancelIdleCallback,
     IdleTimeRemaining,
@@ -2022,7 +2024,7 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn performance_object(&self) -> Value {
+    pub(super) fn performance_object(&mut self) -> Value {
         let t0 = self.time_origin.round();
         let timing = plain_object(
             [
@@ -2074,30 +2076,44 @@ impl ScriptRuntime {
             ("getEntriesByType", WindowMethod::PerformanceEntriesByType),
             ("clearMarks", WindowMethod::PerformanceClearMarks),
             ("clearMeasures", WindowMethod::PerformanceClearMeasures),
+            (
+                "clearResourceTimings",
+                WindowMethod::PerformanceClearResourceTimings,
+            ),
+            (
+                "setResourceTimingBufferSize",
+                WindowMethod::PerformanceSetResourceTimingBufferSize,
+            ),
         ];
-        let performance = plain_object(
-            methods
-                .into_iter()
-                .map(|(name, method)| {
-                    let length = u32::from(!matches!(
-                        method,
-                        WindowMethod::PerformanceNow | WindowMethod::PerformanceEntries
-                    ));
-                    (
-                        name.to_string(),
-                        self.native_function(Native::Window(method), name, length),
-                    )
-                })
-                .chain([
-                    ("timeOrigin".to_string(), Value::Number(self.time_origin)),
-                    ("timing".to_string(), timing),
-                    ("navigation".to_string(), navigation),
-                ]),
-        );
-        self.intrinsics.hosts["Performance"]
+        let members: Vec<(String, Value)> = methods
+            .into_iter()
+            .map(|(name, method)| {
+                let length = u32::from(!matches!(
+                    method,
+                    WindowMethod::PerformanceNow
+                        | WindowMethod::PerformanceEntries
+                        | WindowMethod::PerformanceClearResourceTimings
+                ));
+                (
+                    name.to_string(),
+                    self.native_function(Native::Window(method), name, length),
+                )
+            })
+            .chain([
+                ("timeOrigin".to_string(), Value::Number(self.time_origin)),
+                ("timing".to_string(), timing),
+                ("navigation".to_string(), navigation),
+            ])
+            .collect();
+        let prototype = self.intrinsics.hosts["Performance"].clone();
+        prototype
             .borrow_mut()
             .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
-        self.host_object(performance, "Performance")
+        let performance = self.new_event_target(prototype);
+        for (name, value) in members {
+            performance.borrow_mut().define(name, Property::data(value));
+        }
+        Value::Object(performance)
     }
 
     pub(super) fn call_window_method(
@@ -2180,6 +2196,9 @@ impl ScriptRuntime {
                     _ => 0.0,
                 }))
             }
+            // no resource timings are recorded, so there is no buffer to empty or to size
+            WindowMethod::PerformanceClearResourceTimings
+            | WindowMethod::PerformanceSetResourceTimingBufferSize => Value::Undefined,
             WindowMethod::PerformanceMark
             | WindowMethod::PerformanceMeasure
             | WindowMethod::PerformanceEntries

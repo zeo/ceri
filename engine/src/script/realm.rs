@@ -505,6 +505,8 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
             ("getEntriesByType", 1),
             ("clearMarks", 0),
             ("clearMeasures", 0),
+            ("clearResourceTimings", 0),
+            ("setResourceTimingBufferSize", 1),
         ],
     ),
     (
