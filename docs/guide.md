@@ -197,6 +197,17 @@ if let Some(update) = updater.check()? {
 
 An app that panics, on any thread, leaves a text file under its per-user data folder in `crashes`: the version given to `App::version`, the operating system and architecture, the thread, the panic message with its source location, and a backtrace. A panic on the engine thread that the window recovers from is reported the same way. `ceri::crash::reports(identifier)` lists the files earlier runs left, oldest first, and the app reads, sends and deletes them as it sees fit; nothing is uploaded on its own. The newest 20 are kept. A report holds no page address or page content beyond what a panic message itself says. A fault that is not a Rust panic, such as an access violation in native code, leaves no report.
 
+### Menus
+
+Menus are built from the same `MenuItem` the tray uses: items with an id, check items, submenus and separators. `AppHandle::set_menu(window, items, chosen)` gives a window a menu bar under its title bar, replaces the one it has, or removes it when `items` is empty; an app with one menu for every window sets it from `App::on_window_opened`. `AppHandle::popup_menu(window, items, chosen)` opens a menu at the pointer, which is how a context menu is made: the page listens for `contextmenu`, calls `preventDefault()`, and invokes a command of the app's that calls `popup_menu`.
+
+```rust
+let events = handle.clone();
+handle.set_menu("main", vec![MenuItem::submenu("File", vec![MenuItem::new("open", "Open"), MenuItem::Separator, MenuItem::new("quit", "Quit")])], move |id| events.emit("menu", id))?;
+```
+
+`chosen` is called with the item's id on the thread that runs the window loop, so it should hand work off, for instance with `AppHandle::emit`. A check item does not flip by itself here; set the menu again with the new state. Both are native menus on Windows. On Linux and macOS they return an error, and a frameless window has no place for a bar.
+
 ### Protocols
 
 `App::protocol` gives the app an origin of its own that a Rust handler answers, for data made on demand or too large to pass through a command: thumbnails, database rows, a file read in ranges.

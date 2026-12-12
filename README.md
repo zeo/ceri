@@ -65,7 +65,7 @@ await appWindow.onCloseRequested((event) => {
 });
 ```
 
-Apps also get frameless and transparent windows, a tray, native dialogs, notifications, global shortcuts, deep links, start at login and a single instance. Capabilities deny by default. The [guide](docs/guide.md) has the full command, window and capability reference, and [docs/architecture.md](docs/architecture.md) the process model and security boundaries.
+Apps also get frameless and transparent windows, a tray, native dialogs, notifications, global shortcuts, deep links, start at login, a single instance, signed updates, crash reports, protocols answered in Rust and, on Windows, menu bars and context menus. Capabilities deny by default. The [guide](docs/guide.md) has the full command, window and capability reference, and [docs/architecture.md](docs/architecture.md) the process model and security boundaries.
 
 ## The engine
 

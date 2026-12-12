@@ -9,16 +9,15 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreateIcon, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetSystemMetrics,
-    GetWindowLongPtrW, HICON, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    ChangeWindowMessageFilterEx, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, HICON,
+    IDI_APPLICATION, LoadIconW, MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SM_CXSMICON, SM_MENUDROPALIGNMENT, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
     WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_OVERLAPPED,
 };
-use windows::core::{PCSTR, PCWSTR, w};
+use windows::core::{PCSTR, w};
 
 const CALLBACK: u32 = WM_APP + 0x51;
 const ICON_ID: u32 = 1;
@@ -214,55 +213,9 @@ impl Window {
     fn show_menu(&self, window: HWND, x: i32, y: i32) {
         // the lock is dropped before the menu's modal loop, so other threads can still update it
         let items = lock(&self.state).menu.clone();
-        // each entry is numbered by its row, and a submenu is built before it is attached
-        // SAFETY: a menu lives until its parent is destroyed, and the strings until each append
-        unsafe fn build(items: &[MenuItem], row: &mut usize) -> Option<HMENU> {
-            // SAFETY: as the caller's
-            unsafe {
-                let menu = CreatePopupMenu().ok()?;
-                for item in items {
-                    *row += 1;
-                    // an ampersand would underline the next letter
-                    let label = |text: &str| wide(&text.replace('&', "&&"), usize::MAX);
-                    let _ = match item {
-                        MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, None),
-                        MenuItem::Item {
-                            text,
-                            enabled,
-                            checked,
-                            ..
-                        } => {
-                            let mut flags = MF_STRING;
-                            if *checked == Some(true) {
-                                flags |= MF_CHECKED;
-                            }
-                            if !enabled {
-                                flags |= MF_GRAYED;
-                            }
-                            let label = label(text);
-                            AppendMenuW(menu, flags, *row, PCWSTR(label.as_ptr()))
-                        }
-                        MenuItem::Submenu {
-                            text,
-                            enabled,
-                            items,
-                        } => {
-                            let mut flags = MF_STRING | MF_POPUP;
-                            if !enabled {
-                                flags |= MF_GRAYED;
-                            }
-                            let child = build(items, row)?;
-                            let label = label(text);
-                            AppendMenuW(menu, flags, child.0 as usize, PCWSTR(label.as_ptr()))
-                        }
-                    };
-                }
-                Some(menu)
-            }
-        }
         // SAFETY: the menu lives until DestroyMenu below, which takes its submenus with it
         unsafe {
-            let Some(menu) = build(&items, &mut 0) else {
+            let Some(menu) = crate::menu::build(&items, &mut 0, false) else {
                 return;
             };
             // without the foreground the menu stays open when the user clicks elsewhere

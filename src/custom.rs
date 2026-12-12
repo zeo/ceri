@@ -15,7 +15,7 @@ use crate::launch::{self, ASSETS_SWITCH, ENTRY_SWITCH};
 use crate::notification::Notifier;
 use crate::shortcut::{GlobalShortcuts, ShortcutState};
 use crate::taskbar::{Progress, Taskbar};
-use crate::tray::{Tray, TrayConfig, TrayEvent};
+use crate::tray::{MenuItem, Tray, TrayConfig, TrayEvent};
 #[cfg(feature = "media")]
 use crate::video::DesktopVideo;
 use ceri_engine::{
@@ -82,6 +82,30 @@ impl AppHandle {
     // App::on_global_shortcut and as the global-shortcut event
     pub fn global_shortcuts(&self) -> &GlobalShortcuts {
         &self.shortcuts
+    }
+
+    // opens a menu at the pointer over a window, as for a right click the page passed on with
+    // a command, and calls back on the loop's thread with the id of the item chosen
+    pub fn popup_menu(
+        &self,
+        window: &str,
+        items: Vec<MenuItem>,
+        chosen: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let control = self.windows().ok_or("the app is not running yet")?;
+        crate::menu::popup(control, window, items, Arc::new(chosen))
+    }
+
+    // gives a window a menu bar under its title bar, replacing the one it has, or takes it
+    // away when there are no items; the callback runs on the loop's thread
+    pub fn set_menu(
+        &self,
+        window: &str,
+        items: Vec<MenuItem>,
+        chosen: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let control = self.windows().ok_or("the app is not running yet")?;
+        crate::menu::bar(control, window, items, Arc::new(chosen))
     }
 
     // the links in the app's schemes it was last opened with, at launch or by a later launch

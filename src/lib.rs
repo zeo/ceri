@@ -29,6 +29,7 @@ mod files;
 mod fonts;
 mod http;
 mod instance;
+mod menu;
 mod notification;
 pub mod opener;
 pub mod print;
