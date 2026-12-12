@@ -12884,6 +12884,70 @@ A</div>
     }
 
     #[test]
+    fn each_html_and_svg_element_is_an_instance_of_its_own_interface() {
+        let mut browser = Browser::new(bundle(r#"<title>t</title>"#));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let wrong = browser
+            .evaluate_script(
+                r#"const html = {
+                    area: "Area", br: "BR", base: "Base", dl: "DList", data: "Data", datalist: "DataList",
+                    embed: "Embed", hr: "HR", legend: "Legend", map: "Map", menu: "Menu", meter: "Meter",
+                    ins: "Mod", del: "Mod", object: "Object", output: "Output", progress: "Progress",
+                    blockquote: "Quote", q: "Quote", caption: "TableCaption", col: "TableCol",
+                    colgroup: "TableCol", thead: "TableSection", tbody: "TableSection",
+                    tfoot: "TableSection", time: "Time", title: "Title",
+                };
+                const svg = {
+                    path: "Path", circle: "Circle", rect: "Rect", ellipse: "Ellipse", line: "Line",
+                    polyline: "Polyline", polygon: "Polygon", g: "G", use: "Use", image: "Image",
+                    foreignObject: "ForeignObject", a: "A", switch: "Switch", defs: "Defs",
+                    symbol: "Symbol", text: "Text", tspan: "TSpan", linearGradient: "LinearGradient",
+                    radialGradient: "RadialGradient", stop: "Stop", clipPath: "ClipPath", mask: "Mask",
+                    pattern: "Pattern", filter: "Filter", style: "Style", title: "Title",
+                    animate: "Animate",
+                };
+                const made = (tag) => document.createElementNS("http://www.w3.org/2000/svg", tag);
+                const wrong = [];
+                for (const [tag, name] of Object.entries(html)) {
+                    const own = globalThis["HTML" + name + "Element"];
+                    const element = document.createElement(tag);
+                    if (typeof own !== "function" || !(element instanceof own)
+                        || !(element instanceof HTMLElement) || element instanceof HTMLUnknownElement) {
+                        wrong.push(tag);
+                    }
+                }
+                for (const [tag, name] of Object.entries(svg)) {
+                    const own = globalThis["SVG" + name + "Element"];
+                    const element = made(tag);
+                    if (typeof own !== "function" || !(element instanceof own)
+                        || !(element instanceof SVGElement) || element instanceof HTMLElement) {
+                        wrong.push("svg " + tag);
+                    }
+                }
+                const chains = {
+                    geometry: made("path") instanceof SVGGeometryElement
+                        && made("path") instanceof SVGGraphicsElement
+                        && !(made("g") instanceof SVGGeometryElement),
+                    text: made("tspan") instanceof SVGTextPositioningElement
+                        && made("text") instanceof SVGTextContentElement,
+                    gradient: made("radialGradient") instanceof SVGGradientElement
+                        && !(made("stop") instanceof SVGGraphicsElement),
+                    animation: made("animate") instanceof SVGAnimationElement,
+                    box: typeof made("rect").getBBox === "function",
+                    title: document.title === "t",
+                    named: Object.prototype.toString.call(document.createElement("br"))
+                        === "[object HTMLBRElement]",
+                };
+                wrong.concat(Object.entries(chains).filter(([, ok]) => !ok).map(([name]) => name))
+                    .join()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(wrong, "");
+    }
+
+    #[test]
     fn a_stylesheet_link_has_a_sheet_scripts_can_read_write_and_turn_off() {
         let mut resources = bundle(
             r##"<style>div { width: 40px; height: 1px }</style>
