@@ -14842,6 +14842,42 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_registered_property_declared_as_it_already_stands_copies_no_map() {
+        let items = r#"<p class="item"><b>a</b></p>"#.repeat(100);
+        let mut browser = Browser::new(bundle(&format!(
+            r#"<style>
+            @property --shift {{ syntax: "<length>"; inherits: false; initial-value: 0px; }}
+            @property --turn {{ syntax: "<angle>"; inherits: false; initial-value: 0deg; }}
+            body {{ margin: 0; }}
+            * {{ --shift: 0px; --turn: initial; }}
+            p, b {{ display: block; height: 1px; width: calc(10px + var(--shift)); }}
+            #moved {{ --shift: 2em; --turn: var(--shift); font-size: 10px; }}
+            </style>{items}<p id="moved"><b>b</b></p>"#
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        crate::profile::enable(true);
+        let layout = browser
+            .layout(Size {
+                width: 600.0,
+                height: 400.0,
+            })
+            .expect("layout should build");
+        let made = crate::profile::phases()
+            .iter()
+            .find(|(name, ..)| *name == "style: custom property map made")
+            .map_or(0, |phase| phase.3);
+        crate::profile::enable(false);
+        let rows = &layout.body().children;
+        assert_eq!(rows[0].rect.width, 10.0);
+        assert_eq!(rows[100].rect.width, 30.0, "2em of the 10px it sets");
+        assert_eq!(rows[100].children[0].rect.width, 10.0, "not inherited");
+        // the top map, the one that moves, and its child's that moves back
+        assert!(made <= 3, "made {made} maps for 203 elements");
+    }
+
+    #[test]
     fn a_registered_length_follows_a_font_size_that_reads_the_map() {
         let mut browser = Browser::new(bundle(
             r#"<style>

@@ -11633,6 +11633,9 @@ impl Stylesheet {
             )
         } else {
             let (own, font_size) = make();
+            if own.is_some() {
+                crate::profile::count("style: custom property map made");
+            }
             (own.map(Rc::new), font_size)
         };
         let properties = own.as_ref().unwrap_or(inherited);
@@ -29999,7 +30002,6 @@ fn registered_custom_map(
         parent_font_size,
     );
     if !declared_custom.is_empty() {
-        let properties = own.get_or_insert_with(|| inherited.clone());
         let fallback_for = |prop: &str| -> Option<String> {
             if let Some(&reg) = regs.get(prop) {
                 if reg.inherits {
@@ -30014,94 +30016,58 @@ fn registered_custom_map(
                 inherited.get(prop).cloned()
             }
         };
-        // stage raw declarations so sibling var(--other) references resolve on the same
-        // element; only a registered property reads them
-        let stages = declared_custom
-            .iter()
-            .any(|&(prop, _)| regs.contains_key(prop));
-        let mut staged = if stages {
-            properties.clone()
-        } else {
-            BTreeMap::new()
+        // what a declaration leaves a property at before a registered one is checked
+        let declared_value = |prop: &str, raw: &str| -> Option<String> {
+            let keyword = raw.trim();
+            if keyword.eq_ignore_ascii_case("initial") {
+                regs.get(prop).and_then(|reg| reg.initial_value.clone())
+            } else if keyword.eq_ignore_ascii_case("inherit") {
+                inherited.get(prop).cloned()
+            } else if keyword.eq_ignore_ascii_case("unset") {
+                fallback_for(prop)
+            } else {
+                Some(raw.to_string())
+            }
         };
-        for &(prop, raw) in declared_custom.iter().filter(|_| stages) {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "initial" => {
-                    if let Some(init) = regs.get(prop).and_then(|r| r.initial_value.as_ref()) {
-                        staged.insert(prop.to_string(), init.clone());
-                    } else {
-                        staged.remove(prop);
-                    }
+        // stage raw declarations so sibling var(--other) references resolve on the same
+        // element; only a registered property that reads another needs them
+        let staged = declared_custom
+            .iter()
+            .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some())
+            .then(|| {
+                let mut staged = own.as_ref().unwrap_or(inherited).clone();
+                for &(prop, raw) in declared_custom {
+                    match declared_value(prop, raw) {
+                        Some(value) => staged.insert(prop.to_string(), value),
+                        None => staged.remove(prop),
+                    };
                 }
-                "inherit" => {
-                    if let Some(v) = inherited.get(prop) {
-                        staged.insert(prop.to_string(), v.clone());
-                    } else {
-                        staged.remove(prop);
-                    }
-                }
-                "unset" => match fallback_for(prop) {
-                    Some(v) => {
-                        staged.insert(prop.to_string(), v);
-                    }
-                    None => {
-                        staged.remove(prop);
-                    }
-                },
-                _ => {
-                    staged.insert(prop.to_string(), raw.to_string());
-                }
-            }
-        }
+                staged
+            });
         for &(prop, raw) in declared_custom {
-            let lower = raw.trim().to_ascii_lowercase();
-            match lower.as_str() {
-                "initial" => {
-                    if let Some(init) = regs.get(prop).and_then(|r| r.initial_value.as_ref()) {
-                        properties.insert(prop.to_string(), init.clone());
-                    } else {
-                        properties.remove(prop);
-                    }
-                }
-                "inherit" => {
-                    if let Some(v) = inherited.get(prop) {
-                        properties.insert(prop.to_string(), v.clone());
-                    } else {
-                        properties.remove(prop);
-                    }
-                }
-                "unset" => match fallback_for(prop) {
-                    Some(v) => {
-                        properties.insert(prop.to_string(), v);
-                    }
-                    None => {
-                        properties.remove(prop);
-                    }
-                },
-                _ => {
-                    if let Some(&reg) = regs.get(prop) {
-                        let substituted = resolve_custom_value(raw, &staged);
-                        let validated = substituted.as_deref().and_then(|sub| {
-                            validate_registered_value(&reg.syntax, sub, false, font_size)
-                        });
-                        match validated {
-                            Some(canon) => {
-                                properties.insert(prop.to_string(), canon);
-                            }
-                            None => match fallback_for(prop) {
-                                Some(v) => {
-                                    properties.insert(prop.to_string(), v);
-                                }
-                                None => {
-                                    properties.remove(prop);
-                                }
-                            },
-                        }
-                    } else {
-                        properties.insert(prop.to_string(), raw.to_string());
-                    }
-                }
+            let keyword = raw.trim();
+            let checked = regs.get(prop).filter(|_| {
+                !["initial", "inherit", "unset"]
+                    .iter()
+                    .any(|wide| keyword.eq_ignore_ascii_case(wide))
+            });
+            let value = match checked {
+                Some(reg) => resolve_custom_value(raw, staged.as_ref().unwrap_or(inherited))
+                    .as_deref()
+                    .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
+                    .or_else(|| fallback_for(prop)),
+                None => declared_value(prop, raw),
+            };
+            // most elements declare what they already inherit, and a map with thousands of
+            // properties is copied only for one that changes something
+            if own.as_ref().unwrap_or(inherited).get(prop) == value.as_ref() {
+                continue;
             }
+            let properties = own.get_or_insert_with(|| inherited.clone());
+            match value {
+                Some(value) => properties.insert(prop.to_string(), value),
+                None => properties.remove(prop),
+            };
         }
     }
     (own, font_size)
