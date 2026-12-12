@@ -719,6 +719,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into(), "application/vnd.ceri+json".into()],
             categories: vec!["Utility".into(), "Development".into()],
+            cargo_features: Vec::new(),
         };
 
         let mtime = 1_700_000_000u64;
@@ -923,6 +924,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: Vec::new(),
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
 
         // empty main binary fails cleanly
@@ -984,6 +986,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: Vec::new(),
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
         std::fs::write(app.join("deb_signed"), b"\x7fELF_SIGNED_PAYLOAD").unwrap();
         std::fs::write(app.join("assets/data.txt"), b"hello-deb").unwrap();
@@ -1145,6 +1148,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into()],
             categories: vec!["Utility".into()],
+            cargo_features: Vec::new(),
         };
         std::fs::write(app.join("deb_detached"), b"\x7fELF_DEB_DETACHED").unwrap();
         std::fs::write(app.join("assets/info.txt"), b"deterministic-deb").unwrap();

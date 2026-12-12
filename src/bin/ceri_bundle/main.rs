@@ -87,6 +87,9 @@ struct Config {
     mime_types: Vec<String>,
     #[serde(default)]
     categories: Vec<String>,
+    // parts of the engine the app is built with or without: webgpu, media, webcodecs and
+    // the mimalloc allocator
+    engine: Option<BTreeMap<String, bool>>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +107,14 @@ struct Package {
     authors: Vec<String>,
     manifest_path: PathBuf,
     targets: Vec<Target>,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    uses_default_features: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +146,62 @@ struct Project {
     mime_types: Vec<String>,
     #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     categories: Vec<String>,
+    // what cargo is told beyond the binary to build
+    cargo_features: Vec<String>,
+}
+
+// the parts of the engine an app may leave out, each a feature of the ceri package
+const ENGINE_PARTS: [&str; 4] = ["mimalloc", "webgpu", "media", "webcodecs"];
+
+// the cargo arguments that build the app with the parts of the engine its ceri.json keeps;
+// cargo can add to a dependency's features but not take its defaults away, so the app's own
+// manifest has to depend on ceri without them
+fn engine_features(
+    engine: Option<&BTreeMap<String, bool>>,
+    package: &str,
+    ceri_uses_defaults: Option<bool>,
+) -> Result<Vec<String>, String> {
+    let Some(engine) = engine else {
+        return Ok(Vec::new());
+    };
+    if let Some(unknown) = engine
+        .keys()
+        .find(|part| !ENGINE_PARTS.contains(&part.as_str()))
+    {
+        return Err(format!(
+            "ceri.json: engine has no part {unknown}, only {}",
+            ENGINE_PARTS.join(", ")
+        ));
+    }
+    let kept = |part: &str| engine.get(part).copied().unwrap_or(true);
+    if kept("webcodecs") && !kept("media") {
+        return Err("ceri.json: engine.webcodecs needs engine.media".to_string());
+    }
+    // the runtime packaged as it is carries the parts as features of its own
+    let own = package == "ceri";
+    if !own && ceri_uses_defaults != Some(false) {
+        return Err(
+            "ceri.json: engine needs the app's Cargo.toml to depend on ceri with default-features = false"
+                .to_string(),
+        );
+    }
+    let features: Vec<String> = ENGINE_PARTS
+        .iter()
+        .filter(|part| kept(part))
+        .map(|part| match own {
+            true => part.to_string(),
+            false => format!("ceri/{part}"),
+        })
+        .collect();
+    let mut arguments = Vec::new();
+    if own {
+        arguments.push("--no-default-features".to_string());
+    }
+    if !features.is_empty() {
+        arguments.push("--features".to_string());
+        arguments.push(features.join(","));
+    }
+    Ok(arguments)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,6 +536,15 @@ impl Project {
             )
         });
         let resources = validate_resource_entries(&root, &binary, &config.resources)?;
+        let cargo_features = engine_features(
+            config.engine.as_ref(),
+            &package.name,
+            package
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == "ceri")
+                .map(|dependency| dependency.uses_default_features),
+        )?;
 
         Ok(Self {
             manifest,
@@ -485,6 +561,7 @@ impl Project {
             sign_command: config.sign_command,
             mime_types: config.mime_types,
             categories: config.categories,
+            cargo_features,
         })
     }
 
@@ -887,7 +964,8 @@ fn build(project: &Project, release: bool) -> Result<PathBuf, Box<dyn Error>> {
     let mut command = Command::new(cargo());
     command
         .args(["build", "--bin", &project.binary, "--manifest-path"])
-        .arg(&project.manifest);
+        .arg(&project.manifest)
+        .args(&project.cargo_features);
     if release {
         command.arg("--release");
     }
@@ -916,6 +994,46 @@ fn executable_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_parts_turn_into_cargo_features() {
+        let engine = |parts: &[(&str, bool)]| -> BTreeMap<String, bool> {
+            parts
+                .iter()
+                .map(|(part, kept)| (part.to_string(), *kept))
+                .collect()
+        };
+        let lean = engine(&[("webgpu", false), ("media", false), ("webcodecs", false)]);
+        let bare = engine(&[
+            ("mimalloc", false),
+            ("webgpu", false),
+            ("media", false),
+            ("webcodecs", false),
+        ]);
+        assert!(
+            engine_features(None, "notes", Some(true))
+                .expect("no engine entry changes nothing")
+                .is_empty()
+        );
+        assert_eq!(
+            engine_features(Some(&engine(&[("webgpu", false)])), "notes", Some(false)).unwrap(),
+            ["--features", "ceri/mimalloc,ceri/media,ceri/webcodecs"]
+        );
+        assert!(
+            engine_features(Some(&bare), "notes", Some(false))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine_features(Some(&lean), "ceri", None).unwrap(),
+            ["--no-default-features", "--features", "mimalloc"]
+        );
+        // defaults still on in the app's manifest, a part that needs another, an unknown part
+        assert!(engine_features(Some(&lean), "notes", Some(true)).is_err());
+        assert!(engine_features(Some(&lean), "notes", None).is_err());
+        assert!(engine_features(Some(&engine(&[("media", false)])), "notes", Some(false)).is_err());
+        assert!(engine_features(Some(&engine(&[("webgl", false)])), "notes", Some(false)).is_err());
+    }
 
     #[test]
     fn defaults_to_a_release_bundle_of_the_current_project() {

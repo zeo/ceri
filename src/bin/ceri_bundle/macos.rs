@@ -763,6 +763,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into(), "application/vnd.ceri+json".into()],
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
         let plist = info_plist(&project, Some(APP_ICON_FILENAME)).expect("plist renders");
         assert!(plist.contains("<key>CFBundleExecutable</key>\n    <string>demo_app</string>"));
@@ -820,6 +821,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into()],
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
 
         let mtime = 1_700_000_000u64;
@@ -953,6 +955,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: Vec::new(),
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
 
         // missing and empty main binary are rejected
@@ -1013,6 +1016,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: Vec::new(),
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
         let exec = super::executable_name(&project.binary);
         std::fs::write(app.join(&exec), b"\xcf\xfa\xed\xfeMAC_SIGNED_BIN").unwrap();
@@ -1133,6 +1137,7 @@ mod tests {
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into()],
             categories: Vec::new(),
+            cargo_features: Vec::new(),
         };
         let exec = super::executable_name(&project.binary);
         std::fs::write(app.join(&exec), b"\xcf\xfa\xed\xfeMAC_DETACHED_BIN").unwrap();
