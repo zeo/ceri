@@ -2565,6 +2565,33 @@ struct Microtask {
     kind: MicrotaskKind,
 }
 
+// where the async function a microtask was about to resume is written, for a message
+fn microtask_origin(callback: &Value) -> String {
+    let Value::Builtin(builtin) = callback else {
+        return String::new();
+    };
+    let Builtin::Native(native) = builtin.as_ref() else {
+        return String::new();
+    };
+    let Native::AsyncResume(handle, _) = &**native else {
+        return String::new();
+    };
+    let state = handle.0.borrow();
+    let Some(frame) = &state.frame else {
+        return String::new();
+    };
+    let code = &frame.code;
+    let start = code.source.as_ref().map_or(0, |(_, start, _)| *start);
+    let before = code.text.get(..start).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let name = if code.name.is_empty() {
+        "an async function"
+    } else {
+        &code.name
+    };
+    format!(", the last resuming {name} from line {line} of its script")
+}
+
 enum MicrotaskKind {
     // a then callback: its result resolves the derived promise
     Reaction(PromiseHandle),
@@ -12775,6 +12802,17 @@ impl ScriptRuntime {
                 break;
             };
             if executed == MAX_MICROTASKS_PER_DRAIN {
+                // what is left goes too: a chain that never ends would pick up again at the
+                // next drain, and several of them hold the page for as long as it lives
+                let dropped = self.microtasks.len() + 1;
+                self.microtasks.clear();
+                let line = format!(
+                    "Dropped {dropped} queued microtasks: {MAX_MICROTASKS_PER_DRAIN} ran without \
+                     the queue emptying{}",
+                    microtask_origin(&task.callback)
+                );
+                self.push_console_entry("error", line.clone());
+                self.push_log(line);
                 return Err(runtime_error(
                     "microtask queue exceeded the deterministic limit",
                 ));
@@ -22147,6 +22185,36 @@ mod tests {
             Some("true")
         );
         assert!(runtime.take_navigation_request().is_none());
+    }
+
+    #[test]
+    fn promise_chains_that_never_end_are_dropped_together_and_named() {
+        let document = document("<p></p>");
+        let mut runtime = ScriptRuntime::new(document);
+        let error = runtime
+            .execute(
+                "globalThis.turns = 0;
+                async function spin() { while (true) { turns++; await null; } }
+                spin(); spin(); spin();",
+            )
+            .expect_err("the drain should give up");
+        assert!(
+            error.message.contains("microtask queue"),
+            "{}",
+            error.message
+        );
+        let line = runtime.logs().last().expect("a line in the log");
+        assert!(line.starts_with("Dropped 3 queued microtasks"), "{line}");
+        assert!(
+            line.ends_with("the last resuming spin from line 2 of its script"),
+            "{line}"
+        );
+        // none of the three picks up again
+        let turns = runtime.evaluate_script("turns").expect("turns");
+        runtime
+            .execute("Promise.resolve().then(() => 1)")
+            .expect("a later script runs");
+        assert_eq!(runtime.evaluate_script("turns").expect("turns"), turns);
     }
 
     #[test]
