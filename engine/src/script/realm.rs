@@ -211,6 +211,8 @@ pub(super) enum Native {
     // reads one property of navigator, for the accessor Navigator.prototype has for it
     HtmlCollectionLength,
     NavigatorGetter(&'static str),
+    // reads one property the window answers without storing it
+    WindowGetter(Rc<str>),
     // reads one property of an object of the named host interface, for the accessor that
     // interface's prototype has for it
     HostGetter(&'static str, &'static str),
@@ -3450,12 +3452,36 @@ impl ScriptRuntime {
                 if key.starts_with(super::operations::GLOBAL_LEXICAL_PREFIX) {
                     return Ok(None);
                 }
-                let global = self.global.borrow();
-                global.accessors.get(key).cloned().or_else(|| {
-                    global.values.get(key).map(|value| Property {
-                        enumerable: !global.hidden.contains(key),
-                        ..Property::data(value.resolve())
+                let stored = {
+                    let global = self.global.borrow();
+                    global.accessors.get(key).cloned().or_else(|| {
+                        global.values.get(key).map(|value| Property {
+                            enumerable: !global.hidden.contains(key),
+                            ..Property::data(value.resolve())
+                        })
                     })
+                };
+                // what the window answers without storing it is its own too: a function as a
+                // value, anything else behind a getter, as browsers have them
+                stored.or_else(|| match self.member_window(key) {
+                    Ok(value) if is_callable(&value) => Some(Property {
+                        enumerable: true,
+                        ..Property::data(value)
+                    }),
+                    Ok(_) => {
+                        let getter = self.native_function(
+                            Native::WindowGetter(key.into()),
+                            &format!("get {key}"),
+                            0,
+                        );
+                        Some(Property {
+                            slot: Slot::accessor(Some(getter), None),
+                            enumerable: true,
+                            writable: false,
+                            configurable: true,
+                        })
+                    }
+                    Err(_) => None,
                 })
             }
             _ => None,
@@ -4200,6 +4226,7 @@ impl ScriptRuntime {
                 Value::NodeList(nodes) => Ok(Value::Number(nodes.len() as f64)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
+            Native::WindowGetter(name) => self.member_window(name),
             Native::NavigatorGetter(name) => match this {
                 Value::Navigator => Ok(self.member_navigator(name)),
                 _ => Err(self.type_error("Illegal invocation")),

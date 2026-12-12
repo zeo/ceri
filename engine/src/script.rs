@@ -22401,6 +22401,34 @@ mod tests {
     }
 
     #[test]
+    fn what_the_window_answers_has_a_descriptor_of_its_own() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const read = (name) => Object.getOwnPropertyDescriptor(window, name);
+                const closed = read("closed");
+                Object.defineProperty(window, "innerWidth", { value: 321, configurable: true });
+                var mine = 1;
+                document.getElementById("out").textContent = [
+                    typeof closed.get, closed.get.call(window), closed.set, closed.configurable,
+                    read("innerHeight").get() === innerHeight,
+                    typeof read("queueMicrotask").value, read("queueMicrotask").get,
+                    read("nothingNamedThis"), window.hasOwnProperty("devicePixelRatio"),
+                    innerWidth, read("innerWidth").value, read("mine").value,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("function|false||true|true|function|||true|321|321|1")
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
