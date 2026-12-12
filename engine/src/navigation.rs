@@ -11779,6 +11779,119 @@ mod tests {
     }
 
     #[test]
+    fn kept_cascades_follow_text_and_style_attributes_where_they_were_written() {
+        let filler = "<section><b></b></section>".repeat(40);
+        let mut browser = Browser::new(bundle(&format!(
+            r##"<style>
+                p, i, b {{ display: block; height: 4px; width: 50px; margin: 0 }}
+                p:empty {{ width: 10px }}
+                p:empty + i {{ width: 44px }}
+                #a[style] {{ height: 7px }}
+                #a[style] + b {{ width: 33px }}
+                div:has(> p:empty) {{ height: 9px }}
+            </style>
+            <div id="d"><p id="p">z</p><i id="i"></i></div>
+            <div><b id="a"></b><b id="b"></b></div>{filler}"##
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut seen = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script};
+                    ["p", "i", "b"].map((id) => document.getElementById(id).offsetWidth)
+                        .concat(["a", "d"].map((id) => document.getElementById(id).offsetHeight))
+                        .join()"#
+                ))
+                .expect("the script should run")
+        };
+        let (full, empty) = ("50,50,50,4,8", "10,44,50,4,9");
+        assert_eq!(seen("0"), full);
+        crate::profile::enable(true);
+        let p = r#"document.getElementById("p")"#;
+        assert_eq!(seen(&format!("{p}.firstChild.remove()")), empty);
+        assert_eq!(seen(&format!(r#"{p}.append("x")"#)), full);
+        assert_eq!(seen(&format!(r#"{p}.firstChild.data = """#)), empty);
+        assert_eq!(seen(&format!(r#"{p}.firstChild.data = "y""#)), full);
+        let a = r#"document.getElementById("a")"#;
+        assert_eq!(seen(&format!(r#"{a}.style.color = "red""#)), "50,50,33,7,8");
+        assert_eq!(seen(&format!(r#"{a}.removeAttribute("style")"#)), full);
+        let phases = crate::profile::phases();
+        crate::profile::enable(false);
+        let calls = |name: &str| {
+            phases
+                .iter()
+                .find(|phase| phase.0 == name)
+                .map_or(0, |phase| phase.3)
+        };
+        assert_eq!(calls("kept: all cascades dropped"), 0);
+        // a recheck build works every kept cascade out again to compare
+        assert!(
+            cfg!(feature = "recheck") || calls("style: cascade") < 60,
+            "{} cascades for six writes that reach a handful of elements among 80 others",
+            calls("style: cascade")
+        );
+    }
+
+    #[test]
+    fn a_write_under_a_has_anchor_restyles_through_it_only_when_its_answer_moves() {
+        let filler = "<section><b></b></section>".repeat(40);
+        let mut browser = Browser::new(bundle(&format!(
+            r##"<style>
+                b {{ display: block; height: 4px; width: 50px }}
+                :not(:has(.flag)) > #b {{ width: 21px }}
+                body:has(.flag) section {{ height: 6px }}
+            </style>
+            <div><b id="b"></b></div><p id="p"></p>{filler}"##
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut seen = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script};
+                    [document.getElementById("b").offsetWidth,
+                        document.querySelector("section").offsetHeight].join()"#
+                ))
+                .expect("the script should run")
+        };
+        let add = |class: &str| {
+            format!(
+                r#"document.getElementById("p").append(Object.assign(document.createElement("u"), {{ className: "{class}" }}))"#
+            )
+        };
+        assert_eq!(seen("0"), "21,4");
+        // the first write finds no answers kept, so it is the second that shows what is spared
+        assert_eq!(seen(&add("plain")), "21,4");
+        crate::profile::enable(true);
+        assert_eq!(seen(&add("plain")), "21,4");
+        let spared = crate::profile::phases();
+        assert_eq!(seen(&add("flag")), "21,6");
+        assert_eq!(seen(r#"document.querySelector(".flag").remove()"#), "21,4");
+        // a class written on an element already there moves the answer through the noted change
+        assert_eq!(
+            seen(r#"document.querySelector("u").className = "flag""#),
+            "21,6"
+        );
+        assert_eq!(
+            seen(r#"document.querySelector("u").className = """#),
+            "21,4"
+        );
+        crate::profile::enable(false);
+        let cascades = spared
+            .iter()
+            .find(|phase| phase.0 == "style: cascade")
+            .map_or(0, |phase| phase.3);
+        // a recheck build works every kept cascade out again to compare
+        assert!(
+            cfg!(feature = "recheck") || cascades < 20,
+            "{cascades} cascades for one element added where no :has() answer moved"
+        );
+    }
+
+    #[test]
     fn an_element_holding_only_text_of_no_length_is_empty() {
         let mut browser = Browser::new(bundle(
             r##"<style>p { display: block; margin: 0; height: 4px; width: 50px } p:empty { width: 10px }</style>

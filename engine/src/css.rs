@@ -2758,7 +2758,13 @@ struct Cascades {
     shared: HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
     // matched rule-set to shared cascade cache so alike elements skip declaration hashing
     rule_sets: RuleSetCache,
+    // what each :has() answered for an element when a write last reached it, so a write that
+    // leaves the answer alone restyles nothing through it
+    has_answers: HasAnswers,
 }
+
+// by element and the :has() argument's place among the sheets' anchors
+type HasAnswers = HashMap<(NodeId, usize), bool>;
 
 type BorrowedCascade<'a> = HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>;
 
@@ -7398,6 +7404,9 @@ struct HasAnchor {
     relation: HasRelation,
     effect: HasEffect,
     keys: std::collections::BTreeSet<String>,
+    // its argument reads text or the style attribute, whose writes note no changed key
+    unnoted: bool,
+    relative: RelativeSelector,
 }
 
 impl HasAnchor {
@@ -7510,6 +7519,8 @@ fn collect_compound_has_anchors(
                         relation: relative_has_relation(relative),
                         effect,
                         keys,
+                        unnoted: relative.selector.reads_unversioned(),
+                        relative: relative.clone(),
                     });
                 }
             }
@@ -11589,7 +11600,7 @@ impl Stylesheet {
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
             .has_style_container_queries
-            .then(|| PopulatingAncestorGuard::push(node, (**properties).clone()));
+            .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties_registered(
                 document, child, properties, regs, font_size, false, state, shadows, custom,
@@ -11634,7 +11645,7 @@ impl Stylesheet {
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
             .has_style_container_queries
-            .then(|| PopulatingAncestorGuard::push(node, (**properties).clone()));
+            .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties(
                 document, child, properties, state, shadows, custom,
@@ -14331,7 +14342,9 @@ impl Stylesheet {
         &self,
         entries: &mut HashMap<(NodeId, u32), KeptCascade>,
         seen_pseudos: &[u32],
+        answers: &mut HasAnswers,
         document: &Document,
+        state: &StyleState,
         since: u64,
     ) {
         crate::profile::count("kept: cascades dropped where written");
@@ -14339,11 +14352,38 @@ impl Stylesheet {
         if written.is_empty() {
             return;
         }
+        answers.retain(|(node, _), _| document.contains(*node));
         let mut extra_roots = crate::hashing::HashSet::default();
         let mut reach = self.selector_reach();
+        // text and the style attribute are written with no selector version moving and no change
+        // noted, so where a selector reads them a written text node stands for its parent, and
+        // a written element for its siblings wherever a selector looks sideways
+        let mut subjects = Vec::new();
+        if !self.follows_versions() {
+            for &node in &written {
+                let subject = match document.element(node) {
+                    Some(_) => node,
+                    None => match document.parent(node) {
+                        Some(parent) => parent,
+                        None => continue,
+                    },
+                };
+                extra_roots.insert(subject);
+                subjects.push(subject);
+                if reach != SelectorReach::Subtree
+                    && let Some(parent) = document.parent(subject)
+                {
+                    extra_roots.extend(document.children(parent).iter().copied());
+                }
+            }
+        }
         if reach == SelectorReach::Anywhere {
-            let Some(roots) = self.has_reach_since(document, &written, since) else {
+            subjects.extend(&written);
+            let kept = Some((&mut *answers, state));
+            let Some(roots) = self.has_reach_internal(document, &subjects, Some(since), kept)
+            else {
                 entries.clear();
+                answers.clear();
                 return;
             };
             extra_roots.extend(roots);
@@ -14353,11 +14393,13 @@ impl Stylesheet {
             SelectorReach::Subtree => {}
             SelectorReach::Anywhere => {
                 entries.clear();
+                answers.clear();
                 return;
             }
             SelectorReach::Siblings => {
                 let Some(changes) = document.selector_changes_since(since) else {
                     entries.clear();
+                    answers.clear();
                     return;
                 };
                 for (node, _) in changes.filter(|(_, changed)| self.reaches_siblings(changed)) {
@@ -14404,7 +14446,7 @@ impl Stylesheet {
         written: impl Iterator<Item = NodeId>,
     ) -> Option<Vec<NodeId>> {
         let written: Vec<NodeId> = written.collect();
-        self.has_reach_internal(document, &written, None)
+        self.has_reach_internal(document, &written, None, None)
     }
 
     pub(crate) fn has_reach_since(
@@ -14413,7 +14455,7 @@ impl Stylesheet {
         written: &[NodeId],
         since: u64,
     ) -> Option<Vec<NodeId>> {
-        self.has_reach_internal(document, written, Some(since))
+        self.has_reach_internal(document, written, Some(since), None)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -14422,6 +14464,7 @@ impl Stylesheet {
         document: &Document,
         written: &[NodeId],
         since: Option<u64>,
+        mut answers: Option<(&mut HasAnswers, &StyleState)>,
     ) -> Option<Vec<NodeId>> {
         with_user_agent_sheet(|ua| {
             let sheets = [self, ua];
@@ -14479,6 +14522,22 @@ impl Stylesheet {
                     }
                 }
             };
+            // where the last answers are kept, an element is reached only if its answer moved
+            let mut asked = HashMap::default();
+            let mut reach = |candidate: NodeId, index: usize, anchor: &HasAnchor| {
+                let moved = match &mut answers {
+                    None => true,
+                    Some((kept, state)) => *asked.entry((candidate, index)).or_insert_with(|| {
+                        let now = anchor
+                            .relative
+                            .matches_from_anchor(document, candidate, state);
+                        kept.insert((candidate, index), now) != Some(now)
+                    }),
+                };
+                if moved {
+                    push_effect(candidate, anchor.effect);
+                }
+            };
             for &node in written {
                 let is_el = document.element(node).is_some();
                 let node_keys = if key_filter_valid {
@@ -14486,14 +14545,15 @@ impl Stylesheet {
                 } else {
                     None
                 };
-                for anchor in &anchors {
+                for (index, anchor) in anchors.iter().enumerate() {
                     if key_filter_valid
+                        && !anchor.unnoted
                         && let Some(keys) = node_keys
                         && !anchor.keys_overlap(keys)
                     {
                         continue;
                     }
-                    if key_filter_valid && node_keys.is_none() && is_el {
+                    if key_filter_valid && !anchor.unnoted && node_keys.is_none() && is_el {
                         // inline-style or text-only write cannot change selector keys when no structural edit occurred
                         continue;
                     }
@@ -14503,13 +14563,13 @@ impl Stylesheet {
                                 && let Some(el) = document.element(node)
                                 && anchor.matches_element(el)
                             {
-                                push_effect(node, anchor.effect);
+                                reach(node, index, anchor);
                             }
                             if let Some(parent) = document.parent_element(node)
                                 && let Some(el) = document.element(parent)
                                 && anchor.matches_element(el)
                             {
-                                push_effect(parent, anchor.effect);
+                                reach(parent, index, anchor);
                             }
                         }
                         HasRelation::Descendant => {
@@ -14523,7 +14583,7 @@ impl Stylesheet {
                                 if let Some(el) = document.element(above)
                                     && anchor.matches_element(el)
                                 {
-                                    push_effect(above, anchor.effect);
+                                    reach(above, index, anchor);
                                 }
                                 cur = document.parent(above);
                             }
@@ -14533,14 +14593,14 @@ impl Stylesheet {
                                 && let Some(el) = document.element(prev)
                                 && anchor.matches_element(el)
                             {
-                                push_effect(prev, anchor.effect);
+                                reach(prev, index, anchor);
                             }
                             if !attr_only {
                                 for child in document.element_children(node) {
                                     if let Some(el) = document.element(child)
                                         && anchor.matches_element(el)
                                     {
-                                        push_effect(child, anchor.effect);
+                                        reach(child, index, anchor);
                                     }
                                 }
                             }
@@ -14551,7 +14611,7 @@ impl Stylesheet {
                                 if let Some(el) = document.element(sib)
                                     && anchor.matches_element(el)
                                 {
-                                    push_effect(sib, anchor.effect);
+                                    reach(sib, index, anchor);
                                 }
                                 prev = document.element_sibling(sib, false);
                             }
@@ -14560,7 +14620,7 @@ impl Stylesheet {
                                     if let Some(el) = document.element(child)
                                         && anchor.matches_element(el)
                                     {
-                                        push_effect(child, anchor.effect);
+                                        reach(child, index, anchor);
                                     }
                                 }
                             }
@@ -14572,7 +14632,7 @@ impl Stylesheet {
                                     && let Some(el) = document.element(prev)
                                     && anchor.matches_element(el)
                                 {
-                                    push_effect(prev, anchor.effect);
+                                    reach(prev, index, anchor);
                                 }
                                 cur = document.parent(above);
                             }
@@ -14585,7 +14645,7 @@ impl Stylesheet {
                                     if let Some(el) = document.element(sib)
                                         && anchor.matches_element(el)
                                     {
-                                        push_effect(sib, anchor.effect);
+                                        reach(sib, index, anchor);
                                     }
                                     prev = document.element_sibling(sib, false);
                                 }
@@ -14770,23 +14830,30 @@ impl Stylesheet {
             let pass = STYLE_PASS.with(std::cell::Cell::get);
             if cascades.pass != pass {
                 let matching = Matching::of(document, state, self);
-                let written_only = self.follows_versions()
-                    && cascades.matching.as_ref().is_some_and(|kept| {
-                        *kept
-                            == Matching {
-                                selector_version: kept.selector_version,
-                                ..matching.clone()
-                            }
-                    });
+                let written_only = cascades.matching.as_ref().is_some_and(|kept| {
+                    *kept
+                        == Matching {
+                            selector_version: kept.selector_version,
+                            ..matching.clone()
+                        }
+                });
                 if written_only && cascades.matching.as_ref() != Some(&matching) {
                     // writes to the tree restyle what they reach, not the whole document
                     let since = cascades.since;
                     let Cascades {
                         entries,
                         seen_pseudos,
+                        has_answers,
                         ..
                     } = &mut *cascades;
-                    self.drop_reached_cascades(entries, seen_pseudos, document, since);
+                    self.drop_reached_cascades(
+                        entries,
+                        seen_pseudos,
+                        has_answers,
+                        document,
+                        state,
+                        since,
+                    );
                     cascades.matching = Some(matching);
                 } else if cascades.matching.as_ref() != Some(&matching) {
                     crate::profile::count("kept: all cascades dropped");
@@ -14795,9 +14862,11 @@ impl Stylesheet {
                     }
                     cascades.entries.clear();
                     cascades.seen_pseudos.clear();
+                    cascades.has_answers.clear();
                     cascades.matching = Some(matching);
                 }
                 if cascades.hovered != state.hovered {
+                    cascades.has_answers.clear();
                     match self.hover_reach(document, cascades.hovered, state.hovered) {
                         Some(roots) => {
                             let restyled = roots
@@ -19411,7 +19480,7 @@ fn strip_ci_fn<'a>(token: &'a str, name: &str) -> Option<&'a str> {
 
 thread_local! {
     static STYLE_QUERY_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-    static POPULATING_ANCESTORS: RefCell<Vec<(NodeId, BTreeMap<String, String>)>> =
+    static POPULATING_ANCESTORS: RefCell<Vec<(NodeId, CustomMap)>> =
         const { RefCell::new(Vec::new()) };
     static CONTAINER_NAME_LISTS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
 }
@@ -19419,7 +19488,7 @@ thread_local! {
 struct PopulatingAncestorGuard;
 
 impl PopulatingAncestorGuard {
-    fn push(node: NodeId, map: BTreeMap<String, String>) -> Self {
+    fn push(node: NodeId, map: CustomMap) -> Self {
         POPULATING_ANCESTORS.with(|stack| stack.borrow_mut().push((node, map)));
         Self
     }
@@ -19867,7 +19936,7 @@ fn container_custom_props_for(
             .iter()
             .rev()
             .find(|(id, _)| *id == container)
-            .map(|(_, map)| map.clone())
+            .map(|(_, map)| (**map).clone())
     });
     if from_populating.is_some() {
         return from_populating;
