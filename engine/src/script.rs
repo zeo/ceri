@@ -974,6 +974,15 @@ pub(super) enum TokenAttr {
 }
 
 impl TokenAttr {
+    // where an element's wrapper keeps what scripts set on this token list of it, under the
+    // prefix of private names so that no script sees it among the element's properties
+    fn own_key(self) -> &'static str {
+        match self {
+            Self::Class => "\u{10ffff}#classList",
+            Self::Rel => "\u{10ffff}#relList",
+        }
+    }
+
     fn attr_name(self) -> &'static str {
         match self {
             Self::Class => "class",
@@ -7213,6 +7222,14 @@ impl ScriptRuntime {
             }
             Value::RelList(handle) if property == "value" => {
                 self.set_element_attribute(&handle, "rel", value_string)
+            }
+            Value::ClassList(handle) => {
+                Self::set_on_token_list(&handle, TokenAttr::Class, property, value);
+                true
+            }
+            Value::RelList(handle) => {
+                Self::set_on_token_list(&handle, TokenAttr::Rel, property, value);
+                true
             }
             Value::AnimatedClass(handle) if property == "baseVal" => {
                 self.set_element_attribute(&handle, "class", value_string)
@@ -13458,6 +13475,11 @@ impl ScriptRuntime {
         property: &str,
     ) -> Result<Value, ScriptError> {
         let attr = kind.attr_name();
+        if let Some(Value::Object(own)) = handle.object.borrow().get(kind.own_key())
+            && let Some(value) = own.borrow().get(property)
+        {
+            return Ok(value.clone());
+        }
         match property {
             "add" => Ok(Value::builtin(Builtin::TokenListAdd(handle, kind))),
             "remove" => Ok(Value::builtin(Builtin::TokenListRemove(handle, kind))),
@@ -13491,6 +13513,24 @@ impl ScriptRuntime {
                 .and_then(|index| self.token_list_values(&handle, attr).into_iter().nth(index))
                 .unwrap_or(Value::Undefined)),
         }
+    }
+
+    // a property a script sets on a token list stays with the element the list is of, as
+    // the list itself is made anew each time it is asked for
+    fn set_on_token_list(handle: &ElementHandle, kind: TokenAttr, property: &str, value: Value) {
+        let kept = handle.object.borrow().get(kind.own_key()).cloned();
+        let own = match kept {
+            Some(Value::Object(own)) => own,
+            _ => {
+                let own = object::new_object(JsObject::default());
+                handle.object.borrow_mut().define(
+                    kind.own_key().to_string(),
+                    object::Property::hidden(Value::Object(own.clone())),
+                );
+                own
+            }
+        };
+        own.borrow_mut().insert(property.to_string(), value);
     }
 
     // the element's unique tokens in order for a whitespace-delimited attribute
@@ -22659,6 +22699,41 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some("false|two|two|b key,length,seen|1|true|true|2|9|true|false|||function|true|0")
         );
+    }
+
+    #[test]
+    fn a_property_set_on_a_token_list_stays_with_it() {
+        let document = document(r#"<p id="out" class="a"></p><a id="link" rel="x"></a>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const out = document.getElementById("out");
+                const link = document.getElementById("link");
+                const list = out.classList;
+                const { add } = list;
+                const calls = [];
+                list.add = function (...names) { calls.push(names.join("+")); add.apply(this, names); };
+                list.mine = 5;
+                out.classList.add("b", "c");
+                link.relList.toggle = () => "wrapped";
+                document.getElementById("out").textContent = [
+                    calls.join(","), out.className, out.classList.add === list.add,
+                    out.classList.mine, typeof link.classList.add === "function",
+                    link.classList.add === out.classList.add, link.classList.mine,
+                    link.relList.toggle("y"), link.rel, out.classList.contains("b"),
+                    Object.getOwnPropertyNames(out).length, Object.keys(out).length,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("b+c|a b c|true|5|true|false||wrapped|x|true|0|0")
+        );
+        assert!(object::is_private_key(TokenAttr::Class.own_key()));
+        assert!(object::is_private_key(TokenAttr::Rel.own_key()));
     }
 
     #[test]
