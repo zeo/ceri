@@ -3060,6 +3060,8 @@ impl ScriptRuntime {
     fn init_runtime_hosts(&mut self, heap_id: u16) {
         self.initialize_select_state();
         self.performance = self.performance_object();
+        // made now, as making it is what gives its prototype its methods
+        self.dom_implementation_object();
         let prototype = self.intrinsics.hosts["VisualViewport"].clone();
         prototype
             .borrow_mut()
@@ -22579,6 +22581,7 @@ mod tests {
             .execute(
                 r#"
                 const out = document.getElementById("out");
+                const early = typeof DOMImplementation.prototype.createHTMLDocument;
                 const objects = {
                     FormData: new FormData(), Blob: new Blob([]), AbortController: new AbortController(),
                     Request: new Request("/a"), Response: new Response("{}"), History: history,
@@ -22620,7 +22623,7 @@ mod tests {
                     refuses(() => DOMTokenList.prototype.add.call({ add() {} }, "x")),
                     refuses(() => History.prototype.go.call(undefined)),
                     DOMImplementation.prototype.createHTMLDocument
-                        .call(document.implementation, "t").title,
+                        .call(document.implementation, "t").title, early,
                 ].join("|");
                 "#,
             )
@@ -22628,7 +22631,7 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("|a b c|true|v|out|true|number|true||1|function|true|true|true|t")
+            Some("|a b c|true|v|out|true|number|true||1|function|true|true|true|t|function")
         );
     }
 
