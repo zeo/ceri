@@ -1295,3 +1295,64 @@ fn loop_filter(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a block of `size` with a row above it and a column to its left
+    fn predicted(size: usize, mode: Mode, no_left: bool, no_top: bool) -> Vec<u8> {
+        let stride = size + 1;
+        let mut work = vec![0_u8; stride * stride];
+        work[0] = 5;
+        for index in 0..size {
+            work[1 + index] = 200 + index as u8;
+            work[(index + 1) * stride] = 10 * index as u8;
+        }
+        predict(&mut work, stride + 1, stride, size, mode, no_left, no_top);
+        (0..size)
+            .flat_map(|y| work[(y + 1) * stride + 1..][..size].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn a_block_is_predicted_from_the_row_above_and_the_column_beside_it() {
+        for size in [8_usize, 16] {
+            let top: Vec<i32> = (0..size as i32).map(|x| 200 + x).collect();
+            let left: Vec<i32> = (0..size as i32).map(|y| 10 * y).collect();
+            let (above, beside) = (top.iter().sum::<i32>(), left.iter().sum::<i32>());
+            let count = size as i32;
+            let flat = |value: i32| vec![value as u8; size * size];
+            let each = |value: &dyn Fn(usize, usize) -> i32| -> Vec<u8> {
+                (0..size * size)
+                    .map(|at| value(at % size, at / size).clamp(0, 255) as u8)
+                    .collect()
+            };
+            assert_eq!(predicted(size, Mode::Dc, true, true), flat(128));
+            assert_eq!(
+                predicted(size, Mode::Dc, false, true),
+                flat((beside + count / 2) / count)
+            );
+            assert_eq!(
+                predicted(size, Mode::Dc, true, false),
+                flat((above + count / 2) / count)
+            );
+            assert_eq!(
+                predicted(size, Mode::Dc, false, false),
+                flat((above + beside + count) / (2 * count))
+            );
+            assert_eq!(
+                predicted(size, Mode::Vertical, false, false),
+                each(&|x, _| top[x])
+            );
+            assert_eq!(
+                predicted(size, Mode::Horizontal, false, false),
+                each(&|_, y| left[y])
+            );
+            // the sum runs past 255 at the far corner and is held there
+            let moved = predicted(size, Mode::TrueMotion, false, false);
+            assert_eq!(moved, each(&|x, y| top[x] + left[y] - 5));
+            assert_eq!((moved[0], moved[size * size - 1]), (195, 255));
+        }
+    }
+}
