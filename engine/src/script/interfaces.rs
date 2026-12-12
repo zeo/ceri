@@ -2673,7 +2673,14 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("defaultView", Access::Get) => Value::Window,
-            ("readyState", Access::Get) => Value::String("complete".into()),
+            ("readyState", Access::Get) => Value::String(
+                if parsed_document {
+                    "complete"
+                } else {
+                    self.ready_state.get()
+                }
+                .into(),
+            ),
             ("domain", Access::Get) => {
                 let loc = self.location.borrow();
                 let host = loc.host();

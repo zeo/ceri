@@ -242,6 +242,9 @@ pub(super) enum Native {
     XhrDeliver(u32, u64),
     // an img reporting the outcome of the request it started in this generation
     ImageDeliver(crate::dom::NodeId, u64),
+    // ends the page's loading once what was already under way when its scripts were done
+    // has been delivered
+    PageLoad,
     // an inserted script element's load and run, as a task
     ScriptElement(crate::dom::NodeId),
     // an inserted or updated stylesheet link's fetch and load/error event, as a task
@@ -4599,6 +4602,7 @@ impl ScriptRuntime {
             Native::CustomElements(method) => self.call_registry(*method, arguments),
             Native::XhrDeliver(id, generation) => self.deliver_xhr(*id, *generation),
             Native::ImageDeliver(node, generation) => self.deliver_image(*node, *generation),
+            Native::PageLoad => self.finish_loading(),
             Native::ScriptElement(node) => self.run_script_element(*node),
             Native::LinkElement(node, generation) => self.run_link_element(*node, *generation),
             Native::ParsedLink(node, loaded) => self.run_parsed_link(*node, *loaded),

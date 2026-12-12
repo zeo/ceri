@@ -1579,6 +1579,8 @@ pub struct ScriptRuntime {
     // set while a prototype's method looks up what its object does itself, so that the
     // lookup passes over anything a script put on the object under the same name
     builtins_only: Cell<bool>,
+    // document.readyState; a page that navigation loads starts at loading
+    ready_state: Cell<&'static str>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -2943,6 +2945,7 @@ impl ScriptRuntime {
             dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
             builtins_only: Cell::new(false),
+            ready_state: Cell::new("complete"),
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -20147,6 +20150,7 @@ impl ScriptRuntime {
             dom_implementation: _,
             navigator_overrides: _,
             builtins_only: _,
+            ready_state: _,
             document_writes: _,
             scroll_offsets: _,
             cookies: _,

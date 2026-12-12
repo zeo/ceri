@@ -2525,7 +2525,11 @@ impl Browser {
             self.announce_document(&url, &mut runtime);
         }
         let script_started = std::time::Instant::now();
+        runtime.begin_loading();
         self.execute_scripts(&url, html, &script_sources, &policies, &mut runtime);
+        if let Err(error) = runtime.finish_parsing() {
+            runtime.report(format!("page load events failed: {error}"));
+        }
         if let Err(error) = runtime.apply_autofocus() {
             let error = NavigationError::Script(error.to_string());
             let status = recovery_status(&error);
@@ -14919,6 +14923,46 @@ rustup</i></span></p>
         // the root's map, and one for the items under it, which all declare alike
         assert!(made() <= 3, "made {} maps for 201 elements", made());
         crate::profile::enable(false);
+    }
+
+    #[test]
+    fn a_page_goes_through_its_loading_states_and_events_in_order() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><title>load events</title>
+            <script>
+              const seen = ["script " + document.readyState];
+              document.addEventListener("readystatechange", () => seen.push("change " + document.readyState));
+              document.addEventListener("DOMContentLoaded", (event) => seen.push("content " + event.bubbles));
+              addEventListener("DOMContentLoaded", () => seen.push("content at window"));
+              document.addEventListener("load", () => seen.push("load at document"));
+              addEventListener("load", () => seen.push("load " + document.readyState));
+              setTimeout(() => seen.push("timer"), 0);
+            </script>
+            <body onload="seen.push('body onload ' + (this === window))">
+            <img id="pixel" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+            <p id="result"></p>
+            <script>
+              document.getElementById("pixel").addEventListener("load", () => seen.push("image"));
+              document.body.addEventListener("load", () => seen.push("load at body"));
+              seen.push("last script " + document.readyState);
+              setTimeout(() => { document.getElementById("result").textContent = seen.join(", "); }, 50);
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(100).expect("time should advance");
+        let page = browser.page.as_ref().expect("page");
+        let document = page.document.borrow();
+        let result = document.find_element_by_id("result").expect("result");
+        assert_eq!(
+            document.element_text_content(result).as_deref(),
+            Some(
+                "script loading, last script loading, change interactive, content true, \
+                 content at window, image, timer, change complete, body onload true, \
+                 load complete"
+            )
+        );
     }
 
     #[test]

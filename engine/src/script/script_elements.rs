@@ -8,6 +8,12 @@ use super::*;
 use crate::dom::ScriptSource;
 
 impl ScriptRuntime {
+    // marks the document as still loading, before the scripts of a page that is being
+    // loaded run
+    pub(crate) fn begin_loading(&mut self) {
+        self.ready_state.set("loading");
+    }
+
     pub(crate) fn set_current_script(&mut self, node: Option<NodeId>) {
         self.current_script = node;
     }

@@ -43,6 +43,26 @@ struct EventInterface {
 
 use Field::{Any, Core, CoreWritable, Flag, Method, Number, Text};
 
+// the events whose handler attribute on body sets the window's handler
+const BODY_SETS_ON_WINDOW: [&str; 16] = [
+    "blur",
+    "focus",
+    "load",
+    "resize",
+    "scroll",
+    "beforeunload",
+    "hashchange",
+    "message",
+    "offline",
+    "online",
+    "pagehide",
+    "pageshow",
+    "popstate",
+    "storage",
+    "unhandledrejection",
+    "unload",
+];
+
 const MODIFIERS: [(&str, Field); 5] = [
     ("ctrlKey", Flag),
     ("shiftKey", Flag),
@@ -1131,18 +1151,58 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    // completes the first part of a page's loading, once its scripts have run: the document
+    // turns interactive and announces that its content is there, and the end of loading is
+    // put behind the image deliveries and timers already waiting
+    pub(crate) fn finish_parsing(&mut self) -> Result<(), ScriptError> {
+        let _heap = super::heap::enter(self.heap_id);
+        let document = self.document_node();
+        self.ready_state.set("interactive");
+        self.dispatch_event(document, "readystatechange")?;
+        self.dispatch_event(document, "DOMContentLoaded")?;
+        self.drain_microtasks()?;
+        // with nothing due there is nothing for the end of loading to come after
+        if !self.tasks.iter().any(|task| task.due <= self.clock) {
+            self.finish_loading()?;
+            self.drain_microtasks()?;
+        } else {
+            self.schedule_native_task(Native::PageLoad);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_loading(&mut self) -> Result<Value, ScriptError> {
+        let document = self.document_node();
+        self.ready_state.set("complete");
+        self.dispatch_event(document, "readystatechange")?;
+        self.fire(ListenerTarget::Window, "load", HostEventFields::default())?;
+        Ok(Value::Undefined)
+    }
+
     // the on* handler property of a node or the window
     // the on* handler of a node or the window; a node without a script-set handler falls back
     // to its inline attribute
     pub(super) fn event_handler(&mut self, target: ListenerTarget, event: &str) -> Value {
         let node = match target {
             ListenerTarget::Window => {
-                return self
+                let set = self
                     .global
                     .borrow()
                     .get(&format!("on{event}"))
-                    .filter(|value| !is_primitive(value))
+                    .filter(|value| !is_primitive(value));
+                if set.is_some() || !BODY_SETS_ON_WINDOW.contains(&event) {
+                    return set.unwrap_or(Value::Null);
+                }
+                let body = self.document.borrow().body();
+                return body
+                    .and_then(|body| self.attribute_handler(body, event))
                     .unwrap_or(Value::Null);
+            }
+            ListenerTarget::Node(node)
+                if BODY_SETS_ON_WINDOW.contains(&event)
+                    && self.document.borrow().body() == Some(node) =>
+            {
+                None
             }
             ListenerTarget::Node(node) => Some(node),
             ListenerTarget::Object(_) => {
