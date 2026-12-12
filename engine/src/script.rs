@@ -22551,6 +22551,38 @@ mod tests {
     }
 
     #[test]
+    fn page_transition_and_policy_violation_events_can_be_made() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const plain = new SecurityPolicyViolationEvent("securitypolicyviolation");
+                const told = new SecurityPolicyViolationEvent("securitypolicyviolation", {
+                    blockedURI: "https://a.test/x", disposition: "report", lineNumber: 7,
+                });
+                const shown = new PageTransitionEvent("pageshow", { persisted: true });
+                document.getElementById("out").textContent = [
+                    plain instanceof Event, plain.type, plain.blockedURI, plain.disposition,
+                    plain.statusCode, told.blockedURI, told.disposition, told.lineNumber,
+                    shown.persisted, new PageTransitionEvent("pagehide").persisted,
+                    typeof Object.getOwnPropertyDescriptor(
+                        SecurityPolicyViolationEvent.prototype, "originalPolicy").get,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "true|securitypolicyviolation||enforce|0|https://a.test/x|report|7|true|false\
+                 |function"
+            )
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();

@@ -250,6 +250,29 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("oldURL", Text), ("newURL", Text)],
     },
     EventInterface {
+        name: "PageTransitionEvent",
+        parent: "Event",
+        members: &[("persisted", Flag)],
+    },
+    EventInterface {
+        name: "SecurityPolicyViolationEvent",
+        parent: "Event",
+        members: &[
+            ("documentURI", Text),
+            ("referrer", Text),
+            ("blockedURI", Text),
+            ("effectiveDirective", Text),
+            ("violatedDirective", Text),
+            ("originalPolicy", Text),
+            ("sourceFile", Text),
+            ("sample", Text),
+            ("disposition", Text),
+            ("statusCode", Number(0.0)),
+            ("lineNumber", Number(0.0)),
+            ("columnNumber", Number(0.0)),
+        ],
+    },
+    EventInterface {
         name: "ProgressEvent",
         parent: "Event",
         members: &[
@@ -1550,9 +1573,11 @@ impl ScriptRuntime {
                 }
                 Number(default) => event.field(name).unwrap_or(Value::Number(default)),
                 Flag => event.field(name).unwrap_or(Value::Bool(false)),
-                Text => event
-                    .field(name)
-                    .unwrap_or_else(|| Value::String(String::new().into())),
+                Text => event.field(name).unwrap_or_else(|| {
+                    // the one text member whose default is not the empty string
+                    let unset = if name == "disposition" { "enforce" } else { "" };
+                    Value::String(unset.into())
+                }),
                 _ => event.field(name).unwrap_or(Value::Null),
             }),
             _ => Ok(Value::Undefined),
