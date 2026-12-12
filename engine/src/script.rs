@@ -10959,20 +10959,25 @@ impl ScriptRuntime {
                     .get(1)
                     .map(Value::string_value)
                     .unwrap_or_else(|| "undefined".to_string());
-                if key.len() > MAX_STORAGE_TEXT_BYTES {
-                    return Err(runtime_error("Storage key exceeds the deterministic limit"));
-                }
-                if value.len() > MAX_STORAGE_VALUE_BYTES {
-                    return Err(runtime_error(
-                        "Storage value exceeds the deterministic limit",
-                    ));
-                }
-                let mut storage = storage.borrow_mut();
-                if !storage.values.contains_key(&key) && storage.values.len() >= MAX_STORAGE_VALUES
+                // a page that fills its storage expects the error every browser throws for it
+                let full = if key.len() > MAX_STORAGE_TEXT_BYTES {
+                    Some("the key is longer than 16 KiB")
+                } else if value.len() > MAX_STORAGE_VALUE_BYTES {
+                    Some("the value is longer than 1 MiB")
+                } else if !storage.borrow().values.contains_key(&key)
+                    && storage.borrow().values.len() >= MAX_STORAGE_VALUES
                 {
-                    return Err(runtime_error("Storage entry limit exceeded"));
+                    Some("it already holds 4096 items")
+                } else {
+                    None
+                };
+                if let Some(why) = full {
+                    return Err(self.throw_value(dom_exception(
+                        "QuotaExceededError",
+                        &format!("Failed to execute 'setItem' on 'Storage': {why}."),
+                    )));
                 }
-                storage.values.insert(key, value);
+                storage.borrow_mut().values.insert(key, value);
                 Ok(Value::Undefined)
             }
             Builtin::StorageRemoveItem(storage) => {
@@ -22261,6 +22266,35 @@ mod tests {
                  |window.ran = 1 <t; r++) 3> 2; a & b/0|0|window.ran = 1 <t; r++) 3> 2; a & b/0|0\
                  |window.ran = 1  2; a & b/1|0"
             )
+        );
+    }
+
+    #[test]
+    fn storage_that_cannot_take_an_item_throws_a_quota_error() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                for (const [key, value] of [["big", "x".repeat(1024 * 1024 + 1)], ["k".repeat(16 * 1024 + 1), "v"]]) {
+                    try {
+                        localStorage.setItem(key, value);
+                        seen.push("stored");
+                    } catch (error) {
+                        seen.push(error instanceof DOMException, error.name);
+                    }
+                }
+                localStorage.setItem("fits", "x".repeat(1024 * 1024));
+                seen.push(localStorage.length, localStorage.getItem("fits").length);
+                document.getElementById("out").textContent = seen.join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("true|QuotaExceededError|true|QuotaExceededError|1|1048576")
         );
     }
 
