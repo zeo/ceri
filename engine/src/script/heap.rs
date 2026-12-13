@@ -1747,7 +1747,6 @@ impl Tracer {
             | Value::Error(_)
             | Value::ResponseConstructor
             | Value::Bytes(_)
-            | Value::Headers(_)
             | Value::Document
             | Value::Window
             | Value::Location(_)
@@ -1825,6 +1824,13 @@ impl Tracer {
             }
             Value::TypedArray(array) => self.trace_typed_array(array),
             Value::Promise(promise) => self.trace_promise(promise),
+            Value::Headers(headers) => {
+                if self.visit_rc(headers) {
+                    for value in headers.borrow().overrides.values() {
+                        self.trace_value(value);
+                    }
+                }
+            }
             Value::History(history) => {
                 if self.visit_rc(history) {
                     let history = history.borrow();

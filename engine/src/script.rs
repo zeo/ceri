@@ -2350,6 +2350,8 @@ struct HeadersData {
     values: BTreeMap<String, String>,
     set_cookies: Vec<String>,
     mutable: bool,
+    // what a script set on the object itself, such as a method it wraps
+    overrides: HashMap<String, Value>,
 }
 
 impl HeadersData {
@@ -7051,7 +7053,13 @@ impl ScriptRuntime {
                 "formData" => Ok(Value::builtin(Builtin::RequestFormData(request))),
                 _ => Err(runtime_error(format!("request has no property {property}"))),
             },
-            Value::Headers(_) => Err(runtime_error(format!("headers has no property {property}"))),
+            Value::Headers(headers) => headers
+                .borrow()
+                .overrides
+                .get(property)
+                .filter(|_| !self.builtins_only.get())
+                .cloned()
+                .ok_or_else(|| runtime_error(format!("headers has no property {property}"))),
             Value::Iterator(iterator) => match property {
                 "length" => {
                     let iterator = iterator.borrow();
@@ -7463,6 +7471,13 @@ impl ScriptRuntime {
             }
             Value::Navigator => {
                 self.navigator_overrides.insert(property.to_string(), value);
+                true
+            }
+            Value::Headers(headers) => {
+                headers
+                    .borrow_mut()
+                    .overrides
+                    .insert(property.to_string(), value);
                 true
             }
             _ => false,
@@ -17750,6 +17765,7 @@ fn headers_handle_with_cookies(
         values,
         set_cookies,
         mutable,
+        overrides: HashMap::default(),
     }))
 }
 
@@ -23197,6 +23213,36 @@ mod tests {
             Some(
                 "function|true|true|true|true|true|true|[object Crypto]|4|3|36|function|true|TypeError"
             )
+        );
+    }
+
+    #[test]
+    fn a_method_set_on_a_headers_object_stays_with_it() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                "use strict";
+                const headers = new Headers({ a: "1" });
+                const { set } = headers;
+                const calls = [];
+                headers.set = function (name, value) { calls.push(name); set.call(this, name, value + "!"); };
+                headers.mine = 5;
+                headers.set("b", "2");
+                Headers.prototype.set.call(headers, "c", "3");
+                const other = new Headers();
+                document.getElementById("out").textContent = [
+                    calls.join(","), headers.get("b"), headers.get("c"), headers.mine,
+                    other.set === Headers.prototype.set, other.mine, [...headers.keys()].join(""),
+                ].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("b|2!|3|5|true||abc")
         );
     }
 
