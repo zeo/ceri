@@ -14962,6 +14962,49 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn load_waits_for_scripts_and_sheets_added_while_the_page_loads() {
+        let mut resources = bundle(
+            r#"<!doctype html><p id="result"></p>
+            <script>
+              window.seen = [];
+              window.add = (tag, attributes) => {
+                const element = Object.assign(document.createElement(tag), attributes);
+                element.addEventListener("load", () => seen.push(attributes.src || attributes.href));
+                document.head.append(element);
+              };
+              addEventListener("load", () => seen.push("load"));
+              add("script", { src: "/first.js" });
+              setTimeout(() => add("script", { src: "/timer.js" }), 0);
+              setTimeout(() => { document.getElementById("result").textContent = seen.join(", "); }, 50);
+            </script>"#,
+        );
+        for (path, kind, body) in [
+            (
+                "/first.js",
+                "text/javascript",
+                &br#"add("script", { src: "/second.js" }); add("link", { rel: "stylesheet", href: "/late.css" });"#[..],
+            ),
+            ("/second.js", "text/javascript", &br#"add("script", { src: "/third.js" });"#[..]),
+            ("/third.js", "text/javascript", &b"seen.push('third ran');"[..]),
+            ("/timer.js", "text/javascript", &b""[..]),
+            ("/late.css", "text/css", &b"p { color: red }"[..]),
+        ] {
+            resources.insert(path, kind, body).expect("resource");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(100).expect("time should advance");
+        let page = browser.page.as_ref().expect("page");
+        let document = page.document.borrow();
+        let result = document.find_element_by_id("result").expect("result");
+        let seen = document.element_text_content(result).unwrap_or_default();
+        assert!(seen.ends_with(", load"), "load came early: {seen}");
+        assert_eq!(seen.matches(", ").count(), 6, "{seen}");
+    }
+
+    #[test]
     fn a_page_goes_through_its_loading_states_and_events_in_order() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html><title>load events</title>

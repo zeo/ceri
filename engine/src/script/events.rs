@@ -1172,6 +1172,22 @@ impl ScriptRuntime {
     }
 
     pub(super) fn finish_loading(&mut self) -> Result<Value, ScriptError> {
+        // a script, sheet or image that began to load while this waited is waited for in turn
+        let loading = self.tasks.iter().any(|task| {
+            matches!(&task.callback, Value::Builtin(builtin)
+            if matches!(builtin.as_ref(), Builtin::Native(native)
+                if matches!(
+                    &**native,
+                    Native::ScriptElement(_)
+                        | Native::LinkElement(..)
+                        | Native::ParsedLink(..)
+                        | Native::ImageDeliver(..)
+                )))
+        });
+        if loading {
+            self.schedule_native_task(Native::PageLoad);
+            return Ok(Value::Undefined);
+        }
         let document = self.document_node();
         self.ready_state.set("complete");
         self.dispatch_event(document, "readystatechange")?;
