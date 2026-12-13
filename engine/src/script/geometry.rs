@@ -1377,21 +1377,21 @@ impl ScriptRuntime {
     // innerText: the text as the page lays it out, or the text content of what is not rendered
     pub(super) fn rendered_text(&mut self, node: NodeId) -> String {
         let collected = self.with_computed_styles(|stylesheet, document, state| {
-            let style = |target: NodeId| {
-                stylesheet
-                    .computed_style(document, target, state)
-                    .map(|(style, _)| style)
-            };
+            let style = |target: NodeId| stylesheet.computed_style(document, target, state);
             let own = style(node)?;
             let hidden = document.ancestors(node).any(|ancestor| {
                 document.element(ancestor).is_some()
-                    && style(ancestor).is_none_or(|style| style.display == crate::Display::None)
+                    && style(ancestor)
+                        .is_none_or(|(style, _)| style.display == crate::Display::None)
             });
-            if !document.is_connected(node) || own.display == crate::Display::None || hidden {
+            if !document.is_connected(node) || own.0.display == crate::Display::None || hidden {
                 return None;
             }
+            let child = |node: NodeId, parent: &crate::css::Style, font_size: f32| {
+                stylesheet.child_style(document, node, parent, font_size, state)
+            };
             let mut items = Vec::new();
-            collect_rendered(document, node, &own, &style, &mut items);
+            collect_rendered(document, node, &own, &child, &mut items);
             Some(join_rendered(&items))
         });
         collected.unwrap_or_else(|| self.document.borrow().text_content(node))
@@ -2778,16 +2778,25 @@ enum Rendered<'a> {
     Breaks(usize),
 }
 
+// a node's rendered text, each element styled from its parent's style as the cascade goes
 fn collect_rendered<'a>(
     document: &'a Document,
     node: NodeId,
-    own: &crate::css::Style,
-    style: &dyn Fn(NodeId) -> Option<crate::css::Style>,
+    (own, font_size): &(crate::css::Style, f32),
+    child_style: &dyn Fn(NodeId, &crate::css::Style, f32) -> (crate::css::Style, f32),
     items: &mut Vec<Rendered<'a>>,
 ) {
     use crate::Display;
     use crate::css::SpaceCollapse;
     let children = document.children(node);
+    let styles = children
+        .iter()
+        .map(|&child| {
+            document
+                .element(child)
+                .map(|_| child_style(child, own, *font_size))
+        })
+        .collect::<Vec<_>>();
     for (index, &child) in children.iter().enumerate() {
         if let Some(text) = document.text(child) {
             if own.visibility != crate::css::Visibility::Visible {
@@ -2825,20 +2834,18 @@ fn collect_rendered<'a>(
             }
             continue;
         }
-        let Some(element) = document.element(child) else {
+        let (Some(element), Some(styled)) = (document.element(child), &styles[index]) else {
             continue;
         };
-        let Some(child_style) = style(child) else {
-            continue;
-        };
-        if child_style.display == Display::None {
+        let display = styled.0.display;
+        if display == Display::None {
             continue;
         }
         if element.name == "br" {
             items.push(Rendered::LineFeed);
             continue;
         }
-        let breaks = match child_style.display {
+        let breaks = match display {
             _ if element.name == "p" => 2,
             Display::Block
             | Display::Flex
@@ -2851,12 +2858,12 @@ fn collect_rendered<'a>(
             _ => 0,
         };
         items.push(Rendered::Breaks(breaks));
-        collect_rendered(document, child, &child_style, style, items);
-        let cell_follows = child_style.display == Display::TableCell
-            && children[index + 1..].iter().any(|&next| {
-                document.element(next).is_some()
-                    && style(next).is_some_and(|next| next.display == Display::TableCell)
-            });
+        collect_rendered(document, child, styled, child_style, items);
+        let cell_follows = display == Display::TableCell
+            && styles[index + 1..]
+                .iter()
+                .flatten()
+                .any(|(next, _)| next.display == Display::TableCell);
         if cell_follows {
             items.push(Rendered::Text("\t"));
         }
