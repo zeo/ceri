@@ -828,6 +828,9 @@ static INTERFACES: &[Interface] = &[
             ("selectedIndex", ReadWrite),
             ("multiple", ReadWrite),
             ("options", ReadOnly),
+            ("length", ReadOnly),
+            ("add", Method(1)),
+            ("item", Method(1)),
             ("selectedOptions", ReadOnly),
             ("disabled", ReadWrite),
             ("required", ReadWrite),
@@ -2561,6 +2564,15 @@ impl ScriptRuntime {
             ("textContent", Access::Get) if on_document => Value::Null,
             ("nodeValue", Access::Get) if self.document.borrow().character_data(node).is_none() => {
                 Value::Null
+            }
+            ("length", Access::Get) if self.document.borrow().options(node).is_some() => {
+                Value::Number(
+                    self.document
+                        .borrow()
+                        .options(node)
+                        .unwrap_or_default()
+                        .len() as f64,
+                )
             }
             ("length", Access::Get) => Value::Number(super::strings::utf16_length(
                 self.document

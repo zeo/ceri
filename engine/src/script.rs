@@ -1141,6 +1141,9 @@ enum Builtin {
     ElementInsertAdjacentHtml(ElementHandle),
     ElementRemoveChild(ElementHandle),
     ElementInsertBefore(ElementHandle),
+    SelectAdd(ElementHandle),
+    SelectItem(ElementHandle),
+    SelectRemove(ElementHandle),
     ElementRemove(ElementHandle),
     ElementHasChildNodes(ElementHandle),
     ElementCloneNode(ElementHandle),
@@ -1582,6 +1585,7 @@ pub struct ScriptRuntime {
     // document.readyState; a page that navigation loads starts at loading
     ready_state: Cell<&'static str>,
     inline_modules: u64,
+    option_lists: RefCell<Vec<(std::rc::Weak<Vec<ElementHandle>>, NodeId)>>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -2948,6 +2952,7 @@ impl ScriptRuntime {
             builtins_only: Cell::new(false),
             ready_state: Cell::new("complete"),
             inline_modules: 0,
+            option_lists: RefCell::default(),
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -6426,6 +6431,9 @@ impl ScriptRuntime {
             "insertAdjacentHTML" => bound(Builtin::ElementInsertAdjacentHtml),
             "removeChild" => bound(Builtin::ElementRemoveChild),
             "insertBefore" => bound(Builtin::ElementInsertBefore),
+            "add" if is_named("select") => bound(Builtin::SelectAdd),
+            "item" if is_named("select") => bound(Builtin::SelectItem),
+            "remove" if is_named("select") => bound(Builtin::SelectRemove),
             "remove" => bound(Builtin::ElementRemove),
             "animate" => bound(Builtin::ElementAnimate),
             "getAnimations" => bound(Builtin::ElementGetAnimations),
@@ -7095,6 +7103,14 @@ impl ScriptRuntime {
             Value::NodeList(nodes) => match property {
                 "length" => Ok(Value::Number(nodes.len() as f64)),
                 "item" => Ok(Value::builtin(Builtin::NodeListItem(nodes))),
+                "add" | "remove" if self.select_of_options(&nodes).is_some() => {
+                    let select = self.select_of_options(&nodes).expect("checked above");
+                    let select = self.node_handle(select);
+                    Ok(Value::builtin(match property {
+                        "add" => Builtin::SelectAdd(select),
+                        _ => Builtin::SelectRemove(select),
+                    }))
+                }
                 "forEach" => Ok(Value::builtin(Builtin::NodeListForEach(nodes))),
                 "keys" => Ok(Value::builtin(Builtin::NodeListKeys(nodes))),
                 "values" | "@@iterator" => Ok(Value::builtin(Builtin::NodeListValues(nodes))),
@@ -8509,6 +8525,15 @@ impl ScriptRuntime {
             .is_some_and(|element| element.name == "option" && element.attr("selected").is_some())
     }
 
+    // the select whose options a list was read from, which the list's add and remove change
+    fn select_of_options(&self, nodes: &NodeListHandle) -> Option<NodeId> {
+        self.option_lists
+            .borrow()
+            .iter()
+            .find(|(list, _)| std::ptr::eq(list.as_ptr(), Rc::as_ptr(nodes)))
+            .map(|(_, select)| *select)
+    }
+
     fn element_options(&self, handle: &ElementHandle, selected: bool) -> Value {
         let node = handle.id;
         let nodes = self
@@ -8517,7 +8542,13 @@ impl ScriptRuntime {
             .filter(|option| !selected || self.is_option_selected(*option))
             .map(|option| self.node_handle(option))
             .collect();
-        Value::NodeList(Rc::new(nodes))
+        let nodes = Rc::new(nodes);
+        if !selected {
+            let mut lists = self.option_lists.borrow_mut();
+            lists.retain(|(list, _)| list.strong_count() > 0);
+            lists.push((Rc::downgrade(&nodes), node));
+        }
+        Value::NodeList(nodes)
     }
 
     fn element_form(&self, handle: &ElementHandle) -> Value {
@@ -10335,6 +10366,9 @@ impl ScriptRuntime {
                 self.call_builtin_element_tree(builtin, arguments)
             }
             builtin @ (Builtin::ElementInsertBefore(_)
+            | Builtin::SelectAdd(_)
+            | Builtin::SelectItem(_)
+            | Builtin::SelectRemove(_)
             | Builtin::ElementRemoveChild(_)
             | Builtin::ElementRemove(_)
             | Builtin::ElementHasChildNodes(_)
@@ -12500,6 +12534,48 @@ impl ScriptRuntime {
                 };
                 self.insert_node(parent.id, child, reference)?;
                 Ok(self.node_value(child))
+            }
+            Builtin::SelectAdd(select) => {
+                let element = self.node_argument(&arguments, 0, "add")?;
+                let before = match arguments.get(1).map(Value::resolve) {
+                    None | Some(Value::Null | Value::Undefined) => None,
+                    Some(Value::Element(before)) => Some(before.id),
+                    Some(index) => {
+                        let index = operations::to_uint32_number(index.number()?) as usize;
+                        self.options_of(select.id).get(index).copied()
+                    }
+                };
+                // an option inside a group goes in beside it
+                let parent = before
+                    .and_then(|before| self.document.borrow().parent(before))
+                    .unwrap_or(select.id);
+                self.insert_node(parent, element, before)?;
+                Ok(Value::Undefined)
+            }
+            Builtin::SelectItem(select) => {
+                let index = arguments
+                    .first()
+                    .map(Value::number)
+                    .transpose()?
+                    .unwrap_or(0.0);
+                Ok(self
+                    .options_of(select.id)
+                    .get(operations::to_uint32_number(index) as usize)
+                    .map_or(Value::Null, |option| self.node_value(*option)))
+            }
+            // with an index it takes that option out, without one the select itself
+            Builtin::SelectRemove(select) => {
+                let node = match arguments.first() {
+                    None => Some(select.id),
+                    Some(index) => {
+                        let index = operations::to_uint32_number(index.number()?) as usize;
+                        self.options_of(select.id).get(index).copied()
+                    }
+                };
+                if let Some(node) = node {
+                    self.remove_node(node)?;
+                }
+                Ok(Value::Undefined)
             }
             Builtin::ElementRemoveChild(parent) => {
                 let child = self.node_argument(&arguments, 0, "removeChild")?;
@@ -20274,6 +20350,7 @@ impl ScriptRuntime {
             builtins_only: _,
             ready_state: _,
             inline_modules: _,
+            option_lists: _,
             document_writes: _,
             scroll_offsets: _,
             cookies: _,
@@ -23025,6 +23102,45 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some(" wrong of 25, TypeError")
+        );
+    }
+
+    #[test]
+    fn a_select_takes_options_through_its_own_methods_and_its_options_list() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const option = (text) => Object.assign(document.createElement("option"), { text });
+                const texts = (select) => [...select.options].map((o) => o.text).join("");
+                const select = document.createElement("select");
+                const got = [];
+                select.add(option("b"));
+                select.add(option("d"));
+                select.add(option("a"), 0);
+                select.add(option("c"), select.options[2]);
+                select.add(option("e"), 99);
+                got.push(texts(select), select.length, select.item(1).text, select.item(9));
+                select.remove(0);
+                select.options.add(option("f"));
+                select.options.remove(1);
+                got.push(texts(select), select.options.length);
+                const group = select.appendChild(document.createElement("optgroup"));
+                group.append(option("y"));
+                select.add(option("x"), group.firstChild);
+                got.push(texts(select), group.children.length);
+                document.getElementById("out").after(select);
+                select.remove();
+                got.push(select.isConnected, typeof HTMLSelectElement.prototype.add);
+                document.getElementById("out").textContent = got.join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("abcde|5|b||bdef|4|bdefxy|2|false|function")
         );
     }
 
