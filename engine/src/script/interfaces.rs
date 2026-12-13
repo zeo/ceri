@@ -90,6 +90,7 @@ impl DomMember {
             Attr(attribute) => Reflect::Text(attribute),
             Flag(attribute) => Reflect::Flag(attribute),
             Url(attribute) => Reflect::Url(attribute),
+            Nullable(attribute) => Reflect::Nullable(attribute),
             _ => Reflect::None,
         }
     }
@@ -101,6 +102,7 @@ enum Reflect {
     Text(&'static str),
     Flag(&'static str),
     Url(&'static str),
+    Nullable(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,11 +114,13 @@ enum Kind {
     Flag(&'static str),
     // an attribute holding a URL, read resolved against the document's base
     Url(&'static str),
+    // an attribute read as null while it is absent, and removed by setting null
+    Nullable(&'static str),
     // an on* event handler property
     Handler,
 }
 
-use Kind::{Flag, Handler, Method, ReadOnly, ReadWrite, Reflect as Attr, Url};
+use Kind::{Flag, Handler, Method, Nullable, ReadOnly, ReadWrite, Reflect as Attr, Url};
 
 struct Interface {
     name: &'static str,
@@ -211,6 +215,57 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onwheel", Handler),
 ];
 const HANDLING: &[&str] = &["Document", "HTMLElement", "SVGElement"];
+
+// the ARIAMixin every element has, as WAI-ARIA 1.3 lists it, less the element references
+static ARIA: &[(&str, Kind)] = &[
+    ("role", Nullable("role")),
+    ("ariaAtomic", Nullable("aria-atomic")),
+    ("ariaAutoComplete", Nullable("aria-autocomplete")),
+    ("ariaBrailleLabel", Nullable("aria-braillelabel")),
+    (
+        "ariaBrailleRoleDescription",
+        Nullable("aria-brailleroledescription"),
+    ),
+    ("ariaBusy", Nullable("aria-busy")),
+    ("ariaChecked", Nullable("aria-checked")),
+    ("ariaColCount", Nullable("aria-colcount")),
+    ("ariaColIndex", Nullable("aria-colindex")),
+    ("ariaColIndexText", Nullable("aria-colindextext")),
+    ("ariaColSpan", Nullable("aria-colspan")),
+    ("ariaCurrent", Nullable("aria-current")),
+    ("ariaDescription", Nullable("aria-description")),
+    ("ariaDisabled", Nullable("aria-disabled")),
+    ("ariaExpanded", Nullable("aria-expanded")),
+    ("ariaHasPopup", Nullable("aria-haspopup")),
+    ("ariaHidden", Nullable("aria-hidden")),
+    ("ariaInvalid", Nullable("aria-invalid")),
+    ("ariaKeyShortcuts", Nullable("aria-keyshortcuts")),
+    ("ariaLabel", Nullable("aria-label")),
+    ("ariaLevel", Nullable("aria-level")),
+    ("ariaLive", Nullable("aria-live")),
+    ("ariaModal", Nullable("aria-modal")),
+    ("ariaMultiLine", Nullable("aria-multiline")),
+    ("ariaMultiSelectable", Nullable("aria-multiselectable")),
+    ("ariaOrientation", Nullable("aria-orientation")),
+    ("ariaPlaceholder", Nullable("aria-placeholder")),
+    ("ariaPosInSet", Nullable("aria-posinset")),
+    ("ariaPressed", Nullable("aria-pressed")),
+    ("ariaReadOnly", Nullable("aria-readonly")),
+    ("ariaRelevant", Nullable("aria-relevant")),
+    ("ariaRequired", Nullable("aria-required")),
+    ("ariaRoleDescription", Nullable("aria-roledescription")),
+    ("ariaRowCount", Nullable("aria-rowcount")),
+    ("ariaRowIndex", Nullable("aria-rowindex")),
+    ("ariaRowIndexText", Nullable("aria-rowindextext")),
+    ("ariaRowSpan", Nullable("aria-rowspan")),
+    ("ariaSelected", Nullable("aria-selected")),
+    ("ariaSetSize", Nullable("aria-setsize")),
+    ("ariaSort", Nullable("aria-sort")),
+    ("ariaValueMax", Nullable("aria-valuemax")),
+    ("ariaValueMin", Nullable("aria-valuemin")),
+    ("ariaValueNow", Nullable("aria-valuenow")),
+    ("ariaValueText", Nullable("aria-valuetext")),
+];
 
 static TEXT_SELECTION: &[(&str, Kind)] = &[
     ("selectionStart", ReadWrite),
@@ -1388,7 +1443,7 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
             return;
         }
         ReadOnly => (true, false),
-        ReadWrite | Attr(_) | Flag(_) | Url(_) | Handler => (true, true),
+        ReadWrite | Attr(_) | Flag(_) | Url(_) | Nullable(_) | Handler => (true, true),
     };
     let get = getter.then(|| {
         Value::Object(build.function(Native::Dom(member(Access::Get)), &format!("get {name}"), 0))
@@ -1438,6 +1493,11 @@ pub(super) fn create(
         }
         if HANDLING.contains(&interface.name) {
             for entry in EVENT_HANDLERS {
+                define_member(build, &prototype, entry);
+            }
+        }
+        if interface.name == "Element" {
+            for entry in ARIA {
                 define_member(build, &prototype, entry);
             }
         }
@@ -2240,6 +2300,22 @@ impl ScriptRuntime {
                         .unwrap_or_default()
                         .into(),
                 ));
+            }
+            (Reflect::Nullable(attribute), Access::Get) => {
+                return Ok(self
+                    .document
+                    .borrow()
+                    .attribute(node, attribute)
+                    .map_or(Value::Null, |value| Value::String(value.into())));
+            }
+            (Reflect::Nullable(attribute), Access::Set) => {
+                if matches!(first, Value::Null) {
+                    self.remove_element_attribute(&handle, attribute);
+                } else {
+                    let value = self.coerce_string(first)?;
+                    self.set_element_attribute(&handle, attribute, value);
+                }
+                return Ok(Value::Undefined);
             }
             (Reflect::Flag(attribute), Access::Get) => {
                 return Ok(Value::Bool(

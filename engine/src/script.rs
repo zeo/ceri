@@ -23404,6 +23404,33 @@ mod tests {
     }
 
     #[test]
+    fn aria_attributes_are_reflected_as_nullable_strings() {
+        let document = document(r#"<p id="out" role="note" aria-label="first"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const p = document.getElementById("out");
+                const seen = [p.role, p.ariaLabel, p.ariaExpanded];
+                p.ariaExpanded = true;
+                p.ariaLabel = null;
+                p.role = "status";
+                seen.push(p.getAttribute("aria-expanded"), p.hasAttribute("aria-label"), p.getAttribute("role"));
+                const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+                svg.ariaHidden = "true";
+                seen.push(svg.getAttribute("aria-hidden"), "ariaValueText" in Element.prototype);
+                p.textContent = seen.join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("note|first||true|false|status|true|true")
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
