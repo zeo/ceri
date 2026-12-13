@@ -11218,8 +11218,18 @@ impl ScriptRuntime {
                 // a page that fills its storage expects the error every browser throws for it
                 let full = if key.len() > MAX_STORAGE_TEXT_BYTES {
                     Some("the key is longer than 16 KiB")
-                } else if value.len() > MAX_STORAGE_VALUE_BYTES {
-                    Some("the value is longer than 1 MiB")
+                } else if storage
+                    .borrow()
+                    .values
+                    .iter()
+                    .filter(|(held, _)| **held != key)
+                    .map(|(held, value)| held.len() + value.len())
+                    .sum::<usize>()
+                    + key.len()
+                    + value.len()
+                    > MAX_STORAGE_VALUE_BYTES
+                {
+                    Some("the area would hold more than 5 MiB")
                 } else if !storage.borrow().values.contains_key(&key)
                     && storage.borrow().values.len() >= MAX_STORAGE_VALUES
                 {
@@ -16319,7 +16329,8 @@ const LEGACY_STORAGE_FORMAT_VERSION: u32 = 1;
 const STORAGE_FORMAT_VERSION: u32 = 2;
 const MAX_STORAGE_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STORAGE_VALUES: usize = 4096;
-const MAX_STORAGE_VALUE_BYTES: usize = 1024 * 1024;
+// what one storage area may hold in all, as in browsers, and so the most one value can be
+const MAX_STORAGE_VALUE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_STORAGE_HEADER_BYTES: usize = 256;
 const MAX_STORAGE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_IDB_DATABASES: usize = 32;
@@ -22638,7 +22649,7 @@ mod tests {
             .execute(
                 r#"
                 const seen = [];
-                for (const [key, value] of [["big", "x".repeat(1024 * 1024 + 1)], ["k".repeat(16 * 1024 + 1), "v"]]) {
+                for (const [key, value] of [["big", "x".repeat(5 * 1024 * 1024)], ["k".repeat(16 * 1024 + 1), "v"]]) {
                     try {
                         localStorage.setItem(key, value);
                         seen.push("stored");
@@ -23284,6 +23295,34 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("b|2!|3|5|true||abc|kept")
+        );
+    }
+
+    #[test]
+    fn a_storage_area_holds_five_mebibytes_in_all() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const got = [];
+                const mebibyte = "x".repeat(1024 * 1024);
+                localStorage.setItem("big", mebibyte.repeat(3));
+                got.push(localStorage.getItem("big").length / 1024 / 1024);
+                try { localStorage.setItem("more", mebibyte.repeat(3)); } catch (error) { got.push(error.name); }
+                localStorage.setItem("big", mebibyte.repeat(4));
+                localStorage.setItem("small", mebibyte.slice(0, 1000));
+                got.push(localStorage.length, sessionStorage.length);
+                sessionStorage.setItem("own", mebibyte.repeat(4));
+                got.push(sessionStorage.length);
+                document.getElementById("out").textContent = got.join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("3|QuotaExceededError|2|0|1")
         );
     }
 
