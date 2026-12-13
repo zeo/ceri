@@ -15011,6 +15011,7 @@ rustup</i></span></p>
             <script>
               const seen = ["script " + document.readyState];
               document.addEventListener("readystatechange", () => seen.push("change " + document.readyState));
+              document.onreadystatechange = () => seen.push("handler " + document.readyState);
               document.addEventListener("DOMContentLoaded", (event) => seen.push("content " + event.bubbles));
               addEventListener("DOMContentLoaded", () => seen.push("content at window"));
               document.addEventListener("load", () => seen.push("load at document"));
@@ -15037,9 +15038,9 @@ rustup</i></span></p>
         assert_eq!(
             document.element_text_content(result).as_deref(),
             Some(
-                "script loading, last script loading, change interactive, content true, \
-                 content at window, image, timer, change complete, body onload true, \
-                 load complete"
+                "script loading, last script loading, change interactive, handler interactive, \
+                 content true, content at window, image, timer, change complete, \
+                 handler complete, body onload true, load complete"
             )
         );
     }

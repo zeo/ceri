@@ -482,6 +482,8 @@ static INTERFACES: &[Interface] = &[
             ("activeElement", ReadOnly),
             ("defaultView", ReadOnly),
             ("readyState", ReadOnly),
+            ("onreadystatechange", Handler),
+            ("onvisibilitychange", Handler),
             ("domain", ReadWrite),
             ("visibilityState", ReadOnly),
             ("hidden", ReadOnly),
