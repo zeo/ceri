@@ -119,13 +119,10 @@ impl AppUrl {
             return Err(NavigationError::InvalidUrl(input.to_string()));
         }
         let origin = parsed.origin();
-        let raw_path = parsed.pathname();
-        let decoded =
-            String::from_utf8_lossy(&crate::weburl::percent_decode(&raw_path)).into_owned();
-        let path = if decoded.is_empty() {
-            "/".to_string()
-        } else {
-            decoded
+        // a server tells %2B from +, so a web address keeps its path as it was written
+        let path = match parsed.pathname() {
+            path if path.is_empty() => "/".to_string(),
+            path => path,
         };
         let query = parsed.query().unwrap_or_default().to_string();
         let fragment = parsed
@@ -170,6 +167,11 @@ impl AppUrl {
                 .unwrap_or_default()
                 .to_string(),
         })
+    }
+
+    // an http or https address, whose path is held still escaped
+    fn is_web(&self) -> bool {
+        self.custom_origin.is_some() && !self.is_local()
     }
 
     pub fn is_local(&self) -> bool {
@@ -341,12 +343,11 @@ fn has_http_scheme_prefix(input: &str) -> bool {
 
 impl fmt::Display for AppUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}{}",
-            self.origin(),
-            encode_path(&self.path, self.files)
-        )?;
+        let path = match self.is_web() {
+            true => self.path.as_str().into(),
+            false => encode_path(&self.path, self.files),
+        };
+        write!(formatter, "{}{path}", self.origin())?;
         if !self.query.is_empty() {
             write!(formatter, "?{}", self.query)?;
         }
@@ -15975,12 +15976,19 @@ rustup</i></span></p>
         assert_eq!(url.scheme(), "https");
         assert_eq!(url.origin(), "https://example.com");
         assert_eq!(url.host(), "example.com");
-        assert_eq!(url.path(), "/docs/hello world");
+        assert_eq!(url.path(), "/docs/hello%20world");
         assert_eq!(url.query(), "q=rust");
         assert_eq!(url.fragment(), "top");
         assert_eq!(
             url.to_string(),
-            "https://example.com/docs/hello world?q=rust#top"
+            "https://example.com/docs/hello%20world?q=rust#top"
+        );
+        let escaped = url.resolve("/a%2Bb%3D/x.js").expect("escaped path");
+        assert_eq!(escaped.path(), "/a%2Bb%3D/x.js");
+        assert_eq!(escaped.to_string(), "https://example.com/a%2Bb%3D/x.js");
+        assert_eq!(
+            escaped.resolve("y z.js").expect("sibling").to_string(),
+            "https://example.com/a%2Bb%3D/y%20z.js"
         );
 
         let local = AppUrl::parse_web("http://LOCALHOST:8080/api").expect("http port url");
@@ -16017,7 +16025,7 @@ rustup</i></span></p>
         assert_eq!(rel.fragment(), "");
 
         let frag = url.resolve("#bottom").expect("fragment");
-        assert_eq!(frag.path(), "/docs/hello world");
+        assert_eq!(frag.path(), "/docs/hello%20world");
         assert_eq!(frag.query(), "q=rust");
         assert_eq!(frag.fragment(), "bottom");
     }

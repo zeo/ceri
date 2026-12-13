@@ -39,7 +39,11 @@ impl NativeHttpProvider {
     }
 
     fn target_url(&self, url: &AppUrl) -> String {
-        let path = encode_path(url.path());
+        // a web address holds its path escaped already
+        let path = match url.is_custom_origin() {
+            true => url.path().to_string(),
+            false => encode_path(url.path()),
+        };
         let mut target = format!("{}{}", self.base_url, path);
         if !url.query().is_empty() {
             target.push('?');
