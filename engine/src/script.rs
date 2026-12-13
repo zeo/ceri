@@ -12572,7 +12572,20 @@ impl ScriptRuntime {
                 let element = self.node_argument(&arguments, 0, "add")?;
                 let before = match arguments.get(1).map(Value::resolve) {
                     None | Some(Value::Null | Value::Undefined) => None,
-                    Some(Value::Element(before)) => Some(before.id),
+                    Some(Value::Element(before)) => {
+                        let inside = self
+                            .document
+                            .borrow()
+                            .ancestors(before.id)
+                            .any(|above| above == select.id);
+                        if !inside {
+                            return Err(self.throw_value(dom_exception(
+                                "NotFoundError",
+                                "The element to insert before is not inside the select.",
+                            )));
+                        }
+                        Some(before.id)
+                    }
                     Some(index) => {
                         let index = operations::to_uint32_number(index.number()?) as usize;
                         self.options_of(select.id).get(index).copied()
@@ -23165,6 +23178,7 @@ mod tests {
                 group.append(option("y"));
                 select.add(option("x"), group.firstChild);
                 got.push(texts(select), group.children.length);
+                try { select.add(option("z"), document.getElementById("out")); } catch (error) { got.push(error.name); }
                 document.getElementById("out").after(select);
                 select.remove();
                 got.push(select.isConnected, typeof HTMLSelectElement.prototype.add);
@@ -23174,7 +23188,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("abcde|5|b||bdef|4|bdefxy|2|false|function")
+            Some("abcde|5|b||bdef|4|bdefxy|2|NotFoundError|false|function")
         );
     }
 
