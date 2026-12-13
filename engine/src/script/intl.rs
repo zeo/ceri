@@ -169,6 +169,25 @@ pub(super) fn canonical_zone(zone: &str) -> Option<String> {
     })
 }
 
+impl ScriptRuntime {
+    // the embedder's zone as an identifier a page can hand back as a timeZone option: its
+    // name where that is a zone's, and its offset from UTC now where it is a display name
+    fn host_zone_identifier(&self) -> String {
+        let now = self.now_milliseconds();
+        let named = self.time_zone.name(now);
+        let named = named.and_then(|name| canonical_zone(&name));
+        named.unwrap_or_else(|| match self.time_zone.offset_minutes(now) {
+            0 => "UTC".to_string(),
+            minutes => format!(
+                "{}{:02}:{:02}",
+                if minutes < 0 { '-' } else { '+' },
+                minutes.abs() / 60,
+                minutes.abs() % 60
+            ),
+        })
+    }
+}
+
 // a canonical zone's offset from UTC, in seconds, at a time value
 pub(super) fn zone_offset(zone: &str, time: f64) -> i32 {
     if let Some(sign) = zone.strip_prefix(['+', '-']).map(|_| zone.starts_with('-')) {
@@ -1157,11 +1176,7 @@ impl ScriptRuntime {
                         "timeZone".to_string(),
                         Value::String(match &options.zone {
                             Some(zone) => zone.as_str().into(),
-                            None => self
-                                .time_zone
-                                .name(0.0)
-                                .unwrap_or_else(|| "UTC".to_string())
-                                .into(),
+                            None => self.host_zone_identifier().into(),
                         }),
                     ),
                 ];

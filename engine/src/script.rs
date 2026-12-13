@@ -23327,6 +23327,44 @@ mod tests {
     }
 
     #[test]
+    fn the_default_time_zone_is_one_a_page_can_hand_back() {
+        struct Zone(i32, &'static str);
+        impl dates::TimeZone for Zone {
+            fn offset_minutes(&self, _utc_milliseconds: f64) -> i32 {
+                self.0
+            }
+            fn name(&self, _utc_milliseconds: f64) -> Option<String> {
+                Some(self.1.to_string())
+            }
+        }
+        let mut seen = Vec::new();
+        for zone in [
+            None,
+            Some(Zone(120, "FLE Standard Time")),
+            Some(Zone(-210, "Newfoundland Standard Time")),
+            Some(Zone(60, "Europe/Paris")),
+        ] {
+            let document = document(r#"<p id="out"></p>"#);
+            let out = document.borrow().find_element_by_id("out").unwrap();
+            let mut runtime = ScriptRuntime::new(document.clone());
+            if let Some(zone) = zone {
+                runtime.set_time_zone(Rc::new(zone));
+            }
+            runtime
+                .execute(
+                    r#"
+                    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                    const again = new Intl.DateTimeFormat("en", { timeZone: zone }).resolvedOptions().timeZone;
+                    document.getElementById("out").textContent = zone + (again === zone ? "" : "!" + again);
+                    "#,
+                )
+                .unwrap();
+            seen.push(document.borrow().element_text_content(out).unwrap());
+        }
+        assert_eq!(seen, ["UTC", "+02:00", "-03:30", "Europe/Paris"]);
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
