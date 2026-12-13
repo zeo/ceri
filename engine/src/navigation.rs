@@ -5438,8 +5438,8 @@ fn is_html(resource: &Resource) -> bool {
 }
 
 pub(crate) type LoadResource<'a> = &'a dyn Fn(&AppUrl) -> Result<Resource, NavigationError>;
-// the last is whether the sheet is a shadow tree's own, which styles that tree and its host
-// and is left out of the page's sheet; it stays listed so that a change to it is still seen
+// the last is whether the sheet is a shadow tree's own, whose style rules reach that tree and
+// its host and nothing in the page
 pub(crate) type SheetSource = (Option<String>, StylesheetSource, Option<String>, bool);
 
 // the stylesheet elements a document has, with their nonces and media, in tree order
@@ -5588,11 +5588,17 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
 fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
     sheets
         .iter()
-        .filter(|((_, _, _, scoped), text)| !scoped && !text.is_empty())
-        .filter_map(|((_, _, media, _), text)| {
+        .filter(|(_, text)| !text.is_empty())
+        .filter_map(|((_, _, media, scoped), text)| {
+            // a shadow tree's sheet still names keyframes and fonts for the page and tells
+            // it what moves, while its style rules are held to a scope nothing is in
+            let text: std::borrow::Cow<'_, str> = match scoped {
+                true => format!("@scope (:not(*)) {{\n{text}\n}}").into(),
+                false => text.as_str().into(),
+            };
             Some(match media.as_deref().map(str::trim) {
-                None | Some("") => std::borrow::Cow::Borrowed(text.as_str()),
-                Some(media) if media.eq_ignore_ascii_case("all") => text.as_str().into(),
+                None | Some("") => text,
+                Some(media) if media.eq_ignore_ascii_case("all") => text,
                 // a query that could close the block around the sheet is not a query
                 Some(media) if media.contains(['{', '}', ';']) => return None,
                 Some(media) => format!("@media {media} {{\n{text}\n}}").into(),
@@ -15047,6 +15053,34 @@ rustup</i></span></p>
             document.element_text_content(out).as_deref(),
             Some("block inline-flex block inline-flex block")
         );
+    }
+
+    #[test]
+    fn keyframes_in_a_shadow_tree_animate_its_elements() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><body><div id="host"></div>
+            <script>
+              const root = document.getElementById("host").attachShadow({ mode: "open" });
+              root.innerHTML = "<style>@keyframes grow { from { width: 10px } to { width: 110px } }"
+                + " u { display: block; height: 4px; width: 10px; animation: grow 1s linear forwards }</style><u></u>";
+              globalThis.inner = root.querySelector("u");
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .layout(Size {
+                width: 800.0,
+                height: 600.0,
+            })
+            .unwrap();
+        browser.advance_time(3000).unwrap();
+        browser
+            .layout(Size {
+                width: 800.0,
+                height: 600.0,
+            })
+            .unwrap();
+        assert_eq!(browser.evaluate_script("inner.offsetWidth").unwrap(), "110");
     }
 
     #[test]
