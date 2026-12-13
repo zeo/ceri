@@ -5607,10 +5607,10 @@ fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<
     stylesheet.set_tree_links(
         sheets
             .iter()
-            .filter_map(|((_, source, _, root), text)| {
-                matches!(source, StylesheetSource::External(_))
-                    .then(|| Some(((*root)?, text.clone())))
-                    .flatten()
+            .filter_map(|((_, source, media, root), text)| {
+                let linked = matches!(source, StylesheetSource::External(_)) && !text.is_empty();
+                let text = under_media(media.as_deref(), text.as_str().into())?;
+                linked.then_some(((*root)?, text.into_owned()))
             })
             .collect(),
     );
@@ -5628,16 +5628,24 @@ fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
                 Some(_) => format!("@scope (:not(*)) {{\n{text}\n}}").into(),
                 None => text.as_str().into(),
             };
-            Some(match media.as_deref().map(str::trim) {
-                None | Some("") => text,
-                Some(media) if media.eq_ignore_ascii_case("all") => text,
-                // a query that could close the block around the sheet is not a query
-                Some(media) if media.contains(['{', '}', ';']) => return None,
-                Some(media) => format!("@media {media} {{\n{text}\n}}").into(),
-            })
+            under_media(media.as_deref(), text)
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// a sheet's text held to its element's media attribute, or nothing where that is no query
+fn under_media<'a>(
+    media: Option<&str>,
+    text: std::borrow::Cow<'a, str>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    Some(match media.map(str::trim) {
+        None | Some("") => text,
+        Some(media) if media.eq_ignore_ascii_case("all") => text,
+        // a query that could close the block around the sheet is not a query
+        Some(media) if media.contains(['{', '}', ';']) => return None,
+        Some(media) => format!("@media {media} {{\n{text}\n}}").into(),
+    })
 }
 
 fn join_with_user_css(base: &str, user_css: Option<&str>) -> String {
@@ -15118,11 +15126,15 @@ rustup</i></span></p>
     #[test]
     fn a_link_inside_a_shadow_tree_styles_that_tree_and_not_the_page() {
         let mut resources = bundle(
-            r#"<!doctype html><body><div id="host"></div><u id="outer"></u>
+            r#"<!doctype html><body><div id="host"></div><div id="bare"></div><u id="outer"></u>
             <script>
               const root = document.getElementById("host").attachShadow({ mode: "open" });
               root.innerHTML = '<link rel="stylesheet" href="/s.css"><style>u { height: 4px }</style><u></u>';
               globalThis.inner = root.querySelector("u");
+              const bare = document.getElementById("bare").attachShadow({ mode: "open" });
+              bare.innerHTML = '<link rel="stylesheet" href="/s.css">' +
+                '<link rel="stylesheet" media="print" href="/print.css"><u></u>';
+              globalThis.alone = bare.querySelector("u");
             </script>"#,
         );
         resources
@@ -15133,6 +15145,9 @@ rustup</i></span></p>
                     .to_vec(),
             )
             .unwrap();
+        resources
+            .insert("/print.css", "text/css", b"u { width: 20px }".to_vec())
+            .unwrap();
         let mut browser = Browser::new(resources);
         browser.navigate("https://app.ceri.invalid/").unwrap();
         browser.advance_time(100).unwrap();
@@ -15140,9 +15155,9 @@ rustup</i></span></p>
         assert_eq!(
             seen(
                 "[inner.offsetWidth, inner.offsetHeight, document.getElementById('host').offsetWidth, \
-                 document.getElementById('outer').offsetWidth].join()"
+                 document.getElementById('outer').offsetWidth, alone.offsetWidth, alone.offsetHeight].join()"
             ),
-            "50,4,70,0"
+            "50,4,70,0,50,9"
         );
         assert_eq!(
             seen("root.querySelector('link').remove(); inner.offsetWidth"),
