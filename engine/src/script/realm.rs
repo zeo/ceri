@@ -423,6 +423,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
     ("File", &["name", "lastModified"]),
     ("AbortController", &["signal"]),
     ("Storage", &["length"]),
+    ("Crypto", &["subtle"]),
 ];
 
 // interfaces whose objects answer their methods themselves, each with the interface it
@@ -437,6 +438,22 @@ const HOST_CLASSES: &[(&str, Option<&str>)] = &[
 
 // the methods a prototype hands out for calls through it, which go to the object itself
 const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
+    ("Crypto", &[("getRandomValues", 1), ("randomUUID", 0)]),
+    (
+        "SubtleCrypto",
+        &[
+            ("digest", 2),
+            ("importKey", 5),
+            ("exportKey", 2),
+            ("generateKey", 3),
+            ("sign", 3),
+            ("verify", 4),
+            ("encrypt", 3),
+            ("decrypt", 3),
+            ("deriveBits", 3),
+            ("deriveKey", 5),
+        ],
+    ),
     (
         "FormData",
         &[
@@ -553,6 +570,8 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
 // as in browsers
 const HOST_INTERFACES: &[&str] = &[
+    "Crypto",
+    "SubtleCrypto",
     "ValidityState",
     "Attr",
     "History",

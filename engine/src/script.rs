@@ -7530,24 +7530,33 @@ impl ScriptRuntime {
             .base_url
             .clone()
             .unwrap_or_else(|| self.location.borrow().clone());
-        let url = base_url
-            .resolve(&reference)
-            .map_err(|error| runtime_error(error.to_string()))?;
+        // a blob the page made holds the script itself, and the worker's address is the page's
+        let blob = reference
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("blob:"));
+        let url = match blob {
+            true => base_url,
+            false => base_url
+                .resolve(&reference)
+                .map_err(|error| runtime_error(error.to_string()))?,
+        };
+        let address = match blob {
+            true => reference.clone(),
+            false => url.to_string(),
+        };
         // a worker runs with the page's own powers, so only the app's scripts may start one
         if url.is_files() {
             return Err(runtime_error(format!(
                 "SecurityError: a worker script must come from the app origin, not {url}"
             )));
         }
-        let check = self.content_security_policy().url(
-            Directive::Worker,
-            &url.to_string(),
-            Initiator::default(),
-        );
+        let check =
+            self.content_security_policy()
+                .url(Directive::Worker, &address, Initiator::default());
         if !self.permits(check) {
             return Err(runtime_error(format!(
-                "SecurityError: Failed to construct 'Worker': Access to the script at '{url}' is \
-                 denied by the document's Content Security Policy."
+                "SecurityError: Failed to construct 'Worker': Access to the script at '{address}' \
+                 is denied by the document's Content Security Policy."
             )));
         }
         let mut name = String::new();
@@ -7583,21 +7592,30 @@ impl ScriptRuntime {
             }
         }
         let resources = self.resources.clone().unwrap_or_default();
-        let provider = self.resource_provider.clone();
-        let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?
-            .ok_or_else(|| runtime_error(format!("worker script {} was not found", url.path())))?;
-        if !is_javascript(&resource) {
-            return Err(runtime_error(format!(
-                "worker script {} has unsupported MIME type {}",
-                url.path(),
-                resource.mime_type()
-            )));
-        }
-        if resource.body().len() > MAX_WORKER_SOURCE_BYTES {
+        let body = if blob {
+            self.object_url(&reference)
+                .ok_or_else(|| runtime_error(format!("worker script {reference} was not found")))?
+                .1
+        } else {
+            let provider = self.resource_provider.clone();
+            let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?
+                .ok_or_else(|| {
+                    runtime_error(format!("worker script {} was not found", url.path()))
+                })?;
+            if !is_javascript(&resource) {
+                return Err(runtime_error(format!(
+                    "worker script {} has unsupported MIME type {}",
+                    url.path(),
+                    resource.mime_type()
+                )));
+            }
+            resource.body().to_vec()
+        };
+        if body.len() > MAX_WORKER_SOURCE_BYTES {
             return Err(runtime_error("worker script exceeds the 1 MiB limit"));
         }
-        let source = String::from_utf8(resource.body().to_vec())
-            .map_err(|_| runtime_error(format!("worker script {} is not UTF-8", url.path())))?;
+        let source = String::from_utf8(body)
+            .map_err(|_| runtime_error(format!("worker script {address} is not UTF-8")))?;
         let (command_sender, command_receiver) = mpsc::sync_channel(MAX_WORKER_MESSAGES);
         let (event_sender, event_receiver) = mpsc::sync_channel(MAX_WORKER_MESSAGES);
         let termination_flag = Arc::new(AtomicBool::new(false));
@@ -23145,6 +23163,44 @@ mod tests {
     }
 
     #[test]
+    fn crypto_and_request_objects_answer_to_their_interfaces() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const request = new XMLHttpRequest();
+                let illegal = "";
+                try { Crypto.prototype.getRandomValues.call({}, new Uint8Array(1)); } catch (error) { illegal = error.name; }
+                document.getElementById("out").textContent = [
+                    typeof XMLHttpRequestEventTarget,
+                    request instanceof XMLHttpRequestEventTarget,
+                    request.upload instanceof XMLHttpRequestEventTarget,
+                    request instanceof EventTarget,
+                    Object.getPrototypeOf(XMLHttpRequest.prototype) === XMLHttpRequestEventTarget.prototype,
+                    crypto instanceof Crypto,
+                    crypto.subtle instanceof SubtleCrypto,
+                    String(crypto),
+                    Crypto.prototype.getRandomValues.call(crypto, new Uint8Array(4)).length,
+                    crypto.getRandomValues(new Uint8Array(3)).length,
+                    crypto.randomUUID().length,
+                    typeof SubtleCrypto.prototype.digest,
+                    Object.getOwnPropertyDescriptor(Crypto.prototype, "subtle").get.call(crypto) === crypto.subtle,
+                    illegal,
+                ].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "function|true|true|true|true|true|true|[object Crypto]|4|3|36|function|true|TypeError"
+            )
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
@@ -30443,6 +30499,43 @@ mod tests {
             Some("remote!")
         );
         assert_eq!(requests.borrow().as_slice(), ["/worker.js"]);
+    }
+
+    #[test]
+    fn a_worker_starts_from_a_blob_the_page_made() {
+        let document = document("<p id='status'>idle</p><p id='gone'></p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const status = document.getElementById("status");
+                const source = 'postMessage(typeof crypto.getRandomValues + " " + typeof importScripts)';
+                const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+                const worker = new Worker(url);
+                URL.revokeObjectURL(url);
+                worker.onmessage = (event) => { status.textContent = event.data; };
+                let gone = "";
+                try { new Worker(url); } catch (error) { gone = String(error.message).includes("was not found"); }
+                document.getElementById("gone").textContent = gone;
+                "#,
+            )
+            .expect("a worker from a blob should start");
+        for _ in 0..5000 {
+            if runtime.pump().expect("worker pump should execute") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("function function")
+        );
+        let gone = document.borrow().find_element_by_id("gone").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(gone).as_deref(),
+            Some("true")
+        );
     }
 
     #[test]

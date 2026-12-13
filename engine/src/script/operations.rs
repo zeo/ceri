@@ -1220,6 +1220,8 @@ impl ScriptRuntime {
                 None => self.default_buffer_prototype(bytes),
             },
             Value::Navigator => intrinsics.hosts["Navigator"].clone(),
+            Value::Crypto => intrinsics.hosts["Crypto"].clone(),
+            Value::SubtleCrypto => intrinsics.hosts["SubtleCrypto"].clone(),
             Value::Validity(_) => intrinsics.hosts["ValidityState"].clone(),
             Value::History(_) => intrinsics.hosts["History"].clone(),
             Value::Storage(_) => intrinsics.hosts["Storage"].clone(),

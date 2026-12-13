@@ -79,8 +79,26 @@ pub(super) fn create(
     event_target: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> XhrInterfaces {
-    let request = new_object(JsObject::with_prototype(
+    // the interface a request and its upload share, which pages test them against
+    let shared = new_object(JsObject::with_prototype(
         Some(event_target.clone()),
+        ObjectClass::Ordinary,
+    ));
+    shared.borrow_mut().define(
+        "@@toStringTag".to_string(),
+        Property::hidden(Value::String("XMLHttpRequestEventTarget".into())),
+    );
+    globals.push((
+        "XMLHttpRequestEventTarget",
+        Value::Object(build.constructor(
+            Native::IllegalConstructor,
+            "XMLHttpRequestEventTarget",
+            0,
+            &shared,
+        )),
+    ));
+    let request = new_object(JsObject::with_prototype(
+        Some(shared.clone()),
         ObjectClass::Ordinary,
     ));
     for &(name, member, length) in METHODS {
@@ -128,7 +146,7 @@ pub(super) fn create(
     }
     globals.push(("XMLHttpRequest", Value::Object(constructor)));
     let upload = new_object(JsObject::with_prototype(
-        Some(event_target.clone()),
+        Some(shared),
         ObjectClass::Ordinary,
     ));
     upload.borrow_mut().define(
