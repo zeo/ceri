@@ -5,7 +5,8 @@
 #
 # each row is a locale, short or long, the power of ten it starts at, the plural count (or 1
 # for exactly one) and the pattern with its quoting taken out; a pattern of 0 alone means the
-# number is not shortened at that size
+# number is not shortened at that size; regional locales that take their rows from a parent
+# are listed with it, with Chinese of Taiwan, Hong Kong and Macao placed by likely subtags
 
 import json
 import re
@@ -13,10 +14,13 @@ import sys
 import urllib.request
 
 CLDR = "49.0.0"
-URL = (
-    "https://raw.githubusercontent.com/unicode-org/cldr-json/{}/cldr-json/cldr-numbers-full/main/{}/numbers.json"
-)
-LOCALES = ["en", "en-GB", "en-IN", "de", "fr", "es", "it", "pt", "nl", "ru", "uk", "pl", "ja", "zh"]
+ROOT = "https://raw.githubusercontent.com/unicode-org/cldr-json/{}/cldr-json/".format(CLDR)
+URL = ROOT + "cldr-numbers-full/main/{}/numbers.json"
+LOCALES = [
+    "en", "en-GB", "en-IN", "de", "fr", "fr-CA", "es", "es-419", "es-MX", "it", "pt", "pt-PT", "nl",
+    "ru", "uk", "pl", "ja", "zh", "zh-Hant", "zh-Hant-HK",
+]
+CHINESE = [("zh-HK", "zh-Hant-HK"), ("zh-MO", "zh-Hant-HK"), ("zh-Hant-MO", "zh-Hant-HK"), ("zh-TW", "zh-Hant")]
 
 
 def unquote(pattern):
@@ -24,7 +28,7 @@ def unquote(pattern):
 
 
 def rows(locale):
-    with urllib.request.urlopen(URL.format(CLDR, locale)) as response:
+    with urllib.request.urlopen(URL.format(locale)) as response:
         numbers = json.load(response)["main"][locale]["numbers"]
     formats = numbers["decimalFormats-numberSystem-latn"]
     for display in ("short", "long"):
@@ -32,6 +36,13 @@ def rows(locale):
             match = re.fullmatch(r"1(0*)-count-(\w+)", key)
             if match:
                 yield locale, display, len(match.group(1)), match.group(2), unquote(pattern)
+
+
+def parents():
+    with urllib.request.urlopen(ROOT + "cldr-core/supplemental/parentLocales.json") as response:
+        listed = json.load(response)["supplemental"]["parentLocales"]["parentLocale"]
+    found = [(child, parent) for child, parent in listed.items() if parent in LOCALES and "-" in parent]
+    return sorted(found + CHINESE)
 
 
 def main(output):
@@ -45,6 +56,10 @@ def main(output):
             text = json.dumps(pattern, ensure_ascii=False)
             values.append(re.sub("[\u00a0\u200e\u200f\u202f]", lambda c: "\\u{%x}" % ord(c[0]), text))
             file.write("    (" + ", ".join(values) + "),\n")
+        file.write("];\n\n")
+        file.write("pub(super) static COMPACT_PARENTS: &[(&str, &str)] = &[\n")
+        for child, parent in parents():
+            file.write("    (" + json.dumps(child) + ", " + json.dumps(parent) + "),\n")
         file.write("];\n")
 
 

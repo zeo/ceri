@@ -438,20 +438,31 @@ fn rounded(options: &NumberOptions, digits: &[u8], exponent: i32) -> (String, St
 }
 
 // the CLDR compact pattern for a number of 10^power and the first plural count it has, by the
-// locale's own rows, its language's or English's
+// locale's own rows, its CLDR parent's, its language's or English's
 fn compact_pattern(locale: &str, long: bool, power: i32, counts: &[&str]) -> Option<&'static str> {
-    use compact_patterns_data::COMPACT_PATTERNS;
-    let mut subtags = locale.split(['-', '_']);
-    let language = subtags.next().unwrap_or("en").to_ascii_lowercase();
-    let regional = subtags.next().map(|region| format!("{language}-{region}"));
+    use compact_patterns_data::{COMPACT_PARENTS, COMPACT_PATTERNS};
+    let subtags: Vec<&str> = locale.split(['-', '_']).take(3).collect();
+    let tags = (1..=subtags.len())
+        .rev()
+        .map(|count| subtags[..count].join("-"));
     let known = |tag: &str| {
         COMPACT_PATTERNS
             .iter()
             .any(|row| row.0.eq_ignore_ascii_case(tag))
     };
-    let table = regional
-        .filter(|tag| known(tag))
-        .or_else(|| known(&language).then_some(language))
+    let parent = |tag: &str| {
+        COMPACT_PARENTS
+            .iter()
+            .find(|(child, _)| child.eq_ignore_ascii_case(tag))
+            .map(|(_, parent)| parent.to_string())
+    };
+    let table = tags
+        .flat_map(|tag| {
+            let parent = parent(&tag);
+            [Some(tag), parent]
+        })
+        .flatten()
+        .find(|tag| known(tag))
         .unwrap_or_else(|| "en".to_string());
     let power = u8::try_from(power.min(14)).ok()?;
     let rows: Vec<_> = COMPACT_PATTERNS
@@ -469,19 +480,18 @@ fn compact_pattern(locale: &str, long: bool, power: i32, counts: &[&str]) -> Opt
         .map(|row| row.4)
 }
 
-// pieces of a compact pattern's text: its spaces as literals and the rest as the compact name
+// a compact pattern's text beside the number: the spaces at its ends as literals and the name
+// between them, spaces and all, as the compact part
 fn push_compact_affix(affix: &str, parts: &mut Vec<(&'static str, String)>) {
-    let mut rest = affix;
-    while let Some(first) = rest.chars().next() {
-        let spaced = first.is_whitespace();
-        let end = rest
-            .find(|found: char| found.is_whitespace() != spaced)
-            .unwrap_or(rest.len());
-        parts.push((
-            if spaced { "literal" } else { "compact" },
-            rest[..end].to_string(),
-        ));
-        rest = &rest[end..];
+    let name = affix.trim();
+    let start = affix.find(name).unwrap_or(0);
+    let pieces = [
+        ("literal", &affix[..start]),
+        ("compact", name),
+        ("literal", &affix[start + name.len()..]),
+    ];
+    for (kind, text) in pieces.into_iter().filter(|(_, text)| !text.is_empty()) {
+        parts.push((kind, text.to_string()));
     }
 }
 

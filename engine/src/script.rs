@@ -23483,6 +23483,8 @@ mod tests {
                   f('de', C, 1234), f('de', C, 2500000), f('de', { notation: 'compact', compactDisplay: 'long' }, 1000000), f('fr', { notation: 'compact', compactDisplay: 'long' }, 1000),
                   f('ru', { notation: 'compact', compactDisplay: 'long' }, 25000000), f('ja', C, 123456789), f('en', C, 1.5e15),
                   f('en', { maximumSignificantDigits: 2 }, 98765), f('en', { maximumFractionDigits: 2 }, 1.005), f('pt', { notation: 'compact', compactDisplay: 'long' }, 1200000),
+                  f('zh-TW', C, 12345), f('zh-HK', C, 12345), f('es-MX', C, 12345), f('pt-AO', { notation: 'compact', compactDisplay: 'long' }, 1.2e9),
+                  new Intl.NumberFormat('es', { notation: 'compact', compactDisplay: 'long' }).formatToParts(2e9).map((p) => p.type + ':' + p.value).join(','),
                   new Intl.NumberFormat('en', C).formatToParts(-1234.5).map((p) => p.type + ':' + p.value).join(','),
                   JSON.stringify(new Intl.NumberFormat('en', C).resolvedOptions(), ['notation', 'compactDisplay', 'useGrouping', 'maximumSignificantDigits', 'roundingPriority']),
                 ].join('|');
@@ -23493,7 +23495,9 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some(concat!(
                 "1.2K|1M|123K|200m|1234|2,5\u{a0}Mio.|1 Million|mille|25 миллионов|1.2億|1500T|",
-                "99,000|1.01|1,2 milhão|minusSign:-,integer:1,decimal:.,fraction:2,compact:K|",
+                "99,000|1.01|1,2 milhão|1.2萬|12K|12\u{a0}k|1,2 mil milhões|",
+                "integer:2,literal: ,compact:mil millones|",
+                "minusSign:-,integer:1,decimal:.,fraction:2,compact:K|",
                 r#"{"notation":"compact","compactDisplay":"short","useGrouping":"min2","#,
                 r#""maximumSignificantDigits":2,"roundingPriority":"morePrecision"}"#
             ))
