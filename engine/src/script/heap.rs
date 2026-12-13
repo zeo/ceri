@@ -1810,11 +1810,13 @@ impl Tracer {
             }
             Value::Event(event) => self.trace_event(event),
             Value::Response(response) => {
+                self.trace_value(&Value::Headers(response.headers.clone()));
                 if let Some(object) = &response.stream.borrow().object {
                     self.mark_object(object.clone());
                 }
             }
             Value::Request(request) => {
+                self.trace_value(&Value::Headers(request.headers.clone()));
                 if let Some(signal) = &request.signal {
                     self.trace_abort_signal(signal);
                 }

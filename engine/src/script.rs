@@ -23233,16 +23233,20 @@ mod tests {
                 headers.set("b", "2");
                 Headers.prototype.set.call(headers, "c", "3");
                 const other = new Headers();
+                const request = new Response("r");
+                request.headers.get = () => "kept";
+                for (let round = 0; round < 20000; round++) ({ round, pad: [round, round] });
                 document.getElementById("out").textContent = [
                     calls.join(","), headers.get("b"), headers.get("c"), headers.mine,
                     other.set === Headers.prototype.set, other.mine, [...headers.keys()].join(""),
+                    request.headers.get("x"),
                 ].join("|");
                 "#,
             )
             .unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("b|2!|3|5|true||abc")
+            Some("b|2!|3|5|true||abc|kept")
         );
     }
 
