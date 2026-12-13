@@ -5438,7 +5438,9 @@ fn is_html(resource: &Resource) -> bool {
 }
 
 pub(crate) type LoadResource<'a> = &'a dyn Fn(&AppUrl) -> Result<Resource, NavigationError>;
-pub(crate) type SheetSource = (Option<String>, StylesheetSource, Option<String>);
+// the last is whether the sheet is a shadow tree's own, which styles that tree and its host
+// and is left out of the page's sheet; it stays listed so that a change to it is still seen
+pub(crate) type SheetSource = (Option<String>, StylesheetSource, Option<String>, bool);
 
 // the stylesheet elements a document has, with their nonces and media, in tree order
 pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
@@ -5453,10 +5455,13 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
                 }
                 _ => source,
             };
+            let scoped = !matches!(source, StylesheetSource::External(_))
+                && document.shadow_host(document.tree_root(node)).is_some();
             (
                 document.attribute(node, "nonce").map(str::to_string),
                 source,
                 document.attribute(node, "media").map(str::to_string),
+                scoped,
             )
         })
         .collect()
@@ -5528,7 +5533,7 @@ fn sealed_sheet(mut text: String) -> String {
 fn load_sheet(
     load: LoadResource,
     base: &AppUrl,
-    (nonce, source, _): &SheetSource,
+    (nonce, source, _, _): &SheetSource,
     policies: &Policies,
 ) -> Result<Option<String>, NavigationError> {
     let element = Initiator {
@@ -5583,8 +5588,8 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
 fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
     sheets
         .iter()
-        .filter(|(_, text)| !text.is_empty())
-        .filter_map(|((_, _, media), text)| {
+        .filter(|((_, _, _, scoped), text)| !scoped && !text.is_empty())
+        .filter_map(|((_, _, media, _), text)| {
             Some(match media.as_deref().map(str::trim) {
                 None | Some("") => std::borrow::Cow::Borrowed(text.as_str()),
                 Some(media) if media.eq_ignore_ascii_case("all") => text.as_str().into(),
@@ -15003,6 +15008,45 @@ rustup</i></span></p>
         let seen = document.element_text_content(result).unwrap_or_default();
         assert!(seen.ends_with(", load"), "load came early: {seen}");
         assert_eq!(seen.matches(", ").count(), 6, "{seen}");
+    }
+
+    #[test]
+    fn a_host_rule_styles_only_the_host_of_its_own_shadow_tree() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><body>
+            <div id="adopted-block"></div><div id="adopted-inline"></div>
+            <div id="style-block"></div><div id="style-inline"></div>
+            <p id="out"></p>
+            <script>
+              const attach = (id, display, adopted) => {
+                const root = document.getElementById(id).attachShadow({ mode: "open" });
+                const css = ":host { display: " + display + "; }";
+                if (adopted) {
+                  const sheet = new CSSStyleSheet();
+                  sheet.replaceSync(css);
+                  root.adoptedStyleSheets = [sheet];
+                  root.innerHTML = "<span>" + id + "</span>";
+                } else {
+                  root.innerHTML = "<style>" + css + " p { display: flex }</style><span>" + id + "</span>";
+                }
+              };
+              attach("adopted-block", "block", true);
+              attach("adopted-inline", "inline-flex", true);
+              attach("style-block", "block", false);
+              attach("style-inline", "inline-flex", false);
+              document.getElementById("out").textContent =
+                ["adopted-block", "adopted-inline", "style-block", "style-inline", "out"]
+                  .map((id) => getComputedStyle(document.getElementById(id)).display)
+                  .join(" ");
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let document = browser.page.as_ref().unwrap().document.borrow();
+        let out = document.find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.element_text_content(out).as_deref(),
+            Some("block inline-flex block inline-flex block")
+        );
     }
 
     #[test]

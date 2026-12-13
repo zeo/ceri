@@ -464,14 +464,12 @@ impl ScriptRuntime {
                 // a link's rules are the text its stylesheet loaded as
                 self.refresh_stylesheet();
                 let inputs = self.layout_inputs.as_ref().map(|inputs| inputs.borrow());
-                let loaded =
-                    inputs
-                        .iter()
-                        .flat_map(|inputs| &inputs.sheets)
-                        .find(|((_, source, _), _)| {
-                            matches!(source, crate::dom::StylesheetSource::External(reference)
+                let loaded = inputs.iter().flat_map(|inputs| &inputs.sheets).find(
+                    |((_, source, _, _), _)| {
+                        matches!(source, crate::dom::StylesheetSource::External(reference)
                             if Some(reference) == href.as_ref())
-                        });
+                    },
+                );
                 loaded.map_or_else(Vec::new, |(_, text)| split_rules(text))
             }
             None => state.rules.borrow().clone(),
