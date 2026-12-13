@@ -86,12 +86,19 @@ impl ScriptRuntime {
         }
     }
 
+    // the nonce a script last set, while the attribute is still the one it saw, else the
+    // attribute's
+    pub(super) fn element_nonce(&self, node: NodeId) -> Option<String> {
+        let document = self.document.borrow();
+        let attribute = document.attribute(node, "nonce");
+        match self.nonces.get(&node) {
+            Some((nonce, seen)) if seen.as_deref() == attribute => Some(nonce.clone()),
+            _ => attribute.map(str::to_string),
+        }
+    }
+
     fn permits_script(&mut self, node: NodeId, inline: Option<&str>, url: Option<&AppUrl>) -> bool {
-        let nonce = self
-            .document
-            .borrow()
-            .element(node)
-            .and_then(|element| element.attr("nonce").map(str::to_string));
+        let nonce = self.element_nonce(node);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
             parser_inserted: false,
@@ -313,7 +320,7 @@ impl ScriptRuntime {
     }
 
     fn load_stylesheet_link(&mut self, node: NodeId) -> bool {
-        let (href, nonce) = {
+        let href = {
             let document = self.document.borrow();
             if !document.is_connected(node) {
                 return false;
@@ -335,8 +342,9 @@ impl ScriptRuntime {
             if !is_sheet {
                 return false;
             }
-            (href.to_string(), element.attr("nonce").map(str::to_string))
+            href.to_string()
         };
+        let nonce = self.element_nonce(node);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
             parser_inserted: false,

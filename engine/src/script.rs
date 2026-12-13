@@ -1586,6 +1586,9 @@ pub struct ScriptRuntime {
     ready_state: Cell<&'static str>,
     inline_modules: u64,
     option_lists: RefCell<Vec<(std::rc::Weak<Vec<ElementHandle>>, NodeId)>>,
+    // nonces a script set through the property, each with the attribute it then had, since
+    // the property keeps its own value until the attribute changes
+    nonces: HashMap<NodeId, (String, Option<String>)>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -2955,6 +2958,7 @@ impl ScriptRuntime {
             ready_state: Cell::new("complete"),
             inline_modules: 0,
             option_lists: RefCell::default(),
+            nonces: HashMap::default(),
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -8809,7 +8813,7 @@ impl ScriptRuntime {
             .document
             .borrow()
             .element(node)
-            .is_none_or(|element| element.name != "option")
+            .is_none_or(|element| !matches!(element.name.as_str(), "option" | "script"))
         {
             return Ok(false);
         }
@@ -20432,6 +20436,7 @@ impl ScriptRuntime {
             ready_state: _,
             inline_modules: _,
             option_lists: _,
+            nonces: _,
             document_writes: _,
             scroll_offsets: _,
             cookies: _,

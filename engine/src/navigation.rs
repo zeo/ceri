@@ -7619,6 +7619,48 @@ mod tests {
     }
 
     #[test]
+    fn a_nonce_set_through_the_property_lets_a_script_past_the_policy() {
+        let mut browser = Browser::new(bundle(
+            r#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-abc'">
+            <p id="out"></p>
+            <script nonce="abc">
+                const out = document.getElementById("out");
+                const seen = [];
+                for (const nonce of ["abc", "wrong"]) {
+                    const script = document.createElement("script");
+                    script.nonce = nonce;
+                    script.text = `document.getElementById("out").dataset.${nonce} = "ran"`;
+                    seen.push(script.nonce, script.getAttribute("nonce"), script.text.length > 0);
+                    out.after(script);
+                }
+                const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+                svg.setAttribute("nonce", "n");
+                const marked = document.createElement("div");
+                marked.setAttribute("nonce", "first");
+                marked.nonce = "own";
+                const own = marked.nonce;
+                marked.setAttribute("nonce", "second");
+                seen.push(svg.nonce, own, marked.nonce, document.currentScript.nonce);
+                globalThis.noted = seen.join("|");
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.pump().unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "[noted, document.getElementById('out').dataset.abc, document.getElementById('out').dataset.wrong].join('|')"
+                )
+                .unwrap(),
+            "abc||true|wrong||true|n|own|second|abc|ran|"
+        );
+        let refused = browser.console_logs().to_vec();
+        assert_eq!(refused.len(), 1);
+        // the hash of the script that carries the wrong nonce
+        assert!(refused[0].contains("sha256-GhC4lBmw/oMeeTd3oQGsPJ4J+9+4PnBTo9Ju3uyyeuU="));
+    }
+
+    #[test]
     fn a_meta_policy_refuses_what_it_does_not_list_and_logs_each_refusal() {
         let mut browser = Browser::new(bundle(
             r#"<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'nonce-abc'">

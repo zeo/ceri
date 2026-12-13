@@ -577,6 +577,7 @@ static INTERFACES: &[Interface] = &[
             ("enterKeyHint", Attr("enterkeyhint")),
             ("autofocus", Flag("autofocus")),
             ("inert", Flag("inert")),
+            ("nonce", ReadWrite),
             ("tabIndex", ReadWrite),
             ("popover", ReadWrite),
             ("showPopover", Method(0)),
@@ -595,7 +596,11 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGElement",
         parent: "Element",
-        members: &[("style", ReadWrite), ("dataset", ReadOnly)],
+        members: &[
+            ("style", ReadWrite),
+            ("dataset", ReadOnly),
+            ("nonce", ReadWrite),
+        ],
     },
     Interface {
         name: "SVGGraphicsElement",
@@ -1058,7 +1063,11 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLScriptElement",
         parent: "HTMLElement",
-        members: &[("src", Url("src")), ("type", Attr("type"))],
+        members: &[
+            ("src", Url("src")),
+            ("type", Attr("type")),
+            ("text", ReadWrite),
+        ],
     },
     Interface {
         name: "HTMLLinkElement",
@@ -3291,6 +3300,19 @@ impl ScriptRuntime {
         let node = handle.id;
         let value = match (member.name(), member.access) {
             ("hasFocus", Access::Call) => Value::Bool(self.visible),
+            ("nonce", Access::Get) => {
+                Value::String(self.element_nonce(node).unwrap_or_default().into())
+            }
+            ("nonce", Access::Set) => {
+                let nonce = self.coerce_string(first.clone())?;
+                let attribute = self
+                    .document
+                    .borrow()
+                    .attribute(node, "nonce")
+                    .map(str::to_string);
+                self.nonces.insert(node, (nonce, attribute));
+                Value::Undefined
+            }
             ("tabIndex", Access::Get) => Value::Number(f64::from(self.tab_index(node))),
             ("tabIndex", Access::Set) => {
                 let index = super::operations::to_int32_number(self.coerce_number(first.clone())?);
