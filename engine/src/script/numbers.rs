@@ -353,6 +353,12 @@ fn parse_exact_exp_str(text: &str) -> (Vec<u8>, i32) {
     (digits, exponent.parse().expect("exponent digits"))
 }
 
+// the shortest decimal digits that read back as a positive finite double, and their exponent;
+// Intl rounds from these as ICU does, so 1.005 to two places is 1.01 where toFixed gives 1.00
+pub(super) fn shortest_digits(value: f64) -> (Vec<u8>, i32) {
+    parse_exact_exp_str(&format!("{value:e}"))
+}
+
 // the exact decimal digits and exponent of a positive finite double, d.ddd * 10^exponent
 fn exact_digits(value: f64) -> (Vec<u8>, i32) {
     let prec = exact_digits_precision(value);
@@ -372,7 +378,7 @@ fn exact_digits(value: f64) -> (Vec<u8>, i32) {
 }
 
 // rounds digits to keep the first count, halves rounding up; returns digits and exponent
-fn round_digits(digits: &[u8], exponent: i32, count: usize) -> (Vec<u8>, i32) {
+pub(super) fn round_digits(digits: &[u8], exponent: i32, count: usize) -> (Vec<u8>, i32) {
     if count == 0 {
         // everything rounds away; a leading digit of five or more carries into a new digit
         return if digits.first().is_some_and(|digit| *digit >= 5) {

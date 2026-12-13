@@ -23461,6 +23461,38 @@ mod tests {
     }
 
     #[test]
+    fn number_formats_compact_and_by_significant_digits_as_icu_does() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const f = (l, o, n) => new Intl.NumberFormat(l, o).format(n);
+                const C = { notation: 'compact' };
+                document.getElementById("out").textContent = [
+                  f('en', C, 1234), f('en', C, 999999), f('en', C, 123456), f('en-GB', { notation: 'compact', maximumFractionDigits: 0, minimumSignificantDigits: 1, maximumSignificantDigits: 3 }, 200000000),
+                  f('de', C, 1234), f('de', C, 2500000), f('de', { notation: 'compact', compactDisplay: 'long' }, 1000000), f('fr', { notation: 'compact', compactDisplay: 'long' }, 1000),
+                  f('ru', { notation: 'compact', compactDisplay: 'long' }, 25000000), f('ja', C, 123456789), f('en', C, 1.5e15),
+                  f('en', { maximumSignificantDigits: 2 }, 98765), f('en', { maximumFractionDigits: 2 }, 1.005), f('pt', { notation: 'compact', compactDisplay: 'long' }, 1200000),
+                  new Intl.NumberFormat('en', C).formatToParts(-1234.5).map((p) => p.type + ':' + p.value).join(','),
+                  JSON.stringify(new Intl.NumberFormat('en', C).resolvedOptions(), ['notation', 'compactDisplay', 'useGrouping', 'maximumSignificantDigits', 'roundingPriority']),
+                ].join('|');
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(concat!(
+                "1.2K|1M|123K|200m|1234|2,5\u{a0}Mio.|1 Million|mille|25 миллионов|1.2億|1500T|",
+                "99,000|1.01|1,2 milhão|minusSign:-,integer:1,decimal:.,fraction:2,compact:K|",
+                r#"{"notation":"compact","compactDisplay":"short","useGrouping":"min2","#,
+                r#""maximumSignificantDigits":2,"roundingPriority":"morePrecision"}"#
+            ))
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();

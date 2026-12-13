@@ -1,12 +1,13 @@
 // a compact Intl: number, date, plural, relative-time and collation formatting for English
 // and the common European locales, enough for apps that format dates, money and counts
 
-use super::numbers::to_fixed;
+use super::numbers::{round_digits, shortest_digits};
 use super::object::{JsObject, ObjectClass, new_object};
 use super::operations::is_primitive;
 use super::strings::locale_compare;
 use super::*;
 
+mod compact_patterns_data;
 mod date_patterns;
 mod date_patterns_data;
 
@@ -103,6 +104,12 @@ pub(super) struct NumberOptions {
     maximum_fraction: usize,
     minimum_integer: usize,
     grouping: bool,
+    // integer digits a number needs before it is grouped at all: 4 always, 5 for min2
+    grouping_from: usize,
+    significant: Option<(usize, usize)>,
+    priority: &'static str,
+    // Some(true) for long compact names, Some(false) for short ones
+    compact: Option<bool>,
 }
 
 // an offset zone as +hh:mm, from +hh, +hhmm or +hh:mm
@@ -383,6 +390,101 @@ pub(super) enum IntlState {
     List(Rc<ListOptions>),
 }
 
+// the digits rounded at 10^position with halves away from zero, as integer and fraction text,
+// trailing fraction zeros dropped down to keep of them
+fn decimal_at(digits: &[u8], exponent: i32, position: i32, keep: usize) -> (String, String) {
+    let (digits, exponent) = match usize::try_from(exponent - position + 1) {
+        Ok(count) => round_digits(digits, exponent, count),
+        Err(_) => (vec![0], position),
+    };
+    let digit = |power: i32| {
+        let index = usize::try_from(exponent - power).ok();
+        char::from(
+            b'0' + index
+                .and_then(|index| digits.get(index))
+                .copied()
+                .unwrap_or(0),
+        )
+    };
+    let integer: String = (0..=exponent.max(0)).rev().map(digit).collect();
+    let integer = match integer.trim_start_matches('0') {
+        "" => "0".to_string(),
+        integer => integer.to_string(),
+    };
+    let mut fraction: String = (position..0).rev().map(digit).collect();
+    while fraction.len() > keep && fraction.ends_with('0') {
+        fraction.pop();
+    }
+    (integer, fraction)
+}
+
+// the value as ECMA-402 rounds it, by fraction digits, significant digits or the more or less
+// precise of the two
+fn rounded(options: &NumberOptions, digits: &[u8], exponent: i32) -> (String, String) {
+    let fixed_position = -(options.maximum_fraction as i32);
+    let fixed = || decimal_at(digits, exponent, fixed_position, options.minimum_fraction);
+    let Some((minimum, maximum)) = options.significant else {
+        return fixed();
+    };
+    let (digits, exponent) = round_digits(digits, exponent, maximum);
+    let position = exponent - maximum as i32 + 1;
+    let keep = usize::try_from(minimum as i32 - 1 - exponent).unwrap_or(0);
+    let significant = || decimal_at(&digits, exponent, position, keep);
+    match options.priority {
+        "morePrecision" if position > fixed_position => fixed(),
+        "lessPrecision" if position <= fixed_position => fixed(),
+        _ => significant(),
+    }
+}
+
+// the CLDR compact pattern for a number of 10^power and the first plural count it has, by the
+// locale's own rows, its language's or English's
+fn compact_pattern(locale: &str, long: bool, power: i32, counts: &[&str]) -> Option<&'static str> {
+    use compact_patterns_data::COMPACT_PATTERNS;
+    let mut subtags = locale.split(['-', '_']);
+    let language = subtags.next().unwrap_or("en").to_ascii_lowercase();
+    let regional = subtags.next().map(|region| format!("{language}-{region}"));
+    let known = |tag: &str| {
+        COMPACT_PATTERNS
+            .iter()
+            .any(|row| row.0.eq_ignore_ascii_case(tag))
+    };
+    let table = regional
+        .filter(|tag| known(tag))
+        .or_else(|| known(&language).then_some(language))
+        .unwrap_or_else(|| "en".to_string());
+    let power = u8::try_from(power.min(14)).ok()?;
+    let rows: Vec<_> = COMPACT_PATTERNS
+        .iter()
+        .filter(|row| row.0.eq_ignore_ascii_case(&table) && row.2 == power)
+        .collect();
+    let display = if long && rows.iter().any(|row| row.1 == "long") {
+        "long"
+    } else {
+        "short"
+    };
+    counts
+        .iter()
+        .find_map(|count| rows.iter().find(|row| row.1 == display && row.3 == *count))
+        .map(|row| row.4)
+}
+
+// pieces of a compact pattern's text: its spaces as literals and the rest as the compact name
+fn push_compact_affix(affix: &str, parts: &mut Vec<(&'static str, String)>) {
+    let mut rest = affix;
+    while let Some(first) = rest.chars().next() {
+        let spaced = first.is_whitespace();
+        let end = rest
+            .find(|found: char| found.is_whitespace() != spaced)
+            .unwrap_or(rest.len());
+        parts.push((
+            if spaced { "literal" } else { "compact" },
+            rest[..end].to_string(),
+        ));
+        rest = &rest[end..];
+    }
+}
+
 fn push_grouped_integer(integer: &str, separator: &str, parts: &mut Vec<(&'static str, String)>) {
     let mut start = 0;
     let first_len = integer.len() % 3;
@@ -417,21 +519,69 @@ pub(super) fn format_number_parts(
     if scaled.is_infinite() {
         body_parts.push(("infinity", "∞".to_string()));
     } else {
-        let fixed = to_fixed(scaled.abs(), options.maximum_fraction);
-        let (integer, fraction) = fixed.split_once('.').unwrap_or((&fixed, ""));
-        let mut fraction = fraction.to_string();
-        while fraction.len() > options.minimum_fraction && fraction.ends_with('0') {
-            fraction.pop();
+        let (digits, exponent) = if scaled == 0.0 {
+            (vec![0], 0)
+        } else {
+            shortest_digits(scaled.abs())
+        };
+        let (mut integer, mut fraction) = rounded(options, &digits, exponent);
+        let mut affixes = None;
+        if let (Some(long), false) = (options.compact, scaled == 0.0) {
+            let mut magnitude = exponent;
+            let mut carried = false;
+            loop {
+                let pattern = compact_pattern(&options.locale, long, magnitude, &["other"])
+                    .filter(|pattern| *pattern != "0");
+                let shift = pattern.map_or(0, |pattern| {
+                    magnitude.min(14) - pattern.matches('0').count() as i32 + 1
+                });
+                (integer, fraction) = rounded(options, &digits, exponent - shift);
+                // rounding can carry into the next size up, 999,999 becoming 1M and not 1000K
+                let rounded_magnitude = integer.len() as i32 - 1 + shift;
+                if !carried && integer != "0" && rounded_magnitude > magnitude {
+                    magnitude = rounded_magnitude;
+                    carried = true;
+                    continue;
+                }
+                let Some(pattern) = pattern else {
+                    break;
+                };
+                let shown: f64 = format!("{integer}.{fraction}0").parse().unwrap_or(0.0);
+                let plural = PluralOptions {
+                    locale: options.locale.clone(),
+                    ordinal: false,
+                };
+                let category = plural_category(&plural, shown);
+                let counts: &[&str] = if shown == 1.0 && fraction.is_empty() {
+                    &["1", category, "other"]
+                } else {
+                    &[category, "other"]
+                };
+                let pattern =
+                    compact_pattern(&options.locale, long, magnitude, counts).unwrap_or(pattern);
+                affixes = Some(match (pattern.find('0'), pattern.rfind('0')) {
+                    (Some(start), Some(end)) => (&pattern[..start], &pattern[end + 1..], true),
+                    _ => ("", pattern, false),
+                });
+                break;
+            }
+        }
+        let shows_number = affixes.is_none_or(|(_, _, number)| number);
+        if let Some((prefix, _, _)) = affixes {
+            push_compact_affix(prefix, &mut body_parts);
         }
         let integer = format!("{integer:0>width$}", width = options.minimum_integer);
-        if options.grouping {
+        if shows_number && options.grouping && integer.len() >= options.grouping_from {
             push_grouped_integer(&integer, group_separator, &mut body_parts);
-        } else {
+        } else if shows_number {
             body_parts.push(("integer", integer));
         }
-        if !fraction.is_empty() {
+        if shows_number && !fraction.is_empty() {
             body_parts.push(("decimal", decimal.to_string()));
             body_parts.push(("fraction", fraction));
+        }
+        if let Some((_, suffix, _)) = affixes {
+            push_compact_affix(suffix, &mut body_parts);
         }
     }
     let has_nonzero = body_parts
@@ -500,8 +650,10 @@ fn plural_category(options: &PluralOptions, value: f64) -> &'static str {
             "other"
         };
     }
+    // CLDR gives pt-PT the English rule and Brazilian Portuguese the French one
+    let portugal = options.locale.to_ascii_lowercase().starts_with("pt-pt");
     match language(&options.locale) {
-        Language::French => {
+        Language::French | Language::Portuguese if !portugal => {
             if n < 2.0 {
                 "one"
             } else {
@@ -704,32 +856,113 @@ impl ScriptRuntime {
                 )));
             }
         };
+        let notation = self.option_text(options, "notation")?;
+        let compact = match notation.as_deref() {
+            None | Some("standard" | "scientific" | "engineering") => false,
+            Some("compact") => true,
+            Some(other) => {
+                return Err(self.range_error(format!(
+                    "Value {other} out of range for Intl.NumberFormat options property notation"
+                )));
+            }
+        };
         let (default_minimum, default_maximum) = match &style {
-            NumberStyle::Currency(code) => {
+            NumberStyle::Currency(code) if !compact => {
                 let digits = currency_symbol(code).1;
                 (digits, digits)
             }
             NumberStyle::Percent => (0, 0),
-            NumberStyle::Decimal => (0, 3),
+            NumberStyle::Currency(_) if compact => (0, 0),
+            _ => (0, 3),
         };
         let minimum_fraction =
             self.option_number(options, "minimumFractionDigits", (0.0, 100.0))?;
         let maximum_fraction =
             self.option_number(options, "maximumFractionDigits", (0.0, 100.0))?;
-        let minimum_fraction_value =
-            minimum_fraction.unwrap_or(default_minimum.min(maximum_fraction.unwrap_or(usize::MAX)));
-        let maximum_fraction_value =
-            maximum_fraction.unwrap_or(default_maximum.max(minimum_fraction_value));
-        if minimum_fraction_value > maximum_fraction_value {
-            return Err(self.range_error("maximumFractionDigits value is out of range."));
-        }
-        let grouping = if is_primitive(options) {
-            true
+        let minimum_significant =
+            self.option_number(options, "minimumSignificantDigits", (1.0, 21.0))?;
+        let maximum_significant =
+            self.option_number(options, "maximumSignificantDigits", (1.0, 21.0))?;
+        let priority = match self.option_text(options, "roundingPriority")?.as_deref() {
+            None | Some("auto") => "auto",
+            Some("morePrecision") => "morePrecision",
+            Some("lessPrecision") => "lessPrecision",
+            Some(other) => {
+                return Err(self.range_error(format!(
+                    "Value {other} out of range for Intl.NumberFormat options property roundingPriority"
+                )));
+            }
+        };
+        let has_significant = minimum_significant.is_some() || maximum_significant.is_some();
+        let has_fraction = minimum_fraction.is_some() || maximum_fraction.is_some();
+        // ECMA-402 SetNumberFormatDigitOptions
+        let (need_significant, need_fraction) = if priority == "auto" {
+            let ignore_fraction = compact && !has_fraction;
+            (has_significant, !has_significant && !ignore_fraction)
         } else {
-            !matches!(
-                self.get_property(options, "useGrouping")?,
-                Value::Bool(false)
-            )
+            (true, true)
+        };
+        let mut significant = None;
+        if need_significant {
+            let minimum = minimum_significant.unwrap_or(1);
+            let maximum = maximum_significant.unwrap_or(21);
+            if minimum > maximum {
+                return Err(self.range_error("maximumSignificantDigits value is out of range."));
+            }
+            significant = Some(if has_significant {
+                (minimum, maximum)
+            } else {
+                (1, 21)
+            });
+        }
+        let (mut minimum_fraction_value, mut maximum_fraction_value) = (0, 0);
+        if need_fraction {
+            minimum_fraction_value = minimum_fraction
+                .unwrap_or(default_minimum.min(maximum_fraction.unwrap_or(usize::MAX)));
+            maximum_fraction_value =
+                maximum_fraction.unwrap_or(default_maximum.max(minimum_fraction_value));
+            if minimum_fraction_value > maximum_fraction_value {
+                return Err(self.range_error("maximumFractionDigits value is out of range."));
+            }
+        }
+        let mut priority = priority;
+        if !need_significant && !need_fraction {
+            significant = Some((1, 2));
+            priority = "morePrecision";
+        }
+        let compact = if compact {
+            match self.option_text(options, "compactDisplay")?.as_deref() {
+                None | Some("short") => Some(false),
+                Some("long") => Some(true),
+                Some(other) => {
+                    return Err(self.range_error(format!(
+                        "Value {other} out of range for Intl.NumberFormat options property compactDisplay"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let grouping_value = if is_primitive(options) {
+            Value::Undefined
+        } else {
+            self.get_property(options, "useGrouping")?
+        };
+        let default_grouping = (true, compact.is_some());
+        let (grouping, min2) = match grouping_value {
+            Value::Undefined => default_grouping,
+            Value::Bool(true) => (true, false),
+            value if !value.truthy() => (false, false),
+            value => match self.coerce_string(value)?.as_str() {
+                "min2" => (true, true),
+                "auto" | "always" => (true, false),
+                "true" | "false" => default_grouping,
+                other => {
+                    return Err(self.range_error(format!(
+                        "Value {other} out of range for Intl.NumberFormat options property useGrouping"
+                    )));
+                }
+            },
         };
         Ok(NumberOptions {
             locale,
@@ -740,6 +973,10 @@ impl ScriptRuntime {
                 .option_number(options, "minimumIntegerDigits", (1.0, 21.0))?
                 .unwrap_or(1),
             grouping,
+            grouping_from: if min2 { 5 } else { 4 },
+            significant,
+            priority,
+            compact,
         })
     }
 
@@ -1149,21 +1386,46 @@ impl ScriptRuntime {
     fn call_intl_resolved_options(&mut self, this: &Value) -> Result<Value, ScriptError> {
         let state = self.intl_state(this)?;
         let entries = match &*state {
-            IntlState::Number(options) => vec![
-                (
-                    "locale".to_string(),
-                    Value::String(options.locale.as_str().into()),
-                ),
-                ("numberingSystem".to_string(), Value::String("latn".into())),
-                (
-                    "minimumFractionDigits".to_string(),
-                    Value::Number(options.minimum_fraction as f64),
-                ),
-                (
-                    "maximumFractionDigits".to_string(),
-                    Value::Number(options.maximum_fraction as f64),
-                ),
-            ],
+            IntlState::Number(options) => {
+                let mut entries = vec![
+                    (
+                        "locale".to_string(),
+                        Value::String(options.locale.as_str().into()),
+                    ),
+                    ("numberingSystem".to_string(), Value::String("latn".into())),
+                ];
+                let number =
+                    |name: &str, value: usize| (name.to_string(), Value::Number(value as f64));
+                if options.significant.is_none() || options.priority != "auto" {
+                    entries.push(number("minimumFractionDigits", options.minimum_fraction));
+                    entries.push(number("maximumFractionDigits", options.maximum_fraction));
+                }
+                if let Some((minimum, maximum)) = options.significant {
+                    entries.push(number("minimumSignificantDigits", minimum));
+                    entries.push(number("maximumSignificantDigits", maximum));
+                }
+                let grouping = match (options.grouping, options.grouping_from) {
+                    (false, _) => Value::Bool(false),
+                    (true, 5) => Value::String("min2".into()),
+                    (true, _) => Value::String("auto".into()),
+                };
+                entries.push(("useGrouping".to_string(), grouping));
+                let notation = if options.compact.is_some() {
+                    "compact"
+                } else {
+                    "standard"
+                };
+                entries.push(("notation".to_string(), Value::String(notation.into())));
+                if let Some(long) = options.compact {
+                    let display = if long { "long" } else { "short" };
+                    entries.push(("compactDisplay".to_string(), Value::String(display.into())));
+                }
+                entries.push((
+                    "roundingPriority".to_string(),
+                    Value::String(options.priority.into()),
+                ));
+                entries
+            }
             IntlState::Date(options) => {
                 let mut entries = vec![
                     (
@@ -1256,6 +1518,10 @@ mod tests {
             maximum_fraction: maximum,
             minimum_integer: 1,
             grouping: true,
+            grouping_from: 4,
+            significant: None,
+            priority: "auto",
+            compact: None,
         }
     }
 
