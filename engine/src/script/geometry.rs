@@ -1328,6 +1328,75 @@ impl ScriptRuntime {
         }))
     }
 
+    // runs work over the page's styles as getComputedStyle sees them; script often reads the
+    // styles of many elements between two changes, and each one cascades its ancestors, so the
+    // styles worked out stay for the next read. Text-only edits leave selector, style and rule
+    // versions unchanged
+    fn with_computed_styles<R>(
+        &mut self,
+        work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,
+    ) -> Option<R> {
+        let inputs = self.layout_inputs.clone()?;
+        self.refresh_stylesheet();
+        if inputs.borrow().stylesheet.has_container_queries() {
+            drop(self.measure());
+        }
+        let inputs = inputs.borrow();
+        let mut state = self.layout_state(&inputs);
+        let document = self.document.borrow();
+        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
+            viewport: Size {
+                width: self.viewport.width,
+                height: self.viewport.height,
+            },
+            root_font_size: 16.0,
+        });
+        inputs
+            .stylesheet
+            .populate_custom_properties(&document, &mut state);
+        let version = computed_style_version(&inputs.stylesheet, &document);
+        let sheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
+        let mut kept = self
+            .computed_styles
+            .take()
+            .filter(|kept| kept.version == version && kept.sheet == sheet && *kept.state == state)
+            .unwrap_or_else(|| KeptComputed {
+                version,
+                sheet,
+                state: Box::new(state),
+                styles: crate::css::KeptStyles::default(),
+            });
+        let KeptComputed { state, styles, .. } = &mut kept;
+        let state: &StyleState = state;
+        let worked_out =
+            crate::css::with_kept_styles(styles, || work(&inputs.stylesheet, &document, state));
+        self.computed_styles = Some(kept);
+        worked_out
+    }
+
+    // innerText: the text as the page lays it out, or the text content of what is not rendered
+    pub(super) fn rendered_text(&mut self, node: NodeId) -> String {
+        let collected = self.with_computed_styles(|stylesheet, document, state| {
+            let style = |target: NodeId| {
+                stylesheet
+                    .computed_style(document, target, state)
+                    .map(|(style, _)| style)
+            };
+            let own = style(node)?;
+            let hidden = document.ancestors(node).any(|ancestor| {
+                document.element(ancestor).is_some()
+                    && style(ancestor).is_none_or(|style| style.display == crate::Display::None)
+            });
+            if !document.is_connected(node) || own.display == crate::Display::None || hidden {
+                return None;
+            }
+            let mut items = Vec::new();
+            collect_rendered(document, node, &own, &style, &mut items);
+            Some(join_rendered(&items))
+        });
+        collected.unwrap_or_else(|| self.document.borrow().text_content(node))
+    }
+
     fn computed_snapshot(&mut self, node: NodeId) -> BTreeMap<String, String> {
         self.computed_values(node, false)
     }
@@ -1344,48 +1413,11 @@ impl ScriptRuntime {
         let Some(inputs) = self.layout_inputs.clone() else {
             return values;
         };
-        self.refresh_stylesheet();
-        if inputs.borrow().stylesheet.has_container_queries() {
-            drop(self.measure());
-        }
-        let inputs = inputs.borrow();
-        let mut state = self.layout_state(&inputs);
-        let document = self.document.borrow();
-        if document.element(node).is_none() {
-            return values;
-        }
-        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-            viewport: Size {
-                width: self.viewport.width,
-                height: self.viewport.height,
-            },
-            root_font_size: 16.0,
-        });
-        inputs
-            .stylesheet
-            .populate_custom_properties(&document, &mut state);
-        // script often reads the computed styles of many elements between two changes, and
-        // each one cascades its ancestors, so the styles worked out stay for the next read;
-        // text-only edits leave selector, style and rule versions unchanged
-        let version = computed_style_version(&inputs.stylesheet, &document);
-        let sheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
-        let mut kept = self
-            .computed_styles
-            .take()
-            .filter(|kept| kept.version == version && kept.sheet == sheet && *kept.state == state)
-            .unwrap_or_else(|| KeptComputed {
-                version,
-                sheet,
-                state: Box::new(state),
-                styles: crate::css::KeptStyles::default(),
-            });
-        let KeptComputed { state, styles, .. } = &mut kept;
-        let state: &StyleState = state;
-        let worked_out = crate::css::with_kept_styles(styles, || {
-            let (style, font_size) = inputs.stylesheet.computed_style(&document, node, state)?;
+        let worked_out = self.with_computed_styles(|stylesheet, document, state| {
+            let (style, font_size) = stylesheet.computed_style(document, node, state)?;
             let declared = |target: NodeId| {
-                inputs.stylesheet.declared_values(crate::css::StyleContext {
-                    document: &document,
+                stylesheet.declared_values(crate::css::StyleContext {
+                    document,
                     node: target,
                     pseudo: None,
                     parent_font_size: 16.0,
@@ -1401,12 +1433,10 @@ impl ScriptRuntime {
                 .filter(|&ancestor| document.element(ancestor).is_some())
                 .map(declared)
                 .collect::<Vec<_>>();
-            let custom = inputs
-                .stylesheet
-                .resolved_custom_properties(&document, node, state);
+            let custom = stylesheet.resolved_custom_properties(document, node, state);
             let item = document
                 .parent_element(node)
-                .and_then(|parent| inputs.stylesheet.computed_style(&document, parent, state))
+                .and_then(|parent| stylesheet.computed_style(document, parent, state))
                 .is_some_and(|(parent, _)| {
                     matches!(
                         parent.display,
@@ -1416,17 +1446,14 @@ impl ScriptRuntime {
                             | crate::Display::InlineGrid
                     )
                 });
-            Some((style, font_size, own, ancestors, custom, item))
+            let root = document.document_element() == Some(node);
+            Some((style, font_size, own, ancestors, custom, item || root))
         });
-        self.computed_styles = Some(kept);
         let Some((style, font_size, own, ancestors, custom, item)) = worked_out else {
             return values;
         };
-        let blockified = item
-            || style.float != crate::css::Float::None
-            || style.position.is_out_of_flow()
-            || document.document_element() == Some(node);
-        drop(document);
+        let blockified =
+            item || style.float != crate::css::Float::None || style.position.is_out_of_flow();
         let inherited = |property: &str| {
             std::iter::once(&own)
                 .chain(&ancestors)
@@ -1452,7 +1479,10 @@ impl ScriptRuntime {
             blockified,
         };
         // a box that is not laid out still snaps its border widths to device pixels
-        let fonts = crate::font::use_fonts(inputs.fonts.clone(), self.viewport.device_pixel_ratio);
+        let fonts = crate::font::use_fonts(
+            inputs.borrow().fonts.clone(),
+            self.viewport.device_pixel_ratio,
+        );
         for &property in COMPUTED {
             let value = computed_value(property, &computed);
             values.insert(property.to_string(), value);
@@ -1581,39 +1611,6 @@ impl ScriptRuntime {
         }
         let property = property.to_ascii_lowercase();
         let property = property.as_str();
-        let inputs = self.layout_inputs.clone()?;
-        self.refresh_stylesheet();
-        if inputs.borrow().stylesheet.has_container_queries() {
-            drop(self.measure());
-        }
-        let inputs = inputs.borrow();
-        let mut state = self.layout_state(&inputs);
-        let document = self.document.borrow();
-        document.element(node)?;
-        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-            viewport: Size {
-                width: self.viewport.width,
-                height: self.viewport.height,
-            },
-            root_font_size: 16.0,
-        });
-        inputs
-            .stylesheet
-            .populate_custom_properties(&document, &mut state);
-        let version = computed_style_version(&inputs.stylesheet, &document);
-        let sheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
-        let mut kept = self
-            .computed_styles
-            .take()
-            .filter(|kept| kept.version == version && kept.sheet == sheet && *kept.state == state)
-            .unwrap_or_else(|| KeptComputed {
-                version,
-                sheet,
-                state: Box::new(state),
-                styles: crate::css::KeptStyles::default(),
-            });
-        let KeptComputed { state, styles, .. } = &mut kept;
-        let state: &StyleState = state;
         let is_computed = COMPUTED.contains(&property);
         let plain_initial = PLAIN
             .iter()
@@ -1624,10 +1621,11 @@ impl ScriptRuntime {
         let needs_own =
             !is_computed || matches!(property, "justify-content" | "align-items" | "text-align");
         let needs_ancestors = inherited_initial.is_some() || property == "text-align";
-        let worked_out = crate::css::with_kept_styles(styles, || {
+        let worked_out = self.with_computed_styles(|stylesheet, document, state| {
+            document.element(node)?;
             let declared = |target: NodeId| {
-                inputs.stylesheet.declared_values(crate::css::StyleContext {
-                    document: &document,
+                stylesheet.declared_values(crate::css::StyleContext {
+                    document,
                     node: target,
                     pseudo: None,
                     parent_font_size: 16.0,
@@ -1651,29 +1649,25 @@ impl ScriptRuntime {
             } else {
                 Vec::new()
             };
+            let root = document.document_element() == Some(node);
             if is_computed {
-                let computed = inputs
-                    .stylesheet
-                    .computed_style(&document, node, state)
+                let computed = stylesheet
+                    .computed_style(document, node, state)
                     .map(Box::new)?;
                 let item = property == "display"
-                    && is_flex_or_grid_parent(&inputs.stylesheet, &document, node, state);
-                Some((Some(computed), own, ancestors, item))
+                    && is_flex_or_grid_parent(stylesheet, document, node, state);
+                Some((Some(computed), own, ancestors, item || root))
             } else {
                 Some((None, own, ancestors, false))
             }
         });
-        self.computed_styles = Some(kept);
         let (computed_style, own, ancestors, item) = worked_out?;
         let blockified = if let Some(ref boxed) = computed_style {
             let (ref style, _) = **boxed;
-            item || style.float != crate::css::Float::None
-                || style.position.is_out_of_flow()
-                || document.document_element() == Some(node)
+            item || style.float != crate::css::Float::None || style.position.is_out_of_flow()
         } else {
             false
         };
-        drop(document);
         let inherited = |name: &str| {
             std::iter::once(&own)
                 .chain(&ancestors)
@@ -1723,8 +1717,10 @@ impl ScriptRuntime {
                 own: &own,
                 blockified,
             };
-            let _fonts =
-                crate::font::use_fonts(inputs.fonts.clone(), self.viewport.device_pixel_ratio);
+            let _fonts = crate::font::use_fonts(
+                self.layout_inputs.as_ref()?.borrow().fonts.clone(),
+                self.viewport.device_pixel_ratio,
+            );
             computed_value(property, &computed)
         } else if let Some(initial) = plain_initial {
             own.get(property)
@@ -2770,6 +2766,133 @@ pub(super) struct KeptComputed {
     sheet: crate::navigation::SheetIdentity,
     state: Box<StyleState>,
     styles: crate::css::KeptStyles,
+}
+
+enum Rendered<'a> {
+    Text(&'a str),
+    // collapsible white space, which shows as one space between words on a line
+    Space,
+    // a preserved newline or a br
+    LineFeed,
+    // newlines a block or paragraph needs around it, which merge with their neighbours'
+    Breaks(usize),
+}
+
+fn collect_rendered<'a>(
+    document: &'a Document,
+    node: NodeId,
+    own: &crate::css::Style,
+    style: &dyn Fn(NodeId) -> Option<crate::css::Style>,
+    items: &mut Vec<Rendered<'a>>,
+) {
+    use crate::Display;
+    use crate::css::SpaceCollapse;
+    let children = document.children(node);
+    for (index, &child) in children.iter().enumerate() {
+        if let Some(text) = document.text(child) {
+            if own.visibility != crate::css::Visibility::Visible {
+                continue;
+            }
+            let keeps_spaces = matches!(
+                own.space_collapse,
+                SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
+            );
+            let keeps_breaks = own.space_collapse != SpaceCollapse::Collapse;
+            for (line_index, line) in text.split('\n').enumerate() {
+                if line_index > 0 {
+                    items.push(if keeps_breaks {
+                        Rendered::LineFeed
+                    } else {
+                        Rendered::Space
+                    });
+                }
+                if keeps_spaces {
+                    items.push(Rendered::Text(line));
+                    continue;
+                }
+                let mut rest = line;
+                while !rest.is_empty() {
+                    let word = rest.trim_start_matches([' ', '\t', '\r', '\x0c']);
+                    if word.len() < rest.len() {
+                        items.push(Rendered::Space);
+                    }
+                    let end = word.find([' ', '\t', '\r', '\x0c']).unwrap_or(word.len());
+                    if end > 0 {
+                        items.push(Rendered::Text(&word[..end]));
+                    }
+                    rest = &word[end..];
+                }
+            }
+            continue;
+        }
+        let Some(element) = document.element(child) else {
+            continue;
+        };
+        let Some(child_style) = style(child) else {
+            continue;
+        };
+        if child_style.display == Display::None {
+            continue;
+        }
+        if element.name == "br" {
+            items.push(Rendered::LineFeed);
+            continue;
+        }
+        let breaks = match child_style.display {
+            _ if element.name == "p" => 2,
+            Display::Block
+            | Display::Flex
+            | Display::Grid
+            | Display::FlowRoot
+            | Display::ListItem
+            | Display::Table
+            | Display::TableCaption
+            | Display::TableRow => 1,
+            _ => 0,
+        };
+        items.push(Rendered::Breaks(breaks));
+        collect_rendered(document, child, &child_style, style, items);
+        let cell_follows = child_style.display == Display::TableCell
+            && children[index + 1..].iter().any(|&next| {
+                document.element(next).is_some()
+                    && style(next).is_some_and(|next| next.display == Display::TableCell)
+            });
+        if cell_follows {
+            items.push(Rendered::Text("\t"));
+        }
+        items.push(Rendered::Breaks(breaks));
+    }
+}
+
+fn join_rendered(items: &[Rendered<'_>]) -> String {
+    let mut text = String::new();
+    let mut space = false;
+    let mut breaks = 0;
+    for item in items {
+        match item {
+            Rendered::Breaks(count) => breaks = breaks.max(*count),
+            Rendered::Space => space = true,
+            Rendered::Text("") => {}
+            Rendered::Text(_) | Rendered::LineFeed => {
+                if breaks > 0 && !text.is_empty() {
+                    text.extend(std::iter::repeat_n('\n', breaks));
+                } else if space
+                    && matches!(item, Rendered::Text(_))
+                    && !text.is_empty()
+                    && !text.ends_with('\n')
+                {
+                    text.push(' ');
+                }
+                breaks = 0;
+                space = false;
+                match item {
+                    Rendered::Text(words) => text.push_str(words),
+                    _ => text.push('\n'),
+                }
+            }
+        }
+    }
+    text
 }
 
 #[cfg(test)]

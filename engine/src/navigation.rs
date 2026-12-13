@@ -15264,6 +15264,33 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn inner_text_is_the_text_as_the_page_renders_it() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="a">one<script type="application/json">{"x":1}</script><style>p{}</style><noscript>ns</noscript><span hidden>hid</span><span style="display:none">dn</span><span style="visibility:hidden">vh<b style="visibility:visible">shown</b></span><p>two</p>three  <br>  four <i> five </i>six</div>
+            <div id="b">  <div>x</div>
+              <div> y <div>z</div></div></div>
+            <pre id="c">  a   b
+c</pre>
+            <table id="d"><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>
+            <div id="e" style="display:none">  kept   as is </div>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let read = |browser: &mut Browser, id: &str| {
+            browser
+                .evaluate_script(&format!("document.getElementById('{id}').innerText"))
+                .unwrap()
+        };
+        assert_eq!(
+            read(&mut browser, "a"),
+            "oneshown\n\ntwo\n\nthree\nfour five six"
+        );
+        assert_eq!(read(&mut browser, "b"), "x\ny\nz");
+        assert_eq!(read(&mut browser, "c"), "  a   b\nc");
+        assert_eq!(read(&mut browser, "d"), "1\t2\n3");
+        assert_eq!(read(&mut browser, "e"), "  kept   as is ");
+    }
+
+    #[test]
     fn a_page_goes_through_its_loading_states_and_events_in_order() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html><title>load events</title>

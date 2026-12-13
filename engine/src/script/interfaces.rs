@@ -2615,9 +2615,7 @@ impl ScriptRuntime {
                         .into(),
                 )
             }
-            ("innerText", Access::Get) => {
-                Value::String(self.document.borrow().text_content(node).into())
-            }
+            ("innerText", Access::Get) => Value::String(self.rendered_text(node).into()),
             ("innerText", Access::Set) => {
                 let text = self.coerce_string(first.clone())?;
                 self.set_element_text_content(handle, text)?;
