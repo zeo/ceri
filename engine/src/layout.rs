@@ -11959,6 +11959,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             anon.max_width = Length::Auto;
             anon.min_height = Length::Auto;
             anon.max_height = Length::Auto;
+            anon.min_content_size = [ContentSize::None; 2];
             anon.box_sizing = crate::css::BoxSizing::ContentBox;
             anon.border = [BorderSide::INITIAL; 4];
             anon.overflow = Overflow::Visible;
@@ -12209,8 +12210,22 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         item.max_main = resolve_main(max_property).map_or(f32::INFINITY, to_content);
         // an auto minimum keeps an item from shrinking below its content minimum
         let specified = resolve_main(main_property).map(to_content);
+        let min_keyword = item.style.min_content_size[0];
         item.min_main = match resolve_main(min_property) {
             Some(size) => to_content(size),
+            None if row && min_keyword != ContentSize::None => {
+                let narrowest = get_min(item);
+                match min_keyword {
+                    ContentSize::Min => narrowest,
+                    ContentSize::Max => intrinsic_width_of(item, false),
+                    _ => {
+                        let room = available_main.map_or(f32::INFINITY, |main| {
+                            main - item.main_margins(row) - item.main_inner(row)
+                        });
+                        intrinsic_width_of(item, false).min(room).max(narrowest)
+                    }
+                }
+            }
             None if item.style.overflow == Overflow::Visible => {
                 // a non-flexing item with a definite main size inside max stays frozen at base
                 if resolve_main(item.style.flex_basis).is_none()

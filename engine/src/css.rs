@@ -6757,6 +6757,8 @@ pub(crate) struct Style {
     pub height: Length,
     // width and height by a content keyword, which leaves the lengths auto for everything else
     pub(crate) content_size: [ContentSize; 2],
+    // min-width and min-height by a content keyword, the lengths then left auto
+    pub(crate) min_content_size: [ContentSize; 2],
     pub min_width: Length,
     pub max_width: Length,
     pub min_height: Length,
@@ -7071,6 +7073,7 @@ impl Style {
             width: Length::Auto,
             height: Length::Auto,
             content_size: [ContentSize::None; 2],
+            min_content_size: [ContentSize::None; 2],
             min_width: Length::Auto,
             max_width: Length::Auto,
             min_height: Length::Auto,
@@ -22566,6 +22569,7 @@ pub(crate) fn apply_try_tactic(
             std::mem::swap(&mut style.min_width, &mut style.min_height);
             std::mem::swap(&mut style.max_width, &mut style.max_height);
             style.content_size.swap(0, 1);
+            style.min_content_size.swap(0, 1);
             data.size_exprs.swap(0, 1);
             data.size_exprs.swap(2, 4);
             data.size_exprs.swap(3, 5);
@@ -23320,9 +23324,15 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
             style.height = from.height;
             style.content_size[1] = from.content_size[1];
         }
-        "min-width" => style.min_width = from.min_width,
+        "min-width" => {
+            style.min_width = from.min_width;
+            style.min_content_size[0] = from.min_content_size[0];
+        }
         "max-width" => style.max_width = from.max_width,
-        "min-height" => style.min_height = from.min_height,
+        "min-height" => {
+            style.min_height = from.min_height;
+            style.min_content_size[1] = from.min_content_size[1];
+        }
         "max-height" => style.max_height = from.max_height,
         "box-sizing" => style.box_sizing = from.box_sizing,
         "margin" => style.margin = from.margin,
@@ -26410,17 +26420,23 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "min-width" => {
             if let Some(length) = parse_length(value) {
                 style.min_width = length;
+                style.min_content_size[0] = ContentSize::None;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 2);
                 }
             } else if is_valid_anchor_expr(value, false) {
                 style.min_width = Length::Auto;
+                style.min_content_size[0] = ContentSize::None;
                 set_anchor_size(style, 2, value);
-            } else if matches!(
-                ascii_lower(value).as_ref(),
-                "none" | "min-content" | "max-content" | "fit-content"
-            ) {
+            } else if let Some(content) = match ascii_lower(value).as_ref() {
+                "none" => Some(ContentSize::None),
+                "fit-content" => Some(ContentSize::Fit),
+                "max-content" => Some(ContentSize::Max),
+                "min-content" => Some(ContentSize::Min),
+                _ => None,
+            } {
                 style.min_width = Length::Auto;
+                style.min_content_size[0] = content;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 2);
                 }
@@ -26448,17 +26464,23 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "min-height" => {
             if let Some(length) = parse_length(value) {
                 style.min_height = length;
+                style.min_content_size[1] = ContentSize::None;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 4);
                 }
             } else if is_valid_anchor_expr(value, false) {
                 style.min_height = Length::Auto;
+                style.min_content_size[1] = ContentSize::None;
                 set_anchor_size(style, 4, value);
-            } else if matches!(
-                ascii_lower(value).as_ref(),
-                "none" | "min-content" | "max-content" | "fit-content"
-            ) {
+            } else if let Some(content) = match ascii_lower(value).as_ref() {
+                "none" => Some(ContentSize::None),
+                "fit-content" => Some(ContentSize::Fit),
+                "max-content" => Some(ContentSize::Max),
+                "min-content" => Some(ContentSize::Min),
+                _ => None,
+            } {
                 style.min_height = Length::Auto;
+                style.min_content_size[1] = content;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 4);
                 }

@@ -10780,6 +10780,40 @@ mod tests {
     }
 
     #[test]
+    fn a_flex_item_keeps_a_content_keyword_min_width() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                body { margin: 0 }
+                .row { display: flex; width: 300px; height: 10px }
+                .row > .wide { width: 300px }
+                .row > .kept { overflow: hidden; flex: 0 1 0 }
+                i { display: inline-block; width: 60px; height: 10px }
+            </style>
+            <div class="row"><div class="wide" id="a"></div><div class="kept" id="fit" style="min-width: fit-content"><i></i><wbr><i></i><wbr><i></i></div></div>
+            <div class="row"><div class="wide"></div><div class="kept" id="min" style="min-width: min-content"><i></i><wbr><i></i><wbr><i></i></div></div>
+            <div class="row"><div class="wide"></div><div class="kept" id="max" style="min-width: max-content"><i></i><wbr><i></i><wbr><i></i></div></div>
+            <div class="row" style="width: 100px"><div class="wide"></div><div class="kept" id="room" style="min-width: fit-content"><i></i><wbr><i></i><wbr><i></i></div></div>
+            <div class="row"><div class="wide"></div><div class="kept" id="auto"><i></i><wbr><i></i><wbr><i></i></div></div>
+            <p id="status">idle</p>
+            <script>
+                const width = (id) => document.getElementById(id).getBoundingClientRect().width;
+                document.getElementById("status").textContent =
+                    ["a", "fit", "min", "max", "room", "auto"].map(width).join(",");
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some("120,180,60,180,100,0")
+        );
+    }
+
+    #[test]
     fn flex_layout_grows_shrinks_wraps_aligns_and_wraps_text_in_anonymous_items() {
         let mut browser = Browser::new(bundle(
             r##"<style>
