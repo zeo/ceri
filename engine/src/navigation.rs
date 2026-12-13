@@ -15272,7 +15272,14 @@ rustup</i></span></p>
             <pre id="c">  a   b
 c</pre>
             <table id="d"><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>
-            <div id="e" style="display:none">  kept   as is </div>"#,
+            <div id="e" style="display:none">  kept   as is </div>
+            <div id="f" style="display:flex"><span>a</span><span>b</span></div>
+            <div id="g">c<span style="float:left">d</span><span style="position:absolute">e</span>f</div>
+            <div id="h"><b>lost</b><i slot="s">slotted</i></div>
+            <script>
+              document.getElementById("h").attachShadow({ mode: "open" }).innerHTML =
+                '<span>shadow</span><slot name="s"></slot>';
+            </script>"#,
         ));
         browser.navigate("https://app.ceri.invalid/").unwrap();
         let read = |browser: &mut Browser, id: &str| {
@@ -15288,6 +15295,9 @@ c</pre>
         assert_eq!(read(&mut browser, "c"), "  a   b\nc");
         assert_eq!(read(&mut browser, "d"), "1\t2\n3");
         assert_eq!(read(&mut browser, "e"), "  kept   as is ");
+        assert_eq!(read(&mut browser, "f"), "a\nb");
+        assert_eq!(read(&mut browser, "g"), "c\nd\ne\nf");
+        assert_eq!(read(&mut browser, "h"), "slotted");
     }
 
     #[test]

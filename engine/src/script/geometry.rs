@@ -2789,6 +2789,13 @@ fn collect_rendered<'a>(
     use crate::Display;
     use crate::css::SpaceCollapse;
     let children = document.children(node);
+    // a shadow host shows the light children its slots take and none of the others
+    let host = document.shadow_root(node).is_some();
+    // the children of a flex or grid container are blocks, whatever display they ask for
+    let items_are_blocks = matches!(
+        own.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    );
     let styles = children
         .iter()
         .map(|&child| {
@@ -2798,6 +2805,9 @@ fn collect_rendered<'a>(
         })
         .collect::<Vec<_>>();
     for (index, &child) in children.iter().enumerate() {
+        if host && document.assigned_slot(child).is_none() {
+            continue;
+        }
         if let Some(text) = document.text(child) {
             if own.visibility != crate::css::Visibility::Visible {
                 continue;
@@ -2845,8 +2855,12 @@ fn collect_rendered<'a>(
             items.push(Rendered::LineFeed);
             continue;
         }
+        let blockified = items_are_blocks
+            || styled.0.float != crate::css::Float::None
+            || styled.0.position.is_out_of_flow();
         let breaks = match display {
             _ if element.name == "p" => 2,
+            _ if blockified => 1,
             Display::Block
             | Display::Flex
             | Display::Grid
