@@ -15301,6 +15301,36 @@ c</pre>
     }
 
     #[test]
+    fn a_property_registered_from_script_takes_its_initial_value_and_inheritance() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="outer" style="--gap: 7px"><p id="inner"></p></div>
+            <script>
+              const seen = [];
+              const attempt = (definition) => {
+                try { CSS.registerProperty(definition); seen.push("ok"); } catch (error) { seen.push(error.name); }
+              };
+              attempt({ name: "--gap", syntax: "<length>", inherits: false, initialValue: "3px" });
+              attempt({ name: "--gap", syntax: "<length>", inherits: false, initialValue: "3px" });
+              attempt({ name: "gap", inherits: false });
+              attempt({ name: "--size", syntax: "<length>", inherits: false });
+              attempt({ name: "--size", syntax: "<length>", inherits: false, initialValue: "red" });
+              attempt({ name: "--any", inherits: true });
+              attempt({ name: "--missing" });
+              globalThis.noted = seen.join("|");
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "noted + '|' + getComputedStyle(document.getElementById('inner')).getPropertyValue('--gap')"
+                )
+                .unwrap(),
+            "ok|InvalidModificationError|SyntaxError|SyntaxError|SyntaxError|ok|TypeError|3px"
+        );
+    }
+
+    #[test]
     fn a_page_goes_through_its_loading_states_and_events_in_order() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html><title>load events</title>

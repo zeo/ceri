@@ -121,6 +121,7 @@ pub(super) enum Native {
     EncodeUri(bool),
     CssEscape,
     CssSupports,
+    CssRegisterProperty,
     DecodeUri(bool),
     // annex B escape, or unescape for false
     Escape(bool),
@@ -1522,6 +1523,7 @@ fn init_errors_and_primitives(
     let css = plain(object_prototype);
     build.method(&css, "escape", Native::CssEscape, 1);
     build.method(&css, "supports", Native::CssSupports, 1);
+    build.method(&css, "registerProperty", Native::CssRegisterProperty, 1);
     let typed_om = super::typed_om::create(build, object_prototype, &css, globals);
     let webgl = super::webgl::create(build, object_prototype, globals);
     globals.push(("CSS", Value::Object(css)));
@@ -6487,6 +6489,53 @@ impl ScriptRuntime {
                     }
                 };
                 Ok(Value::Bool(supported))
+            }
+            Native::CssRegisterProperty => {
+                if !matches!(first, Value::Object(_)) {
+                    return Err(self.type_error("CSS.registerProperty takes a property definition"));
+                }
+                let read = |key: &str| self.member(first.clone(), key);
+                let (name, syntax, inherits, initial) = (
+                    read("name")?,
+                    read("syntax")?,
+                    read("inherits")?,
+                    read("initialValue")?,
+                );
+                if matches!(name, Value::Undefined) || matches!(inherits, Value::Undefined) {
+                    return Err(
+                        self.type_error("CSS.registerProperty needs the name and inherits members")
+                    );
+                }
+                let name = self.coerce_string(name)?;
+                let syntax = match syntax {
+                    Value::Undefined => "*".to_string(),
+                    syntax => self.coerce_string(syntax)?,
+                };
+                let initial = match initial {
+                    Value::Undefined => None,
+                    initial => Some(self.coerce_string(initial)?),
+                };
+                let registered = self.document.borrow_mut().register_property(
+                    &name,
+                    &syntax,
+                    inherits.truthy(),
+                    initial.as_deref(),
+                );
+                match registered {
+                    Ok(()) => Ok(Value::Undefined),
+                    Err(error) => {
+                        let kind = match error {
+                            crate::css::PropertyRegistrationError::AlreadyRegistered => {
+                                "InvalidModificationError"
+                            }
+                            _ => "SyntaxError",
+                        };
+                        Err(self.throw_value(super::dom_exception(
+                            kind,
+                            &format!("Failed to execute 'registerProperty' on 'CSS': {error}."),
+                        )))
+                    }
+                }
             }
             Native::DecodeUri(component) => {
                 let text = self.coerce_string(first)?;
