@@ -1183,6 +1183,17 @@ fn load_provider_request_at(
     request: &ResourceRequest,
     redirect_depth: usize,
 ) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
+    load_provider_document_at(provider, request, redirect_depth, None)
+}
+
+// a web document that came with an error status and a page of its own is the site's to show,
+// as its not found page is; `served` takes that status
+fn load_provider_document_at(
+    provider: &dyn ResourceProvider,
+    request: &ResourceRequest,
+    redirect_depth: usize,
+    served: Option<&Cell<u16>>,
+) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
     let Some(response) = provider.provide_response(request)? else {
         return Ok(None);
     };
@@ -1198,18 +1209,22 @@ fn load_provider_request_at(
         };
         let target = request.url().resolve(location)?;
         let request = redirect_navigation_request(request, target, response.status())?;
-        return load_provider_request_at(provider, &request, redirect_depth + 1);
+        return load_provider_document_at(provider, &request, redirect_depth + 1, served);
     }
+    let resource = Resource::new(response.mime_type().to_string(), response.body().to_vec());
     if !(200..300).contains(&response.status()) {
-        return Err(NavigationError::HttpStatus {
-            path: request.url().path().to_string(),
-            status: response.status(),
-        });
+        let own_page = request.url().is_web() && !resource.body.is_empty() && is_html(&resource);
+        match served.filter(|_| own_page) {
+            Some(served) => served.set(response.status()),
+            None => {
+                return Err(NavigationError::HttpStatus {
+                    path: request.url().path().to_string(),
+                    status: response.status(),
+                });
+            }
+        }
     }
-    Ok(Some((
-        request.url().clone(),
-        Resource::new(response.mime_type().to_string(), response.body().to_vec()),
-    )))
+    Ok(Some((request.url().clone(), resource)))
 }
 
 fn redirect_navigation_request(
@@ -2253,12 +2268,13 @@ impl Browser {
     fn load_resource_request(
         &self,
         request: &ResourceRequest,
+        served: &Cell<u16>,
     ) -> Result<LoadedResource, NavigationError> {
         let url = request.url();
         if self.web_mode || url.is_custom_origin() {
             if let Some(provider) = &self.resource_provider
                 && let Some((loaded_url, resource)) =
-                    load_provider_request_at(provider.as_ref(), request, 0)?
+                    load_provider_document_at(provider.as_ref(), request, 0, Some(served))?
             {
                 return Ok(LoadedResource {
                     url: loaded_url,
@@ -2304,16 +2320,19 @@ impl Browser {
     fn load_navigation_request(
         &self,
         request: &ResourceRequest,
+        served: &Cell<u16>,
     ) -> Result<LoadedResource, NavigationError> {
         if request.method() == "GET" {
-            return self.load_resource_request(request);
+            return self.load_resource_request(request, served);
         }
         let Some(provider) = &self.resource_provider else {
             return Err(NavigationError::ResourceProvider(
                 "non-GET navigation requires a resource provider".to_string(),
             ));
         };
-        let Some((url, resource)) = load_provider_request_at(provider.as_ref(), request, 0)? else {
+        let Some((url, resource)) =
+            load_provider_document_at(provider.as_ref(), request, 0, Some(served))?
+        else {
             return Err(NavigationError::ResourceNotFound(
                 request.url().path().to_string(),
             ));
@@ -2402,9 +2421,15 @@ impl Browser {
             return Err(NavigationError::WrongOrigin);
         }
         let sent = crate::netlog::send();
-        let loaded = self.load_navigation_request(&request);
+        let served = Cell::new(200);
+        let loaded = self.load_navigation_request(&request, &served);
+        let served = served.get();
         crate::netlog::record_navigation(sent, &request, self.next_document_id, || {
-            recorded(&requested_url, &loaded)
+            let mut reply = recorded(&requested_url, &loaded)?;
+            if loaded.is_ok() {
+                reply.status = served;
+            }
+            Ok(reply)
         });
         let LoadedResource { url, resource } = match loaded {
             Ok(resource) => resource,
@@ -2561,13 +2586,21 @@ impl Browser {
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
         });
-        self.last_navigation_failure = None;
+        let answered = match served {
+            200 => NavigationStatus::Loaded,
+            status => NavigationStatus::ErrorPage { status },
+        };
+        self.last_navigation_failure = answered.is_error().then(|| NavigationFailure {
+            url: url.clone(),
+            status: served,
+            detail: format!("the site answered HTTP {served} with a page of its own"),
+        });
         self.hovered_node = None;
         self.hovered_thumb = None;
         self.commit_new_document(url, commit);
         Ok(self
             .follow_pending_navigations(redirect_depth)?
-            .unwrap_or(NavigationStatus::Loaded))
+            .unwrap_or(answered))
     }
 
     pub fn current_url(&self) -> Option<&AppUrl> {
@@ -10972,6 +11005,29 @@ mod tests {
             failure.detail,
             "resource provider failed: transport unavailable"
         );
+    }
+
+    #[test]
+    fn a_web_page_served_with_an_error_status_is_shown_as_the_site_made_it() {
+        let provider = Rc::new(StatusProvider {
+            status: 404,
+            paths: Rc::default(),
+        });
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), provider)
+            .with_web_mode(true);
+        assert_eq!(
+            browser.navigate("https://example.test/missing").unwrap(),
+            NavigationStatus::ErrorPage { status: 404 }
+        );
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "document.body.textContent + '|' + document.getElementById('recovery')"
+                )
+                .unwrap(),
+            "upstream status|null"
+        );
+        assert_eq!(browser.last_navigation_failure().unwrap().status, 404);
     }
 
     #[test]
