@@ -2773,6 +2773,39 @@ impl ScriptRuntime {
             .collect()
     }
 
+    // an element's data attributes as its dataset names them, in attribute order
+    pub(super) fn dataset_items(&self, dataset: &Value) -> Vec<(String, String)> {
+        let Value::Dataset(handle) = dataset else {
+            return Vec::new();
+        };
+        let document = self.document.borrow();
+        let Some(element) = document.element(handle.id) else {
+            return Vec::new();
+        };
+        element
+            .attrs
+            .iter()
+            .filter_map(|(name, value)| {
+                let rest = name.strip_prefix("data-")?;
+                if rest.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    return None;
+                }
+                let mut key = String::with_capacity(rest.len());
+                let mut characters = rest.chars().peekable();
+                while let Some(character) = characters.next() {
+                    match characters.peek() {
+                        Some(next) if character == '-' && next.is_ascii_lowercase() => {
+                            key.push(next.to_ascii_uppercase());
+                            characters.next();
+                        }
+                        _ => key.push(character),
+                    }
+                }
+                Some((key, value.clone()))
+            })
+            .collect()
+    }
+
     // whether one of the value's prototypes has the property
     pub(super) fn inherits(&self, target: &Value, key: &str) -> bool {
         let mut current = self.prototype_of(target);
@@ -3116,6 +3149,11 @@ impl ScriptRuntime {
                 .into_iter()
                 .map(|(key, item)| (key, Value::String(item.into())))
                 .collect()),
+            Value::Dataset(_) => Ok(self
+                .dataset_items(source)
+                .into_iter()
+                .map(|(key, item)| (key, Value::String(item.into())))
+                .collect()),
             other => enumerable_object_properties(other.clone()),
         }
     }
@@ -3208,7 +3246,7 @@ impl ScriptRuntime {
             return self.own_enumerable_keys(value);
         }
         match value {
-            Value::Storage(_) => self.own_enumerable_keys(value),
+            Value::Storage(_) | Value::Dataset(_) => self.own_enumerable_keys(value),
             Value::Object(object) => {
                 // fast path: if no prototype in the chain has enumerable keys (the common case
                 // with Object.prototype), no shadowing is possible and no HashSet is needed

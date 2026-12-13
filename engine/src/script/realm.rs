@@ -3729,6 +3729,11 @@ impl ScriptRuntime {
                 .into_iter()
                 .find(|(item_key, _)| item_key == key)
                 .map(|(_, item)| Property::data(Value::String(item.into()))),
+            Value::Dataset(_) => self
+                .dataset_items(value)
+                .into_iter()
+                .find(|(item_key, _)| item_key == key)
+                .map(|(_, item)| Property::data(Value::String(item.into()))),
             _ => None,
         })
     }
@@ -3879,6 +3884,11 @@ impl ScriptRuntime {
             Value::TypedArray(_) => Vec::new(),
             Value::Storage(_) if !symbols => self
                 .storage_items(value)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect(),
+            Value::Dataset(_) if !symbols => self
+                .dataset_items(value)
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect(),

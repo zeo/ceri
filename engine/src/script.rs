@@ -23370,6 +23370,39 @@ mod tests {
     }
 
     #[test]
+    fn a_dataset_lists_its_entries_to_keys_spread_and_json() {
+        let document = document(
+            r#"<p id="out" data-one="1" title="t" data-two-words="2" data-x-="3" data-Up="4" data--b="5"></p>"#,
+        );
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const p = document.getElementById("out");
+                const walked = [];
+                for (const key in p.dataset) walked.push(key);
+                const own = Object.getOwnPropertyDescriptor(p.dataset, "twoWords");
+                p.textContent = [
+                    Object.keys(p.dataset).join(),
+                    JSON.stringify({ ...p.dataset }),
+                    JSON.stringify(p.dataset),
+                    walked.join(),
+                    own.value + own.enumerable,
+                    Object.getOwnPropertyDescriptor(p.dataset, "title"),
+                ].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                r#"one,twoWords,x-,up,B|{"one":"1","twoWords":"2","x-":"3","up":"4","B":"5"}|{"one":"1","twoWords":"2","x-":"3","up":"4","B":"5"}|one,twoWords,x-,up,B|2true|"#
+            )
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
