@@ -3339,6 +3339,7 @@ impl ScriptRuntime {
         });
         self.attribute_handlers.retain(|(node, _), _| !gone(*node));
         self.custom_states.retain(|node, _| !gone(*node));
+        self.nonces.retain(|node, _| !gone(*node));
         self.control_values.retain(|node, _| !gone(*node));
         let checked_before = self.control_checked.len();
         self.control_checked.retain(|node, _| !gone(*node));
