@@ -1376,6 +1376,9 @@ impl ScriptRuntime {
 
     // innerText: the text as the page lays it out, or the text content of what is not rendered
     pub(super) fn rendered_text(&mut self, node: NodeId) -> String {
+        if !self.document.borrow().is_connected(node) {
+            return self.document.borrow().text_content(node);
+        }
         let collected = self.with_computed_styles(|stylesheet, document, state| {
             let style = |target: NodeId| stylesheet.computed_style(document, target, state);
             let own = style(node)?;
@@ -1384,7 +1387,7 @@ impl ScriptRuntime {
                     && style(ancestor)
                         .is_none_or(|(style, _)| style.display == crate::Display::None)
             });
-            if !document.is_connected(node) || own.0.display == crate::Display::None || hidden {
+            if own.0.display == crate::Display::None || hidden {
                 return None;
             }
             let child = |node: NodeId, parent: &crate::css::Style, font_size: f32| {
