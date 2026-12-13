@@ -1026,12 +1026,13 @@ fn build_shaping_plan(
         return plan;
     }
 
-    let mut gsub_features = [*b"ccmp", *b"locl", *b"liga", *b"clig", *b"calt"]
+    // required ligatures apply in every script, as harfbuzz has them; icon fonts such as
+    // material icons turn their names into glyphs with nothing else
+    let mut gsub_features = [*b"ccmp", *b"locl", *b"rlig", *b"liga", *b"clig", *b"calt"]
         .map(|tag| (tag, 1))
         .to_vec();
     if script == ScriptHint::Arabic {
-        gsub_features
-            .extend([*b"isol", *b"init", *b"medi", *b"fina", *b"rlig"].map(|tag| (tag, 1)));
+        gsub_features.extend([*b"isol", *b"init", *b"medi", *b"fina"].map(|tag| (tag, 1)));
     }
     let mut gpos_features = [*b"kern", *b"mark", *b"mkmk", *b"dist", *b"abvm", *b"blwm"]
         .map(|tag| (tag, 1))
@@ -3884,6 +3885,45 @@ mod tests {
         assert_eq!((shaped[1].offset, shaped[1].y_offset), (-500.0, 200.0));
         // comp 1: (450 - 50 - 600, 750 - 500) = (-200, 250)
         assert_eq!((shaped[2].offset, shaped[2].y_offset), (-200.0, 250.0));
+    }
+
+    #[test]
+    fn required_ligatures_form_in_latin_text_even_with_common_ligatures_off() {
+        // glyphs: 0=.notdef, 1='a', 2='b', 3=ab under rlig alone, as icon fonts set them
+        let mut lig_sub = Vec::new();
+        let lig_cov = build_cov_f1(&[1]);
+        let mut lig_set = Vec::new();
+        push_u16(&mut lig_set, 1);
+        push_u16(&mut lig_set, 4);
+        push_u16(&mut lig_set, 3);
+        push_u16(&mut lig_set, 2);
+        push_u16(&mut lig_set, 2);
+        let cov_off = 8_u16;
+        let set_off = cov_off + lig_cov.len() as u16;
+        push_u16(&mut lig_sub, 1);
+        push_u16(&mut lig_sub, cov_off);
+        push_u16(&mut lig_sub, 1);
+        push_u16(&mut lig_sub, set_off);
+        lig_sub.extend(lig_cov);
+        lig_sub.extend(lig_set);
+        let gsub = build_ot_layout(*b"latn", &[(*b"rlig", vec![0])], &[(4, 0, vec![lig_sub])]);
+        let face = build_test_font(
+            &[(b'a' as u16, 1), (b'b' as u16, 2)],
+            &[500, 300, 300, 600],
+            None,
+            Some(gsub),
+            None,
+        );
+        let shaper = Shaper::new(&face);
+        let glyphs = |overrides: &[Feature]| -> Vec<u16> {
+            shaper
+                .shape(&['a', 'b'], overrides)
+                .iter()
+                .map(|glyph| glyph.glyph)
+                .collect()
+        };
+        assert_eq!(glyphs(&[]), [3]);
+        assert_eq!(glyphs(&[(*b"liga", 0), (*b"clig", 0)]), [3]);
     }
 
     fn build_single_sub_f2(pairs: &[(u16, u16)]) -> Vec<u8> {
