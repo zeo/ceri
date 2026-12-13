@@ -2212,7 +2212,7 @@ impl Browser {
                 &joined_sheets(&inputs.sheets),
                 self.user_stylesheet.as_deref(),
             );
-            let (parsed, _) = Stylesheet::parse_recovering(&text);
+            let (parsed, _) = page_sheet(&text, &inputs.sheets);
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
@@ -2504,7 +2504,7 @@ impl Browser {
         }
         runtime.report_refusals();
         let css_text = join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
-        let (parsed_stylesheet, dropped_rules) = Stylesheet::parse_recovering(&css_text);
+        let (parsed_stylesheet, dropped_rules) = page_sheet(&css_text, &sheets);
         for dropped in dropped_rules {
             runtime.report(format!("dropped CSS rule: {dropped}"));
         }
@@ -2605,7 +2605,7 @@ impl Browser {
                 &joined_sheets(&inputs.sheets),
                 self.user_stylesheet.as_deref(),
             );
-            let (parsed, _) = Stylesheet::parse_recovering(&text);
+            let (parsed, _) = page_sheet(&text, &inputs.sheets);
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
@@ -5448,9 +5448,14 @@ fn is_html(resource: &Resource) -> bool {
 }
 
 pub(crate) type LoadResource<'a> = &'a dyn Fn(&AppUrl) -> Result<Resource, NavigationError>;
-// the last is whether the sheet is a shadow tree's own, whose style rules reach that tree and
-// its host and nothing in the page
-pub(crate) type SheetSource = (Option<String>, StylesheetSource, Option<String>, bool);
+// the last is the shadow root a sheet is inside, whose style rules reach that tree and its
+// host and nothing in the page
+pub(crate) type SheetSource = (
+    Option<String>,
+    StylesheetSource,
+    Option<String>,
+    Option<NodeId>,
+);
 
 // the stylesheet elements a document has, with their nonces and media, in tree order
 pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
@@ -5465,8 +5470,8 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
                 }
                 _ => source,
             };
-            let scoped = !matches!(source, StylesheetSource::External(_))
-                && document.shadow_host(document.tree_root(node)).is_some();
+            let root = document.tree_root(node);
+            let scoped = document.shadow_host(root).is_some().then_some(root);
             (
                 document.attribute(node, "nonce").map(str::to_string),
                 source,
@@ -5595,6 +5600,23 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
 }
 
 // the sheets as one text, each inside its element's media query when that has one
+// the page's sheet from its text, knowing which shadow tree each link inside one styles; a
+// style element inside one is read from the tree itself
+fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<String>) {
+    let (mut stylesheet, dropped) = Stylesheet::parse_recovering(text);
+    stylesheet.set_tree_links(
+        sheets
+            .iter()
+            .filter_map(|((_, source, _, root), text)| {
+                matches!(source, StylesheetSource::External(_))
+                    .then(|| Some(((*root)?, text.clone())))
+                    .flatten()
+            })
+            .collect(),
+    );
+    (stylesheet, dropped)
+}
+
 fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
     sheets
         .iter()
@@ -5603,8 +5625,8 @@ fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
             // a shadow tree's sheet still names keyframes and fonts for the page and tells
             // it what moves, while its style rules are held to a scope nothing is in
             let text: std::borrow::Cow<'_, str> = match scoped {
-                true => format!("@scope (:not(*)) {{\n{text}\n}}").into(),
-                false => text.as_str().into(),
+                Some(_) => format!("@scope (:not(*)) {{\n{text}\n}}").into(),
+                None => text.as_str().into(),
             };
             Some(match media.as_deref().map(str::trim) {
                 None | Some("") => text,
@@ -5832,7 +5854,7 @@ pub(crate) fn refresh_stylesheet(
         };
         sheets.push((source, text));
     }
-    let (stylesheet, dropped) = Stylesheet::parse_recovering(&joined_sheets(&sheets));
+    let (stylesheet, dropped) = page_sheet(&joined_sheets(&sheets), &sheets);
     inputs.notes.extend(
         dropped
             .into_iter()
@@ -15091,6 +15113,41 @@ rustup</i></span></p>
             })
             .unwrap();
         assert_eq!(browser.evaluate_script("inner.offsetWidth").unwrap(), "110");
+    }
+
+    #[test]
+    fn a_link_inside_a_shadow_tree_styles_that_tree_and_not_the_page() {
+        let mut resources = bundle(
+            r#"<!doctype html><body><div id="host"></div><u id="outer"></u>
+            <script>
+              const root = document.getElementById("host").attachShadow({ mode: "open" });
+              root.innerHTML = '<link rel="stylesheet" href="/s.css"><style>u { height: 4px }</style><u></u>';
+              globalThis.inner = root.querySelector("u");
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/s.css",
+                "text/css",
+                b":host { display: block; width: 70px } u { display: block; width: 50px; height: 9px }"
+                    .to_vec(),
+            )
+            .unwrap();
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(100).unwrap();
+        let mut seen = |script: &str| browser.evaluate_script(script).unwrap();
+        assert_eq!(
+            seen(
+                "[inner.offsetWidth, inner.offsetHeight, document.getElementById('host').offsetWidth, \
+                 document.getElementById('outer').offsetWidth].join()"
+            ),
+            "50,4,70,0"
+        );
+        assert_eq!(
+            seen("root.querySelector('link').remove(); inner.offsetWidth"),
+            "0"
+        );
     }
 
     #[test]

@@ -7242,6 +7242,8 @@ pub struct Stylesheet {
     media: Vec<Rc<crate::media::MediaQueryList>>,
     // shadow root style elements, by their text
     shadow_sheets: RefCell<HashMap<String, Rc<Stylesheet>>>,
+    // the sheets that links inside shadow trees loaded, each with the root of its tree
+    tree_links: Vec<(NodeId, String)>,
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
@@ -9919,6 +9921,7 @@ impl Stylesheet {
             starting_transitions: RefCell::default(),
             registered_properties,
             shadow_sheets: RefCell::default(),
+            tree_links: Vec::new(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
             scope_chains,
@@ -13938,9 +13941,21 @@ impl Stylesheet {
             .collect()
     }
 
-    // the parsed style elements of a shadow root, parsed once per distinct text
+    pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
+        self.tree_links = links;
+    }
+
+    // the parsed sheets of a shadow root, its links' before its style elements', parsed once
+    // per distinct text
     fn shadow_sheet(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
-        let text = document.shadow_style_text(root);
+        let text = self
+            .tree_links
+            .iter()
+            .filter(|(tree, _)| *tree == root)
+            .map(|(_, linked)| linked.clone())
+            .chain([document.shadow_style_text(root)])
+            .collect::<Vec<_>>()
+            .join("\n");
         if text.trim().is_empty() {
             return None;
         }
