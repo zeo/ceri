@@ -3454,10 +3454,16 @@ impl ScriptRuntime {
     // the arguments of append, before and friends as one node: strings become text and
     // several values gather in a fragment
     fn nodes_from_arguments(&mut self, arguments: &[Value]) -> Result<NodeId, ScriptError> {
-        let nodes = arguments
-            .iter()
-            .map(|value| child_node_from_value(self, value))
-            .collect::<Vec<_>>();
+        let mut nodes = Vec::with_capacity(arguments.len());
+        for value in arguments {
+            nodes.push(match value.resolve() {
+                Value::Element(handle) => handle.id,
+                value => {
+                    let text = self.coerce_string(value)?;
+                    self.document.borrow_mut().create_text(text)
+                }
+            });
+        }
         if let [node] = nodes[..] {
             return Ok(node);
         }
@@ -7213,7 +7219,34 @@ impl ScriptRuntime {
         value: Value,
     ) -> Result<(), ScriptError> {
         let truthy = value.truthy();
-        let value_string = value.string_value();
+        // the members that take text make it the way script would, with the value's own
+        // toString; any other keeps the value, which need not have a text form at all
+        let takes_text = matches!(
+            (object.resolve(), property),
+            (
+                Value::Element(_),
+                "nodeValue"
+                    | "data"
+                    | "textContent"
+                    | "className"
+                    | "id"
+                    | "innerHTML"
+                    | "outerHTML"
+                    | "value"
+                    | "defaultValue"
+                    | "text"
+                    | "selectionDirection",
+            ) | (Value::Dataset(_) | Value::Storage(_) | Value::Style(_), _)
+                | (Value::ClassList(_) | Value::RelList(_), "value")
+                | (Value::AnimatedClass(_), "baseVal")
+                | (Value::Window, "location")
+                | (Value::Location(_), "href")
+        );
+        let value_string = if takes_text {
+            self.coerce_string(value.clone())?
+        } else {
+            value.string_value()
+        };
         let updated = match object.resolve() {
             Value::Object(object) => {
                 object.borrow_mut().insert(property.to_string(), value);
@@ -9036,7 +9069,8 @@ impl ScriptRuntime {
         let has_range = arguments.len() >= 3;
         let replacement = arguments
             .first()
-            .map(Value::string_value)
+            .map(|value| self.coerce_string(value.clone()))
+            .transpose()?
             .unwrap_or_default();
         let replacement_units = replacement.encode_utf16().collect::<Vec<_>>();
         let (start, end) = if has_range {
@@ -9051,7 +9085,8 @@ impl ScriptRuntime {
         };
         let mode = arguments
             .get(3)
-            .map(Value::string_value)
+            .map(|value| self.coerce_string(value.clone()))
+            .transpose()?
             .unwrap_or_else(|| "preserve".to_string());
         if !matches!(mode.as_str(), "select" | "start" | "end" | "preserve") {
             return Err(runtime_error(
@@ -10339,7 +10374,8 @@ impl ScriptRuntime {
             Builtin::DocumentGetElementById => {
                 let id = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 Ok(self
                     .document
@@ -10350,7 +10386,8 @@ impl ScriptRuntime {
             Builtin::DocumentQuerySelector => {
                 let selector = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let state = self.selector_state(self.hovered_node);
                 let root = self.document.borrow().root();
@@ -10364,7 +10401,8 @@ impl ScriptRuntime {
             Builtin::DocumentQuerySelectorAll => {
                 let selector = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let state = self.selector_state(self.hovered_node);
                 let root = self.document.borrow().root();
@@ -10381,7 +10419,8 @@ impl ScriptRuntime {
             Builtin::DocumentCreateElement => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 if name.is_empty() {
                     return Err(runtime_error("element name must not be empty"));
@@ -10442,7 +10481,8 @@ impl ScriptRuntime {
             Builtin::DocumentCreateTextNode => {
                 let text = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let node = self.document.borrow_mut().create_text(text);
                 Ok(self.node_value(node))
@@ -10601,7 +10641,8 @@ impl ScriptRuntime {
             Builtin::WorkerAddEventListener(worker) => {
                 let event = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 let options = listener_options(&arguments)?;
@@ -10633,7 +10674,8 @@ impl ScriptRuntime {
             Builtin::WorkerRemoveEventListener(worker) => {
                 let event = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 if !is_callable(&callback.resolve()) {
@@ -10770,7 +10812,8 @@ impl ScriptRuntime {
             Builtin::LocationAssign => {
                 let reference = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
                 self.request_location_navigation(reference, false);
                 Ok(Value::Undefined)
@@ -10778,7 +10821,8 @@ impl ScriptRuntime {
             Builtin::LocationReplace => {
                 let reference = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
                 self.request_location_navigation(reference, true);
                 Ok(Value::Undefined)
@@ -10884,7 +10928,8 @@ impl ScriptRuntime {
                     .unwrap_or(start);
                 let direction = arguments
                     .get(2)
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 self.set_text_selection(node, start, end, selection_direction(&direction))?;
                 Ok(Value::Undefined)
@@ -10931,7 +10976,8 @@ impl ScriptRuntime {
                 let text = self.text_node_data(&handle)?;
                 let replacement = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let length = utf16_len(&text);
                 self.replace_text_node_data_for_handle(&handle, length, length, &replacement)?;
@@ -10943,7 +10989,8 @@ impl ScriptRuntime {
                 let offset = Self::character_data_offset(&arguments, 0, length)?;
                 let replacement = arguments
                     .get(1)
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 self.replace_text_node_data_for_handle(&handle, offset, offset, &replacement)?;
                 Ok(Value::Undefined)
@@ -10968,7 +11015,8 @@ impl ScriptRuntime {
                 let count = Self::character_data_count(&arguments, 1)?;
                 let replacement = arguments
                     .get(2)
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 self.replace_text_node_data_for_handle(
                     &handle,
@@ -10999,7 +11047,8 @@ impl ScriptRuntime {
             Builtin::ElementSetCustomValidity(handle) => {
                 let message = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 self.set_custom_validity(handle.id, message);
                 Ok(Value::Undefined)
@@ -11008,7 +11057,8 @@ impl ScriptRuntime {
                 let node = handle.id;
                 let kind = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 match kind.as_str() {
                     "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
@@ -11058,7 +11108,8 @@ impl ScriptRuntime {
             Builtin::StorageGetItem(storage) => {
                 let key = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
                 Ok(storage
                     .borrow()
@@ -11071,11 +11122,13 @@ impl ScriptRuntime {
             Builtin::StorageSetItem(storage) => {
                 let key = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
                 let value = arguments
                     .get(1)
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
                 // a page that fills its storage expects the error every browser throws for it
                 let full = if key.len() > MAX_STORAGE_TEXT_BYTES {
@@ -11101,7 +11154,8 @@ impl ScriptRuntime {
             Builtin::StorageRemoveItem(storage) => {
                 let key = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
                 storage.borrow_mut().values.remove(&key);
                 Ok(Value::Undefined)
@@ -11232,7 +11286,8 @@ impl ScriptRuntime {
             Builtin::FormDataAppend(form_data) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let value = form_data_entry(arguments.get(1), form_data_filename(arguments.get(2)));
                 form_data.borrow_mut().pairs.push((name, value));
@@ -11241,7 +11296,8 @@ impl ScriptRuntime {
             Builtin::FormDataDelete(form_data) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 form_data
                     .borrow_mut()
@@ -11252,7 +11308,8 @@ impl ScriptRuntime {
             Builtin::FormDataGet(form_data) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 Ok(form_data
                     .borrow()
@@ -11265,7 +11322,8 @@ impl ScriptRuntime {
             Builtin::FormDataGetAll(form_data) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 Ok(Self::new_array(
                     form_data
@@ -11280,7 +11338,8 @@ impl ScriptRuntime {
             Builtin::FormDataHas(form_data) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 Ok(Value::Bool(
                     form_data
@@ -11293,7 +11352,8 @@ impl ScriptRuntime {
             Builtin::FormDataSet(form_data) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let value = form_data_entry(arguments.get(1), form_data_filename(arguments.get(2)));
                 let mut form_data = form_data.borrow_mut();
@@ -11883,7 +11943,8 @@ impl ScriptRuntime {
             Builtin::ResponseRedirectConstructor => {
                 let reference = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .ok_or_else(|| runtime_error("Response.redirect requires a URL"))?;
                 let base = self.base_url.clone().unwrap_or_else(|| {
                     AppUrl::parse("https://app.ceri.invalid/")
@@ -12156,7 +12217,8 @@ impl ScriptRuntime {
             Builtin::AbortSignalAddEventListener(signal) => {
                 let event = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 if matches!(callback, Value::Null | Value::Undefined) {
@@ -12244,7 +12306,8 @@ impl ScriptRuntime {
             Builtin::CeriQuery => {
                 let request = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let Some(info) = self.host_runtime_info.clone() else {
                     return Ok(Value::Promise(
@@ -12376,7 +12439,8 @@ impl ScriptRuntime {
             Builtin::ElementInsertAdjacentHtml(anchor) => {
                 let position = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if !matches!(
@@ -12387,7 +12451,8 @@ impl ScriptRuntime {
                 }
                 let source = arguments
                     .get(1)
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let (parent, reference) = {
                     let document = self.document.borrow();
@@ -12467,11 +12532,13 @@ impl ScriptRuntime {
             Builtin::ElementSetAttribute(handle) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let value = arguments
                     .get(1)
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 self.set_element_attribute(&handle, &name, value);
                 Ok(Value::Undefined)
@@ -12479,7 +12546,8 @@ impl ScriptRuntime {
             Builtin::ElementRemoveAttribute(handle) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 self.remove_element_attribute(&handle, &name);
                 Ok(Value::Undefined)
@@ -12487,7 +12555,8 @@ impl ScriptRuntime {
             Builtin::ElementGetAttribute(handle) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 Ok(self
                     .document
@@ -12500,7 +12569,8 @@ impl ScriptRuntime {
             Builtin::ElementQuerySelector(handle) => {
                 let selector = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let node = handle.id;
                 let state = self.selector_state(self.hovered_node);
@@ -12514,7 +12584,8 @@ impl ScriptRuntime {
             Builtin::ElementQuerySelectorAll(handle) => {
                 let selector = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let node = handle.id;
                 let state = self.selector_state(self.hovered_node);
@@ -12544,7 +12615,8 @@ impl ScriptRuntime {
             Builtin::IteratorJoin(iterator) => {
                 let separator = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_else(|| ",".to_string());
                 let iterator = iterator.borrow();
                 let joined = iterator.values[iterator.index..]
@@ -12559,24 +12631,24 @@ impl ScriptRuntime {
             }
             Builtin::TokenListAdd(handle, kind) => {
                 for argument in arguments {
-                    let token = class_name(&argument)?;
+                    let token = class_name(&self.coerce_string(argument.clone())?)?;
                     self.token_list_add(&handle, kind, &token)?;
                 }
                 Ok(Value::Undefined)
             }
             Builtin::TokenListRemove(handle, kind) => {
                 for argument in arguments {
-                    let token = class_name(&argument)?;
+                    let token = class_name(&self.coerce_string(argument.clone())?)?;
                     self.token_list_remove(&handle, kind, &token)?;
                 }
                 Ok(Value::Undefined)
             }
             Builtin::TokenListContains(handle, kind) => {
-                let token = first_class_name(&arguments)?;
+                let token = class_name(&self.coerce_string(first_class_name(&arguments)?)?)?;
                 Ok(Value::Bool(self.token_list_contains(&handle, kind, &token)))
             }
             Builtin::TokenListToggle(handle, kind) => {
-                let token = first_class_name(&arguments)?;
+                let token = class_name(&self.coerce_string(first_class_name(&arguments)?)?)?;
                 let force = arguments.get(1).map(Value::truthy);
                 Ok(Value::Bool(self.token_list_toggle(&handle, kind, &token, force)?))
             }
@@ -12593,8 +12665,8 @@ impl ScriptRuntime {
             }
             // the new token takes the place of the old one, or goes if it is there already
             Builtin::TokenListReplace(handle, kind) => {
-                let old = first_class_name(&arguments)?;
-                let new = class_name(arguments.get(1).unwrap_or(&Value::Undefined))?;
+                let old = class_name(&self.coerce_string(first_class_name(&arguments)?)?)?;
+                let new = class_name(&self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?)?;
                 let tokens = self.token_list_values(&handle, kind.attr_name());
                 let found = tokens
                     .iter()
@@ -12654,7 +12726,8 @@ impl ScriptRuntime {
             Builtin::TokenListSupports(handle, TokenAttr::Rel) => {
                 let token = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let tag = self
                     .document
@@ -12675,7 +12748,8 @@ impl ScriptRuntime {
             Builtin::StyleGetPropertyValue(handle) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 Ok(Value::String(
                     self.element_style_property(&handle, &name)
@@ -12684,10 +12758,14 @@ impl ScriptRuntime {
                 ))
             }
             Builtin::StyleSetProperty(handle) => {
-                let mut arguments = arguments.into_iter().map(|value| match value {
-                    Value::Undefined | Value::Null => String::new(),
-                    value => value.string_value(),
-                });
+                let mut texts = Vec::with_capacity(arguments.len());
+                for value in arguments {
+                    texts.push(match value {
+                        Value::Undefined | Value::Null => String::new(),
+                        value => self.coerce_string(value)?,
+                    });
+                }
+                let mut arguments = texts.into_iter();
                 let name = arguments.next().unwrap_or_default();
                 let mut value = arguments.next().unwrap_or_default();
                 if !value.is_empty() && arguments.next().is_some_and(|p| p == "important") {
@@ -12699,7 +12777,8 @@ impl ScriptRuntime {
             Builtin::StyleRemoveProperty(handle) => {
                 let name = arguments
                     .first()
-                    .map(Value::string_value)
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
                     .unwrap_or_default();
                 let previous = self
                     .element_style_property(&handle, &name)
@@ -13749,17 +13828,6 @@ fn rel_list_supports(tag: &str, token: &str) -> bool {
     }
 }
 
-// a script value as a node to insert: nodes as they are, anything else as new text
-fn child_node_from_value(runtime: &ScriptRuntime, value: &Value) -> NodeId {
-    match value.resolve() {
-        Value::Element(handle) => handle.id,
-        value => runtime
-            .document
-            .borrow_mut()
-            .create_text(value.string_value()),
-    }
-}
-
 fn collect_sequential_focus_nodes(
     node: &AccessibilityNode,
     order: &mut usize,
@@ -14172,7 +14240,8 @@ impl ScriptRuntime {
         let store_names = indexed_db_store_names(arguments.first())?;
         let mode = arguments
             .get(1)
-            .map(Value::string_value)
+            .map(|value| self.coerce_string(value.clone()))
+            .transpose()?
             .unwrap_or_else(|| "readonly".to_string())
             .to_ascii_lowercase();
         if !matches!(mode.as_str(), "readonly" | "readwrite") {
@@ -18901,8 +18970,7 @@ fn encode_form_component(value: &str) -> String {
     encoded
 }
 
-fn class_name(value: &Value) -> Result<String, ScriptError> {
-    let class = value.string_value();
+fn class_name(class: &str) -> Result<String, ScriptError> {
     let trimmed = class.trim();
     if trimmed.is_empty()
         || trimmed
@@ -18916,11 +18984,11 @@ fn class_name(value: &Value) -> Result<String, ScriptError> {
     Ok(trimmed.to_string())
 }
 
-fn first_class_name(arguments: &[Value]) -> Result<String, ScriptError> {
+fn first_class_name(arguments: &[Value]) -> Result<Value, ScriptError> {
     arguments
         .first()
+        .cloned()
         .ok_or_else(|| runtime_error("classList method requires a class name"))
-        .and_then(class_name)
 }
 
 // Array.prototype.join(",") without running script; a cycle prints as empty, as join does
@@ -22902,6 +22970,61 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("push,add,now,make|2|a b|number|t")
+        );
+    }
+
+    #[test]
+    fn dom_text_arguments_use_the_value_s_own_to_string() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const label = () => "unused";
+                label.toString = () => "Log in";
+                const boxed = { toString: () => "Log in" };
+                const got = [];
+                for (const value of [label, boxed]) {
+                    got.push(document.createTextNode(value).data);
+                    const text = document.createTextNode("");
+                    text.data = value;
+                    got.push(text.data);
+                    const span = document.createElement("span");
+                    span.textContent = value;
+                    got.push(span.textContent);
+                    span.setAttribute("title", value);
+                    got.push(span.getAttribute("title"));
+                    span.append(value);
+                    got.push(span.lastChild.data);
+                    span.title = value;
+                    got.push(span.title);
+                    span.innerHTML = value;
+                    got.push(span.innerHTML);
+                    got.push(document.createComment(value).data);
+                    span.dataset.label = value;
+                    got.push(span.dataset.label);
+                    span.style.setProperty("--label", value);
+                    got.push(span.style.getPropertyValue("--label"));
+                    span.before(value);
+                    span.insertAdjacentText("beforeend", value);
+                    got.push(span.lastChild.data);
+                    span.insertAdjacentHTML("beforeend", value);
+                    got.push(span.lastChild.data);
+                }
+                const marked = document.createElement("span");
+                marked.classList.add({ toString: () => "on" });
+                got.push(marked.className === "on" ? "Log in" : marked.className);
+                let thrown = "";
+                try { document.createTextNode(Symbol("s")); } catch (error) { thrown = error.name; }
+                document.getElementById("out").textContent =
+                    got.filter((text) => text !== "Log in").join("|") + " wrong of " + got.length + ", " + thrown;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(" wrong of 25, TypeError")
         );
     }
 

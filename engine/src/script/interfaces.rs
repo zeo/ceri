@@ -1952,17 +1952,6 @@ impl ScriptRuntime {
         this: &Value,
         arguments: &[Value],
     ) -> Result<Option<Value>, ScriptError> {
-        #[inline(always)]
-        fn value_to_attr_string(value: &Value) -> String {
-            match value.resolve() {
-                Value::String(s) => s.as_str().to_owned(),
-                Value::Number(n) => super::operations::number_to_string(n),
-                Value::Bool(b) => if b { "true" } else { "false" }.to_owned(),
-                Value::Undefined => "undefined".to_owned(),
-                Value::Null => "null".to_owned(),
-                other => other.string_value(),
-            }
-        }
         let name = member.name();
         match (this, name, member.access) {
             (Value::Element(handle), "setAttribute", Access::Call) => {
@@ -2026,14 +2015,14 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = value_to_attr_string(other);
+                        name_owned = self.coerce_string(other.clone())?;
                         &name_owned
                     }
                     None => "",
                 };
                 let value = match arguments.get(1) {
                     Some(Value::String(s)) => s.as_str().to_owned(),
-                    Some(other) => value_to_attr_string(other),
+                    Some(other) => self.coerce_string(other.clone())?,
                     None => String::new(),
                 };
                 self.set_element_attribute(handle, attr, value);
@@ -2044,7 +2033,7 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = value_to_attr_string(other);
+                        name_owned = self.coerce_string(other.clone())?;
                         &name_owned
                     }
                     None => "",
@@ -2057,7 +2046,7 @@ impl ScriptRuntime {
                 let attr: &str = match arguments.first() {
                     Some(Value::String(s)) => s,
                     Some(other) => {
-                        name_owned = value_to_attr_string(other);
+                        name_owned = self.coerce_string(other.clone())?;
                         &name_owned
                     }
                     None => "",
