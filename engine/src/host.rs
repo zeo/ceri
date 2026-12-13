@@ -621,6 +621,8 @@ pub struct EngineHost {
     visible: bool,
     // milliseconds of host clock, used to count rapid presses as one series
     clock: u64,
+    // the time being advanced is what a live window found gone, so one frame is drawn for it
+    ticking: bool,
     last_press: Option<Press>,
     // the press in progress went to a drag region, so its release and click stay out of the page
     region_press: bool,
@@ -1464,7 +1466,7 @@ fn run_live_engine_worker(
             }
             // the clock starts with the first page
             if host.browser.current_url().is_some()
-                && let Err(error) = host.input(InputEvent::AdvanceTime(elapsed))
+                && let Err(error) = host.tick(elapsed)
             {
                 send(EngineWorkerEvent::Failed(error));
                 break;
@@ -1944,6 +1946,7 @@ impl EngineHost {
             dirty: true,
             visible: true,
             clock: 0,
+            ticking: false,
             last_press: None,
             region_press: false,
             drag_press: None,
@@ -2113,6 +2116,16 @@ impl EngineHost {
             count,
         });
         count
+    }
+
+    // advances the page by the time a live window found gone since its last tick: timers
+    // run as the clock says and animation frames once, where time advanced by request runs
+    // every frame that was due
+    pub(crate) fn tick(&mut self, milliseconds: u64) -> Result<InputResult, NavigationError> {
+        self.ticking = true;
+        let result = self.input(InputEvent::AdvanceTime(milliseconds));
+        self.ticking = false;
+        result
     }
 
     pub fn input(&mut self, event: InputEvent) -> Result<InputResult, NavigationError> {
@@ -2472,7 +2485,10 @@ impl EngineHost {
             }
             InputEvent::AdvanceTime(milliseconds) => {
                 self.clock = self.clock.saturating_add(milliseconds);
-                let tasks_run = self.browser.advance_time(milliseconds)?;
+                let tasks_run = match self.ticking {
+                    true => self.browser.advance_tick(milliseconds)?,
+                    false => self.browser.advance_time(milliseconds)?,
+                };
                 let scrolled = self.step_smooth_scroll(milliseconds)?;
                 InputResult {
                     tasks_run,
@@ -6959,6 +6975,37 @@ mod tests {
             "zero-delay timer should still fire after first frame"
         );
         worker.shutdown();
+    }
+
+    #[test]
+    fn a_live_tick_runs_animation_frames_once_and_timers_by_the_clock() {
+        let mut host = EngineHost::new(
+            Browser::new(bundle(
+                "<script>globalThis.frames = 0; globalThis.timers = 0;\
+                 const frame = () => { frames++; requestAnimationFrame(frame); };\
+                 requestAnimationFrame(frame); requestAnimationFrame(() => frames += 100);\
+                 setInterval(() => timers++, 20);</script>",
+            )),
+            Size {
+                width: 160.0,
+                height: 80.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let seen = |host: &mut EngineHost| {
+            host.browser_mut()
+                .evaluate_script("frames + ',' + timers")
+                .expect("the script should run")
+        };
+        host.tick(100).expect("a tick should run");
+        assert_eq!(seen(&mut host), "101,5");
+        // the frame asked for during the last one was due long ago, and runs alone
+        host.tick(1).expect("a tick should run");
+        assert_eq!(seen(&mut host), "102,5");
+        host.input(InputEvent::AdvanceTime(100))
+            .expect("the clock should advance");
+        assert_eq!(seen(&mut host), "108,10");
     }
 
     #[test]

@@ -4218,13 +4218,23 @@ impl Browser {
     }
 
     pub fn advance_time(&mut self, milliseconds: u64) -> Result<usize, NavigationError> {
+        self.advance(milliseconds, false)
+    }
+
+    // the time a live window found gone since its last tick, for which it draws one frame
+    pub(crate) fn advance_tick(&mut self, milliseconds: u64) -> Result<usize, NavigationError> {
+        self.advance(milliseconds, true)
+    }
+
+    fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, NavigationError> {
         let started = std::time::Instant::now();
         let executed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            let executed = page
-                .runtime
-                .advance_time(milliseconds)
-                .map_err(|error| NavigationError::Script(error.to_string()))?;
+            let executed = match one_frame {
+                true => page.runtime.advance_tick(milliseconds),
+                false => page.runtime.advance_time(milliseconds),
+            }
+            .map_err(|error| NavigationError::Script(error.to_string()))?;
             page.runtime.report_refusals();
             executed
         };

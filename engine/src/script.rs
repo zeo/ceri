@@ -6029,11 +6029,29 @@ impl ScriptRuntime {
     // runs every task due by the new time in order, each at its own due time, with a
     // microtask checkpoint after each; an uncaught error is reported and the clock moves on
     pub fn advance_time(&mut self, milliseconds: u64) -> Result<usize, ScriptError> {
+        self.advance(milliseconds, false)
+    }
+
+    // the time a live window found gone since it last looked: timers run as the clock
+    // says, and animation frames once, as one frame is drawn for it however long it was
+    pub(crate) fn advance_tick(&mut self, milliseconds: u64) -> Result<usize, ScriptError> {
+        self.advance(milliseconds, true)
+    }
+
+    fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: tick");
         let target = self.clock.saturating_add(milliseconds);
         let mut executed = 0;
-        while let Some(index) = self.next_due_task(target) {
+        // the first task id an animation frame asked for during this frame would have
+        let mut next_frame = None;
+        while let Some(index) = self.next_due_task(target, next_frame) {
+            if one_frame
+                && next_frame.is_none()
+                && matches!(self.tasks[index].kind, TaskKind::AnimationFrame)
+            {
+                next_frame = Some(self.next_task_id);
+            }
             if executed == MAX_TASKS_PER_ADVANCE {
                 return Err(runtime_error("task queue exceeded the deterministic limit"));
             }
@@ -13728,11 +13746,16 @@ impl ScriptRuntime {
         Ok(Value::Number(id as f64))
     }
 
-    fn next_due_task(&self, until: u64) -> Option<usize> {
+    // the animation frames asked for from next_frame on wait for the frame after this one
+    fn next_due_task(&self, until: u64, next_frame: Option<u64>) -> Option<usize> {
         self.tasks
             .iter()
             .enumerate()
             .filter(|(_, task)| task.due <= until && self.runs(task))
+            .filter(|(_, task)| {
+                !matches!(task.kind, TaskKind::AnimationFrame)
+                    || next_frame.is_none_or(|first| task.id < first)
+            })
             .min_by_key(|(_, task)| (task.due, task.id))
             .map(|(index, _)| index)
     }
