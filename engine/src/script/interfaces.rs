@@ -517,6 +517,7 @@ static INTERFACES: &[Interface] = &[
             ("mode", ReadOnly),
             ("innerHTML", ReadWrite),
             ("setHTMLUnsafe", Method(1)),
+            ("getHTML", Method(0)),
             ("styleSheets", ReadOnly),
             ("adoptedStyleSheets", ReadWrite),
         ],
@@ -982,7 +983,13 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLTemplateElement",
         parent: "HTMLElement",
-        members: &[("content", ReadOnly)],
+        members: &[
+            ("content", ReadOnly),
+            ("shadowRootMode", ReadWrite),
+            ("shadowRootDelegatesFocus", Flag("shadowrootdelegatesfocus")),
+            ("shadowRootSerializable", Flag("shadowrootserializable")),
+            ("shadowRootClonable", Flag("shadowrootclonable")),
+        ],
     },
     Interface {
         name: "HTMLIFrameElement",
@@ -3251,6 +3258,9 @@ impl ScriptRuntime {
                 self.set_element_attribute(handle, &name, value);
                 Value::Undefined
             }
+            ("getHTML", Access::Call) if self.document.borrow().shadow_host(node).is_some() => {
+                Value::String(self.document.borrow().inner_html(node).into())
+            }
             ("getHTML", Access::Call) => {
                 self.member(Value::Element(handle.clone()), "innerHTML")?
             }
@@ -3374,6 +3384,23 @@ impl ScriptRuntime {
         let node = handle.id;
         let value = match (member.name(), member.access) {
             ("hasFocus", Access::Call) => Value::Bool(self.visible),
+            // an enumerated attribute that reads as one of its keywords or as nothing
+            ("shadowRootMode", Access::Get) => {
+                let mode = self
+                    .document
+                    .borrow()
+                    .attribute(node, "shadowrootmode")
+                    .map(str::to_ascii_lowercase);
+                Value::String(match mode.as_deref() {
+                    Some(mode @ ("open" | "closed")) => mode.into(),
+                    _ => "".into(),
+                })
+            }
+            ("shadowRootMode", Access::Set) => {
+                let mode = self.coerce_string(first.clone())?;
+                self.set_element_attribute(handle, "shadowrootmode", mode);
+                Value::Undefined
+            }
             ("nonce", Access::Get) => {
                 Value::String(self.element_nonce(node).unwrap_or_default().into())
             }

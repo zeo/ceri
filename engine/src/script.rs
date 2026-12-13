@@ -23431,6 +23431,36 @@ mod tests {
     }
 
     #[test]
+    fn a_template_reflects_its_shadow_root_attributes() {
+        let document = document(r#"<p id="out"></p>"#);
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const template = document.createElement("template");
+                const seen = [JSON.stringify(template.shadowRootMode), "shadowRootMode" in HTMLTemplateElement.prototype];
+                template.setAttribute("shadowrootmode", "OPEN");
+                seen.push(template.shadowRootMode);
+                template.shadowRootMode = "sideways";
+                seen.push(JSON.stringify(template.shadowRootMode), template.getAttribute("shadowrootmode"));
+                template.shadowRootDelegatesFocus = true;
+                seen.push(template.hasAttribute("shadowrootdelegatesfocus"), template.shadowRootClonable);
+                const out = document.getElementById("out");
+                const root = out.attachShadow({ mode: "open" });
+                root.innerHTML = "<b>in</b>";
+                seen.push(root.getHTML(), typeof ShadowRoot.prototype.getHTML);
+                out.textContent = seen.join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(r#"""|true|open|""|sideways|true|false|<b>in</b>|function"#)
+        );
+    }
+
+    #[test]
     fn click_turn_drains_promise_microtasks() {
         let document = document(r#"<button id="go">load</button><p id="status">idle</p>"#);
         let mut resources = ResourceBundle::default();
