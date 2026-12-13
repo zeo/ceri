@@ -280,6 +280,7 @@ impl ScriptRuntime {
             &[url, plain_object(init)],
             crate::csp::Directive::Connect,
             "XHR",
+            false,
         );
         let outcome = match &promise.borrow().outcome {
             PromiseOutcome::Fulfilled(Value::Response(response)) => Ok(response.clone()),

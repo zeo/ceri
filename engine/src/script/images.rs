@@ -144,7 +144,12 @@ impl ScriptRuntime {
             Some(load) if load.generation == generation => load.url.clone(),
             _ => return Ok(Value::Undefined),
         };
-        let image = url.and_then(|url| self.decoded_image(&url));
+        let cors = self
+            .document
+            .borrow()
+            .attribute(node, "crossorigin")
+            .is_some();
+        let image = url.and_then(|url| self.decoded_image(&url, cors));
         let load = self.image_loads.get_mut(&node).expect("checked above");
         load.natural = image.map(|image| (image.width, image.height));
         load.pending = false;
@@ -162,9 +167,11 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    // decodes once per document; a failure is tried again on the next request for it
-    fn decoded_image(&mut self, url: &str) -> Option<Arc<Image>> {
-        if let Some(Some(image)) = self.images.borrow().get(url) {
+    // decodes once per document; a failure is tried again on the next request for it, and a
+    // cors load fetches again when the picture was only fetched without one
+    fn decoded_image(&mut self, url: &str, cors: bool) -> Option<Arc<Image>> {
+        let checked = !cors || self.cors_images.contains_key(url);
+        if let (true, Some(Some(image))) = (checked, self.images.borrow().get(url)) {
             return Some(image.clone());
         }
         let held = crate::image::decode_data_url(url).or_else(|| self.object_url(url));
@@ -185,6 +192,7 @@ impl ScriptRuntime {
                     &[Value::String(url.to_string().into())],
                     crate::csp::Directive::Img,
                     "Image",
+                    cors,
                 );
                 let response = match &promise.borrow().outcome {
                     PromiseOutcome::Fulfilled(Value::Response(response))
@@ -194,6 +202,17 @@ impl ScriptRuntime {
                     }
                     _ => None,
                 };
+                if let (true, Some(response)) = (cors, &response) {
+                    let origin = self.location.borrow().origin().to_string();
+                    let allowed = response
+                        .headers
+                        .borrow()
+                        .values
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                        .is_some_and(|(_, value)| value.trim() == "*" || value.trim() == origin);
+                    self.cors_images.insert(url.to_string(), allowed);
+                }
                 response.and_then(|response| {
                     crate::image::decode_image(&response.body.borrow().bytes, &response.mime_type)
                         .ok()
@@ -205,6 +224,14 @@ impl ScriptRuntime {
             .borrow_mut()
             .insert(url.to_string(), decoded.clone());
         decoded
+    }
+
+    // whether the image an element shows came from a cors load its server let this origin read
+    pub(super) fn image_passed_cors(&self, node: NodeId) -> bool {
+        self.image_loads
+            .get(&node)
+            .and_then(|load| load.url.as_ref())
+            .is_some_and(|url| self.cors_images.get(url) == Some(&true))
     }
 
     // the decoded picture drawImage reads; Err when the load it made failed, which leaves

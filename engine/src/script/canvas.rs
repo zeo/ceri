@@ -3278,9 +3278,10 @@ impl ScriptRuntime {
             return false;
         };
         let origin = url.origin();
+        let cors_allowed = self.image_passed_cors(node);
         origin != location.origin()
             && !(document.attribute(node, "crossorigin").is_some()
-                && origin == crate::navigation::FILES_ORIGIN)
+                && (origin == crate::navigation::FILES_ORIGIN || cors_allowed))
     }
 
     // the WebIDL long conversion getImageData and putImageData take their coordinates through

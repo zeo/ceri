@@ -1589,6 +1589,8 @@ pub struct ScriptRuntime {
     // nonces a script set through the property, each with the attribute it then had, since
     // the property keeps its own value until the attribute changes
     nonces: HashMap<NodeId, (String, Option<String>)>,
+    // image URLs loaded for a crossorigin element, and whether the response let this origin in
+    cors_images: HashMap<String, bool>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
@@ -2959,6 +2961,7 @@ impl ScriptRuntime {
             inline_modules: 0,
             option_lists: RefCell::default(),
             nonces: HashMap::default(),
+            cors_images: HashMap::default(),
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
@@ -11786,6 +11789,7 @@ impl ScriptRuntime {
                 &arguments,
                 Directive::Connect,
                 "Fetch",
+                false,
             ))),
             Builtin::CryptoGetRandomValues => {
                 let fail = "Failed to execute 'getRandomValues' on 'Crypto'";
@@ -13254,6 +13258,8 @@ impl ScriptRuntime {
         arguments: &[Value],
         destination: Directive,
         kind: &'static str,
+        // sends the page's origin to another origin, as a cors request does
+        cors: bool,
     ) -> PromiseHandle {
         let input = arguments
             .first()
@@ -13314,12 +13320,13 @@ impl ScriptRuntime {
         if url.is_local() && destination == Directive::Connect {
             return self.rejected_promise("Failed to fetch");
         }
-        let request = match ResourceRequest::new(
-            url.clone(),
-            options.method,
-            options.headers,
-            options.body,
-        ) {
+        let mut headers = options.headers;
+        let origin = self.location.borrow().origin().to_string();
+        if cors && self.web_mode && url.origin() != origin {
+            headers.insert("origin".to_string(), origin);
+        }
+        let request = match ResourceRequest::new(url.clone(), options.method, headers, options.body)
+        {
             Ok(request) => request.with_cache_mode(options.cache_mode),
             Err(error) => return self.rejected_promise(error.to_string()),
         };
@@ -20438,6 +20445,7 @@ impl ScriptRuntime {
             inline_modules: _,
             option_lists: _,
             nonces: _,
+            cors_images: _,
             document_writes: _,
             scroll_offsets: _,
             cookies: _,

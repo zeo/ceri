@@ -6557,6 +6557,69 @@ mod tests {
         }
     }
 
+    // a page at site.test and pictures at cdn.test that answer cors as their names say
+    struct CorsImageProvider {
+        origins: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ResourceProvider for CorsImageProvider {
+        fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let origin = request.headers().get("origin").cloned();
+            let path = request.url().path().to_string();
+            if path == "/" {
+                return ResourceResponse::new(200, "text/html", BTreeMap::new(), CORS_IMAGE_PAGE)
+                    .map(Some);
+            }
+            self.origins
+                .borrow_mut()
+                .push(format!("{path}:{}", origin.as_deref().unwrap_or("-")));
+            let allowed = match path.as_str() {
+                "/echo.png" => origin,
+                "/other.png" => Some("https://elsewhere.test".to_string()),
+                _ => None,
+            };
+            let headers = allowed
+                .map(|allowed| ("access-control-allow-origin".to_string(), allowed))
+                .into_iter()
+                .collect();
+            let bytes = std::fs::read(format!(
+                "{}/tests/fixtures/rgb8.png",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("image fixture should exist");
+            ResourceResponse::new(200, "image/png", headers, bytes).map(Some)
+        }
+    }
+
+    const CORS_IMAGE_PAGE: &str = r#"<script>
+      const results = {};
+      const attempt = (name, source, cors) => new Promise((resolve) => {
+        const image = new Image();
+        if (cors) image.crossOrigin = "anonymous";
+        image.onload = () => {
+          const context = document.createElement("canvas").getContext("2d");
+          context.drawImage(image, 0, 0);
+          try { context.getImageData(0, 0, 1, 1); results[name] = "clean"; } catch (error) { results[name] = error.name; }
+          resolve();
+        };
+        image.onerror = () => { results[name] = "error"; resolve(); };
+        image.src = source;
+      });
+      Promise.all([
+        attempt("a", "https://cdn.test/echo.png", true),
+        attempt("b", "https://cdn.test/none.png", true),
+        attempt("c", "https://cdn.test/echo.png?plain", false),
+        attempt("d", "https://cdn.test/other.png", true),
+      ]).then(() => { globalThis.noted = ["a", "b", "c", "d"].map((name) => results[name]).join("|"); });
+    </script>"#;
+
     struct RedirectProvider {
         location: String,
         paths: Rc<RefCell<Vec<String>>>,
@@ -15327,6 +15390,35 @@ c</pre>
                 )
                 .unwrap(),
             "ok|InvalidModificationError|SyntaxError|SyntaxError|SyntaxError|ok|TypeError|3px"
+        );
+    }
+
+    #[test]
+    fn a_crossorigin_image_a_server_lets_in_leaves_a_canvas_clean() {
+        let origins = Rc::new(RefCell::new(Vec::new()));
+        let provider = Rc::new(CorsImageProvider {
+            origins: origins.clone(),
+        });
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), provider)
+            .with_web_mode(true);
+        browser.navigate("https://site.test/").unwrap();
+        for _ in 0..4 {
+            browser.advance_time(0).unwrap();
+        }
+        assert_eq!(
+            browser.evaluate_script("globalThis.noted").unwrap(),
+            "clean|SecurityError|SecurityError|SecurityError"
+        );
+        let mut origins = origins.borrow().clone();
+        origins.sort();
+        assert_eq!(
+            origins,
+            [
+                "/echo.png:-",
+                "/echo.png:https://site.test",
+                "/none.png:https://site.test",
+                "/other.png:https://site.test"
+            ]
         );
     }
 

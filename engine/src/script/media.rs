@@ -1123,6 +1123,7 @@ impl ScriptRuntime {
             &[Value::String(url.to_string().into())],
             crate::csp::Directive::Media,
             "Media",
+            false,
         );
         let response = match &promise.borrow().outcome {
             PromiseOutcome::Fulfilled(Value::Response(response))
