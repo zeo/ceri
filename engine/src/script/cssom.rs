@@ -32,6 +32,11 @@ pub(super) enum CssomMember {
     RuleSelector,
     RuleStyle,
     RuleSheet,
+    GroupRules,
+    ConditionText,
+    RuleMedia,
+    RuleName,
+    LayerNames,
 }
 
 pub(super) struct SheetState {
@@ -56,7 +61,7 @@ impl RuleState {
 
 pub(super) struct CssomInterfaces {
     sheet: ObjectHandle,
-    rules: Vec<(u16, ObjectHandle)>,
+    rules: Vec<(&'static str, ObjectHandle)>,
     rule: ObjectHandle,
 }
 
@@ -74,6 +79,8 @@ const RULE_KINDS: &[(&str, u16, &str)] = &[
     ("@supports", 12, "CSSSupportsRule"),
     ("@layer", 0, "CSSLayerBlockRule"),
     ("@container", 0, "CSSContainerRule"),
+    // never a rule's name, which stops at a semicolon; rule_kind picks it for a bare @layer list
+    ("@layer;", 0, "CSSLayerStatementRule"),
 ];
 
 fn rule_kind(text: &str) -> (u16, &'static str) {
@@ -85,10 +92,22 @@ fn rule_kind(text: &str) -> (u16, &'static str) {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if name == "@layer" && !text.contains('{') {
+        return (0, "CSSLayerStatementRule");
+    }
     RULE_KINDS
         .iter()
         .find(|(at, _, _)| *at == name)
         .map_or((0, "CSSRule"), |&(_, kind, interface)| (kind, interface))
+}
+
+// what a grouping or named rule says between its at-keyword and its block or semicolon
+fn rule_prelude(text: &str) -> String {
+    let head = text.split(['{', ';']).next().unwrap_or_default().trim();
+    let after = head
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, rest)| rest);
+    after.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // the top-level rules of a sheet's text: comments dropped, each rule through its closing
@@ -328,22 +347,35 @@ pub(super) fn create(
     globals.push(("CSSRule", Value::Object(rule_constructor)));
     let mut rules = Vec::new();
     let mut made: Vec<&str> = Vec::new();
-    for &(_, kind, interface) in RULE_KINDS {
+    for &(_, _, interface) in RULE_KINDS {
         if made.contains(&interface) {
             continue;
         }
         made.push(interface);
         let prototype = plain(&rule);
-        if interface == "CSSStyleRule" {
-            accessor(&prototype, "selectorText", M::RuleSelector, None);
-            accessor(&prototype, "style", M::RuleStyle, None);
+        let members: &[(&str, M)] = match interface {
+            "CSSStyleRule" => &[("selectorText", M::RuleSelector), ("style", M::RuleStyle)],
+            "CSSMediaRule" => &[
+                ("cssRules", M::GroupRules),
+                ("conditionText", M::ConditionText),
+                ("media", M::RuleMedia),
+            ],
+            "CSSSupportsRule" | "CSSContainerRule" => &[
+                ("cssRules", M::GroupRules),
+                ("conditionText", M::ConditionText),
+            ],
+            "CSSLayerBlockRule" => &[("cssRules", M::GroupRules), ("name", M::RuleName)],
+            "CSSKeyframesRule" => &[("name", M::RuleName)],
+            "CSSLayerStatementRule" => &[("nameList", M::LayerNames)],
+            _ => &[],
+        };
+        for &(name, member) in members {
+            accessor(&prototype, name, member, None);
         }
         tag(&prototype, interface);
         let constructor = build.constructor(native(M::RuleConstructor), interface, 0, &prototype);
         globals.push((interface, Value::Object(constructor)));
-        if kind != 0 || interface != "CSSRule" {
-            rules.push((kind, prototype));
-        }
+        rules.push((interface, prototype));
     }
     CssomInterfaces { sheet, rules, rule }
 }
@@ -541,13 +573,13 @@ impl ScriptRuntime {
     }
 
     fn rule_value(&self, text: &str, sheet: &Value) -> Value {
-        let (kind, _) = rule_kind(text);
+        let (_, interface) = rule_kind(text);
         let prototype = self
             .intrinsics
             .cssom
             .rules
             .iter()
-            .find(|(each, _)| *each == kind)
+            .find(|(each, _)| *each == interface)
             .map_or_else(
                 || self.intrinsics.cssom.rule.clone(),
                 |(_, prototype)| prototype.clone(),
@@ -633,7 +665,16 @@ impl ScriptRuntime {
         }
         if matches!(
             member,
-            M::RuleText | M::RuleType | M::RuleSelector | M::RuleStyle | M::RuleSheet
+            M::RuleText
+                | M::RuleType
+                | M::RuleSelector
+                | M::RuleStyle
+                | M::RuleSheet
+                | M::GroupRules
+                | M::ConditionText
+                | M::RuleMedia
+                | M::RuleName
+                | M::LayerNames
         ) {
             let rule = match &this {
                 Value::Object(object) => match &object.borrow().class {
@@ -649,6 +690,37 @@ impl ScriptRuntime {
                 M::RuleText => Value::String(rule.text.clone().into()),
                 M::RuleType => Value::Number(f64::from(rule_kind(&rule.text).0)),
                 M::RuleSheet => rule.sheet.clone(),
+                M::GroupRules => {
+                    let body = rule
+                        .text
+                        .split_once('{')
+                        .map_or("", |(_, rest)| rest)
+                        .trim_end()
+                        .trim_end_matches('}');
+                    let values = split_rules(body)
+                        .iter()
+                        .map(|text| self.rule_value(text, &rule.sheet))
+                        .collect();
+                    Self::new_array(values)
+                }
+                M::ConditionText | M::RuleName => Value::String(rule_prelude(&rule.text).into()),
+                M::RuleMedia => {
+                    let text = rule_prelude(&rule.text);
+                    let length = text
+                        .split(',')
+                        .filter(|query| !query.trim().is_empty())
+                        .count();
+                    plain_object([
+                        ("mediaText".to_string(), Value::String(text.into())),
+                        ("length".to_string(), Value::Number(length as f64)),
+                    ])
+                }
+                M::LayerNames => Self::new_array(
+                    rule_prelude(&rule.text)
+                        .split(',')
+                        .map(|name| Value::String(name.trim().to_string().into()))
+                        .collect(),
+                ),
                 M::RuleSelector => Value::String(
                     rule.text
                         .split_once('{')
@@ -899,6 +971,39 @@ mod tests {
         );
         assert!(
             matches!(&sheets[1], crate::dom::StylesheetSource::Cssom(text) if text == ".a { color: blue }")
+        );
+    }
+
+    #[test]
+    fn grouping_rules_list_their_rules_and_conditions() {
+        let document = Document::parse_markup(
+            r#"<html><head><style id="s">@layer base, theme; @layer base { .a { color: red } @media (min-width: 1px) { .b { color: blue } } } @supports (display: grid) { .c { display: grid } } @container card (min-width: 10px) { .d { color: green } } @keyframes spin { to { opacity: 0 } }</style></head><body><p id="out"></p></body></html>"#,
+        )
+        .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const r = document.getElementById("s").sheet.cssRules;
+                const layer = r[1], media = layer.cssRules[1];
+                document.getElementById("out").textContent = [
+                    r.length, r[0] instanceof CSSLayerStatementRule, r[0].nameList.join("+"),
+                    layer instanceof CSSLayerBlockRule, layer.name, layer.cssRules.length, layer.cssRules[0].selectorText,
+                    media instanceof CSSMediaRule, media.conditionText, media.media.mediaText, media.media.length, media.cssRules[0].selectorText,
+                    r[2] instanceof CSSSupportsRule, r[2].conditionText, r[2].cssRules[0].selectorText,
+                    r[3] instanceof CSSContainerRule, r[3] instanceof CSSLayerBlockRule, r[3].cssRules.length,
+                    r[4] instanceof CSSKeyframesRule, r[4].name,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "5|true|base+theme|true|base|2|.a|true|(min-width: 1px)|(min-width: 1px)|1|.b|true|(display: grid)|.c|true|false|1|true|spin"
+            )
         );
     }
 
