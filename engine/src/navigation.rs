@@ -12533,6 +12533,28 @@ bb</pre>
     }
 
     #[test]
+    fn scroll_margins_and_paddings_report_each_side() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>html { scroll-padding: 64px 0 10% } #a { scroll-margin: 1px 2px 3px 4px; scroll-margin-top: 9px } #b { scroll-padding-inline: 5px 6px; writing-mode: vertical-rl }</style>
+            <div id="a"></div><div id="b"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const props = ['scroll-padding-top','scroll-padding-right','scroll-padding-bottom','scroll-padding-left','scroll-margin-top','scroll-margin-right','scroll-margin-bottom','scroll-margin-left','scroll-padding-block-start','scroll-padding-inline-end','scroll-margin-inline-start'];
+                    [document.documentElement, ...['a','b'].map(id => document.getElementById(id))].map(e => { const s = getComputedStyle(e); return props.map(p => s.getPropertyValue(p)).join(','); }).join(' | ') + ' || ' + getComputedStyle(document.documentElement).scrollPaddingTop"#
+                )
+                .expect("styles should read"),
+            "64px,0px,10%,0px,0px,0px,0px,0px,64px,0px,0px \
+             | auto,auto,auto,auto,9px,2px,3px,4px,auto,auto,4px \
+             | 5px,auto,6px,auto,0px,0px,0px,0px,auto,6px,0px || 64px"
+        );
+    }
+
+    #[test]
     fn logical_longhands_read_the_side_the_writing_mode_names() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } .t { margin: 1px 2px 3px 4px; padding: 5px 6px 7px 8px; border-style: solid dashed dotted double; border-width: 1px 2px 3px 4px; border-color: red green blue black; border-radius: 1px 2px 3px 4px; width: 50px; height: 20px; min-width: 10px; max-height: 90px; overflow-x: hidden; position: relative; top: 1px; left: 2px }</style>

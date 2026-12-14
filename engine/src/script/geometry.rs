@@ -178,9 +178,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("break-before", "auto"),
     ("column-fill", "balance"),
     ("column-span", "none"),
-    ("contain-intrinsic-block-size", "none"),
     ("contain-intrinsic-height", "none"),
-    ("contain-intrinsic-inline-size", "none"),
     ("contain-intrinsic-width", "none"),
     ("counter-increment", "none"),
     ("counter-reset", "none"),
@@ -203,8 +201,6 @@ const PLAIN: &[(&str, &str)] = &[
     ("offset-position", "normal"),
     ("offset-rotate", "auto 0deg"),
     ("overlay", "none"),
-    ("overscroll-behavior-block", "auto"),
-    ("overscroll-behavior-inline", "auto"),
     ("position-anchor", "normal"),
     ("position-area", "none"),
     ("position-try-fallbacks", "none"),
@@ -396,6 +392,18 @@ fn shortest_sides(mut parts: Vec<String>) -> String {
 }
 
 const LOGICAL: &[&str] = &[
+    "scroll-margin-block-start",
+    "scroll-margin-block-end",
+    "scroll-margin-inline-start",
+    "scroll-margin-inline-end",
+    "scroll-padding-block-start",
+    "scroll-padding-block-end",
+    "scroll-padding-inline-start",
+    "scroll-padding-inline-end",
+    "overscroll-behavior-block",
+    "overscroll-behavior-inline",
+    "contain-intrinsic-block-size",
+    "contain-intrinsic-inline-size",
     "margin-block-start",
     "padding-block-start",
     "inset-block-start",
@@ -461,81 +469,10 @@ fn resolved_color(property: &str, value: &str, color: crate::Color) -> Option<St
     crate::css::parse_color_with_current(value, color).map(color_text)
 }
 
-// the physical longhand a flow-relative one reads, by the side or axis the writing mode and
-// direction put it on
-fn physical_longhand(logical: &str, writing_mode: &str, direction: &str) -> Option<String> {
-    let vertical = writing_mode.starts_with("vertical") || writing_mode.starts_with("sideways");
-    let side = |name: &str| -> Option<&'static str> {
-        Some(match (name, vertical) {
-            ("block-start", false) => "top",
-            ("block-end", false) => "bottom",
-            ("block-start", true) if writing_mode.ends_with("-rl") => "right",
-            ("block-end", true) if writing_mode.ends_with("-rl") => "left",
-            ("block-start", true) => "left",
-            ("block-end", true) => "right",
-            ("inline-start", false) if direction == "rtl" => "right",
-            ("inline-end", false) if direction == "rtl" => "left",
-            ("inline-start", false) => "left",
-            ("inline-end", false) => "right",
-            ("inline-start", true) if direction == "rtl" => "bottom",
-            ("inline-end", true) if direction == "rtl" => "top",
-            ("inline-start", true) => "top",
-            ("inline-end", true) => "bottom",
-            _ => return None,
-        })
-    };
-    let axis = |name: &str| -> Option<(&'static str, &'static str)> {
-        Some(match (name, vertical) {
-            ("block", false) | ("inline", true) => ("height", "y"),
-            ("inline", false) | ("block", true) => ("width", "x"),
-            _ => return None,
-        })
-    };
-    if let Some(rest) = logical.strip_prefix("border-")
-        && let Some(corner) = rest.strip_suffix("-radius")
-    {
-        let (block, inline) = corner.split_once('-')?;
-        let block = side(&format!("block-{block}"))?;
-        let inline = side(&format!("inline-{inline}"))?;
-        let (vertical_side, horizontal_side) = if vertical {
-            (inline, block)
-        } else {
-            (block, inline)
-        };
-        return Some(format!("border-{vertical_side}-{horizontal_side}-radius"));
-    }
-    if let Some(rest) = logical.strip_prefix("border-") {
-        let (name, part) = rest.rsplit_once('-')?;
-        return Some(format!("border-{}-{part}", side(name)?));
-    }
-    for prefix in ["margin-", "padding-"] {
-        if let Some(name) = logical.strip_prefix(prefix) {
-            return Some(format!("{prefix}{}", side(name)?));
-        }
-    }
-    if let Some(name) = logical.strip_prefix("inset-") {
-        return side(name).map(str::to_string);
-    }
-    if let Some(name) = logical.strip_prefix("overflow-") {
-        return Some(format!("overflow-{}", axis(name)?.1));
-    }
-    for prefix in ["min-", "max-", ""] {
-        if let Some(name) = logical
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix("-size"))
-        {
-            return Some(format!("{prefix}{}", axis(name)?.0));
-        }
-    }
-    None
-}
-
-fn insert_logical_values(values: &mut BTreeMap<String, String>) {
-    let writing_mode = values.get("writing-mode").cloned().unwrap_or_default();
-    let direction = values.get("direction").cloned().unwrap_or_default();
+fn insert_logical_values(values: &mut BTreeMap<String, String>, style: &Style) {
     for &logical in LOGICAL {
-        if let Some(value) = physical_longhand(logical, &writing_mode, &direction)
-            .and_then(|physical| values.get(&physical).cloned())
+        if let Some(value) = crate::css::physical_longhand(logical, style.writing_mode, style.rtl)
+            .and_then(|physical| values.get(physical).cloned())
         {
             values.insert(logical.to_string(), value);
         }
@@ -676,6 +613,14 @@ const COMPUTED: &[&str] = &[
     "border-bottom-style",
     "border-left-style",
     "outline-color",
+    "scroll-margin-top",
+    "scroll-margin-right",
+    "scroll-margin-bottom",
+    "scroll-margin-left",
+    "scroll-padding-top",
+    "scroll-padding-right",
+    "scroll-padding-bottom",
+    "scroll-padding-left",
     "transform-origin",
     "perspective-origin",
     "outline-style",
@@ -1972,7 +1917,7 @@ impl ScriptRuntime {
                 *value = resolved;
             }
         }
-        insert_logical_values(&mut values);
+        insert_logical_values(&mut values, &style);
         for property in [
             "transition-duration",
             "transition-delay",
@@ -2111,10 +2056,11 @@ impl ScriptRuntime {
         let property = property.to_ascii_lowercase();
         let property = property.as_str();
         if LOGICAL.contains(&property) {
-            let writing_mode = self.computed_single_property(node, "writing-mode")?;
-            let direction = self.computed_single_property(node, "direction")?;
-            let physical = physical_longhand(property, &writing_mode, &direction)?;
-            return self.computed_single_property(node, &physical);
+            let physical = self.with_computed_styles(|stylesheet, document, state| {
+                let (style, _) = stylesheet.computed_style(document, node, state)?;
+                crate::css::physical_longhand(property, style.writing_mode, style.rtl)
+            })?;
+            return self.computed_single_property(node, physical);
         }
         if let Some(&(_, longhands)) = DERIVED_SHORTHANDS
             .iter()
@@ -3321,6 +3267,24 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             }
         }
         "outline-color" => color_text(style.outline.side.color.unwrap_or(style.color)),
+        side if side.starts_with("scroll-margin-") || side.starts_with("scroll-padding-") => {
+            let data = style.scroll_snap.map(|handle| handle.data());
+            let edges = if side.starts_with("scroll-margin-") {
+                data.map_or_else(crate::css::Edges::zero, |data| data.margin)
+            } else {
+                data.map_or_else(crate::css::Edges::auto, |data| data.padding)
+            };
+            let value = match side.rsplit('-').next() {
+                Some("top") => edges.top,
+                Some("right") => edges.right,
+                Some("bottom") => edges.bottom,
+                _ => edges.left,
+            };
+            match value {
+                crate::css::Length::Percent(percent) => format!("{percent}%"),
+                value => length(value, 0.0),
+            }
+        }
         // an origin resolves against the border box, which an inline box has none of
         "transform-origin" | "perspective-origin" => {
             let (x, y) = if property == "transform-origin" {

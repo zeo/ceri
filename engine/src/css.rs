@@ -29902,6 +29902,23 @@ fn logical_corner_index(property: &str, mode: WritingMode, rtl: bool) -> Option<
     }
 }
 
+// the physical longhand a flow-relative one stands for under a writing mode and direction
+pub(crate) fn physical_longhand(
+    property: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> Option<&'static str> {
+    const CORNERS: [&str; 4] = [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ];
+    logical_corner_index(property, mode, rtl)
+        .map(|corner| CORNERS[corner])
+        .or_else(|| map_logical_single(property, mode, rtl))
+}
+
 fn map_logical_single(property: &str, mode: WritingMode, rtl: bool) -> Option<&'static str> {
     let vertical = mode.is_vertical();
     let is = mode.inline_start_side(rtl);
