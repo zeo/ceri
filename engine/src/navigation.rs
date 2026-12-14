@@ -4394,11 +4394,15 @@ impl Browser {
             let mut image_sizes = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
                 for &node in &lists[4] {
-                    let image = document
-                        .attribute(node, "src")
-                        .and_then(|source| self.image_for(page, base, source));
-                    if let Some(image) = image {
-                        image_sizes.insert(node, (image.width, image.height));
+                    let (source, density) = page
+                        .runtime
+                        .chosen_image_source(node)
+                        .or_else(|| document.attribute(node, "src").map(|src| (src, 1.0)))
+                        .unzip();
+                    let image = source.and_then(|source| self.image_for(page, base, source));
+                    if let (Some(image), Some(density)) = (image, density) {
+                        let scaled = |side: u32| (side as f32 / density).round() as u32;
+                        image_sizes.insert(node, (scaled(image.width), scaled(image.height)));
                     }
                 }
             }
@@ -4929,7 +4933,12 @@ impl Browser {
         for (node, background) in sources {
             let reference = match background {
                 Some(source) => crate::image::image_source_url(source).map(|url| url.to_string()),
-                None => document.attribute(node, "src").map(str::to_string),
+                None => page
+                    .runtime
+                    .chosen_image_source(node)
+                    .map(|(reference, _)| reference)
+                    .or_else(|| document.attribute(node, "src"))
+                    .map(str::to_string),
             };
             let Some(image) =
                 reference.and_then(|reference| self.image_for(page, base, &reference))
@@ -12141,6 +12150,59 @@ bb</pre>
                 .expect("width should read"),
             "109.5"
         );
+    }
+
+    #[test]
+    fn srcset_and_picture_sources_choose_by_density_media_and_type() {
+        let mut resources = bundle(
+            r#"<style>img { display: block }</style>
+            <img id="x" src="a100.png" srcset="a200.png 2x">
+            <img id="w" srcset="a100.png 100w, a200.png 200w, a400.png 400w" sizes="(max-width: 10px) 400px, 150px">
+            <picture><source media="(max-width: 10px)" srcset="a400.png"><source type="image/jxl" srcset="a400.png"><source id="s" srcset="a200.png"><img id="p" src="a100.png"></picture>
+            <picture><img id="q" src="a100.png"><source srcset="a400.png"></picture>
+            <img id="o" src="a100.png" srcset="a400.png 4x, a200.png 1.5x">"#,
+        );
+        for width in [100, 200, 400] {
+            let pixels = vec![0; width * width / 2 * 4];
+            resources
+                .insert(
+                    &format!("/a{width}.png"),
+                    "image/png",
+                    crate::png::encode_png(width as u32, width as u32 / 2, 4, &pixels),
+                )
+                .expect("image should be accepted");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let chosen = |browser: &mut Browser| {
+            browser.advance_time(50).expect("loads should settle");
+            browser
+                .paint(Size {
+                    width: 400.0,
+                    height: 400.0,
+                })
+                .expect("page should paint");
+            browser
+                .evaluate_script(
+                    "[...document.images].map(i => `${i.id}=${i.currentSrc.split('/').pop()}:${i.naturalWidth}:${i.getBoundingClientRect().width}`).join(' ')",
+                )
+                .expect("images should read")
+        };
+        assert_eq!(
+            chosen(&mut browser),
+            "x=a100.png:100:100 w=a200.png:150:150 p=a200.png:200:200 q=a100.png:100:100 o=a100.png:100:100"
+        );
+        browser.set_zoom(2.0);
+        assert_eq!(
+            chosen(&mut browser),
+            "x=a200.png:100:100 w=a400.png:150:150 p=a200.png:200:200 q=a100.png:100:100 o=a400.png:100:100"
+        );
+        browser
+            .evaluate_script("document.getElementById('s').srcset = 'a400.png 2x'")
+            .expect("srcset should set");
+        assert!(chosen(&mut browser).contains("p=a400.png:200:200"));
     }
 
     #[test]

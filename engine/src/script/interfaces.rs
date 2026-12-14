@@ -1246,7 +1246,13 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLSourceElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("src", Url("src")),
+            ("type", Attr("type")),
+            ("srcset", Attr("srcset")),
+            ("sizes", Attr("sizes")),
+            ("media", Attr("media")),
+        ],
     },
     Interface {
         name: "HTMLAreaElement",

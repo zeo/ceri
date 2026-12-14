@@ -3256,12 +3256,17 @@ impl ScriptRuntime {
             return context.borrow().tainted;
         }
         let document = self.document.borrow();
-        let source = document.attribute(node, "src").or_else(|| {
-            document
-                .element_children(node)
-                .find(|&child| is_html(&document, child, "source"))
-                .and_then(|child| document.attribute(child, "src"))
-        });
+        let chosen = self
+            .chosen_image_source(node)
+            .map(|(reference, _)| reference);
+        let source = chosen
+            .or_else(|| document.attribute(node, "src"))
+            .or_else(|| {
+                document
+                    .element_children(node)
+                    .find(|&child| is_html(&document, child, "source"))
+                    .and_then(|child| document.attribute(child, "src"))
+            });
         let Some(source) = source.map(str::trim) else {
             return false;
         };

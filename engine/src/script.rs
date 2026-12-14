@@ -5501,7 +5501,11 @@ impl ScriptRuntime {
         if viewport.device_pixel_ratio != self.viewport.device_pixel_ratio {
             *self.measured.borrow_mut() = None;
         }
+        let moved = viewport != self.viewport;
         self.viewport = viewport;
+        if moved {
+            self.reselect_images();
+        }
     }
 
     pub(crate) fn document_scroll_offset(&self) -> (f32, f32) {
@@ -9496,6 +9500,9 @@ impl ScriptRuntime {
             }
             _ => {}
         }
+        if changed {
+            self.image_attribute_changed(node, name);
+        }
         changed
     }
 
@@ -9710,6 +9717,9 @@ impl ScriptRuntime {
         }
         if changed && name.eq_ignore_ascii_case("src") {
             self.update_image(node);
+        }
+        if changed {
+            self.image_attribute_changed(node, name);
         }
         if changed && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height")) {
             self.reset_canvas(node);

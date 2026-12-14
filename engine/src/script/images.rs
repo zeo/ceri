@@ -13,6 +13,8 @@ pub(super) struct ImageLoad {
     generation: u64,
     // the resolved source, None when src is missing or names nothing usable
     url: Option<String>,
+    // the reference srcset or src chose and the density its pixels are drawn at
+    chosen: Option<(String, f32)>,
     natural: Option<(u32, u32)>,
     pending: bool,
     waiters: Vec<PromiseHandle>,
@@ -67,7 +69,7 @@ impl ScriptRuntime {
                 if let Some(el) = document.element(node)
                     && el.namespace == Namespace::Html
                 {
-                    if el.name == "img" && document.attribute(node, "src").is_some() {
+                    if el.name == "img" {
                         image_nodes.push(node);
                     } else if matches!(el.name.as_str(), "audio" | "video") {
                         media_nodes.push(node);
@@ -106,11 +108,9 @@ impl ScriptRuntime {
         if !is_image(&self.document.borrow(), node) {
             return;
         }
-        let source = self
-            .document
-            .borrow()
-            .attribute(node, "src")
-            .map(str::to_string);
+        let chosen = self.select_image_source(node);
+        let source = chosen.as_ref().map(|(reference, _)| reference.clone());
+        let density = chosen.as_ref().map_or(1.0, |&(_, density)| density);
         let url = source.as_deref().and_then(|source| {
             let base = self.base_url.as_ref()?;
             image_key(base, source).filter(|_| !source.trim().is_empty())
@@ -123,9 +123,10 @@ impl ScriptRuntime {
         let generation = load.generation;
         let abandoned = std::mem::take(&mut load.waiters);
         // an image this document already decoded is available at once, as in a browser
-        load.natural = cached.map(|image| (image.width, image.height));
+        load.natural = cached.map(|image| natural_size(&image, density));
         load.pending = source.is_some() && load.natural.is_none();
         load.url = url;
+        load.chosen = chosen;
         for waiter in abandoned {
             self.settle_promise(&waiter, PromiseOutcome::Rejected(decode_failure()));
         }
@@ -140,8 +141,11 @@ impl ScriptRuntime {
         node: NodeId,
         generation: u64,
     ) -> Result<Value, ScriptError> {
-        let url = match self.image_loads.get(&node) {
-            Some(load) if load.generation == generation => load.url.clone(),
+        let (url, density) = match self.image_loads.get(&node) {
+            Some(load) if load.generation == generation => (
+                load.url.clone(),
+                load.chosen.as_ref().map_or(1.0, |&(_, density)| density),
+            ),
             _ => return Ok(Value::Undefined),
         };
         let cors = self
@@ -151,7 +155,7 @@ impl ScriptRuntime {
             .is_some();
         let image = url.and_then(|url| self.decoded_image(&url, cors));
         let load = self.image_loads.get_mut(&node).expect("checked above");
-        load.natural = image.map(|image| (image.width, image.height));
+        load.natural = image.map(|image| natural_size(&image, density));
         load.pending = false;
         let loaded = load.natural.is_some();
         for waiter in std::mem::take(&mut load.waiters) {
@@ -296,6 +300,247 @@ impl ScriptRuntime {
         }
         Ok(self.node_value(node))
     }
+}
+
+fn natural_size(image: &Image, density: f32) -> (u32, u32) {
+    let scaled = |side: u32| (side as f32 / density).round() as u32;
+    (scaled(image.width), scaled(image.height))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Descriptor {
+    Density(f32),
+    Width(f32),
+}
+
+// each candidate's url and its x or w descriptor; one with a descriptor it cannot read is dropped
+fn parse_srcset(srcset: &str) -> Vec<(&str, Option<Descriptor>)> {
+    let mut candidates = Vec::new();
+    let mut rest = srcset;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return candidates;
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (url, after) = rest.split_at(end);
+        let trimmed = url.trim_end_matches(',');
+        let descriptors = if trimmed.len() < url.len() {
+            rest = after;
+            ""
+        } else {
+            let end = after.find(',').unwrap_or(after.len());
+            rest = &after[end..];
+            &after[..end]
+        };
+        let mut descriptor = None;
+        let mut valid = true;
+        for word in descriptors.split_ascii_whitespace() {
+            let Some((number, unit)) = word.char_indices().last().map(|(at, _)| word.split_at(at))
+            else {
+                continue;
+            };
+            let value = number
+                .parse::<f32>()
+                .ok()
+                .filter(|value| value.is_finite() && *value > 0.0);
+            match (unit, value, descriptor) {
+                ("x", Some(value), None) => descriptor = Some(Descriptor::Density(value)),
+                ("w", Some(value), None) => descriptor = Some(Descriptor::Width(value)),
+                ("h", Some(_), _) => {}
+                _ => valid = false,
+            }
+        }
+        if valid {
+            candidates.push((trimmed, descriptor));
+        }
+    }
+}
+
+fn decodable_type(mime: &str) -> bool {
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    [
+        "image/png",
+        "image/apng",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/svg+xml",
+    ]
+    .iter()
+    .any(|known| mime.eq_ignore_ascii_case(known))
+}
+
+impl ScriptRuntime {
+    // the reference a picture's sources or the img's own srcset and src pick for this viewport,
+    // and the density it is drawn at
+    pub(crate) fn select_image_source(&self, node: NodeId) -> Option<(String, f32)> {
+        let document = self.document.borrow();
+        let parent = document
+            .parent(node)
+            .filter(|&parent| is_html(&document, parent, "picture"));
+        let from_source = parent.and_then(|picture| {
+            document
+                .element_children(picture)
+                .take_while(|&child| child != node)
+                .filter(|&child| is_html(&document, child, "source"))
+                .find_map(|source| {
+                    let candidates = parse_srcset(document.attribute(source, "srcset")?);
+                    let skipped = candidates.is_empty()
+                        || document
+                            .attribute(source, "media")
+                            .is_some_and(|media| !self.media_matches(media))
+                        || document
+                            .attribute(source, "type")
+                            .is_some_and(|mime| !decodable_type(mime));
+                    (!skipped).then(|| (candidates, document.attribute(source, "sizes")))
+                })
+        });
+        let (candidates, sizes) = match from_source {
+            Some(chosen) => chosen,
+            None => {
+                let mut candidates = document
+                    .attribute(node, "srcset")
+                    .map(parse_srcset)
+                    .unwrap_or_default();
+                let src = document
+                    .attribute(node, "src")
+                    .filter(|src| !src.is_empty());
+                if let Some(src) = src
+                    && !candidates.iter().any(|(_, descriptor)| {
+                        matches!(
+                            descriptor,
+                            None | Some(Descriptor::Width(_) | Descriptor::Density(1.0))
+                        )
+                    })
+                {
+                    candidates.push((src, None));
+                }
+                if candidates.is_empty() {
+                    return document
+                        .attribute(node, "src")
+                        .map(|src| (src.to_string(), 1.0));
+                }
+                (candidates, document.attribute(node, "sizes"))
+            }
+        };
+        let size = self.source_size(sizes);
+        let densities = candidates.into_iter().map(|(url, descriptor)| {
+            let density = match descriptor {
+                None => 1.0,
+                Some(Descriptor::Density(density)) => density,
+                Some(Descriptor::Width(width)) => width / size,
+            };
+            (url, density)
+        });
+        // the smallest that covers the device's pixels, else the sharpest there is
+        let ratio = self.viewport.device_pixel_ratio;
+        let (url, density) =
+            densities.fold(None, |best: Option<(&str, f32)>, (url, density)| {
+                let better = best.is_none_or(|(_, best)| {
+                    if best >= ratio {
+                        density >= ratio && density < best
+                    } else {
+                        density > best
+                    }
+                });
+                if better { Some((url, density)) } else { best }
+            })?;
+        Some((url.to_string(), density))
+    }
+
+    // the width the first matching entry of sizes names, the viewport's when none does
+    fn source_size(&self, sizes: Option<&str>) -> f32 {
+        let viewport = crate::layout::Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
+            viewport,
+            root_font_size: 16.0,
+        });
+        let length = |text: &str| {
+            crate::css::parse_length(text)?
+                .resolve(viewport.width, 16.0)
+                .filter(|width| width.is_finite() && *width > 0.0)
+        };
+        sizes
+            .into_iter()
+            .flat_map(crate::css::split_top_level)
+            .find_map(|entry| {
+                let entry = entry.trim();
+                if let Some(width) = length(entry) {
+                    return Some(width);
+                }
+                let split = entry.rfind(|c: char| c.is_ascii_whitespace())?;
+                let (condition, size) = entry.split_at(split);
+                self.media_matches(condition.trim())
+                    .then(|| length(size.trim()))
+                    .flatten()
+            })
+            .unwrap_or(viewport.width.max(1.0))
+    }
+
+    // what layout draws for an img: the source chosen for it and the density it is drawn at
+    pub(crate) fn chosen_image_source(&self, node: NodeId) -> Option<(&str, f32)> {
+        self.image_loads
+            .get(&node)?
+            .chosen
+            .as_ref()
+            .map(|(reference, density)| (reference.as_str(), *density))
+    }
+
+    // chooses again for every img once the viewport or a source it reads changes
+    pub(super) fn reselect_images(&mut self) {
+        let nodes: Vec<_> = self.image_loads.keys().copied().collect();
+        for node in nodes {
+            let chosen = self.select_image_source(node);
+            if self
+                .image_loads
+                .get(&node)
+                .is_some_and(|load| load.chosen != chosen)
+            {
+                self.update_image(node);
+            }
+        }
+    }
+
+    // srcset, sizes, media and type on a picture's source choose for the img that follows
+    pub(super) fn image_attribute_changed(&mut self, node: NodeId, name: &str) {
+        if !matches!(name.len(), 4..=6) {
+            return;
+        }
+        let named = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+        let target = {
+            let document = self.document.borrow();
+            let Some(element) = document.element(node) else {
+                return;
+            };
+            match element.name.as_str() {
+                "img" if named(&["srcset", "sizes"]) => Some(node),
+                "source" if named(&["srcset", "sizes", "media", "type"]) => document
+                    .parent(node)
+                    .filter(|&parent| is_html(&document, parent, "picture"))
+                    .and_then(|picture| {
+                        document
+                            .element_children(picture)
+                            .find(|&child| is_image(&document, child))
+                    }),
+                _ => None,
+            }
+        };
+        if let Some(target) = target {
+            self.update_image(target);
+        }
+    }
+}
+
+fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
+    document
+        .element(node)
+        .is_some_and(|element| element.name == name && element.namespace == Namespace::Html)
 }
 
 fn is_image(document: &Document, node: NodeId) -> bool {

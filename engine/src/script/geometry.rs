@@ -2052,7 +2052,7 @@ impl ScriptRuntime {
         Value::Object(object)
     }
 
-    fn media_matches(&self, query: &str) -> bool {
+    pub(super) fn media_matches(&self, query: &str) -> bool {
         let extras = self
             .layout_inputs
             .as_ref()
