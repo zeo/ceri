@@ -4315,7 +4315,7 @@ impl ScriptRuntime {
                 if target_blank {
                     self.queue_navigation(NavigationRequest::Open { reference });
                 } else {
-                    self.request_location_navigation(reference, false);
+                    self.request_location_navigation(reference, false)?;
                 }
             }
         }
@@ -6021,11 +6021,122 @@ impl ScriptRuntime {
         Ok(dispatch.handled)
     }
 
-    fn request_location_navigation(&mut self, reference: String, replace_history: bool) {
+    fn request_location_navigation(
+        &mut self,
+        reference: String,
+        replace_history: bool,
+    ) -> Result<(), ScriptError> {
+        // a javascript: url runs nothing here and must not hold back the clicks after it
+        if reference
+            .trim_start()
+            .get(..11)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+        {
+            return Ok(());
+        }
+        if reference.contains('#') {
+            let current = self.location.borrow().clone();
+            let without_fragment =
+                |url: &AppUrl| url.with_query_fragment(url.query(), "").to_string();
+            if let Ok(url) = current.resolve(&reference)
+                && without_fragment(&url) == without_fragment(&current)
+            {
+                return self.navigate_to_fragment(&current, &url, replace_history);
+            }
+        }
         self.queue_navigation(NavigationRequest::Navigate {
             reference,
             replace_history,
         });
+        Ok(())
+    }
+
+    // a url that differs from the document's own in its fragment alone stays in the document:
+    // the entry moves, the target scrolls into view, popstate fires at once and hashchange
+    // follows as a task; the same url again replaces its entry
+    fn navigate_to_fragment(
+        &mut self,
+        current: &AppUrl,
+        url: &AppUrl,
+        replace_history: bool,
+    ) -> Result<(), ScriptError> {
+        let (old, new) = (current.to_string(), url.to_string());
+        self.apply_history_state_locally(&new, "null")?;
+        let state = "null".to_string();
+        if replace_history || old == new {
+            self.queue_navigation(NavigationRequest::ReplaceState {
+                reference: new.clone(),
+                state,
+            });
+        } else {
+            let index = self.history.borrow().index;
+            self.history.borrow_mut().length = index.saturating_add(2);
+            self.queue_navigation(NavigationRequest::PushState {
+                reference: new.clone(),
+                state,
+            });
+        }
+        self.scroll_to_fragment()?;
+        self.dispatch_popstate("null")?;
+        if old != new {
+            self.schedule_native_task(Native::HashChange(Box::new((old, new))));
+        }
+        Ok(())
+    }
+
+    // a history step between two entries of this document whose fragments differ
+    pub(crate) fn traverse_to_fragment(&mut self, old: &AppUrl) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let new = self.location.borrow().clone();
+        if old.fragment() == new.fragment() {
+            return Ok(());
+        }
+        self.scroll_to_fragment()?;
+        self.schedule_native_task(Native::HashChange(Box::new((
+            old.to_string(),
+            new.to_string(),
+        ))));
+        Ok(())
+    }
+
+    // the element the location's fragment names by id or by an a's name, as written and then
+    // percent-decoded; an empty fragment or top names the top of the document
+    pub(crate) fn scroll_to_fragment(&mut self) -> Result<(), ScriptError> {
+        let fragment = self.location.borrow().fragment().to_string();
+        let decoded = String::from_utf8(crate::weburl::percent_decode(&fragment)).ok();
+        let target = {
+            let document = self.document.borrow();
+            let find = |name: &str| {
+                if name.is_empty() {
+                    return None;
+                }
+                document.find_element_by_id(name).or_else(|| {
+                    document.descendants(document.root()).find(|&node| {
+                        document.element(node).is_some_and(|element| {
+                            element.name == "a" && element.attr("name") == Some(name)
+                        })
+                    })
+                })
+            };
+            find(&fragment).or_else(|| decoded.as_deref().and_then(find))
+        };
+        if let Some(node) = target {
+            return self.scroll_into_view(node, &Value::Undefined);
+        }
+        if (fragment.is_empty() || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top")))
+            && self.set_document_scroll_offset((0.0, 0.0))
+        {
+            self.dispatch_window_event("scroll")?;
+        }
+        Ok(())
+    }
+
+    fn deliver_hashchange(&mut self, change: &(String, String)) -> Result<Value, ScriptError> {
+        let event = self.host_event("hashchange", HostEventFields::default());
+        event.set_field("oldURL", Value::String(change.0.as_str().into()));
+        event.set_field("newURL", Value::String(change.1.as_str().into()));
+        self.dispatch(&event, ListenerTarget::Window)?;
+        Ok(Value::Undefined)
     }
 
     fn queue_navigation(&mut self, request: NavigationRequest) {
@@ -7295,7 +7406,7 @@ impl ScriptRuntime {
                 | (Value::ClassList(_) | Value::RelList(_), "value")
                 | (Value::AnimatedClass(_), "baseVal")
                 | (Value::Window, "location")
-                | (Value::Location(_), "href")
+                | (Value::Location(_), "href" | "hash")
         );
         let value_string = if takes_text {
             self.coerce_string(value.clone())?
@@ -7442,7 +7553,7 @@ impl ScriptRuntime {
                 true
             }
             Value::Window if property == "location" => {
-                self.request_location_navigation(value_string, false);
+                self.request_location_navigation(value_string, false)?;
                 true
             }
             Value::Window
@@ -7452,7 +7563,15 @@ impl ScriptRuntime {
                 true
             }
             Value::Location(_) if property == "href" => {
-                self.request_location_navigation(value_string, false);
+                self.request_location_navigation(value_string, false)?;
+                true
+            }
+            // setting the fragment the location already has navigates nowhere
+            Value::Location(_) if property == "hash" => {
+                let fragment = value_string.strip_prefix('#').unwrap_or(&value_string);
+                if self.location.borrow().fragment() != fragment {
+                    self.request_location_navigation(format!("#{fragment}"), false)?;
+                }
                 true
             }
             Value::Worker(worker) if matches!(property, "onmessage" | "onerror") => {
@@ -10164,7 +10283,7 @@ impl ScriptRuntime {
                 };
                 url.with_query_fragment(query, url.fragment().to_string())
             };
-            self.request_location_navigation(url.to_string(), false);
+            self.request_location_navigation(url.to_string(), false)?;
         } else {
             let (body, content_type) = match enctype.as_str() {
                 "application/x-www-form-urlencoded" => (
@@ -10955,7 +11074,7 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
-                self.request_location_navigation(reference, false);
+                self.request_location_navigation(reference, false)?;
                 Ok(Value::Undefined)
             }
             Builtin::LocationReplace => {
@@ -10964,7 +11083,7 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
-                self.request_location_navigation(reference, true);
+                self.request_location_navigation(reference, true)?;
                 Ok(Value::Undefined)
             }
             Builtin::LocationReload => {

@@ -3982,8 +3982,7 @@ impl ScriptRuntime {
             return self.set_property(&target, name, value, strict);
         }
         if name == "location" {
-            self.request_location_navigation(value.string_value(), false);
-            return Ok(());
+            return self.request_location_navigation(value.string_value(), false);
         }
         if self.worker_sender.is_some() && matches!(name, "onmessage" | "onerror") {
             return self.assign_member(Value::Window, name, value);

@@ -2557,6 +2557,18 @@ impl Browser {
         runtime.report_refusals();
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
         runtime.set_layout_inputs(layout_inputs.clone());
+        // scripts that run while the page parses see the entry it is about to commit
+        let (history_length, history_index) = match &commit {
+            HistoryCommit::Push { .. } => {
+                let next = self.history_index.map_or(0, |index| index + 1);
+                (next + 1, next)
+            }
+            HistoryCommit::Replace { .. } => self
+                .history_index
+                .map_or((1, 0), |index| (self.history.len(), index)),
+            HistoryCommit::Traverse { index, .. } => (self.history.len(), *index),
+        };
+        runtime.set_history_position(history_length, history_index);
         runtime.load_document_images();
         runtime.queue_parsed_details_toggles();
         runtime.announce_parsed_links(parsed_links);
@@ -5174,7 +5186,7 @@ impl Browser {
         // history.go(0) and location.reload() load the current entry again
         if delta != 0 && self.current_document_id == Some(document_id) {
             self.history_index = Some(target);
-            self.current_url = Some(url.clone());
+            let old = self.current_url.replace(url.clone());
             {
                 let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
                 page.runtime.set_location(url);
@@ -5186,6 +5198,11 @@ impl Browser {
                 page.runtime
                     .dispatch_popstate(&state)
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
+                if let Some(old) = old {
+                    page.runtime
+                        .traverse_to_fragment(&old)
+                        .map_err(|error| NavigationError::Script(error.to_string()))?;
+                }
             }
             self.process_pending_navigation()?;
             return Ok(NavigationStatus::Loaded);
@@ -12250,6 +12267,61 @@ bb</pre>
                 )
                 .expect("layout should read"),
             "c=0:-webkit-center t2=150:start d1=152:start b1=250:-webkit-center b3=250:-webkit-center b4=255:-webkit-center d2=2:-webkit-right b5=347:-webkit-right b6=250:-webkit-center b7=0:center"
+        );
+    }
+
+    #[test]
+    fn fragment_links_scroll_in_place_and_fire_popstate_then_hashchange() {
+        let page = r##"<style>* { margin: 0; padding: 0 } a, h2 { display: block; height: 20px }</style>
+            <a id="l" href="#b">to b</a><a id="t" href="#">top</a><a id="tp" href="#top">top2</a>
+            <a id="enc" href="#%C3%A9">enc</a><div style="height: 2000px"></div><h2 id="b">B</h2>
+            <a name="n">named</a><div id="é" style="height: 20px">e</div><div style="height: 2000px"></div>
+            <script>
+                window.log = ['init:' + history.length];
+                addEventListener('load', () => log.push('load:' + scrollY));
+                addEventListener('popstate', (e) => log.push('pop:' + location.hash + ':' + e.state));
+                addEventListener('hashchange', (e) => log.push('hash:' + e.oldURL.split('/').pop() + '>' + e.newURL.split('/').pop() + ':' + (e instanceof HashChangeEvent)));
+            </script>"##;
+        let steps = [
+            "scrollTo(0, 0); document.getElementById('l').click(); log.push('sync:' + location.hash + ':' + scrollY + ':' + history.length)",
+            "scrollTo(0, 0); document.getElementById('l').click(); log.push('same:' + scrollY + ':' + history.length)",
+            "location.hash = 'n'; log.push('named:' + scrollY + ':' + history.length)",
+            "location.replace('#b'); log.push('repl:' + scrollY + ':' + history.length)",
+            "document.getElementById('enc').click(); log.push('enc:' + scrollY)",
+            "history.back()",
+            "log.push('back:' + location.hash + ':' + scrollY); document.getElementById('tp').click(); log.push('top2:' + scrollY)",
+            "scrollTo(0, 500); document.getElementById('t').click(); log.push('top:' + scrollY)",
+        ];
+        let run = |url: &str| {
+            let mut browser = Browser::new(bundle(page));
+            browser.set_viewport(
+                Size {
+                    width: 800.0,
+                    height: 600.0,
+                },
+                1.0,
+            );
+            browser.navigate(url).expect("page should load");
+            browser.advance_time(10).expect("load should finish");
+            for step in steps {
+                browser.evaluate_script(step).expect("step should run");
+                browser.advance_time(10).expect("events should fire");
+            }
+            browser
+                .evaluate_script("log.join(' | ')")
+                .expect("log should read")
+        };
+        assert_eq!(
+            run("https://app.ceri.invalid/"),
+            "init:1 | load:0 | pop:#b:null | sync:#b:2080:2 | hash:>#b:true | pop:#b:null \
+             | same:2080:2 | pop:#n:null | named:2100:3 | hash:#b>#n:true | pop:#b:null \
+             | repl:2080:3 | hash:#n>#b:true | pop:#%C3%A9:null | enc:2120 \
+             | hash:#b>#%C3%A9:true | pop:#b:null | hash:#%C3%A9>#b:true | back:#b:2080 \
+             | pop:#top:null | top2:0 | hash:#b>#top:true | pop::null | top:0 | hash:#top>:true"
+        );
+        assert!(
+            run("https://app.ceri.invalid/#b")
+                .starts_with("init:1 | load:2080 | pop:#b:null | sync:#b:2080:1 | pop:#b:null")
         );
     }
 

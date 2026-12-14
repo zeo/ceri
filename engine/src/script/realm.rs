@@ -254,8 +254,10 @@ pub(super) enum Native {
     Headers(super::HeadersMember),
     // a dialog reporting that it closed
     DialogClose(crate::dom::NodeId),
-    // a popover's queued toggle event
+    // a popover's or details element's queued toggle event
     Toggle(crate::dom::NodeId),
+    // the old and new urls of a fragment navigation, for its hashchange event
+    HashChange(Box<(String, String)>),
     // a media element's source selection and its events, for one run of its load algorithm
     MediaLoad(crate::dom::NodeId, u64),
     MediaCue(Box<(crate::dom::NodeId, u64, super::media::Cue)>),
@@ -4641,6 +4643,7 @@ impl ScriptRuntime {
             Native::Headers(member) => self.call_headers(*member, this, arguments),
             Native::DialogClose(node) => self.deliver_dialog_close(*node),
             Native::Toggle(node) => self.deliver_toggle(*node),
+            Native::HashChange(change) => self.deliver_hashchange(change),
             Native::MediaLoad(node, generation) => self.deliver_media_load(*node, *generation),
             #[cfg_attr(not(feature = "media"), allow(unreachable_code))]
             Native::MediaCue(cue) => {

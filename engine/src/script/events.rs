@@ -1199,6 +1199,9 @@ impl ScriptRuntime {
             self.schedule_native_task(Native::PageLoad);
             return Ok(Value::Undefined);
         }
+        if !self.location.borrow().fragment().is_empty() {
+            self.scroll_to_fragment()?;
+        }
         let document = self.document_node();
         self.ready_state.set("complete");
         self.dispatch_event(document, "readystatechange")?;
