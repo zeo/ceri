@@ -517,6 +517,7 @@ static INTERFACES: &[Interface] = &[
         members: &[
             ("host", ReadOnly),
             ("mode", ReadOnly),
+            ("activeElement", ReadOnly),
             ("innerHTML", ReadWrite),
             ("setHTMLUnsafe", Method(1)),
             ("getHTML", Method(0)),
@@ -3843,6 +3844,12 @@ impl ScriptRuntime {
                         .map(|node| self.node_value(node))
                         .collect(),
                 )
+            }
+            ("activeElement", Access::Get)
+                if self.document.borrow().shadow_host(node).is_some() =>
+            {
+                let active = self.active_element_in(node);
+                self.optional_node(active)
             }
             ("host", Access::Get) => {
                 let host = self

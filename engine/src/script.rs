@@ -6003,6 +6003,19 @@ impl ScriptRuntime {
         self.focused_element
     }
 
+    // the focused element as a tree sees it: a focus inside a shadow tree shows as that tree's host
+    fn active_element_in(&self, tree: NodeId) -> Option<NodeId> {
+        let document = self.document.borrow();
+        let mut node = self.active_element()?;
+        loop {
+            let root = document.tree_root(node);
+            if root == tree {
+                return Some(node);
+            }
+            node = document.shadow_host(root)?.0;
+        }
+    }
+
     // the rendering step's resize steps: a viewport whose size changed since the last step
     // fires resize at the window and at visualViewport
     fn run_resize_steps(&mut self) -> Result<(), ScriptError> {
@@ -6947,7 +6960,7 @@ impl ScriptRuntime {
                     .map_or(Value::Null, |node| self.node_value(node))),
                 // with nothing focused the body is the active element
                 "activeElement" => Ok(self
-                    .active_element()
+                    .active_element_in(self.document.borrow().root())
                     .or_else(|| self.document.borrow().body())
                     .map_or(Value::Null, |node| self.node_value(node))),
                 _ => Err(runtime_error(format!(

@@ -8605,6 +8605,35 @@ mod tests {
     }
 
     #[test]
+    fn a_focus_inside_a_shadow_tree_shows_as_its_host() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="h"></div><div id="h2"></div><input id="o">"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const h = document.getElementById('h'), root = h.attachShadow({mode: 'open'});
+                    root.innerHTML = '<div id="inner"></div>';
+                    const inner = root.getElementById('inner'), nested = inner.attachShadow({mode: 'closed'});
+                    nested.innerHTML = '<input id="deep">';
+                    const deep = nested.querySelector('input');
+                    const other = document.getElementById('h2').attachShadow({mode: 'open'});
+                    const r = [root.activeElement, document.activeElement.tagName];
+                    deep.focus();
+                    r.push(document.activeElement.id, root.activeElement.id, nested.activeElement.id, other.activeElement);
+                    document.getElementById('o').focus();
+                    r.push(document.activeElement.id, root.activeElement, nested.activeElement, 'activeElement' in ShadowRoot.prototype);
+                    r.join(',')"#
+                )
+                .expect("focus should read"),
+            ",BODY,h,inner,deep,,o,,,true"
+        );
+    }
+
+    #[test]
     fn legacy_event_initializers_fill_their_fields() {
         let mut browser = Browser::new(bundle("<p>a</p>"));
         browser
