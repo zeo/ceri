@@ -7080,6 +7080,9 @@ pub(crate) enum ContentSize {
     Fit,
     Max,
     Min,
+    // the room the containing block leaves once the margins are taken out, settled into a
+    // length when the element's style is complete
+    Stretch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12768,6 +12771,18 @@ impl Stylesheet {
                 }
                 if style.height == Length::Auto {
                     style.height = Length::px(150.0);
+                }
+            }
+        }
+        for axis in 0..2 {
+            if style.content_size[axis] == ContentSize::Stretch {
+                style.content_size[axis] = ContentSize::None;
+                if let Some(size) = stretched_size(&style, axis) {
+                    *if axis == 0 {
+                        &mut style.width
+                    } else {
+                        &mut style.height
+                    } = size;
                 }
             }
         }
@@ -24600,6 +24615,56 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     true
 }
 
+// a stretched size fills the containing block's whole extent less the margins, and less the
+// borders and padding too where the size is the content box's; a block box's block margins
+// may collapse with its parent's, and then count for nothing
+fn stretched_size(style: &Style, axis: usize) -> Option<Length> {
+    let (start, end, border_start, border_end) = if axis == 0 {
+        (
+            style.margin.left,
+            style.margin.right,
+            style.border[3],
+            style.border[1],
+        )
+    } else {
+        (
+            style.margin.top,
+            style.margin.bottom,
+            style.border[0],
+            style.border[2],
+        )
+    };
+    let terms = |length: Length| match length {
+        Length::Auto => Some(LengthTerms::default()),
+        length => length.as_terms(),
+    };
+    let margins_stay = axis == 0
+        || style.display.is_inline_level()
+        || style.float != Float::None
+        || style.position.is_out_of_flow();
+    let mut taken = if margins_stay {
+        terms(start)?.plus(terms(end)?)
+    } else {
+        LengthTerms::default()
+    };
+    if style.box_sizing == BoxSizing::ContentBox {
+        let (padding_start, padding_end) = if axis == 0 {
+            (style.padding.left, style.padding.right)
+        } else {
+            (style.padding.top, style.padding.bottom)
+        };
+        taken = taken.plus(terms(padding_start)?).plus(terms(padding_end)?);
+        taken.px += border_start.used_width() + border_end.used_width();
+    }
+    Some(Length::from_terms(
+        LengthTerms {
+            percent: 100.0,
+            ..LengthTerms::default()
+        }
+        .plus(taken.scaled(-1.0)),
+    ))
+}
+
 // the properties this engine applies, for @supports
 const SUPPORTED_PROPERTIES: &[&str] = &[
     "-webkit-app-region",
@@ -27262,6 +27327,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
                 "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
                 "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
+                "stretch" | "-webkit-fill-available" => Some(ContentSize::Stretch),
                 _ => None,
             } {
                 style.content_size[axis] = content;

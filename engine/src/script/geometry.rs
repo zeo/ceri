@@ -3333,6 +3333,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 crate::css::ContentSize::Fit => "fit-content".to_string(),
                 crate::css::ContentSize::Max => "max-content".to_string(),
                 crate::css::ContentSize::Min => "min-content".to_string(),
+                crate::css::ContentSize::Stretch => "stretch".to_string(),
                 crate::css::ContentSize::None => match if property == "width" {
                     style.width
                 } else {

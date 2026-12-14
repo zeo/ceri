@@ -10150,6 +10150,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stretched_size_fills_the_containing_block_less_the_margins() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body{margin:0}.p{width:300px;height:200px;display:flex;flex-direction:column;align-items:flex-start}.c{margin:10px}</style>
+            <div class="p"><div class="c" id="a" style="width:stretch">a</div><div class="c" id="b" style="width:-webkit-fill-available;padding:0 5px;border:2px solid">b</div><div class="c" id="e" style="width:stretch;box-sizing:border-box;padding:0 5px">e</div></div>
+            <div style="width:300px;height:100px"><div id="c" style="height:stretch;margin:5px;display:inline-block">c</div></div><div style="width:300px;height:100px"><div id="f" style="height:50%;display:inline-block">c</div><div id="g" style="height:calc(100% - 10px);display:inline-block">c</div><div id="h" style="height:stretch;margin:5px">c</div><div id="i" style="float:left;height:40%">c</div></div>
+            <span id="d" style="display:inline-block;width:stretch">d</span>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"['a','b','e','c','d','f','g','h','i'].map(id => { const e = document.getElementById(id); return e.offsetWidth + 'x' + e.offsetHeight; }).join(' ') + ' ' + getComputedStyle(document.getElementById('a')).width"#
+                )
+                .expect("sizes should read"),
+            "280x20 280x24 280x20 12x90 800x20 12x50 12x90 290x100 12x40 280px"
+        );
+    }
+
+    #[test]
     fn a_container_resized_by_script_restyles_what_it_holds() {
         let mut browser = Browser::new(bundle(
             r#"<style>.box { container-type: inline-size; width: 300px } .inner { color: rgb(0, 0, 255) }
