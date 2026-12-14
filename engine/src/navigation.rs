@@ -10812,6 +10812,43 @@ mod tests {
     }
 
     #[test]
+    fn an_absolutely_positioned_flex_child_sits_where_a_sole_item_would() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                body { margin: 0 }
+                .f { display: flex; position: relative; width: 200px; height: 100px }
+                .f > b { position: absolute; width: 20px; height: 20px }
+            </style>
+            <div class="f" id="c1" style="align-items: center; justify-content: center"><b id="a1"></b></div>
+            <div class="f" id="c2" style="justify-content: flex-end"><b id="a2"></b></div>
+            <div class="f" id="c3" style="flex-direction: column; align-items: flex-end; justify-content: center"><b id="a3"></b></div>
+            <div class="f" id="c4" style="flex-direction: row-reverse"><b id="a4"></b></div>
+            <div class="f" id="c5" style="padding: 10px; align-items: center"><b id="a5" style="left: 5px"></b></div>
+            <div class="f" id="c6" style="align-items: center"><b id="a6" style="align-self: flex-end; margin: 4px"></b></div>
+            <div class="f" id="c7" style="padding: 10px"><span>text</span><b id="a7"></b></div>
+            <p id="status">idle</p>
+            <script>
+                const at = (k) => {
+                    const c = document.getElementById("c" + k).getBoundingClientRect();
+                    const a = document.getElementById("a" + k).getBoundingClientRect();
+                    return (a.x - c.x) + " " + (a.y - c.y);
+                };
+                document.getElementById("status").textContent = [1, 2, 3, 4, 5, 6, 7].map(at).join(",");
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some("90 40,180 0,180 40,180 0,5 50,4 76,10 10")
+        );
+    }
+
+    #[test]
     fn a_flex_item_keeps_a_content_keyword_min_width() {
         let mut browser = Browser::new(bundle(
             r##"<style>

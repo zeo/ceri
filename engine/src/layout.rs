@@ -12748,23 +12748,91 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
-    append_positioned_to(
-        &mut layout,
-        positioned,
-        PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                inherited_containing_block
-            } else {
-                positioned_block
+    let content_box = Rect {
+        x: layout.rect.x + border.left + padding.left,
+        y: layout.rect.y + border.top + padding.top,
+        width: (layout.rect.width - border.left - border.right - padding.left - padding.right)
+            .max(0.0),
+        height: (layout.rect.height - border.top - border.bottom - padding.top - padding.bottom)
+            .max(0.0),
+    };
+    for subject in positioned {
+        let before = layout.children.len();
+        append_positioned_to(
+            &mut layout,
+            vec![subject],
+            PositionedLayoutContext {
+                containing_block: if passes_containing_block(style) {
+                    inherited_containing_block
+                } else {
+                    positioned_block
+                },
+                viewport: viewport_block(viewport),
+                viewport_size: viewport,
+                parent: child_parent.clone(),
+                stylesheet,
+                style_state,
+                track_viewport,
             },
-            viewport: viewport_block(viewport),
-            viewport_size: viewport,
-            parent: child_parent,
-            stylesheet,
-            style_state,
-            track_viewport,
-        },
-    );
+        );
+        if vertical || layout.children.len() == before {
+            continue;
+        }
+        // an absolutely positioned child whose insets are auto sits where it would as the
+        // container's only item, aligned by justify-content and align-self
+        let child_style =
+            stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
+        if child_style.position != Position::Absolute {
+            continue;
+        }
+        let child = Rc::make_mut(&mut layout.children[before]);
+        let main_offset = |free: f32| match style.justify_content {
+            JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
+                free / 2.0
+            }
+            JustifyContent::FlexEnd => free,
+            JustifyContent::FlexStart | JustifyContent::SpaceBetween => 0.0,
+        };
+        let cross_offset = |free: f32| match child_style.align_self.unwrap_or(style.align_items) {
+            AlignItems::Center => free / 2.0,
+            AlignItems::FlexEnd => free,
+            _ => 0.0,
+        };
+        let free_x = content_box.width - child.rect.width - child.margin.left - child.margin.right;
+        let free_y =
+            content_box.height - child.rect.height - child.margin.top - child.margin.bottom;
+        let ((offset_x, reverse_x), (offset_y, reverse_y)) = if row {
+            (
+                (main_offset(free_x), main_reverse),
+                (cross_offset(free_y), cross_reverse),
+            )
+        } else {
+            (
+                (cross_offset(free_x), cross_reverse),
+                (main_offset(free_y), main_reverse),
+            )
+        };
+        let place = |free: f32, offset: f32, reverse: bool| {
+            if reverse { free - offset } else { offset }
+        };
+        let dx = if child_style.inset.left == Length::Auto
+            && child_style.inset.right == Length::Auto
+        {
+            content_box.x + place(free_x, offset_x, reverse_x) - (child.rect.x - child.margin.left)
+        } else {
+            0.0
+        };
+        let dy = if child_style.inset.top == Length::Auto
+            && child_style.inset.bottom == Length::Auto
+        {
+            content_box.y + place(free_y, offset_y, reverse_y) - (child.rect.y - child.margin.top)
+        } else {
+            0.0
+        };
+        if dx != 0.0 || dy != 0.0 {
+            translate_layout_box(child, dx, dy);
+        }
+    }
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(&mut layout, padding, style_state);
     layout
