@@ -1230,6 +1230,7 @@ impl ScriptRuntime {
             Value::SubtleCrypto => intrinsics.hosts["SubtleCrypto"].clone(),
             Value::Validity(_) => intrinsics.hosts["ValidityState"].clone(),
             Value::History(_) => intrinsics.hosts["History"].clone(),
+            Value::Location(_) => intrinsics.hosts["Location"].clone(),
             Value::Storage(_) => intrinsics.hosts["Storage"].clone(),
             Value::ClassList(_) | Value::RelList(_) => intrinsics.hosts["DOMTokenList"].clone(),
             Value::NodeList(_) => intrinsics.hosts["NodeList"].clone(),

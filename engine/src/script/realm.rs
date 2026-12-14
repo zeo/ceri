@@ -450,6 +450,22 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "Screen",
+        &[
+            "width",
+            "height",
+            "availLeft",
+            "availTop",
+            "availWidth",
+            "availHeight",
+            "colorDepth",
+            "pixelDepth",
+            "isExtended",
+            "orientation",
+        ],
+    ),
+    ("ScreenOrientation", &["type", "angle"]),
+    (
         "MutationRecord",
         &[
             "type",
@@ -647,6 +663,9 @@ const HOST_INTERFACES: &[&str] = &[
     "IntersectionObserverEntry",
     "ResizeObserverEntry",
     "MutationRecord",
+    "Location",
+    "Screen",
+    "ScreenOrientation",
 ];
 
 pub(super) type BufferObjectMap =

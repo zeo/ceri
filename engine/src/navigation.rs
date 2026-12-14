@@ -10150,6 +10150,24 @@ mod tests {
     }
 
     #[test]
+    fn the_document_location_and_screen_belong_to_their_interfaces() {
+        let mut browser = Browser::new(bundle("<p>a</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const d2 = document.implementation.createHTMLDocument('x'), d3 = new DOMParser().parseFromString('<a/>', 'text/html');
+                    [document instanceof HTMLDocument, document instanceof Document, Object.prototype.toString.call(document), HTMLDocument.prototype.__proto__ === Document.prototype, d2 instanceof HTMLDocument, d3 instanceof HTMLDocument, document.constructor.name, typeof HTMLDocument.prototype.open, 'title' in HTMLDocument.prototype,
+                    location instanceof Location, Object.prototype.toString.call(location), screen instanceof Screen, Object.prototype.toString.call(screen), screen.orientation instanceof ScreenOrientation, typeof screen.width, 'width' in Screen.prototype, typeof location.reload].join(',')"#
+                )
+                .expect("document should read"),
+            "true,true,[object HTMLDocument],true,true,true,HTMLDocument,function,true,true,[object Location],true,[object Screen],true,number,true,function"
+        );
+    }
+
+    #[test]
     fn option_builds_an_option_and_observer_entries_belong_to_their_interfaces() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d" style="height:10px"></div><select id="s"></select><p id="out"></p><script>

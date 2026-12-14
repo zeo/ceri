@@ -5512,6 +5512,14 @@ impl ScriptRuntime {
             ),
             ("angle".to_string(), Value::Number(0.0)),
         ]);
+        let of_interface = |value: &Value, interface: &str| {
+            if let Value::Object(object) = value {
+                object
+                    .borrow_mut()
+                    .set_prototype(Some(self.intrinsics.hosts[interface].clone()));
+            }
+        };
+        of_interface(&orientation, "ScreenOrientation");
         let screen = plain_object([
             ("width".to_string(), number(size.0)),
             ("height".to_string(), number(size.1)),
@@ -5524,6 +5532,7 @@ impl ScriptRuntime {
             ("isExtended".to_string(), Value::Bool(false)),
             ("orientation".to_string(), orientation),
         ]);
+        of_interface(&screen, "Screen");
         self.screen_object.replace(Some(screen.clone()));
         screen
     }

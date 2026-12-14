@@ -613,6 +613,11 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "HTMLDocument",
+        parent: "Document",
+        members: &[],
+    },
+    Interface {
         name: "HTMLElement",
         parent: "Element",
         members: &[
@@ -1588,7 +1593,7 @@ pub(super) fn create(
 // the most specific interface for a node
 pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
     match document.kind(node) {
-        Some(NodeKind::Document) => "Document",
+        Some(NodeKind::Document) => "HTMLDocument",
         Some(NodeKind::Text(_)) => "Text",
         Some(NodeKind::Comment(_)) => "Comment",
         Some(NodeKind::Fragment) if document.shadow_host(node).is_some() => "ShadowRoot",
