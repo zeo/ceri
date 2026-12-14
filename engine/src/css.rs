@@ -6852,6 +6852,9 @@ pub(crate) struct Style {
     pub height: Length,
     // width and height by a content keyword, which leaves the lengths auto for everything else
     pub(crate) content_size: [ContentSize; 2],
+    // width and height named stretch, already resolved against the containing block, which a
+    // boxless element still reports as the keyword
+    pub(crate) stretched: [bool; 2],
     // min-width and min-height by a content keyword, the lengths then left auto
     pub(crate) min_content_size: [ContentSize; 2],
     pub min_width: Length,
@@ -7179,6 +7182,7 @@ impl Style {
             width: Length::Auto,
             height: Length::Auto,
             content_size: [ContentSize::None; 2],
+            stretched: [false; 2],
             min_content_size: [ContentSize::None; 2],
             min_width: Length::Auto,
             max_width: Length::Auto,
@@ -12775,7 +12779,8 @@ impl Stylesheet {
             }
         }
         for axis in 0..2 {
-            if style.content_size[axis] == ContentSize::Stretch {
+            style.stretched[axis] = style.content_size[axis] == ContentSize::Stretch;
+            if style.stretched[axis] {
                 style.content_size[axis] = ContentSize::None;
                 if let Some(size) = stretched_size(&style, axis) {
                     *if axis == 0 {

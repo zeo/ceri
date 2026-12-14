@@ -3359,6 +3359,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             // a displayed element that layout left without a box reads auto rather than a size
             // it does not have
             None if !undisplayed => "auto".to_string(),
+            None if style.stretched[usize::from(property == "height")] => "stretch".to_string(),
             // with no box the resolved value is the computed one
             None => match style.content_size[usize::from(property == "height")] {
                 crate::css::ContentSize::Fit => "fit-content".to_string(),
@@ -3933,6 +3934,32 @@ mod tests {
         assert_eq!(
             before, after,
             "text-only edit should not bump style versions"
+        );
+    }
+
+    #[test]
+    fn a_boxless_element_reports_its_content_size_keywords() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(r#"<div style="display: none"><span id="a" style="height: max-content; width: fit-content; min-height: min-content"></span><span id="c" style="height: stretch; width: -webkit-fill-available"></span></div>"#).unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"['a', 'c'].map((id) => { const s = getComputedStyle(document.getElementById(id)); return [s.height, s.width, s.minHeight].join(' '); }).join(',')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "max-content fit-content min-content,stretch stretch 0px"
         );
     }
 
