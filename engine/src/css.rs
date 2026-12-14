@@ -23737,7 +23737,16 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     }) else {
         return false;
     };
-    let families = words[size_index + 1..].join(" ");
+    // the slash before a line height may stand apart from the size and the height
+    let mut size_text = words[size_index].to_string();
+    let mut size_end = size_index;
+    while size_end + 1 < words.len()
+        && (size_text.ends_with('/') || words[size_end + 1].starts_with('/'))
+    {
+        size_end += 1;
+        size_text.push_str(words[size_end]);
+    }
+    let families = words[size_end + 1..].join(" ");
     if families.trim().is_empty() {
         return false;
     }
@@ -23760,7 +23769,7 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
             }
         }
     }
-    let mut size = words[size_index].splitn(2, '/');
+    let mut size = size_text.splitn(2, '/');
     if let Some(font_size) = size.next().and_then(parse_length) {
         style.font_size = font_size;
     }
@@ -34910,6 +34919,38 @@ mod tests {
             crate::font::FontVariations::default()
         );
         assert!(emphasis.optical_sizing);
+    }
+
+    #[test]
+    fn the_font_shorthand_reads_a_line_height_after_a_spaced_slash() {
+        let font = |value: &str| {
+            let mut style = Style::default_for(
+                "p",
+                16.0,
+                Color::BLACK,
+                FontWeight::NORMAL,
+                InheritedText::default(),
+            );
+            assert!(apply_font_shorthand(&mut style, value), "{value}");
+            (
+                style.font_size,
+                style.line_height,
+                style.font_weight,
+                crate::font::font_stack_families(style.font_family).map(|names| names.to_vec()),
+            )
+        };
+        let joined = font("500 20px/1.5 \"DM Serif Display\", serif");
+        assert_eq!(
+            joined.3,
+            Some(vec!["dm serif display".to_string(), "serif".to_string()])
+        );
+        for spaced in [
+            "500 20px / 1.5 \"DM Serif Display\", serif",
+            "500 20px /1.5 \"DM Serif Display\", serif",
+            "500 20px/ 1.5 \"DM Serif Display\", serif",
+        ] {
+            assert_eq!(font(spaced), joined, "{spaced}");
+        }
     }
 
     #[test]
