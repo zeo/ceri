@@ -1725,7 +1725,10 @@ impl ScriptRuntime {
     fn valid_property(&mut self, node: Option<NodeId>, property: &str) -> bool {
         property.starts_with("--")
             || crate::css::is_supported_property(property)
-            || node.is_some_and(|node| self.computed_values(node, true).contains_key(property))
+            || node.is_some_and(|node| {
+                self.computed_values(node, None, true)
+                    .contains_key(property)
+            })
     }
 
     // the property name a map method was given, lowercased unless custom, or the error
@@ -1753,7 +1756,7 @@ impl ScriptRuntime {
     // what a map holds: the computed values, or the declarations of the style attribute
     fn map_entries(&mut self, node: NodeId, computed: bool) -> Vec<(String, String)> {
         if computed {
-            let values = self.computed_values(node, true);
+            let values = self.computed_values(node, None, true);
             let mut entries: Vec<(String, String)> = values
                 .iter()
                 .filter(|(property, _)| !property.starts_with("--"))

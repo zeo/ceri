@@ -1516,8 +1516,12 @@ impl ScriptRuntime {
         collected.unwrap_or_else(|| self.document.borrow().text_content(node))
     }
 
-    fn computed_snapshot(&mut self, node: NodeId) -> BTreeMap<String, String> {
-        let mut values = self.computed_values(node, false);
+    fn computed_snapshot(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+    ) -> BTreeMap<String, String> {
+        let mut values = self.computed_values(node, pseudo, false);
         for &(shorthand, longhands) in DERIVED_SHORTHANDS {
             let parts = longhands
                 .iter()
@@ -1533,9 +1537,12 @@ impl ScriptRuntime {
     // the values getComputedStyle reports, or with typed the computed values the Typed OM
     // reifies, which keep declared percentages, auto, a unitless line-height and the
     // transform functions where getComputedStyle resolves them
+    // a pseudo-element's values come from its own cascade under its element's style, with no
+    // box of its own to resolve against
     pub(super) fn computed_values(
         &mut self,
         node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
         typed: bool,
     ) -> BTreeMap<String, String> {
         let mut values = BTreeMap::new();
@@ -1543,12 +1550,15 @@ impl ScriptRuntime {
             return values;
         };
         let worked_out = self.with_computed_styles(|stylesheet, document, state| {
-            let (style, font_size) = stylesheet.computed_style(document, node, state)?;
-            let declared = |target: NodeId| {
+            let (style, font_size) = match pseudo {
+                Some(pseudo) => stylesheet.computed_pseudo_style(document, node, pseudo, state)?,
+                None => stylesheet.computed_style(document, node, state)?,
+            };
+            let declared_as = |target: NodeId, pseudo| {
                 stylesheet.declared_values(crate::css::StyleContext {
                     document,
                     node: target,
-                    pseudo: None,
+                    pseudo,
                     parent_font_size: 16.0,
                     parent_color: crate::Color::BLACK,
                     parent_weight: FontWeight::NORMAL,
@@ -1556,15 +1566,20 @@ impl ScriptRuntime {
                     state,
                 })
             };
-            let own = declared(node);
-            let ancestors = document
-                .ancestors(node)
+            let own = declared_as(node, pseudo);
+            let ancestors = pseudo
+                .map(|_| node)
+                .into_iter()
+                .chain(document.ancestors(node))
                 .filter(|&ancestor| document.element(ancestor).is_some())
-                .map(declared)
+                .map(|ancestor| declared_as(ancestor, None))
                 .collect::<Vec<_>>();
             let custom = stylesheet.resolved_custom_properties(document, node, state);
-            let item = document
-                .parent_element(node)
+            let parent = match pseudo {
+                Some(_) => Some(node),
+                None => document.parent_element(node),
+            };
+            let item = parent
                 .and_then(|parent| stylesheet.computed_style(document, parent, state))
                 .is_some_and(|(parent, _)| {
                     matches!(
@@ -1575,7 +1590,7 @@ impl ScriptRuntime {
                             | crate::Display::InlineGrid
                     )
                 });
-            let root = document.document_element() == Some(node);
+            let root = pseudo.is_none() && document.document_element() == Some(node);
             Some((style, font_size, own, ancestors, custom, item || root))
         });
         let Some((style, font_size, own, ancestors, custom, item)) = worked_out else {
@@ -1588,11 +1603,15 @@ impl ScriptRuntime {
                 .chain(&ancestors)
                 .find_map(|values| values.get(property).cloned())
         };
-        let geometry = self.node_boxes(node).first().copied();
-        let parent_width = self
-            .document
-            .borrow()
-            .parent_element(node)
+        let geometry = match pseudo {
+            Some(_) => None,
+            None => self.node_boxes(node).first().copied(),
+        };
+        let parent = match pseudo {
+            Some(_) => Some(node),
+            None => self.document.borrow().parent_element(node),
+        };
+        let parent_width = parent
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
         let padding = resolve_edges(style.padding, parent_width, font_size);
@@ -1898,8 +1917,7 @@ impl ScriptRuntime {
         Some(value)
     }
 
-    fn build_computed_js_object(&mut self, node: NodeId) -> JsObject {
-        let values = self.computed_snapshot(node);
+    fn build_computed_js_object(&mut self, values: BTreeMap<String, String>) -> JsObject {
         let mut entries = Vec::with_capacity(values.len() * 3 + 2);
         let mut names = Vec::new();
         for (property, value) in &values {
@@ -1950,7 +1968,8 @@ impl ScriptRuntime {
         if target.borrow().property("getPropertyValue").is_some() {
             return;
         }
-        let populated = self.build_computed_js_object(node);
+        let values = self.computed_snapshot(node, None);
+        let populated = self.build_computed_js_object(values);
         *target.borrow_mut() = populated;
         // once materialized, clear the proxy traps so all future operations forward natively
         if let Value::Object(handler) = handler {
@@ -2269,7 +2288,41 @@ impl ScriptRuntime {
         let now = self.clock as f64;
         Ok(match method {
             WindowMethod::GetComputedStyle => match first.resolve() {
-                Value::Element(handle) => self.computed_style_object(handle.id),
+                Value::Element(handle) => match arguments.get(1).map(Value::resolve) {
+                    None | Some(Value::Undefined | Value::Null) => {
+                        self.computed_style_object(handle.id)
+                    }
+                    Some(name) => {
+                        let name = self.coerce_string(name)?;
+                        match computed_pseudo_element(&name) {
+                            Ok(None) => self.computed_style_object(handle.id),
+                            Ok(Some(pseudo)) => {
+                                let mut values = self.computed_snapshot(handle.id, Some(pseudo));
+                                // content: normal computes to none on these two
+                                if matches!(
+                                    pseudo,
+                                    crate::css::PseudoElement::Before
+                                        | crate::css::PseudoElement::After
+                                ) && values.get("content").is_some_and(|value| value == "normal")
+                                {
+                                    values.insert("content".to_string(), "none".to_string());
+                                }
+                                Value::Object(new_object(self.build_computed_js_object(values)))
+                            }
+                            // a name that is no pseudo-element gets a declaration with every
+                            // property empty
+                            Err(()) => {
+                                let values = self
+                                    .computed_snapshot(handle.id, None)
+                                    .into_keys()
+                                    .filter(|property| !property.starts_with("--"))
+                                    .map(|property| (property, String::new()))
+                                    .collect();
+                                Value::Object(new_object(self.build_computed_js_object(values)))
+                            }
+                        }
+                    }
+                },
                 _ => {
                     return Err(self.type_error(
                         "Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.",
@@ -2732,7 +2785,19 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                     px((extent - edges).max(0.0))
                 }
             }
-            None => "auto".to_string(),
+            // with no box the resolved value is the computed one
+            None => match if property == "width" {
+                style.width
+            } else {
+                style.height
+            } {
+                crate::css::Length::Percent(percent) => {
+                    format!("{}%", css_number(f64::from(percent)))
+                }
+                size => size
+                    .resolve(0.0, font_size)
+                    .map_or_else(|| "auto".to_string(), px),
+            },
         },
         "margin-top" => px(margin.top),
         "margin-right" => px(margin.right),
@@ -3063,6 +3128,28 @@ fn join_rendered(items: &[Rendered<'_>]) -> String {
         }
     }
     text
+}
+
+// the pseudo-element getComputedStyle's second argument names: none for an empty name, before
+// and after also with one colon or none as browsers still take them, and an error for a name
+// that is no pseudo-element
+fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElement>, ()> {
+    use crate::css::PseudoElement;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let lower = name.to_ascii_lowercase();
+    let bare = lower.trim_start_matches(':');
+    let colons = lower.len() - bare.len();
+    match (bare, colons) {
+        ("before", 0..=2) => Ok(Some(PseudoElement::Before)),
+        ("after", 0..=2) => Ok(Some(PseudoElement::After)),
+        ("marker", 2) => Ok(Some(PseudoElement::Marker)),
+        ("placeholder", 2) => Ok(Some(PseudoElement::Placeholder)),
+        ("selection", 2) => Ok(Some(PseudoElement::Selection)),
+        ("backdrop", 2) => Ok(Some(PseudoElement::Backdrop)),
+        _ => Err(()),
+    }
 }
 
 #[cfg(test)]

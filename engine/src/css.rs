@@ -12857,6 +12857,33 @@ impl Stylesheet {
         computed
     }
 
+    // a pseudo-element's style under its element's, and its font size in pixels
+    pub(crate) fn computed_pseudo_style(
+        &self,
+        document: &Document,
+        node: NodeId,
+        pseudo: PseudoElement,
+        state: &StyleState,
+    ) -> Option<(Style, f32)> {
+        let (parent, parent_font_size) = self.computed_style(document, node, state)?;
+        let style = self.style_for(StyleContext {
+            document,
+            node,
+            pseudo: Some(pseudo),
+            parent_font_size,
+            parent_color: parent.color,
+            parent_weight: parent.font_weight,
+            parent_text: SharedText::of(&inherited_text(&parent)),
+            state,
+        });
+        let font_size = style
+            .font_size
+            .resolve(parent_font_size, parent_font_size)
+            .unwrap_or(parent_font_size)
+            .max(0.0);
+        Some((style, font_size))
+    }
+
     // a child's style under a parent style already computed, and its font size in pixels
     pub(crate) fn child_style(
         &self,

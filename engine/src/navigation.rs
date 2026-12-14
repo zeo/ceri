@@ -12271,6 +12271,42 @@ bb</pre>
     }
 
     #[test]
+    fn computed_style_of_a_pseudo_element_comes_from_its_own_rules() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+            body { margin: 0; font: 16px/20px sans-serif; color: rgb(1, 2, 3) }
+            #a::before { content: "x"; color: red; width: 7px; display: inline-block; --v: 3px }
+            #a::after { content: "y"; margin-left: 2em }
+            #b { color: blue }
+            li::marker { color: green }
+            .n { display: none }
+            </style>
+            <div id="a">a</div><div id="b">b</div><ul><li id="l">l</li></ul>
+            <div class="n" id="n1" style="width: 50%"></div><div class="n" id="n2" style="width: 3em; height: 10px"></div><div class="n" id="n3"></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const a = document.getElementById('a'), b = document.getElementById('b');
+                    const g = (e, p, prop) => { const s = getComputedStyle(e, p); return s.getPropertyValue(prop) + '/' + s[prop.replace(/-(.)/g, (_, c) => c.toUpperCase())]; };
+                    const w = (id) => { const s = getComputedStyle(document.getElementById(id)); return s.width + ',' + s.height; };
+                    [g(a, '::before', 'content'), g(a, ':before', 'color'), g(a, '::before', 'width'), g(a, '::before', 'display'),
+                     g(a, '::after', 'content'), g(a, 'after', 'margin-left'), g(a, '::AFTER', 'display'),
+                     g(b, '::before', 'content'), g(b, '::before', 'color'), g(a, null, 'color'), g(a, '', 'color'), g(a, '::foo', 'color'),
+                     g(document.getElementById('l'), '::marker', 'color'), w('n1'), w('n2'), w('n3')].join(' | ')"#
+                )
+                .expect("computed styles should read"),
+            "\"x\"/\"x\" | rgb(255, 0, 0)/rgb(255, 0, 0) | 7px/7px | inline-block/inline-block \
+             | \"y\"/\"y\" | 32px/32px | inline/inline | none/none | rgb(0, 0, 255)/rgb(0, 0, 255) \
+             | rgb(1, 2, 3)/rgb(1, 2, 3) | rgb(1, 2, 3)/rgb(1, 2, 3) | / | rgb(0, 128, 0)/rgb(0, 128, 0) \
+             | 50%,auto | 48px,10px | auto,auto"
+        );
+    }
+
+    #[test]
     fn a_pseudo_element_resolves_custom_properties_it_declares_itself() {
         let mut browser = Browser::new(bundle(
             r##"<style>
