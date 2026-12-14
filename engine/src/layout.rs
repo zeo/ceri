@@ -23840,7 +23840,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     {
         PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
     }
-    let margin = resolve_edges(style.margin, containing_width, font_size);
+    let margin = resolve_margins(style.margin, containing_width, font_size);
     let padding = resolve_edges(style.padding, containing_width, font_size);
     let extras = margin.left
         + margin.right

@@ -10849,6 +10849,36 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_margin_narrows_a_shrink_to_fit_parent() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+              body { margin: 0 }
+              .k { margin-inline: -8px; width: 100px; height: 10px }
+            </style>
+            <div id="a" style="display: flex; width: max-content"><div class="k" id="ak"></div></div>
+            <div id="b" style="width: max-content"><div class="k"></div></div>
+            <div style="display: flex"><div id="c" style="display: flex"><div class="k"></div></div></div>
+            <div style="display: flex"><div id="d" style="display: flex; position: relative; gap: 4px"><b style="position: absolute">i</b><div class="k"></div></div></div>
+            <div id="e" style="display: inline-flex"><div class="k"></div></div>
+            <p id="status">idle</p>
+            <script>
+                const r = (id) => id + "=" + document.getElementById(id).getBoundingClientRect().width;
+                document.getElementById("status").textContent = ["a", "ak", "b", "c", "d", "e"].map(r).join(" ");
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some("a=84 ak=100 b=84 c=84 d=84 e=84")
+        );
+    }
+
+    #[test]
     fn a_flex_item_keeps_a_content_keyword_min_width() {
         let mut browser = Browser::new(bundle(
             r##"<style>
