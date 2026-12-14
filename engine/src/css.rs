@@ -17068,6 +17068,10 @@ enum PseudoClass {
     UserInvalid,
     Defined,
     Modal,
+    // the lowercased language of :lang(), which a longer tag matches by its leading subtags
+    Lang(String),
+    // :dir(rtl) for true and :dir(ltr) for false; any other direction parses and never matches
+    Dir(Option<bool>),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     // as :is() but with no specificity
@@ -17075,6 +17079,44 @@ enum PseudoClass {
     Has(Vec<RelativeSelector>),
     // the shadow host, seen from its shadow tree's styles, optionally matching a compound
     Host(Vec<Selector>),
+}
+
+fn is_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || matches!(first, '_' | '-'))
+        && chars.all(|rest| rest.is_alphanumeric() || matches!(rest, '_' | '-'))
+}
+
+// the language the nearest lang attribute gives an element; an empty one is unknown
+fn element_language(document: &Document, node: NodeId) -> Option<String> {
+    std::iter::once(node)
+        .chain(document.ancestors(node))
+        .filter_map(|id| document.element(id))
+        .find_map(|element| element.attr("lang").or_else(|| element.attr("xml:lang")))
+        .filter(|language| !language.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+// the direction the nearest dir attribute gives an element, auto taking the first strong
+// character of its text
+fn element_is_rtl(document: &Document, node: NodeId) -> bool {
+    for id in std::iter::once(node).chain(document.ancestors(node)) {
+        let Some(dir) = document.element(id).and_then(|element| element.attr("dir")) else {
+            continue;
+        };
+        if dir.eq_ignore_ascii_case("rtl") {
+            return true;
+        }
+        if dir.eq_ignore_ascii_case("ltr") {
+            return false;
+        }
+        if dir.eq_ignore_ascii_case("auto") {
+            return crate::bidi::first_strong_direction(&document.text_content(id)) == Some(1);
+        }
+    }
+    false
 }
 
 // an+b as defined by Selectors Level 4, with odd and even folded into it
@@ -17838,6 +17880,12 @@ impl PseudoClass {
             Self::Hover => state.is_hovered(document, node) || state.forces(node, "hover"),
             Self::Focus => state.focused == Some(node) || state.forces(node, "focus"),
             Self::Target => state.target == Some(node),
+            Self::Lang(range) => element_language(document, node).is_some_and(|language| {
+                language
+                    .strip_prefix(range.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            }),
+            Self::Dir(rtl) => *rtl == Some(element_is_rtl(document, node)),
             Self::FocusVisible => {
                 (state.focus_visible && state.focused == Some(node))
                     || state.forces(node, "focus-visible")
@@ -19009,6 +19057,25 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "nth-of-type" => PseudoClass::NthOfType(pattern),
                         _ => PseudoClass::NthLastOfType(pattern),
                     }
+                } else if functional && name == "lang" {
+                    // chromium takes one identifier, refusing lists, strings and wildcards
+                    let argument = parse_function_argument(source, cursor)?;
+                    let range = argument.trim();
+                    if !is_identifier(range) {
+                        return Err(format!("invalid :lang() argument: {source}"));
+                    }
+                    PseudoClass::Lang(range.to_ascii_lowercase())
+                } else if functional && name == "dir" {
+                    let argument = parse_function_argument(source, cursor)?;
+                    let direction = argument.trim();
+                    if !is_identifier(direction) {
+                        return Err(format!("invalid :dir() argument: {source}"));
+                    }
+                    PseudoClass::Dir(match direction.to_ascii_lowercase().as_str() {
+                        "ltr" => Some(false),
+                        "rtl" => Some(true),
+                        _ => None,
+                    })
                 } else if functional && name == "active-view-transition-type" {
                     let argument = parse_function_argument(source, cursor)?;
                     let mut types = Vec::new();

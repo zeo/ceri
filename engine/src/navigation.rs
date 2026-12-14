@@ -12465,6 +12465,34 @@ bb</pre>
     }
 
     #[test]
+    fn lang_and_dir_match_the_nearest_attribute() {
+        let mut browser = Browser::new(bundle(
+            r#"<html lang="en-US"><style>
+            p { color: rgb(0, 0, 0) } :lang(de) { color: rgb(1, 0, 0) } :lang("*-CH") { color: rgb(2, 0, 0) } :lang(zh, "*-hant") { color: rgb(3, 0, 0) } :lang(de-DE) { color: rgb(4, 0, 0) }
+            :dir(rtl) { outline-color: rgb(0, 9, 0) } :dir(ltr) { outline-color: rgb(0, 8, 0) }
+            </style>
+            <p id="a">en</p><div lang="de"><p id="b">de</p><p id="c" lang="de-CH">ch</p><p id="d" lang="de-Latn-DE">x</p><p id="e" lang="de-x-DE">x</p></div><p id="f" lang="zh-Hant-TW">zh</p><p id="g" lang="fr-CH">fr</p><p id="h" lang="">none</p><p id="i" lang="DE">DE</p>
+            <div dir="rtl"><p id="j">r</p><p id="k" dir="ltr">l</p></div><p id="l" dir="auto">שלום</p><p id="m" dir="auto">hi שלום</p><p id="n" dir="bogus">b</p>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = id => getComputedStyle(document.getElementById(id));
+                    const r = [...'abcdefghi'].map(id => id + s(id).color.slice(4, 5));
+                    r.push(...[...'jklmn'].map(id => id + s(id).outlineColor.split(',')[1].trim()));
+                    document.getElementById('h').setAttribute('lang', 'de'); r.push('h' + s('h').color.slice(4, 5));
+                    r.push(...[':lang(de, fr)', ':lang("*-CH")', ':lang(*-CH)', ':lang("de")', ':lang(de-DE)', ':lang("")', ':dir(foo)', ':dir(rtl, ltr)'].map(q => CSS.supports('selector(' + q + ')') ? 1 : 0).join(''));
+                    r.join(' ')"#
+                )
+                .expect("styles should read"),
+            "a0 b1 c1 d1 e1 f0 g0 h0 i1 j9 k8 l9 m8 n8 h1 0 0 0 0 1 0 1 0"
+        );
+    }
+
+    #[test]
     fn escaped_quotes_and_brackets_stay_inside_a_class_name() {
         let mut browser = Browser::new(bundle(
             r#"<style>.after\:content-\[\'\'\]:after { content: "A"; } .before\:content-\[\"x\"\], .b\[1\] { color: rgb(0, 128, 0) } .\[\&_ul_li\]\:x ul li { color: rgb(0, 0, 255) }</style>
