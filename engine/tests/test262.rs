@@ -219,6 +219,14 @@ fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> 
         prelude.push_str(&source);
         runtime.execute(&prelude)
     };
+    // a module's top-level await may wait on a dynamic import, which loads as a task
+    if result.is_ok()
+        && is_module
+        && !flag("async")
+        && let Err(error) = runtime.advance_time(0)
+    {
+        result = Err(error);
+    }
     if result.is_ok() && flag("async") {
         for _ in 0..20 {
             if runtime
@@ -240,6 +248,16 @@ fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> 
             "expected {expected}, got {}: {}",
             error.name, error.message
         )),
+        // a module whose evaluation failed after it started reports the error as uncaught
+        (Some(expected), Ok(()))
+            if is_module
+                && runtime
+                    .logs()
+                    .iter()
+                    .any(|log| log.starts_with(&format!("Uncaught {expected}"))) =>
+        {
+            Outcome::Pass
+        }
         (Some(expected), Ok(())) => {
             Outcome::Fail(format!("expected {expected}, ran to completion"))
         }

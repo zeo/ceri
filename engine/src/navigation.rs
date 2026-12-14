@@ -15344,6 +15344,25 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_module_whose_top_level_await_fails_later_reports_the_error() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html>
+            <script>window.seen = []; addEventListener("error", (event) => seen.push("error " + event.error.name));</script>
+            <script type="module">seen.push("started"); await import("data:text/plain,nothing"); seen.push("resumed");</script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(10).expect("time should advance");
+        assert_eq!(
+            browser
+                .evaluate_script(r#"seen.join(", ")"#)
+                .expect("seen should read"),
+            "started, error TypeError"
+        );
+    }
+
+    #[test]
     fn module_scripts_without_an_address_each_run_and_data_urls_import() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html><p id="result"></p>

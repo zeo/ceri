@@ -175,9 +175,21 @@ impl ScriptRuntime {
         let drained = self.drain_microtasks();
         self.temp_roots.truncate(root_base);
         drained?;
-        for promise in promises {
+        for promise in &promises {
             if let PromiseOutcome::Rejected(reason) = promise.borrow().outcome.clone() {
                 return Err(self.throw_value(reason));
+            }
+        }
+        for promise in promises {
+            if matches!(promise.borrow().outcome, PromiseOutcome::Pending) {
+                let report = self.native_function(
+                    Native::Promise(Rc::new(promises::PromiseFunction::ReportModuleFailure)),
+                    "",
+                    1,
+                );
+                if let Value::Promise(derived) = self.promise_then(promise, None, Some(&report))? {
+                    derived.borrow_mut().handled = true;
+                }
             }
         }
         Ok(namespace)
