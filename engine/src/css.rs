@@ -1722,6 +1722,9 @@ pub(crate) struct LengthTerms {
     pub(crate) viewport_width: f32,
     pub(crate) viewport_height: f32,
     pub(crate) zero_width: f32,
+    // ex and cap, the font's x-height and cap height
+    pub(crate) x_height: f32,
+    pub(crate) cap_height: f32,
 }
 
 impl PartialEq for LengthTerms {
@@ -1734,6 +1737,8 @@ impl PartialEq for LengthTerms {
             && self.viewport_width == other.viewport_width
             && self.viewport_height == other.viewport_height
             && self.zero_width == other.zero_width
+            && self.x_height == other.x_height
+            && self.cap_height == other.cap_height
     }
 }
 
@@ -1747,6 +1752,8 @@ impl LengthTerms {
             viewport_width: self.viewport_width * factor,
             viewport_height: self.viewport_height * factor,
             zero_width: self.zero_width * factor,
+            x_height: self.x_height * factor,
+            cap_height: self.cap_height * factor,
         }
     }
 
@@ -1759,7 +1766,24 @@ impl LengthTerms {
             viewport_width: self.viewport_width + other.viewport_width,
             viewport_height: self.viewport_height + other.viewport_height,
             zero_width: self.zero_width + other.zero_width,
+            x_height: self.x_height + other.x_height,
+            cap_height: self.cap_height + other.cap_height,
         }
+    }
+
+    // whether anything beyond px and percent goes into the length
+    pub(crate) fn relative(&self) -> bool {
+        [
+            self.em,
+            self.rem,
+            self.viewport_width,
+            self.viewport_height,
+            self.zero_width,
+            self.x_height,
+            self.cap_height,
+        ]
+        .iter()
+        .any(|&term| term != 0.0)
     }
 
     #[inline(always)]
@@ -1767,7 +1791,9 @@ impl LengthTerms {
         let env_bits = (self.rem.to_bits()
             | self.viewport_width.to_bits()
             | self.viewport_height.to_bits()
-            | self.zero_width.to_bits())
+            | self.zero_width.to_bits()
+            | self.x_height.to_bits()
+            | self.cap_height.to_bits())
             & 0x7fff_ffff;
         if env_bits == 0 {
             if ((self.em.to_bits() | self.percent.to_bits()) & 0x7fff_ffff) == 0 {
@@ -1792,6 +1818,12 @@ impl LengthTerms {
             } else {
                 self.zero_width * zero_advance(font_size)
             }
+            + if self.x_height == 0.0 && self.cap_height == 0.0 {
+                0.0
+            } else {
+                self.x_height * font_height(font_size, false)
+                    + self.cap_height * font_height(font_size, true)
+            }
     }
 
     fn is_finite(self) -> bool {
@@ -1803,6 +1835,8 @@ impl LengthTerms {
             self.viewport_width,
             self.viewport_height,
             self.zero_width,
+            self.x_height,
+            self.cap_height,
         ]
         .iter()
         .all(|value| value.is_finite())
@@ -1818,9 +1852,10 @@ impl Length {
             + usize::from(terms.viewport_width != 0.0)
             + usize::from(terms.viewport_height != 0.0)
             + usize::from(terms.zero_width != 0.0);
-        if non_zero == 0 {
+        let font_heights = terms.x_height != 0.0 || terms.cap_height != 0.0;
+        if non_zero == 0 && !font_heights {
             Self::Px(0.0)
-        } else if non_zero == 1 {
+        } else if non_zero == 1 && !font_heights {
             if terms.px != 0.0 {
                 Self::Px(terms.px)
             } else if terms.percent != 0.0 {
@@ -1846,6 +1881,8 @@ impl Length {
                 viewport_width: clean(terms.viewport_width),
                 viewport_height: clean(terms.viewport_height),
                 zero_width: clean(terms.zero_width),
+                x_height: clean(terms.x_height),
+                cap_height: clean(terms.cap_height),
             }]))
         }
     }
@@ -3203,6 +3240,17 @@ pub(crate) fn use_zero_font(
 ) -> ActiveZeroFont {
     let previous = ZERO_FONT.with(|current| current.replace((stack, style)));
     ActiveZeroFont { previous }
+}
+
+// the x-height, or the cap height, of the font the ch unit measures with
+fn font_height(font_size: f32, cap: bool) -> f32 {
+    let (stack, _) = ZERO_FONT.with(|current| current.get());
+    let fonts = crate::font::active_fonts();
+    if cap {
+        fonts.cap_height(stack, font_size)
+    } else {
+        fonts.x_height(stack, font_size)
+    }
 }
 
 fn zero_advance(font_size: f32) -> f32 {
@@ -8607,12 +8655,7 @@ fn validate_syntax_component(
             }
             if require_independent {
                 let terms = len.as_terms()?;
-                if terms.em != 0.0
-                    || terms.rem != 0.0
-                    || terms.viewport_width != 0.0
-                    || terms.viewport_height != 0.0
-                    || terms.zero_width != 0.0
-                {
+                if terms.relative() {
                     return None;
                 }
                 return Some(format!("{}px", format_clean_number(terms.px)));
@@ -8624,12 +8667,7 @@ fn validate_syntax_component(
             let len = parse_length(trimmed)?;
             if require_independent {
                 let terms = len.as_terms()?;
-                if terms.em != 0.0
-                    || terms.rem != 0.0
-                    || terms.viewport_width != 0.0
-                    || terms.viewport_height != 0.0
-                    || terms.zero_width != 0.0
-                {
+                if terms.relative() {
                     return None;
                 }
                 let px = terms.px;
@@ -27921,6 +27959,10 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
                 }
             }
         }
+        "ex" | "cap" | "ic" | "ric" => {
+            let terms = parse_length_unit(&format!("{number}{unit}"))?;
+            Length::from_terms(terms)
+        }
         "cqw" => Length::Cqw(number),
         "cqh" => Length::Cqh(number),
         "cqi" => Length::Cqi(number),
@@ -28010,6 +28052,11 @@ fn parse_length_unit(value: &str) -> Option<LengthTerms> {
             }
         }
         "ch" => terms.zero_width = number,
+        "ex" => terms.x_height = number,
+        "cap" => terms.cap_height = number,
+        // the advance of a cjk water ideograph, an em in fonts without one
+        "ic" => terms.em = number,
+        "ric" => terms.rem = number,
         _ => return None,
     }
     terms.is_finite().then_some(terms)
@@ -32078,6 +32125,8 @@ fn parse_perspective_px(value: &str) -> Option<f32> {
         || terms.viewport_width != 0.0
         || terms.viewport_height != 0.0
         || terms.zero_width != 0.0
+        || terms.x_height != 0.0
+        || terms.cap_height != 0.0
     {
         return None;
     }
@@ -32575,7 +32624,7 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
 }
 
 pub(crate) mod math {
-    use super::{Length, active_container_axes, layout_environment, zero_advance};
+    use super::{Length, active_container_axes, font_height, layout_environment, zero_advance};
     use crate::hashing::HashMap;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -32642,6 +32691,8 @@ pub(crate) mod math {
         Vmin(f64),
         Vmax(f64),
         Ch(f64),
+        Ex(f64),
+        Cap(f64),
         Cqw(f64),
         Cqh(f64),
         Cqi(f64),
@@ -32806,6 +32857,8 @@ pub(crate) mod math {
                 v * f64::from(vp.width.max(vp.height)) / 100.0
             }
             UnitVal::Ch(v) => v * f64::from(zero_advance(font_size as f32)),
+            UnitVal::Ex(v) => v * f64::from(font_height(font_size as f32, false)),
+            UnitVal::Cap(v) => v * f64::from(font_height(font_size as f32, true)),
             UnitVal::Cqw(v) => {
                 let (w, _, _, _) = active_container_axes(layout_environment());
                 v * f64::from(w) / 100.0
@@ -33237,6 +33290,10 @@ pub(crate) mod math {
                 "vmin" => (ValueKind::Length, UnitVal::Vmin(num)),
                 "vmax" => (ValueKind::Length, UnitVal::Vmax(num)),
                 "ch" => (ValueKind::Length, UnitVal::Ch(num)),
+                "ex" => (ValueKind::Length, UnitVal::Ex(num)),
+                "cap" => (ValueKind::Length, UnitVal::Cap(num)),
+                "ic" => (ValueKind::Length, UnitVal::Em(num)),
+                "ric" => (ValueKind::Length, UnitVal::Rem(num)),
                 "cqw" => (ValueKind::Length, UnitVal::Cqw(num)),
                 "cqh" => (ValueKind::Length, UnitVal::Cqh(num)),
                 "cqi" => (ValueKind::Length, UnitVal::Cqi(num)),

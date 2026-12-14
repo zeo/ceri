@@ -1332,17 +1332,7 @@ fn blend_position_lengths(
     let blend_one = |la: crate::css::Length, lb: crate::css::Length| -> Option<String> {
         let ta = la.as_terms()?;
         let tb = lb.as_terms()?;
-        if ta.em != 0.0
-            || ta.rem != 0.0
-            || ta.viewport_width != 0.0
-            || ta.viewport_height != 0.0
-            || ta.zero_width != 0.0
-            || tb.em != 0.0
-            || tb.rem != 0.0
-            || tb.viewport_width != 0.0
-            || tb.viewport_height != 0.0
-            || tb.zero_width != 0.0
-        {
+        if ta.relative() || tb.relative() {
             return None;
         }
         Some(format_length_pct_terms(
@@ -1483,12 +1473,7 @@ fn parse_pos_word(word: &str, horizontal: bool) -> Option<(f32, &str)> {
 fn parse_length_pct_terms(value: &str) -> Option<(f32, f32)> {
     let len = crate::css::parse_length(value.trim())?;
     let terms = len.as_terms()?;
-    if terms.em != 0.0
-        || terms.rem != 0.0
-        || terms.viewport_width != 0.0
-        || terms.viewport_height != 0.0
-        || terms.zero_width != 0.0
-    {
+    if terms.relative() {
         return None;
     }
     Some((terms.px, terms.percent))

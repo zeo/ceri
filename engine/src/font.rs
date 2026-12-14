@@ -30,6 +30,8 @@ pub struct FontFace {
     weight: u16,
     // sxHeight from OS/2 version 2 on, or half an em
     x_height: f32,
+    // sCapHeight from OS/2 version 2 on, or the ascent
+    cap_height: f32,
     italic: bool,
     // where each table starts, for the layout tables shaping reads
     tables: BTreeMap<[u8; 4], (usize, usize)>,
@@ -142,6 +144,11 @@ impl FontFace {
             .and_then(|os2| read_i16(&data, os2 + 86).ok())
             .filter(|&height| height > 0)
             .map_or(units_per_em / 2.0, f32::from);
+        let cap_height = os2
+            .filter(|&os2| read_u16(&data, os2).is_ok_and(|version| version >= 2))
+            .and_then(|os2| read_i16(&data, os2 + 88).ok())
+            .filter(|&height| height > 0)
+            .map_or(ascent, f32::from);
         let italic = os2
             .and_then(|os2| read_u16(&data, os2 + 62).ok())
             .map(|selection| selection & 1 != 0)
@@ -173,6 +180,7 @@ impl FontFace {
             characters: Rc::new(characters),
             weight,
             x_height,
+            cap_height,
             italic,
             tables,
             variations,
@@ -291,6 +299,10 @@ impl FontFace {
 
     pub fn x_height(&self, size: f32) -> f32 {
         self.x_height / self.units_per_em * size
+    }
+
+    pub fn cap_height(&self, size: f32) -> f32 {
+        self.cap_height / self.units_per_em * size
     }
 
     // normal line height, each part rounded to whole device pixels as blink's line spacing is
@@ -1859,6 +1871,13 @@ impl FontSet {
         match self.primary(stack, FontStyle::NORMAL) {
             Some(face) => face.x_height(size),
             None => size / 2.0,
+        }
+    }
+
+    pub fn cap_height(&self, stack: FontStack, size: f32) -> f32 {
+        match self.primary(stack, FontStyle::NORMAL) {
+            Some(face) => face.cap_height(size),
+            None => size,
         }
     }
 

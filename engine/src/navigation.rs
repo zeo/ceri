@@ -12465,6 +12465,25 @@ bb</pre>
     }
 
     #[test]
+    fn ex_cap_and_ic_measure_the_font() {
+        let mut browser = Browser::new(bundle(r#"<div id="t" style="font-size:20px"></div>"#));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const t = document.getElementById('t'), r = [];
+                    for (const v of ['calc(50px + .5cap)', '2cap', '1ic', '1ric', '1ex', 'calc(2ex - 1px)', 'max(1px, 1ex)']) { r.push(CSS.supports('height', v)); t.style.height = v; r.push(getComputedStyle(t).height); t.style.height = ''; }
+                    r.join(' ')"#
+                )
+                .expect("sizes should read"),
+            // with no font face the x-height is half an em and the cap height the ascent
+            "true 60px true 40px true 20px true 16px true 10px true 19px true 10px"
+        );
+    }
+
+    #[test]
     fn quotes_take_strings_with_no_space_between_them() {
         let mut browser = Browser::new(bundle(
             r#"<style>#a { quotes: "«""»"'<''>' } #b { quotes: "x" "y"  "z"} #c { quotes: "\"""\"" } #d { quotes: "a""b""c" }</style>
