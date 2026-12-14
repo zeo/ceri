@@ -9041,7 +9041,7 @@ impl ScriptRuntime {
             .document
             .borrow()
             .element(node)
-            .is_none_or(|element| !matches!(element.name.as_str(), "option" | "script"))
+            .is_none_or(|element| !matches!(element.name.as_str(), "option" | "script" | "a"))
         {
             return Ok(false);
         }

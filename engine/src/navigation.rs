@@ -8605,6 +8605,29 @@ mod tests {
     }
 
     #[test]
+    fn anchor_iframe_and_text_field_attributes_reflect() {
+        let mut browser = Browser::new(bundle(
+            r#"<a id="a" hreflang="en" type="text/html" ping="/p">x<b>y</b></a>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const a = document.getElementById('a'), f = document.createElement('iframe'), t = document.createElement('textarea'), i = document.createElement('input');
+                    const r = [a.hreflang, a.type, a.ping, a.text];
+                    a.text = 'z'; r.push(a.innerHTML, a.hreflang = 'fr', a.getAttribute('hreflang'));
+                    f.srcdoc = '<p>q</p>'; t.dirName = 'd'; i.dirName = 'e';
+                    r.push(f.getAttribute('srcdoc'), t.getAttribute('dirname'), i.getAttribute('dirname'), document.createElement('a').text, document.createElement('iframe').srcdoc);
+                    r.join(',')"#
+                )
+                .expect("attributes should read"),
+            "en,text/html,/p,xy,z,fr,fr,<p>q</p>,d,e,,"
+        );
+    }
+
+    #[test]
     fn form_submit_skips_validation_and_the_submit_event() {
         let mut resources = bundle(
             r#"<form id="search" action="/results.html" target="_self" accept-charset="utf-8"><input name="q" value="ceri"><input name="need" required></form><script>
