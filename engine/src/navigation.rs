@@ -12271,6 +12271,36 @@ bb</pre>
     }
 
     #[test]
+    fn a_pseudo_element_resolves_custom_properties_it_declares_itself() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                body { margin: 0 }
+                div { display: flex }
+                div::before { content: ""; display: inline-block; height: 10px; width: var(--w) }
+                #own::before { --w: 10px }
+                #chain::before { --x: 5px; --w: calc(var(--x) * 2) }
+                #outer { --w: 10px }
+                #reset::before { --w: initial }
+            </style>
+            <div id="own"><span>a</span></div>
+            <div id="chain"><span>b</span></div>
+            <div id="outer"><span>c</span></div>
+            <section style="--w: 10px"><div id="reset"><span>d</span></div></section>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "['own', 'chain', 'outer', 'reset'].map((id) => document.querySelector('#' + id + ' span').getBoundingClientRect().x).join(' ')"
+                )
+                .expect("offsets should read"),
+            "10 10 10 0"
+        );
+    }
+
+    #[test]
     fn fragment_links_scroll_in_place_and_fire_popstate_then_hashchange() {
         let page = r##"<style>* { margin: 0; padding: 0 } a, h2 { display: block; height: 20px }</style>
             <a id="l" href="#b">to b</a><a id="t" href="#">top</a><a id="tp" href="#top">top2</a>

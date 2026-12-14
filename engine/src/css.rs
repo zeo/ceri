@@ -10524,9 +10524,11 @@ impl Stylesheet {
             .get("quotes")
             .and_then(|(_, _, qv)| Quotes::parse(qv));
         let empty = BTreeMap::new();
-        let custom_properties =
-            inherited_custom_properties(context.state, context.document, context.node)
-                .unwrap_or(&empty);
+        let inherited = inherited_custom_properties(context.state, context.document, context.node);
+        let own = context
+            .pseudo
+            .and_then(|_| with_own_custom_properties(values, inherited));
+        let custom_properties = own.as_ref().or(inherited).unwrap_or(&empty);
         let Some(resolved) = resolve_custom_value(raw, custom_properties) else {
             return ContentResult::Normal;
         };
@@ -12007,6 +12009,9 @@ impl Stylesheet {
         );
         let custom_properties =
             inherited_custom_properties(context.state, context.document, context.node);
+        let own_custom_properties = context
+            .pseudo
+            .and_then(|_| with_own_custom_properties(&cascaded, custom_properties));
         let has_reg_motion = (self.has_registered_properties
             || context.document.has_registered_properties())
             && !context.state.reduced_motion
@@ -12088,7 +12093,7 @@ impl Stylesheet {
                         name,
                         hidden,
                         &cascaded,
-                        custom_properties,
+                        own_custom_properties.as_ref().or(custom_properties),
                         &mut ignored,
                     );
                     assert_eq!(*style, fresh, "cascade-keyed style cache went stale");
@@ -12105,7 +12110,7 @@ impl Stylesheet {
             name,
             hidden,
             &cascaded,
-            custom_properties,
+            own_custom_properties.as_ref().or(custom_properties),
             &mut shareable,
         );
         let moving = moment_reports() != reported;
@@ -12166,13 +12171,16 @@ impl Stylesheet {
         );
         let custom_properties =
             inherited_custom_properties(context.state, context.document, context.node);
+        let own_custom_properties = context
+            .pseudo
+            .and_then(|_| with_own_custom_properties(&cascaded, custom_properties));
         let mut shareable = false;
         self.compute_style_with(
             &context,
             name,
             hidden,
             &cascaded,
-            custom_properties,
+            own_custom_properties.as_ref().or(custom_properties),
             &mut shareable,
         )
     }
@@ -13539,9 +13547,11 @@ impl Stylesheet {
             context.state,
         );
         let empty = BTreeMap::new();
-        let custom_properties =
-            inherited_custom_properties(context.state, context.document, context.node)
-                .unwrap_or(&empty);
+        let inherited = inherited_custom_properties(context.state, context.document, context.node);
+        let own = context
+            .pseudo
+            .and_then(|_| with_own_custom_properties(&values, inherited));
+        let custom_properties = own.as_ref().or(inherited).unwrap_or(&empty);
         let mut declared: BTreeMap<String, String> = values
             .iter()
             .filter_map(|(property, (_, _, raw))| {
@@ -30924,6 +30934,31 @@ thread_local! {
             scratch: Vec::new(),
         })
     };
+}
+
+// a pseudo-element's own custom property declarations over the ones its element passes down
+fn with_own_custom_properties(
+    cascaded: &Cascade,
+    inherited: Option<&BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    let mut own = cascaded
+        .iter()
+        .filter(|(property, _)| property.starts_with("--"))
+        .peekable();
+    own.peek()?;
+    let mut properties = inherited.cloned().unwrap_or_default();
+    for (property, (_, _, value)) in own {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "initial" => {
+                properties.remove(property);
+            }
+            "inherit" | "unset" => {}
+            _ => {
+                properties.insert(property.clone(), value.clone());
+            }
+        }
+    }
+    Some(properties)
 }
 
 pub(crate) fn inherited_custom_properties<'a>(
