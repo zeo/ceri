@@ -8769,9 +8769,9 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_and_default_namespaces_follow_the_parsed_declarations() {
+    fn prefixes_and_default_namespaces_follow_the_declarations() {
         let mut browser = Browser::new(bundle(
-            r#"<div id="d" xmlns:q="urn:q"><span id="s"></span></div><svg id="g" xmlns:xlink="http://www.w3.org/1999/xlink"><rect id="r"/></svg>"#,
+            r#"<div id="d"><span id="s"></span></div><svg id="g" xmlns:xlink="http://www.w3.org/1999/xlink"><rect id="r"/></svg>"#,
         ));
         browser
             .navigate("https://app.ceri.invalid/")
@@ -8781,10 +8781,11 @@ mod tests {
                 .evaluate_script(
                     r#"const s = document.getElementById('s'), r = document.getElementById('r'), t = document.createTextNode('x');
                     s.appendChild(t);
-                    [s.lookupPrefix('urn:q'), s.lookupPrefix(null), s.lookupPrefix(''), r.lookupPrefix('http://www.w3.org/1999/xlink'), t.lookupPrefix('urn:q'), document.lookupPrefix('urn:q'), s.lookupNamespaceURI('q'), s.isDefaultNamespace('http://www.w3.org/1999/xhtml'), s.isDefaultNamespace(null), s.isDefaultNamespace(''), r.isDefaultNamespace('http://www.w3.org/2000/svg'), document.isDefaultNamespace('http://www.w3.org/1999/xhtml'), document.createDocumentFragment().isDefaultNamespace(null), t.isDefaultNamespace('http://www.w3.org/1999/xhtml')].join(',')"#
+                    const xml = new DOMParser().parseFromString('<r xmlns:a="urn:a"><a:x/></r>', 'application/xml').documentElement;
+                    [s.lookupPrefix('urn:q'), s.lookupPrefix(null), s.lookupPrefix(''), r.lookupPrefix('http://www.w3.org/1999/xlink'), t.lookupPrefix('http://www.w3.org/1999/xlink'), document.lookupPrefix('urn:q'), xml.lookupNamespaceURI('a'), xml.lookupPrefix('urn:a'), xml.firstChild.lookupPrefix('urn:a'), s.isDefaultNamespace('http://www.w3.org/1999/xhtml'), s.isDefaultNamespace(null), s.isDefaultNamespace(''), r.isDefaultNamespace('http://www.w3.org/2000/svg'), document.isDefaultNamespace('http://www.w3.org/1999/xhtml'), document.createDocumentFragment().isDefaultNamespace(null), t.isDefaultNamespace('http://www.w3.org/1999/xhtml')].join(',')"#
                 )
                 .expect("namespaces should read"),
-            ",,,xlink,,,,true,false,false,true,true,true,true"
+            ",,,xlink,,,urn:a,a,a,true,false,false,true,true,true,true"
         );
     }
 

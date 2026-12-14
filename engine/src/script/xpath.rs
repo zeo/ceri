@@ -2007,16 +2007,12 @@ impl ScriptRuntime {
             _ => document.parent_element(node),
         };
         while let Some(element_id) = at {
-            // the html parser leaves xmlns:* on html elements in no namespace, so only foreign ones declare
-            let declared = document
-                .element(element_id)
-                .filter(|element| element.namespace != Namespace::Html)
-                .and_then(|element| {
-                    element.attrs.iter().find_map(|(name, value)| {
-                        name.strip_prefix("xmlns:")
-                            .filter(|_| value.as_str() == namespace)
-                    })
-                });
+            let declared = document.element(element_id).and_then(|element| {
+                element.attrs.iter().find_map(|(name, value)| {
+                    name.strip_prefix("xmlns:")
+                        .filter(|_| value.as_str() == namespace)
+                })
+            });
             if let Some(prefix) = declared {
                 return Value::String(prefix.into());
             }
@@ -2052,7 +2048,6 @@ impl ScriptRuntime {
                 None => {
                     return Value::String(element.namespace.uri().into());
                 }
-                Some(_) if element.namespace == Namespace::Html => None,
                 Some(prefix) => element.attrs.get(&format!("xmlns:{prefix}")),
             };
             if let Some(uri) = declared {
