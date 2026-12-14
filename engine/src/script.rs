@@ -6231,6 +6231,7 @@ impl ScriptRuntime {
         {
             let _profile = crate::profile::scope("script: observers");
             self.run_layout_observers()?;
+            self.start_lazy_images();
         }
         let _profile = crate::profile::scope("script: workers");
         self.pump_workers()?;

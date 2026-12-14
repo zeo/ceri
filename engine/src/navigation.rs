@@ -4408,6 +4408,9 @@ impl Browser {
             let mut image_sizes = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
                 for &node in &lists[4] {
+                    if page.runtime.image_deferred(node) {
+                        continue;
+                    }
                     let (source, density) = page
                         .runtime
                         .chosen_image_source(node)
@@ -4947,6 +4950,7 @@ impl Browser {
         for (node, background) in sources {
             let reference = match background {
                 Some(source) => crate::image::image_source_url(source).map(|url| url.to_string()),
+                None if page.runtime.image_deferred(node) => None,
                 None => page
                     .runtime
                     .chosen_image_source(node)
@@ -12381,6 +12385,53 @@ bb</pre>
                 "https://app.ceri.invalid/two.html?q=%20&r",
                 "https://app.ceri.invalid/two.html?q=%20&r",
             ]
+        );
+    }
+
+    #[test]
+    fn a_lazy_image_loads_once_it_comes_near_the_viewport() {
+        let mut resources = bundle(
+            r#"<style>body { margin: 0 } .sp { height: 3000px }</style>
+            <img id="a" loading="lazy" src="px.png?a"><div class="sp"></div><img id="b" loading="lazy" src="px.png?b" width="10" height="10"><div class="sp"></div>
+            <div style="display:none"><img id="c" loading="lazy" src="px.png?c"></div><img id="d" loading="LAZY" src="px.png?d" style="position:absolute;top:2000px">
+            <p id="out"></p>
+            <script>
+            const r = [], seen = [];
+            const e = new Image(); e.src = 'px.png?e'; e.loading = 'lazy'; e.id = 'e'; e.style.cssText = 'position:absolute;top:9000px'; document.body.append(e);
+            const f = new Image(); f.loading = 'lazy'; f.id = 'f'; f.style.cssText = 'position:absolute;top:9000px'; document.body.append(f);
+            document.getElementById('a').onload = () => { f.src = 'px.png?a'; };
+            for (const id of 'abcdef') document.getElementById(id).addEventListener('load', () => seen.push(id));
+            addEventListener('load', () => {
+              r.push('load:' + seen.join(''), 'complete:' + 'abcdef'.split('').map(id => document.getElementById(id).complete ? 1 : 0).join(''), document.getElementById('a').naturalWidth, document.getElementById('b').naturalWidth);
+              scrollTo(0, 2500);
+              setTimeout(() => {
+                r.push('scrolled:' + seen.join(''));
+                document.getElementById('c').loading = 'eager';
+                setTimeout(() => { r.push('eager:' + seen.join('')); document.getElementById('out').textContent = r.join(' | '); }, 200);
+              }, 300);
+            });
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/px.png",
+                "image/png",
+                crate::png::encode_png(4, 3, 4, &[255; 4 * 3 * 4]),
+            )
+            .expect("image should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        // frames of 16 ms, each ending in the step that starts lazy images
+        for _ in 0..64 {
+            browser.advance_time(16).expect("timers should run");
+        }
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "load:af | complete:100001 | 4 | 0 | scrolled:afbd | eager:afbdc"
         );
     }
 

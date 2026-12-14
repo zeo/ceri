@@ -17,8 +17,17 @@ pub(super) struct ImageLoad {
     chosen: Option<(String, f32)>,
     natural: Option<(u32, u32)>,
     pending: bool,
+    // a lazy image not yet near enough the viewport to start loading, which layout leaves
+    // unfetched
+    deferred: bool,
+    // a lazy image that came near once and loads whatever its position now
+    released: bool,
     waiters: Vec<PromiseHandle>,
 }
+
+// how far outside the viewport a lazy image starts to load, chrome's distance on a fast
+// connection
+const LAZY_MARGIN: f32 = 1250.0;
 
 impl ImageLoad {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
@@ -118,6 +127,7 @@ impl ScriptRuntime {
         let cached = url
             .as_ref()
             .and_then(|url| self.images.borrow().get(url).cloned().flatten());
+        let lazy = is_lazy(&self.document.borrow(), node);
         let load = self.image_loads.entry(node).or_default();
         load.generation += 1;
         let generation = load.generation;
@@ -125,6 +135,8 @@ impl ScriptRuntime {
         // an image this document already decoded is available at once, as in a browser
         load.natural = cached.map(|image| natural_size(&image, density));
         load.pending = source.is_some() && load.natural.is_none();
+        load.deferred = lazy && load.pending && url.is_some();
+        load.released = false;
         load.url = url;
         load.chosen = chosen;
         for waiter in abandoned {
@@ -136,18 +148,83 @@ impl ScriptRuntime {
         }
     }
 
+    pub(crate) fn image_deferred(&self, node: NodeId) -> bool {
+        self.image_loads
+            .get(&node)
+            .is_some_and(|load| load.deferred)
+    }
+
+    // starts the lazy images now within reach of the viewport; one with no box never loads
+    pub(super) fn start_lazy_images(&mut self) {
+        let mut deferred: Vec<NodeId> = self
+            .image_loads
+            .iter()
+            .filter(|(_, load)| load.deferred)
+            .map(|(&node, _)| node)
+            .collect();
+        if deferred.is_empty() {
+            return;
+        }
+        // in the order the elements were made, so their loads report in a stable order
+        deferred.sort_unstable();
+        let near: Vec<NodeId> = self.with_pinned_measure(|runtime| {
+            deferred
+                .into_iter()
+                .filter(|&node| runtime.near_viewport(node))
+                .collect()
+        });
+        for node in near {
+            self.start_deferred_image(node);
+        }
+    }
+
+    fn near_viewport(&self, node: NodeId) -> bool {
+        let (width, height) = (self.viewport.width, self.viewport.height);
+        self.document.borrow().is_connected(node)
+            && self.bounding_box(node).is_some_and(|rect| {
+                rect.x <= width + LAZY_MARGIN
+                    && rect.y <= height + LAZY_MARGIN
+                    && rect.x + rect.width >= -LAZY_MARGIN
+                    && rect.y + rect.height >= -LAZY_MARGIN
+            })
+    }
+
+    // a delivery already queued is overtaken, as the load starts again under a new generation
+    fn start_deferred_image(&mut self, node: NodeId) {
+        if let Some(load) = self.image_loads.get_mut(&node).filter(|load| load.deferred) {
+            load.deferred = false;
+            load.released = true;
+            load.generation += 1;
+            let generation = load.generation;
+            self.schedule_native_task(Native::ImageDeliver(node, generation));
+        }
+    }
+
     pub(super) fn deliver_image(
         &mut self,
         node: NodeId,
         generation: u64,
     ) -> Result<Value, ScriptError> {
-        let (url, density) = match self.image_loads.get(&node) {
+        let (url, density, released) = match self.image_loads.get(&node) {
             Some(load) if load.generation == generation => (
                 load.url.clone(),
                 load.chosen.as_ref().map_or(1.0, |&(_, density)| density),
+                load.released || !load.pending,
             ),
             _ => return Ok(Value::Undefined),
         };
+        // a lazy image is told apart here, once the attributes set along with its src are in,
+        // as the update the image data steps do from a microtask
+        let waits = url.is_some()
+            && !released
+            && is_lazy(&self.document.borrow(), node)
+            && !self.near_viewport(node);
+        if let Some(load) = self.image_loads.get_mut(&node) {
+            load.deferred = waits;
+        }
+        if waits {
+            return Ok(Value::Undefined);
+        }
         let cors = self
             .document
             .borrow()
@@ -509,6 +586,14 @@ impl ScriptRuntime {
 
     // srcset, sizes, media and type on a picture's source choose for the img that follows
     pub(super) fn image_attribute_changed(&mut self, node: NodeId, name: &str) {
+        if name.eq_ignore_ascii_case("loading") {
+            if !is_lazy(&self.document.borrow(), node) {
+                self.start_deferred_image(node);
+            } else if let Some(load) = self.image_loads.get_mut(&node) {
+                load.deferred |= load.pending && !load.released && load.url.is_some();
+            }
+            return;
+        }
         if !matches!(name.len(), 4..=6) {
             return;
         }
@@ -535,6 +620,12 @@ impl ScriptRuntime {
             self.update_image(target);
         }
     }
+}
+
+fn is_lazy(document: &Document, node: NodeId) -> bool {
+    document
+        .attribute(node, "loading")
+        .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"))
 }
 
 fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
