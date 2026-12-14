@@ -3519,7 +3519,7 @@ fn computed_style_version(stylesheet: &Stylesheet, document: &Document) -> (u64,
     }
 }
 
-fn kebab_case(property: &str) -> String {
+pub(super) fn kebab_case(property: &str) -> String {
     let mut result = String::with_capacity(property.len() + 4);
     for ch in property.chars() {
         if ch.is_ascii_uppercase() {

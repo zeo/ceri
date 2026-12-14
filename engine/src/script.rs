@@ -9469,7 +9469,14 @@ impl ScriptRuntime {
     }
 
     fn element_style_property(&self, handle: &ElementHandle, property: &str) -> Option<String> {
-        self.document.borrow().style_property(handle.id, property)
+        let document = self.document.borrow();
+        document.style_property(handle.id, property).or_else(|| {
+            if document.style_blocked(handle.id) {
+                return None;
+            }
+            let style = document.attribute(handle.id, "style")?;
+            crate::css::inline_longhand(style, &geometry::kebab_case(property))
+        })
     }
 
     fn replace_element_text_content_at(

@@ -10150,6 +10150,28 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_longhand_reads_from_the_shorthand_that_set_it() {
+        let mut browser = Browser::new(bundle(r#"<div id="t"></div>"#));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const cases = [['margin','1px 2px','margin-left'],['padding','1px','padding-top'],['border','1px solid red','border-left-color'],['border','1px solid red','border-top-style'],['border','thick','border-top-style'],['border','dashed','border-bottom-width'],['border','dashed','border-right-color'],['border-top','2px dotted','border-top-width'],['border-style','solid dotted','border-left-style'],['background','red','background-color'],['flex','1','flex-basis'],['gap','3px','row-gap'],['inset','1px 2px','left'],['border-radius','4px','border-top-left-radius'],['outline','2px dotted blue','outline-style'],['outline','2px dotted blue','outline-color'],['border-width','1px 2px','border-right-width'],['border-color','red blue','border-left-color']];
+                    const t = document.getElementById('t');
+                    const r = cases.map(([sh, v, lh]) => { t.removeAttribute('style'); t.style.setProperty(sh, v); return t.style.getPropertyValue(lh); });
+                    t.removeAttribute('style'); t.style.margin = '3px'; t.style.paddingLeft = '4px'; r.push(t.style.marginTop, t.style.paddingLeft, t.style.paddingTop);
+                    const flex = ['none','auto','1 1 10px','2 3','0','10px','1 0 auto'].map(v => { t.removeAttribute('style'); t.style.flex = v; return t.style.flexBasis + '/' + t.style.flexGrow + '/' + t.style.flexShrink; });
+                    r.join(',') + ' | ' + flex.join(',')"#
+                )
+                .expect("styles should read"),
+            "2px,1px,red,solid,none,medium,currentcolor,2px,dotted,red,0%,3px,2px,4px,dotted,blue,2px,blue,3px,4px, \
+             | auto/0/0,auto/1/1,10px/1/1,0%/2/3,0%/0/1,10px/1/1,auto/1/0"
+        );
+    }
+
+    #[test]
     fn newer_pseudo_elements_keep_the_rest_of_a_selector_list() {
         let mut browser = Browser::new(bundle(
             r#"<style>#a, details::details-content { color: rgb(0, 128, 0) } #b, select::picker(select) { color: rgb(0, 0, 255) } #c, div::highlight { color: rgb(255, 0, 0) }</style>

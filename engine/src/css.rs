@@ -29770,6 +29770,85 @@ fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static
     }
 }
 
+// what an inline style that does not declare a longhand gives it, from the last shorthand there
+// that covers it, as a declaration block expands a shorthand into its longhands
+pub(crate) fn inline_longhand(style: &str, property: &str) -> Option<String> {
+    style
+        .split(';')
+        .rev()
+        .filter_map(|declaration| declaration.split_once(':'))
+        .find_map(|(name, value)| {
+            let value = value.trim();
+            let value = value
+                .strip_suffix("!important")
+                .map_or(value, str::trim_end);
+            declared_longhand(&name.trim().to_ascii_lowercase(), value, property)
+        })
+}
+
+fn declared_longhand(shorthand: &str, value: &str, longhand: &str) -> Option<String> {
+    const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+    let (owner, part) = longhand.rsplit_once('-').unwrap_or_default();
+    let side_shorthand = matches!(
+        shorthand,
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "outline"
+    );
+    if side_shorthand && matches!(part, "width" | "style" | "color") {
+        let covered = owner == shorthand
+            || (shorthand == "border"
+                && SIDES
+                    .iter()
+                    .any(|side| owner.strip_prefix("border-") == Some(side)));
+        if !covered {
+            return None;
+        }
+        let words = split_words(value);
+        let found = words.into_iter().find(|word| {
+            let width = is_border_width_word(word);
+            let style = is_border_style_word(word);
+            match part {
+                "width" => width,
+                "style" => style,
+                _ => !width && !style,
+            }
+        });
+        return Some(found.map_or_else(
+            || {
+                match part {
+                    "width" => "medium",
+                    "style" => "none",
+                    _ => "currentcolor",
+                }
+                .to_string()
+            },
+            |word| word.to_string(),
+        ));
+    }
+    if shorthand == "border-style" && part == "style" {
+        let side = SIDES
+            .iter()
+            .position(|side| owner.strip_prefix("border-") == Some(side))?;
+        return Some(expand_four_side_words(value)?[side].to_string());
+    }
+    if !covering_shorthands(longhand).contains(&shorthand) {
+        return None;
+    }
+    // a flex that names no basis leaves it 0%, and none or auto leave it auto
+    if shorthand == "flex" && longhand == "flex-basis" {
+        let words = split_words(value);
+        return Some(match words.as_slice() {
+            [word] if matches!(word.to_ascii_lowercase().as_str(), "none" | "auto") => {
+                "auto".to_string()
+            }
+            _ => words
+                .iter()
+                .find(|word| word.parse::<f64>().is_err())
+                .map_or_else(|| "0%".to_string(), |word| word.to_string()),
+        });
+    }
+    extract_longhand_from_shorthand(shorthand, value, longhand)
+}
+
 fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str) -> Option<String> {
     match shorthand {
         "margin" | "padding" | "inset" => {
