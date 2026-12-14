@@ -3799,6 +3799,31 @@ pub(crate) enum TextAlign {
     Left,
     Center,
     Right,
+    // the legacy values align block children too, and a table starts afresh inside them
+    WebkitLeft,
+    WebkitCenter,
+    WebkitRight,
+}
+
+impl TextAlign {
+    // how the value aligns the content of a line
+    pub(crate) fn inline(self) -> Self {
+        match self {
+            Self::WebkitLeft => Self::Left,
+            Self::WebkitCenter => Self::Center,
+            Self::WebkitRight => Self::Right,
+            other => other,
+        }
+    }
+
+    // the share of the leftover width a block child with set margins moves by
+    pub(crate) fn block_share(self) -> f32 {
+        match self {
+            Self::WebkitCenter => 0.5,
+            Self::WebkitRight => 1.0,
+            _ => 0.0,
+        }
+    }
 }
 
 // a css font weight from 1 to 1000
@@ -7023,6 +7048,14 @@ impl Style {
         } else {
             Overflow::Visible
         };
+        let text_align = match parent_text.text_align {
+            TextAlign::WebkitLeft | TextAlign::WebkitCenter | TextAlign::WebkitRight
+                if name == "table" =>
+            {
+                TextAlign::Start
+            }
+            inherited => inherited,
+        };
         let mut style = Self {
             display: default_display(name),
             position: Position::Static,
@@ -7108,7 +7141,7 @@ impl Style {
             text_overflow_ellipsis: false,
             border: [BorderSide::INITIAL; 4],
             outline: OutlineStyle::INITIAL,
-            text_align: parent_text.text_align,
+            text_align,
             text_transform: parent_text.transform,
             letter_spacing: parent_text.letter_spacing,
             font_family: parent_text.family,
@@ -15010,8 +15043,11 @@ impl Stylesheet {
         let inline = (pseudo.is_none() && !document.style_blocked(node))
             .then(|| element.attr("style"))
             .flatten();
-        let has_svg_hints = element.namespace == Namespace::Svg && pseudo.is_none();
-        if !is_shadow_participant(document, node) && !has_svg_hints {
+        let has_hints = pseudo.is_none()
+            && (element.namespace == Namespace::Svg
+                || (element.namespace == Namespace::Html
+                    && !html_hints(document, node, element).is_empty()));
+        if !is_shadow_participant(document, node) && !has_hints {
             return with_user_agent_sheet(|ua| {
                 let target = CascadeTarget {
                     element,
@@ -15385,17 +15421,17 @@ impl Stylesheet {
                 current = host;
             }
         }
-        // svg presentation attributes beat user agent rules and lose to author rules
-        if element.namespace == Namespace::Svg && pseudo.is_none() {
+        // presentation attributes beat user agent rules and lose to author rules
+        if pseudo.is_none() {
             let author = Specificity(1 << LAYER_SHIFT, 0, 0);
-            for (property, value) in presentation_hints(element) {
+            for (property, value) in attribute_hints(document, node, element) {
                 if scoped
                     .get(property)
                     .is_none_or(|current| current.1 < author)
                 {
                     scoped.insert(
                         property.to_string(),
-                        (node_depth, Specificity(0, 0, 0), 0, value.into_owned()),
+                        (node_depth, PRESENTATION_HINT, 0, value.into_owned()),
                     );
                 }
             }
@@ -15454,15 +15490,15 @@ impl Stylesheet {
         let ancestors = ancestor_bloom(document, node);
         ua.collect_declarations_with_bloom(target, ancestors, values);
         self.collect_declarations_with_bloom(target, ancestors, values);
-        // svg presentation attributes beat the user agent's rules and lose to every author rule
-        if element.namespace == Namespace::Svg && pseudo.is_none() {
+        // presentation attributes beat the user agent's rules and lose to every author rule
+        if pseudo.is_none() {
             let author = Specificity(1 << LAYER_SHIFT, 0, 0);
-            for (property, value) in presentation_hints(element) {
+            for (property, value) in attribute_hints(document, node, element) {
                 if values
                     .get(property)
                     .is_none_or(|current| current.0 < author)
                 {
-                    values.insert(Cow::Borrowed(property), (Specificity(0, 0, 0), 0, value));
+                    values.insert(Cow::Borrowed(property), (PRESENTATION_HINT, 0, value));
                 }
             }
         }
@@ -15581,6 +15617,409 @@ fn insert_shadow_declaration(
             (depth, spec, order, value.to_string()),
         );
     }
+}
+
+fn attribute_hints<'a>(
+    document: &Document,
+    node: NodeId,
+    element: &'a Element,
+) -> Vec<(&'static str, Cow<'a, str>)> {
+    match element.namespace {
+        Namespace::Svg => presentation_hints(element).collect(),
+        Namespace::Html => html_hints(document, node, element),
+        _ => Vec::new(),
+    }
+}
+
+type Hints<'a> = Vec<(&'static str, Cow<'a, str>)>;
+
+const BORDER_WIDTHS: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+const BORDER_STYLES: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+
+fn hint(hints: &mut Hints<'_>, property: &'static str, value: String) {
+    hints.push((property, Cow::Owned(value)));
+}
+
+// the attributes of an html element that style it, as the html rendering section maps them
+fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hints<'a> {
+    let tag = element.name.as_str();
+    let mut hints: Hints<'a> = Vec::new();
+    let attr = |name: &str| element.attr(name);
+    let dimension = |name: &str, ignoring_zero: bool| {
+        attr(name)
+            .and_then(parse_html_dimension)
+            .filter(|&(value, _)| !ignoring_zero || value > 0.0)
+            .map(|(value, percent)| format!("{value}{}", if percent { "%" } else { "px" }))
+    };
+    let pixels = |name: &str| attr(name).and_then(parse_html_integer);
+    let color = |name: &str| attr(name).and_then(parse_legacy_color);
+    let image = |name: &str| {
+        attr(name)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                format!(
+                    "url(\"{}\")",
+                    url.replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            })
+    };
+    let keyword = |name: &str, table: &[(&str, &'static str)]| {
+        let value = attr(name)?.trim();
+        table
+            .iter()
+            .find(|(written, _)| value.eq_ignore_ascii_case(written))
+            .map(|&(_, mapped)| mapped)
+    };
+    const TEXT_ALIGN: &[(&str, &str)] = &[
+        ("left", "-webkit-left"),
+        ("right", "-webkit-right"),
+        ("center", "-webkit-center"),
+        ("middle", "-webkit-center"),
+        ("justify", "justify"),
+    ];
+    const VERTICAL_ALIGN: &[(&str, &str)] = &[
+        ("top", "top"),
+        ("middle", "middle"),
+        ("center", "middle"),
+        ("bottom", "bottom"),
+        ("baseline", "baseline"),
+    ];
+    let sides = |hints: &mut Hints<'a>, names: [&'static str; 2], value: &str| {
+        for name in names {
+            hint(hints, name, value.to_string());
+        }
+    };
+    let backgrounds = |hints: &mut Hints<'a>| {
+        if let Some(value) = color("bgcolor") {
+            hint(hints, "background-color", value);
+        }
+        if let Some(value) = image("background") {
+            hint(hints, "background-image", value);
+        }
+    };
+    match tag {
+        "img" | "iframe" | "embed" | "object" | "video" | "input" => {
+            if tag == "input"
+                && !attr("type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("image"))
+            {
+                return hints;
+            }
+            for name in ["width", "height"] {
+                if let Some(value) = dimension(name, false) {
+                    hint(
+                        &mut hints,
+                        if name == "width" { "width" } else { "height" },
+                        value,
+                    );
+                }
+            }
+            if tag != "video" {
+                if let Some(value) = pixels("hspace") {
+                    sides(
+                        &mut hints,
+                        ["margin-left", "margin-right"],
+                        &format!("{value}px"),
+                    );
+                }
+                if let Some(value) = pixels("vspace") {
+                    sides(
+                        &mut hints,
+                        ["margin-top", "margin-bottom"],
+                        &format!("{value}px"),
+                    );
+                }
+            }
+            if matches!(tag, "img" | "object" | "input") {
+                if let Some(value) = pixels("border") {
+                    for index in 0..4 {
+                        hint(&mut hints, BORDER_WIDTHS[index], format!("{value}px"));
+                        hint(&mut hints, BORDER_STYLES[index], "solid".to_string());
+                    }
+                }
+                match attr("align")
+                    .map(|align| align.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some(side @ ("left" | "right")) => hint(&mut hints, "float", side.to_string()),
+                    Some("top") => hint(&mut hints, "vertical-align", "top".to_string()),
+                    Some("texttop") => hint(&mut hints, "vertical-align", "text-top".to_string()),
+                    Some("middle" | "absmiddle" | "abscenter") => {
+                        hint(&mut hints, "vertical-align", "middle".to_string())
+                    }
+                    Some("bottom" | "baseline") => {
+                        hint(&mut hints, "vertical-align", "baseline".to_string())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "table" => {
+            if let Some(value) = dimension("width", true) {
+                hint(&mut hints, "width", value);
+            }
+            if let Some(value) = dimension("height", false) {
+                hint(&mut hints, "height", value);
+            }
+            if let Some(value) = pixels("cellspacing") {
+                hint(&mut hints, "border-spacing", format!("{value}px"));
+            }
+            if let Some(value) = pixels("border").filter(|&value| value > 0) {
+                for index in 0..4 {
+                    hint(&mut hints, BORDER_WIDTHS[index], format!("{value}px"));
+                    hint(&mut hints, BORDER_STYLES[index], "outset".to_string());
+                }
+            }
+            backgrounds(&mut hints);
+            match attr("align")
+                .map(|align| align.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some(side @ ("left" | "right")) => hint(&mut hints, "float", side.to_string()),
+                Some("center") => sides(&mut hints, ["margin-left", "margin-right"], "auto"),
+                _ => {}
+            }
+        }
+        "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" => {
+            if matches!(tag, "td" | "th") {
+                if let Some(value) = dimension("width", true) {
+                    hint(&mut hints, "width", value);
+                }
+                if let Some(value) = dimension("height", true) {
+                    hint(&mut hints, "height", value);
+                }
+                if let Some(table) = document
+                    .ancestors(node)
+                    .take(3)
+                    .find(|&ancestor| {
+                        document
+                            .element(ancestor)
+                            .is_some_and(|el| el.name == "table")
+                    })
+                    .and_then(|table| document.element(table))
+                {
+                    if let Some(value) = table.attr("cellpadding").and_then(parse_html_integer) {
+                        hint(&mut hints, "padding", format!("{value}px"));
+                    }
+                    if table
+                        .attr("border")
+                        .and_then(parse_html_integer)
+                        .is_some_and(|value| value > 0)
+                    {
+                        for index in 0..4 {
+                            hint(&mut hints, BORDER_WIDTHS[index], "1px".to_string());
+                            hint(&mut hints, BORDER_STYLES[index], "inset".to_string());
+                        }
+                    }
+                }
+            } else if tag == "tr"
+                && let Some(value) = dimension("height", false)
+            {
+                hint(&mut hints, "height", value);
+            }
+            backgrounds(&mut hints);
+            if let Some(value) = keyword("align", TEXT_ALIGN) {
+                hint(&mut hints, "text-align", value.to_string());
+            }
+            if let Some(value) = keyword("valign", VERTICAL_ALIGN) {
+                hint(&mut hints, "vertical-align", value.to_string());
+            }
+        }
+        "col" | "colgroup" => {
+            if let Some(value) = dimension("width", false) {
+                hint(&mut hints, "width", value);
+            }
+        }
+        "body" => {
+            backgrounds(&mut hints);
+            if let Some(value) = color("text") {
+                hint(&mut hints, "color", value);
+            }
+            for (names, side) in [
+                (["marginheight", "topmargin"], "margin-top"),
+                (["marginheight", "bottommargin"], "margin-bottom"),
+                (["marginwidth", "leftmargin"], "margin-left"),
+                (["marginwidth", "rightmargin"], "margin-right"),
+            ] {
+                if let Some(value) = names.into_iter().find_map(pixels) {
+                    hint(&mut hints, side, format!("{value}px"));
+                }
+            }
+        }
+        "font" => {
+            if let Some(value) = color("color") {
+                hint(&mut hints, "color", value);
+            }
+            if let Some(face) = attr("face").map(str::trim).filter(|face| !face.is_empty()) {
+                hint(&mut hints, "font-family", face.to_string());
+            }
+            if let Some(size) = attr("size").and_then(parse_legacy_font_size) {
+                hint(&mut hints, "font-size", size.to_string());
+            }
+        }
+        "hr" => {
+            if let Some(value) = dimension("width", false) {
+                hint(&mut hints, "width", value);
+            }
+            match attr("align")
+                .map(|align| align.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("left") => hint(&mut hints, "margin-right", "auto".to_string()),
+                Some("right") => hint(&mut hints, "margin-left", "auto".to_string()),
+                _ => {}
+            }
+        }
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "legend" => {
+            if let Some(value) = keyword("align", TEXT_ALIGN) {
+                hint(&mut hints, "text-align", value.to_string());
+            }
+        }
+        "caption" => match attr("align")
+            .map(|align| align.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some(side @ ("top" | "bottom")) => hint(&mut hints, "caption-side", side.to_string()),
+            _ => {
+                if let Some(value) = keyword("align", TEXT_ALIGN) {
+                    hint(&mut hints, "text-align", value.to_string());
+                }
+            }
+        },
+        "ol" | "ul" | "li" => {
+            let kind = attr("type").map(str::trim).unwrap_or_default();
+            let marker = match kind {
+                "1" => Some("decimal"),
+                "a" => Some("lower-alpha"),
+                "A" => Some("upper-alpha"),
+                "i" => Some("lower-roman"),
+                "I" => Some("upper-roman"),
+                _ => ["disc", "circle", "square", "none"]
+                    .into_iter()
+                    .find(|known| kind.eq_ignore_ascii_case(known) && tag != "ol"),
+            };
+            if let Some(marker) = marker {
+                hint(&mut hints, "list-style-type", marker.to_string());
+            }
+        }
+        _ => {}
+    }
+    hints
+}
+
+// a length or percentage as html attributes write one, trailing text ignored
+fn parse_html_dimension(value: &str) -> Option<(f32, bool)> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let fraction = value[digits..].strip_prefix('.').map_or(0, |rest| {
+        let more = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if more == 0 { 0 } else { more + 1 }
+    });
+    let number = value[..digits + fraction].parse::<f32>().ok()?;
+    Some((number, value[digits + fraction..].starts_with('%')))
+}
+
+fn parse_html_integer(value: &str) -> Option<u32> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    value[..digits].parse().ok()
+}
+
+// a font size from 1 to 7, or one step away from 3 with a sign
+fn parse_legacy_font_size(value: &str) -> Option<&'static str> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (sign, rest) = match value.as_bytes().first()? {
+        b'+' => (1, &value[1..]),
+        b'-' => (-1, &value[1..]),
+        _ => (0, value),
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let number = rest[..digits].parse::<i64>().ok()?;
+    let size = if sign == 0 { number } else { 3 + sign * number };
+    Some(
+        [
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+        ][size.clamp(1, 7) as usize - 1],
+    )
+}
+
+// a colour as legacy html attributes accept it: a named colour, or hex digits taken in three
+// parts from whatever is written
+fn parse_legacy_color(value: &str) -> Option<String> {
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if value.is_empty() || value.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if value.bytes().all(|byte| byte.is_ascii_alphabetic()) && parse_color(value).is_some() {
+        return Some(value.to_ascii_lowercase());
+    }
+    if value.len() == 4
+        && let Some(hex) = value.strip_prefix('#')
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Some(value.to_string());
+    }
+    let mut chars: Vec<char> = value
+        .chars()
+        .flat_map(|c| {
+            if c as u32 > 0xFFFF {
+                ['0', '0'].to_vec()
+            } else {
+                [c].to_vec()
+            }
+        })
+        .take(128)
+        .collect();
+    if chars.first() == Some(&'#') {
+        chars.remove(0);
+    }
+    let mut digits: Vec<u8> = chars
+        .iter()
+        .map(|&c| if c.is_ascii_hexdigit() { c as u8 } else { b'0' })
+        .collect();
+    while digits.is_empty() || !digits.len().is_multiple_of(3) {
+        digits.push(b'0');
+    }
+    let mut length = digits.len() / 3;
+    let mut parts: Vec<&[u8]> = digits.chunks(length).collect();
+    if length > 8 {
+        parts = parts.iter().map(|part| &part[length - 8..]).collect();
+        length = 8;
+    }
+    while length > 2 && parts.iter().all(|part| part[0] == b'0') {
+        parts = parts.iter().map(|part| &part[1..]).collect();
+        length -= 1;
+    }
+    let channel = |part: &[u8]| {
+        let part = &part[..length.min(2)];
+        u8::from_str_radix(std::str::from_utf8(part).ok()?, 16).ok()
+    };
+    Some(format!(
+        "rgb({}, {}, {})",
+        channel(parts[0])?,
+        channel(parts[1])?,
+        channel(parts[2])?
+    ))
 }
 
 // the attributes of an svg element that style it, with bare numbers on the outer svg's
@@ -16665,6 +17104,8 @@ const LAYER_SHIFT: u32 = 19;
 const UNLAYERED: u32 = 1023;
 // the user agent's rules sit below every author layer
 const USER_AGENT_LAYER: u32 = 0;
+// presentation attributes rank above every user agent rule and below every author rule
+const PRESENTATION_HINT: Specificity = Specificity((1 << LAYER_SHIFT) - 1, 0, 0);
 
 impl Specificity {
     const INLINE: Self = Self(1 << 29, 0, 0);
@@ -25466,7 +25907,8 @@ rb { display: ruby-base }
 rt { display: ruby-text; font-size: 50%; line-height: 1; text-emphasis: none }
 rtc { display: ruby-text-container; font-size: 50%; line-height: 1; text-emphasis: none }
 rp { display: none }
-center, th, caption { text-align: center }
+center { text-align: -webkit-center }
+th, caption { text-align: center }
 ul, ol, menu { padding-left: 40px }
 ul, menu { list-style-type: disc }
 ol { list-style-type: decimal }
@@ -25474,7 +25916,7 @@ ul ul, ol ul, menu ul, ul ol, ol ol, menu ol, ul menu, ol menu, menu menu { marg
 ul ul, ol ul, menu ul, ul menu, ol menu, menu menu { list-style-type: circle }
 :is(ul, ol, menu) :is(ul, ol, menu) ul, :is(ul, ol, menu) :is(ul, ol, menu) menu { list-style-type: square }
 dd { margin-left: 40px }
-table { border-spacing: 2px; border-collapse: separate }
+table { border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: initial }
 td, th { padding: 1px }
 hr { margin: 0.5em auto; border-style: inset; border-width: 1px; color: gray; overflow: hidden }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0 }
@@ -27129,9 +27571,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "text-align" => {
             style.text_align = match ascii_lower(value).as_ref() {
-                "center" | "-webkit-center" => TextAlign::Center,
-                "right" | "-webkit-right" => TextAlign::Right,
-                "left" | "-webkit-left" => TextAlign::Left,
+                "center" => TextAlign::Center,
+                "right" => TextAlign::Right,
+                "left" => TextAlign::Left,
+                "-webkit-center" => TextAlign::WebkitCenter,
+                "-webkit-right" => TextAlign::WebkitRight,
+                "-webkit-left" => TextAlign::WebkitLeft,
                 "start" | "justify" => TextAlign::Start,
                 "end" => TextAlign::End,
                 _ => style.text_align,

@@ -2819,11 +2819,16 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .resolve(0.0, font_size)
             .map_or_else(|| "normal".to_string(), px),
         "text-align" => match style.text_align {
-            TextAlign::Start => inherited("text-align").unwrap_or_else(|| "start".to_string()),
+            TextAlign::Start => inherited("text-align")
+                .filter(|value| value.trim().eq_ignore_ascii_case("justify"))
+                .unwrap_or_else(|| "start".to_string()),
             TextAlign::End => "end".to_string(),
             TextAlign::Left => "left".to_string(),
             TextAlign::Center => "center".to_string(),
             TextAlign::Right => "right".to_string(),
+            TextAlign::WebkitLeft => "-webkit-left".to_string(),
+            TextAlign::WebkitCenter => "-webkit-center".to_string(),
+            TextAlign::WebkitRight => "-webkit-right".to_string(),
         },
         "text-transform" => match style.text_transform {
             TextTransform::None => "none",

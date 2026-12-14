@@ -12206,6 +12206,53 @@ bb</pre>
     }
 
     #[test]
+    fn html_presentation_attributes_style_their_elements_below_author_rules() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body { width: 600px } .w { width: 40px }</style>
+            <img id="i" width="50" height="30"><img id="c" class="w" width="50" height="30">
+            <table id="t" width="85%" bgcolor="#f6f6ef" cellpadding="0" cellspacing="0"><tr><td id="d" bgcolor="#ff6600">x</td><td id="e" bgcolor="chucknorris" valign="bottom">y</td></tr></table>
+            <table id="b" width="300" border="1"><tr><td id="g">z</td></tr></table>
+            <font id="f" color="red" size="+2">f</font><ol id="o" type="A"><li>a</li></ol>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = r#"
+            const cs = (id) => getComputedStyle(document.getElementById(id));
+            const w = (id) => document.getElementById(id).getBoundingClientRect().width;
+            const a = [w('i'), document.getElementById('i').getBoundingClientRect().height, w('c'), w('t'), cs('t').backgroundColor, cs('t').borderSpacing, cs('d').backgroundColor, cs('d').paddingLeft, cs('e').backgroundColor, cs('e').verticalAlign, w('b'), cs('g').borderLeftWidth + ' ' + cs('g').borderLeftStyle, cs('b').borderTopStyle, cs('f').fontSize, cs('f').color, cs('o').listStyleType];
+            document.getElementById('d').setAttribute('bgcolor', 'blue');
+            a.push(cs('d').backgroundColor);
+            a.join('|')"#;
+        assert_eq!(
+            browser.evaluate_script(read).expect("styles should read"),
+            "50|30|40|510|rgb(246, 246, 239)|0px|rgb(255, 102, 0)|0px|rgb(192, 0, 0)|bottom|300|1px inset|outset|24px|rgb(255, 0, 0)|upper-alpha|rgb(0, 0, 255)"
+        );
+    }
+
+    #[test]
+    fn legacy_centering_moves_block_children_and_stops_at_tables() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { width: 600px }</style>
+            <center id="c"><table id="t2" width="300"><tr><td id="d1">w</td></tr></table><div id="b1" style="width: 100px">b</div><div style="width: 200px"><div id="b3" style="width: 100px">n</div></div><div id="b4" style="width: 100px; margin-left: 10px">m</div></center>
+            <table width="400"><tr><td id="d2" align="right"><div id="b5" style="width: 50px">n</div>text</td></tr></table>
+            <div align="center"><div id="b6" style="width: 100px">x</div></div>
+            <div style="text-align: center"><div id="b7" style="width: 100px">plain</div></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "['c', 't2', 'd1', 'b1', 'b3', 'b4', 'd2', 'b5', 'b6', 'b7'].map(id => { const e = document.getElementById(id); return id + '=' + e.getBoundingClientRect().left + ':' + getComputedStyle(e).textAlign; }).join(' ')"
+                )
+                .expect("layout should read"),
+            "c=0:-webkit-center t2=150:start d1=152:start b1=250:-webkit-center b3=250:-webkit-center b4=255:-webkit-center d2=2:-webkit-right b5=347:-webkit-right b6=250:-webkit-center b7=0:center"
+        );
+    }
+
+    #[test]
     fn a_non_scaling_stroke_keeps_its_width_in_a_stretched_svg() {
         let stroke_height = |effect: &str| {
             let mut browser = Browser::new(bundle(&format!(

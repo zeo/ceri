@@ -9530,6 +9530,9 @@ fn layout_element_with_gutter(
             }
             (true, false) => margin.left = free.max(0.0),
             (false, true) => margin.right = free.max(0.0),
+            (false, false) if !style.display.is_inline_level() && style.float == Float::None => {
+                margin.left += (free * parent.text.text_align.block_share()).max(0.0);
+            }
             (false, false) => {}
         }
     }
@@ -10475,7 +10478,7 @@ fn layout_control_text_lines(
             let order = visual_order(&run_levels);
             let total_w: f32 = logical_runs.iter().map(|r| r.4).sum();
             let free = (content_width - total_w).max(0.0);
-            let align_x = match (style.text_align, base_rtl) {
+            let align_x = match (style.text_align.inline(), base_rtl) {
                 (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
                 (TextAlign::Center, _) => free * 0.5,
                 _ => free,
@@ -14873,10 +14876,10 @@ fn layout_vertical_block_element(
     for flushed in &state.flushed_lines {
         let avail = (final_content_height - flushed.start_inset - flushed.end_inset).max(0.0);
         let extra = (avail - flushed.used).max(0.0);
-        let shift = match (style.text_align, style.rtl) {
+        let shift = match (style.text_align.inline(), style.rtl) {
             (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
             (TextAlign::Center, _) => extra * 0.5,
-            (TextAlign::Right, _) | (TextAlign::End, false) | (TextAlign::Start, true) => extra,
+            _ => extra,
         };
         if shift != 0.0 {
             for (_, _, run) in &mut state.placed_text[flushed.text_range.clone()] {
@@ -23210,6 +23213,9 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ) {
             (true, true) => free / 2.0,
             (true, false) => free,
+            (false, false) if style.display == Display::Table => {
+                free * parent_text.text_align.block_share()
+            }
             _ => 0.0,
         }
     } else {
@@ -29094,7 +29100,7 @@ fn flush_line_inner(
     let offset = if truncated {
         if line.rtl { end } else { 0.0 }
     } else {
-        match (align, line.rtl) {
+        match (align.inline(), line.rtl) {
             (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
             (TextAlign::Center, _) => end / 2.0,
             _ => end,
