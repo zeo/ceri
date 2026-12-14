@@ -66,6 +66,12 @@ impl ScriptRuntime {
             return Ok(());
         }
         self.document.borrow_mut().mark_script_started(node);
+        // a classic script marked nomodule is for browsers without modules
+        if matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
+            && self.document.borrow().attribute(node, "nomodule").is_some()
+        {
+            return Ok(());
+        }
         match source {
             ScriptSource::Inline(text) => {
                 if self.permits_script(node, Some(&text), None) {

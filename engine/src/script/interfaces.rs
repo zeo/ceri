@@ -1129,6 +1129,8 @@ static INTERFACES: &[Interface] = &[
             ("src", Url("src")),
             ("type", Attr("type")),
             ("text", ReadWrite),
+            ("noModule", Flag("nomodule")),
+            ("defer", Flag("defer")),
         ],
     },
     Interface {

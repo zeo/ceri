@@ -2494,9 +2494,14 @@ impl Browser {
             let document = document.borrow();
             let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
             let has = |node, name| document.attribute(node, name).is_some();
+            // a classic script marked nomodule is for browsers without modules
             let mut scripts = document
                 .script_elements()
                 .into_iter()
+                .filter(|(node, source)| {
+                    !(matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
+                        && has(*node, "nomodule"))
+                })
                 .map(|(node, source)| (node, nonce(node), source))
                 .collect::<Vec<_>>();
             // module scripts unless async, and classic scripts with src and defer, wait until
@@ -15338,6 +15343,44 @@ rustup</i></span></p>
         // the root's map, and one for the items under it, which all declare alike
         assert!(made() <= 3, "made {} maps for 201 elements", made());
         crate::profile::enable(false);
+    }
+
+    #[test]
+    fn classic_scripts_marked_nomodule_do_not_run() {
+        let mut resources = bundle(
+            r#"<!doctype html>
+            <script>window.seen = [];</script>
+            <script nomodule>seen.push("inline nomodule");</script>
+            <script nomodule src="/legacy.js"></script>
+            <script type="module" nomodule>seen.push("module");</script>
+            <script>
+              const inserted = document.createElement("script");
+              inserted.noModule = true;
+              inserted.textContent = 'seen.push("inserted nomodule")';
+              document.head.append(inserted);
+              const plain = document.createElement("script");
+              plain.textContent = 'seen.push("inserted")';
+              document.head.append(plain);
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/legacy.js",
+                "text/javascript",
+                br#"seen.push("legacy");"#.to_vec(),
+            )
+            .expect("script should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(10).expect("time should advance");
+        assert_eq!(
+            browser
+                .evaluate_script(r#"seen.join(", ")"#)
+                .expect("seen should read"),
+            "inserted, module"
+        );
     }
 
     #[test]
