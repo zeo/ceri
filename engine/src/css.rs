@@ -17327,10 +17327,12 @@ impl PseudoClass {
                     || state.forces(node, "focus-visible")
             }
             Self::Checked => {
-                element.name == "input"
-                    && element.attr("type").is_some_and(|kind| {
-                        kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
-                    })
+                (element.name == "option"
+                    || element.name == "input"
+                        && element.attr("type").is_some_and(|kind| {
+                            kind.eq_ignore_ascii_case("checkbox")
+                                || kind.eq_ignore_ascii_case("radio")
+                        }))
                     && state.is_checked(element, node)
             }
             Self::PopoverOpen => state.popovers.contains(&node),

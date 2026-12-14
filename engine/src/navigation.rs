@@ -10780,6 +10780,38 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_option_matches_checked() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                i { display: inline }
+                label:has([value=auto]:not(:checked)) .auto { display: none }
+                label:has([value=dark]:not(:checked)) .dark { display: none }
+            </style>
+            <label id="theme"><i class="dark">d</i><i class="auto">a</i><select id="pick"><option value="dark">Dark</option><option value="auto" selected>Auto</option></select></label>
+            <select id="first"><option id="lead">one</option><option>two</option></select>
+            <p id="status">idle</p>
+            <script>
+                const q = (s) => document.querySelector(s);
+                const shown = () => [".dark", ".auto"].map((s) => getComputedStyle(q(s)).display).join(" ");
+                const before = [q("[value=auto]").matches(":checked"), q("[value=dark]").matches(":checked"), q("#lead").matches(":checked"), shown()];
+                q("#pick").value = "dark";
+                document.getElementById("status").textContent =
+                    [...before, q("[value=dark]").matches(":checked"), q("[value=auto]").matches(":checked"), shown()].join(",");
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some("true,false,true,none inline,true,false,inline none")
+        );
+    }
+
+    #[test]
     fn a_flex_item_keeps_a_content_keyword_min_width() {
         let mut browser = Browser::new(bundle(
             r##"<style>
