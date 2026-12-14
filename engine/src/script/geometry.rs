@@ -1081,10 +1081,19 @@ impl ScriptRuntime {
         };
         let ancestors: Vec<NodeId> = self.document.borrow().ancestors(node).collect();
         let boxes: Vec<_> = match self.measure() {
-            Some(measured) => ancestors
-                .into_iter()
-                .filter_map(|ancestor| measured.layout.scroll_box(ancestor))
-                .collect(),
+            Some(measured) => {
+                let margin = measured.layout.scroll_margin(node);
+                rect = Rect {
+                    x: rect.x - margin.left,
+                    y: rect.y - margin.top,
+                    width: rect.width + margin.left + margin.right,
+                    height: rect.height + margin.top + margin.bottom,
+                };
+                ancestors
+                    .into_iter()
+                    .filter_map(|ancestor| measured.layout.scroll_box(ancestor))
+                    .collect()
+            }
             None => return Ok(()),
         };
         let root = self.document.borrow().root();

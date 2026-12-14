@@ -5906,6 +5906,22 @@ impl LayoutDocument {
         find_scroll_box(&self.root, node, (0.0, 0.0))
     }
 
+    pub(crate) fn scroll_margin(&self, node: NodeId) -> ResolvedEdges {
+        fn find(layout: &LayoutBox, node: NodeId) -> Option<ResolvedEdges> {
+            if layout.node == node {
+                return Some(
+                    layout
+                        .scroll_snap
+                        .as_deref()
+                        .map(|snap| snap.margin)
+                        .unwrap_or_default(),
+                );
+            }
+            layout.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.root, node).unwrap_or_default()
+    }
+
     pub fn scroll_offset(&self, node: NodeId) -> Option<(f32, f32)> {
         find_scroll_offset(&self.root, node)
     }
@@ -7916,18 +7932,31 @@ fn scroll_container_snapport(layout: &LayoutBox, snap: &ScrollSnapBox) -> Rect {
     let port_y = scrollport.y + border.top;
     let port_w = (scrollport.width - border.left - border.right).max(0.0);
     let port_h = (scrollport.height - border.top - border.bottom).max(0.0);
+    scroll_padded(
+        Rect {
+            x: port_x,
+            y: port_y,
+            width: port_w,
+            height: port_h,
+        },
+        snap,
+    )
+}
+
+// the part of a scrollport that snapping and scrolling into view aim at
+fn scroll_padded(port: Rect, snap: &ScrollSnapBox) -> Rect {
     let resolve = |len: crate::css::Length, basis: f32| {
         len.resolve(basis, snap.font_size).unwrap_or(0.0).max(0.0)
     };
-    let pad_left = resolve(snap.padding.left, port_w);
-    let pad_right = resolve(snap.padding.right, port_w);
-    let pad_top = resolve(snap.padding.top, port_h);
-    let pad_bottom = resolve(snap.padding.bottom, port_h);
+    let left = resolve(snap.padding.left, port.width);
+    let right = resolve(snap.padding.right, port.width);
+    let top = resolve(snap.padding.top, port.height);
+    let bottom = resolve(snap.padding.bottom, port.height);
     Rect {
-        x: port_x + pad_left,
-        y: port_y + pad_top,
-        width: (port_w - pad_left - pad_right).max(0.0),
-        height: (port_h - pad_top - pad_bottom).max(0.0),
+        x: port.x + left,
+        y: port.y + top,
+        width: (port.width - left - right).max(0.0),
+        height: (port.height - top - bottom).max(0.0),
     }
 }
 
@@ -8283,10 +8312,12 @@ fn find_scroll_box(
                 max_y,
                 offset: layout.scroll_offset,
             };
-            return Some((
-                target,
-                translate_rect(overflow_clip_rect(layout), visual_offset),
-            ));
+            let port = translate_rect(overflow_clip_rect(layout), visual_offset);
+            let port = layout
+                .scroll_snap
+                .as_deref()
+                .map_or(port, |snap| scroll_padded(port, snap));
+            return Some((target, port));
         }
     }
     layout

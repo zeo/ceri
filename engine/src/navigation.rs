@@ -12385,6 +12385,36 @@ bb</pre>
     }
 
     #[test]
+    fn scrolling_into_view_keeps_scroll_margin_and_scroll_padding_clear() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+            html { scroll-padding-top: 50px } body { margin: 0; font: 16px/20px sans-serif }
+            .sp { height: 1000px } #t { height: 20px; scroll-margin-top: 10px; scroll-margin-bottom: 1em }
+            #box { height: 200px; overflow: auto; scroll-padding: 20% 0 } #box div { height: 100px } #in { scroll-margin: 5px }
+            </style>
+            <div class="sp"></div><div id="t"></div><div class="sp"></div>
+            <div id="box"><div></div><div></div><div></div><div id="in"></div><div></div><div></div><div></div><div></div></div><div class="sp"></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const t = document.getElementById('t'), r = [];
+                    t.scrollIntoView(); r.push(scrollY);
+                    t.scrollIntoView({ block: 'end' }); r.push(scrollY - (1036 - innerHeight));
+                    scrollTo(0, 0); location.hash = 't'; r.push(scrollY);
+                    const b = document.getElementById('box'); document.getElementById('in').scrollIntoView(); r.push(b.scrollTop);
+                    document.getElementById('in').scrollIntoView({ block: 'end' }); r.push(b.scrollTop);
+                    r.join(' | ')"#
+                )
+                .expect("scroll positions should read"),
+            "940 | 0 | 940 | 255 | 245"
+        );
+    }
+
+    #[test]
     fn target_matches_the_element_the_fragment_names() {
         let mut browser = Browser::new(bundle(
             r##"<style>body { margin: 0 } div { height: 10px } :target { height: 30px } #c:target ~ #d { height: 40px }</style>
