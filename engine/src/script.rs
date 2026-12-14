@@ -21294,6 +21294,7 @@ mod tests {
                 "#,
             )
             .expect("classic dynamic import should execute");
+        runtime.advance_time(0).expect("the import should load");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -21327,6 +21328,7 @@ mod tests {
                 "#,
             )
             .expect("JSON dynamic import should execute");
+        runtime.advance_time(0).expect("the import should load");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -21360,6 +21362,7 @@ mod tests {
                 "#,
             )
             .expect("unsupported JSON type should stay a rejected promise");
+        runtime.advance_time(0).expect("the import should load");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -21404,6 +21407,7 @@ mod tests {
                 "#,
             )
             .expect("async dynamic import should execute");
+        runtime.advance_time(0).expect("the import should load");
         let text = |id: &str| {
             let document = document.borrow();
             let element = document

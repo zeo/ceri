@@ -2490,17 +2490,30 @@ impl Browser {
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
-        let (stylesheet_sources, sheet_nodes, script_sources) = {
+        let (stylesheet_sources, sheet_nodes, (script_sources, blocking_scripts)) = {
             let document = document.borrow();
             let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
+            let has = |node, name| document.attribute(node, name).is_some();
+            let mut scripts = document
+                .script_elements()
+                .into_iter()
+                .map(|(node, source)| (node, nonce(node), source))
+                .collect::<Vec<_>>();
+            // module scripts unless async, and classic scripts with src and defer, wait until
+            // parsing ends and then run in document order
+            let deferred = |(node, _, source): &(NodeId, _, ScriptSource)| match source {
+                ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => {
+                    !has(*node, "async")
+                }
+                ScriptSource::External(_) => has(*node, "defer") && !has(*node, "async"),
+                _ => false,
+            };
+            scripts.sort_by_key(deferred);
+            let blocking = scripts.iter().filter(|script| !deferred(script)).count();
             (
                 sheet_sources(&document),
                 document.stylesheet_elements(),
-                document
-                    .script_elements()
-                    .into_iter()
-                    .map(|(node, source)| (node, nonce(node), source))
-                    .collect::<Vec<_>>(),
+                (scripts, blocking),
             )
         };
         // a stylesheet that fails to load is left out and the page renders without it
@@ -2552,7 +2565,14 @@ impl Browser {
         }
         let script_started = std::time::Instant::now();
         runtime.begin_loading();
-        self.execute_scripts(&url, html, &script_sources, &policies, &mut runtime);
+        self.execute_scripts(
+            &url,
+            html,
+            &script_sources,
+            blocking_scripts,
+            &policies,
+            &mut runtime,
+        );
         if let Err(error) = runtime.finish_parsing() {
             runtime.report(format!("page load events failed: {error}"));
         }
@@ -5226,6 +5246,8 @@ impl Browser {
         base: &AppUrl,
         html: Option<&str>,
         sources: &[(NodeId, Option<String>, ScriptSource)],
+        // how many sources run before the parser is done, the rest after
+        blocking: usize,
         policies: &Policies,
         runtime: &mut ScriptRuntime,
     ) {
@@ -5234,22 +5256,31 @@ impl Browser {
             provider: self.resource_provider.as_deref(),
             policies,
         };
-        let mut cursor = 0;
-        for (node, nonce, source) in sources {
+        // modules run after classic scripts, so each kind keeps its own place in the source
+        let mut cursors = [0, 0];
+        for (index, (node, nonce, source)) in sources.iter().enumerate() {
+            if index == blocking
+                && let Err(error) = runtime.become_interactive()
+            {
+                runtime.report(format!("page load events failed: {error}"));
+            }
             let element = Initiator {
                 nonce: nonce.as_deref(),
                 parser_inserted: true,
             };
             if let Some(html) = html {
                 let origin = match source {
-                    ScriptSource::Inline(text) | ScriptSource::InlineModule(text) => html
-                        .get(cursor..)
-                        .and_then(|rest| rest.find(text.as_str()))
-                        .map(|found| {
-                            cursor += found + text.len();
-                            let (line, column) = place_in(html, cursor - text.len());
-                            (base.to_string(), line, column)
-                        }),
+                    ScriptSource::Inline(text) | ScriptSource::InlineModule(text) => {
+                        let cursor = &mut cursors
+                            [usize::from(matches!(source, ScriptSource::InlineModule(_)))];
+                        html.get(*cursor..)
+                            .and_then(|rest| rest.find(text.as_str()))
+                            .map(|found| {
+                                *cursor += found + text.len();
+                                let (line, column) = place_in(html, *cursor - text.len());
+                                (base.to_string(), line, column)
+                            })
+                    }
                     ScriptSource::External(reference) => base
                         .resolve(reference)
                         .ok()
@@ -13735,7 +13766,7 @@ rustup</i></span></p>
         assert_eq!(
             browser.evaluate_script("JSON.stringify(leaks)").as_deref(),
             Ok(
-                r#"{"json":"refused","css":"refused","cache":"refused","canvas":"refused","frame":"refused","worker":"refused"}"#
+                r#"{"cache":"refused","json":"refused","css":"refused","canvas":"refused","frame":"refused","worker":"refused"}"#
             )
         );
         // a url is kept decoded, so it prints the spaces it was given escaped
@@ -15271,6 +15302,45 @@ rustup</i></span></p>
         // the root's map, and one for the items under it, which all declare alike
         assert!(made() <= 3, "made {} maps for 201 elements", made());
         crate::profile::enable(false);
+    }
+
+    #[test]
+    fn module_and_deferred_scripts_run_after_the_parser_blocking_ones() {
+        let mut resources = bundle(
+            r#"<!doctype html><html><head>
+            <script type="module" src="/app.js"></script>
+            <script type="module">seen.push("inline module " + window.DATA + " " + document.readyState);</script>
+            <script defer src="/deferred.js"></script>
+            <script defer>window.seen = []; seen.push("inline defer");</script>
+            <script>seen.push("classic " + document.readyState);
+              document.addEventListener("readystatechange", () => seen.push(document.readyState));
+              document.addEventListener("DOMContentLoaded", () => seen.push("loaded"));</script>
+            </head><body>
+            <script>window.DATA = "set"; seen.push("body");</script></body></html>"#,
+        );
+        for (path, body) in [
+            (
+                "/app.js",
+                r#"import { data } from "./client.js"; seen.push("module " + data);"#,
+            ),
+            ("/client.js", "export const data = window.DATA;"),
+            ("/deferred.js", r#"seen.push("defer " + window.DATA);"#),
+        ] {
+            resources
+                .insert(path, "text/javascript", body.as_bytes().to_vec())
+                .expect("script should be accepted");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(r#"seen.join(", ")"#)
+                .expect("seen should read"),
+            "inline defer, classic loading, body, interactive, module set, \
+             inline module set interactive, defer set, loaded, complete"
+        );
     }
 
     #[test]

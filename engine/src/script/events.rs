@@ -1157,8 +1157,7 @@ impl ScriptRuntime {
     pub(crate) fn finish_parsing(&mut self) -> Result<(), ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
         let document = self.document_node();
-        self.ready_state.set("interactive");
-        self.dispatch_event(document, "readystatechange")?;
+        self.become_interactive()?;
         self.dispatch_event(document, "DOMContentLoaded")?;
         self.drain_microtasks()?;
         // with nothing due there is nothing for the end of loading to come after
@@ -1169,6 +1168,18 @@ impl ScriptRuntime {
             self.schedule_native_task(Native::PageLoad);
         }
         Ok(())
+    }
+
+    // the parser is done, before the deferred and module scripts run
+    pub(crate) fn become_interactive(&mut self) -> Result<(), ScriptError> {
+        if self.ready_state.get() != "loading" {
+            return Ok(());
+        }
+        let _heap = super::heap::enter(self.heap_id);
+        let document = self.document_node();
+        self.ready_state.set("interactive");
+        self.dispatch_event(document, "readystatechange")?;
+        self.drain_microtasks()
     }
 
     pub(super) fn finish_loading(&mut self) -> Result<Value, ScriptError> {

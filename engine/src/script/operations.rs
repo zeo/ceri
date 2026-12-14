@@ -3702,8 +3702,9 @@ impl ScriptRuntime {
                     "",
                     0,
                 );
-                // defer evaluation to a microtask so dynamic import cannot preempt active dfs
-                self.queue_internal_microtask(callback);
+                // the module loads as a task, as a fetch would, so it cannot preempt the module
+                // graph being evaluated nor the scripts that run once parsing ends
+                self.schedule_callback(callback, vec![Value::Undefined]);
                 Value::Promise(result)
             }
             Err(error) => {
