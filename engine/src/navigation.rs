@@ -8605,6 +8605,26 @@ mod tests {
     }
 
     #[test]
+    fn prefixes_and_default_namespaces_follow_the_parsed_declarations() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="d" xmlns:q="urn:q"><span id="s"></span></div><svg id="g" xmlns:xlink="http://www.w3.org/1999/xlink"><rect id="r"/></svg>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = document.getElementById('s'), r = document.getElementById('r'), t = document.createTextNode('x');
+                    s.appendChild(t);
+                    [s.lookupPrefix('urn:q'), s.lookupPrefix(null), s.lookupPrefix(''), r.lookupPrefix('http://www.w3.org/1999/xlink'), t.lookupPrefix('urn:q'), document.lookupPrefix('urn:q'), s.lookupNamespaceURI('q'), s.isDefaultNamespace('http://www.w3.org/1999/xhtml'), s.isDefaultNamespace(null), s.isDefaultNamespace(''), r.isDefaultNamespace('http://www.w3.org/2000/svg'), document.isDefaultNamespace('http://www.w3.org/1999/xhtml'), document.createDocumentFragment().isDefaultNamespace(null), t.isDefaultNamespace('http://www.w3.org/1999/xhtml')].join(',')"#
+                )
+                .expect("namespaces should read"),
+            ",,,xlink,,,,true,false,false,true,true,true,true"
+        );
+    }
+
+    #[test]
     fn anchor_iframe_and_text_field_attributes_reflect() {
         let mut browser = Browser::new(bundle(
             r#"<a id="a" hreflang="en" type="text/html" ping="/p">x<b>y</b></a>"#,

@@ -332,6 +332,8 @@ static INTERFACES: &[Interface] = &[
             ("isSameNode", Method(1)),
             ("isEqualNode", Method(1)),
             ("lookupNamespaceURI", Method(1)),
+            ("lookupPrefix", Method(1)),
+            ("isDefaultNamespace", Method(1)),
             ("baseURI", ReadOnly),
         ],
     },
@@ -3057,6 +3059,21 @@ impl ScriptRuntime {
                     }
                 };
                 self.lookup_namespace(node, prefix.as_deref())
+            }
+            ("lookupPrefix" | "isDefaultNamespace", Access::Call) => {
+                let namespace = match first {
+                    Value::Undefined | Value::Null => None,
+                    value => Some(self.coerce_string(value.clone())?).filter(|uri| !uri.is_empty()),
+                };
+                if member.name() == "lookupPrefix" {
+                    namespace.map_or(Value::Null, |uri| self.lookup_prefix(node, &uri))
+                } else {
+                    let default = match self.lookup_namespace(node, None) {
+                        Value::String(uri) => Some(uri.to_string()),
+                        _ => None,
+                    };
+                    Value::Bool(default == namespace)
+                }
             }
             ("evaluate", Access::Call) if on_document => self.call_xpath_evaluator(
                 super::xpath::XPathMember::Evaluate,

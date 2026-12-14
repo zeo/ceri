@@ -1993,6 +1993,38 @@ impl ScriptRuntime {
         }
     }
 
+    // Node.lookupPrefix: the nearest xmlns:prefix declaration naming the namespace
+    pub(super) fn lookup_prefix(&self, node: NodeId, namespace: &str) -> Value {
+        let document = self.document.borrow();
+        let mut at = match document.kind(node) {
+            Some(NodeKind::Document) => document
+                .children(node)
+                .iter()
+                .copied()
+                .find(|&child| document.element(child).is_some()),
+            Some(NodeKind::Element(_)) => Some(node),
+            Some(NodeKind::Fragment) => None,
+            _ => document.parent_element(node),
+        };
+        while let Some(element_id) = at {
+            // the html parser leaves xmlns:* on html elements in no namespace, so only foreign ones declare
+            let declared = document
+                .element(element_id)
+                .filter(|element| element.namespace != Namespace::Html)
+                .and_then(|element| {
+                    element.attrs.iter().find_map(|(name, value)| {
+                        name.strip_prefix("xmlns:")
+                            .filter(|_| value.as_str() == namespace)
+                    })
+                });
+            if let Some(prefix) = declared {
+                return Value::String(prefix.into());
+            }
+            at = document.parent_element(element_id);
+        }
+        Value::Null
+    }
+
     // Node.lookupNamespaceURI: the namespace a prefix names where the node sits
     pub(super) fn lookup_namespace(&self, node: NodeId, prefix: Option<&str>) -> Value {
         match prefix {
@@ -2020,6 +2052,7 @@ impl ScriptRuntime {
                 None => {
                     return Value::String(element.namespace.uri().into());
                 }
+                Some(_) if element.namespace == Namespace::Html => None,
                 Some(prefix) => element.attrs.get(&format!("xmlns:{prefix}")),
             };
             if let Some(uri) = declared {
