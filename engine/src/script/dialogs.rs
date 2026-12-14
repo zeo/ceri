@@ -306,20 +306,42 @@ impl ScriptRuntime {
         self.schedule_native_task(Native::Toggle(node));
     }
 
+    // the parser adding open to a details queues its toggle event like any other change
+    pub(crate) fn queue_parsed_details_toggles(&mut self) {
+        let open = {
+            let document = self.document.borrow();
+            document
+                .descendants(self.document_node())
+                .filter(|&node| self.is_details(node) && document.attribute(node, "open").is_some())
+                .collect::<Vec<_>>()
+        };
+        for node in open {
+            self.queue_toggle(node, false);
+        }
+    }
+
     pub(super) fn is_details(&self, node: NodeId) -> bool {
         self.document.borrow().element(node).is_some_and(|element| {
             element.name == "details" && element.namespace == crate::dom::Namespace::Html
         })
     }
 
-    // a click on a details element's summary, or inside it but not on a link, opens or
-    // closes the details
+    // a click on a details element's summary, or inside it but not on a link, label or form
+    // control, opens or closes the details
     pub(super) fn toggle_details_for_click(&mut self, target: NodeId) {
         let details = {
             let document = self.document.borrow();
             std::iter::once(target)
                 .chain(document.ancestors(target))
-                .take_while(|&node| document.link_reference(node).is_none())
+                .take_while(|&node| {
+                    document.link_reference(node).is_none()
+                        && !document.element(node).is_some_and(|element| {
+                            matches!(
+                                element.name.as_str(),
+                                "button" | "input" | "select" | "textarea" | "label"
+                            )
+                        })
+                })
                 .find_map(|node| {
                     let element = document.element(node)?;
                     if element.name != "summary" || element.namespace != crate::dom::Namespace::Html

@@ -2558,6 +2558,7 @@ impl Browser {
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
         runtime.set_layout_inputs(layout_inputs.clone());
         runtime.load_document_images();
+        runtime.queue_parsed_details_toggles();
         runtime.announce_parsed_links(parsed_links);
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
@@ -12257,23 +12258,28 @@ bb</pre>
         let mut browser = Browser::new(bundle(
             r##"<style>body { font: 16px/20px sans-serif }</style>
             <details id="a"><summary id="sa">Sum <a id="l" href="javascript:void 0">link</a></summary>hidden text<div id="da">inner</div></details>
-            <details id="b" open><summary id="sb">Open</summary><div id="db">shown</div></details>"##,
+            <details id="b" open><summary id="sb">Open</summary><div id="db">shown</div></details>
+            <details id="c"><summary><button id="k">b</button><span id="s">s</span></summary></details>
+            <script>window.log = []; document.getElementById('b').addEventListener('toggle', (e) => log.push('b:' + e.oldState + '>' + e.newState))</script>"##,
         ));
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("page should load");
         browser
             .evaluate_script(
-                r#"window.log = [];
-                document.getElementById('a').addEventListener('toggle', (e) => log.push(e.oldState + '>' + e.newState));
+                r#"document.getElementById('a').addEventListener('toggle', (e) => log.push('a:' + e.oldState + '>' + e.newState));
                 const h = (id) => document.getElementById(id).getBoundingClientRect().height;
                 window.r = [h('a'), h('b'), h('db'), getComputedStyle(document.getElementById('sa')).display, getComputedStyle(document.getElementById('sa')).listStyleType, getComputedStyle(document.getElementById('sb')).listStyleType];
                 document.getElementById('sa').click();
                 r.push(document.getElementById('a').open, h('a'), h('da'));
-                document.getElementById('l').click();
-                r.push(document.getElementById('a').open);
                 document.getElementById('b').open = false;
-                r.push(h('b'));"#,
+                r.push(h('b'));
+                document.getElementById('k').click();
+                r.push(document.getElementById('c').open);
+                document.getElementById('s').click();
+                r.push(document.getElementById('c').open);
+                document.getElementById('l').click();
+                r.push(document.getElementById('a').open);"#,
             )
             .expect("details should toggle");
         browser.advance_time(50).expect("toggle events should fire");
@@ -12281,7 +12287,7 @@ bb</pre>
             browser
                 .evaluate_script("r.concat(log.join(',')).join('|')")
                 .expect("results should read"),
-            "20|40|20|list-item|disclosure-closed|disclosure-open|true|60|20|true|20|closed>open"
+            "20|40|20|list-item|disclosure-closed|disclosure-open|true|60|20|20|false|true|true|a:closed>open,b:closed>closed"
         );
     }
 
