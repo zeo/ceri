@@ -8605,6 +8605,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_event_initializers_fill_their_fields() {
+        let mut browser = Browser::new(bundle("<p>a</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    const m = document.createEvent('MouseEvent'); m.initMouseEvent('click', true, true, window, 2, 10, 11, 12, 13, true, false, true, false, 1, document.body);
+                    r.push(m.type, m.bubbles, m.cancelable, m.view === window, m.detail, m.screenX, m.screenY, m.clientX, m.clientY, m.x, m.y, m.pageX, m.ctrlKey, m.altKey, m.shiftKey, m.metaKey, m.button, m.buttons, m.which, m.relatedTarget === document.body);
+                    const k = document.createEvent('KeyboardEvent'); k.initKeyboardEvent('keydown', true, false, window, 'a', 3, true, true, false, true);
+                    r.push(k.type, k.bubbles, k.key, k.location, k.ctrlKey, k.altKey, k.shiftKey, k.metaKey, k.code, k.keyCode, k.repeat);
+                    const u = document.createEvent('UIEvent'); u.initUIEvent('u', false, true, null, 7); r.push(u.type, u.cancelable, u.detail, u.view);
+                    r.push(KeyboardEvent.DOM_KEY_LOCATION_NUMPAD, k.DOM_KEY_LOCATION_LEFT, typeof MouseEvent.prototype.initMouseEvent, MouseEvent.prototype.initMouseEvent.length, KeyboardEvent.prototype.initKeyboardEvent.length, UIEvent.prototype.initUIEvent.length);
+                    const km = document.createEvent('KeyboardEvent'); km.initKeyboardEvent('keyup'); r.push(km.key, km.location, km.bubbles);
+                    let seen = ''; document.body.addEventListener('click', (event) => seen = event.type + event.clientX); document.body.dispatchEvent(m); r.push(seen);
+                    r.join(',')"#
+                )
+                .expect("events should read"),
+            "click,true,true,true,2,10,11,12,13,12,13,12,true,false,true,false,1,0,2,true,keydown,true,,3,true,true,false,true,,0,false,u,true,7,,3,1,function,1,1,1,,0,false,click12"
+        );
+    }
+
+    #[test]
     fn select_textarea_and_button_report_type_labels_and_size() {
         let mut browser = Browser::new(bundle(
             r#"<label for="t">T</label><label>S <select id="s"></select></label><textarea id="t" cols="0" rows="5">ab&#x1F600;</textarea><button id="b" type="RESET"></button><button id="c" type="bogus"></button><select id="m" multiple></select>"#,

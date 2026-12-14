@@ -108,6 +108,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("view", Any),
             ("detail", Number(0.0)),
             ("which", Number(0.0)),
+            ("initUIEvent", Method(1)),
         ],
     },
     EventInterface {
@@ -134,6 +135,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("button", Number(0.0)),
             ("buttons", Number(0.0)),
             ("relatedTarget", Any),
+            ("initMouseEvent", Method(1)),
             MODIFIERS[0],
             MODIFIERS[1],
             MODIFIERS[2],
@@ -183,6 +185,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("isComposing", Flag),
             ("charCode", Number(0.0)),
             ("keyCode", Number(0.0)),
+            ("initKeyboardEvent", Method(1)),
             MODIFIERS[0],
             MODIFIERS[1],
             MODIFIERS[2],
@@ -336,6 +339,13 @@ const PHASES: &[(&str, f64)] = &[
     ("BUBBLING_PHASE", 3.0),
 ];
 
+const KEY_LOCATIONS: &[(&str, f64)] = &[
+    ("DOM_KEY_LOCATION_STANDARD", 0.0),
+    ("DOM_KEY_LOCATION_LEFT", 1.0),
+    ("DOM_KEY_LOCATION_RIGHT", 2.0),
+    ("DOM_KEY_LOCATION_NUMPAD", 3.0),
+];
+
 pub(super) struct EventInterfaces {
     prototypes: HashMap<&'static str, ObjectHandle>,
 }
@@ -407,19 +417,22 @@ pub(super) fn create(
             1,
             &prototype,
         );
-        if interface.name == "Event" {
-            for &(name, value) in PHASES {
-                for target in [&constructor, &prototype] {
-                    target.borrow_mut().define(
-                        name.to_string(),
-                        Property {
-                            slot: Slot::Data(Value::Number(value)),
-                            enumerable: true,
-                            writable: false,
-                            configurable: false,
-                        },
-                    );
-                }
+        let constants = match interface.name {
+            "Event" => PHASES,
+            "KeyboardEvent" => KEY_LOCATIONS,
+            _ => &[],
+        };
+        for &(name, value) in constants {
+            for target in [&constructor, &prototype] {
+                target.borrow_mut().define(
+                    name.to_string(),
+                    Property {
+                        slot: Slot::Data(Value::Number(value)),
+                        enumerable: true,
+                        writable: false,
+                        configurable: false,
+                    },
+                );
             }
         }
         globals.push((interface.name, Value::Object(constructor)));
@@ -1632,6 +1645,88 @@ impl ScriptRuntime {
                             .borrow_mut()
                             .insert("detail".to_string(), detail);
                     }
+                }
+                Ok(Value::Undefined)
+            }
+            ("initUIEvent" | "initMouseEvent" | "initKeyboardEvent", EventAccess::Call) => {
+                if event.state.borrow().dispatching {
+                    return Ok(Value::Undefined);
+                }
+                let event_type = self.coerce_string(first)?;
+                let argument = |index: usize| arguments.get(index).cloned();
+                let mut fields = vec![(
+                    "view",
+                    argument(3)
+                        .filter(|view| !matches!(view, Value::Undefined | Value::Null))
+                        .unwrap_or(Value::Null),
+                )];
+                let long = |runtime: &mut Self, index: usize| -> Result<f64, ScriptError> {
+                    let value = argument(index).unwrap_or(Value::Undefined);
+                    Ok(f64::from(runtime.coerce_int32(value)?))
+                };
+                // the legacy signatures put the modifier flags at different positions
+                let modifiers = match name {
+                    "initKeyboardEvent" => {
+                        fields.push(("location", Value::Number(long(self, 5)?)));
+                        Some(6)
+                    }
+                    "initMouseEvent" => {
+                        let (x, y) = (long(self, 7)?, long(self, 8)?);
+                        let (scroll_x, scroll_y) = self.document_scroll_offset();
+                        // the button argument is a short
+                        let button = f64::from(long(self, 13)? as i32 as i16);
+                        let numbers = [
+                            ("detail", long(self, 4)?),
+                            ("screenX", long(self, 5)?),
+                            ("screenY", long(self, 6)?),
+                            ("clientX", x),
+                            ("clientY", y),
+                            ("x", x),
+                            ("y", y),
+                            ("offsetX", x),
+                            ("offsetY", y),
+                            ("pageX", x + f64::from(scroll_x)),
+                            ("pageY", y + f64::from(scroll_y)),
+                            ("button", button),
+                            ("which", button + 1.0),
+                        ];
+                        fields.extend(numbers.map(|(name, value)| (name, Value::Number(value))));
+                        fields.push((
+                            "relatedTarget",
+                            argument(14)
+                                .filter(|target| !matches!(target, Value::Undefined | Value::Null))
+                                .unwrap_or(Value::Null),
+                        ));
+                        Some(9)
+                    }
+                    _ => {
+                        fields.push(("detail", Value::Number(long(self, 4)?)));
+                        None
+                    }
+                };
+                if let Some(start) = modifiers {
+                    for (offset, flag) in ["ctrlKey", "altKey", "shiftKey", "metaKey"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        fields.push((
+                            flag,
+                            Value::Bool(
+                                argument(start + offset).is_some_and(|value| value.truthy()),
+                            ),
+                        ));
+                    }
+                }
+                let mut meta = event.meta.borrow_mut();
+                meta.event_type = event_type;
+                meta.bubbles = arguments.get(1).is_some_and(Value::truthy);
+                meta.cancelable = arguments.get(2).is_some_and(Value::truthy);
+                meta.initialized = true;
+                drop(meta);
+                event.state.borrow_mut().canceled = false;
+                let mut values = event.fields.borrow_mut();
+                for (name, value) in fields {
+                    values.insert(name.to_string(), value);
                 }
                 Ok(Value::Undefined)
             }
