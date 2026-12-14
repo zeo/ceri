@@ -3768,9 +3768,9 @@ fn join_rendered(items: &[Rendered<'_>]) -> String {
     text
 }
 
-// the pseudo-element getComputedStyle's second argument names: none for an empty name, before
-// and after also with one colon or none as browsers still take them, and an error for a name
-// that is no pseudo-element
+// the pseudo-element getComputedStyle's second argument names: none for a name without a leading
+// colon such as the false older scripts pass, before and after also with one colon or none as
+// browsers still take them, and an error for a colon name that is no pseudo-element
 fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElement>, ()> {
     use crate::css::PseudoElement;
     if name.is_empty() {
@@ -3786,6 +3786,7 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
         ("placeholder", 2) => Ok(Some(PseudoElement::Placeholder)),
         ("selection", 2) => Ok(Some(PseudoElement::Selection)),
         ("backdrop", 2) => Ok(Some(PseudoElement::Backdrop)),
+        (_, 0) => Ok(None),
         _ => Err(()),
     }
 }
@@ -3906,6 +3907,30 @@ mod tests {
             before, after,
             "text-only edit should not bump style versions"
         );
+    }
+
+    #[test]
+    fn a_second_argument_without_a_colon_reads_the_element_itself() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(r#"<div id="box" style="width: 200px">box</div>"#).unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const box = document.getElementById('box');
+                [false, 0, 'foo', ' ::before', '', null, '::bogus', ':marker', '::before '].map((arg) => getComputedStyle(box, arg).width).join(',')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(read, "200px,200px,200px,200px,200px,200px,,,");
     }
 
     #[test]
