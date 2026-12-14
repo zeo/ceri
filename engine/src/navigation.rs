@@ -4407,6 +4407,7 @@ impl Browser {
         if !lists[2].is_empty() || !lists[3].is_empty() || !lists[4].is_empty() {
             let mut image_sizes = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
+                let _profile = crate::profile::scope("frame: images");
                 for &node in &lists[4] {
                     if page.runtime.image_deferred(node) {
                         continue;
@@ -4981,6 +4982,7 @@ impl Browser {
         if let Some(cached) = page.runtime.image_cache().borrow().get(&key) {
             return cached.clone();
         }
+        let _profile = crate::profile::scope("image: fetch and decode");
         let policies = page.document.borrow().content_security_policy().clone();
         let permitted =
             |url: &str| policies.permits(policies.url(Directive::Img, url, Initiator::default()));
