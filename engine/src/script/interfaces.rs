@@ -397,6 +397,7 @@ static INTERFACES: &[Interface] = &[
             ("closest", Method(1)),
             ("matches", Method(1)),
             ("getElementsByTagName", Method(1)),
+            ("getElementsByTagNameNS", Method(2)),
             ("getElementsByClassName", Method(1)),
             ("append", Method(0)),
             ("prepend", Method(0)),
@@ -479,7 +480,11 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "Text",
         parent: "CharacterData",
-        members: &[("splitText", Method(1)), ("wholeText", ReadOnly)],
+        members: &[
+            ("splitText", Method(1)),
+            ("wholeText", ReadOnly),
+            ("assignedSlot", ReadOnly),
+        ],
     },
     Interface {
         name: "Comment",
@@ -560,6 +565,7 @@ static INTERFACES: &[Interface] = &[
             ("childElementCount", ReadOnly),
             ("getElementById", Method(1)),
             ("getElementsByTagName", Method(1)),
+            ("getElementsByTagNameNS", Method(2)),
             ("getElementsByClassName", Method(1)),
             ("querySelector", Method(1)),
             ("querySelectorAll", Method(1)),
@@ -3045,6 +3051,30 @@ impl ScriptRuntime {
                             document
                                 .element(candidate)
                                 .is_some_and(|element| name == "*" || element.name == name)
+                        })
+                        .collect()
+                };
+                self.node_list(found)
+            }
+            ("getElementsByTagNameNS", Access::Call) => {
+                let namespace = match first {
+                    Value::Undefined | Value::Null => String::new(),
+                    value => self.coerce_string(value.clone())?,
+                };
+                let local = self.coerce_string(second.clone())?;
+                let found = {
+                    let document = self.document.borrow();
+                    document
+                        .descendants(node)
+                        .filter(|&candidate| {
+                            // the parser keeps svg names such as linearGradient in lowercase
+                            document.element(candidate).is_some_and(|element| {
+                                (namespace == "*" || element.namespace.uri() == namespace)
+                                    && (local == "*"
+                                        || element.name == local
+                                        || (element.namespace == Namespace::Svg
+                                            && element.name.eq_ignore_ascii_case(&local)))
+                            })
                         })
                         .collect()
                 };

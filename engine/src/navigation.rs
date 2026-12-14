@@ -8605,6 +8605,29 @@ mod tests {
     }
 
     #[test]
+    fn tag_name_lookups_by_namespace_and_slots_of_text() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="d"><svg><linearGradient id="g"></linearGradient><foreignObject><span></span></foreignObject></svg><DIV></DIV><math><mi></mi></math></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const d = document.getElementById('d'), H = 'http://www.w3.org/1999/xhtml', S = 'http://www.w3.org/2000/svg';
+                    const n = (l) => l.length;
+                    const host = document.createElement('div'); const root = host.attachShadow({mode: 'open'}); root.innerHTML = '<slot></slot>'; const t = document.createTextNode('x'); host.appendChild(t);
+                    [n(d.getElementsByTagName('linearGradient')), n(d.getElementsByTagName('div')), n(d.getElementsByTagName('DIV')), n(d.getElementsByTagName('SPAN')),
+                    n(d.getElementsByTagNameNS(S, '*')), n(d.getElementsByTagNameNS('*', 'span')), n(d.getElementsByTagNameNS(S, 'linearGradient')), n(d.getElementsByTagNameNS(H, 'div')), n(d.getElementsByTagNameNS(null, '*')), n(d.getElementsByTagNameNS('', 'div')), n(document.getElementsByTagNameNS('*', '*')) > 5,
+                    t.assignedSlot === root.querySelector('slot'), document.createTextNode('y').assignedSlot].join(',')"#
+                )
+                .expect("lookups should read"),
+            "1,1,1,1,3,1,1,1,0,0,true,true,"
+        );
+    }
+
+    #[test]
     fn caret_position_and_range_from_a_point() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } p { margin: 0 }</style><p><span id="p">abcdefghij</span></p><div style="height: 50px"></div><input id="i" value="hello world" style="border: 0; padding: 0; font: inherit">"#,
