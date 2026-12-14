@@ -2134,6 +2134,9 @@ impl ScriptRuntime {
     }
 
     pub(super) fn performance_entry(&self, entry: &PerformanceEntry) -> Value {
+        if entry.kind == "navigation" {
+            return self.navigation_timing();
+        }
         plain_object([
             ("name".to_string(), Value::String(entry.name.clone().into())),
             ("entryType".to_string(), Value::String(entry.kind.into())),
@@ -2144,7 +2147,71 @@ impl ScriptRuntime {
     }
 
     pub(super) fn performance_entry_list(&self) -> Vec<PerformanceEntry> {
-        self.performance_entries.clone()
+        self.navigation_entry()
+            .into_iter()
+            .chain(self.performance_entries.iter().cloned())
+            .collect()
+    }
+
+    // a document has one navigation entry from its start, its times filled in as loading goes
+    pub(super) fn navigation_entry(&self) -> Option<PerformanceEntry> {
+        self.worker_sender.is_none().then(|| PerformanceEntry {
+            name: self.location.borrow().to_string(),
+            kind: "navigation",
+            start: 0.0,
+            duration: self.loaded_at,
+            detail: Value::Null,
+        })
+    }
+
+    // the network part is not measured, so it reads as the instant the page timing reports
+    fn navigation_timing(&self) -> Value {
+        let (interactive, loaded) = (self.interactive_at, self.loaded_at);
+        let numbers = [
+            ("startTime", 0.0),
+            ("duration", loaded),
+            ("unloadEventStart", 0.0),
+            ("unloadEventEnd", 0.0),
+            ("redirectStart", 0.0),
+            ("redirectEnd", 0.0),
+            ("workerStart", 0.0),
+            ("fetchStart", 0.0),
+            ("domainLookupStart", 0.0),
+            ("domainLookupEnd", 0.0),
+            ("connectStart", 0.0),
+            ("connectEnd", 0.0),
+            ("secureConnectionStart", 0.0),
+            ("requestStart", 0.0),
+            ("responseStart", 1.0),
+            ("responseEnd", 2.0),
+            ("domInteractive", interactive),
+            ("domContentLoadedEventStart", interactive),
+            ("domContentLoadedEventEnd", interactive),
+            ("domComplete", loaded),
+            ("loadEventStart", loaded),
+            ("loadEventEnd", loaded),
+            ("redirectCount", 0.0),
+            ("transferSize", 0.0),
+            ("encodedBodySize", 0.0),
+            ("decodedBodySize", 0.0),
+        ]
+        .into_iter()
+        .map(|(name, ms)| (name.to_string(), Value::Number(ms)));
+        let words = [
+            ("name", self.location.borrow().to_string()),
+            ("entryType", "navigation".to_string()),
+            ("initiatorType", "navigation".to_string()),
+            ("nextHopProtocol", String::new()),
+            ("type", "navigate".to_string()),
+        ]
+        .into_iter()
+        .map(|(name, word)| (name.to_string(), Value::String(word.into())));
+        let entry = plain_object(
+            words
+                .chain(numbers)
+                .chain([("serverTiming".to_string(), Self::new_array(Vec::new()))]),
+        );
+        self.host_object(entry, "PerformanceNavigationTiming")
     }
 
     fn record_performance_entry(&mut self, entry: PerformanceEntry) -> Value {
@@ -2155,7 +2222,7 @@ impl ScriptRuntime {
 
     fn performance_entries(&self, filter: impl Fn(&PerformanceEntry) -> bool) -> Value {
         Self::new_array(
-            self.performance_entries
+            self.performance_entry_list()
                 .iter()
                 .filter(|entry| filter(entry))
                 .map(|entry| self.performance_entry(entry))

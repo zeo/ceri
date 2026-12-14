@@ -9,7 +9,7 @@ use super::*;
 use std::cell::Cell;
 
 // the entry types ceri records
-pub(super) const ENTRY_TYPES: [&str; 2] = ["mark", "measure"];
+pub(super) const ENTRY_TYPES: [&str; 3] = ["mark", "measure", "navigation"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObserverMember {
@@ -333,7 +333,12 @@ impl ScriptRuntime {
                             let earlier: Vec<PerformanceEntry> = self
                                 .performance_entry_list()
                                 .into_iter()
-                                .filter(|entry| entry.kind() == kind)
+                                // the navigation entry is queued for observers once loading ends
+                                .filter(|entry| {
+                                    entry.kind() == kind
+                                        && (kind != "navigation"
+                                            || self.ready_state.get() == "complete")
+                                })
                                 .collect();
                             if !earlier.is_empty() {
                                 observer.buffer.borrow_mut().extend(earlier);
@@ -423,7 +428,7 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("5|10|test|mark,measure|2|TypeError|0|true|mark:after|0|0")
+            Some("5|10|test|mark,measure,navigation|2|TypeError|0|true|mark:after|0|0")
         );
     }
 }

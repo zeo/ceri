@@ -1586,6 +1586,10 @@ pub struct ScriptRuntime {
     builtins_only: Cell<bool>,
     // document.readyState; a page that navigation loads starts at loading
     ready_state: Cell<&'static str>,
+    // the clock when the document turned interactive and when its load event fired, which
+    // the navigation timing entry reports
+    interactive_at: f64,
+    loaded_at: f64,
     inline_modules: u64,
     option_lists: RefCell<Vec<(std::rc::Weak<Vec<ElementHandle>>, NodeId)>>,
     // nonces a script set through the property, each with the attribute it then had, since
@@ -2961,6 +2965,8 @@ impl ScriptRuntime {
             navigator_overrides: HashMap::default(),
             builtins_only: Cell::new(false),
             ready_state: Cell::new("complete"),
+            interactive_at: 0.0,
+            loaded_at: 0.0,
             inline_modules: 0,
             option_lists: RefCell::default(),
             nonces: HashMap::default(),
@@ -20637,6 +20643,8 @@ impl ScriptRuntime {
             navigator_overrides: _,
             builtins_only: _,
             ready_state: _,
+            interactive_at: _,
+            loaded_at: _,
             inline_modules: _,
             option_lists: _,
             nonces: _,

@@ -12385,6 +12385,30 @@ bb</pre>
     }
 
     #[test]
+    fn a_document_has_a_navigation_timing_entry_filled_in_as_it_loads() {
+        let mut browser = Browser::new(bundle(
+            r#"<p id="out"></p><script>
+            const r = [];
+            const [n] = performance.getEntriesByType('navigation');
+            r.push(String(n), n instanceof PerformanceNavigationTiming, n.entryType, n.name === location.href, n.type, n.startTime, n.domContentLoadedEventEnd, n.loadEventEnd, performance.getEntriesByName(location.href).length, PerformanceObserver.supportedEntryTypes.includes('navigation'));
+            new PerformanceObserver((l) => { const e = l.getEntries()[0]; r.push('obs:' + e.entryType + ':' + (e.loadEventEnd > 0) + ':' + (e.duration === e.loadEventEnd)); }).observe({ type: 'navigation', buffered: true });
+            addEventListener('load', () => setTimeout(() => { const [m] = performance.getEntriesByType('navigation'); r.push(m.domContentLoadedEventEnd > 0, m.loadEventEnd > 0, m.loadEventEnd >= m.domContentLoadedEventEnd); document.getElementById('out').textContent = r.join(' | '); }, 50));
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(100).expect("timers should run");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "[object PerformanceNavigationTiming] | true | navigation | true | navigate | 0 | 0 | 0 | 1 | true \
+             | obs:navigation:true:true | true | true | true"
+        );
+    }
+
+    #[test]
     fn scrolling_into_view_keeps_scroll_margin_and_scroll_padding_clear() {
         let mut browser = Browser::new(bundle(
             r##"<style>

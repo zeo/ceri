@@ -1178,6 +1178,8 @@ impl ScriptRuntime {
         let _heap = super::heap::enter(self.heap_id);
         let document = self.document_node();
         self.ready_state.set("interactive");
+        // never before the response that performance.timing places at 2 ms
+        self.interactive_at = (self.clock as f64).max(3.0);
         self.dispatch_event(document, "readystatechange")?;
         self.drain_microtasks()
     }
@@ -1204,8 +1206,12 @@ impl ScriptRuntime {
         }
         let document = self.document_node();
         self.ready_state.set("complete");
+        self.loaded_at = (self.clock as f64).max(self.interactive_at + 1.0);
         self.dispatch_event(document, "readystatechange")?;
         self.fire(ListenerTarget::Window, "load", HostEventFields::default())?;
+        if let Some(entry) = self.navigation_entry() {
+            self.notify_perf_observers(&entry);
+        }
         Ok(Value::Undefined)
     }
 

@@ -582,6 +582,7 @@ const HOST_INTERFACES: &[&str] = &[
     "Performance",
     "PerformanceTiming",
     "PerformanceNavigation",
+    "PerformanceNavigationTiming",
     "Storage",
     "DOMImplementation",
     "DocumentType",
