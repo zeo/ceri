@@ -9267,7 +9267,7 @@ mod tests {
             .expect("computed style page should load");
         assert_eq!(
             element_text(&browser, "status"),
-            "rgb(1, 2, 3)|rgb(4, 5, 6)|||true"
+            "rgb(1, 2, 3)|rgb(4, 5, 6)|rgb(1, 2, 3)||true"
         );
     }
 
@@ -12772,10 +12772,12 @@ bb</pre>
                         passes++;
                     }
                     box.style.setProperty('--tone', 'blue');
-                    [first, ...after, passes, pseudo.getPropertyValue('--tone'), pseudo.length > 100].join(' ')"#
+                    const listed = own.length > 100 && 'width' in own && [...own].includes('width');
+                    box.style.width = '60px';
+                    [first, ...after, passes, pseudo.getPropertyValue('--tone'), pseudo.length > 100, listed, own.width, own.getPropertyValue('width'), pseudo.width].join(' ')"#
                 )
                 .expect("styles should read"),
-            "100px 100px 50px 50px \"\" 4 blue true"
+            "100px 100px 50px 50px \"\" 4 blue true true 60px 60px 30px"
         );
     }
 

@@ -2290,6 +2290,15 @@ impl ScriptRuntime {
         for (index, name) in names.into_iter().enumerate() {
             entries.push((index.to_string(), Property::hidden(name)));
         }
+        let values = self
+            .intrinsics
+            .array_prototype
+            .borrow()
+            .get("values")
+            .cloned();
+        if let Some(values) = values {
+            entries.push(("@@iterator".to_string(), Property::hidden(values)));
+        }
         entries.push((
             "getPropertyValue".to_string(),
             Property::hidden(self.native_function(
@@ -2322,7 +2331,6 @@ impl ScriptRuntime {
     fn ensure_computed_target(
         &mut self,
         target: &ObjectHandle,
-        handler: &Value,
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
     ) {
@@ -2332,10 +2340,6 @@ impl ScriptRuntime {
         let values = self.style_snapshot(node, pseudo);
         let populated = self.build_computed_js_object(values);
         *target.borrow_mut() = populated;
-        // once materialized, clear the proxy traps so all future operations forward natively
-        if let Value::Object(handler) = handler {
-            *handler.borrow_mut() = JsObject::default();
-        }
     }
 
     fn style_snapshot(
@@ -2819,12 +2823,7 @@ impl ScriptRuntime {
             }
             WindowMethod::PropertyValue(lazy_node) => {
                 let name = self.coerce_string(first)?;
-                if let Some((node, pseudo)) = lazy_node
-                    && let Value::Object(object) = &this
-                    && let Some(proxy) = proxy_of(object)
-                    && let Some(Value::Object(target)) = proxy.target.borrow().as_ref()
-                    && target.borrow().property("getPropertyValue").is_none()
-                {
+                if let Some((node, pseudo)) = lazy_node {
                     let value = self
                         .live_computed_property(node, pseudo, &name)
                         .unwrap_or_default();
@@ -2850,7 +2849,7 @@ impl ScriptRuntime {
                 value.unwrap_or_else(|| Value::String("".into()))
             }
             WindowMethod::ComputedStyleTrap(trap, node, pseudo) => {
-                self.call_computed_style_trap(trap, node, pseudo, first, this, &arguments)?
+                self.call_computed_style_trap(trap, node, pseudo, first, &arguments)?
             }
             WindowMethod::PerformanceNow => Value::Number(now),
             WindowMethod::VisualViewport(name) => {
@@ -2901,7 +2900,6 @@ impl ScriptRuntime {
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
         first: Value,
-        this: Value,
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         let Value::Object(target) = first else {
@@ -2911,9 +2909,8 @@ impl ScriptRuntime {
             ComputedStyleTrap::Get => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 let receiver = arguments.get(2).cloned().unwrap_or(Value::Undefined);
-                if target.borrow().property("getPropertyValue").is_none()
-                    && let Value::String(name) = &key
-                {
+                // property reads stay live once the list of names has been worked out
+                if let Value::String(name) = &key {
                     let key_str = name.as_str();
                     if key_str == "getPropertyValue" {
                         return Ok(self.native_function(
@@ -2939,7 +2936,7 @@ impl ScriptRuntime {
                         });
                     }
                 }
-                self.ensure_computed_target(&target, &this, node, pseudo);
+                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2950,7 +2947,7 @@ impl ScriptRuntime {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 let value = arguments.get(2).cloned().unwrap_or(Value::Undefined);
                 let receiver = arguments.get(3).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node, pseudo);
+                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2960,7 +2957,7 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::Has => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node, pseudo);
+                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2969,7 +2966,7 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::DeleteProperty => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node, pseudo);
+                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2977,7 +2974,7 @@ impl ScriptRuntime {
                 Value::Bool(self.delete_property(&Value::Object(target), &key, false)?)
             }
             ComputedStyleTrap::OwnKeys => {
-                self.ensure_computed_target(&target, &this, node, pseudo);
+                self.ensure_computed_target(&target, node, pseudo);
                 let target_val = Value::Object(target);
                 let mut keys = self.own_property_keys(&target_val, false)?;
                 keys.extend(self.own_property_keys(&target_val, true)?);
@@ -2985,7 +2982,7 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::GetOwnPropertyDescriptor => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node, pseudo);
+                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
