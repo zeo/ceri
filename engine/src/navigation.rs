@@ -12465,6 +12465,26 @@ bb</pre>
     }
 
     #[test]
+    fn a_pseudo_element_with_a_box_reports_its_used_size() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } #a { width: 200px; padding: 0 } #a::before { content: "x"; display: block; width: 50%; height: auto; padding: 0 2px; line-height: 18px } #b::after { content: ""; position: absolute; left: 0; right: 30px; top: 0; height: 2em } #b { position: relative; width: 300px; font-size: 10px } #c::before { content: "abc"; } #d::before { content: none; width: 40px }</style>
+            <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const g = (id, p, k) => getComputedStyle(document.getElementById(id), p)[k];
+                    [g('a','::before','width'), g('a','::before','height'), g('b','::after','width'), g('b','::after','height'), g('b','::after','right'), g('c','::before','width'), g('c','::before','height'), g('d','::before','width'), g('a','::after','width')].join(' ')"#
+                )
+                .expect("sizes should read"),
+            "100px 18px 270px 20px 30px auto auto 40px auto"
+        );
+    }
+
+    #[test]
     fn a_document_has_a_navigation_timing_entry_filled_in_as_it_loads() {
         let mut browser = Browser::new(bundle(
             r#"<p id="out"></p><script>

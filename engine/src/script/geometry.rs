@@ -1625,7 +1625,11 @@ impl ScriptRuntime {
                 .find_map(|values| values.get(property).cloned())
         };
         let geometry = match pseudo {
-            Some(_) => None,
+            // an inline pseudo-element has no size of its own to report, as an inline element
+            Some(_) if style.display == crate::Display::Inline && !blockified => None,
+            Some(pseudo) => self
+                .measure()
+                .and_then(|measured| measured.layout.find_pseudo_box(node, pseudo.tag())),
             None => self.node_boxes(node).first().copied(),
         };
         let parent = match pseudo {

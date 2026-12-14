@@ -5713,6 +5713,11 @@ impl LayoutDocument {
         boxes
     }
 
+    // the box generated for one of an element's pseudo-elements, by its tag such as ::before
+    pub(crate) fn find_pseudo_box(&self, target: NodeId, tag: &str) -> Option<BoxGeometry> {
+        find_pseudo_box(&self.root, (0.0, 0.0), target, tag)
+    }
+
     pub(crate) fn box_index(&self) -> HashMap<NodeId, Vec<BoxGeometry>> {
         let mut index = HashMap::default();
         index_boxes(&self.root, (0.0, 0.0), None, &mut index);
@@ -7001,6 +7006,30 @@ fn collect_node_boxes(
     for child in &layout.children {
         collect_node_boxes(child, offset, transform, target, found);
     }
+}
+
+fn find_pseudo_box(
+    layout: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    target: NodeId,
+    tag: &str,
+) -> Option<BoxGeometry> {
+    let offset = visual_offset_for(layout, ancestor_offset);
+    if layout.node == target && layout.tag == tag {
+        let own = translate_rect(layout.rect, offset);
+        return Some(BoxGeometry {
+            rect: own,
+            client: own,
+            border: layout.border.widths,
+            position: layout.position,
+            scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
+            scroll_size: layout.scroll_content,
+        });
+    }
+    layout
+        .children
+        .iter()
+        .find_map(|child| find_pseudo_box(child, offset, target, tag))
 }
 
 fn index_boxes(
