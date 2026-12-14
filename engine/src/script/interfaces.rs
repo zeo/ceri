@@ -887,6 +887,11 @@ static INTERFACES: &[Interface] = &[
             ("placeholder", Attr("placeholder")),
             ("wrap", Attr("wrap")),
             ("dirName", Attr("dirname")),
+            ("type", ReadOnly),
+            ("labels", ReadOnly),
+            ("cols", ReadWrite),
+            ("rows", ReadWrite),
+            ("textLength", ReadOnly),
             ("autofocus", Flag("autofocus")),
         ],
     },
@@ -902,6 +907,8 @@ static INTERFACES: &[Interface] = &[
             ("add", Method(1)),
             ("item", Method(1)),
             ("selectedOptions", ReadOnly),
+            ("type", ReadOnly),
+            ("labels", ReadOnly),
             ("disabled", ReadWrite),
             ("required", ReadWrite),
             ("name", Attr("name")),
@@ -939,7 +946,8 @@ static INTERFACES: &[Interface] = &[
             ("value", ReadWrite),
             ("disabled", ReadWrite),
             ("name", Attr("name")),
-            ("type", Attr("type")),
+            ("type", ReadWrite),
+            ("labels", ReadOnly),
             ("autofocus", Flag("autofocus")),
             ("popoverTargetAction", ReadWrite),
         ],
@@ -3626,6 +3634,58 @@ impl ScriptRuntime {
                 self.set_element_attribute(handle, "size", size.to_string());
                 Value::Undefined
             }
+            ("type", Access::Get) => {
+                let document = self.document.borrow();
+                let element = document.element(node);
+                Value::String(
+                    match element.map(|element| element.name.as_str()) {
+                        Some("select") if element.and_then(|e| e.attr("multiple")).is_some() => {
+                            "select-multiple"
+                        }
+                        Some("select") => "select-one",
+                        Some("textarea") => "textarea",
+                        _ => match element
+                            .and_then(|e| e.attr("type"))
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("reset") => "reset",
+                            Some("button") => "button",
+                            _ => "submit",
+                        },
+                    }
+                    .into(),
+                )
+            }
+            ("type", Access::Set) => {
+                let kind = self.coerce_string(first.clone())?;
+                self.set_element_attribute(handle, "type", kind);
+                Value::Undefined
+            }
+            ("cols" | "rows", Access::Get) => Value::Number(f64::from(
+                self.document
+                    .borrow()
+                    .attribute(node, member.name())
+                    .and_then(|count| count.trim().parse::<u32>().ok())
+                    .filter(|count| (1..=i32::MAX as u32).contains(count))
+                    .unwrap_or(if member.name() == "cols" { 20 } else { 2 }),
+            )),
+            ("cols" | "rows", Access::Set) => {
+                let count = self.coerce_uint32(first.clone())?;
+                // zero and values past the signed range fall back to the default
+                let count = if (1..=i32::MAX as u32).contains(&count) {
+                    count
+                } else if member.name() == "cols" {
+                    20
+                } else {
+                    2
+                };
+                self.set_element_attribute(handle, member.name(), count.to_string());
+                Value::Undefined
+            }
+            ("textLength", Access::Get) => Value::Number(super::strings::utf16_length(
+                &self.element_value(handle).unwrap_or_default(),
+            ) as f64),
             ("labels", Access::Get) => {
                 let found = {
                     let document = self.document.borrow();

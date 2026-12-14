@@ -8605,6 +8605,27 @@ mod tests {
     }
 
     #[test]
+    fn select_textarea_and_button_report_type_labels_and_size() {
+        let mut browser = Browser::new(bundle(
+            r#"<label for="t">T</label><label>S <select id="s"></select></label><textarea id="t" cols="0" rows="5">ab&#x1F600;</textarea><button id="b" type="RESET"></button><button id="c" type="bogus"></button><select id="m" multiple></select>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const t = document.getElementById('t'), s = document.getElementById('s'), b = document.getElementById('b');
+                    const r = [t.type, s.type, document.getElementById('m').type, b.type, document.getElementById('c').type, document.createElement('button').type, t.cols, t.rows, t.textLength, t.labels.length, s.labels.length, b.labels.length];
+                    t.cols = 0; r.push(t.getAttribute('cols')); t.rows = 7; r.push(t.rows); b.type = 'Button'; r.push(b.type, b.getAttribute('type'));
+                    r.join(',')"#
+                )
+                .expect("controls should read"),
+            "textarea,select-one,select-multiple,reset,submit,submit,20,5,4,1,1,0,20,7,button,Button"
+        );
+    }
+
+    #[test]
     fn prefixes_and_default_namespaces_follow_the_parsed_declarations() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d" xmlns:q="urn:q"><span id="s"></span></div><svg id="g" xmlns:xlink="http://www.w3.org/1999/xlink"><rect id="r"/></svg>"#,
