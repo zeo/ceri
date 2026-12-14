@@ -12465,6 +12465,27 @@ bb</pre>
     }
 
     #[test]
+    fn transform_and_perspective_origins_resolve_against_the_border_box() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } div { width: 100px; height: 40px; padding: 5px; border: 5px solid }</style>
+            <div id="a"></div><div id="b" style="transform-origin: left top"></div><div id="c" style="transform-origin: 10px 25% 7px"></div><div id="d" style="transform-origin: bottom; perspective-origin: right 10%"></div><div id="e" style="display: none; transform-origin: 20% 30%"></div><div id="f" style="transform-origin: 2em calc(50% + 1px); transform: rotate(45deg)"></div><span id="g">x</span>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = id => getComputedStyle(document.getElementById(id));
+                    [...'abcdefg'].map(id => s(id).transformOrigin + '/' + s(id).perspectiveOrigin).join(' | ')"#
+                )
+                .expect("styles should read"),
+            "60px 30px/60px 30px | 0px 0px/60px 30px | 10px 15px 7px/60px 30px | 60px 60px/120px 6px \
+             | 20% 30%/50% 50% | 32px 31px/60px 30px | 0px 0px/0px 0px"
+        );
+    }
+
+    #[test]
     fn current_colors_resolve_against_each_element_and_outline_widths_name_lengths() {
         let mut browser = Browser::new(bundle(
             r#"<style>#p { color: red; text-decoration: underline blue; caret-color: currentcolor; text-emphasis-color: green }</style>

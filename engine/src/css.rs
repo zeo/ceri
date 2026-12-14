@@ -32232,8 +32232,8 @@ fn parse_perspective_px(value: &str) -> Option<f32> {
 
 // transform-origin and perspective-origin: keywords or lengths, with a centered default axis
 fn parse_origin(value: &str) -> Option<(Length, Length)> {
-    let words = value
-        .split_whitespace()
+    let words = split_words(value)
+        .into_iter()
         .take(2)
         .collect::<Vec<_>>()
         .join(" ");

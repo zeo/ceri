@@ -250,7 +250,6 @@ const PLAIN: &[(&str, &str)] = &[
     ("animation-fill-mode", "none"),
     ("animation-play-state", "running"),
     ("transform", "none"),
-    ("transform-origin", "50% 50%"),
     ("flex-wrap", "nowrap"),
     ("flex-shrink", "1"),
     ("flex-basis", "auto"),
@@ -677,6 +676,8 @@ const COMPUTED: &[&str] = &[
     "border-bottom-style",
     "border-left-style",
     "outline-color",
+    "transform-origin",
+    "perspective-origin",
     "outline-style",
     "outline-width",
     "border-top-color",
@@ -2132,8 +2133,15 @@ impl ScriptRuntime {
         let inherited_initial = INHERITED
             .iter()
             .find_map(|&(name, initial)| (name == property).then_some(initial));
-        let needs_own =
-            !is_computed || matches!(property, "justify-content" | "align-items" | "text-align");
+        let needs_own = !is_computed
+            || matches!(
+                property,
+                "justify-content"
+                    | "align-items"
+                    | "text-align"
+                    | "transform-origin"
+                    | "perspective-origin"
+            );
         let needs_ancestors = inherited_initial.is_some() || property == "text-align";
         let worked_out = self.with_computed_styles(|stylesheet, document, state| {
             document.element(node)?;
@@ -2205,8 +2213,10 @@ impl ScriptRuntime {
                     | "padding-bottom"
                     | "padding-left"
             );
-            let needs_geometry =
-                needs_edges || property.ends_with("-radius") || property.ends_with("-width");
+            let needs_geometry = needs_edges
+                || property.ends_with("-radius")
+                || property.ends_with("-width")
+                || property.ends_with("-origin");
             let geometry = needs_geometry
                 .then(|| self.node_boxes(node).first().copied())
                 .flatten();
@@ -3311,6 +3321,41 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             }
         }
         "outline-color" => color_text(style.outline.side.color.unwrap_or(style.color)),
+        // an origin resolves against the border box, which an inline box has none of
+        "transform-origin" | "perspective-origin" => {
+            let (x, y) = if property == "transform-origin" {
+                style.transform_origin
+            } else {
+                style.perspective_origin
+            };
+            match geometry {
+                Some(found) if !undisplayed => {
+                    let (width, height) = if style.display == crate::Display::Inline && !blockified
+                    {
+                        (0.0, 0.0)
+                    } else {
+                        (found.rect.width, found.rect.height)
+                    };
+                    let depth = own
+                        .get(property)
+                        .and_then(|value| crate::css::split_words(value).get(2).copied())
+                        .and_then(crate::css::parse_length)
+                        .and_then(|z| z.resolve(0.0, font_size))
+                        .filter(|&z| z != 0.0);
+                    let mut text = format!("{} {}", length(x, width), length(y, height));
+                    if property == "transform-origin"
+                        && let Some(z) = depth
+                    {
+                        text = format!("{text} {}", px(z));
+                    }
+                    text
+                }
+                _ => own
+                    .get(property)
+                    .cloned()
+                    .unwrap_or_else(|| "50% 50%".to_string()),
+            }
+        }
         "outline-style" => style.outline.side.style.name().to_string(),
         // unlike a border, an outline keeps its width with no style to draw
         "outline-width" => {
