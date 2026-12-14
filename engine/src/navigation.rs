@@ -8605,6 +8605,44 @@ mod tests {
     }
 
     #[test]
+    fn pointer_events_list_their_coalesced_and_predicted_events() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="pad" style="height: 100px"></div><script>
+            globalThis.seen = [];
+            document.getElementById("pad").addEventListener("pointermove", (event) => {
+                const list = event.getCoalescedEvents();
+                seen.push(list.length, list[0] === event, event.getPredictedEvents().length);
+            });
+            </script>"#,
+        ));
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser
+            .dispatch_at(viewport, 10.0, 10.0, "pointermove")
+            .expect("pointer move should dispatch");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    const e = new PointerEvent('pointermove', {clientX: 3});
+                    r.push(e.getCoalescedEvents().length, e.getPredictedEvents().length, e.altitudeAngle, e.azimuthAngle, e.persistentDeviceId, PointerEvent.prototype.getCoalescedEvents.length);
+                    const inner = new PointerEvent('pointermove', {clientX: 9});
+                    const w = new PointerEvent('pointermove', {coalescedEvents: [inner], predictedEvents: [inner, inner]});
+                    const c = w.getCoalescedEvents(); r.push(c.length, c[0] === inner, w.getPredictedEvents().length, Array.isArray(c), c === w.getCoalescedEvents());
+                    r.concat(seen).join(',')"#
+                )
+                .expect("events should read"),
+            "0,0,1.5707963267948966,0,0,0,1,true,2,true,false,1,true,0"
+        );
+    }
+
+    #[test]
     fn tag_name_lookups_by_namespace_and_slots_of_text() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d"><svg><linearGradient id="g"></linearGradient><foreignObject><span></span></foreignObject></svg><DIV></DIV><math><mi></mi></math></div>"#,

@@ -157,6 +157,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("twist", Number(0.0)),
             ("pointerType", Text),
             ("isPrimary", Flag),
+            ("altitudeAngle", Number(std::f64::consts::FRAC_PI_2)),
+            ("azimuthAngle", Number(0.0)),
+            ("persistentDeviceId", Number(0.0)),
+            ("getCoalescedEvents", Method(0)),
+            ("getPredictedEvents", Method(0)),
         ],
     },
     EventInterface {
@@ -1735,6 +1740,26 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Undefined)
             }
+            ("getCoalescedEvents" | "getPredictedEvents", EventAccess::Call) => {
+                let key = if name == "getCoalescedEvents" {
+                    "coalescedEvents"
+                } else {
+                    "predictedEvents"
+                };
+                let given = event.field(key);
+                let events = match given {
+                    Some(list) => self.iterate_to_vec(list)?,
+                    // a pointermove the host fired stands for itself among its coalesced events
+                    None if event.trusted
+                        && name == "getCoalescedEvents"
+                        && event.meta.borrow().event_type == "pointermove" =>
+                    {
+                        vec![this.clone()]
+                    }
+                    None => Vec::new(),
+                };
+                Ok(Self::new_array(events))
+            }
             ("getModifierState", EventAccess::Call) => {
                 let key = self.coerce_string(first)?;
                 let field = match key.as_str() {
@@ -1841,6 +1866,14 @@ impl ScriptRuntime {
                 .find(|candidate| candidate.name == *name)
                 .map(|definition| definition.parent)
         });
+        if interface == "PointerEvent" {
+            for key in ["coalescedEvents", "predictedEvents"] {
+                let list = read(self, key)?;
+                if !matches!(list, Value::Undefined) {
+                    event.fields.borrow_mut().insert(key.to_string(), list);
+                }
+            }
+        }
         // x, offsetX and pageX are not init members, they follow clientX
         if chain.any(|name| name == "MouseEvent") {
             let (scroll_x, scroll_y) = self.document_scroll_offset();
