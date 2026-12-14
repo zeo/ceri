@@ -12419,7 +12419,7 @@ bb</pre>
             r#"<p id="out"></p><script>
             const r = [];
             const [n] = performance.getEntriesByType('navigation');
-            r.push(String(n), n instanceof PerformanceNavigationTiming, n.entryType, n.name === location.href, n.type, n.startTime, n.domContentLoadedEventEnd, n.loadEventEnd, performance.getEntriesByName(location.href).length, PerformanceObserver.supportedEntryTypes.includes('navigation'));
+            r.push(String(n), n instanceof PerformanceNavigationTiming, n.entryType, n.name === location.href, n.type, n.startTime, n.domContentLoadedEventEnd, n.loadEventEnd, performance.getEntriesByName(location.href).length, PerformanceObserver.supportedEntryTypes.includes('navigation'), typeof n.toJSON, n.toJSON().entryType, JSON.parse(JSON.stringify(n)).type, Object.keys(n).includes('toJSON'));
             new PerformanceObserver((l) => { const e = l.getEntries()[0]; r.push('obs:' + e.entryType + ':' + (e.loadEventEnd > 0) + ':' + (e.duration === e.loadEventEnd)); }).observe({ type: 'navigation', buffered: true });
             addEventListener('load', () => setTimeout(() => { const [m] = performance.getEntriesByType('navigation'); r.push(m.domContentLoadedEventEnd > 0, m.loadEventEnd > 0, m.loadEventEnd >= m.domContentLoadedEventEnd); document.getElementById('out').textContent = r.join(' | '); }, 50));
             </script>"#,
@@ -12433,6 +12433,7 @@ bb</pre>
                 .evaluate_script("document.getElementById('out').textContent")
                 .expect("output should read"),
             "[object PerformanceNavigationTiming] | true | navigation | true | navigate | 0 | 0 | 0 | 1 | true \
+             | function | navigation | navigate | false \
              | obs:navigation:true:true | true | true | true"
         );
     }

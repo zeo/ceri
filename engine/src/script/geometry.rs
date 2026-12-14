@@ -131,6 +131,7 @@ pub(crate) enum WindowMethod {
     RequestIdleCallback,
     CancelIdleCallback,
     IdleTimeRemaining,
+    NavigationTimingJson,
 }
 
 pub(super) struct MediaQueryRecord {
@@ -2182,6 +2183,21 @@ impl ScriptRuntime {
 
     // the network part is not measured, so it reads as the instant the page timing reports
     fn navigation_timing(&self) -> Value {
+        let entry = self.navigation_timing_json();
+        if let Value::Object(object) = &entry {
+            object.borrow_mut().define(
+                "toJSON".to_string(),
+                Property::hidden(self.native_function(
+                    Native::Window(WindowMethod::NavigationTimingJson),
+                    "toJSON",
+                    0,
+                )),
+            );
+        }
+        self.host_object(entry, "PerformanceNavigationTiming")
+    }
+
+    fn navigation_timing_json(&self) -> Value {
         let (interactive, loaded) = (self.interactive_at, self.loaded_at);
         let numbers = [
             ("startTime", 0.0),
@@ -2222,12 +2238,11 @@ impl ScriptRuntime {
         ]
         .into_iter()
         .map(|(name, word)| (name.to_string(), Value::String(word.into())));
-        let entry = plain_object(
+        plain_object(
             words
                 .chain(numbers)
                 .chain([("serverTiming".to_string(), Self::new_array(Vec::new()))]),
-        );
-        self.host_object(entry, "PerformanceNavigationTiming")
+        )
     }
 
     fn record_performance_entry(&mut self, entry: PerformanceEntry) -> Value {
@@ -2510,6 +2525,7 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             WindowMethod::IdleTimeRemaining => Value::Number(IDLE_PERIOD),
+            WindowMethod::NavigationTimingJson => self.navigation_timing_json(),
         })
     }
 
