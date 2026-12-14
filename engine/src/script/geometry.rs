@@ -395,6 +395,7 @@ const COMPUTED: &[&str] = &[
     "border-right-style",
     "border-bottom-style",
     "border-left-style",
+    "outline-color",
     "border-top-color",
     "border-right-color",
     "border-bottom-color",
@@ -2972,6 +2973,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         side if side.ends_with("-style") => side_index(side)
             .map_or("none", |index| style.border[index].style.name())
             .to_string(),
+        "outline-color" => color_text(style.outline.side.color.unwrap_or(style.color)),
         side if side.ends_with("-color") => color_text(
             side_index(side)
                 .and_then(|index| style.border[index].color)
