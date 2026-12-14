@@ -2130,6 +2130,38 @@ fn union(first: Option<Extent>, second: Option<Extent>) -> Option<Extent> {
     }
 }
 
+// how far the stroked shapes reach, a miter or square cap at its longest
+fn stroke_reach(items: &[Item]) -> Option<Extent> {
+    items.iter().fold(None, |all, item| {
+        let reach = match item {
+            Item::Shape(Shape {
+                path,
+                transform,
+                stroke: Some(stroke),
+                ..
+            }) => extent(path, *transform).map(|[left, top, right, bottom]| {
+                let scale = if stroke.non_scaling {
+                    1.0
+                } else {
+                    transform[0]
+                        .hypot(transform[1])
+                        .max(transform[2].hypot(transform[3]))
+                };
+                let pad =
+                    stroke.width * scale * stroke.miter_limit.max(std::f32::consts::SQRT_2) / 2.0;
+                [left - pad, top - pad, right + pad, bottom + pad]
+            }),
+            Item::Shape(_) | Item::ForeignObject(_) => None,
+            Item::Group(_, children)
+            | Item::Clip { children, .. }
+            | Item::Mask { children, .. }
+            | Item::Filter { children, .. } => stroke_reach(children),
+            Item::CssMask(mask) => stroke_reach(&mask.children),
+        };
+        union(all, reach)
+    })
+}
+
 // the box around a path once `matrix` has placed it, with curves taken to their furthest reach
 fn extent(path: &[Segment], matrix: Affine) -> Option<Extent> {
     fn reach(bounds: &mut Option<Extent>, point: Point) {
@@ -2313,7 +2345,9 @@ pub(crate) fn build_with_foreign(
             spill = walk
                 .extents
                 .iter()
-                .fold(None, |all, (_, extent)| union(all, Some(*extent)));
+                .fold(stroke_reach(&items), |all, (_, extent)| {
+                    union(all, Some(*extent))
+                });
         }
         extents = walk.extents;
         frames = walk.frames;

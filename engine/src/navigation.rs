@@ -12101,6 +12101,29 @@ bb</pre>
     }
 
     #[test]
+    fn a_visible_svg_spills_its_stroke_and_keeps_it_under_its_own_opacity() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body { margin: 0 } svg { position: absolute; width: 20px; height: 20px; overflow: visible }</style>
+            <svg style="left: 40px; top: 20px" viewBox="0 0 20 20"><circle cx="-10" cy="10" r="3" fill="none" stroke="#f00" stroke-width="6" /></svg>
+            <svg style="left: 40px; top: 60px; opacity: 0.5" viewBox="0 0 20 20"><rect x="-20" width="20" height="20" fill="#f00" /></svg>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let canvas = browser
+            .paint(Size {
+                width: 80.0,
+                height: 90.0,
+            })
+            .unwrap();
+        let green =
+            |x: usize, y: usize| canvas.rgba_pixels()[(y * canvas.width() as usize + x) * 4 + 1];
+        // the stroke's outer edge, three pixels past the circle's left side
+        assert_eq!(green(25, 30), 0);
+        assert!((120..=135).contains(&green(25, 70)));
+    }
+
+    #[test]
     fn a_flex_item_svg_of_full_height_takes_its_width_from_the_ratio() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } span { display: inline-flex; align-items: center; height: 46px }

@@ -5626,6 +5626,10 @@ fn measure_subtree_extent_with(
         && layout_box.control_value.is_none()
         && layout_box.shadows.is_empty()
         && own_filters.is_empty()
+        && layout_box
+            .svg
+            .as_ref()
+            .is_none_or(|scene| scene.spill.is_none())
     {
         return (box_rect, true);
     }
@@ -5641,6 +5645,18 @@ fn measure_subtree_extent_with(
     }
     if layout_box.control.is_some() {
         expand_bounds(&mut b, outset_rect(box_rect, 2.0));
+    }
+    if let Some([left, top, right, bottom]) = layout_box.svg.as_ref().and_then(|scene| scene.spill)
+    {
+        expand_bounds(
+            &mut b,
+            Rect {
+                x: box_rect.x + left,
+                y: box_rect.y + top,
+                width: right - left,
+                height: bottom - top,
+            },
+        );
     }
     if layout_box.control_value.is_some() {
         expand_bounds(&mut b, outset_rect(box_rect, layout_box.font_size * 0.5));
