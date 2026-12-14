@@ -268,8 +268,11 @@ const PLAIN: &[(&str, &str)] = &[
     ("background-repeat", "repeat"),
     ("background-size", "auto"),
     ("background-position", "0% 0%"),
-    ("outline-style", "none"),
-    ("outline-width", "0px"),
+    ("text-decoration-color", "currentcolor"),
+    ("column-rule-color", "currentcolor"),
+    ("stop-color", "rgb(0, 0, 0)"),
+    ("flood-color", "rgb(0, 0, 0)"),
+    ("lighting-color", "rgb(255, 255, 255)"),
     ("content", "normal"),
     ("will-change", "auto"),
     ("user-select", "auto"),
@@ -432,6 +435,33 @@ const LOGICAL: &[&str] = &[
     "overflow-inline",
 ];
 
+// colors getComputedStyle resolves, currentcolor and an auto caret against the element's own
+// color even where an ancestor declared them
+const RESOLVED_COLORS: &[&str] = &[
+    "caret-color",
+    "text-decoration-color",
+    "text-emphasis-color",
+    "column-rule-color",
+    "fill",
+    "stop-color",
+    "flood-color",
+    "lighting-color",
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
+];
+
+fn resolved_color(property: &str, value: &str, color: crate::Color) -> Option<String> {
+    if !RESOLVED_COLORS.contains(&property) {
+        return None;
+    }
+    let value = if value == "auto" {
+        "currentcolor"
+    } else {
+        value
+    };
+    crate::css::parse_color_with_current(value, color).map(color_text)
+}
+
 // the physical longhand a flow-relative one reads, by the side or axis the writing mode and
 // direction put it on
 fn physical_longhand(logical: &str, writing_mode: &str, direction: &str) -> Option<String> {
@@ -514,6 +544,10 @@ fn insert_logical_values(values: &mut BTreeMap<String, String>) {
 }
 
 const INHERITED: &[(&str, &str)] = &[
+    ("text-emphasis-color", "currentcolor"),
+    ("fill", "rgb(0, 0, 0)"),
+    ("-webkit-text-fill-color", "currentcolor"),
+    ("-webkit-text-stroke-color", "currentcolor"),
     ("clip-rule", "nonzero"),
     ("color-interpolation", "srgb"),
     ("color-interpolation-filters", "linearrgb"),
@@ -643,6 +677,8 @@ const COMPUTED: &[&str] = &[
     "border-bottom-style",
     "border-left-style",
     "outline-color",
+    "outline-style",
+    "outline-width",
     "border-top-color",
     "border-right-color",
     "border-bottom-color",
@@ -1930,6 +1966,11 @@ impl ScriptRuntime {
         for (property, value) in custom {
             values.entry(property).or_insert(value);
         }
+        for (property, value) in values.iter_mut() {
+            if let Some(resolved) = resolved_color(property, value, style.color) {
+                *value = resolved;
+            }
+        }
         insert_logical_values(&mut values);
         for property in [
             "transition-duration",
@@ -2213,6 +2254,15 @@ impl ScriptRuntime {
             "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay"
         ) {
             value = seconds_list(&value);
+        }
+        if RESOLVED_COLORS.contains(&property) {
+            let color = self
+                .computed_single_property(node, "color")
+                .and_then(|color| crate::css::parse_color(&color))
+                .unwrap_or(crate::Color::BLACK);
+            if let Some(resolved) = resolved_color(property, &value, color) {
+                value = resolved;
+            }
         }
         if matches!(property, "min-width" | "min-height")
             && value == "auto"
@@ -3260,13 +3310,24 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 format!("{horizontal} {vertical}")
             }
         }
+        "outline-color" => color_text(style.outline.side.color.unwrap_or(style.color)),
+        "outline-style" => style.outline.side.style.name().to_string(),
+        // unlike a border, an outline keeps its width with no style to draw
+        "outline-width" => {
+            let width = style.outline.side.width;
+            let scale = crate::font::device_scale();
+            px(if width > 0.0 {
+                (width * scale).floor().max(1.0) / scale
+            } else {
+                0.0
+            })
+        }
         side if side.ends_with("-width") => {
             px(side_index(side).map_or(0.0, |index| border_widths[index]))
         }
         side if side.ends_with("-style") => side_index(side)
             .map_or("none", |index| style.border[index].style.name())
             .to_string(),
-        "outline-color" => color_text(style.outline.side.color.unwrap_or(style.color)),
         side if side.ends_with("-color") => color_text(
             side_index(side)
                 .and_then(|index| style.border[index].color)

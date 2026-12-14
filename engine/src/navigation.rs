@@ -12465,6 +12465,31 @@ bb</pre>
     }
 
     #[test]
+    fn current_colors_resolve_against_each_element_and_outline_widths_name_lengths() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#p { color: red; text-decoration: underline blue; caret-color: currentcolor; text-emphasis-color: green }</style>
+            <div id="p"><span id="a" style="color: lime"></span><span id="b" style="text-decoration-color: currentColor; column-rule-color: navy; caret-color: #fff; fill: red; stop-color: currentcolor; -webkit-text-fill-color: blue"></span></div>
+            <div id="c" style="outline-style: solid"></div><div id="d" style="outline: 2px dotted"></div><div id="e" style="outline-width: thin"></div><div id="f" style="outline-width: thick; outline-style: none"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const props = ['caret-color','text-decoration-color','text-emphasis-color','column-rule-color','fill','stop-color','flood-color','lighting-color','-webkit-text-fill-color','-webkit-text-stroke-color','accent-color'];
+                    const s = id => getComputedStyle(document.getElementById(id));
+                    [...'pab'].map(id => props.map(p => s(id).getPropertyValue(p)).join(',')).join(' | ') + ' || ' + [...'cdef'].map(id => s(id).outlineWidth + ' ' + s(id).outlineStyle).join(',')"#
+                )
+                .expect("styles should read"),
+            "rgb(255, 0, 0),rgb(0, 0, 255),rgb(0, 128, 0),rgb(255, 0, 0),rgb(0, 0, 0),rgb(0, 0, 0),rgb(0, 0, 0),rgb(255, 255, 255),rgb(255, 0, 0),rgb(255, 0, 0),auto \
+             | rgb(0, 255, 0),rgb(0, 255, 0),rgb(0, 128, 0),rgb(0, 255, 0),rgb(0, 0, 0),rgb(0, 0, 0),rgb(0, 0, 0),rgb(255, 255, 255),rgb(0, 255, 0),rgb(0, 255, 0),auto \
+             | rgb(255, 255, 255),rgb(255, 0, 0),rgb(0, 128, 0),rgb(0, 0, 128),rgb(255, 0, 0),rgb(255, 0, 0),rgb(0, 0, 0),rgb(255, 255, 255),rgb(0, 0, 255),rgb(255, 0, 0),auto \
+             || 3px solid,2px dotted,1px none,5px none"
+        );
+    }
+
+    #[test]
     fn relative_offsets_and_auto_min_sizes_resolve_as_used() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 }</style>

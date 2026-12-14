@@ -29517,6 +29517,7 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
         "text-decoration" => {
             let mut lines = Vec::new();
             let mut style = "solid".to_string();
+            let mut color = "currentcolor".to_string();
             for word in split_words(value) {
                 let lower = word.to_ascii_lowercase();
                 match lower.as_str() {
@@ -29524,6 +29525,7 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                         lines.push(lower)
                     }
                     "solid" | "double" | "dotted" | "dashed" | "wavy" => style = lower,
+                    _ if Color::parse(word).is_some() => color = word.to_string(),
                     _ => {}
                 }
             }
@@ -29535,6 +29537,7 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
             Some(vec![
                 ("text-decoration-line", lines),
                 ("text-decoration-style", style),
+                ("text-decoration-color", color),
             ])
         }
         "background" | "mask" => {
