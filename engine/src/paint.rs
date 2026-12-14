@@ -11597,12 +11597,23 @@ fn paint_svg(
     opacity: f32,
 ) {
     let _profile = crate::profile::scope("paint: svg");
-    let (x, y, width, height) = scene.viewport;
+    let (mut left, mut top, width, height) = scene.viewport;
+    let (mut right, mut bottom) = (left + width, top + height);
+    if let Some([spill_left, spill_top, spill_right, spill_bottom]) = scene.spill {
+        (left, top) = (left.min(spill_left), top.min(spill_top));
+        (right, bottom) = (right.max(spill_right), bottom.max(spill_bottom));
+    }
     let viewport = Rect {
-        x: rect.x + x,
-        y: rect.y + y,
-        width,
-        height,
+        x: rect.x + left,
+        y: rect.y + top,
+        width: right - left,
+        height: bottom - top,
+    };
+    // what spills past the viewport is not held to the box's shape either
+    let area = if scene.spill.is_some() {
+        Shape::square(viewport)
+    } else {
+        area
     };
     let Some(bounds) = intersect_clip(clip, viewport) else {
         return;

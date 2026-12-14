@@ -23970,6 +23970,22 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             return margin.left + margin.right + measured.rect.width;
         }
     }
+    // a percentage height inside resolves against this box's height when that is definite
+    let child_containing_height = if style.height.has_percent() {
+        containing_height.and_then(|height| style.height.resolve(height, font_size))
+    } else {
+        style.height.resolve(0.0, font_size)
+    }
+    .map(|height| {
+        let vertical_inner = padding.top
+            + padding.bottom
+            + style.border[0].used_width()
+            + style.border[2].used_width();
+        match style.box_sizing {
+            crate::css::BoxSizing::BorderBox => (height - vertical_inner).max(0.0),
+            crate::css::BoxSizing::ContentBox => height.max(0.0),
+        }
+    });
     let child_parent = parent.child(&style, font_size, 1.0);
     let generated = if node.generated.is_none() {
         node.generated_content(stylesheet, style_state)
@@ -24105,7 +24121,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         style_state,
                         parent: child_parent.clone(),
                         containing_width,
-                        containing_height: None,
+                        containing_height: child_containing_height,
                         own_width: true,
                         definite: false,
                         pre_style: Some((child_style, child_momentary)),
@@ -24212,7 +24228,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         style_state,
                         parent: child_parent.clone(),
                         containing_width,
-                        containing_height: None,
+                        containing_height: child_containing_height,
                         own_width: true,
                         definite: false,
                         pre_style: Some((child_style, child_momentary)),

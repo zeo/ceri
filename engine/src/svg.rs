@@ -2077,6 +2077,9 @@ pub(crate) struct Scene {
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
     // embedded foreignObject layout subtrees for dom box geometry queries
     foreign_objects: Vec<ForeignObjectItem>,
+    // what draws outside the viewport, from the border box corner, when the outer svg lets
+    // its overflow show
+    pub(crate) spill: Option<Extent>,
 }
 
 pub(crate) fn invert(matrix: Affine) -> Option<Affine> {
@@ -2281,6 +2284,7 @@ pub(crate) fn build_with_foreign(
     let mut frames = Vec::new();
     let mut outlines = Vec::new();
     let mut foreign_objects = Vec::new();
+    let mut spill = None;
     if let Some(element) = document.element(root)
         && let Some(view) = viewport_transform(element, (viewport.2, viewport.3))
     {
@@ -2305,6 +2309,12 @@ pub(crate) fn build_with_foreign(
         };
         walk.frames.push((root, frame.transform));
         render_children(&mut walk, root, root_style, frame, &mut items);
+        if !root_style.0.overflow_x.clips() && !root_style.0.overflow_y.clips() {
+            spill = walk
+                .extents
+                .iter()
+                .fold(None, |all, (_, extent)| union(all, Some(*extent)));
+        }
         extents = walk.extents;
         frames = walk.frames;
         outlines = walk.outlines;
@@ -2317,6 +2327,7 @@ pub(crate) fn build_with_foreign(
         frames,
         outlines,
         foreign_objects,
+        spill,
     }
 }
 

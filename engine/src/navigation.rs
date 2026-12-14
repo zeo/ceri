@@ -12069,6 +12069,58 @@ bb</pre>
     }
 
     #[test]
+    fn an_inline_svg_clips_to_its_viewport_unless_its_overflow_is_visible() {
+        let painted = |overflow: &str| {
+            let mut browser = Browser::new(bundle(&format!(
+                r##"<style>body {{ margin: 0 }} svg {{ display: block; margin: 20px; width: 20px; height: 20px; {overflow} }}</style>
+                <svg viewBox="0 0 20 20"><rect x="-10" y="0" width="40" height="20" fill="#f00" /></svg>"##
+            )));
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let computed = browser
+                .evaluate_script("getComputedStyle(document.querySelector('svg')).overflow")
+                .expect("style should read");
+            let canvas = browser
+                .paint(Size {
+                    width: 80.0,
+                    height: 60.0,
+                })
+                .unwrap();
+            let red = |x: usize| {
+                let at = (30 * canvas.width() as usize + x) * 4;
+                canvas.rgba_pixels()[at + 1] < 64
+            };
+            (computed, red(15), red(30), red(45))
+        };
+        assert_eq!(painted(""), ("hidden".to_string(), false, true, false));
+        assert_eq!(
+            painted("overflow: visible"),
+            ("visible".to_string(), true, true, true)
+        );
+    }
+
+    #[test]
+    fn a_flex_item_svg_of_full_height_takes_its_width_from_the_ratio() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } span { display: inline-flex; align-items: center; height: 46px }
+            svg { display: block; height: 100%; width: auto }</style>
+            <span><svg viewBox="0 0 583 245"><rect width="583" height="245" /></svg></span>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "document.querySelector('svg').getBoundingClientRect().width.toFixed(1)"
+                )
+                .expect("width should read"),
+            "109.5"
+        );
+    }
+
+    #[test]
     fn a_non_scaling_stroke_keeps_its_width_in_a_stretched_svg() {
         let stroke_height = |effect: &str| {
             let mut browser = Browser::new(bundle(&format!(
