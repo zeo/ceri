@@ -9828,6 +9828,90 @@ impl ScriptRuntime {
 
     // swaps every child of a node for one node or fragment, the way innerHTML and
     // textContent replace content without firing removal steps for each child
+    // the nodes innerText and outerText write: a text node per line, a br between lines
+    fn rendered_text_fragment(&mut self, text: &str) -> NodeId {
+        let mut document = self.document.borrow_mut();
+        let fragment = document.create_fragment();
+        let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+        for (index, line) in lines.split('\n').enumerate() {
+            if index > 0 {
+                let br = document.create_element("br");
+                document
+                    .append_child(fragment, br)
+                    .expect("a new node always fits under a fragment");
+            }
+            if !line.is_empty() {
+                let text = document.create_text(line);
+                document
+                    .append_child(fragment, text)
+                    .expect("a new node always fits under a fragment");
+            }
+        }
+        fragment
+    }
+
+    fn set_inner_text(&mut self, node: NodeId, text: &str) -> Result<(), ScriptError> {
+        self.replace_children_quietly(node, None);
+        let fragment = self.rendered_text_fragment(text);
+        self.insert_node(node, fragment, None)?;
+        Ok(())
+    }
+
+    // outerText replaces the element with the text and joins it to the text either side
+    fn set_outer_text(&mut self, node: NodeId, text: &str) -> Result<(), ScriptError> {
+        let Some(parent) = self.document.borrow().parent(node) else {
+            return Err(self.throw_value(dom_exception(
+                "NoModificationAllowedError",
+                "Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.",
+            )));
+        };
+        let fragment = self.rendered_text_fragment(text);
+        if self.document.borrow().children(fragment).is_empty() {
+            let mut document = self.document.borrow_mut();
+            let empty = document.create_text("");
+            document
+                .append_child(fragment, empty)
+                .expect("a new node always fits under a fragment");
+        }
+        let inserted = self.insert_node(parent, fragment, Some(node))?;
+        self.remove_node(node)?;
+        let (Some(&first), Some(&last)) = (inserted.first(), inserted.last()) else {
+            return Ok(());
+        };
+        let before = self.document.borrow().sibling(first, false);
+        let last = match before {
+            Some(before) if self.join_text(before, first)? && first == last => before,
+            _ => last,
+        };
+        let after = self.document.borrow().sibling(last, true);
+        if let Some(after) = after {
+            self.join_text(last, after)?;
+        }
+        Ok(())
+    }
+
+    // appends the second of two text nodes to the first and removes it
+    fn join_text(&mut self, first: NodeId, second: NodeId) -> Result<bool, ScriptError> {
+        let joined = {
+            let document = self.document.borrow();
+            match (
+                document.character_data(first),
+                document.character_data(second),
+            ) {
+                (Some(a), Some(b))
+                    if matches!(document.kind(first), Some(NodeKind::Text(_)))
+                        && matches!(document.kind(second), Some(NodeKind::Text(_))) =>
+                {
+                    format!("{a}{b}")
+                }
+                _ => return Ok(false),
+            }
+        };
+        self.replace_text_node_data_at(first, joined)?;
+        self.remove_node(second)?;
+        Ok(true)
+    }
+
     fn replace_children_quietly(&mut self, parent: NodeId, replacement: Option<NodeId>) {
         let mut document = self.document.borrow_mut();
         for child in document.children(parent).to_vec() {

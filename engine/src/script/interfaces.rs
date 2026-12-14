@@ -636,6 +636,7 @@ static INTERFACES: &[Interface] = &[
             ("style", ReadWrite),
             ("dataset", ReadOnly),
             ("innerText", ReadWrite),
+            ("outerText", ReadWrite),
             ("offsetWidth", ReadOnly),
             ("offsetHeight", ReadOnly),
             ("offsetTop", ReadOnly),
@@ -2779,7 +2780,17 @@ impl ScriptRuntime {
             ("innerText", Access::Get) => Value::String(self.rendered_text(node).into()),
             ("innerText", Access::Set) => {
                 let text = self.coerce_string(first.clone())?;
-                self.set_element_text_content(handle, text)?;
+                if self.document.borrow().element(node).is_some() {
+                    self.set_inner_text(node, &text)?;
+                } else {
+                    self.set_element_text_content(handle, text)?;
+                }
+                Value::Undefined
+            }
+            ("outerText", Access::Get) => Value::String(self.rendered_text(node).into()),
+            ("outerText", Access::Set) => {
+                let text = self.coerce_string(first.clone())?;
+                self.set_outer_text(node, &text)?;
                 Value::Undefined
             }
             ("attributes", Access::Get) => {

@@ -8605,6 +8605,31 @@ mod tests {
     }
 
     #[test]
+    fn inner_and_outer_text_write_lines_with_breaks() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="w">a<span id="s">old</span>b</div><div id="d"></div><div id="e">x</div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    const d = document.getElementById('d'); d.innerText = 'a\nb\r\nc\rd\n'; r.push(d.innerHTML, d.childNodes.length);
+                    const e = document.getElementById('e'); e.innerText = ''; r.push(e.innerHTML, e.childNodes.length);
+                    const s = document.getElementById('s'); r.push(s.outerText); s.outerText = 'p\nq';
+                    const w = document.getElementById('w'); r.push(w.innerHTML, w.childNodes.length, w.firstChild.data, w.lastChild.data);
+                    const lone = document.createElement('i'); try { lone.outerText = 'z'; r.push('set'); } catch (err) { r.push(err.name); }
+                    const empty = document.createElement('div'); empty.innerHTML = 'm<b>x</b>n'; empty.firstElementChild.outerText = ''; r.push(empty.innerHTML, empty.childNodes.length);
+                    r.join('|')"#
+                )
+                .expect("text should write"),
+            "a<br>b<br>c<br>d<br>|8||0|old|ap<br>qb|3|ap|qb|NoModificationAllowedError|mn|1"
+        );
+    }
+
+    #[test]
     fn pointer_events_list_their_coalesced_and_predicted_events() {
         let mut browser = Browser::new(bundle(
             r#"<div id="pad" style="height: 100px"></div><script>
