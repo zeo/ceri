@@ -17145,6 +17145,11 @@ enum PseudoClass {
     Lang(String),
     // :dir(rtl) for true and :dir(ltr) for false; any other direction parses and never matches
     Dir(Option<bool>),
+    // :in-range for true and :out-of-range for false
+    InRange(bool),
+    Default,
+    // nothing is filled in by the browser, so this never matches
+    Autofill,
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     // as :is() but with no specificity
@@ -17959,6 +17964,11 @@ impl PseudoClass {
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
             }),
             Self::Dir(rtl) => *rtl == Some(element_is_rtl(document, node)),
+            Self::InRange(inside) => {
+                control_in_range(element, document, node, state) == Some(*inside)
+            }
+            Self::Default => is_default_control(element, document, node),
+            Self::Autofill => false,
             Self::FocusVisible => {
                 (state.focus_visible && state.focused == Some(node))
                     || state.forces(node, "focus-visible")
@@ -18441,6 +18451,85 @@ fn element_validity_matches(
         return want_valid != any_invalid;
     }
     control_constraint_valid(element, document, node, state) == Some(want_valid)
+}
+
+// whether a number or range input with range limits holds a value within them, none for a
+// control that has no limits or is barred from constraint validation
+fn control_in_range(
+    element: &Element,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+) -> Option<bool> {
+    let kind = element.attr("type")?.to_ascii_lowercase();
+    if element.name != "input"
+        || !matches!(kind.as_str(), "number" | "range")
+        || element.attr("readonly").is_some()
+        || state.is_disabled(element, node)
+        || document.ancestors(node).any(|above| {
+            document
+                .element(above)
+                .is_some_and(|el| el.name == "datalist")
+        })
+    {
+        return None;
+    }
+    let limit = |name| {
+        element
+            .attr(name)
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+    };
+    let (min, max) = (limit("min"), limit("max"));
+    if kind == "range" {
+        // a range input's value is always clamped into its limits
+        return Some(true);
+    }
+    if min.is_none() && max.is_none() {
+        return None;
+    }
+    let value = state
+        .control_values
+        .get(&node)
+        .map(String::as_str)
+        .or_else(|| element.attr("value"))
+        .and_then(|value| value.trim().parse::<f64>().ok());
+    Some(value.is_none_or(|value| {
+        min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)
+    }))
+}
+
+// a checkbox or radio checked by its markup, an option selected by it, or the first submit
+// button of a form
+fn is_default_control(element: &Element, document: &Document, node: NodeId) -> bool {
+    let kind = element.attr("type").map(str::to_ascii_lowercase);
+    match element.name.as_str() {
+        "input" if matches!(kind.as_deref(), Some("checkbox" | "radio")) => {
+            element.attr("checked").is_some()
+        }
+        "option" => element.attr("selected").is_some(),
+        "input" | "button" if is_submit_button(element) => {
+            document
+                .ancestors(node)
+                .find(|&above| document.element(above).is_some_and(|el| el.name == "form"))
+                .and_then(|form| {
+                    document.descendants(form).find(|&candidate| {
+                        document.element(candidate).is_some_and(is_submit_button)
+                    })
+                })
+                == Some(node)
+        }
+        _ => false,
+    }
+}
+
+fn is_submit_button(element: &Element) -> bool {
+    let kind = element.attr("type").map(str::to_ascii_lowercase);
+    match element.name.as_str() {
+        "input" => matches!(kind.as_deref(), Some("submit" | "image")),
+        "button" => !matches!(kind.as_deref(), Some("button" | "reset")),
+        _ => false,
+    }
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -19183,6 +19272,10 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "focus-visible" => PseudoClass::FocusVisible,
                         "focus-within" => PseudoClass::FocusWithin,
                         "target" => PseudoClass::Target,
+                        "in-range" => PseudoClass::InRange(true),
+                        "out-of-range" => PseudoClass::InRange(false),
+                        "default" => PseudoClass::Default,
+                        "autofill" | "-webkit-autofill" => PseudoClass::Autofill,
                         "active" => PseudoClass::Active,
                         "checked" => PseudoClass::Checked,
                         "indeterminate" => PseudoClass::Indeterminate,

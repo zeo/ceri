@@ -12465,6 +12465,31 @@ bb</pre>
     }
 
     #[test]
+    fn range_default_and_autofill_follow_the_controls() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>* { color: rgb(0, 0, 0) } :in-range { color: rgb(1, 0, 0) } :out-of-range { color: rgb(2, 0, 0) } :default { outline-color: rgb(0, 5, 0) } :autofill { color: rgb(3, 0, 0) }</style>
+            <input id="a" type="number" min="1" max="5" value="3"><input id="b" type="number" min="1" max="5" value="9"><input id="c" type="number" value="9"><input id="d" type="range" value="500"><input id="e" type="number" min="1" value=""><input id="f" type="number" min="1" value="0" disabled><input id="g" type="number" max="1" value="2" readonly><input id="h" type="text" min="1" value="0"><input id="i" type="number" min="5" max="1" value="3">
+            <form><input id="j" type="text"><button id="k">x</button><input id="l" type="submit"><button id="m" type="button">y</button></form><input id="n" type="checkbox" checked><input id="o" type="radio"><select><option id="p">1</option><option id="q" selected>2</option></select><button id="r">z</button>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = id => getComputedStyle(document.getElementById(id));
+                    const r = [...'abcdefghi'].map(id => id + s(id).color.slice(4, 5));
+                    r.push([...'jklmnopqr'].map(id => id + (s(id).outlineColor.includes(' 5,') ? 1 : 0)).join(''));
+                    document.getElementById('b').value = '4'; r.push('b' + s('b').color.slice(4, 5));
+                    document.getElementById('n').checked = false; r.push('n' + (s('n').outlineColor.includes(' 5,') ? 1 : 0));
+                    r.join(' ')"#
+                )
+                .expect("styles should read"),
+            "a1 b2 c0 d1 e1 f0 g0 h0 i2 j0k1l0m0n1o0p0q1r0 b1 n1"
+        );
+    }
+
+    #[test]
     fn color_mix_without_a_method_mixes_in_oklab() {
         let mut browser = Browser::new(bundle(r#"<div id="t"></div>"#));
         browser
