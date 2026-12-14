@@ -8622,10 +8622,11 @@ mod tests {
                     r.push(KeyboardEvent.DOM_KEY_LOCATION_NUMPAD, k.DOM_KEY_LOCATION_LEFT, typeof MouseEvent.prototype.initMouseEvent, MouseEvent.prototype.initMouseEvent.length, KeyboardEvent.prototype.initKeyboardEvent.length, UIEvent.prototype.initUIEvent.length);
                     const km = document.createEvent('KeyboardEvent'); km.initKeyboardEvent('keyup'); r.push(km.key, km.location, km.bubbles);
                     let seen = ''; document.body.addEventListener('click', (event) => seen = event.type + event.clientX); document.body.dispatchEvent(m); r.push(seen);
+                    const c = new MouseEvent('m', {clientX: 5, clientY: 6}); r.push(c.x, c.y, c.pageX, c.offsetX, c.screenX);
                     r.join(',')"#
                 )
                 .expect("events should read"),
-            "click,true,true,true,2,10,11,12,13,12,13,12,true,false,true,false,1,0,2,true,keydown,true,,3,true,true,false,true,,0,false,u,true,7,,3,1,function,1,1,1,,0,false,click12"
+            "click,true,true,true,2,10,11,12,13,12,13,12,true,false,true,false,1,0,2,true,keydown,true,,3,true,true,false,true,,0,false,u,true,7,,3,1,function,1,1,1,,0,false,click12,5,6,5,5,0"
         );
     }
 

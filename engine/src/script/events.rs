@@ -1830,6 +1830,31 @@ impl ScriptRuntime {
             }
             current = definition.parent;
         }
+        let mut chain = std::iter::successors(Some(interface), |name| {
+            EVENT_INTERFACES
+                .iter()
+                .find(|candidate| candidate.name == *name)
+                .map(|definition| definition.parent)
+        });
+        // x, offsetX and pageX are not init members, they follow clientX
+        if chain.any(|name| name == "MouseEvent") {
+            let (scroll_x, scroll_y) = self.document_scroll_offset();
+            let mut values = event.fields.borrow_mut();
+            for (client, scroll, derived) in [
+                ("clientX", scroll_x, ["x", "offsetX", "pageX"]),
+                ("clientY", scroll_y, ["y", "offsetY", "pageY"]),
+            ] {
+                let position = values
+                    .get(client)
+                    .map_or(0.0, |value| value.number().unwrap_or(0.0));
+                values.insert(derived[0].to_string(), Value::Number(position));
+                values.insert(derived[1].to_string(), Value::Number(position));
+                values.insert(
+                    derived[2].to_string(),
+                    Value::Number(position + f64::from(scroll)),
+                );
+            }
+        }
         if let Value::Object(_) = new_target {
             let prototype = self.prototype_from_constructor(&new_target)?;
             event.object.borrow_mut().set_prototype(Some(prototype));
