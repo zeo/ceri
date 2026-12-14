@@ -811,7 +811,14 @@ fn color_text(color: crate::Color) -> String {
     if color.alpha == 255 {
         format!("rgb({}, {}, {})", color.red, color.green, color.blue)
     } else {
-        let alpha = (f64::from(color.alpha) / 255.0 * 1000.0).round() / 1000.0;
+        // the shortest alpha of two or three places that names the same byte
+        let exact = f64::from(color.alpha) / 255.0;
+        let short = (exact * 100.0).round() / 100.0;
+        let alpha = if (short * 255.0).round() as u8 == color.alpha {
+            short
+        } else {
+            (exact * 1000.0).round() / 1000.0
+        };
         format!(
             "rgba({}, {}, {}, {})",
             color.red,

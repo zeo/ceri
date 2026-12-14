@@ -10996,7 +10996,7 @@ return r.join(' | ');
         assert_eq!(
             document.element_text_content(status).as_deref(),
             Some(
-                "rgba(10, 20, 30, 0.502)|rgba(10, 20, 30, 0.502)|rgb(128, 0, 128)|7px|9px|1px|10px|rgb(0, 128, 0)|rgb(102, 51, 153)|true|true|true|false|true|true|false|true|true|false|true|true|true|true"
+                "rgba(10, 20, 30, 0.5)|rgba(10, 20, 30, 0.5)|rgb(128, 0, 128)|7px|9px|1px|10px|rgb(0, 128, 0)|rgb(102, 51, 153)|true|true|true|false|true|true|false|true|true|false|true|true|true|true"
             )
         );
     }
@@ -12816,7 +12816,7 @@ bb</pre>
                     r.join(' | ')"#
                 )
                 .expect("colors should read"),
-            "true | rgba(224, 240, 255, 0.239) | true | rgb(140, 83, 162) | true | rgb(81, 71, 210) | true | rgb(140, 83, 162)"
+            "true | rgba(224, 240, 255, 0.24) | true | rgb(140, 83, 162) | true | rgb(81, 71, 210) | true | rgb(140, 83, 162)"
         );
     }
 
