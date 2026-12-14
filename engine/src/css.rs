@@ -13509,7 +13509,7 @@ impl Stylesheet {
         let custom_properties =
             inherited_custom_properties(context.state, context.document, context.node)
                 .unwrap_or(&empty);
-        values
+        let mut declared: BTreeMap<String, String> = values
             .iter()
             .filter_map(|(property, (_, _, raw))| {
                 Some((
@@ -13517,7 +13517,32 @@ impl Stylesheet {
                     resolve_custom_value(raw, custom_properties)?.into_owned(),
                 ))
             })
-            .collect()
+            .collect();
+        // a longhand a shorthand sets reads as the shorthand gave it, unless a declaration
+        // that wins the cascade over that shorthand sets it apart
+        let mut winners: HashMap<&str, (Specificity, usize)> = HashMap::default();
+        let mut shorthands = values
+            .iter()
+            .map(|(property, (rank, order, _))| (*rank, *order, property.as_str()))
+            .collect::<Vec<_>>();
+        shorthands.sort_unstable();
+        for (rank, order, property) in shorthands {
+            let Some(longhands) = declared
+                .get(property)
+                .and_then(|value| declared_longhands(property, value))
+            else {
+                continue;
+            };
+            for (longhand, part) in longhands {
+                let own = values.get(longhand).map(|(rank, order, _)| (*rank, *order));
+                let best = winners.get(longhand).copied().or(own);
+                if best.is_none_or(|best| (rank, order) >= best) {
+                    winners.insert(longhand, (rank, order));
+                    declared.insert(longhand.to_string(), part);
+                }
+            }
+        }
+        declared
     }
 
     // the rules that match an element in the document, the user agent's first and then in
@@ -28613,6 +28638,161 @@ fn extract_background_parts(value: &str) -> Option<(String, String, String, Stri
         positions.join(", "),
         sizes.join(", "),
     ))
+}
+
+// the longhands a shorthand declares, as computed style reports them
+fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
+    let pair = |first: &'static str, second: &'static str| {
+        let words = split_words(value);
+        let one = (*words.first()?).to_string();
+        let two = words
+            .get(1)
+            .map_or_else(|| one.clone(), |word| word.to_string());
+        Some(vec![(first, one), (second, two)])
+    };
+    let is_ident = |part: &str| {
+        let part = part.trim();
+        !part.is_empty()
+            && !part.eq_ignore_ascii_case("auto")
+            && !part.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')
+            && !part.to_ascii_lowercase().starts_with("span")
+            && !part.contains(char::is_whitespace)
+    };
+    let line = |part: Option<&str>, fallback: &str| {
+        part.map(|part| part.trim().to_string()).unwrap_or_else(|| {
+            if is_ident(fallback) {
+                fallback.trim().to_string()
+            } else {
+                "auto".to_string()
+            }
+        })
+    };
+    match property {
+        "grid-column" | "grid-row" => {
+            let mut parts = value.split('/');
+            let start = parts.next()?.trim().to_string();
+            let end = line(parts.next(), &start);
+            Some(if property == "grid-column" {
+                vec![("grid-column-start", start), ("grid-column-end", end)]
+            } else {
+                vec![("grid-row-start", start), ("grid-row-end", end)]
+            })
+        }
+        "grid-area" => {
+            let parts = value.split('/').map(str::trim).collect::<Vec<_>>();
+            let row_start = parts.first()?.to_string();
+            let column_start = line(parts.get(1).copied(), &row_start);
+            let row_end = line(parts.get(2).copied(), &row_start);
+            let column_end = line(parts.get(3).copied(), &column_start);
+            Some(vec![
+                ("grid-row-start", row_start),
+                ("grid-column-start", column_start),
+                ("grid-row-end", row_end),
+                ("grid-column-end", column_end),
+            ])
+        }
+        "place-items" => pair("align-items", "justify-items"),
+        "place-content" => pair("align-content", "justify-content"),
+        "place-self" => pair("align-self", "justify-self"),
+        "overscroll-behavior" => pair("overscroll-behavior-x", "overscroll-behavior-y"),
+        "list-style" => {
+            let mut kind = None;
+            let mut position = None;
+            let mut image = None;
+            let mut nones = 0;
+            for word in split_words(value) {
+                let lower = word.to_ascii_lowercase();
+                if lower == "inside" || lower == "outside" {
+                    position = Some(lower);
+                } else if lower == "none" {
+                    nones += 1;
+                } else if lower.contains('(') {
+                    image = Some(word.to_string());
+                } else {
+                    kind = Some(word.to_string());
+                }
+            }
+            // a none names no marker type when no other word does; the image is none unless given
+            let kind = kind.unwrap_or_else(|| if nones > 0 { "none" } else { "disc" }.into());
+            Some(vec![
+                ("list-style-type", kind),
+                (
+                    "list-style-position",
+                    position.unwrap_or_else(|| "outside".into()),
+                ),
+                ("list-style-image", image.unwrap_or_else(|| "none".into())),
+            ])
+        }
+        "text-decoration" => {
+            let mut lines = Vec::new();
+            let mut style = "solid".to_string();
+            for word in split_words(value) {
+                let lower = word.to_ascii_lowercase();
+                match lower.as_str() {
+                    "none" | "underline" | "overline" | "line-through" | "blink" => {
+                        lines.push(lower)
+                    }
+                    "solid" | "double" | "dotted" | "dashed" | "wavy" => style = lower,
+                    _ => {}
+                }
+            }
+            let lines = if lines.is_empty() {
+                "none".to_string()
+            } else {
+                lines.join(" ")
+            };
+            Some(vec![
+                ("text-decoration-line", lines),
+                ("text-decoration-style", style),
+            ])
+        }
+        "background" | "mask" => {
+            let repeats = split_top_level(value)
+                .into_iter()
+                .map(|layer| {
+                    let words = split_words(layer)
+                        .into_iter()
+                        .map(str::to_ascii_lowercase)
+                        .filter(|word| {
+                            matches!(
+                                word.as_str(),
+                                "repeat"
+                                    | "no-repeat"
+                                    | "repeat-x"
+                                    | "repeat-y"
+                                    | "space"
+                                    | "round"
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    match words.as_slice() {
+                        [] => "repeat".to_string(),
+                        [first, second] if first == second => first.clone(),
+                        words => words.join(" "),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if property == "mask" {
+                let images = split_top_level(value)
+                    .into_iter()
+                    .map(|layer| {
+                        split_words(layer)
+                            .into_iter()
+                            .find(|word| word.contains('(') || word.eq_ignore_ascii_case("none"))
+                            .unwrap_or("none")
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(vec![("mask-image", images), ("mask-repeat", repeats)]);
+            }
+            let mut longhands = expand_shorthand_entries(property, value)?;
+            longhands.push(("background-repeat", repeats));
+            Some(longhands)
+        }
+        _ => expand_shorthand_entries(property, value),
+    }
 }
 
 fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static str, String)>> {

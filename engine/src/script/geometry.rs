@@ -204,6 +204,70 @@ const PLAIN: &[(&str, &str)] = &[
     ("text-overflow", "clip"),
     ("resize", "none"),
     ("appearance", "none"),
+    ("clip-path", "none"),
+    ("mask-image", "none"),
+    ("mask-size", "auto"),
+    ("mask-repeat", "repeat"),
+    ("mask-position", "0% 0%"),
+    ("mask-mode", "match-source"),
+    ("grid-column-start", "auto"),
+    ("grid-column-end", "auto"),
+    ("grid-row-start", "auto"),
+    ("grid-row-end", "auto"),
+    ("grid-template-columns", "none"),
+    ("grid-template-rows", "none"),
+    ("grid-template-areas", "none"),
+    ("grid-auto-flow", "row"),
+    ("grid-auto-columns", "auto"),
+    ("grid-auto-rows", "auto"),
+    ("justify-items", "normal"),
+    ("justify-self", "auto"),
+    ("translate", "none"),
+    ("scale", "none"),
+    ("rotate", "none"),
+    ("contain", "none"),
+    ("container-type", "normal"),
+    ("container-name", "none"),
+    ("aspect-ratio", "auto"),
+    ("isolation", "auto"),
+    ("mix-blend-mode", "normal"),
+    ("backdrop-filter", "none"),
+    ("filter", "none"),
+    ("perspective", "none"),
+    ("backface-visibility", "visible"),
+    ("transform-style", "flat"),
+    ("scroll-behavior", "auto"),
+    ("overscroll-behavior-x", "auto"),
+    ("overscroll-behavior-y", "auto"),
+    ("scroll-snap-type", "none"),
+    ("scroll-snap-align", "none"),
+    ("touch-action", "auto"),
+    ("text-decoration-style", "solid"),
+    ("text-decoration-thickness", "auto"),
+    ("table-layout", "auto"),
+    ("column-count", "auto"),
+    ("column-width", "auto"),
+    ("column-rule-style", "none"),
+    ("clip", "auto"),
+    ("background-attachment", "scroll"),
+    ("background-origin", "padding-box"),
+    ("background-clip", "border-box"),
+    ("background-blend-mode", "normal"),
+    ("outline-offset", "0px"),
+    ("box-decoration-break", "slice"),
+    ("scrollbar-width", "auto"),
+    ("scrollbar-gutter", "auto"),
+    ("content-visibility", "visible"),
+    ("overflow-anchor", "auto"),
+    ("overflow-clip-margin", "0px"),
+    ("border-image-source", "none"),
+    ("break-inside", "auto"),
+    ("shape-outside", "none"),
+    ("animation-composition", "replace"),
+    ("transition-behavior", "normal"),
+    ("view-transition-name", "none"),
+    ("anchor-name", "none"),
+    ("zoom", "1"),
 ];
 
 // properties whose computed value keeps a declared percentage or auto, where the resolved
@@ -231,6 +295,29 @@ const DECLARED_WHEN_TYPED: &[&str] = &[
     "text-indent",
 ];
 
+// shorthands getComputedStyle reports from their computed longhands, as few values as say
+// them all
+const DERIVED_SHORTHANDS: &[(&str, &[&str])] = &[
+    ("overflow", &["overflow-x", "overflow-y"]),
+    ("gap", &["row-gap", "column-gap"]),
+    ("inset", &["top", "right", "bottom", "left"]),
+];
+
+// one to four values that repeat the way css shorthands do: the second stands for the
+// fourth, the first for the third and the first for the second
+fn shortest_sides(mut parts: Vec<String>) -> String {
+    if parts.len() == 4 && parts[3] == parts[1] {
+        parts.pop();
+    }
+    if parts.len() == 3 && parts[2] == parts[0] {
+        parts.pop();
+    }
+    if parts.len() == 2 && parts[1] == parts[0] {
+        parts.pop();
+    }
+    parts.join(" ")
+}
+
 const INHERITED: &[(&str, &str)] = &[
     ("visibility", "visible"),
     ("cursor", "auto"),
@@ -245,6 +332,35 @@ const INHERITED: &[(&str, &str)] = &[
     ("text-indent", "0px"),
     ("caret-color", "auto"),
     ("color-scheme", "normal"),
+    ("list-style-position", "outside"),
+    ("list-style-image", "none"),
+    ("text-shadow", "none"),
+    ("font-stretch", "100%"),
+    ("hyphens", "manual"),
+    ("tab-size", "8"),
+    ("writing-mode", "horizontal-tb"),
+    ("text-rendering", "auto"),
+    ("border-collapse", "separate"),
+    ("border-spacing", "0px"),
+    ("empty-cells", "show"),
+    ("caption-side", "top"),
+    ("accent-color", "auto"),
+    ("font-feature-settings", "normal"),
+    ("font-kerning", "auto"),
+    ("line-break", "auto"),
+    ("image-rendering", "auto"),
+    ("text-align-last", "auto"),
+    ("text-underline-offset", "auto"),
+    ("font-optical-sizing", "auto"),
+    ("text-orientation", "mixed"),
+    ("orphans", "2"),
+    ("widows", "2"),
+    ("paint-order", "normal"),
+    ("stroke", "none"),
+    ("stroke-width", "1px"),
+    ("text-size-adjust", "auto"),
+    ("ruby-position", "over"),
+    ("text-emphasis-style", "none"),
 ];
 
 const COMPUTED: &[&str] = &[
@@ -1401,7 +1517,17 @@ impl ScriptRuntime {
     }
 
     fn computed_snapshot(&mut self, node: NodeId) -> BTreeMap<String, String> {
-        self.computed_values(node, false)
+        let mut values = self.computed_values(node, false);
+        for &(shorthand, longhands) in DERIVED_SHORTHANDS {
+            let parts = longhands
+                .iter()
+                .map(|longhand| values.get(*longhand).cloned())
+                .collect::<Option<Vec<_>>>();
+            if let Some(parts) = parts {
+                values.insert(shorthand.to_string(), shortest_sides(parts));
+            }
+        }
+        values
     }
 
     // the values getComputedStyle reports, or with typed the computed values the Typed OM
@@ -1614,6 +1740,16 @@ impl ScriptRuntime {
         }
         let property = property.to_ascii_lowercase();
         let property = property.as_str();
+        if let Some(&(_, longhands)) = DERIVED_SHORTHANDS
+            .iter()
+            .find(|&&(shorthand, _)| shorthand == property)
+        {
+            let parts = longhands
+                .iter()
+                .map(|longhand| self.computed_single_property(node, longhand))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(shortest_sides(parts));
+        }
         let is_computed = COMPUTED.contains(&property);
         let plain_initial = PLAIN
             .iter()
@@ -2674,7 +2810,11 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             AlignItems::FlexEnd => "flex-end".to_string(),
             AlignItems::Baseline => "baseline".to_string(),
         },
-        "row-gap" | "column-gap" => style
+        "row-gap" => style
+            .row_gap
+            .resolve(0.0, font_size)
+            .map_or_else(|| "normal".to_string(), px),
+        "column-gap" => style
             .gap
             .resolve(0.0, font_size)
             .map_or_else(|| "normal".to_string(), px),
@@ -2757,6 +2897,7 @@ fn known_css_property_key(key: &str) -> Option<String> {
         key.to_string()
     };
     let known = COMPUTED.contains(&css.as_str())
+        || DERIVED_SHORTHANDS.iter().any(|&(name, _)| name == css)
         || PLAIN.iter().any(|&(name, _)| name == css)
         || INHERITED.iter().any(|&(name, _)| name == css);
     known.then_some(css)

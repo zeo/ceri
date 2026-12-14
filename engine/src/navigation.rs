@@ -15346,6 +15346,70 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn computed_style_reports_longhands_set_by_shorthands_and_unset_properties() {
+        let resources = bundle(
+            r#"<!doctype html>
+            <style>
+              #a { background: url(x.png) no-repeat; grid-column: 2/4; list-style: square inside;
+                   overflow: hidden auto; inset: 5px; gap: 3px 4px; mask: url(m.svg) no-repeat;
+                   text-decoration: underline dotted; overscroll-behavior: contain;
+                   place-items: center; background-repeat: repeat-x; }
+              #b { list-style: none; grid-area: main; }
+            </style>
+            <div id="a">x</div><div id="b">y</div><div id="c">z</div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = |browser: &mut Browser, id: &str, names: &str| {
+            browser
+                .evaluate_script(&format!(
+                    "(() => {{ const cs = getComputedStyle(document.getElementById('{id}')); \
+                     return '{names}'.split(' ').map(n => cs.getPropertyValue(n)).join('|'); }})()"
+                ))
+                .expect("styles should read")
+        };
+        assert_eq!(
+            read(
+                &mut browser,
+                "a",
+                "background-repeat grid-column-start grid-column-end list-style-type \
+                 list-style-position overflow inset gap row-gap column-gap mask-repeat \
+                 text-decoration-line text-decoration-style overscroll-behavior-y justify-items"
+            ),
+            "repeat-x|2|4|square|inside|hidden auto|5px|3px 4px|3px|4px|no-repeat|underline|\
+             dotted|contain|center"
+        );
+        assert_eq!(
+            read(
+                &mut browser,
+                "b",
+                "list-style-type list-style-image grid-row-start grid-column-end"
+            ),
+            "none|none|main|main"
+        );
+        assert_eq!(
+            read(
+                &mut browser,
+                "c",
+                "overflow clip-path mask-image grid-column-start translate aspect-ratio \
+                 container-type border-collapse tab-size gap inset"
+            ),
+            "visible|none|none|auto|none|auto|normal|separate|8|normal|auto"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "(() => { const cs = getComputedStyle(document.getElementById('c')); \
+                     return [cs.overflow, cs.clipPath, cs.gridColumnStart, 'overflow' in cs].join('|'); })()"
+                )
+                .expect("properties should read"),
+            "visible|none|auto|true"
+        );
+    }
+
+    #[test]
     fn classic_scripts_marked_nomodule_do_not_run() {
         let mut resources = bundle(
             r#"<!doctype html>
