@@ -5322,6 +5322,7 @@ impl ScriptRuntime {
         let mut state = StyleState {
             hovered: hovered_path,
             focused: self.focused_element,
+            fullscreen: self.fullscreen_element,
             target: self.target_element,
             top_layer: Shared::from_value(self.top_layer_elements()),
             popovers: if self.popovers.is_empty() {

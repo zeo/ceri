@@ -10148,6 +10148,47 @@ mod tests {
     }
 
     #[test]
+    fn the_fullscreen_element_matches_the_fullscreen_pseudo_class() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#box:fullscreen { color: rgb(0, 128, 0) } #box:-webkit-full-screen { background-color: rgb(0, 0, 255) } :fullscreen #inner { color: rgb(255, 0, 0) }</style>
+            <div id="box"><span id="inner">x</span></div><button id="go">go</button><script>
+                document.getElementById("go").addEventListener("click", () => document.getElementById("box").requestFullscreen());
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = |browser: &mut Browser| {
+            browser
+                .evaluate_script(
+                    r#"(() => {
+                        const s = id => getComputedStyle(document.getElementById(id));
+                        return [s('box').color, s('box').backgroundColor, s('inner').color, document.querySelectorAll(':fullscreen').length].join(' | ');
+                    })()"#,
+                )
+                .expect("styles should read")
+        };
+        assert_eq!(
+            read(&mut browser),
+            "rgb(0, 0, 0) | rgba(0, 0, 0, 0) | rgb(0, 0, 0) | 0"
+        );
+        browser.set_pointer_button(0, true);
+        browser.click_id("go").expect("click should run");
+        browser.set_pointer_button(0, false);
+        assert_eq!(
+            read(&mut browser),
+            "rgb(0, 128, 0) | rgb(0, 0, 255) | rgb(255, 0, 0) | 1"
+        );
+        browser
+            .key_down_with_modifiers("Escape", KeyModifiers::default())
+            .expect("escape should run");
+        assert_eq!(
+            read(&mut browser),
+            "rgb(0, 0, 0) | rgba(0, 0, 0, 0) | rgb(0, 0, 0) | 0"
+        );
+    }
+
+    #[test]
     fn fullscreen_follows_requests_made_after_a_press_and_escape_leaves_it() {
         let mut browser = Browser::new(bundle(
             r#"<p id="status">idle</p><button id="go">go</button><script>

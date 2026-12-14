@@ -2606,6 +2606,7 @@ struct Matching {
     hovered_part: Option<(NodeId, PseudoElement)>,
     focused: Option<NodeId>,
     focus_visible: bool,
+    fullscreen: Option<NodeId>,
     target: Option<NodeId>,
     active: Option<NodeId>,
     checked: Shared<BTreeSet<NodeId>>,
@@ -2661,6 +2662,10 @@ impl Matching {
             (
                 self.focus_visible != other.focus_visible,
                 "kept: cascades dropped by focus visible",
+            ),
+            (
+                self.fullscreen != other.fullscreen,
+                "kept: cascades dropped by fullscreen",
             ),
             (
                 self.target != other.target,
@@ -2723,6 +2728,7 @@ impl Matching {
             hovered_part: state.hovered_part,
             focused: state.focused,
             focus_visible: state.focus_visible,
+            fullscreen: state.fullscreen,
             target: state.target,
             active: state.active,
             checked: state.checked.clone(),
@@ -4142,6 +4148,8 @@ pub(crate) struct StyleState {
     pub(crate) hovered_part: Option<(NodeId, PseudoElement)>,
     pub(crate) focused: Option<NodeId>,
     pub(crate) focus_visible: bool,
+    // the element requestFullscreen put in fullscreen, which :fullscreen matches
+    pub(crate) fullscreen: Option<NodeId>,
     // the element the document's url fragment names, which :target matches
     pub(crate) target: Option<NodeId>,
     // the element the primary pointer button is pressed on
@@ -4227,6 +4235,7 @@ impl StyleState {
             && self.hovered_part == other.hovered_part
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
+            && self.fullscreen == other.fullscreen
             && self.target == other.target
             && self.active == other.active
             && self.checked == other.checked
@@ -4259,6 +4268,7 @@ impl StyleState {
             && self.hovered_part == other.hovered_part
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
+            && self.fullscreen == other.fullscreen
             && self.target == other.target
             && self.active == other.active
             && self.checked == other.checked
@@ -4292,6 +4302,7 @@ impl StyleState {
             && self.hovered_part == other.hovered_part
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
+            && self.fullscreen == other.fullscreen
             && self.target == other.target
             && self.active == other.active
             && self.checked == other.checked
@@ -17141,6 +17152,7 @@ enum PseudoClass {
     UserInvalid,
     Defined,
     Modal,
+    Fullscreen,
     // the lowercased language of :lang(), which a longer tag matches by its leading subtags
     Lang(String),
     // :dir(rtl) for true and :dir(ltr) for false; any other direction parses and never matches
@@ -18116,6 +18128,7 @@ impl PseudoClass {
             }
             Self::Defined => true,
             Self::Modal => state.top_layer.contains(&node) && !state.popovers.contains(&node),
+            Self::Fullscreen => state.fullscreen == Some(node),
             Self::Is(selectors) | Self::Where(selectors) => selectors
                 .iter()
                 .any(|selector| selector.matches(document, node, None, state)),
@@ -19302,6 +19315,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "user-invalid" => PseudoClass::UserInvalid,
                         "defined" => PseudoClass::Defined,
                         "modal" => PseudoClass::Modal,
+                        "fullscreen" | "-webkit-full-screen" => PseudoClass::Fullscreen,
                         "active-view-transition" => PseudoClass::ActiveViewTransition,
                         _ => return Err(format!("unsupported pseudo-class: :{name}")),
                     }
