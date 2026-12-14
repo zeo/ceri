@@ -12338,6 +12338,53 @@ bb</pre>
     }
 
     #[test]
+    fn location_part_setters_navigate_to_the_changed_url() {
+        let mut resources = bundle("<p>one</p>");
+        resources
+            .insert(
+                "/two.html",
+                "text/html; charset=utf-8",
+                b"<p>two</p>".to_vec(),
+            )
+            .expect("page should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut step = |script: &str| {
+            browser
+                .page
+                .as_mut()
+                .expect("page")
+                .runtime
+                .execute(script)
+                .expect("script should run");
+            browser
+                .process_pending_navigation()
+                .expect("navigation should not fail");
+            browser
+                .current_url
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            [
+                step("location.pathname = 'two.html'"),
+                step("location.search = 'q=1'"),
+                step("location.search = '?q=%20&r'"),
+                step("location.protocol = 'ftp'"),
+            ],
+            [
+                "https://app.ceri.invalid/two.html",
+                "https://app.ceri.invalid/two.html?q=1",
+                "https://app.ceri.invalid/two.html?q=%20&r",
+                "https://app.ceri.invalid/two.html?q=%20&r",
+            ]
+        );
+    }
+
+    #[test]
     fn target_matches_the_element_the_fragment_names() {
         let mut browser = Browser::new(bundle(
             r##"<style>body { margin: 0 } div { height: 10px } :target { height: 30px } #c:target ~ #d { height: 40px }</style>

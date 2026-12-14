@@ -7579,6 +7579,29 @@ impl ScriptRuntime {
                 }
                 true
             }
+            Value::Location(_)
+                if matches!(
+                    property,
+                    "protocol" | "host" | "hostname" | "port" | "pathname" | "search"
+                ) =>
+            {
+                let address = self.location.borrow().to_string();
+                if let Some(mut url) = crate::weburl::Url::parse(&address, None) {
+                    match property {
+                        "protocol" => url.set_protocol(&value_string),
+                        "host" => url.set_host(&value_string),
+                        "hostname" => url.set_hostname(&value_string),
+                        "port" => url.set_port(&value_string),
+                        "pathname" => url.set_pathname(&value_string),
+                        _ => url.set_search(&value_string),
+                    }
+                    // a scheme other than http or https is left unnavigated
+                    if matches!(url.scheme(), "http" | "https") {
+                        self.request_location_navigation(url.to_string(), false)?;
+                    }
+                }
+                true
+            }
             Value::Worker(worker) if matches!(property, "onmessage" | "onerror") => {
                 self.assign_worker_callback(&worker, property, value)?;
                 true
