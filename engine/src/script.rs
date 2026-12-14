@@ -28098,6 +28098,7 @@ mod tests {
                 line.className.baseVal = "dashed wide";
                 seen.push(icon.getAttribute("class"), line.getAttribute("class"), line.classList.contains("wide"));
                 seen.push(icon.className === icon.className);
+                seen.push(icon.className instanceof SVGAnimatedString, status.className instanceof SVGAnimatedString);
                 status.textContent = seen.join("|");
                 "##,
             )
@@ -28108,7 +28109,9 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("object|a b|stroke|string|[object SVGAnimatedString]|a b|dashed wide|true|true")
+            Some(
+                "object|a b|stroke|string|[object SVGAnimatedString]|a b|dashed wide|true|true|true|false"
+            )
         );
     }
 

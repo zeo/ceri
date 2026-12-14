@@ -1228,6 +1228,7 @@ impl ScriptRuntime {
             Value::ClassList(_) | Value::RelList(_) => intrinsics.hosts["DOMTokenList"].clone(),
             Value::NodeList(_) => intrinsics.hosts["NodeList"].clone(),
             Value::Dataset(_) => intrinsics.hosts["DOMStringMap"].clone(),
+            Value::AnimatedClass(_) => intrinsics.hosts["SVGAnimatedString"].clone(),
             Value::Style(_) => intrinsics.hosts["CSSStyleDeclaration"].clone(),
             Value::AbortSignal(_) => intrinsics.dom.prototype("AbortSignal"),
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),

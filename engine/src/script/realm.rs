@@ -589,6 +589,7 @@ const HOST_INTERFACES: &[&str] = &[
     "HTMLCollection",
     "DOMRectList",
     "DOMStringMap",
+    "SVGAnimatedString",
     "CSSStyleDeclaration",
     "StyleSheetList",
     "MediaQueryList",
