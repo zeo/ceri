@@ -24881,7 +24881,7 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         [token] => number_token(token),
         _ => None,
     };
-    Some(match property {
+    let accepted = match property {
         "width" | "height" | "inline-size" | "block-size" => anchor_sides(1, &sizes, true, false),
         "min-width" | "min-height" | "min-inline-size" | "min-block-size" => {
             anchor_sides(1, &sizes, true, false)
@@ -24999,7 +24999,26 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
             .split(',')
             .all(|item| item.trim() == "auto" || time_token(item.trim())),
         _ => return None,
-    })
+    };
+    Some(accepted && !refuses_negative_length(property, tokens.into_iter()))
+}
+
+// only offsets, margins and spacing take a negative length; calc() is clamped instead
+fn refuses_negative_length<'a>(property: &str, mut tokens: impl Iterator<Item = &'a str>) -> bool {
+    let signed = property.starts_with("margin")
+        || property.starts_with("inset")
+        || matches!(
+            property,
+            "top" | "right" | "bottom" | "left" | "text-indent" | "letter-spacing" | "word-spacing"
+        );
+    !signed
+        && is_numeric_grammar_property(property)
+        && tokens.any(|token| {
+            token
+                .strip_prefix('-')
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                && length_token(token, true)
+        })
 }
 
 fn validate_scroll_snap_declaration(property: &str, value: &str) -> Option<bool> {
@@ -25883,6 +25902,8 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
         {
             return Err(format!("invalid {property} declaration: {text}"));
         }
+    } else if refuses_negative_length(&property, value.split_ascii_whitespace()) {
+        return Err(format!("invalid {property} declaration: {text}"));
     } else if property == "clip" {
         let lower = value.to_ascii_lowercase();
         if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -27903,6 +27924,16 @@ fn split_length_unit(value: &str) -> Option<(f32, &str)> {
     }
     if split == 0 {
         return None;
+    }
+    // an exponent, as in 1e3px, where the e of em and ex starts a unit
+    if matches!(bytes.get(split), Some(b'e' | b'E')) {
+        let digits = split + 1 + usize::from(matches!(bytes.get(split + 1), Some(b'-' | b'+')));
+        if bytes.get(digits).is_some_and(u8::is_ascii_digit) {
+            split = digits;
+            while bytes.get(split).is_some_and(u8::is_ascii_digit) {
+                split += 1;
+            }
+        }
     }
     let (number, unit) = value.split_at(split);
     number.parse::<f32>().ok().map(|number| (number, unit))

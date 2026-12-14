@@ -12385,6 +12385,35 @@ bb</pre>
     }
 
     #[test]
+    fn sizes_take_exponents_refuse_negative_lengths_and_read_keywords_without_a_box() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 }</style>
+            <div id="shown"></div><div style="display:none"><div id="hidden"></div></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    for (const id of ['shown', 'hidden']) {
+                      const el = document.getElementById(id), g = (s) => { el.setAttribute('style', s); return getComputedStyle(el).height; };
+                      r.push(g('height: -5px'), g('height: 1e1px'), g('height: 1em'), g('height: 2ex; height: 1e+1px'), g('height: max-content'), g('height: fit-content'), g('height: 20px; height: -1px'), g('padding-top: -2px; height: 0'), g('height: calc(-5px)'));
+                      el.setAttribute('style', 'margin-top: -3px; line-height: -2px; width: -1px'); const s = getComputedStyle(el); r.push(s.marginTop, s.lineHeight, s.width);
+                    }
+                    r.push(getComputedStyle(document.getElementById('hidden')).height);
+                    document.getElementById('hidden').setAttribute('style', 'height: 2E-1em'); r.push(getComputedStyle(document.getElementById('hidden')).height);
+                    r.join(' | ')"#
+                )
+                .expect("sizes should read"),
+            "0px | 10px | 16px | 10px | 0px | 0px | 20px | 0px | 0px | -3px | normal | 800px \
+             | auto | 10px | 16px | 10px | max-content | fit-content | 20px | 0px | 0px | -3px | normal | auto \
+             | auto | 3.2px"
+        );
+    }
+
+    #[test]
     fn a_document_has_a_navigation_timing_entry_filled_in_as_it_loads() {
         let mut browser = Browser::new(bundle(
             r#"<p id="out"></p><script>

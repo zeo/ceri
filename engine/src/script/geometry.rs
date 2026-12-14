@@ -1600,9 +1600,20 @@ impl ScriptRuntime {
                     )
                 });
             let root = pseudo.is_none() && document.document_element() == Some(node);
-            Some((style, font_size, own, ancestors, custom, item || root))
+            let undisplayed = pseudo.is_some()
+                || style.display == crate::Display::None
+                || undisplayed_ancestor(stylesheet, document, node, state);
+            Some((
+                style,
+                font_size,
+                own,
+                ancestors,
+                custom,
+                item || root,
+                undisplayed,
+            ))
         });
-        let Some((style, font_size, own, ancestors, custom, item)) = worked_out else {
+        let Some((style, font_size, own, ancestors, custom, item, undisplayed)) = worked_out else {
             return values;
         };
         let blockified =
@@ -1634,6 +1645,7 @@ impl ScriptRuntime {
             inherited: &inherited,
             own: &own,
             blockified,
+            undisplayed,
         };
         // a box that is not laid out still snaps its border widths to device pixels
         let fonts = crate::font::use_fonts(
@@ -1823,12 +1835,15 @@ impl ScriptRuntime {
                     .map(Box::new)?;
                 let item = property == "display"
                     && is_flex_or_grid_parent(stylesheet, document, node, state);
-                Some((Some(computed), own, ancestors, item || root))
+                let undisplayed = matches!(property, "width" | "height")
+                    && (computed.0.display == crate::Display::None
+                        || undisplayed_ancestor(stylesheet, document, node, state));
+                Some((Some(computed), own, ancestors, item || root, undisplayed))
             } else {
-                Some((None, own, ancestors, false))
+                Some((None, own, ancestors, false, false))
             }
         });
-        let (computed_style, own, ancestors, item) = worked_out?;
+        let (computed_style, own, ancestors, item, undisplayed) = worked_out?;
         let blockified = if let Some(ref boxed) = computed_style {
             let (ref style, _) = **boxed;
             item || style.float != crate::css::Float::None || style.position.is_out_of_flow()
@@ -1883,6 +1898,7 @@ impl ScriptRuntime {
                 inherited: &inherited,
                 own: &own,
                 blockified,
+                undisplayed,
             };
             let _fonts = crate::font::use_fonts(
                 self.layout_inputs.as_ref()?.borrow().fonts.clone(),
@@ -2757,6 +2773,22 @@ struct ComputedInputs<'a> {
     // a flex or grid item, a float, an out of flow box and the root compute to a block-level
     // display whatever they declare
     blockified: bool,
+    // display: none on it or an ancestor, the one way browsers leave an element without a box
+    undisplayed: bool,
+}
+
+fn undisplayed_ancestor(
+    stylesheet: &Stylesheet,
+    document: &crate::dom::Document,
+    node: NodeId,
+    state: &StyleState,
+) -> bool {
+    document.ancestors(node).any(|ancestor| {
+        document.element(ancestor).is_some()
+            && stylesheet
+                .computed_style(document, ancestor, state)
+                .is_none_or(|(style, _)| style.display == crate::Display::None)
+    })
 }
 
 fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
@@ -2769,6 +2801,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         inherited,
         own,
         blockified,
+        undisplayed,
     } = *inputs;
     let border = geometry.map_or_else(|| used_border(style), |geometry| geometry.border);
     let border_widths = [border.top, border.right, border.bottom, border.left];
@@ -2861,18 +2894,27 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                     px((extent - edges).max(0.0))
                 }
             }
+            // a displayed element that layout left without a box reads auto rather than a size
+            // it does not have
+            None if !undisplayed => "auto".to_string(),
             // with no box the resolved value is the computed one
-            None => match if property == "width" {
-                style.width
-            } else {
-                style.height
-            } {
-                crate::css::Length::Percent(percent) => {
-                    format!("{}%", css_number(f64::from(percent)))
-                }
-                size => size
-                    .resolve(0.0, font_size)
-                    .map_or_else(|| "auto".to_string(), px),
+            None => match style.content_size[usize::from(property == "height")] {
+                crate::css::ContentSize::Fit => "fit-content".to_string(),
+                crate::css::ContentSize::Max => "max-content".to_string(),
+                crate::css::ContentSize::Min => "min-content".to_string(),
+                crate::css::ContentSize::None => match if property == "width" {
+                    style.width
+                } else {
+                    style.height
+                } {
+                    // a size calc() takes below zero computes to zero
+                    crate::css::Length::Percent(percent) => {
+                        format!("{}%", css_number(f64::from(percent.max(0.0))))
+                    }
+                    size => size
+                        .resolve(0.0, font_size)
+                        .map_or_else(|| "auto".to_string(), |size| px(size.max(0.0))),
+                },
             },
         },
         "margin-top" => px(margin.top),
