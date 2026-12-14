@@ -772,6 +772,7 @@ impl Context {
         }
         crate::image::Image {
             levels: Default::default(),
+            ratio_only: false,
             width,
             height,
             pixels,

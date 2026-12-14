@@ -7704,6 +7704,7 @@ pub(crate) fn paint_subtree_image(
         height: h,
         pixels,
         levels: Default::default(),
+        ratio_only: false,
     }
 }
 
@@ -12141,8 +12142,7 @@ fn paint_layers_multi(
                 }) else {
                     continue;
                 };
-                let natural = (found.image.width as f32, found.image.height as f32);
-                let placement = background_placement(area, Some(natural), layer, font_size);
+                let placement = background_placement(area, Some(&found.image), layer, font_size);
                 for &clip in clips {
                     paint_image(
                         canvas,
@@ -12197,12 +12197,11 @@ fn paint_layers(
                 }) else {
                     continue;
                 };
-                let natural = (found.image.width as f32, found.image.height as f32);
                 paint_image(
                     canvas,
                     ImageDraw {
                         image: &found.image,
-                        placement: background_placement(area, Some(natural), layer, font_size),
+                        placement: background_placement(area, Some(&found.image), layer, font_size),
                         area: origin,
                         clip,
                         opacity,
@@ -12335,12 +12334,11 @@ fn paint_single_mask_layer(
             } else {
                 return;
             };
-            let natural = (image_ref.width as f32, image_ref.height as f32);
             paint_image(
                 canvas,
                 ImageDraw {
                     image: image_ref,
-                    placement: background_placement(origin_rect, Some(natural), layer, font_size),
+                    placement: background_placement(origin_rect, Some(image_ref), layer, font_size),
                     area: clip_shape,
                     clip: None,
                     opacity: 1.0,
@@ -12406,14 +12404,13 @@ pub(crate) fn rasterize_css_mask_layer_for_svg(
             }
             LayerImage::Url(_) => {
                 if let Some(img) = data_image {
-                    let natural = (img.width as f32, img.height as f32);
                     paint_image(
                         canvas,
                         ImageDraw {
                             image: img,
                             placement: background_placement(
                                 origin_rect,
-                                Some(natural),
+                                Some(img),
                                 layer,
                                 font_size,
                             ),
@@ -13547,28 +13544,38 @@ fn fitted_size_placement(
 }
 
 // the first tile of a background image inside its positioning area
-// an image without a natural size, as a gradient, fills the area along any auto side
+// an image without a natural size, as a gradient, fills the area along any auto side, and one
+// with only a ratio is fitted inside it
 fn background_placement(
     area: Rect,
-    natural: Option<(f32, f32)>,
+    image: Option<&Image>,
     background: &BackgroundLayer,
     font_size: f32,
 ) -> Rect {
+    let natural = image.map(|image| (image.width as f32, image.height as f32));
     let (natural_width, natural_height) = natural.map_or((area.width, area.height), |(w, h)| {
         let scale = background.resolution.max(1e-3);
         (w / scale, h / scale)
     });
+    let fitted = |cover: bool| {
+        let horizontal = area.width / natural_width;
+        let vertical = area.height / natural_height;
+        let scale = if cover {
+            horizontal.max(vertical)
+        } else {
+            horizontal.min(vertical)
+        };
+        (natural_width * scale, natural_height * scale)
+    };
+    let auto = if image.is_some_and(|image| image.ratio_only) {
+        fitted(false)
+    } else {
+        (natural_width, natural_height)
+    };
     let (width, height) = match background.size {
-        BackgroundSize::Auto => (natural_width, natural_height),
+        BackgroundSize::Auto => auto,
         BackgroundSize::Cover | BackgroundSize::Contain => {
-            let horizontal = area.width / natural_width;
-            let vertical = area.height / natural_height;
-            let scale = if background.size == BackgroundSize::Cover {
-                horizontal.max(vertical)
-            } else {
-                horizontal.min(vertical)
-            };
-            (natural_width * scale, natural_height * scale)
+            fitted(background.size == BackgroundSize::Cover)
         }
         BackgroundSize::Explicit(width, height) => {
             let width = width.resolve(area.width, font_size);
@@ -13579,7 +13586,7 @@ fn background_placement(
                 (None, Some(height), Some(_)) => (height * natural_width / natural_height, height),
                 (Some(width), None, None) => (width, area.height),
                 (None, Some(height), None) => (area.width, height),
-                (None, None, _) => (natural_width, natural_height),
+                (None, None, _) => auto,
             }
         }
     };
@@ -15588,6 +15595,68 @@ fn glyph_rows(character: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_background_with_only_a_ratio_fits_its_area() {
+        let layer = |size: BackgroundSize| BackgroundLayer {
+            image: LayerImage::None,
+            resolution: 1.0,
+            size,
+            position: (crate::css::Length::px(0.0), crate::css::Length::px(0.0)),
+            repeat: crate::css::BackgroundRepeat { x: false, y: false },
+            mode: crate::css::MaskMode::MatchSource,
+            composite: crate::css::MaskComposite::Add,
+            clip: crate::css::MaskBox::BorderBox,
+            origin: crate::css::MaskBox::BorderBox,
+            mask_insets: None,
+        };
+        let mut ratio = Image::new(40, 20);
+        ratio.ratio_only = true;
+        let sized = Image::new(40, 20);
+        let place = |width: f32, height: f32, image: &Image, size: BackgroundSize| {
+            let area = Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            };
+            let tile = background_placement(area, Some(image), &layer(size), 16.0);
+            (tile.width, tile.height)
+        };
+        assert_eq!(
+            place(200.0, 50.0, &ratio, BackgroundSize::Auto),
+            (100.0, 50.0)
+        );
+        assert_eq!(
+            place(50.0, 200.0, &ratio, BackgroundSize::Auto),
+            (50.0, 25.0)
+        );
+        assert_eq!(
+            place(200.0, 50.0, &sized, BackgroundSize::Auto),
+            (40.0, 20.0)
+        );
+        let explicit = |width: crate::css::Length, height: crate::css::Length| {
+            BackgroundSize::Explicit(width, height)
+        };
+        assert_eq!(
+            place(
+                200.0,
+                50.0,
+                &ratio,
+                explicit(crate::css::Length::Auto, crate::css::Length::px(30.0))
+            ),
+            (60.0, 30.0)
+        );
+        assert_eq!(
+            place(
+                200.0,
+                50.0,
+                &ratio,
+                explicit(crate::css::Length::Auto, crate::css::Length::Auto)
+            ),
+            (100.0, 50.0)
+        );
+    }
+
     #[test]
     fn a_video_frame_takes_a_whole_number_of_device_pixels_from_its_fitted_offset() {
         // a 16:9 frame contained in a 3464 by 1948 box at 56, 78

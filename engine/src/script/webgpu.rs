@@ -673,6 +673,7 @@ impl GpuCanvasContextState {
         };
         let image = std::sync::Arc::new(crate::image::Image {
             levels: Default::default(),
+            ratio_only: false,
             width,
             height,
             pixels,

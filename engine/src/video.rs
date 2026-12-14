@@ -3403,6 +3403,7 @@ fn to_picture(frame: VideoFrame, planed: bool) -> Option<Picture> {
     let image = match &surface {
         Some(_) if planed && width > 0 && height > 0 => Image {
             levels: Default::default(),
+            ratio_only: false,
             width,
             height,
             pixels: Vec::new(),
@@ -3440,6 +3441,7 @@ fn to_image(width: u32, height: u32, bgra: &[u8]) -> Option<Image> {
         .collect();
     Some(Image {
         levels: Default::default(),
+        ratio_only: false,
         width,
         height,
         pixels,
@@ -9139,6 +9141,7 @@ mod tests {
         let picture = Picture {
             image: Arc::new(Image {
                 levels: Default::default(),
+                ratio_only: false,
                 width: 1,
                 height: 1,
                 pixels: Vec::new(),

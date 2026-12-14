@@ -17,6 +17,8 @@ pub(crate) struct Image {
     pub(crate) height: u32,
     pub(crate) pixels: Vec<Color>,
     pub(crate) levels: Levels,
+    // an svg that gives neither a width nor a height has a ratio but no size of its own
+    pub(crate) ratio_only: bool,
 }
 
 // the picture's mip chain, halved down to a pixel the first time a draw shrinks it past half;
@@ -49,6 +51,7 @@ impl Image {
             height,
             pixels: vec![Color::transparent(); width as usize * height as usize],
             levels: Levels::default(),
+            ratio_only: false,
         }
     }
 
@@ -106,6 +109,7 @@ impl Image {
             height,
             pixels,
             levels: Levels::default(),
+            ratio_only: false,
         })
     }
 
@@ -403,14 +407,15 @@ fn parse_svg_document(
             "SVG view box must be positive and finite".to_string(),
         ));
     }
-    let mut raw_width = root
-        .attr("width")
-        .and_then(parse_scalar)
-        .unwrap_or(view_width);
-    let mut raw_height = root
-        .attr("height")
-        .and_then(parse_scalar)
-        .unwrap_or(view_height);
+    // a side the root leaves out follows the other through the view box's ratio
+    let declared_width = root.attr("width").and_then(parse_scalar);
+    let declared_height = root.attr("height").and_then(parse_scalar);
+    let (mut raw_width, mut raw_height) = match (declared_width, declared_height) {
+        (Some(width), Some(height)) => (width, height),
+        (Some(width), None) => (width, width * view_height / view_width),
+        (None, Some(height)) => (height * view_width / view_height, height),
+        (None, None) => (view_width, view_height),
+    };
     if view_box.is_some()
         && raw_width.is_finite()
         && raw_height.is_finite()
@@ -436,6 +441,14 @@ fn parse_svg_document(
         return Err(ImageError("SVG image is too large".to_string()));
     }
     Ok((document, root_node, width, height))
+}
+
+// whether an svg root leaves both its width and its height to its user
+fn svg_has_ratio_only(document: &Document, root: crate::dom::NodeId) -> bool {
+    document.element(root).is_some_and(|root| {
+        root.attr("width").and_then(parse_scalar).is_none()
+            && root.attr("height").and_then(parse_scalar).is_none()
+    })
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -472,6 +485,7 @@ fn build_svg_scene(
 pub(crate) fn parse_svg(source: &str) -> Result<Image, ImageError> {
     let (document, root_node, width, height) = parse_svg_document(source)?;
     let mut image = Image::new(width, height);
+    image.ratio_only = svg_has_ratio_only(&document, root_node);
     let stylesheet = empty_svg_stylesheet()?;
     let scene = build_svg_scene(&document, &stylesheet, root_node, width, height)?;
     crate::svg::rasterize(&scene, &mut image, crate::svg::IDENTITY);
@@ -545,6 +559,27 @@ mod tests {
         let (rgba, size) = rasterize_icon(&png, 16).expect("PNG icon");
         assert_eq!((rgba.len(), size), (16 * 16 * 4, 16));
         assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn an_svg_side_left_out_follows_the_view_box_ratio() {
+        let size = |source: &str| {
+            let image = parse_svg(source).expect("svg should parse");
+            (image.width, image.height, image.ratio_only)
+        };
+        assert_eq!(size(r#"<svg viewBox="0 0 40 20"></svg>"#), (40, 20, true));
+        assert_eq!(
+            size(r#"<svg width="24" viewBox="0 0 48 24"></svg>"#),
+            (24, 12, false)
+        );
+        assert_eq!(
+            size(r#"<svg height="30" viewBox="0 0 48 24"></svg>"#),
+            (60, 30, false)
+        );
+        assert_eq!(
+            size(r#"<svg width="10" height="30" viewBox="0 0 48 24"></svg>"#),
+            (10, 30, false)
+        );
     }
 
     #[test]

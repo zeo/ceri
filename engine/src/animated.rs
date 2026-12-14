@@ -200,6 +200,7 @@ impl Animation {
         }
         self.current = Arc::new(Image {
             levels: Default::default(),
+            ratio_only: false,
             width: self.width,
             height: self.height,
             pixels: self
