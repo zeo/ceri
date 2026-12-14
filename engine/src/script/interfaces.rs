@@ -945,7 +945,11 @@ static INTERFACES: &[Interface] = &[
         parent: "HTMLElement",
         members: &[
             ("elements", ReadOnly),
+            ("length", ReadOnly),
             ("requestSubmit", Method(0)),
+            ("submit", Method(0)),
+            ("target", Attr("target")),
+            ("acceptCharset", Attr("accept-charset")),
             ("reset", Method(0)),
             ("checkValidity", Method(0)),
             ("reportValidity", Method(0)),
@@ -2677,6 +2681,15 @@ impl ScriptRuntime {
                     self.document
                         .borrow()
                         .options(node)
+                        .unwrap_or_default()
+                        .len() as f64,
+                )
+            }
+            ("length", Access::Get) if self.document.borrow().form_controls(node).is_some() => {
+                Value::Number(
+                    self.document
+                        .borrow()
+                        .form_controls(node)
                         .unwrap_or_default()
                         .len() as f64,
                 )

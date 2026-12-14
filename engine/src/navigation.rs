@@ -8605,6 +8605,47 @@ mod tests {
     }
 
     #[test]
+    fn form_submit_skips_validation_and_the_submit_event() {
+        let mut resources = bundle(
+            r#"<form id="search" action="/results.html" target="_self" accept-charset="utf-8"><input name="q" value="ceri"><input name="need" required></form><script>
+            document.getElementById("search").addEventListener("submit", () => sessionStorage.setItem("fired", "yes"));
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/results.html",
+                "text/html",
+                br#"<p id="status"></p><script>document.getElementById("status").textContent = location.search + "|" + sessionStorage.getItem("fired");</script>"#.to_vec(),
+            )
+            .expect("results page should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("form page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const form = document.getElementById("search"); [form.length, form.target, form.acceptCharset].join(",")"#
+                )
+                .expect("form should read"),
+            "2,_self,utf-8"
+        );
+        browser
+            .evaluate_script(r#"document.getElementById("search").submit()"#)
+            .expect("submit should run");
+        assert_eq!(browser.current_url().unwrap().path(), "/results.html");
+        let document = browser.document().expect("results document should exist");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("?q=ceri&need=|null")
+        );
+    }
+
+    #[test]
     fn form_get_submission_navigates_packaged_origin_without_a_listener() {
         let mut resources = bundle(
             r#"<form id="search" action="/results.html" method="get"><input name="q" value="rust browser"><button id="submit" type="submit">search</button></form>"#,

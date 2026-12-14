@@ -2005,6 +2005,7 @@ impl Tracer {
             | Builtin::SelectAdd(h)
             | Builtin::SelectItem(h)
             | Builtin::SelectRemove(h)
+            | Builtin::ElementSubmit(h)
             | Builtin::ElementReset(h)
             | Builtin::ElementCheckValidity(h)
             | Builtin::ElementReportValidity(h)

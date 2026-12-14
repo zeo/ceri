@@ -1059,6 +1059,7 @@ enum Builtin {
     ElementFocus(ElementHandle),
     ElementBlur(ElementHandle),
     ElementRequestSubmit(ElementHandle),
+    ElementSubmit(ElementHandle),
     ElementReset(ElementHandle),
     ElementCheckValidity(ElementHandle),
     ElementReportValidity(ElementHandle),
@@ -6604,6 +6605,7 @@ impl ScriptRuntime {
             "setSelectionRange" => bound(Builtin::ElementSetSelectionRange),
             "setRangeText" => bound(Builtin::ElementSetRangeText),
             "requestSubmit" if is_named("form") => bound(Builtin::ElementRequestSubmit),
+            "submit" if is_named("form") => bound(Builtin::ElementSubmit),
             "reset" if is_named("form") => bound(Builtin::ElementReset),
             "checkValidity" => bound(Builtin::ElementCheckValidity),
             "reportValidity" => bound(Builtin::ElementReportValidity),
@@ -10524,6 +10526,7 @@ impl ScriptRuntime {
             | Builtin::ElementDeleteData(_)
             | Builtin::ElementReplaceData(_)
             | Builtin::ElementRequestSubmit(_)
+            | Builtin::ElementSubmit(_)
             | Builtin::ElementReset(_)
             | Builtin::ElementCheckValidity(_)
             | Builtin::ElementReportValidity(_)
@@ -11394,6 +11397,11 @@ impl ScriptRuntime {
                 let node = handle.id;
                 self.request_submit(node)?;
 
+                Ok(Value::Undefined)
+            }
+            // submit() skips validation and the submit event that requestSubmit() goes through
+            Builtin::ElementSubmit(handle) => {
+                self.submit_form(handle.id)?;
                 Ok(Value::Undefined)
             }
             Builtin::ElementReset(handle) => {
