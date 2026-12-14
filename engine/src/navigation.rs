@@ -10150,6 +10150,44 @@ mod tests {
     }
 
     #[test]
+    fn option_builds_an_option_and_observer_entries_belong_to_their_interfaces() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="d" style="height:10px"></div><select id="s"></select><p id="out"></p><script>
+            const r = [];
+            const o = new Option('a', 'b', false, true), p = new Option('x', undefined, true), q = new Option();
+            r.push(o instanceof HTMLOptionElement, o.text, o.value, o.selected, o.defaultSelected, p.value, p.selected, p.defaultSelected, q.outerHTML, Option.prototype === HTMLOptionElement.prototype, Option.name, Option.length);
+            document.getElementById('s').add(o); document.getElementById('s').add(p); r.push(document.getElementById('s').value);
+            r.push('intersectionRatio' in IntersectionObserverEntry.prototype, 'isIntersecting' in IntersectionObserverEntry.prototype, 'contentRect' in ResizeObserverEntry.prototype, 'addedNodes' in MutationRecord.prototype);
+            try { new IntersectionObserverEntry({}); r.push('constructed'); } catch (e) { r.push(e.constructor.name); }
+            try { IntersectionObserverEntry.prototype.intersectionRatio; r.push('read'); } catch (e) { r.push(e.constructor.name); }
+            const done = [];
+            new MutationObserver(list => done.push('m:' + (list[0] instanceof MutationRecord) + ':' + Object.prototype.toString.call(list[0]))).observe(document.getElementById('d'), { attributes: true });
+            document.getElementById('d').setAttribute('title', 't');
+            new IntersectionObserver(list => { done.push('i:' + (list[0] instanceof IntersectionObserverEntry) + ':' + list[0].isIntersecting); }).observe(document.getElementById('d'));
+            new ResizeObserver(list => { done.push('r:' + (list[0] instanceof ResizeObserverEntry) + ':' + list[0].contentRect.height); }).observe(document.getElementById('d'));
+            globalThis.report = () => r.join(',') + ' ' + done.sort().join(' ');
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(16).expect("rendering step");
+        assert_eq!(
+            browser
+                .evaluate_script("report()")
+                .expect("output should read"),
+            "true,a,b,true,false,x,false,true,<option></option>,true,Option,0,b,true,true,true,true,TypeError,TypeError i:true:true m:true:[object MutationRecord] r:true:10"
+        );
+    }
+
+    #[test]
     fn a_stretched_size_fills_the_containing_block_less_the_margins() {
         let mut browser = Browser::new(bundle(
             r#"<style>body{margin:0}.p{width:300px;height:200px;display:flex;flex-direction:column;align-items:flex-start}.c{margin:10px}</style>

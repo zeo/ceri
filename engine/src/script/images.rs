@@ -377,6 +377,41 @@ impl ScriptRuntime {
         }
         Ok(self.node_value(node))
     }
+
+    // new Option(text, value, defaultSelected, selected)
+    pub(super) fn construct_option(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let text = match argument(0) {
+            Value::Undefined => String::new(),
+            value => self.coerce_string(value)?,
+        };
+        let value = match argument(1) {
+            Value::Undefined => None,
+            value => Some(self.coerce_string(value)?),
+        };
+        let node = self.document.borrow_mut().create_element("option");
+        {
+            let mut document = self.document.borrow_mut();
+            if !text.is_empty() {
+                let child = document.create_text(text);
+                document
+                    .append_child(node, child)
+                    .expect("a new option takes a text child");
+            }
+            if let Some(value) = value {
+                document.set_attribute(node, "value", value);
+            }
+            if argument(2).truthy() {
+                document.set_attribute(node, "selected", String::new());
+            }
+        }
+        // the selected argument alone decides whether it starts selected
+        let selected = argument(3).truthy();
+        if selected || argument(2).truthy() {
+            self.set_option_selected_state(node, selected, true);
+        }
+        Ok(self.node_value(node))
+    }
 }
 
 fn natural_size(image: &Image, density: f32) -> (u32, u32) {

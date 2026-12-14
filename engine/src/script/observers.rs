@@ -512,6 +512,16 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
+    // what an observer reports, an object of the interface that names it
+    fn observer_entry(&self, interface: &str, entry: Value) -> Value {
+        if let Value::Object(object) = &entry {
+            object
+                .borrow_mut()
+                .set_prototype(Some(self.intrinsics.hosts[interface].clone()));
+        }
+        entry
+    }
+
     fn mutation_record(&self, entry: &MutationEntry, options: &MutationOptions) -> Value {
         let document = self.document.borrow();
         let node = |id: Option<NodeId>| {
@@ -568,17 +578,20 @@ impl ScriptRuntime {
                 },
             ),
         };
-        plain_object([
-            ("type".to_string(), Value::String(kind.into())),
-            ("target".to_string(), node(Some(entry.target))),
-            ("addedNodes".to_string(), added),
-            ("removedNodes".to_string(), removed),
-            ("previousSibling".to_string(), previous),
-            ("nextSibling".to_string(), next),
-            ("attributeName".to_string(), name),
-            ("attributeNamespace".to_string(), Value::Null),
-            ("oldValue".to_string(), old),
-        ])
+        self.observer_entry(
+            "MutationRecord",
+            plain_object([
+                ("type".to_string(), Value::String(kind.into())),
+                ("target".to_string(), node(Some(entry.target))),
+                ("addedNodes".to_string(), added),
+                ("removedNodes".to_string(), removed),
+                ("previousSibling".to_string(), previous),
+                ("nextSibling".to_string(), next),
+                ("attributeName".to_string(), name),
+                ("attributeNamespace".to_string(), Value::Null),
+                ("oldValue".to_string(), old),
+            ]),
+        )
     }
 
     // the options of the first registration of an observer that wants this mutation
@@ -782,7 +795,7 @@ impl ScriptRuntime {
                 continue;
             }
             *last = size;
-            entries.push(plain_object([
+            let entry = plain_object([
                 ("target".to_string(), self.node_value(node)),
                 ("contentRect".to_string(), self.rect_object(content)),
                 (
@@ -800,7 +813,8 @@ impl ScriptRuntime {
                         content.height * self.viewport.device_pixel_ratio,
                     ),
                 ),
-            ]));
+            ]);
+            entries.push(self.observer_entry("ResizeObserverEntry", entry));
         }
         entries
     }
@@ -877,7 +891,7 @@ impl ScriptRuntime {
             }
             *previous_index = threshold_index;
             *previous_intersecting = intersecting;
-            entries.push(plain_object([
+            let entry = plain_object([
                 ("time".to_string(), Value::Number(self.clock as f64)),
                 (
                     "rootBounds".to_string(),
@@ -891,7 +905,8 @@ impl ScriptRuntime {
                 ("isIntersecting".to_string(), Value::Bool(intersecting)),
                 ("intersectionRatio".to_string(), Value::Number(ratio)),
                 ("target".to_string(), self.node_value(node)),
-            ]));
+            ]);
+            entries.push(self.observer_entry("IntersectionObserverEntry", entry));
         }
         entries
     }

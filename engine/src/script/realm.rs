@@ -427,6 +427,42 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
     ("AbortController", &["signal"]),
     ("Storage", &["length"]),
     ("Crypto", &["subtle"]),
+    (
+        "IntersectionObserverEntry",
+        &[
+            "time",
+            "rootBounds",
+            "boundingClientRect",
+            "intersectionRect",
+            "isIntersecting",
+            "intersectionRatio",
+            "target",
+        ],
+    ),
+    (
+        "ResizeObserverEntry",
+        &[
+            "target",
+            "contentRect",
+            "borderBoxSize",
+            "contentBoxSize",
+            "devicePixelContentBoxSize",
+        ],
+    ),
+    (
+        "MutationRecord",
+        &[
+            "type",
+            "target",
+            "addedNodes",
+            "removedNodes",
+            "previousSibling",
+            "nextSibling",
+            "attributeName",
+            "attributeNamespace",
+            "oldValue",
+        ],
+    ),
 ];
 
 // interfaces whose objects answer their methods themselves, each with the interface it
@@ -608,6 +644,9 @@ const HOST_INTERFACES: &[&str] = &[
     "ImageBitmap",
     "VisualViewport",
     "ViewTransition",
+    "IntersectionObserverEntry",
+    "ResizeObserverEntry",
+    "MutationRecord",
 ];
 
 pub(super) type BufferObjectMap =

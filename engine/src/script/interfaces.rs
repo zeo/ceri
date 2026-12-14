@@ -1563,6 +1563,7 @@ pub(super) fn create(
     // the legacy factories share their element's prototype rather than owning one
     let factories = [
         ("Image", "HTMLImageElement"),
+        ("Option", "HTMLOptionElement"),
         #[cfg(feature = "media")]
         ("Audio", "HTMLAudioElement"),
     ];
@@ -3851,6 +3852,9 @@ impl ScriptRuntime {
         }
         if interface == "Image" {
             return self.construct_image(&arguments);
+        }
+        if interface == "Option" {
+            return self.construct_option(&arguments);
         }
         if interface == "Audio" {
             return self.construct_audio_element(&arguments);
