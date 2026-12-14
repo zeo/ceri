@@ -2472,7 +2472,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn node_list(&self, nodes: Vec<NodeId>) -> Value {
-        Value::NodeList(Rc::new(
+        Value::NodeList(NodeListData::fixed(
             nodes
                 .into_iter()
                 .map(|node| self.node_handle(node))

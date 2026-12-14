@@ -27,6 +27,11 @@ pub(super) enum VmIterator {
         values: Vec<Value>,
         index: usize,
     },
+    // a node list read again at each step, since a live one changes as the loop runs
+    Nodes {
+        list: super::NodeListHandle,
+        index: usize,
+    },
     Keys {
         keys: Rc<[JsStr]>,
         index: usize,
@@ -50,6 +55,7 @@ impl VmIterator {
                     tracer.trace_value(value);
                 }
             }
+            Self::Nodes { list, .. } => tracer.trace_value(&Value::NodeList(list.clone())),
             Self::Keys { object, .. } => tracer.trace_value(object),
             Self::Object { iterator, next } => {
                 tracer.trace_value(iterator);
@@ -4108,6 +4114,10 @@ impl ScriptRuntime {
                 values: self.token_list_values(handle, "rel"),
                 index: 0,
             }),
+            Value::NodeList(list) => Ok(VmIterator::Nodes {
+                list: list.clone(),
+                index: 0,
+            }),
             other => match host_iterable_values(other) {
                 Some(values) => Ok(VmIterator::List { values, index: 0 }),
                 None => Err(self.not_iterable(callsite, other)),
@@ -4444,6 +4454,14 @@ impl ScriptRuntime {
                 return Ok(array.borrow().iter().cloned().map(Value::filled).collect());
             }
             Value::Array(_) => {}
+            Value::NodeList(list) => {
+                return Ok(self
+                    .list_nodes(list)
+                    .iter()
+                    .cloned()
+                    .map(Value::Element)
+                    .collect());
+            }
             other if !matches!(other, Value::Object(_)) => {
                 if let Some(values) = host_iterable_values(other) {
                     return Ok(values);
@@ -4491,6 +4509,19 @@ fn step_state(
                     Some(value) => {
                         *index += 1;
                         Some(value)
+                    }
+                    None => {
+                        *borrowed = VmIterator::Done;
+                        None
+                    }
+                });
+            }
+            VmIterator::Nodes { list, index } => {
+                let node = runtime.list_nodes(list).get(*index).cloned();
+                return Ok(match node {
+                    Some(node) => {
+                        *index += 1;
+                        Some(Value::Element(node))
                     }
                     None => {
                         *borrowed = VmIterator::Done;
@@ -4630,7 +4661,6 @@ fn host_iterable_values(value: &Value) -> Option<Vec<Value>> {
     };
     Some(match value {
         Value::Array(values) => values.borrow().iter().cloned().map(Value::filled).collect(),
-        Value::NodeList(nodes) => nodes.iter().cloned().map(Value::Element).collect(),
         Value::String(string) => {
             if let Some(units) = string.surrogate_units() {
                 let mut out = Vec::with_capacity(units.len());

@@ -4489,7 +4489,7 @@ impl ScriptRuntime {
         match native {
             Native::Dom(member) => self.call_dom(*member, this, arguments),
             Native::HtmlCollectionLength => match this {
-                Value::NodeList(nodes) => Ok(Value::Number(nodes.len() as f64)),
+                Value::NodeList(nodes) => Ok(Value::Number(self.list_nodes(&nodes).len() as f64)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
             Native::WindowGetter(name) => self.get_property(&Value::Window, name),

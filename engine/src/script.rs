@@ -610,7 +610,29 @@ impl std::ops::DerefMut for ArrayData {
     }
 }
 // named properties set on arrays, keyed by allocation while the array is alive
-type NodeListHandle = Rc<Vec<ElementHandle>>;
+type NodeListHandle = Rc<NodeListData>;
+
+struct NodeListData {
+    nodes: RefCell<Vec<ElementHandle>>,
+    // the node whose children a live list shows and whether it keeps only the elements,
+    // read again whenever the document has changed since
+    live: Option<(NodeId, bool)>,
+    version: Cell<u64>,
+}
+
+impl NodeListData {
+    fn fixed(nodes: Vec<ElementHandle>) -> NodeListHandle {
+        Rc::new(Self {
+            nodes: RefCell::new(nodes),
+            live: None,
+            version: Cell::new(0),
+        })
+    }
+
+    fn current(&self) -> std::cell::Ref<'_, Vec<ElementHandle>> {
+        self.nodes.borrow()
+    }
+}
 type IteratorHandle = Rc<RefCell<IteratorData>>;
 type ErrorHandle = Rc<ErrorData>;
 type LocationHandle = Rc<RefCell<AppUrl>>;
@@ -1591,7 +1613,8 @@ pub struct ScriptRuntime {
     interactive_at: f64,
     loaded_at: f64,
     inline_modules: u64,
-    option_lists: RefCell<Vec<(std::rc::Weak<Vec<ElementHandle>>, NodeId)>>,
+    option_lists: RefCell<Vec<(std::rc::Weak<NodeListData>, NodeId)>>,
+    child_lists: RefCell<HashMap<(NodeId, bool), std::rc::Weak<NodeListData>>>,
     // nonces a script set through the property, each with the attribute it then had, since
     // the property keeps its own value until the attribute changes
     nonces: HashMap<NodeId, (String, Option<String>)>,
@@ -2969,6 +2992,7 @@ impl ScriptRuntime {
             loaded_at: 0.0,
             inline_modules: 0,
             option_lists: RefCell::default(),
+            child_lists: RefCell::default(),
             nonces: HashMap::default(),
             cors_images: HashMap::default(),
             document_writes: HashMap::default(),
@@ -7264,7 +7288,7 @@ impl ScriptRuntime {
                 }
             },
             Value::NodeList(nodes) => match property {
-                "length" => Ok(Value::Number(nodes.len() as f64)),
+                "length" => Ok(Value::Number(self.list_nodes(&nodes).len() as f64)),
                 "item" => Ok(Value::builtin(Builtin::NodeListItem(nodes))),
                 "add" | "remove" if self.select_of_options(&nodes).is_some() => {
                     let select = self.select_of_options(&nodes).expect("checked above");
@@ -7282,7 +7306,8 @@ impl ScriptRuntime {
                     let index = property.parse::<usize>().map_err(|_| {
                         runtime_error(format!("NodeList has no property {property}"))
                     })?;
-                    Ok(nodes
+                    Ok(self
+                        .list_nodes(&nodes)
                         .get(index)
                         .cloned()
                         .map(Value::Element)
@@ -7329,7 +7354,8 @@ impl ScriptRuntime {
                 if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
                     return Ok(Value::Undefined);
                 }
-                Ok(nodes
+                Ok(self
+                    .list_nodes(&nodes)
                     .get(index as usize)
                     .cloned()
                     .map(Value::Element)
@@ -8190,27 +8216,54 @@ impl ScriptRuntime {
     }
 
     fn element_child_nodes(&self, handle: &ElementHandle) -> Value {
-        let children = self.document.borrow().children(handle.id).to_vec();
-        Value::NodeList(Rc::new(
-            children
-                .into_iter()
-                .map(|child| self.node_handle(child))
-                .collect(),
-        ))
+        Value::NodeList(self.child_list(handle.id, false))
     }
 
     fn element_children(&self, handle: &ElementHandle) -> Value {
-        let children = self
-            .document
-            .borrow()
-            .element_children(handle.id)
-            .collect::<Vec<_>>();
-        Value::NodeList(Rc::new(
-            children
-                .into_iter()
-                .map(|child| self.node_handle(child))
-                .collect(),
-        ))
+        Value::NodeList(self.child_list(handle.id, true))
+    }
+
+    // a node gives the same live list each time its children are asked for
+    fn child_list(&self, parent: NodeId, elements: bool) -> NodeListHandle {
+        let mut lists = self.child_lists.borrow_mut();
+        if let Some(list) = lists
+            .get(&(parent, elements))
+            .and_then(std::rc::Weak::upgrade)
+        {
+            return list;
+        }
+        let list = Rc::new(NodeListData {
+            nodes: RefCell::default(),
+            live: Some((parent, elements)),
+            version: Cell::new(u64::MAX),
+        });
+        if lists.len() >= 64 {
+            lists.retain(|_, list| list.strong_count() > 0);
+        }
+        lists.insert((parent, elements), Rc::downgrade(&list));
+        list
+    }
+
+    fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
+        if let Some((parent, elements)) = list.live {
+            let version = self.document.borrow().version();
+            if list.version.get() != version {
+                let children = {
+                    let document = self.document.borrow();
+                    if elements {
+                        document.element_children(parent).collect::<Vec<_>>()
+                    } else {
+                        document.children(parent).to_vec()
+                    }
+                };
+                *list.nodes.borrow_mut() = children
+                    .into_iter()
+                    .map(|child| self.node_handle(child))
+                    .collect();
+                list.version.set(version);
+            }
+        }
+        list.nodes.borrow()
     }
 
     fn is_focusable(&self, node: NodeId) -> bool {
@@ -8761,7 +8814,7 @@ impl ScriptRuntime {
             .filter(|option| !selected || self.is_option_selected(*option))
             .map(|option| self.node_handle(option))
             .collect();
-        let nodes = Rc::new(nodes);
+        let nodes = NodeListData::fixed(nodes);
         if !selected {
             let mut lists = self.option_lists.borrow_mut();
             lists.retain(|(list, _)| list.strong_count() > 0);
@@ -8788,7 +8841,7 @@ impl ScriptRuntime {
             .into_iter()
             .map(|node| self.node_handle(node))
             .collect();
-        Value::NodeList(Rc::new(nodes))
+        Value::NodeList(NodeListData::fixed(nodes))
     }
 
     fn set_option_selected_state(&mut self, node: NodeId, selected: bool, dirty: bool) {
@@ -10716,7 +10769,7 @@ impl ScriptRuntime {
                     .into_iter()
                     .map(|node| self.node_handle(node))
                     .collect();
-                Ok(Value::NodeList(Rc::new(nodes)))
+                Ok(Value::NodeList(NodeListData::fixed(nodes)))
             }
             Builtin::DocumentCreateElement => {
                 let name = arguments
@@ -11828,7 +11881,8 @@ impl ScriptRuntime {
                     .map(Value::number)
                     .transpose()?
                     .unwrap_or(0.0);
-                Ok(nodes
+                Ok(self
+                    .list_nodes(&nodes)
                     .get(operations::to_uint32_number(index) as usize)
                     .cloned()
                     .map(Value::Element)
@@ -11842,29 +11896,35 @@ impl ScriptRuntime {
                     ));
                 }
                 let this = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                for (index, node) in nodes.iter().enumerate() {
+                let mut index = 0;
+                while let Some(node) = self.list_nodes(&nodes).get(index).cloned() {
                     self.call_function(
                         callback.clone(),
                         this.clone(),
                         vec![
-                            Value::Element(node.clone()),
+                            Value::Element(node),
                             Value::Number(index as f64),
                             Value::NodeList(nodes.clone()),
                         ],
                     )?;
+                    index += 1;
                 }
                 Ok(Value::Undefined)
             }
             Builtin::NodeListKeys(nodes) => Ok(iterator_value(
-                (0..nodes.len())
+                (0..self.list_nodes(&nodes).len())
                     .map(|index| Value::Number(index as f64))
                     .collect(),
             )),
             Builtin::NodeListValues(nodes) => Ok(iterator_value(
-                nodes.iter().cloned().map(Value::Element).collect(),
+                self.list_nodes(&nodes)
+                    .iter()
+                    .cloned()
+                    .map(Value::Element)
+                    .collect(),
             )),
             Builtin::NodeListEntries(nodes) => Ok(iterator_value(
-                nodes
+                self.list_nodes(&nodes)
                     .iter()
                     .enumerate()
                     .map(|(index, node)| {
@@ -12965,7 +13025,7 @@ impl ScriptRuntime {
                     .into_iter()
                     .map(|node| self.node_handle(node))
                     .collect();
-                Ok(Value::NodeList(Rc::new(nodes)))
+                Ok(Value::NodeList(NodeListData::fixed(nodes)))
             }
             Builtin::IteratorNext(iterator) => {
                 let mut iterator = iterator.borrow_mut();
@@ -20656,6 +20716,7 @@ impl ScriptRuntime {
             loaded_at: _,
             inline_modules: _,
             option_lists: _,
+            child_lists: _,
             nonces: _,
             cors_images: _,
             document_writes: _,

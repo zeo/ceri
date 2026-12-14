@@ -1788,7 +1788,7 @@ impl Tracer {
             | Value::AnimatedClass(handle) => self.trace_element(handle),
             Value::NodeList(list) => {
                 if self.visit_rc(list) {
-                    for handle in list.iter() {
+                    for handle in list.current().iter() {
                         self.trace_element(handle);
                     }
                 }
@@ -2061,7 +2061,7 @@ impl Tracer {
             | Builtin::NodeListValues(list)
             | Builtin::NodeListEntries(list) => {
                 if self.visit_rc(list) {
-                    for handle in list.iter() {
+                    for handle in list.current().iter() {
                         self.trace_element(handle);
                     }
                 }

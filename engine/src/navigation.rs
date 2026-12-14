@@ -10150,6 +10150,45 @@ mod tests {
     }
 
     #[test]
+    fn child_lists_stay_the_same_object_and_follow_the_tree() {
+        let mut browser = Browser::new(bundle(
+            r#"<form id="f"><input name="a"></form><div id="d"><b>1</b></div><div id="r"><i>1</i><i>2</i><i>3</i><i>4</i></div><div id="e"><i>1</i><i>2</i><i>3</i><i>4</i></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"(() => {
+                    const r = [];
+                    const d = document.getElementById('d');
+                    const kids = d.childNodes, els = d.children;
+                    r.push(d.childNodes === kids, d.children === els, kids !== els);
+                    d.appendChild(document.createElement('b'));
+                    d.appendChild(document.createTextNode('t'));
+                    r.push(kids.length, els.length, kids.item(2).nodeName, els[1].nodeName);
+                    const q = document.querySelectorAll('b');
+                    d.appendChild(document.createElement('b'));
+                    r.push(q.length, document.querySelectorAll('b') === q);
+                    const root = document.getElementById('r'); let n = 0;
+                    for (const k of root.childNodes) { root.removeChild(k); n++; }
+                    r.push(n, root.childNodes.length);
+                    const e = document.getElementById('e'); n = 0;
+                    e.childNodes.forEach(k => { e.removeChild(k); n++; });
+                    r.push(n, e.childNodes.length);
+                    const f = document.createElement('div'); f.innerHTML = '<i></i><i></i>'; n = 0;
+                    for (const k of f.children) { if (n++ < 3) f.appendChild(document.createElement('b')); }
+                    r.push(n, Array.from(f.children).length, [...f.childNodes].length, typeof f.childNodes[5]);
+                    return r.join(',');
+                    })()"#
+                )
+                .expect("lists should read"),
+            "true,true,true,3,2,#text,B,2,false,2,2,2,2,5,5,5,undefined"
+        );
+    }
+
+    #[test]
     fn logical_declarations_and_svg_geometry_reach_computed_style() {
         let mut browser = Browser::new(bundle(
             r#"<style>#b { contain-intrinsic-height: 50px } #b2 { contain-intrinsic-block-size: 70px } #b2 { contain-intrinsic-height: 60px }</style><div id="a" style="contain-intrinsic-block-size: 100px; overscroll-behavior-inline: contain"></div><div id="b" style="contain-intrinsic-block-size: 80px"></div><div id="b2"></div><div id="v" style="writing-mode: vertical-rl; contain-intrinsic-block-size: 9px; margin-inline-start: 3px"></div><svg><rect id="ra" x="1" y="2" rx="3" ry="4"/><use id="u" x="1" y="2"/><text id="t" x="1" y="2">a</text><ellipse id="e" cx="1" cy="2" rx="3" ry="4"/><circle id="c" cx="10%" r="1e1" stroke-width="2" stroke-dashoffset="3" stroke="currentcolor" color="red" fill="blue"/></svg>"#,
