@@ -18,29 +18,46 @@ thread_local! {
     static PHASES: RefCell<Vec<Phase>> = const { RefCell::new(Vec::new()) };
     // the nested time of each open scope, innermost last
     static OPEN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    // script functions seen running at each sample: how often each was the innermost, and how
-    // often anywhere on the stack
+    // script functions seen running at each sample: the microseconds each was the innermost,
+    // and the microseconds it was anywhere on the stack
     static SAMPLES: RefCell<std::collections::HashMap<std::rc::Rc<str>, (u64, u64)>> =
         RefCell::new(std::collections::HashMap::default());
+    // when the last sample was taken, or script was last entered from the host
+    static LAST_SAMPLE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 pub fn enabled() -> bool {
     ENABLED.with(Cell::get)
 }
 
-// one sample of the script stack, outermost first, each function named once however deep
-// it recurses
+// script starting to run from the host, so the time before it counts for no function
+pub fn script_entered() {
+    if enabled() {
+        LAST_SAMPLE.with(|last| last.set(Some(Instant::now())));
+    }
+}
+
+// one sample of the script stack, outermost first, weighed by the time since the one before,
+// so the host work a script waits on, such as a layout it forces, counts for that script
 pub fn sample(stack: &[std::rc::Rc<str>]) {
+    let now = Instant::now();
+    let since = LAST_SAMPLE.with(|last| last.replace(Some(now)));
+    let micros = since.map_or(0, |since| now.duration_since(since).as_micros() as u64);
+    sample_weighted(stack, micros.max(1));
+}
+
+// each function named once however deep it recurses
+fn sample_weighted(stack: &[std::rc::Rc<str>], weight: u64) {
     SAMPLES.with(|samples| {
         let mut samples = samples.borrow_mut();
         for (depth, name) in stack.iter().enumerate() {
             if stack[..depth].contains(name) {
                 continue;
             }
-            samples.entry(name.clone()).or_default().1 += 1;
+            samples.entry(name.clone()).or_default().1 += weight;
         }
         if let Some(innermost) = stack.last() {
-            samples.entry(innermost.clone()).or_default().0 += 1;
+            samples.entry(innermost.clone()).or_default().0 += weight;
         }
     });
 }
@@ -116,6 +133,7 @@ pub fn enable(on: bool) {
     PHASES.with(|phases| phases.borrow_mut().clear());
     OPEN.with(|open| open.borrow_mut().clear());
     SAMPLES.with(|samples| samples.borrow_mut().clear());
+    LAST_SAMPLE.with(|last| last.set(None));
 }
 
 // what each phase has added up since collecting began, the most time of its own first: its
@@ -166,7 +184,7 @@ pub fn report(frames: usize) -> String {
         samples.sort_by_key(|(_, (own, total))| std::cmp::Reverse((*own, *total)));
         lines.push(format!(
             "{:<52} {:>7} {:>7}",
-            "script, by samples of its ops", "self %", "total %"
+            "script, by time sampled", "self %", "total %"
         ));
         for (name, (own, total)) in samples.into_iter().take(30) {
             lines.push(format!(
@@ -212,8 +230,8 @@ mod tests {
         enable(true);
         let (outer, inner): (std::rc::Rc<str>, std::rc::Rc<str>) =
             ("outer 1:1".into(), "inner 1:9".into());
-        sample(&[outer.clone(), inner.clone(), inner.clone()]);
-        sample(std::slice::from_ref(&outer));
+        sample_weighted(&[outer.clone(), inner.clone(), inner.clone()], 1);
+        sample_weighted(std::slice::from_ref(&outer), 1);
         let counts = |name: &std::rc::Rc<str>| SAMPLES.with(|samples| samples.borrow()[name]);
         assert_eq!(counts(&outer), (1, 2));
         assert_eq!(counts(&inner), (1, 1));

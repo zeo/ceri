@@ -1123,6 +1123,9 @@ impl ScriptRuntime {
             this
         };
         self.nested_runs += 1;
+        if self.nested_runs == 1 {
+            crate::profile::script_entered();
+        }
         let mirror_base = self.debugger.mirror.len();
         let frame_floor = self.frames.len();
         let stack_floor = self.vm_stack.len();
@@ -1264,6 +1267,9 @@ impl ScriptRuntime {
             return false;
         }
         self.nested_runs += 1;
+        if self.nested_runs == 1 {
+            crate::profile::script_entered();
+        }
         true
     }
 
@@ -2118,6 +2124,9 @@ impl ScriptRuntime {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         self.nested_runs += 1;
+        if self.nested_runs == 1 {
+            crate::profile::script_entered();
+        }
         let mirror_base = self.debugger.mirror.len();
         let frame_floor = self.frames.len();
         let stack_floor = self.vm_stack.len();
