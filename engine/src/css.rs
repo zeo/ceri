@@ -35410,8 +35410,11 @@ mod color5 {
 
     fn parse_color_mix(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
         let parts = top_level_commas(inner)?;
-        let [method, first_str, second_str] = parts.as_slice() else {
-            return None;
+        // with no interpolation method the mix is in oklab (css color 5)
+        let (method, first_str, second_str) = match parts.as_slice() {
+            [method, first, second] => (*method, first, second),
+            [first, second] => ("in oklab", first, second),
+            _ => return None,
         };
         let interp = parse_color_interpolation(method)?;
         let (first, p1) = parse_mix_item(first_str, current, depth)?;

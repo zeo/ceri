@@ -12465,6 +12465,24 @@ bb</pre>
     }
 
     #[test]
+    fn color_mix_without_a_method_mixes_in_oklab() {
+        let mut browser = Browser::new(bundle(r#"<div id="t"></div>"#));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const t = document.getElementById('t'), r = [];
+                    for (const v of ['color-mix(#e0f0ff 24%,transparent)', 'color-mix(red, blue)', 'color-mix(red 25%, blue)', 'color-mix(in oklab, red, blue)']) { r.push(CSS.supports('color', v)); t.style.color = v; r.push(getComputedStyle(t).color); t.style.color = ''; }
+                    r.join(' | ')"#
+                )
+                .expect("colors should read"),
+            "true | rgba(224, 240, 255, 0.239) | true | rgb(140, 83, 162) | true | rgb(81, 71, 210) | true | rgb(140, 83, 162)"
+        );
+    }
+
+    #[test]
     fn ex_cap_and_ic_measure_the_font() {
         let mut browser = Browser::new(bundle(r#"<div id="t" style="font-size:20px"></div>"#));
         browser
