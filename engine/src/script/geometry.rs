@@ -114,8 +114,8 @@ pub(crate) enum WindowMethod {
     MatchMedia,
     MediaAddListener,
     MediaRemoveListener,
-    PropertyValue(Option<NodeId>),
-    ComputedStyleTrap(ComputedStyleTrap, NodeId),
+    PropertyValue(Option<(NodeId, Option<crate::css::PseudoElement>)>),
+    ComputedStyleTrap(ComputedStyleTrap, NodeId, Option<crate::css::PseudoElement>),
     PerformanceNow,
     // a visualViewport getter, by name
     VisualViewport(&'static str),
@@ -441,6 +441,16 @@ const LOGICAL: &[&str] = &[
     "max-inline-size",
     "overflow-inline",
 ];
+
+// the prefixed content-size keywords compute to the plain ones
+fn unprefixed_size(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "-webkit-fit-content" => Some("fit-content"),
+        "-webkit-min-content" => Some("min-content"),
+        "-webkit-max-content" => Some("max-content"),
+        _ => None,
+    }
+}
 
 // colors getComputedStyle resolves, currentcolor and an auto caret against the element's own
 // color even where an ancestor declared them
@@ -1982,6 +1992,13 @@ impl ScriptRuntime {
             }
             return values;
         }
+        for property in ["min-width", "min-height", "max-width", "max-height"] {
+            if let Some(value) = values.get_mut(property)
+                && let Some(plain) = unprefixed_size(value)
+            {
+                *value = plain.to_string();
+            }
+        }
         if !self.min_size_stays_auto(node, pseudo.is_some()) {
             for property in ["min-width", "min-height"] {
                 if let Some(value) = values.get_mut(property)
@@ -2220,6 +2237,13 @@ impl ScriptRuntime {
                 value = resolved;
             }
         }
+        if matches!(
+            property,
+            "min-width" | "min-height" | "max-width" | "max-height"
+        ) && let Some(plain) = unprefixed_size(&value)
+        {
+            value = plain.to_string();
+        }
         if matches!(property, "min-width" | "min-height")
             && value == "auto"
             && !self.min_size_stays_auto(node, false)
@@ -2295,11 +2319,17 @@ impl ScriptRuntime {
         }
     }
 
-    fn ensure_computed_target(&mut self, target: &ObjectHandle, handler: &Value, node: NodeId) {
+    fn ensure_computed_target(
+        &mut self,
+        target: &ObjectHandle,
+        handler: &Value,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+    ) {
         if target.borrow().property("getPropertyValue").is_some() {
             return;
         }
-        let values = self.computed_snapshot(node, None);
+        let values = self.style_snapshot(node, pseudo);
         let populated = self.build_computed_js_object(values);
         *target.borrow_mut() = populated;
         // once materialized, clear the proxy traps so all future operations forward natively
@@ -2308,7 +2338,49 @@ impl ScriptRuntime {
         }
     }
 
-    fn computed_style_object(&mut self, node: NodeId) -> Value {
+    fn style_snapshot(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+    ) -> BTreeMap<String, String> {
+        let mut values = self.computed_snapshot(node, pseudo);
+        // content: normal computes to none on these two
+        if matches!(
+            pseudo,
+            Some(crate::css::PseudoElement::Before | crate::css::PseudoElement::After)
+        ) && values.get("content").is_some_and(|value| value == "normal")
+        {
+            values.insert("content".to_string(), "none".to_string());
+        }
+        values
+    }
+
+    // a pseudo-element's object reads afresh like its element's, from a whole snapshot as the
+    // single-property path knows no pseudo-elements
+    fn live_computed_property(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+        name: &str,
+    ) -> Option<String> {
+        match pseudo {
+            None => self.computed_single_property(node, name),
+            Some(pseudo) => {
+                let name = if name.starts_with("--") {
+                    name.to_string()
+                } else {
+                    name.to_ascii_lowercase()
+                };
+                self.style_snapshot(node, Some(pseudo)).remove(&name)
+            }
+        }
+    }
+
+    fn computed_style_object(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+    ) -> Value {
         let target = Value::Object(new_object(JsObject::default()));
         let mut handler = JsObject::default();
         handler.reserve(6);
@@ -2327,7 +2399,7 @@ impl ScriptRuntime {
             handler.define(
                 name.to_string(),
                 Property::data(self.native_function(
-                    Native::Window(WindowMethod::ComputedStyleTrap(trap, node)),
+                    Native::Window(WindowMethod::ComputedStyleTrap(trap, node, pseudo)),
                     name,
                     arity,
                 )),
@@ -2702,25 +2774,13 @@ impl ScriptRuntime {
             WindowMethod::GetComputedStyle => match first.resolve() {
                 Value::Element(handle) => match arguments.get(1).map(Value::resolve) {
                     None | Some(Value::Undefined | Value::Null) => {
-                        self.computed_style_object(handle.id)
+                        self.computed_style_object(handle.id, None)
                     }
                     Some(name) => {
                         let name = self.coerce_string(name)?;
                         match computed_pseudo_element(&name) {
-                            Ok(None) => self.computed_style_object(handle.id),
-                            Ok(Some(pseudo)) => {
-                                let mut values = self.computed_snapshot(handle.id, Some(pseudo));
-                                // content: normal computes to none on these two
-                                if matches!(
-                                    pseudo,
-                                    crate::css::PseudoElement::Before
-                                        | crate::css::PseudoElement::After
-                                ) && values.get("content").is_some_and(|value| value == "normal")
-                                {
-                                    values.insert("content".to_string(), "none".to_string());
-                                }
-                                Value::Object(new_object(self.build_computed_js_object(values)))
-                            }
+                            Ok(None) => self.computed_style_object(handle.id, None),
+                            Ok(Some(pseudo)) => self.computed_style_object(handle.id, Some(pseudo)),
                             // a name that is no pseudo-element gets a declaration with every
                             // property empty
                             Err(()) => {
@@ -2759,14 +2819,14 @@ impl ScriptRuntime {
             }
             WindowMethod::PropertyValue(lazy_node) => {
                 let name = self.coerce_string(first)?;
-                if let Some(node) = lazy_node
+                if let Some((node, pseudo)) = lazy_node
                     && let Value::Object(object) = &this
                     && let Some(proxy) = proxy_of(object)
                     && let Some(Value::Object(target)) = proxy.target.borrow().as_ref()
                     && target.borrow().property("getPropertyValue").is_none()
                 {
                     let value = self
-                        .computed_single_property(node, &name)
+                        .live_computed_property(node, pseudo, &name)
                         .unwrap_or_default();
                     return Ok(Value::String(value.into()));
                 }
@@ -2789,8 +2849,8 @@ impl ScriptRuntime {
                 };
                 value.unwrap_or_else(|| Value::String("".into()))
             }
-            WindowMethod::ComputedStyleTrap(trap, node) => {
-                self.call_computed_style_trap(trap, node, first, this, &arguments)?
+            WindowMethod::ComputedStyleTrap(trap, node, pseudo) => {
+                self.call_computed_style_trap(trap, node, pseudo, first, this, &arguments)?
             }
             WindowMethod::PerformanceNow => Value::Number(now),
             WindowMethod::VisualViewport(name) => {
@@ -2839,6 +2899,7 @@ impl ScriptRuntime {
         &mut self,
         trap: ComputedStyleTrap,
         node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
         first: Value,
         this: Value,
         arguments: &[Value],
@@ -2856,25 +2917,29 @@ impl ScriptRuntime {
                     let key_str = name.as_str();
                     if key_str == "getPropertyValue" {
                         return Ok(self.native_function(
-                            Native::Window(WindowMethod::PropertyValue(Some(node))),
+                            Native::Window(WindowMethod::PropertyValue(Some((node, pseudo)))),
                             "getPropertyValue",
                             1,
                         ));
                     }
                     if key_str.starts_with("--") {
-                        return Ok(match self.computed_custom_property(node, key_str) {
+                        let value = match pseudo {
+                            None => self.computed_custom_property(node, key_str),
+                            Some(_) => self.live_computed_property(node, pseudo, key_str),
+                        };
+                        return Ok(match value {
                             Some(value) => Value::String(value.into()),
                             None => Value::Undefined,
                         });
                     }
                     if let Some(css_name) = known_css_property_key(key_str) {
-                        return Ok(match self.computed_single_property(node, &css_name) {
+                        return Ok(match self.live_computed_property(node, pseudo, &css_name) {
                             Some(value) => Value::String(value.into()),
                             None => Value::Undefined,
                         });
                     }
                 }
-                self.ensure_computed_target(&target, &this, node);
+                self.ensure_computed_target(&target, &this, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2885,7 +2950,7 @@ impl ScriptRuntime {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 let value = arguments.get(2).cloned().unwrap_or(Value::Undefined);
                 let receiver = arguments.get(3).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node);
+                self.ensure_computed_target(&target, &this, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2895,7 +2960,7 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::Has => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node);
+                self.ensure_computed_target(&target, &this, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2904,7 +2969,7 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::DeleteProperty => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node);
+                self.ensure_computed_target(&target, &this, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -2912,7 +2977,7 @@ impl ScriptRuntime {
                 Value::Bool(self.delete_property(&Value::Object(target), &key, false)?)
             }
             ComputedStyleTrap::OwnKeys => {
-                self.ensure_computed_target(&target, &this, node);
+                self.ensure_computed_target(&target, &this, node, pseudo);
                 let target_val = Value::Object(target);
                 let mut keys = self.own_property_keys(&target_val, false)?;
                 keys.extend(self.own_property_keys(&target_val, true)?);
@@ -2920,7 +2985,7 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::GetOwnPropertyDescriptor => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, &this, node);
+                self.ensure_computed_target(&target, &this, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,

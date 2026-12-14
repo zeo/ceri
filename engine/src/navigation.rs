@@ -12729,6 +12729,57 @@ bb</pre>
     }
 
     #[test]
+    fn prefixed_content_size_keywords_size_like_the_plain_ones() {
+        let mut browser = Browser::new(bundle(
+            r#"<div style="display: none"><div id="a" style="width: -webkit-fit-content; height: -webkit-max-content; min-width: -webkit-min-content"></div></div>
+            <div style="width: 300px"><div id="b" style="width: -webkit-fit-content">wide words</div></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = id => getComputedStyle(document.getElementById(id));
+                    [s('a').width, s('a').height, s('a').minWidth, parseFloat(s('b').width) < 150].join(',')"#
+                )
+                .expect("styles should read"),
+            "fit-content,max-content,min-content,true"
+        );
+    }
+
+    #[test]
+    fn a_pseudo_element_style_object_reads_the_current_values() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#box::before { content: ""; display: block; width: 50% } #box { --tone: red }</style>
+            <div id="box" style="width: 200px">box</div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const box = document.getElementById('box');
+                    const own = getComputedStyle(box);
+                    const pseudo = getComputedStyle(box, '::before');
+                    const first = pseudo.width;
+                    box.style.width = '100px';
+                    const after = [own.width, pseudo.width, pseudo.getPropertyValue('width'), pseudo.content];
+                    let passes = 0;
+                    while (parseFloat(pseudo.width) > 30 && passes < 20) {
+                        box.style.width = (parseFloat(box.style.width) - 10) + 'px';
+                        passes++;
+                    }
+                    box.style.setProperty('--tone', 'blue');
+                    [first, ...after, passes, pseudo.getPropertyValue('--tone'), pseudo.length > 100].join(' ')"#
+                )
+                .expect("styles should read"),
+            "100px 100px 50px 50px \"\" 4 blue true"
+        );
+    }
+
+    #[test]
     fn a_pseudo_element_with_a_box_reports_its_used_size() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } #a { width: 200px; padding: 0 } #a::before { content: "x"; display: block; width: 50%; height: auto; padding: 0 2px; line-height: 18px } #b::after { content: ""; position: absolute; left: 0; right: 30px; top: 0; height: 2em } #b { position: relative; width: 300px; font-size: 10px } #c::before { content: "abc"; } #d::before { content: none; width: 40px }</style>

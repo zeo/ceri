@@ -25108,6 +25108,9 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         "fit-content",
         "stretch",
         "-webkit-fill-available",
+        "-webkit-fit-content",
+        "-webkit-min-content",
+        "-webkit-max-content",
     ];
     let border = ["thin", "medium", "thick"];
     let single_number = || match &tokens[..] {
@@ -27187,9 +27190,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 }
                 set_anchor_size(style, axis, value);
             } else if let Some(content) = match ascii_lower(value).as_ref() {
-                "fit-content" => Some(ContentSize::Fit),
-                "max-content" => Some(ContentSize::Max),
-                "min-content" => Some(ContentSize::Min),
+                "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
+                "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
+                "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
                 _ => None,
             } {
                 style.content_size[axis] = content;
@@ -27217,9 +27220,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 set_anchor_size(style, 2, value);
             } else if let Some(content) = match ascii_lower(value).as_ref() {
                 "none" => Some(ContentSize::None),
-                "fit-content" => Some(ContentSize::Fit),
-                "max-content" => Some(ContentSize::Max),
-                "min-content" => Some(ContentSize::Min),
+                "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
+                "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
+                "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
                 _ => None,
             } {
                 style.min_width = Length::Auto;
@@ -27261,9 +27264,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 set_anchor_size(style, 4, value);
             } else if let Some(content) = match ascii_lower(value).as_ref() {
                 "none" => Some(ContentSize::None),
-                "fit-content" => Some(ContentSize::Fit),
-                "max-content" => Some(ContentSize::Max),
-                "min-content" => Some(ContentSize::Min),
+                "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
+                "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
+                "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
                 _ => None,
             } {
                 style.min_height = Length::Auto;
