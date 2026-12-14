@@ -10880,6 +10880,42 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_line_break_after_an_inline_element_starts_a_new_line_in_max_content() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body { margin: 0; font: 10px monospace } pre { margin: 0; width: max-content }</style>
+            <pre id="a">aaaa
+bb
+cc</pre>
+            <pre id="b"><code><span>aaaa</span>
+<span>bb</span>
+cc</code></pre>
+            <pre id="c"><code><span>aaaa</span> x
+<span>bb</span> y
+</code></pre>
+            <pre id="d"><span>aa</span>aa
+bb</pre>
+            <div id="e" style="white-space: pre-line; width: max-content"><span>aaaa</span>
+<span>bb</span></div>
+            <p id="status">idle</p>
+            <script>
+                const unit = document.getElementById("a").getBoundingClientRect().width / 4;
+                const r = (id) => id + "=" + document.getElementById(id).getBoundingClientRect().width / unit;
+                document.getElementById("status").textContent = ["a", "b", "c", "d", "e"].map(r).join(" ");
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some("a=4 b=4 c=6 d=4 e=4")
+        );
+    }
+
+    #[test]
     fn a_negative_margin_narrows_a_shrink_to_fit_parent() {
         let mut browser = Browser::new(bundle(
             r##"<style>

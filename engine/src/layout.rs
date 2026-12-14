@@ -24173,7 +24173,22 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         2 if value.trim_ascii().is_empty() => 1,
                         count => count,
                     };
-                    inline += widest;
+                    let breaks = matches!(
+                        text.space_collapse,
+                        SpaceCollapse::Preserve
+                            | SpaceCollapse::BreakSpaces
+                            | SpaceCollapse::PreserveBreaks
+                    ) && value.contains('\n');
+                    if breaks {
+                        // a kept line break ends the line the text began on and starts another
+                        let line = |line: &str| text_extents(line, &text, &measure).1;
+                        let first = value.split('\n').next().unwrap_or_default();
+                        let last = value.rsplit('\n').next().unwrap_or_default();
+                        widest_block = widest_block.max(widest).max(inline + line(first));
+                        inline = line(last);
+                    } else {
+                        inline += widest;
+                    }
                     if spaces > 0 {
                         inline += spaces as f32 * measure(" ");
                     }
