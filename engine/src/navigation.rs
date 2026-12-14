@@ -10148,6 +10148,26 @@ mod tests {
     }
 
     #[test]
+    fn newer_pseudo_elements_keep_the_rest_of_a_selector_list() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#a, details::details-content { color: rgb(0, 128, 0) } #b, select::picker(select) { color: rgb(0, 0, 255) } #c, div::highlight { color: rgb(255, 0, 0) }</style>
+            <p id="a">a</p><p id="b">b</p><p id="c">c</p>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const names = ['::details-content','::checkmark','::picker-icon','::picker(select)','::column','::scroll-marker','::scroll-marker-group','::scroll-button(left)','::search-text','::highlight(x)','::highlight'];
+                    [...'abc'].map(id => getComputedStyle(document.getElementById(id)).color).join(' | ') + ' || ' + names.map(n => CSS.supports('selector(div' + n + ')')).join(' ')"#
+                )
+                .expect("styles should read"),
+            "rgb(0, 128, 0) | rgb(0, 0, 255) | rgb(0, 0, 0) || true true true true true true true true true true false"
+        );
+    }
+
+    #[test]
     fn the_fullscreen_element_matches_the_fullscreen_pseudo_class() {
         let mut browser = Browser::new(bundle(
             r#"<style>#box:fullscreen { color: rgb(0, 128, 0) } #box:-webkit-full-screen { background-color: rgb(0, 0, 255) } :fullscreen #inner { color: rgb(255, 0, 0) }</style>

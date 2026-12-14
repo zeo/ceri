@@ -19151,13 +19151,24 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     | "spelling-error"
                     | "grammar-error"
                     | "target-text"
-                    | "highlight" => Some(PseudoElement::Unrendered),
+                    | "search-text"
+                    | "details-content"
+                    | "checkmark"
+                    | "picker-icon"
+                    | "column"
+                    | "scroll-marker"
+                    | "scroll-marker-group"
+                    | "highlight"
+                    | "picker"
+                    | "scroll-button" => Some(PseudoElement::Unrendered),
                     vendor if double && vendor.starts_with('-') => Some(PseudoElement::Unrendered),
                     _ => None,
                 };
                 if let Some(element) = element {
                     if source.as_bytes().get(*cursor) == Some(&b'(') {
                         parse_function_argument(source, cursor)?;
+                    } else if matches!(name.as_str(), "highlight" | "picker" | "scroll-button") {
+                        return Err(format!("::{name} needs an argument: {source}"));
                     }
                     if selector.pseudo_element.is_some() {
                         return Err(format!("selector has two pseudo elements: {source}"));
