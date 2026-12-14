@@ -27625,6 +27625,26 @@ mod tests {
     }
 
     #[test]
+    fn form_method_and_enctype_reflect_only_known_values() {
+        let document = document(
+            r#"<form id="a" method="POST" enctype="MULTIPART/form-data"></form><form id="b" method="bogus" enctype="x"></form><form id="c"></form><form id="d" method="dialog" enctype="text/plain"></form>"#,
+        );
+        let mut runtime = ScriptRuntime::new(document);
+        let read = runtime
+            .evaluate_script(
+                r#"const r = [];
+                for (const id of ['a', 'b', 'c', 'd']) { const f = document.getElementById(id); r.push(f.method, f.enctype, f.encoding); }
+                const f = document.getElementById('c'); f.method = 'PUT'; f.encoding = 'Text/Plain'; r.push(f.getAttribute('method'), f.method, f.getAttribute('enctype'), f.enctype);
+                r.join(',')"#,
+            )
+            .expect("forms should read");
+        assert_eq!(
+            read,
+            "post,multipart/form-data,multipart/form-data,get,application/x-www-form-urlencoded,application/x-www-form-urlencoded,get,application/x-www-form-urlencoded,application/x-www-form-urlencoded,dialog,text/plain,text/plain,PUT,get,Text/Plain,text/plain"
+        );
+    }
+
+    #[test]
     fn form_submission_rejects_unsupported_enctype() {
         let document = document(
             r#"<form id="profile" method="post" enctype="application/json"><input name="name" value="Ceri"></form>"#,

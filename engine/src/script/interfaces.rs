@@ -976,7 +976,9 @@ static INTERFACES: &[Interface] = &[
             ("checkValidity", Method(0)),
             ("reportValidity", Method(0)),
             ("action", Attr("action")),
-            ("method", Attr("method")),
+            ("method", ReadWrite),
+            ("enctype", ReadWrite),
+            ("encoding", ReadWrite),
             ("name", Attr("name")),
             ("noValidate", Flag("novalidate")),
         ],
@@ -3711,6 +3713,39 @@ impl ScriptRuntime {
                     }
                     .into(),
                 )
+            }
+            // method and enctype reflect only the values a form knows, the first one otherwise
+            ("method" | "enctype" | "encoding", Access::Get) => {
+                let (attribute, known): (&str, &[&str]) = if member.name() == "method" {
+                    ("method", &["get", "post", "dialog"])
+                } else {
+                    (
+                        "enctype",
+                        &[
+                            "application/x-www-form-urlencoded",
+                            "multipart/form-data",
+                            "text/plain",
+                        ],
+                    )
+                };
+                let value = self
+                    .document
+                    .borrow()
+                    .attribute(node, attribute)
+                    .map(str::to_ascii_lowercase)
+                    .filter(|value| known.contains(&value.as_str()))
+                    .unwrap_or_else(|| known[0].to_string());
+                Value::String(value.into())
+            }
+            ("method" | "enctype" | "encoding", Access::Set) => {
+                let value = self.coerce_string(first.clone())?;
+                let attribute = if member.name() == "method" {
+                    "method"
+                } else {
+                    "enctype"
+                };
+                self.set_element_attribute(handle, attribute, value);
+                Value::Undefined
             }
             ("type", Access::Set) => {
                 let kind = self.coerce_string(first.clone())?;
