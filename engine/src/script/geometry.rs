@@ -1711,15 +1711,44 @@ impl ScriptRuntime {
     // styles of many elements between two changes, and each one cascades its ancestors, so the
     // styles worked out stay for the next read. Text-only edits leave selector, style and rule
     // versions unchanged
+    // a read about one element names it as the scope, and lays the page out first only when
+    // the element sits in a size container, whose laid out size its style may answer to
     fn with_computed_styles<R>(
         &mut self,
+        scope: Option<NodeId>,
         work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,
     ) -> Option<R> {
         let inputs = self.layout_inputs.clone()?;
         self.refresh_stylesheet();
-        if inputs.borrow().stylesheet.has_container_queries() {
+        if inputs.borrow().stylesheet.has_container_queries()
+            && scope.is_none_or(|node| self.in_size_container(node))
+        {
             drop(self.measure());
         }
+        self.with_styles_as_laid_out(work)
+    }
+
+    fn in_size_container(&mut self, node: NodeId) -> bool {
+        self.with_styles_as_laid_out(|stylesheet, document, state| {
+            Some(
+                std::iter::once(node)
+                    .chain(document.ancestors(node))
+                    .filter(|&ancestor| document.element(ancestor).is_some())
+                    .any(|ancestor| {
+                        stylesheet
+                            .computed_style(document, ancestor, state)
+                            .is_none_or(|(style, _)| style.container_type.is_some())
+                    }),
+            )
+        })
+        .unwrap_or(true)
+    }
+
+    fn with_styles_as_laid_out<R>(
+        &mut self,
+        work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,
+    ) -> Option<R> {
+        let inputs = self.layout_inputs.clone()?;
         let inputs = inputs.borrow();
         let mut state = self.layout_state(&inputs);
         let document = self.document.borrow();
@@ -1758,7 +1787,7 @@ impl ScriptRuntime {
         if !self.document.borrow().is_connected(node) {
             return self.document.borrow().text_content(node);
         }
-        let collected = self.with_computed_styles(|stylesheet, document, state| {
+        let collected = self.with_computed_styles(None, |stylesheet, document, state| {
             let style = |target: NodeId| stylesheet.computed_style(document, target, state);
             let own = style(node)?;
             let hidden = document.ancestors(node).any(|ancestor| {
@@ -1812,7 +1841,7 @@ impl ScriptRuntime {
         let Some(inputs) = self.layout_inputs.clone() else {
             return values;
         };
-        let worked_out = self.with_computed_styles(|stylesheet, document, state| {
+        let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             let (style, font_size) = match pseudo {
                 Some(pseudo) => stylesheet.computed_pseudo_style(document, node, pseudo, state)?,
                 None => stylesheet.computed_style(document, node, state)?,
@@ -2037,7 +2066,7 @@ impl ScriptRuntime {
     // min-width and min-height auto resolve to 0px outside a flex or grid item, and a
     // pseudo-element is an item of its own element's container
     fn min_size_stays_auto(&mut self, node: NodeId, pseudo: bool) -> bool {
-        self.with_computed_styles(|stylesheet, document, state| {
+        self.with_computed_styles(Some(node), |stylesheet, document, state| {
             let (style, _) = stylesheet.computed_style(document, node, state)?;
             let container = |display| {
                 matches!(
@@ -2087,10 +2116,11 @@ impl ScriptRuntime {
         let property = property.to_ascii_lowercase();
         let property = property.as_str();
         if LOGICAL.contains(&property) {
-            let physical = self.with_computed_styles(|stylesheet, document, state| {
-                let (style, _) = stylesheet.computed_style(document, node, state)?;
-                crate::css::physical_longhand(property, style.writing_mode, style.rtl)
-            })?;
+            let physical =
+                self.with_computed_styles(Some(node), |stylesheet, document, state| {
+                    let (style, _) = stylesheet.computed_style(document, node, state)?;
+                    crate::css::physical_longhand(property, style.writing_mode, style.rtl)
+                })?;
             return self.computed_single_property(node, physical);
         }
         if let Some(&(_, longhands)) = DERIVED_SHORTHANDS
@@ -2120,7 +2150,7 @@ impl ScriptRuntime {
                     | "perspective-origin"
             );
         let needs_ancestors = inherited_initial.is_some() || property == "text-align";
-        let worked_out = self.with_computed_styles(|stylesheet, document, state| {
+        let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             document.element(node)?;
             let declared = |target: NodeId| {
                 stylesheet.declared_values(crate::css::StyleContext {

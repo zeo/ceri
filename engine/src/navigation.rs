@@ -10150,6 +10150,32 @@ mod tests {
     }
 
     #[test]
+    fn a_container_resized_by_script_restyles_what_it_holds() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>.box { container-type: inline-size; width: 300px } .inner { color: rgb(0, 0, 255) }
+            @container (min-width: 400px) { .inner { color: rgb(255, 0, 0) } }</style>
+            <div class="box" id="box"><p><span class="inner" id="inner">a</span></p></div><span class="inner" id="outer">b</span>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"(() => {
+                    const inner = getComputedStyle(document.getElementById('inner'));
+                    const outer = getComputedStyle(document.getElementById('outer'));
+                    const before = [inner.color, outer.color];
+                    document.getElementById('box').style.width = '450px';
+                    return [...before, outer.color, inner.color].join('|');
+                    })()"#
+                )
+                .expect("styles should read"),
+            "rgb(0, 0, 255)|rgb(0, 0, 255)|rgb(0, 0, 255)|rgb(255, 0, 0)"
+        );
+    }
+
+    #[test]
     fn child_lists_stay_the_same_object_and_follow_the_tree() {
         let mut browser = Browser::new(bundle(
             r#"<form id="f"><input name="a"></form><div id="d"><b>1</b></div><div id="r"><i>1</i><i>2</i><i>3</i><i>4</i></div><div id="e"><i>1</i><i>2</i><i>3</i><i>4</i></div>"#,
