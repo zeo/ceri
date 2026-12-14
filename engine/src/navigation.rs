@@ -12465,6 +12465,28 @@ bb</pre>
     }
 
     #[test]
+    fn small_large_and_dynamic_viewport_units_measure_the_viewport() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 }</style><div id="t"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const el = document.getElementById('t'), r = [innerWidth + 'x' + innerHeight];
+                    for (const v of ['50dvh', '50svh', '25lvw', '10vi', '10vb', '10dvmin', '10svmax', 'calc(100dvh - 2rem)', 'min(42rem, 100dvh - 2rem)', 'max(1px, 10DVH)']) {
+                      el.style.height = ''; el.style.height = v; r.push(CSS.supports('height', v) + ':' + getComputedStyle(el).height);
+                    }
+                    r.join(' ')"#
+                )
+                .expect("sizes should read"),
+            "800x600 true:300px true:300px true:200px true:80px true:60px true:60px true:80px true:568px true:568px true:60px"
+        );
+    }
+
+    #[test]
     fn a_pseudo_element_with_a_box_reports_its_used_size() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } #a { width: 200px; padding: 0 } #a::before { content: "x"; display: block; width: 50%; height: auto; padding: 0 2px; line-height: 18px } #b::after { content: ""; position: absolute; left: 0; right: 30px; top: 0; height: 2em } #b { position: relative; width: 300px; font-size: 10px } #c::before { content: "abc"; } #d::before { content: none; width: 40px }</style>

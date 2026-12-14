@@ -14,6 +14,10 @@ enum Token<'a> {
 
 const LENGTH_UNITS: [&str; 9] = ["px", "em", "rem", "%", "vw", "vh", "vmin", "vmax", "ch"];
 
+fn is_length_unit(unit: &str) -> bool {
+    LENGTH_UNITS.contains(&crate::css::viewport_unit(&unit.to_ascii_lowercase()))
+}
+
 pub(crate) fn interpolate_value(
     property: &str,
     from: &str,
@@ -391,8 +395,7 @@ fn parse_length_token(token: &str) -> Option<(f32, &str)> {
     let tokens = tokenize(token.trim())?;
     match tokens.as_slice() {
         [Token::Number(value, unit)]
-            if unit.is_empty() && *value == 0.0
-                || LENGTH_UNITS.contains(&unit.to_ascii_lowercase().as_str()) =>
+            if unit.is_empty() && *value == 0.0 || is_length_unit(unit) =>
         {
             Some((*value, *unit))
         }
@@ -646,8 +649,7 @@ fn blend_numbers(
     ) {
         return Some(format!("{}deg", mix(a, b)));
     }
-    let is_length = |unit: &str| LENGTH_UNITS.contains(&unit.to_ascii_lowercase().as_str());
-    if is_length(left_unit) && is_length(right_unit) {
+    if is_length_unit(left_unit) && is_length_unit(right_unit) {
         let first = left * (1.0 - progress);
         let second = right * progress;
         let (sign, second) = if second < 0.0 {
@@ -1647,6 +1649,7 @@ mod tests {
     #[test]
     fn mixed_units_meet_in_calc_and_mismatches_switch_halfway() {
         assert_eq!(at("left", "10px", "50%", 0.5), "calc(5px + 25%)");
+        assert_eq!(at("height", "0px", "100dvh", 0.5), "calc(0px + 50dvh)");
         assert_eq!(at("display", "block", "flex", 0.4), "block");
         assert_eq!(at("display", "block", "flex", 0.6), "flex");
         assert_eq!(at("z-index", "1", "4", 0.5), "3");

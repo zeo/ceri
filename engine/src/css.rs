@@ -27936,7 +27936,22 @@ fn split_length_unit(value: &str) -> Option<(f32, &str)> {
         }
     }
     let (number, unit) = value.split_at(split);
-    number.parse::<f32>().ok().map(|number| (number, unit))
+    number
+        .parse::<f32>()
+        .ok()
+        .map(|number| (number, viewport_unit(unit)))
+}
+
+// with no browser interface that slides away the small, large and dynamic viewports are all
+// the one viewport, and in horizontal writing the inline axis is its width
+pub(crate) fn viewport_unit(unit: &str) -> &str {
+    match unit {
+        "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => "vw",
+        "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => "vh",
+        "svmin" | "lvmin" | "dvmin" => "vmin",
+        "svmax" | "lvmax" | "dvmax" => "vmax",
+        unit => unit,
+    }
 }
 
 fn parse_function_argument(source: &str, cursor: &mut usize) -> Result<String, String> {
@@ -33100,7 +33115,7 @@ pub(crate) mod math {
                 self.pos += 1;
             }
             let unit = self.src[ustart..self.pos].to_ascii_lowercase();
-            let (kind, leaf) = match unit.as_str() {
+            let (kind, leaf) = match crate::css::viewport_unit(&unit) {
                 "" => (ValueKind::Number, UnitVal::Const(num)),
                 "%" => (ValueKind::Percent, UnitVal::Percent(num)),
                 "px" => (ValueKind::Length, UnitVal::Const(num)),
