@@ -12465,6 +12465,26 @@ bb</pre>
     }
 
     #[test]
+    fn escaped_quotes_and_brackets_stay_inside_a_class_name() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>.after\:content-\[\'\'\]:after { content: "A"; } .before\:content-\[\"x\"\], .b\[1\] { color: rgb(0, 128, 0) } .\[\&_ul_li\]\:x ul li { color: rgb(0, 0, 255) }</style>
+            <p id="a" class="after:content-['']"></p><p id="b" class="before:content-[&quot;x&quot;]"></p><p id="c" class="b[1]"></p><div class="[&amp;_ul_li]:x"><ul><li id="d">x</li></ul></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const g = (id, p, k) => getComputedStyle(document.getElementById(id), p)[k];
+                    [g('a', '::after', 'content'), g('b', null, 'color'), g('c', null, 'color'), g('d', null, 'color'), document.querySelector(".after\\:content-\\[\\'\\'\\]").id].join(' | ')"#
+                )
+                .expect("styles should read"),
+            r#""A" | rgb(0, 128, 0) | rgb(0, 128, 0) | rgb(0, 0, 255) | a"#
+        );
+    }
+
+    #[test]
     fn small_large_and_dynamic_viewport_units_measure_the_viewport() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 }</style><div id="t"></div>"#,

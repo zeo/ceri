@@ -28004,6 +28004,9 @@ pub(crate) fn split_selector_list(source: &str) -> Result<Vec<&str>, String> {
             }
         } else if byte == b'\'' || byte == b'"' {
             quote = Some(byte);
+        } else if byte == b'\\' {
+            // an escaped quote or bracket is part of a name
+            index += 1;
         } else {
             match byte {
                 b'[' => bracket_depth += 1,
