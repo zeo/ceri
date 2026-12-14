@@ -588,6 +588,8 @@ static INTERFACES: &[Interface] = &[
             ("createNSResolver", Method(1)),
             ("getSelection", Method(0)),
             ("elementFromPoint", Method(2)),
+            ("caretPositionFromPoint", Method(2)),
+            ("caretRangeFromPoint", Method(2)),
             ("elementsFromPoint", Method(2)),
             ("append", Method(0)),
             ("prepend", Method(0)),
@@ -3784,6 +3786,47 @@ impl ScriptRuntime {
                 let y = self.coerce_number(second.clone())?;
                 self.element_from_point(x, y)
                     .map_or(Value::Null, |node| self.node_value(node))
+            }
+            ("caretPositionFromPoint" | "caretRangeFromPoint", Access::Call) if on_document => {
+                let x = self.coerce_number(first.clone())?;
+                let y = self.coerce_number(second.clone())?;
+                match self.caret_from_point(x, y) {
+                    None => Value::Null,
+                    Some((node, offset, rect)) if member.name() == "caretPositionFromPoint" => {
+                        let position = self.object_from_entries(vec![
+                            ("offsetNode".to_string(), self.node_value(node)),
+                            ("offset".to_string(), Value::Number(offset as f64)),
+                        ]);
+                        if let Value::Object(object) = &position {
+                            object.borrow_mut().define(
+                                "@@caretRect".to_string(),
+                                Property::hidden(self.rect_object(rect)),
+                            );
+                        }
+                        self.host_object(position, "CaretPosition")
+                    }
+                    Some((node, offset, _)) => {
+                        // a caret inside a text control sits before the control in its parent
+                        let boundary = {
+                            let document = self.document.borrow();
+                            match document
+                                .parent(node)
+                                .filter(|_| document.element(node).is_some())
+                            {
+                                Some(parent) => crate::dom::Boundary {
+                                    node: parent,
+                                    offset: document
+                                        .children(parent)
+                                        .iter()
+                                        .position(|&child| child == node)
+                                        .unwrap_or(0),
+                                },
+                                None => crate::dom::Boundary { node, offset },
+                            }
+                        };
+                        Value::Range(self.new_range(crate::dom::LiveRange::collapsed(boundary)))
+                    }
+                }
             }
             ("createDocumentFragment", Access::Call) => {
                 let created = self.document.borrow_mut().create_fragment();

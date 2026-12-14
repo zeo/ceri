@@ -219,6 +219,8 @@ pub(super) enum Native {
     HostGetter(&'static str, &'static str),
     // calls the named method of an object of the named host interface on that object
     HostMethod(&'static str, &'static str),
+    // CaretPosition.getClientRect, the caret's rect kept on the position
+    CaretRect,
     QuadConstructor,
     Locale(super::locale::LocaleMember),
     DisplayNames(super::displaynames::DisplayMember),
@@ -465,6 +467,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("ScreenOrientation", &["type", "angle"]),
+    ("CaretPosition", &["offsetNode", "offset"]),
     (
         "MutationRecord",
         &[
@@ -666,6 +669,7 @@ const HOST_INTERFACES: &[&str] = &[
     "Location",
     "Screen",
     "ScreenOrientation",
+    "CaretPosition",
 ];
 
 pub(super) type BufferObjectMap =
@@ -2786,6 +2790,12 @@ fn init_intl_and_hosts(
             );
         }
     }
+    build.method(
+        &hosts["CaretPosition"],
+        "getClientRect",
+        Native::CaretRect,
+        0,
+    );
     if let Some(named_node_map) = hosts.get("NamedNodeMap") {
         build.method(named_node_map, "@@iterator", Native::ArrayValues, 0);
         build.method(
@@ -4560,6 +4570,7 @@ impl ScriptRuntime {
                 let method = self.host_member(&this, interface, name)?;
                 self.call_function(method, this, arguments)
             }
+            Native::CaretRect => self.host_member(&this, "CaretPosition", "@@caretRect"),
             Native::String(method) => self.call_string_method_slice(*method, &this, &arguments),
             // an index nothing was put at leaves a method as undefined
             Native::Array(method) => self

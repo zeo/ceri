@@ -8605,6 +8605,40 @@ mod tests {
     }
 
     #[test]
+    fn caret_position_and_range_from_a_point() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } p { margin: 0 }</style><p><span id="p">abcdefghij</span></p><div style="height: 50px"></div><input id="i" value="hello world" style="border: 0; padding: 0; font: inherit">"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    const w = document.getElementById('p').getBoundingClientRect().width / 10;
+                    const pos = document.caretPositionFromPoint(w * 3.2, 10); r.push(pos.offsetNode.nodeName, pos.offset, Object.prototype.toString.call(pos), pos.getClientRect().left === w * 3);
+                    const range = document.caretRangeFromPoint(w * 3.7, 10); r.push(range.startContainer.nodeName, range.startOffset, range.collapsed, range instanceof Range);
+                    const ir = document.getElementById('i').getBoundingClientRect();
+                    const ip = document.caretPositionFromPoint(ir.x + w * 4.2, ir.y + 5); r.push(ip.offsetNode.nodeName, ip.offset);
+                    const irange = document.caretRangeFromPoint(ir.x + w * 4.2, ir.y + 5); r.push(irange.startContainer.nodeName, irange.startOffset);
+                    r.push(document.caretPositionFromPoint(-5, -5), document.caretRangeFromPoint(5000, 5));
+                    const far = document.caretPositionFromPoint(700, 10); r.push(far.offsetNode.nodeName, far.offset);
+                    r.join(',')"#
+                )
+                .expect("carets should read"),
+            "#text,3,[object CaretPosition],true,#text,4,true,true,INPUT,4,BODY,2,,,#text,10"
+        );
+    }
+
+    #[test]
     fn scroll_into_view_if_needed_leaves_a_visible_box_and_centers_a_hidden_one() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } div { height: 100px }</style><div style="height: 2000px"></div><div id="a"></div><div style="height: 2000px"></div>"#,
