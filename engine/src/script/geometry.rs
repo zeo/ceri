@@ -162,6 +162,80 @@ impl PerformanceEntry {
 // longhand properties getComputedStyle reports, with the value used when nothing sets them;
 // inherited ones fall back to the nearest ancestor that declares them
 const PLAIN: &[(&str, &str)] = &[
+    ("alignment-baseline", "auto"),
+    ("anchor-scope", "none"),
+    ("animation-range-end", "normal"),
+    ("animation-range-start", "normal"),
+    ("animation-timeline", "auto"),
+    ("animation-trigger", "none"),
+    ("baseline-shift", "0px"),
+    ("baseline-source", "auto"),
+    ("border-image-outset", "0"),
+    ("border-image-repeat", "stretch"),
+    ("border-image-slice", "100%"),
+    ("border-image-width", "1"),
+    ("break-after", "auto"),
+    ("break-before", "auto"),
+    ("column-fill", "balance"),
+    ("column-span", "none"),
+    ("contain-intrinsic-block-size", "none"),
+    ("contain-intrinsic-height", "none"),
+    ("contain-intrinsic-inline-size", "none"),
+    ("contain-intrinsic-width", "none"),
+    ("counter-increment", "none"),
+    ("counter-reset", "none"),
+    ("counter-set", "none"),
+    ("cx", "0px"),
+    ("cy", "0px"),
+    ("d", "none"),
+    ("field-sizing", "fixed"),
+    ("flood-opacity", "1"),
+    ("initial-letter", "normal"),
+    ("margin-trim", "none"),
+    ("mask-clip", "border-box"),
+    ("mask-composite", "add"),
+    ("mask-origin", "border-box"),
+    ("mask-type", "luminance"),
+    ("object-view-box", "none"),
+    ("offset-anchor", "auto"),
+    ("offset-distance", "0px"),
+    ("offset-path", "none"),
+    ("offset-position", "normal"),
+    ("offset-rotate", "auto 0deg"),
+    ("overlay", "none"),
+    ("overscroll-behavior-block", "auto"),
+    ("overscroll-behavior-inline", "auto"),
+    ("position-anchor", "normal"),
+    ("position-area", "none"),
+    ("position-try-fallbacks", "none"),
+    ("position-try-order", "normal"),
+    ("position-visibility", "anchor-visible"),
+    ("r", "0px"),
+    ("reading-flow", "normal"),
+    ("reading-order", "0"),
+    ("rx", "auto"),
+    ("ry", "auto"),
+    ("scroll-initial-target", "none"),
+    ("scroll-marker-group", "none"),
+    ("scroll-snap-stop", "normal"),
+    ("scroll-target-group", "none"),
+    ("scroll-timeline-axis", "block"),
+    ("scroll-timeline-name", "none"),
+    ("shape-image-threshold", "0"),
+    ("shape-margin", "0px"),
+    ("stop-opacity", "1"),
+    ("text-box-trim", "none"),
+    ("timeline-scope", "none"),
+    ("transform-box", "view-box"),
+    ("vector-effect", "none"),
+    ("view-timeline-axis", "block"),
+    ("view-timeline-inset", "auto"),
+    ("view-timeline-name", "none"),
+    ("view-transition-class", "none"),
+    ("view-transition-group", "normal"),
+    ("view-transition-scope", "none"),
+    ("x", "0px"),
+    ("y", "0px"),
     ("box-sizing", "content-box"),
     ("transition-property", "all"),
     ("transition-duration", "0s"),
@@ -319,7 +393,180 @@ fn shortest_sides(mut parts: Vec<String>) -> String {
     parts.join(" ")
 }
 
+const LOGICAL: &[&str] = &[
+    "margin-block-start",
+    "padding-block-start",
+    "inset-block-start",
+    "border-block-start-width",
+    "border-block-start-style",
+    "border-block-start-color",
+    "margin-block-end",
+    "padding-block-end",
+    "inset-block-end",
+    "border-block-end-width",
+    "border-block-end-style",
+    "border-block-end-color",
+    "margin-inline-start",
+    "padding-inline-start",
+    "inset-inline-start",
+    "border-inline-start-width",
+    "border-inline-start-style",
+    "border-inline-start-color",
+    "margin-inline-end",
+    "padding-inline-end",
+    "inset-inline-end",
+    "border-inline-end-width",
+    "border-inline-end-style",
+    "border-inline-end-color",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-start-radius",
+    "border-end-end-radius",
+    "block-size",
+    "min-block-size",
+    "max-block-size",
+    "overflow-block",
+    "inline-size",
+    "min-inline-size",
+    "max-inline-size",
+    "overflow-inline",
+];
+
+// the physical longhand a flow-relative one reads, by the side or axis the writing mode and
+// direction put it on
+fn physical_longhand(logical: &str, writing_mode: &str, direction: &str) -> Option<String> {
+    let vertical = writing_mode.starts_with("vertical") || writing_mode.starts_with("sideways");
+    let side = |name: &str| -> Option<&'static str> {
+        Some(match (name, vertical) {
+            ("block-start", false) => "top",
+            ("block-end", false) => "bottom",
+            ("block-start", true) if writing_mode.ends_with("-rl") => "right",
+            ("block-end", true) if writing_mode.ends_with("-rl") => "left",
+            ("block-start", true) => "left",
+            ("block-end", true) => "right",
+            ("inline-start", false) if direction == "rtl" => "right",
+            ("inline-end", false) if direction == "rtl" => "left",
+            ("inline-start", false) => "left",
+            ("inline-end", false) => "right",
+            ("inline-start", true) if direction == "rtl" => "bottom",
+            ("inline-end", true) if direction == "rtl" => "top",
+            ("inline-start", true) => "top",
+            ("inline-end", true) => "bottom",
+            _ => return None,
+        })
+    };
+    let axis = |name: &str| -> Option<(&'static str, &'static str)> {
+        Some(match (name, vertical) {
+            ("block", false) | ("inline", true) => ("height", "y"),
+            ("inline", false) | ("block", true) => ("width", "x"),
+            _ => return None,
+        })
+    };
+    if let Some(rest) = logical.strip_prefix("border-")
+        && let Some(corner) = rest.strip_suffix("-radius")
+    {
+        let (block, inline) = corner.split_once('-')?;
+        let block = side(&format!("block-{block}"))?;
+        let inline = side(&format!("inline-{inline}"))?;
+        let (vertical_side, horizontal_side) = if vertical {
+            (inline, block)
+        } else {
+            (block, inline)
+        };
+        return Some(format!("border-{vertical_side}-{horizontal_side}-radius"));
+    }
+    if let Some(rest) = logical.strip_prefix("border-") {
+        let (name, part) = rest.rsplit_once('-')?;
+        return Some(format!("border-{}-{part}", side(name)?));
+    }
+    for prefix in ["margin-", "padding-"] {
+        if let Some(name) = logical.strip_prefix(prefix) {
+            return Some(format!("{prefix}{}", side(name)?));
+        }
+    }
+    if let Some(name) = logical.strip_prefix("inset-") {
+        return side(name).map(str::to_string);
+    }
+    if let Some(name) = logical.strip_prefix("overflow-") {
+        return Some(format!("overflow-{}", axis(name)?.1));
+    }
+    for prefix in ["min-", "max-", ""] {
+        if let Some(name) = logical
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix("-size"))
+        {
+            return Some(format!("{prefix}{}", axis(name)?.0));
+        }
+    }
+    None
+}
+
+fn insert_logical_values(values: &mut BTreeMap<String, String>) {
+    let writing_mode = values.get("writing-mode").cloned().unwrap_or_default();
+    let direction = values.get("direction").cloned().unwrap_or_default();
+    for &logical in LOGICAL {
+        if let Some(value) = physical_longhand(logical, &writing_mode, &direction)
+            .and_then(|physical| values.get(&physical).cloned())
+        {
+            values.insert(logical.to_string(), value);
+        }
+    }
+}
+
 const INHERITED: &[(&str, &str)] = &[
+    ("clip-rule", "nonzero"),
+    ("color-interpolation", "srgb"),
+    ("color-interpolation-filters", "linearrgb"),
+    ("color-rendering", "auto"),
+    ("dominant-baseline", "auto"),
+    ("fill-opacity", "1"),
+    ("fill-rule", "nonzero"),
+    ("font-language-override", "normal"),
+    ("font-palette", "normal"),
+    ("font-size-adjust", "none"),
+    ("font-synthesis-small-caps", "auto"),
+    ("font-synthesis-style", "auto"),
+    ("font-synthesis-weight", "auto"),
+    ("font-variant-alternates", "normal"),
+    ("font-variant-caps", "normal"),
+    ("font-variant-east-asian", "normal"),
+    ("font-variant-emoji", "normal"),
+    ("font-variant-ligatures", "normal"),
+    ("font-variant-numeric", "normal"),
+    ("font-variant-position", "normal"),
+    ("font-variation-settings", "normal"),
+    ("forced-color-adjust", "auto"),
+    ("hyphenate-character", "auto"),
+    ("hyphenate-limit-chars", "auto"),
+    ("image-orientation", "from-image"),
+    ("interpolate-size", "numeric-only"),
+    ("marker-end", "none"),
+    ("marker-mid", "none"),
+    ("marker-start", "none"),
+    ("math-depth", "0"),
+    ("math-shift", "normal"),
+    ("math-style", "normal"),
+    ("print-color-adjust", "economy"),
+    ("ruby-align", "space-around"),
+    ("ruby-overhang", "auto"),
+    ("shape-rendering", "auto"),
+    ("speak", "normal"),
+    ("stroke-dasharray", "none"),
+    ("stroke-dashoffset", "0px"),
+    ("stroke-linecap", "butt"),
+    ("stroke-linejoin", "miter"),
+    ("stroke-miterlimit", "4"),
+    ("stroke-opacity", "1"),
+    ("text-anchor", "start"),
+    ("text-autospace", "no-autospace"),
+    ("text-combine-upright", "none"),
+    ("text-decoration-skip-ink", "auto"),
+    ("text-emphasis-position", "over"),
+    ("text-justify", "auto"),
+    ("text-spacing-trim", "normal"),
+    ("text-underline-position", "auto"),
+    ("scrollbar-color", "auto"),
+    ("text-box-edge", "auto"),
     ("visibility", "visible"),
     ("cursor", "auto"),
     ("pointer-events", "auto"),
@@ -1683,6 +1930,7 @@ impl ScriptRuntime {
         for (property, value) in custom {
             values.entry(property).or_insert(value);
         }
+        insert_logical_values(&mut values);
         for property in [
             "transition-duration",
             "transition-delay",
@@ -1747,6 +1995,15 @@ impl ScriptRuntime {
             }
             return values;
         }
+        if !self.min_size_stays_auto(node, pseudo.is_some()) {
+            for property in ["min-width", "min-height"] {
+                if let Some(value) = values.get_mut(property)
+                    && value == "auto"
+                {
+                    *value = "0px".to_string();
+                }
+            }
+        }
         if let Some(value) = values.get_mut("transform")
             && value != "none"
         {
@@ -1757,6 +2014,30 @@ impl ScriptRuntime {
             }
         }
         values
+    }
+
+    // min-width and min-height auto resolve to 0px outside a flex or grid item, and a
+    // pseudo-element is an item of its own element's container
+    fn min_size_stays_auto(&mut self, node: NodeId, pseudo: bool) -> bool {
+        self.with_computed_styles(|stylesheet, document, state| {
+            let (style, _) = stylesheet.computed_style(document, node, state)?;
+            let container = |display| {
+                matches!(
+                    display,
+                    crate::Display::Flex
+                        | crate::Display::InlineFlex
+                        | crate::Display::Grid
+                        | crate::Display::InlineGrid
+                )
+            };
+            Some(if pseudo {
+                container(style.display)
+            } else {
+                style.display != crate::Display::None
+                    && is_flex_or_grid_parent(stylesheet, document, node, state)
+            })
+        })
+        .unwrap_or(false)
     }
 
     fn computed_custom_property(&mut self, node: NodeId, name: &str) -> Option<String> {
@@ -1787,6 +2068,12 @@ impl ScriptRuntime {
         }
         let property = property.to_ascii_lowercase();
         let property = property.as_str();
+        if LOGICAL.contains(&property) {
+            let writing_mode = self.computed_single_property(node, "writing-mode")?;
+            let direction = self.computed_single_property(node, "direction")?;
+            let physical = physical_longhand(property, &writing_mode, &direction)?;
+            return self.computed_single_property(node, &physical);
+        }
         if let Some(&(_, longhands)) = DERIVED_SHORTHANDS
             .iter()
             .find(|&&(shorthand, _)| shorthand == property)
@@ -1926,6 +2213,12 @@ impl ScriptRuntime {
             "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay"
         ) {
             value = seconds_list(&value);
+        }
+        if matches!(property, "min-width" | "min-height")
+            && value == "auto"
+            && !self.min_size_stays_auto(node, false)
+        {
+            value = "0px".to_string();
         }
         if matches!(
             property,
@@ -2979,6 +3272,21 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 .and_then(|index| style.border[index].color)
                 .unwrap_or(style.color),
         ),
+        // a relatively positioned box reports an auto offset as the negation of the opposite one
+        side @ ("top" | "right" | "bottom" | "left")
+            if style.position == Position::Relative && !undisplayed =>
+        {
+            let inset = style.inset;
+            let declared = [inset.top, inset.right, inset.bottom, inset.left]
+                .map(|value| value.resolve(0.0, font_size));
+            let index = ["top", "right", "bottom", "left"]
+                .iter()
+                .position(|&found| found == side)
+                .unwrap_or_default();
+            px(declared[index]
+                .or(declared[(index + 2) % 4].map(|offset| 0.0 - offset))
+                .unwrap_or_default())
+        }
         "top" => length(style.inset.top, 0.0),
         "right" => length(style.inset.right, 0.0),
         "bottom" => length(style.inset.bottom, 0.0),
@@ -3111,7 +3419,8 @@ fn known_css_property_key(key: &str) -> Option<String> {
     let known = COMPUTED.contains(&css.as_str())
         || DERIVED_SHORTHANDS.iter().any(|&(name, _)| name == css)
         || PLAIN.iter().any(|&(name, _)| name == css)
-        || INHERITED.iter().any(|&(name, _)| name == css);
+        || INHERITED.iter().any(|&(name, _)| name == css)
+        || LOGICAL.contains(&css.as_str());
     known.then_some(css)
 }
 

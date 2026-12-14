@@ -12465,6 +12465,51 @@ bb</pre>
     }
 
     #[test]
+    fn relative_offsets_and_auto_min_sizes_resolve_as_used() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 }</style>
+            <div id="a" style="position: relative; left: 2px"></div><div id="b" style="position: relative"></div><div id="c" style="position: relative; top: 4px; bottom: 3px; left: 1em; right: 9px"></div><div id="d" style="position: sticky; left: 2px"></div><div id="k" style="position: relative; bottom: 3px; right: 5px" dir="rtl"></div>
+            <div style="display: flex"><div id="f"></div><div id="g" style="display: none"></div></div><div style="display: grid"><div id="h"></div></div><div id="i" style="display: none"></div><span id="j"></span>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = id => getComputedStyle(document.getElementById(id));
+                    [...'abcdk'].map(id => ['top','right','bottom','left'].map(p => s(id)[p]).join(',')).join(' | ') + ' || ' + [...'fghij'].map(id => s(id).minWidth + ',' + s(id).getPropertyValue('min-height')).join(' | ') + ' || ' + getComputedStyle(document.documentElement).minWidth"#
+                )
+                .expect("styles should read"),
+            "0px,-2px,0px,2px | 0px,0px,0px,0px | 4px,9px,3px,16px | auto,auto,auto,2px | -3px,5px,3px,-5px \
+             || auto,auto | 0px,0px | auto,auto | 0px,0px | 0px,0px || 0px"
+        );
+    }
+
+    #[test]
+    fn logical_longhands_read_the_side_the_writing_mode_names() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } .t { margin: 1px 2px 3px 4px; padding: 5px 6px 7px 8px; border-style: solid dashed dotted double; border-width: 1px 2px 3px 4px; border-color: red green blue black; border-radius: 1px 2px 3px 4px; width: 50px; height: 20px; min-width: 10px; max-height: 90px; overflow-x: hidden; position: relative; top: 1px; left: 2px }</style>
+            <div class="t" id="a"></div><div class="t" id="b" dir="rtl"></div><div class="t" id="c" style="writing-mode: vertical-rl"></div><div class="t" id="d" style="margin-inline-start: 9px; padding-block-end: 11px"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const props = ['margin-block-start','margin-block-end','margin-inline-start','margin-inline-end','padding-inline-start','padding-block-end','border-inline-start-width','border-inline-end-style','border-block-start-color','border-start-start-radius','border-start-end-radius','border-end-start-radius','border-end-end-radius','block-size','inline-size','min-inline-size','max-block-size','overflow-inline','overflow-block','inset-block-start','inset-inline-start'];
+                    [...'abcd'].map(id => { const s = getComputedStyle(document.getElementById(id)); return props.map(p => s.getPropertyValue(p)).join(','); }).join(' | ')"#
+                )
+                .expect("styles should read"),
+            "1px,3px,4px,2px,8px,7px,4px,dashed,rgb(255, 0, 0),1px,2px,4px,3px,20px,50px,10px,90px,hidden,auto,1px,2px \
+             | 1px,3px,2px,4px,6px,7px,2px,double,rgb(255, 0, 0),2px,1px,3px,4px,20px,50px,10px,90px,hidden,auto,1px,-2px \
+             | 2px,4px,1px,3px,5px,8px,1px,dotted,rgb(0, 128, 0),2px,3px,1px,4px,50px,20px,0px,none,auto,hidden,-2px,1px \
+             | 1px,3px,9px,2px,8px,11px,4px,dashed,rgb(255, 0, 0),1px,2px,4px,3px,20px,50px,10px,90px,hidden,auto,1px,2px"
+        );
+    }
+
+    #[test]
     fn range_default_and_autofill_follow_the_controls() {
         let mut browser = Browser::new(bundle(
             r#"<style>* { color: rgb(0, 0, 0) } :in-range { color: rgb(1, 0, 0) } :out-of-range { color: rgb(2, 0, 0) } :default { outline-color: rgb(0, 5, 0) } :autofill { color: rgb(3, 0, 0) }</style>
