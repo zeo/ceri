@@ -9510,6 +9510,33 @@ impl ScriptRuntime {
         Ok(fragment)
     }
 
+    // parses markup as the children of context would hold it: inside svg, path and the like
+    // are svg elements, so the markup is read within an svg and then taken out of it
+    fn parse_fragment_in(&mut self, context: NodeId, source: &str) -> Result<NodeId, ScriptError> {
+        let in_svg = self.is_svg(context)
+            && self
+                .document
+                .borrow()
+                .element(context)
+                .is_some_and(|element| {
+                    !matches!(element.name.as_str(), "foreignObject" | "desc" | "title")
+                });
+        if !in_svg {
+            return self.parse_fragment(source);
+        }
+        let fragment = self.parse_fragment(&format!("<svg>{source}</svg>"))?;
+        let wrapper = self.document.borrow().children(fragment).first().copied();
+        if let Some(wrapper) = wrapper {
+            let children = self.document.borrow().children(wrapper).to_vec();
+            for child in children {
+                let moved = self.document.borrow_mut().append_child(fragment, child);
+                moved.map_err(|error| self.dom_error(error))?;
+            }
+            self.document.borrow_mut().remove(wrapper);
+        }
+        Ok(fragment)
+    }
+
     fn set_element_inner_html(
         &mut self,
         handle: &ElementHandle,
@@ -9534,7 +9561,7 @@ impl ScriptRuntime {
                 return Ok(true);
             }
             "textarea" | "title" => self.parse_fragment(&source.replace('<', "&lt;"))?,
-            _ => self.parse_fragment(&source)?,
+            _ => self.parse_fragment_in(node, &source)?,
         };
         let target = self
             .document
@@ -9577,7 +9604,7 @@ impl ScriptRuntime {
                 "outerHTML cannot replace a direct child of the document",
             )));
         }
-        let fragment = self.parse_fragment(&source)?;
+        let fragment = self.parse_fragment_in(parent, &source)?;
         self.insert_node(parent, fragment, Some(target))?;
         self.remove_node(target)?;
         Ok(true)
@@ -12576,7 +12603,7 @@ impl ScriptRuntime {
                 let Some(parent) = parent else {
                     return Ok(Value::Undefined);
                 };
-                let fragment = self.parse_fragment(&source)?;
+                let fragment = self.parse_fragment_in(parent, &source)?;
                 self.insert_node(parent, fragment, reference)?;
                 Ok(Value::Undefined)
             }
@@ -28077,6 +28104,39 @@ mod tests {
             Some(
                 "current:object path:label>press>root>#document>window retarget:label handler:true:press:label walk:done restore:label"
             )
+        );
+    }
+
+    #[test]
+    fn markup_set_inside_svg_makes_svg_elements() {
+        let document = document(
+            "<div id='box'><svg id='icon'></svg><svg><foreignObject id='html'></foreignObject></svg></div><p id='status'>idle</p>",
+        );
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r##"
+                const icon = document.getElementById("icon");
+                const svg = "http://www.w3.org/2000/svg";
+                icon.innerHTML = '<path d="M0 0h4"/><g><circle r="2"/></g>';
+                icon.insertAdjacentHTML("beforeend", "<rect width='1'/>");
+                document.getElementById("html").innerHTML = "<div>text</div>";
+                const seen = [...document.querySelectorAll("path, g, circle, rect, #html div")].map(
+                    (element) => element.tagName + ":" + (element.namespaceURI === svg ? "svg" : "html"));
+                seen.push(icon.childNodes.length, icon.firstChild.parentNode === icon);
+                document.getElementById("box").insertAdjacentHTML("beforeend", "<span>after</span>");
+                seen.push(document.querySelector("#box > span").namespaceURI === svg);
+                document.getElementById("status").textContent = seen.join("|");
+                "##,
+            )
+            .expect("markup should parse");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("path:svg|g:svg|circle:svg|rect:svg|DIV:html|3|true|false")
         );
     }
 
