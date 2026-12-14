@@ -12465,6 +12465,25 @@ bb</pre>
     }
 
     #[test]
+    fn quotes_take_strings_with_no_space_between_them() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#a { quotes: "«""»"'<''>' } #b { quotes: "x" "y"  "z"} #c { quotes: "\"""\"" } #d { quotes: "a""b""c" }</style>
+            <p id="a"></p><p id="b"></p><p id="c"></p><p id="d"></p>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "[...'abcd'].map(id => getComputedStyle(document.getElementById(id)).quotes).join(' | ')"
+                )
+                .expect("quotes should read"),
+            r#""«" "»" "<" ">" | auto | "\"" "\"" | auto"#
+        );
+    }
+
+    #[test]
     fn lang_and_dir_match_the_nearest_attribute() {
         let mut browser = Browser::new(bundle(
             r#"<html lang="en-US"><style>

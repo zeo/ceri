@@ -366,6 +366,7 @@ const INHERITED: &[(&str, &str)] = &[
 
 const COMPUTED: &[&str] = &[
     "display",
+    "quotes",
     "font-style",
     "position",
     "color",
@@ -2890,6 +2891,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                     .join(", ")
             },
         ),
+        "quotes" => style.quotes.serialize(),
         "line-height" => style
             .line_height
             .resolve(font_size, font_size)

@@ -16553,7 +16553,21 @@ impl Quotes {
         if trimmed.eq_ignore_ascii_case("none") {
             return Some(Self::NONE);
         }
-        let tokens = split_quote_aware(trimmed, false);
+        // strings need no space between them, as each one ends at its closing quote
+        let mut tokens = Vec::new();
+        let mut rest = trimmed;
+        while let Some(quote) = rest.bytes().next() {
+            if quote != b'"' && quote != b'\'' {
+                return None;
+            }
+            let bytes = rest.as_bytes();
+            let mut end = 1;
+            while *bytes.get(end)? != quote {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            tokens.push(&rest[..=end]);
+            rest = rest[end + 1..].trim_start();
+        }
         if tokens.is_empty() || !tokens.len().is_multiple_of(2) {
             return None;
         }
@@ -16573,6 +16587,27 @@ impl Quotes {
             }
         });
         Some(Self(id + 2))
+    }
+
+    pub(crate) fn serialize(self) -> String {
+        match self {
+            Self::AUTO => "auto".to_string(),
+            Self::NONE => "none".to_string(),
+            Self(id) => QUOTES_LISTS.with(|slot| {
+                slot.borrow()
+                    .get((id - 2) as usize)
+                    .map(|pairs| {
+                        pairs
+                            .iter()
+                            .flat_map(|(open, close)| {
+                                [quote_css_string(open), quote_css_string(close)]
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            }),
+        }
     }
 
     pub(crate) fn resolve_pair(self, depth: usize, lang: Option<&str>) -> (String, String) {
