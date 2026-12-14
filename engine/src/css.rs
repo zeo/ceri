@@ -2569,6 +2569,7 @@ struct Matching {
     hovered_part: Option<(NodeId, PseudoElement)>,
     focused: Option<NodeId>,
     focus_visible: bool,
+    target: Option<NodeId>,
     active: Option<NodeId>,
     checked: Shared<BTreeSet<NodeId>>,
     unchecked: Shared<BTreeSet<NodeId>>,
@@ -2623,6 +2624,10 @@ impl Matching {
             (
                 self.focus_visible != other.focus_visible,
                 "kept: cascades dropped by focus visible",
+            ),
+            (
+                self.target != other.target,
+                "kept: cascades dropped by target",
             ),
             (
                 self.active != other.active,
@@ -2681,6 +2686,7 @@ impl Matching {
             hovered_part: state.hovered_part,
             focused: state.focused,
             focus_visible: state.focus_visible,
+            target: state.target,
             active: state.active,
             checked: state.checked.clone(),
             unchecked: state.unchecked.clone(),
@@ -4088,6 +4094,8 @@ pub(crate) struct StyleState {
     pub(crate) hovered_part: Option<(NodeId, PseudoElement)>,
     pub(crate) focused: Option<NodeId>,
     pub(crate) focus_visible: bool,
+    // the element the document's url fragment names, which :target matches
+    pub(crate) target: Option<NodeId>,
     // the element the primary pointer button is pressed on
     pub(crate) active: Option<NodeId>,
     pub(crate) checked: Shared<BTreeSet<NodeId>>,
@@ -4171,6 +4179,7 @@ impl StyleState {
             && self.hovered_part == other.hovered_part
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
+            && self.target == other.target
             && self.active == other.active
             && self.checked == other.checked
             && self.unchecked == other.unchecked
@@ -4202,6 +4211,7 @@ impl StyleState {
             && self.hovered_part == other.hovered_part
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
+            && self.target == other.target
             && self.active == other.active
             && self.checked == other.checked
             && self.unchecked == other.unchecked
@@ -4234,6 +4244,7 @@ impl StyleState {
             && self.hovered_part == other.hovered_part
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
+            && self.target == other.target
             && self.active == other.active
             && self.checked == other.checked
             && self.unchecked == other.unchecked
@@ -17023,6 +17034,7 @@ enum PseudoClass {
     Hover,
     Focus,
     FocusVisible,
+    Target,
     FocusWithin,
     Active,
     Checked,
@@ -17825,6 +17837,7 @@ impl PseudoClass {
             ),
             Self::Hover => state.is_hovered(document, node) || state.forces(node, "hover"),
             Self::Focus => state.focused == Some(node) || state.forces(node, "focus"),
+            Self::Target => state.target == Some(node),
             Self::FocusVisible => {
                 (state.focus_visible && state.focused == Some(node))
                     || state.forces(node, "focus-visible")
@@ -19029,6 +19042,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "focus" => PseudoClass::Focus,
                         "focus-visible" => PseudoClass::FocusVisible,
                         "focus-within" => PseudoClass::FocusWithin,
+                        "target" => PseudoClass::Target,
                         "active" => PseudoClass::Active,
                         "checked" => PseudoClass::Checked,
                         "indeterminate" => PseudoClass::Indeterminate,

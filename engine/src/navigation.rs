@@ -1467,6 +1467,7 @@ impl LayoutKey {
             (
                 last.focused != next.focused
                     || last.focus_visible != next.focus_visible
+                    || last.target != next.target
                     || last.active != next.active,
                 "frame: layout key moved by focus",
             ),
@@ -12333,6 +12334,31 @@ bb</pre>
                 )
                 .expect("offsets should read"),
             "10 10 10 0"
+        );
+    }
+
+    #[test]
+    fn target_matches_the_element_the_fragment_names() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body { margin: 0 } div { height: 10px } :target { height: 30px } #c:target ~ #d { height: 40px }</style>
+            <a id="l" href="#b">b</a><a id="m" href="#c">c</a><div id="b"></div><div id="c"></div><div id="d"></div><a name="n"></a>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const h = (id) => document.getElementById(id).getBoundingClientRect().height;
+                    const r = [h('b') + ',' + h('c') + ',' + h('d') + ':' + document.querySelectorAll(':target').length];
+                    document.getElementById('l').click(); r.push(h('b') + ',' + h('c') + ',' + h('d') + ':' + document.querySelector(':target')?.id + ':' + document.getElementById('b').matches(':target'));
+                    document.getElementById('m').click(); r.push(h('b') + ',' + h('c') + ',' + h('d'));
+                    location.hash = 'n'; r.push(h('b') + ',' + h('c') + ':' + (document.querySelector(':target') && document.querySelector(':target').name));
+                    location.hash = 'zz'; r.push(document.querySelectorAll(':target').length);
+                    r.join(' | ')"#
+                )
+                .expect("targets should read"),
+            "10,10,10:0 | 30,10,10:b:true | 10,30,40 | 10,10:n | 0"
         );
     }
 

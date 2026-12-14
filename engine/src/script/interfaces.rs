@@ -1014,6 +1014,7 @@ static INTERFACES: &[Interface] = &[
             ("rel", Attr("rel")),
             ("relList", ReadOnly),
             ("download", Attr("download")),
+            ("name", Attr("name")),
             ("origin", ReadOnly),
             ("protocol", ReadWrite),
             ("username", ReadWrite),

@@ -1424,6 +1424,8 @@ pub struct ScriptRuntime {
     // compiled inline on* attributes, keyed by their source so an edit recompiles
     attribute_handlers: HashMap<(NodeId, String), (String, Value)>,
     focused_element: Option<NodeId>,
+    // the element the url fragment last scrolled to, which :target matches
+    target_element: Option<NodeId>,
     // pseudo-classes devtools holds on, by element
     pub(crate) forced_pseudo_classes: BTreeMap<NodeId, BTreeSet<&'static str>>,
     // the last user input was a pointer press, so only text controls show focus
@@ -2844,6 +2846,7 @@ impl ScriptRuntime {
             event_handlers: HashMap::default(),
             attribute_handlers: HashMap::default(),
             focused_element: None,
+            target_element: None,
             forced_pseudo_classes: BTreeMap::new(),
             pointer_modality: false,
             control_values: HashMap::default(),
@@ -5313,6 +5316,7 @@ impl ScriptRuntime {
         let mut state = StyleState {
             hovered: hovered_path,
             focused: self.focused_element,
+            target: self.target_element,
             top_layer: Shared::from_value(self.top_layer_elements()),
             popovers: if self.popovers.is_empty() {
                 Shared::default()
@@ -6120,6 +6124,7 @@ impl ScriptRuntime {
             };
             find(&fragment).or_else(|| decoded.as_deref().and_then(find))
         };
+        self.target_element = target;
         if let Some(node) = target {
             return self.scroll_into_view(node, &Value::Undefined);
         }
@@ -20496,6 +20501,7 @@ impl ScriptRuntime {
             event_handlers: _,
             attribute_handlers: _,
             focused_element: _,
+            target_element: _,
             forced_pseudo_classes: _,
             pointer_modality: _,
             control_values: _,
