@@ -460,6 +460,7 @@ const RESOLVED_COLORS: &[&str] = &[
     "text-emphasis-color",
     "column-rule-color",
     "fill",
+    "stroke",
     "stop-color",
     "flood-color",
     "lighting-color",
@@ -477,6 +478,17 @@ fn resolved_color(property: &str, value: &str, color: crate::Color) -> Option<St
         value
     };
     crate::css::parse_color_with_current(value, color).map(color_text)
+}
+
+// the svg lengths that take a bare number as pixels
+fn svg_length(property: &str, value: &str) -> Option<String> {
+    matches!(
+        property,
+        "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" | "stroke-width" | "stroke-dashoffset"
+    )
+    .then(|| value.trim().parse::<f64>().ok())
+    .flatten()
+    .map(|number| format!("{number}px"))
 }
 
 fn insert_logical_values(values: &mut BTreeMap<String, String>, style: &Style) {
@@ -1923,7 +1935,9 @@ impl ScriptRuntime {
             values.entry(property).or_insert(value);
         }
         for (property, value) in values.iter_mut() {
-            if let Some(resolved) = resolved_color(property, value, style.color) {
+            if let Some(resolved) =
+                resolved_color(property, value, style.color).or_else(|| svg_length(property, value))
+            {
                 *value = resolved;
             }
         }
@@ -2236,6 +2250,9 @@ impl ScriptRuntime {
             if let Some(resolved) = resolved_color(property, &value, color) {
                 value = resolved;
             }
+        }
+        if let Some(pixels) = svg_length(property, &value) {
+            value = pixels;
         }
         if matches!(
             property,

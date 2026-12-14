@@ -13672,6 +13672,42 @@ impl Stylesheet {
                 }
             }
         }
+        let logical = declared
+            .keys()
+            .filter(|property| physical_longhand(property, WritingMode::default(), false).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        if logical.is_empty() {
+            return declared;
+        }
+        let flow = match context.pseudo {
+            Some(pseudo) => {
+                self.computed_pseudo_style(context.document, context.node, pseudo, context.state)
+            }
+            None => self.computed_style(context.document, context.node, context.state),
+        }
+        .map(|(style, _)| (style.writing_mode, style.rtl));
+        let Some((mode, rtl)) = flow else {
+            return declared;
+        };
+        // a logical longhand gives its value to the side the writing mode names, unless a
+        // declaration that wins the cascade over it sets that side
+        let rank_of = |property: &str| {
+            winners
+                .get(property)
+                .copied()
+                .or_else(|| values.get(property).map(|(rank, order, _)| (*rank, *order)))
+        };
+        for property in logical {
+            let Some(physical) = physical_longhand(&property, mode, rtl) else {
+                continue;
+            };
+            if rank_of(physical) <= rank_of(&property)
+                && let Some(value) = declared.get(&property).cloned()
+            {
+                declared.insert(physical.to_string(), value);
+            }
+        }
         declared
     }
 
@@ -16122,14 +16158,22 @@ fn parse_legacy_color(value: &str) -> Option<String> {
 // the attributes of an svg element that style it, with bare numbers on the outer svg's
 // width and height read as pixels
 fn presentation_hints(element: &Element) -> impl Iterator<Item = (&'static str, Cow<'_, str>)> {
-    let is_svg = element.name == "svg";
+    let tag = element.name.as_str();
+    let is_svg = tag == "svg";
+    let positioned = matches!(tag, "svg" | "rect" | "image" | "foreignObject" | "use");
     element.attrs.iter().filter_map(move |(attr_name, raw)| {
-        let name = if is_svg && attr_name == "width" {
-            "width"
-        } else if is_svg && attr_name == "height" {
-            "height"
-        } else {
-            crate::svg::presentation_attribute_name(attr_name.as_str())?
+        let name = match attr_name.as_str() {
+            "width" if is_svg => "width",
+            "height" if is_svg => "height",
+            // the geometry properties, on the elements whose shape they set
+            "x" if positioned => "x",
+            "y" if positioned => "y",
+            "rx" if matches!(tag, "rect" | "ellipse") => "rx",
+            "ry" if matches!(tag, "rect" | "ellipse") => "ry",
+            "cx" if matches!(tag, "circle" | "ellipse") => "cx",
+            "cy" if matches!(tag, "circle" | "ellipse") => "cy",
+            "r" if tag == "circle" => "r",
+            name => crate::svg::presentation_attribute_name(name)?,
         };
         let value = raw.trim();
         let pixels =

@@ -10150,6 +10150,35 @@ mod tests {
     }
 
     #[test]
+    fn logical_declarations_and_svg_geometry_reach_computed_style() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#b { contain-intrinsic-height: 50px } #b2 { contain-intrinsic-block-size: 70px } #b2 { contain-intrinsic-height: 60px }</style><div id="a" style="contain-intrinsic-block-size: 100px; overscroll-behavior-inline: contain"></div><div id="b" style="contain-intrinsic-block-size: 80px"></div><div id="b2"></div><div id="v" style="writing-mode: vertical-rl; contain-intrinsic-block-size: 9px; margin-inline-start: 3px"></div><svg><rect id="ra" x="1" y="2" rx="3" ry="4"/><use id="u" x="1" y="2"/><text id="t" x="1" y="2">a</text><ellipse id="e" cx="1" cy="2" rx="3" ry="4"/><circle id="c" cx="10%" r="1e1" stroke-width="2" stroke-dashoffset="3" stroke="currentcolor" color="red" fill="blue"/></svg>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"(() => {
+const g = id => getComputedStyle(document.getElementById(id));
+const r = [];
+const a = g('a'); r.push(a.containIntrinsicBlockSize, a.containIntrinsicHeight, a.overscrollBehaviorInline, a.overscrollBehaviorX, g('b').containIntrinsicHeight, g('b2').containIntrinsicHeight, g('v').containIntrinsicWidth, g('v').containIntrinsicHeight, g('v').marginTop);
+for (const id of ['ra','u','t','e','c']) { const c = g(id); r.push(id + ':' + [c.x, c.y, c.rx, c.ry, c.cx, c.cy, c.r].join(' ')); }
+const c = g('c'); r.push(c.strokeWidth, c.strokeDashoffset, c.stroke, c.fill, c.getPropertyValue('r'), c.getPropertyValue('stroke'));
+return r.join(' | ');
+})()"#
+                )
+                .expect("styles should read"),
+            "100px | 100px | contain | contain | 80px | 60px | 9px | none | 3px | \
+             ra:1px 2px 3px 4px 0px 0px 0px | u:1px 2px auto auto 0px 0px 0px | \
+             t:0px 0px auto auto 0px 0px 0px | e:0px 0px 3px 4px 1px 2px 0px | \
+             c:0px 0px auto auto 10% 0px 10px | 2px | 3px | rgb(255, 0, 0) | rgb(0, 0, 255) | \
+             10px | rgb(255, 0, 0)"
+        );
+    }
+
+    #[test]
     fn an_inline_longhand_reads_from_the_shorthand_that_set_it() {
         let mut browser = Browser::new(bundle(r#"<div id="t"></div>"#));
         browser
