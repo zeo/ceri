@@ -25908,6 +25908,9 @@ rt { display: ruby-text; font-size: 50%; line-height: 1; text-emphasis: none }
 rtc { display: ruby-text-container; font-size: 50%; line-height: 1; text-emphasis: none }
 rp { display: none }
 center { text-align: -webkit-center }
+summary { display: block }
+details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside }
+details[open] > summary:first-of-type { list-style-type: disclosure-open }
 th, caption { text-align: center }
 ul, ol, menu { padding-left: 40px }
 ul, menu { list-style-type: disc }

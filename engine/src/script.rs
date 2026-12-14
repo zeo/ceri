@@ -1555,7 +1555,7 @@ pub struct ScriptRuntime {
     popovers: Vec<NodeId>,
     // toggle events queued for popovers: whether each was open before its first change, and
     // how many of its tasks are still to run, the last of which fires
-    popover_toggles: HashMap<NodeId, (bool, usize)>,
+    toggles: HashMap<NodeId, (bool, usize)>,
     // the element under the pointer, for :hover in script's selector matching
     hovered_node: Option<NodeId>,
     // a press since the last cancel script was allowed to refuse
@@ -2935,7 +2935,7 @@ impl ScriptRuntime {
             dialogs: HashMap::default(),
             top_layer: Vec::new(),
             popovers: Vec::new(),
-            popover_toggles: HashMap::default(),
+            toggles: HashMap::default(),
             hovered_node: None,
             history_activation: false,
             observing_mutations: false,
@@ -3272,7 +3272,7 @@ impl ScriptRuntime {
                             Native::ImageDeliver(node, _)
                             | Native::MediaLoad(node, _)
                             | Native::DialogClose(node)
-                            | Native::PopoverToggle(node)
+                            | Native::Toggle(node)
                             | Native::ScriptElement(node) => {
                                 busy.insert(*node);
                             }
@@ -4284,6 +4284,7 @@ impl ScriptRuntime {
         }
         if !dispatch.default_prevented && self.pending_navigation.is_none() {
             self.apply_click_default(node)?;
+            self.toggle_details_for_click(node);
             self.invoke_popover_target(node)?;
             if let Some(form) = self.reset_form_for_click(node) {
                 self.reset_form(form)?;
@@ -9450,7 +9451,13 @@ impl ScriptRuntime {
 
     fn set_element_attribute(&mut self, handle: &ElementHandle, name: &str, value: String) -> bool {
         let node = handle.id;
+        let opened = name.eq_ignore_ascii_case("open")
+            && self.is_details(node)
+            && self.document.borrow().attribute(node, "open").is_none();
         let changed = self.document.borrow_mut().set_attribute(node, name, value);
+        if opened {
+            self.queue_toggle(node, false);
+        }
         // dispatch special reflected attributes by length so common names skip all checks
         match name.len() {
             3 if name.eq_ignore_ascii_case("src") => {
@@ -9691,6 +9698,9 @@ impl ScriptRuntime {
     fn remove_element_attribute(&mut self, handle: &ElementHandle, name: &str) -> bool {
         let node = handle.id;
         let changed = self.document.borrow_mut().remove_attribute(node, name);
+        if changed && name.eq_ignore_ascii_case("open") && self.is_details(node) {
+            self.queue_toggle(node, true);
+        }
         if changed
             && name.eq_ignore_ascii_case("checked")
             && !self.dirty_checked_controls.contains(&node)
@@ -20456,7 +20466,7 @@ impl ScriptRuntime {
             dialogs: _,
             top_layer: _,
             popovers: _,
-            popover_toggles: _,
+            toggles: _,
             hovered_node: _,
             history_activation: _,
             observing_mutations: _,

@@ -267,7 +267,7 @@ impl ScriptRuntime {
         self.popovers.push(node);
         self.top_layer.retain(|&entry| entry != node);
         self.top_layer.push(node);
-        self.queue_popover_toggle(node, false);
+        self.queue_toggle(node, false);
         Ok(())
     }
 
@@ -293,27 +293,68 @@ impl ScriptRuntime {
         self.popovers.retain(|&open| open != node);
         self.top_layer.retain(|&entry| entry != node);
         if events {
-            self.queue_popover_toggle(node, true);
+            self.queue_toggle(node, true);
         }
         Ok(())
     }
 
-    // one toggle event per popover, from the state its first change left to the one it is in
-    // when the event fires; a later change moves the event behind it, as browsers coalesce them
-    fn queue_popover_toggle(&mut self, node: NodeId, was_open: bool) {
-        self.popover_toggles.entry(node).or_insert((was_open, 0)).1 += 1;
-        self.schedule_native_task(Native::PopoverToggle(node));
+    // one toggle event per popover or details, from the state its first change left to the one
+    // it is in when the event fires; a later change moves the event behind it, as browsers
+    // coalesce them
+    pub(super) fn queue_toggle(&mut self, node: NodeId, was_open: bool) {
+        self.toggles.entry(node).or_insert((was_open, 0)).1 += 1;
+        self.schedule_native_task(Native::Toggle(node));
     }
 
-    pub(super) fn deliver_popover_toggle(&mut self, node: NodeId) -> Result<Value, ScriptError> {
-        let Some(pending) = self.popover_toggles.get_mut(&node) else {
+    pub(super) fn is_details(&self, node: NodeId) -> bool {
+        self.document.borrow().element(node).is_some_and(|element| {
+            element.name == "details" && element.namespace == crate::dom::Namespace::Html
+        })
+    }
+
+    // a click on a details element's summary, or inside it but not on a link, opens or
+    // closes the details
+    pub(super) fn toggle_details_for_click(&mut self, target: NodeId) {
+        let details = {
+            let document = self.document.borrow();
+            std::iter::once(target)
+                .chain(document.ancestors(target))
+                .take_while(|&node| document.link_reference(node).is_none())
+                .find_map(|node| {
+                    let element = document.element(node)?;
+                    if element.name != "summary" || element.namespace != crate::dom::Namespace::Html
+                    {
+                        return None;
+                    }
+                    let parent = document.parent(node)?;
+                    let first = document.element_children(parent).find(|&child| {
+                        document
+                            .element(child)
+                            .is_some_and(|child| child.name == "summary")
+                    });
+                    (first == Some(node) && self.is_details(parent)).then_some(parent)
+                })
+        };
+        let Some(details) = details else {
+            return;
+        };
+        let handle = self.node_handle(details);
+        if self.document.borrow().attribute(details, "open").is_some() {
+            self.remove_element_attribute(&handle, "open");
+        } else {
+            self.set_element_attribute(&handle, "open", String::new());
+        }
+    }
+
+    pub(super) fn deliver_toggle(&mut self, node: NodeId) -> Result<Value, ScriptError> {
+        let Some(pending) = self.toggles.get_mut(&node) else {
             return Ok(Value::Undefined);
         };
         pending.1 -= 1;
         if pending.1 > 0 {
             return Ok(Value::Undefined);
         }
-        let Some((was_open, _)) = self.popover_toggles.remove(&node) else {
+        let Some((was_open, _)) = self.toggles.remove(&node) else {
             return Ok(Value::Undefined);
         };
         let state = |open: bool| if open { "open" } else { "closed" };
@@ -326,10 +367,12 @@ impl ScriptRuntime {
             true,
         );
         event.set_field("oldState", Value::String(state(was_open).into()));
-        event.set_field(
-            "newState",
-            Value::String(state(self.popovers.contains(&node)).into()),
-        );
+        let open = if self.is_details(node) {
+            self.document.borrow().attribute(node, "open").is_some()
+        } else {
+            self.popovers.contains(&node)
+        };
+        event.set_field("newState", Value::String(state(open).into()));
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
         Ok(Value::Undefined)
     }

@@ -255,7 +255,7 @@ pub(super) enum Native {
     // a dialog reporting that it closed
     DialogClose(crate::dom::NodeId),
     // a popover's queued toggle event
-    PopoverToggle(crate::dom::NodeId),
+    Toggle(crate::dom::NodeId),
     // a media element's source selection and its events, for one run of its load algorithm
     MediaLoad(crate::dom::NodeId, u64),
     MediaCue(Box<(crate::dom::NodeId, u64, super::media::Cue)>),
@@ -4640,7 +4640,7 @@ impl ScriptRuntime {
             Native::ParsedLink(node, loaded) => self.run_parsed_link(*node, *loaded),
             Native::Headers(member) => self.call_headers(*member, this, arguments),
             Native::DialogClose(node) => self.deliver_dialog_close(*node),
-            Native::PopoverToggle(node) => self.deliver_popover_toggle(*node),
+            Native::Toggle(node) => self.deliver_toggle(*node),
             Native::MediaLoad(node, generation) => self.deliver_media_load(*node, *generation),
             #[cfg_attr(not(feature = "media"), allow(unreachable_code))]
             Native::MediaCue(cue) => {

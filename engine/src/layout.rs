@@ -1492,6 +1492,28 @@ impl<'a> Subject<'a> {
     }
 
     // text and element children in order, with generated boxes first and last
+    // a details element without open shows its first summary child and nothing else
+    fn closed_details_summary(self) -> Option<Option<NodeId>> {
+        let element = self.element()?;
+        if element.name != "details"
+            || element.namespace != crate::dom::Namespace::Html
+            || element.attr("open").is_some()
+        {
+            return None;
+        }
+        Some(
+            self.document
+                .children(self.node)
+                .iter()
+                .copied()
+                .find(|&child| {
+                    self.document.element(child).is_some_and(|child| {
+                        child.name == "summary" && child.namespace == crate::dom::Namespace::Html
+                    })
+                }),
+        )
+    }
+
     fn children(
         self,
         generated: &'a [Option<String>; 2],
@@ -1547,6 +1569,13 @@ impl<'a> Subject<'a> {
                 0,
             );
         }
+        if let Some(summary) = self.closed_details_summary() {
+            items.retain(|item| match item {
+                Child::Element(subject) if subject.generated.is_some() => true,
+                Child::Element(subject) => Some(subject.node) == summary,
+                Child::Text(..) => false,
+            });
+        }
         items.extend(generated_box(PseudoElement::After, &generated[1]));
         items
     }
@@ -1576,10 +1605,14 @@ impl<'a> Subject<'a> {
                 generated: Some((PseudoElement::Before, content)),
             }));
         }
+        let summary = self.closed_details_summary();
         if !self.document.has_shadow_roots() {
             let raw = self.document.children(self.node);
             let has_top_layer = HAS_TOP_LAYER.with(std::cell::Cell::get);
             for &child in raw {
+                if summary.is_some_and(|summary| summary != Some(child)) {
+                    continue;
+                }
                 match self.document.kind(child) {
                     Some(NodeKind::Text(text)) => visit(Child::Text(Some(child), text)),
                     Some(NodeKind::Element(_))

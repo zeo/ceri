@@ -12253,6 +12253,39 @@ bb</pre>
     }
 
     #[test]
+    fn a_closed_details_shows_its_summary_alone_until_the_summary_is_clicked() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body { font: 16px/20px sans-serif }</style>
+            <details id="a"><summary id="sa">Sum <a id="l" href="javascript:void 0">link</a></summary>hidden text<div id="da">inner</div></details>
+            <details id="b" open><summary id="sb">Open</summary><div id="db">shown</div></details>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser
+            .evaluate_script(
+                r#"window.log = [];
+                document.getElementById('a').addEventListener('toggle', (e) => log.push(e.oldState + '>' + e.newState));
+                const h = (id) => document.getElementById(id).getBoundingClientRect().height;
+                window.r = [h('a'), h('b'), h('db'), getComputedStyle(document.getElementById('sa')).display, getComputedStyle(document.getElementById('sa')).listStyleType, getComputedStyle(document.getElementById('sb')).listStyleType];
+                document.getElementById('sa').click();
+                r.push(document.getElementById('a').open, h('a'), h('da'));
+                document.getElementById('l').click();
+                r.push(document.getElementById('a').open);
+                document.getElementById('b').open = false;
+                r.push(h('b'));"#,
+            )
+            .expect("details should toggle");
+        browser.advance_time(50).expect("toggle events should fire");
+        assert_eq!(
+            browser
+                .evaluate_script("r.concat(log.join(',')).join('|')")
+                .expect("results should read"),
+            "20|40|20|list-item|disclosure-closed|disclosure-open|true|60|20|true|20|closed>open"
+        );
+    }
+
+    #[test]
     fn a_non_scaling_stroke_keeps_its_width_in_a_stretched_svg() {
         let stroke_height = |effect: &str| {
             let mut browser = Browser::new(bundle(&format!(
