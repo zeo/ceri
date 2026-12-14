@@ -8605,6 +8605,37 @@ mod tests {
     }
 
     #[test]
+    fn scroll_into_view_if_needed_leaves_a_visible_box_and_centers_a_hidden_one() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } div { height: 100px }</style><div style="height: 2000px"></div><div id="a"></div><div style="height: 2000px"></div>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const a = document.getElementById('a'); const r = [innerHeight];
+                    a.scrollIntoViewIfNeeded(); r.push(scrollY);
+                    a.scrollIntoViewIfNeeded(); r.push(scrollY);
+                    scrollTo(0, 2000 - innerHeight + 40); a.scrollIntoViewIfNeeded(); r.push(scrollY);
+                    scrollTo(0, 0); a.scrollIntoViewIfNeeded(false); r.push(scrollY);
+                    scrollTo(0, 4000); a.scrollIntoViewIfNeeded(false); r.push(scrollY);
+                    r.join(',')"#
+                )
+                .expect("scrolls should read"),
+            "600,1750,1750,1500,1500,2000"
+        );
+    }
+
+    #[test]
     fn a_focus_inside_a_shadow_tree_shows_as_its_host() {
         let mut browser = Browser::new(bundle(
             r#"<div id="h"></div><div id="h2"></div><input id="o">"#,

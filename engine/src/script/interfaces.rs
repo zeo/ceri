@@ -378,6 +378,7 @@ static INTERFACES: &[Interface] = &[
             ("getAnimations", Method(0)),
             ("checkVisibility", Method(0)),
             ("scrollIntoView", Method(0)),
+            ("scrollIntoViewIfNeeded", Method(0)),
             ("scroll", Method(0)),
             ("scrollTo", Method(0)),
             ("scrollBy", Method(0)),
@@ -3760,6 +3761,11 @@ impl ScriptRuntime {
             }
             ("scrollIntoView", Access::Call) => {
                 self.scroll_into_view(node, first)?;
+                Value::Undefined
+            }
+            ("scrollIntoViewIfNeeded", Access::Call) => {
+                let center = matches!(first, Value::Undefined) || first.truthy();
+                self.scroll_into_view_if_needed(node, center)?;
                 Value::Undefined
             }
             ("scroll" | "scrollTo" | "scrollBy", Access::Call) => {

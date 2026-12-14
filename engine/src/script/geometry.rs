@@ -1337,6 +1337,30 @@ impl ScriptRuntime {
             }
             _ => ("start".to_string(), "nearest".to_string()),
         };
+        self.scroll_into_alignment(node, &block, &inline)
+    }
+
+    // Element.scrollIntoViewIfNeeded: no scroll for a box in view, the nearest edge for one
+    // partly in view, and with centerIfNeeded the center for one out of view
+    pub(super) fn scroll_into_view_if_needed(
+        &mut self,
+        node: NodeId,
+        center: bool,
+    ) -> Result<(), ScriptError> {
+        let alignment = if center {
+            "center-if-needed"
+        } else {
+            "nearest"
+        };
+        self.scroll_into_alignment(node, alignment, alignment)
+    }
+
+    fn scroll_into_alignment(
+        &mut self,
+        node: NodeId,
+        block: &str,
+        inline: &str,
+    ) -> Result<(), ScriptError> {
         let Some(mut rect) = self.bounding_box(node) else {
             return Ok(());
         };
@@ -1359,8 +1383,8 @@ impl ScriptRuntime {
         };
         let root = self.document.borrow().root();
         for (target, port) in boxes {
-            let x = align_delta(rect.x, rect.width, port.x, port.width, &inline);
-            let y = align_delta(rect.y, rect.height, port.y, port.height, &block);
+            let x = align_delta(rect.x, rect.width, port.x, port.width, inline);
+            let y = align_delta(rect.y, rect.height, port.y, port.height, block);
             let offset = (
                 (target.offset.0 + x).clamp(0.0, target.max_x),
                 (target.offset.1 + y).clamp(0.0, target.max_y),
@@ -3555,6 +3579,9 @@ fn align_delta(start: f32, size: f32, port: f32, port_size: f32, alignment: &str
         "start" => start - port,
         "end" => end - port_end,
         "center" => (start + end - port - port_end) / 2.0,
+        "center-if-needed" if end <= port || start >= port_end => {
+            (start + end - port - port_end) / 2.0
+        }
         _ if (start < port) == (end > port_end) => 0.0,
         _ if (start < port) == (size <= port_size) => start - port,
         _ => end - port_end,
