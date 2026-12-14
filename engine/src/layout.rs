@@ -32544,6 +32544,39 @@ mod tests {
     }
 
     #[test]
+    fn grid_tracks_written_without_spaces_between_them_still_split() {
+        let document = Document::parse_markup(
+            "<style>div { display: grid; width: 500px; } p { height: 10px; margin: 0; }</style><div style='grid-template-columns:minmax(0,3fr)minmax(0,2fr)'><p></p><p></p></div><div style='grid-template-columns:100px[mid]1fr'><p></p><p style='grid-column:mid'></p></div><div style='grid-template-columns:repeat(2,50px)auto'><p></p><p></p><p></p></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 600.0,
+                height: 200.0,
+            },
+        );
+        let columns = result
+            .root
+            .children
+            .iter()
+            .map(|grid| {
+                grid.children
+                    .iter()
+                    .map(|cell| format!("{}:{}", cell.rect.x, cell.rect.width))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            columns,
+            ["0:300,300:200", "0:100,100:400", "0:50,50:50,100:400"]
+        );
+    }
+
+    #[test]
     fn grid_places_children_in_tracks_with_gap() {
         let document = Document::parse_markup(
             "<style>#grid { display: grid; width: 200px; grid-template-columns: 1fr 2fr; grid-template-rows: 30px 40px; gap: 10px; } #grid > p { height: 20px; margin: 0; }</style><div id='grid'><p>one</p><p>two</p><p>three</p><p>four</p></div>",

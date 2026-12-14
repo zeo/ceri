@@ -432,14 +432,28 @@ fn tokens(value: &str) -> Vec<&str> {
     let mut depth = 0;
     let mut start = None;
     for (index, character) in value.char_indices() {
+        // a closing bracket ends a token and a line name begins one, spaced or not
         match character {
             '(' | '[' => {
+                if depth == 0
+                    && character == '['
+                    && let Some(begin) = start.take()
+                {
+                    tokens.push(&value[begin..index]);
+                }
                 if depth == 0 && start.is_none() {
                     start = Some(index);
                 }
                 depth += 1;
             }
-            ')' | ']' => depth -= 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(begin) = start.take()
+                {
+                    tokens.push(&value[begin..=index]);
+                }
+            }
             whitespace if whitespace.is_whitespace() && depth == 0 => {
                 if let Some(begin) = start.take() {
                     tokens.push(&value[begin..index]);
@@ -628,6 +642,23 @@ fn parse_track_list(value: &str) -> Option<TrackList> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_lists_need_no_space_after_a_function_or_around_line_names() {
+        let list = Tracks::parse("minmax(0,3fr)minmax(0,2fr)")
+            .expect("unspaced functions should parse")
+            .list();
+        assert_eq!(list.tracks.len(), 2);
+        let list = Tracks::parse("100px[mid]1fr")
+            .expect("unspaced line names should parse")
+            .list();
+        assert_eq!((list.tracks.len(), list.names.len()), (2, 1));
+        assert_eq!(list.names[0], (1, "mid".to_string()));
+        let list = Tracks::parse("repeat(2,50px)auto")
+            .expect("unspaced repeat should parse")
+            .list();
+        assert_eq!(list.tracks.len(), 3);
+    }
 
     #[test]
     fn parses_track_lists_areas_and_placements() {
