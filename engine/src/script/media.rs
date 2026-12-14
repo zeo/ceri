@@ -2419,6 +2419,18 @@ mod tests {
     }
 
     #[test]
+    fn media_constants_reach_subclass_interface_objects() {
+        let document = Document::parse("<video id=\"v\"></video>").expect("parse");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let result = runtime
+            .evaluate_script(
+                "const v = document.getElementById('v'); [HTMLMediaElement.HAVE_CURRENT_DATA, v.HAVE_ENOUGH_DATA, HTMLVideoElement.NETWORK_NO_SOURCE, v.readyState === v.HAVE_NOTHING, v.networkState === HTMLMediaElement.NETWORK_EMPTY, Object.getPrototypeOf(HTMLVideoElement) === HTMLMediaElement, HTMLElement.ELEMENT_NODE, MouseEvent.AT_TARGET, Object.getPrototypeOf(MouseEvent) === UIEvent].join(',')",
+            )
+            .expect("eval");
+        assert_eq!(result, "2,4,3,true,true,true,1,2,true");
+    }
+
+    #[test]
     fn wave11_unconfigured_media_decoder_parses_mp4_metadata_without_error() {
         let mut mp4 = Vec::new();
         let push_box = |dst: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {

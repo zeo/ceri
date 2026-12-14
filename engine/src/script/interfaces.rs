@@ -1457,6 +1457,18 @@ const NODE_CONSTANTS: &[(&str, f64)] = &[
     ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
 ];
 
+const MEDIA_CONSTANTS: &[(&str, f64)] = &[
+    ("NETWORK_EMPTY", 0.0),
+    ("NETWORK_IDLE", 1.0),
+    ("NETWORK_LOADING", 2.0),
+    ("NETWORK_NO_SOURCE", 3.0),
+    ("HAVE_NOTHING", 0.0),
+    ("HAVE_METADATA", 1.0),
+    ("HAVE_CURRENT_DATA", 2.0),
+    ("HAVE_FUTURE_DATA", 3.0),
+    ("HAVE_ENOUGH_DATA", 4.0),
+];
+
 pub(super) struct DomInterfaces {
     prototypes: HashMap<&'static str, ObjectHandle>,
 }
@@ -1511,6 +1523,7 @@ pub(super) fn create(
     globals: &mut Vec<(&'static str, Value)>,
 ) -> DomInterfaces {
     let mut prototypes: HashMap<&'static str, ObjectHandle> = HashMap::default();
+    let mut constructors: HashMap<&'static str, ObjectHandle> = HashMap::default();
     for interface in INTERFACES {
         let parent = if interface.parent.is_empty() {
             object_prototype.clone()
@@ -1557,19 +1570,27 @@ pub(super) fn create(
             0,
             &prototype,
         );
-        if interface.name == "Node" {
-            for &(name, value) in NODE_CONSTANTS {
-                for target in [&constructor, &prototype] {
-                    target.borrow_mut().define(
-                        name.to_string(),
-                        Property {
-                            slot: Slot::Data(Value::Number(value)),
-                            enumerable: true,
-                            writable: false,
-                            configurable: false,
-                        },
-                    );
-                }
+        // an interface object inherits its parent's statics, as HTMLVideoElement.HAVE_NOTHING does
+        if let Some(parent) = constructors.get(interface.parent) {
+            constructor.borrow_mut().set_prototype(Some(parent.clone()));
+        }
+        constructors.insert(interface.name, constructor.clone());
+        let constants = match interface.name {
+            "Node" => NODE_CONSTANTS,
+            "HTMLMediaElement" => MEDIA_CONSTANTS,
+            _ => &[],
+        };
+        for &(name, value) in constants {
+            for target in [&constructor, &prototype] {
+                target.borrow_mut().define(
+                    name.to_string(),
+                    Property {
+                        slot: Slot::Data(Value::Number(value)),
+                        enumerable: true,
+                        writable: false,
+                        configurable: false,
+                    },
+                );
             }
         }
         if interface.name == "AbortSignal" {

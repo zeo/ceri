@@ -365,6 +365,7 @@ pub(super) fn create(
     globals: &mut Vec<(&'static str, Value)>,
 ) -> EventInterfaces {
     let mut prototypes: HashMap<&'static str, ObjectHandle> = HashMap::default();
+    let mut constructors: HashMap<&'static str, ObjectHandle> = HashMap::default();
     for interface in EVENT_INTERFACES {
         let parent = if interface.parent.is_empty() {
             object_prototype.clone()
@@ -417,6 +418,10 @@ pub(super) fn create(
             1,
             &prototype,
         );
+        if let Some(parent) = constructors.get(interface.parent) {
+            constructor.borrow_mut().set_prototype(Some(parent.clone()));
+        }
+        constructors.insert(interface.name, constructor.clone());
         let constants = match interface.name {
             "Event" => PHASES,
             "KeyboardEvent" => KEY_LOCATIONS,
