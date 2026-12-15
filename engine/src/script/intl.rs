@@ -693,6 +693,8 @@ pub(super) enum IntlMethod {
     FormatNumberToParts,
     FormatNumberRange,
     FormatNumberRangeToParts,
+    FormatDateRange,
+    FormatDateRangeToParts,
     GetCanonicalLocales,
     SupportedLocalesOf,
     // getters that hand back a bound format or compare function
@@ -1800,6 +1802,129 @@ impl ScriptRuntime {
         (local, offset, zone)
     }
 
+    // two times as one range the way icu writes it in english: fields both share above the
+    // largest that differs said once, a field the format lacks added when only it differs
+    fn date_range_parts(
+        &self,
+        options: &DateOptions,
+        start: f64,
+        end: f64,
+    ) -> Vec<(&'static str, String, &'static str)> {
+        let rank = |kind: &str| match kind {
+            "era" | "timeZoneName" => Some(6),
+            "year" => Some(5),
+            "month" => Some(4),
+            "day" | "weekday" => Some(3),
+            "hour" => Some(2),
+            "minute" => Some(1),
+            "second" | "fractionalSecond" => Some(0),
+            _ => None,
+        };
+        let fields = |time: f64| {
+            let local = self.zoned(options, time);
+            let days = (local / 86_400_000.0).floor();
+            let (year, month, day) = super::dates::civil_from_days(days);
+            let within = local - days * 86_400_000.0;
+            [
+                year,
+                month,
+                day,
+                (within / 3_600_000.0).floor(),
+                (within / 60_000.0).floor() % 60.0,
+                (within / 1000.0).floor() % 60.0,
+            ]
+        };
+        let differs = fields(start)
+            .iter()
+            .zip(fields(end))
+            .position(|(one, other)| *one != other)
+            .map(|index| 5 - index as i32);
+        let view = |options: &DateOptions, time: f64| {
+            let (local, offset, zone) = self.zone_view(options, time);
+            date_patterns::format_parts(options, local, offset, zone.as_deref())
+        };
+        let mut options = options.clone();
+        let mut ends = [view(&options, start), view(&options, end)];
+        let shown = ends[0]
+            .iter()
+            .filter_map(|part| rank(part.kind))
+            .filter(|&rank| rank < 6)
+            .max();
+        if let (Some(largest), Some(shown)) = (differs, shown)
+            && largest > shown
+        {
+            if shown <= 2 {
+                if let Some(style) = options.time_style.take() {
+                    options.hour = Some("numeric".to_string());
+                    options.minute = Some("2-digit".to_string());
+                    if style != "short" {
+                        options.second = Some("2-digit".to_string());
+                    }
+                }
+                for field in [&mut options.year, &mut options.month, &mut options.day] {
+                    *field = Some("numeric".to_string());
+                }
+            } else {
+                options.year = Some("numeric".to_string());
+            }
+            ends = [view(&options, start), view(&options, end)];
+        }
+        let text = |parts: &[date_patterns::Part]| {
+            parts
+                .iter()
+                .map(|part| part.value.as_str())
+                .collect::<String>()
+        };
+        let tag = |parts: &[date_patterns::Part], source: &'static str| {
+            parts
+                .iter()
+                .map(|part| (part.kind, part.value.clone(), source))
+                .collect::<Vec<_>>()
+        };
+        let Some(largest) = differs.filter(|_| text(&ends[0]) != text(&ends[1])) else {
+            return tag(&ends[0], "shared");
+        };
+        let numeric_month = ends[0].iter().any(|part| {
+            part.kind == "month" && part.value.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        let has_time = ends[0].iter().any(|part| part.kind == "hour");
+        let collapses = largest < 3 || !(numeric_month || has_time);
+        let same = |one: &date_patterns::Part, other: &date_patterns::Part| {
+            one.kind == other.kind && one.value == other.value
+        };
+        let keeps = |part: &date_patterns::Part, at_end: bool| {
+            part.kind == "literal"
+                || rank(part.kind).is_some_and(|rank| rank > largest && rank > 2)
+                || (at_end && part.kind == "dayPeriod" && largest <= 2)
+        };
+        let (first, second) = (&ends[0], &ends[1]);
+        let mut prefix = 0;
+        while collapses
+            && prefix < first.len().min(second.len())
+            && same(&first[prefix], &second[prefix])
+            && keeps(&first[prefix], false)
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while collapses
+            && suffix < first.len().min(second.len()) - prefix
+            && same(
+                &first[first.len() - 1 - suffix],
+                &second[second.len() - 1 - suffix],
+            )
+            && keeps(&first[first.len() - 1 - suffix], true)
+        {
+            suffix += 1;
+        }
+        let mut out = tag(&first[..prefix], "shared");
+        out.extend(tag(&first[prefix..first.len() - suffix], "startRange"));
+        out.push(("literal", " \u{2013} ".to_string(), "shared"));
+        out.extend(tag(&second[prefix..second.len() - suffix], "endRange"));
+        out.extend(tag(&first[first.len() - suffix..], "shared"));
+        out
+    }
+
     fn format_date_parts(
         &mut self,
         options: &DateOptions,
@@ -2046,6 +2171,51 @@ impl ScriptRuntime {
                         self.object_from_entries(vec![
                             ("type".to_string(), Value::String(kind.into())),
                             ("value".to_string(), Value::String(value.into())),
+                        ])
+                    })
+                    .collect();
+                Ok(Self::new_array(parts))
+            }
+            M::FormatDateRange | M::FormatDateRangeToParts => {
+                let state = self.intl_state(&this)?;
+                let IntlState::Date(options) = &*state else {
+                    return Err(self.type_error("formatRange is not available on this object"));
+                };
+                let options = options.clone();
+                if matches!(first, Value::Undefined) || matches!(second, Value::Undefined) {
+                    return Err(self.type_error("startDate and endDate are required"));
+                }
+                let mut times = [0.0; 2];
+                for (slot, value) in times.iter_mut().zip([first, second]) {
+                    *slot = match &value {
+                        Value::Object(object) => match object.borrow().class {
+                            ObjectClass::Date(time) => Some(time),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                    .map_or_else(|| self.coerce_number(value), Ok)?;
+                }
+                if times.iter().any(|time| time.is_nan()) {
+                    return Err(self.range_error("Invalid time value"));
+                }
+                let parts = self.date_range_parts(&options, times[0], times[1]);
+                if matches!(method, M::FormatDateRange) {
+                    return Ok(Value::String(
+                        parts
+                            .into_iter()
+                            .map(|(_, value, _)| value)
+                            .collect::<String>()
+                            .into(),
+                    ));
+                }
+                let parts = parts
+                    .into_iter()
+                    .map(|(kind, value, source)| {
+                        self.object_from_entries(vec![
+                            ("type".to_string(), Value::String(kind.into())),
+                            ("value".to_string(), Value::String(value.into())),
+                            ("source".to_string(), Value::String(source.into())),
                         ])
                     })
                     .collect();

@@ -8689,6 +8689,40 @@ r.join('|')"#
     }
 
     #[test]
+    fn date_ranges_collapse_the_fields_both_ends_share() {
+        let mut browser = Browser::new(bundle("<p>dates</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const D = (...a) => new Date(Date.UTC(...a));
+                    const a = D(2024, 2, 5, 14, 7);
+                    const f = o => new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: 'UTC' }, o));
+                    const md = f({ month: 'short', day: 'numeric' });
+                    const errors = [() => md.formatRange(a), () => md.formatRange(NaN, a)].map(g => {
+                        try { g(); return 'none'; } catch (e) { return e.name; }
+                    });
+                    [md.formatRange(a, D(2024, 2, 5, 20)), md.formatRange(a, D(2024, 2, 9)), md.formatRange(a, D(2025, 0, 2)),
+                     f({ dateStyle: 'medium' }).formatRange(a, D(2024, 3, 9)), f({ dateStyle: 'full' }).formatRange(a, D(2024, 2, 9)),
+                     f({ dateStyle: 'short' }).formatRange(a, D(2024, 2, 9)), f({ year: 'numeric', month: 'long' }).formatRange(a, D(2024, 3, 9)),
+                     f({ hour: 'numeric', minute: '2-digit' }).formatRange(a, D(2024, 2, 5, 14, 45)),
+                     f({ timeStyle: 'short' }).formatRange(a, D(2024, 2, 5, 9)), f({ timeStyle: 'short' }).formatRange(a, D(2024, 2, 9, 10)),
+                     f({ dateStyle: 'medium', timeStyle: 'short' }).formatRange(a, D(2024, 2, 5, 15, 15)),
+                     md.formatRangeToParts(a, D(2024, 2, 9)).map(p => p.type + ':' + p.source).join(' '), ...errors]
+                        .join(' | ').replace(/\u2013/g, '-')"#
+                )
+                .expect("ranges should format"),
+            "Mar 5 | Mar 5 - 9 | Mar 5, 2024 - Jan 2, 2025 | Mar 5 - Apr 9, 2024 | \
+             Tuesday, March 5 - Saturday, March 9, 2024 | 3/5/24 - 3/9/24 | March - April 2024 | \
+             2:07 - 2:45 PM | 2:07 PM - 9:00 AM | 3/5/2024, 2:07 PM - 3/9/2024, 10:00 AM | \
+             Mar 5, 2024, 2:07 - 3:15 PM | month:shared literal:shared day:startRange literal:shared day:endRange | \
+             TypeError | RangeError"
+        );
+    }
+
+    #[test]
     fn number_formats_take_sign_rounding_currency_and_notation_options() {
         let mut browser = Browser::new(bundle("<p>numbers</p>"));
         browser

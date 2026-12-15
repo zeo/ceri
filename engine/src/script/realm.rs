@@ -2678,6 +2678,18 @@ fn init_intl_and_hosts(
                 Native::Intl(Rc::new(I::FormatDateToParts)),
                 1,
             );
+            build.method(
+                &prototype,
+                "formatRange",
+                Native::Intl(Rc::new(I::FormatDateRange)),
+                2,
+            );
+            build.method(
+                &prototype,
+                "formatRangeToParts",
+                Native::Intl(Rc::new(I::FormatDateRangeToParts)),
+                2,
+            );
         }
         build.method(
             &prototype,
