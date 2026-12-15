@@ -14534,6 +14534,94 @@ bb</pre>
     }
 
     #[test]
+    fn kept_custom_properties_follow_style_attribute_and_empty_rules() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                :root { --w: 10px }
+                #t[style*="wide"] { --w: 30px }
+                #e:empty + #t { --w: 20px }
+                #f:empty { --v: 40px }
+                b, #f { display: block; height: 4px; width: var(--w) }
+                #f { width: var(--v, 5px) }
+            </style>
+            <div id="plain"></div><p id="e">x</p><section id="t"><b id="b"></b></section>
+            <div id="f">y</div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut seen = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; document.getElementById("b").offsetWidth + "," + document.getElementById("f").offsetWidth"#
+                ))
+                .expect("the script should run")
+        };
+        assert_eq!(seen("0"), "10,5");
+        crate::profile::enable(true);
+        let quiet = [
+            r#"document.getElementById("plain").textContent = "a""#,
+            r#"document.getElementById("plain").style.color = "red""#,
+        ];
+        for script in quiet {
+            assert_eq!(seen(script), "10,5");
+        }
+        let spared = crate::profile::phases();
+        let steps = [
+            (
+                r#"document.getElementById("t").style.color = "red""#,
+                "10,5",
+            ),
+            (
+                r#"document.getElementById("t").style.cssText = "--k: wide""#,
+                "30,5",
+            ),
+            (
+                r#"document.getElementById("t").removeAttribute("style")"#,
+                "10,5",
+            ),
+            (
+                r#"document.getElementById("e").firstChild.data = """#,
+                "20,5",
+            ),
+            (
+                r#"document.getElementById("e").firstChild.data = "y""#,
+                "10,5",
+            ),
+            (
+                r#"document.getElementById("e").firstChild.remove()"#,
+                "20,5",
+            ),
+            (
+                r#"document.getElementById("e").append(document.createElement("i"))"#,
+                "10,5",
+            ),
+            (r#"document.getElementById("e").textContent = """#, "20,5"),
+            (
+                r#"document.getElementById("f").firstChild.remove()"#,
+                "20,40",
+            ),
+            (r#"document.getElementById("f").append("z")"#, "20,5"),
+            (
+                r#"document.getElementById("f").firstChild.data = """#,
+                "20,40",
+            ),
+        ];
+        for (script, expected) in steps {
+            assert_eq!(seen(script), expected, "after {script}");
+        }
+        crate::profile::enable(false);
+        let again = spared
+            .iter()
+            .find(|phase| phase.0 == "style: custom properties worked out again")
+            .map_or(0, |phase| phase.3);
+        assert_eq!(
+            again, 0,
+            "writes no declaring rule reads worked the properties out again"
+        );
+    }
+
+    #[test]
     fn kept_custom_properties_follow_what_a_registration_reads() {
         let mut browser = Browser::new(bundle(
             r##"<style>

@@ -10965,9 +10965,7 @@ impl Stylesheet {
     pub(crate) fn populate_custom_properties(&self, document: &Document, state: &mut StyleState) {
         // only a declaring element or one in or around a shadow tree adds to a pass, so the
         // last one stands until a write reaches such an element
-        let versioned = self.custom_props_follow_versions()
-            && !self.has_style_container_queries
-            && !document.has_registered_properties();
+        let versioned = !self.has_style_container_queries && !document.has_registered_properties();
         let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
@@ -11120,6 +11118,26 @@ impl Stylesheet {
         let mut reach = self
             .custom_props_reach
             .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
+        // text and the style attribute are written with no selector version moving, so where
+        // such a rule reads them a written text node stands for its parent, and a written
+        // element for its siblings wherever a rule looks sideways
+        if !self.custom_props_follow_versions() {
+            for &node in &written {
+                let subject = match document.element(node) {
+                    Some(_) => node,
+                    None => match document.parent(node) {
+                        Some(parent) => parent,
+                        None => continue,
+                    },
+                };
+                roots.push(subject);
+                if reach != SelectorReach::Subtree
+                    && let Some(parent) = document.parent(subject)
+                {
+                    roots.extend(document.children(parent).iter().copied());
+                }
+            }
+        }
         let has_written_element = written.iter().any(|&node| document.element(node).is_some());
         if reach == SelectorReach::Anywhere && has_written_element {
             answers.retain(|(node, _), _| document.contains(*node));
