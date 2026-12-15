@@ -1,3 +1,4 @@
+mod activation;
 mod animations;
 mod arrays;
 mod ast;
@@ -4445,93 +4446,6 @@ impl ScriptRuntime {
         self.click(node, true)
     }
 
-    // element.click() runs activation without moving focus, as browsers do
-    fn click(&mut self, node: NodeId, focus: bool) -> Result<bool, ScriptError> {
-        if self.is_disabled(node) {
-            return Ok(false);
-        }
-        let focused = focus && self.focus_node(node)?;
-        let dispatch = self.dispatch_event(node, "click")?;
-        self.drain_microtasks()?;
-        if !dispatch.default_prevented
-            && self.pending_navigation.is_none()
-            && let Some(control) = self.label_activation_control(node)
-        {
-            let activated = self.click(control, focus)?;
-            return Ok(dispatch.handled || focused || activated);
-        }
-        if !dispatch.default_prevented && self.pending_navigation.is_none() {
-            self.apply_click_default(node)?;
-            self.toggle_details_for_click(node);
-            self.invoke_popover_target(node)?;
-            if let Some(form) = self.reset_form_for_click(node) {
-                self.reset_form(form)?;
-            } else if let Some(form) = self.submit_form_for_click(node) {
-                self.request_submit(form)?;
-            }
-            let link = {
-                let document = self.document.borrow();
-                document.link_reference(node).map(|href| {
-                    let target_blank = self.web_mode
-                        && std::iter::once(node)
-                            .chain(document.ancestors(node))
-                            .find_map(|candidate| {
-                                let element = document.element(candidate)?;
-                                (element.name == "a").then(|| {
-                                    element
-                                        .attr("target")
-                                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"))
-                                })
-                            })
-                            .unwrap_or(false);
-                    (href, target_blank)
-                })
-            };
-            if self.pending_navigation.is_none()
-                && let Some((reference, target_blank)) = link
-            {
-                if target_blank {
-                    self.queue_navigation(NavigationRequest::Open { reference });
-                } else {
-                    self.request_location_navigation(reference, false)?;
-                }
-            }
-        }
-        Ok(dispatch.handled || focused)
-    }
-
-    fn label_activation_control(&self, target: NodeId) -> Option<NodeId> {
-        let document = self.document.borrow();
-        let label_path = if document
-            .element(target)
-            .is_some_and(|element| element.name == "label")
-        {
-            target
-        } else {
-            document.label_ancestor(target)?
-        };
-        let control = document.label_control(label_path)?;
-        if document.is_inclusive_ancestor(control, target) {
-            return None;
-        }
-        // an interactive element between the label and the clicked node takes the click
-        let interactive = std::iter::once(target)
-            .chain(document.ancestors(target))
-            .take_while(|&node| node != label_path)
-            .any(|node| {
-                document.element(node).is_some_and(|element| {
-                    matches!(
-                        element.name.as_str(),
-                        "a" | "button" | "input" | "select" | "textarea"
-                    )
-                })
-            });
-        if interactive {
-            return None;
-        }
-        Some(control)
-    }
-
     pub fn dispatch_node_event(&mut self, node: NodeId, event: &str) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let dispatch = self.dispatch_event(node, event)?;
@@ -5832,65 +5746,9 @@ impl ScriptRuntime {
         }
         self.control_values.insert(node, value);
         self.dirty_controls.insert(node);
-        self.dispatch_event(node, "input")?;
+        self.fire_value_input(node)?;
         self.drain_microtasks()?;
         Ok(true)
-    }
-
-    fn apply_click_default(&mut self, node: NodeId) -> Result<(), ScriptError> {
-        let Some(input_type) = self
-            .with_element(node, |element| {
-                (element.name == "input").then(|| {
-                    element
-                        .attr("type")
-                        .map(|kind| kind.to_ascii_lowercase())
-                        .unwrap_or_default()
-                })
-            })
-            .flatten()
-        else {
-            return Ok(());
-        };
-        let changed = match input_type.as_str() {
-            // an input has no children, so this copy is a single element
-            "file" => match self.with_element(node, Element::clone) {
-                Some(element) => self.apply_file_picker(node, &element)?,
-                None => false,
-            },
-            "checkbox" => {
-                let checked = self.is_control_checked(node);
-                self.indeterminate.remove(&node);
-                self.control_checked.insert(node, !checked);
-                self.checked_version = self.checked_version.wrapping_add(1);
-                self.dirty_checked_controls.insert(node);
-                true
-            }
-            "radio" => {
-                let was_checked = self.is_control_checked(node);
-                if let Some(group) = self.document.borrow().radio_group(node) {
-                    for candidate in group {
-                        if candidate != node && self.is_control_checked(candidate) {
-                            self.control_checked.insert(candidate, false);
-                            self.dirty_checked_controls.insert(candidate);
-                        }
-                    }
-                }
-                self.control_checked.insert(node, true);
-                self.checked_version = self.checked_version.wrapping_add(1);
-                if !was_checked {
-                    self.dirty_checked_controls.insert(node);
-                }
-                !was_checked
-            }
-            _ => false,
-        };
-        if changed {
-            self.dispatch_event(node, "input")?;
-            self.drain_microtasks()?;
-            self.dispatch_event(node, "change")?;
-            self.drain_microtasks()?;
-        }
-        Ok(())
     }
 
     fn apply_file_picker(&mut self, node: NodeId, element: &Element) -> Result<bool, ScriptError> {
@@ -5940,54 +5798,6 @@ impl ScriptRuntime {
         self.file_lists.borrow_mut().insert(node, Rc::new(files));
         self.control_values.insert(node, value);
         Ok(true)
-    }
-
-    fn submit_form_for_click(&self, node: NodeId) -> Option<NodeId> {
-        let document = self.document.borrow();
-        let element = document.element(node)?;
-        let input_type = element
-            .attr("type")
-            .map(|kind| kind.to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_submit = match element.name.as_str() {
-            "button" => !matches!(input_type.as_str(), "button" | "reset"),
-            "input" => input_type == "submit",
-            _ => false,
-        };
-        is_submit
-            .then(|| self.document.borrow().form_ancestor(node))
-            .flatten()
-    }
-
-    fn reset_form_for_click(&self, node: NodeId) -> Option<NodeId> {
-        let document = self.document.borrow();
-        let element = document.element(node)?;
-        let input_type = element
-            .attr("type")
-            .map(|kind| kind.to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_reset =
-            (element.name == "button" || element.name == "input") && input_type == "reset";
-        is_reset
-            .then(|| self.document.borrow().form_ancestor(node))
-            .flatten()
-    }
-
-    fn request_submit(&mut self, node: NodeId) -> Result<(), ScriptError> {
-        let bypass_validation = self
-            .document
-            .borrow()
-            .element(node)
-            .is_some_and(|form| form.attr("novalidate").is_some());
-        if !bypass_validation && !self.check_validity(node)? {
-            return Ok(());
-        }
-        let dispatch = self.dispatch_event(node, "submit")?;
-        self.drain_microtasks()?;
-        if !dispatch.default_prevented {
-            self.submit_form(node)?;
-        }
-        Ok(())
     }
 
     fn reset_form(&mut self, node: NodeId) -> Result<(), ScriptError> {
@@ -8868,16 +8678,13 @@ impl ScriptRuntime {
         } else {
             match kind.as_str() {
                 "checkbox" => !self.is_control_checked(node),
-                "radio" => self
-                    .document
-                    .borrow()
-                    .radio_group(node)
-                    .map(|group| {
-                        group
+                "radio" => {
+                    !self.is_control_checked(node)
+                        && !self
+                            .radio_group(node)
                             .iter()
-                            .all(|candidate| !self.is_control_checked(*candidate))
-                    })
-                    .unwrap_or_else(|| !self.is_control_checked(node)),
+                            .any(|candidate| self.is_control_checked(*candidate))
+                }
                 "file" => self.selected_files.get(&node).is_none_or(Vec::is_empty),
                 _ => value.is_empty(),
             }
@@ -10344,17 +10151,8 @@ impl ScriptRuntime {
 
     fn set_element_checked(&mut self, handle: &ElementHandle, checked: bool) -> bool {
         let node = handle.id;
-        let is_radio = self.document.borrow().element(node).is_some_and(|element| {
-            element.name == "input"
-                && element
-                    .attr("type")
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
-        });
-        if checked
-            && is_radio
-            && let Some(group) = self.document.borrow().radio_group(node)
-        {
-            for candidate in group {
+        if checked {
+            for candidate in self.radio_group(node) {
                 if candidate != node && self.is_control_checked(candidate) {
                     self.control_checked.insert(candidate, false);
                     self.dirty_checked_controls.insert(candidate);
@@ -10445,7 +10243,7 @@ impl ScriptRuntime {
             .is_some_and(|element| element.attr("checked").is_some())
     }
 
-    fn construct_form_data(&self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
+    fn construct_form_data(&mut self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
         let Some(form) = arguments.first() else {
             return Ok(Value::FormData(Rc::new(RefCell::new(FormDataData {
                 pairs: Vec::new(),
@@ -10456,11 +10254,18 @@ impl ScriptRuntime {
                 "FormData constructor requires a form element",
             ));
         };
-        let node = handle.id;
+        let submitter = match arguments.get(1).map(Value::resolve) {
+            None | Some(Value::Undefined | Value::Null) => None,
+            Some(value) => Some(self.submitter_argument(handle.id, &value)?),
+        };
+        self.form_data(handle.id, submitter)
+    }
+
+    fn form_data(&self, form: NodeId, submitter: Option<NodeId>) -> Result<Value, ScriptError> {
         let controls = self
             .document
             .borrow()
-            .form_controls(node)
+            .form_controls(form)
             .ok_or_else(|| runtime_error("FormData constructor requires a form element"))?;
         let mut pairs = Vec::new();
         for node in controls {
@@ -10478,7 +10283,13 @@ impl ScriptRuntime {
                 .attr("type")
                 .map(|kind| kind.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(input_type.as_str(), "button" | "file" | "reset" | "submit") {
+            if (element.name == "button"
+                || matches!(
+                    input_type.as_str(),
+                    "button" | "file" | "image" | "reset" | "submit"
+                ))
+                && submitter != Some(node)
+            {
                 if input_type == "file" {
                     let files = self.selected_files.get(&node).cloned().unwrap_or_default();
                     if files.is_empty() {
@@ -10794,29 +10605,37 @@ impl ScriptRuntime {
         self.deliver(&event, Value::AbortSignal(signal), listeners)
     }
 
-    fn submit_form(&mut self, node: NodeId) -> Result<(), ScriptError> {
-        // the submission reads three attributes, so the form subtree is not copied
-        let (method, enctype, action) = self
-            .with_element(node, |form| {
-                (
-                    form.attr("method")
-                        .map(|method| method.trim().to_ascii_lowercase())
-                        .unwrap_or_else(|| "get".to_string()),
-                    form.attr("enctype")
-                        .map(|enctype| enctype.trim().to_ascii_lowercase())
-                        .unwrap_or_else(|| "application/x-www-form-urlencoded".to_string()),
-                    form.attr("action").unwrap_or("").to_string(),
-                )
-            })
-            .ok_or_else(|| runtime_error("form is no longer in the document"))?;
+    fn submit_form(&mut self, node: NodeId, submitter: Option<NodeId>) -> Result<(), ScriptError> {
+        // the button that submits the form can speak for it
+        let (method, enctype, action) = {
+            let document = self.document.borrow();
+            let setting = |name: &str| {
+                submitter
+                    .and_then(|submitter| document.attribute(submitter, &format!("form{name}")))
+                    .or_else(|| document.attribute(node, name))
+                    .map(str::to_string)
+            };
+            (
+                setting("method").map_or_else(
+                    || "get".to_string(),
+                    |method| method.trim().to_ascii_lowercase(),
+                ),
+                setting("enctype").map_or_else(
+                    || "application/x-www-form-urlencoded".to_string(),
+                    |enctype| enctype.trim().to_ascii_lowercase(),
+                ),
+                setting("action").unwrap_or_default(),
+            )
+        };
+        if method == "dialog" {
+            return self.submit_to_dialog(node, submitter);
+        }
         if !matches!(method.as_str(), "get" | "post") {
             return Err(runtime_error(
                 "only GET and POST form submission are available in the packaged engine",
             ));
         }
-        let Value::FormData(form_data) =
-            self.construct_form_data(vec![Value::Element(self.node_handle(node))])?
-        else {
+        let Value::FormData(form_data) = self.form_data(node, submitter)? else {
             unreachable!("form data constructor returns form data");
         };
         let base = self
@@ -11854,14 +11673,16 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::ElementRequestSubmit(handle) => {
-                let node = handle.id;
-                self.request_submit(node)?;
-
+                let submitter = match arguments.first().map(Value::resolve) {
+                    None | Some(Value::Undefined | Value::Null) => None,
+                    Some(value) => Some(self.submitter_argument(handle.id, &value)?),
+                };
+                self.request_submit(handle.id, submitter)?;
                 Ok(Value::Undefined)
             }
             // submit() skips validation and the submit event that requestSubmit() goes through
             Builtin::ElementSubmit(handle) => {
-                self.submit_form(handle.id)?;
+                self.submit_form(handle.id, None)?;
                 Ok(Value::Undefined)
             }
             Builtin::ElementReset(handle) => {
@@ -13930,6 +13751,10 @@ impl ScriptRuntime {
     }
 
     fn drain_microtasks(&mut self) -> Result<(), ScriptError> {
+        // microtasks wait for the script that queued them to return
+        if self.nested_runs > 0 {
+            return Ok(());
+        }
         let _heap = heap::enter(self.heap_id);
         let mut executed = 0;
         loop {
@@ -13962,7 +13787,7 @@ impl ScriptRuntime {
             } else {
                 self.active_microtasks.push(task.kind);
                 let prev_gc = self.gc_safepoint_allowed;
-                self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+                self.gc_safepoint_allowed = self.gc_inhibit == 0;
                 let outcome = self.call_function(task.callback, task.this, task.arguments);
                 self.gc_safepoint_allowed = prev_gc;
                 let kind = self.active_microtasks.pop().expect("active microtask");
@@ -13988,7 +13813,7 @@ impl ScriptRuntime {
                 }
             }
             executed += 1;
-            if self.nested_runs == 0 && self.gc_inhibit == 0 && heap::gc_due(self.heap_id) {
+            if self.gc_inhibit == 0 && heap::gc_due(self.heap_id) {
                 self.collect_garbage();
             }
             if self.microtasks.is_empty() {
@@ -13997,11 +13822,8 @@ impl ScriptRuntime {
         }
         self.report_unhandled_rejections();
         self.sync_selection_change()?;
-        if self.nested_runs == 0 {
-            self.kept_objects.clear();
-        }
-        if self.nested_runs == 0
-            && self.gc_inhibit == 0
+        self.kept_objects.clear();
+        if self.gc_inhibit == 0
             && (heap::gc_due(self.heap_id)
                 || heap::allocs_since_gc(self.heap_id) >= 3_145_728
                 || (self.has_weak_refs.get() && heap::allocs_since_gc(self.heap_id) > 0))
@@ -26483,7 +26305,14 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("hello|2|true|hello:3:hello:5:lo|1|1|true|true")
+            Some("hello|2|true|hello:3:hello:5:lo|1|0|true|true")
+        );
+        runtime
+            .execute("status.textContent = String(changes);")
+            .expect("the count should read back");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("1")
         );
     }
 

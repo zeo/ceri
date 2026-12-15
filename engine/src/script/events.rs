@@ -515,7 +515,7 @@ struct EventMeta {
 pub(super) struct EventRecord {
     // the wrapper that carries the interface prototype and expando properties
     pub(super) object: ObjectHandle,
-    interface: &'static str,
+    pub(super) interface: &'static str,
     meta: RefCell<EventMeta>,
     composed: bool,
     trusted: bool,
@@ -549,6 +549,10 @@ impl EventRecord {
 
     pub(super) fn event_type(&self) -> String {
         self.meta.borrow().event_type.clone()
+    }
+
+    pub(super) fn bubbles(&self) -> bool {
+        self.meta.borrow().bubbles
     }
 
     pub(super) fn canceled(&self) -> bool {
@@ -775,12 +779,26 @@ impl ScriptRuntime {
         fields: HostEventFields,
     ) -> Rc<EventRecord> {
         let (interface, bubbles, cancelable) = event_defaults(event_type);
+        // what a user does reaches past a shadow root, what an element reports about itself stays
+        let composed = matches!(
+            interface,
+            "ClipboardEvent"
+                | "CompositionEvent"
+                | "DragEvent"
+                | "FocusEvent"
+                | "InputEvent"
+                | "KeyboardEvent"
+                | "MouseEvent"
+                | "PointerEvent"
+                | "SubmitEvent"
+                | "WheelEvent"
+        );
         let event = self.new_event(
             interface,
             event_type.to_string(),
             bubbles,
             cancelable,
-            true,
+            composed,
             true,
         );
         {
@@ -1384,6 +1402,8 @@ impl ScriptRuntime {
         }
         let root_base = self.temp_roots.len();
         self.temp_roots.push(Value::Event(event.clone()));
+        let activation = self.activation_target(event, target, &path);
+        let toggled = activation.and_then(|node| self.pre_activate(node));
         let mut invoked = false;
         let outcome = (|| -> Result<bool, ScriptError> {
             for &item in path.iter().skip(1).rev() {
@@ -1408,17 +1428,34 @@ impl ScriptRuntime {
             }
             Ok(invoked)
         })();
-        self.temp_roots.truncate(root_base);
         if inhibit_gc {
             self.gc_inhibit -= 1;
         }
-        let mut state = event.state.borrow_mut();
-        state.dispatching = false;
-        state.phase = 0;
-        state.current_target = None;
-        state.stop = false;
-        state.stop_immediate = false;
-        state.path.clear();
+        {
+            let mut state = event.state.borrow_mut();
+            state.dispatching = false;
+            state.phase = 0;
+            state.current_target = None;
+            state.stop = false;
+            state.stop_immediate = false;
+            state.path.clear();
+        }
+        let outcome = outcome.and_then(|invoked| {
+            let (Some(node), ListenerTarget::Node(target)) = (activation, target) else {
+                return Ok(invoked);
+            };
+            if event.canceled() {
+                if let Some(toggled) = &toggled {
+                    self.undo_pre_activation(node, toggled);
+                }
+                return Ok(invoked);
+            }
+            if self.pending_navigation.is_some() {
+                return Ok(invoked);
+            }
+            Ok(self.activate(node, target, toggled.as_ref(), event.trusted)? || invoked)
+        });
+        self.temp_roots.truncate(root_base);
         outcome
     }
 

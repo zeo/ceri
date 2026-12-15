@@ -326,40 +326,25 @@ impl ScriptRuntime {
         })
     }
 
-    // a click on a details element's summary, or inside it but not on a link, label or form
-    // control, opens or closes the details
-    pub(super) fn toggle_details_for_click(&mut self, target: NodeId) {
-        let details = {
-            let document = self.document.borrow();
-            std::iter::once(target)
-                .chain(document.ancestors(target))
-                .take_while(|&node| {
-                    document.link_reference(node).is_none()
-                        && !document.element(node).is_some_and(|element| {
-                            matches!(
-                                element.name.as_str(),
-                                "button" | "input" | "select" | "textarea" | "label"
-                            )
-                        })
-                })
-                .find_map(|node| {
-                    let element = document.element(node)?;
-                    if element.name != "summary" || element.namespace != crate::dom::Namespace::Html
-                    {
-                        return None;
-                    }
-                    let parent = document.parent(node)?;
-                    let first = document.element_children(parent).find(|&child| {
-                        document
-                            .element(child)
-                            .is_some_and(|child| child.name == "summary")
-                    });
-                    (first == Some(node) && self.is_details(parent)).then_some(parent)
-                })
+    // the details element a summary opens and closes: only the first summary in it does
+    pub(super) fn details_of_summary(&self, node: NodeId) -> Option<NodeId> {
+        let document = self.document.borrow();
+        let is_summary = |node: NodeId| {
+            document.element(node).is_some_and(|element| {
+                element.name == "summary" && element.namespace == crate::dom::Namespace::Html
+            })
         };
-        let Some(details) = details else {
-            return;
-        };
+        if !is_summary(node) {
+            return None;
+        }
+        let parent = document.parent(node)?;
+        let first = document
+            .element_children(parent)
+            .find(|&child| is_summary(child));
+        (first == Some(node) && self.is_details(parent)).then_some(parent)
+    }
+
+    pub(super) fn toggle_details(&mut self, details: NodeId) {
         let handle = self.node_handle(details);
         if self.document.borrow().attribute(details, "open").is_some() {
             self.remove_element_attribute(&handle, "open");
@@ -400,7 +385,7 @@ impl ScriptRuntime {
     }
 
     // the popover a button names in popovertarget, when the button is not submitting a form
-    fn popover_target(&self, node: NodeId) -> Option<NodeId> {
+    pub(super) fn popover_target(&self, node: NodeId) -> Option<NodeId> {
         let document = self.document.borrow();
         let element = document.element(node)?;
         let kind = element.attr("type").map(str::to_ascii_lowercase);
@@ -415,8 +400,9 @@ impl ScriptRuntime {
         let id = element.attr("popovertarget").filter(|_| invoker)?;
         let target = document.find_element_by_id(id)?;
         drop(document);
-        (self.popover_kind(target).is_some() && self.submit_form_for_click(node).is_none())
-            .then_some(target)
+        (self.popover_kind(target).is_some()
+            && !(self.is_submit_button(node) && self.document.borrow().form_owner(node).is_some()))
+        .then_some(target)
     }
 
     pub(super) fn invoke_popover_target(&mut self, node: NodeId) -> Result<(), ScriptError> {
