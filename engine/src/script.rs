@@ -10140,9 +10140,46 @@ impl ScriptRuntime {
         property: &str,
         value: String,
     ) -> bool {
-        self.document
-            .borrow_mut()
-            .set_style_property(handle.id, property, value)
+        // a set that leaves the declaration as it was changes nothing, and queues no mutation
+        // for an observer that sets the same style again
+        let unchanged = self
+            .document
+            .borrow()
+            .element(handle.id)
+            .is_some_and(|element| {
+                let name = if property.starts_with("--") {
+                    property.to_string()
+                } else {
+                    property
+                        .chars()
+                        .flat_map(|character| {
+                            let dash = character.is_ascii_uppercase().then_some('-');
+                            dash.into_iter().chain([character.to_ascii_lowercase()])
+                        })
+                        .collect()
+                };
+                let current =
+                    element
+                        .attr("style")
+                        .unwrap_or("")
+                        .split(';')
+                        .find_map(|declaration| {
+                            let (found, current) = declaration.split_once(':')?;
+                            found
+                                .trim()
+                                .eq_ignore_ascii_case(&name)
+                                .then(|| current.trim())
+                        });
+                match current {
+                    None => value.is_empty(),
+                    Some(current) => current == value.trim(),
+                }
+            });
+        unchanged
+            || self
+                .document
+                .borrow_mut()
+                .set_style_property(handle.id, property, value)
     }
 
     // calls a function value with an undefined this, as host callbacks are invoked
@@ -32144,6 +32181,56 @@ mod tests {
         // every one of those objects alive at once takes over six million slots
         let slots = heap::object_slots(runtime.heap_id);
         assert!(slots < 5_000_000, "{slots}");
+    }
+
+    #[test]
+    fn zzprobe_same() {
+        let doc = document("<p></p>");
+        let mut runtime = ScriptRuntime::new(doc);
+        runtime.evaluate_script(r#"var log = [];
+            var direct = new MutationObserver(list => { for (const r of list) log.push(r.attributeName + '=' + r.oldValue + '>' + r.target.getAttribute(r.attributeName)); });
+            var other = document.createElement('div');
+            other.style.color = 'red';
+            document.documentElement.appendChild(other);
+            direct.observe(other, { attributes: true, attributeOldValue: true });
+            log.push('A:' + other.getAttribute('style'));
+            other.style.color = 'red';
+            log.push('B');
+            other.style.setProperty('color', 'red');"#).unwrap();
+        runtime.advance_time(10).unwrap();
+        eprintln!("ZZ {}", runtime.evaluate_script("log.join(' | ')").unwrap());
+    }
+
+    #[test]
+    fn a_style_set_to_its_current_value_queues_no_mutation() {
+        let doc =
+            document("<div id='a' style='color: red; display: block'></div><div id='b'></div>");
+        let mut runtime = ScriptRuntime::new(doc);
+        runtime
+            .evaluate_script(
+                r#"var a = document.getElementById('a'), b = document.getElementById('b');
+                var records = [], calls = 0;
+                new MutationObserver((found) => {
+                    calls++;
+                    records.push(...found.map((record) => record.target.id));
+                    if (calls < 50) a.style.display = 'block';
+                }).observe(document.documentElement, { attributes: true, subtree: true });
+                a.style.color = 'red';
+                a.style.setProperty('display', 'block');
+                b.style.color = '';
+                b.style.removeProperty('width');
+                a.style.color = 'blue';"#,
+            )
+            .unwrap();
+        runtime.advance_time(10).unwrap();
+        assert_eq!(
+            runtime
+                .evaluate_script(
+                    "[calls, records.join(), b.hasAttribute('style'), a.style.color].join('|')"
+                )
+                .unwrap(),
+            "1|a|false|blue"
+        );
     }
 
     #[test]

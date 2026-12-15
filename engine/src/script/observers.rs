@@ -467,6 +467,11 @@ impl ScriptRuntime {
                         previous_intersecting: false,
                     },
                 };
+                // what the document logged before this call belongs to the observers already
+                // watching, not to this observation
+                if kind == ObserverKind::Mutation {
+                    self.queue_mutation_records();
+                }
                 let record = self.observers.get_mut(&id).expect("observer is registered");
                 let existing = record
                     .observations
