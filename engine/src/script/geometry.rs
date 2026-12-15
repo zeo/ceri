@@ -2538,9 +2538,18 @@ impl ScriptRuntime {
             if property.contains('-') && !property.starts_with("--") {
                 entries.push((camel_case(property), Property::data(value)));
             }
-            if listed {
+            if listed && !property.starts_with("--") {
                 names.push(Value::String(property.clone().into()));
             }
+        }
+        // custom properties follow the standard ones in the list
+        if listed {
+            names.extend(
+                values
+                    .keys()
+                    .filter(|property| property.starts_with("--"))
+                    .map(|property| Value::String(property.clone().into())),
+            );
         }
         entries.push((
             "length".to_string(),
@@ -2571,7 +2580,6 @@ impl ScriptRuntime {
             "cssText".to_string(),
             Property::hidden(Value::String("".into())),
         ));
-        super::heap::charge_allocations(entries.len());
         // elements read one after another mostly report the same properties, so the object
         // takes the last one's keys whole instead of adding hundreds of them one at a time
         match &self.computed_style_template {
@@ -2593,18 +2601,52 @@ impl ScriptRuntime {
         }
     }
 
-    fn ensure_computed_target(
+    // the full declaration of an element or pseudo-element, filled again when stale
+    fn computed_declaration(
         &mut self,
-        target: &ObjectHandle,
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
-    ) {
-        if target.borrow().property("getPropertyValue").is_some() {
-            return;
+    ) -> ObjectHandle {
+        self.refresh_stylesheet();
+        let stamp = ComputedStamp {
+            version: self.document.borrow().version(),
+            sheet: self
+                .layout_inputs
+                .as_ref()
+                .map(|inputs| crate::navigation::SheetIdentity::of(&inputs.borrow().stylesheet)),
+            viewport: (self.viewport.width, self.viewport.height),
+        };
+        if !self.computed_style_handlers.contains_key(&(node, pseudo)) {
+            let handler = self.computed_style_handler(node, pseudo);
+            self.computed_style_handlers.insert(
+                (node, pseudo),
+                ComputedStyleShared {
+                    handler,
+                    declaration: new_object(JsObject::default()),
+                    filled_at: None,
+                },
+            );
         }
+        let shared = &self.computed_style_handlers[&(node, pseudo)];
+        let declaration = shared.declaration.clone();
+        if shared.filled_at.as_ref() == Some(&stamp) {
+            return declaration;
+        }
+        let first = shared.filled_at.is_none();
         let values = self.style_snapshot(node, pseudo);
+        // a name, its camel case twin and its index for each property
+        let held = values.len() * 3;
         let populated = self.build_computed_js_object(values, true);
-        *target.borrow_mut() = populated;
+        // filled in place, so the declaration it replaces is freed now and not at a collection;
+        // only the first filling adds to what the heap holds
+        if first {
+            super::heap::charge_allocations(held);
+        }
+        *declaration.borrow_mut() = populated;
+        if let Some(shared) = self.computed_style_handlers.get_mut(&(node, pseudo)) {
+            shared.filled_at = Some(stamp);
+        }
+        declaration
     }
 
     fn style_snapshot(
@@ -2690,9 +2732,8 @@ impl ScriptRuntime {
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
     ) -> Value {
-        let target = Value::Object(new_object(JsObject::default()));
         let handler = match self.computed_style_handlers.get(&(node, pseudo)) {
-            Some(handler) => handler.clone(),
+            Some(shared) => shared.handler.clone(),
             None => {
                 let handler = self.computed_style_handler(node, pseudo);
                 // elements a page made only to measure would otherwise keep their handlers
@@ -2701,11 +2742,18 @@ impl ScriptRuntime {
                     self.computed_style_handlers
                         .retain(|&(node, _), _| document.is_connected(node));
                 }
-                self.computed_style_handlers
-                    .insert((node, pseudo), handler.clone());
+                self.computed_style_handlers.insert(
+                    (node, pseudo),
+                    ComputedStyleShared {
+                        handler: handler.clone(),
+                        declaration: new_object(JsObject::default()),
+                        filled_at: None,
+                    },
+                );
                 handler
             }
         };
+        let target = Value::Object(new_object(JsObject::default()));
         let proxy = Rc::new(ProxyData {
             target: RefCell::new(Some(target)),
             handler: RefCell::new(Some(Value::Object(handler))),
@@ -3116,15 +3164,15 @@ impl ScriptRuntime {
                             // a name that is no pseudo-element gets a declaration that lists no
                             // properties and reads each one empty
                             Err(()) => {
-                                let values = self
+                                let values: BTreeMap<String, String> = self
                                     .computed_snapshot(handle.id, None)
                                     .into_keys()
                                     .filter(|property| !property.starts_with("--"))
                                     .map(|property| (property, String::new()))
                                     .collect();
-                                Value::Object(new_object(
-                                    self.build_computed_js_object(values, false),
-                                ))
+                                super::heap::charge_allocations(values.len() * 2);
+                                let empty = self.build_computed_js_object(values, false);
+                                Value::Object(new_object(empty))
                             }
                         }
                     }
@@ -3266,18 +3314,21 @@ impl ScriptRuntime {
                         });
                     }
                 }
-                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
                 };
-                self.ordinary_get(target, &key, &receiver)?
+                if target.borrow().property(&key).is_some() {
+                    self.ordinary_get(target, &key, &receiver)?
+                } else {
+                    let declaration = self.computed_declaration(node, pseudo);
+                    self.ordinary_get(declaration, &key, &receiver)?
+                }
             }
             ComputedStyleTrap::Set => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 let value = arguments.get(2).cloned().unwrap_or(Value::Undefined);
                 let receiver = arguments.get(3).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -3287,16 +3338,18 @@ impl ScriptRuntime {
             }
             ComputedStyleTrap::Has => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
                 };
-                Value::Bool(self.has_property(&Value::Object(target), &key)?)
+                let declaration = self.computed_declaration(node, pseudo);
+                Value::Bool(
+                    target.borrow().property(&key).is_some()
+                        || self.has_property(&Value::Object(declaration), &key)?,
+                )
             }
             ComputedStyleTrap::DeleteProperty => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
@@ -3304,20 +3357,32 @@ impl ScriptRuntime {
                 Value::Bool(self.delete_property(&Value::Object(target), &key, false)?)
             }
             ComputedStyleTrap::OwnKeys => {
-                self.ensure_computed_target(&target, node, pseudo);
+                let declaration = Value::Object(self.computed_declaration(node, pseudo));
                 let target_val = Value::Object(target);
-                let mut keys = self.own_property_keys(&target_val, false)?;
+                let mut keys = self.own_property_keys(&declaration, false)?;
+                for key in self.own_property_keys(&target_val, false)? {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                keys.extend(self.own_property_keys(&declaration, true)?);
                 keys.extend(self.own_property_keys(&target_val, true)?);
                 Self::new_array(keys.into_iter().map(|key| key_value(&key)).collect())
             }
             ComputedStyleTrap::GetOwnPropertyDescriptor => {
                 let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.ensure_computed_target(&target, node, pseudo);
                 let key = match key {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
                 };
-                match self.own_property_of(&Value::Object(target), &key)? {
+                let own = match self.own_property_of(&Value::Object(target), &key)? {
+                    Some(property) => Some(property),
+                    None => {
+                        let declaration = self.computed_declaration(node, pseudo);
+                        self.own_property_of(&Value::Object(declaration), &key)?
+                    }
+                };
+                match own {
                     Some(property) => {
                         let value = match property.slot {
                             Slot::Data(value) => value,
@@ -3918,6 +3983,22 @@ fn known_css_property_key(key: &str) -> Option<String> {
 // sheet and state they were worked out under stand
 type Declaration = Rc<BTreeMap<String, String>>;
 
+// one element's computed declaration: the handler of every proxy getComputedStyle hands out
+// for it, and the full declaration they list from, filled in place again once what it was
+// filled from moves; each proxy keeps a target of its own for what a page sets on it
+pub(super) struct ComputedStyleShared {
+    pub(super) handler: ObjectHandle,
+    pub(super) declaration: ObjectHandle,
+    filled_at: Option<ComputedStamp>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ComputedStamp {
+    version: u64,
+    sheet: Option<crate::navigation::SheetIdentity>,
+    viewport: (f32, f32),
+}
+
 pub(super) struct KeptComputed {
     version: (u64, u64, u64, u64),
     sheet: crate::navigation::SheetIdentity,
@@ -4410,6 +4491,44 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, r#""a",rgb(1, 1, 1),rgb(2, 2, 2),"b","b","b""#);
+    }
+
+    #[test]
+    fn computed_declarations_are_filled_in_place_and_keep_expandos_apart() {
+        let document = Rc::new(RefCell::new(
+            Document::parse("<div id=\"a\"></div>").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let charged = crate::script::heap::allocs_since_gc(runtime.heap_id);
+        let listed = runtime
+            .evaluate_script(
+                r#"const el = document.getElementById('a');
+                let total = 0;
+                Array.from({ length: 200 }).forEach((_, i) => {
+                    el.style.width = (100 + i) + 'px';
+                    total += getComputedStyle(el).length + getComputedStyle(el, '::after').length;
+                });
+                const cs = getComputedStyle(el);
+                const before = cs.length;
+                el.style.setProperty('--fresh', '1');
+                cs.mark = 1;
+                [cs.length - before, cs[cs.length - 1], getComputedStyle(el).mark, total > 0].join()"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(listed, "1,--fresh,,true");
+        // four hundred reads that each built a whole declaration charged over a hundred
+        // thousand allocations
+        let grown = crate::script::heap::allocs_since_gc(runtime.heap_id).saturating_sub(charged);
+        assert!(grown < 40_000, "{grown}");
     }
 
     #[test]
