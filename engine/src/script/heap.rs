@@ -1194,6 +1194,13 @@ pub(super) fn alloc_object(object: JsObject) -> ObjectHandle {
     ObjectHandle(pack_handle(heap.id, epoch, index))
 }
 
+// an object that holds as much as many small ones counts as them toward the next collection
+pub(super) fn charge_allocations(count: usize) {
+    let heap = unsafe { &*active_heap() };
+    heap.allocs_since_gc
+        .set(heap.allocs_since_gc.get().saturating_add(count));
+}
+
 #[inline]
 pub(super) fn alloc_array(array: ArrayData) -> ArrayHandle {
     let heap = unsafe { &*active_heap() };

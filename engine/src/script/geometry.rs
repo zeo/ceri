@@ -2398,6 +2398,7 @@ impl ScriptRuntime {
                 1,
             )),
         ));
+        super::heap::charge_allocations(entries.len());
         // elements read one after another mostly report the same properties, so the object
         // takes the last one's keys whole instead of adding hundreds of them one at a time
         match &self.computed_style_template {
@@ -2477,6 +2478,33 @@ impl ScriptRuntime {
         pseudo: Option<crate::css::PseudoElement>,
     ) -> Value {
         let target = Value::Object(new_object(JsObject::default()));
+        let handler = match self.computed_style_handlers.get(&(node, pseudo)) {
+            Some(handler) => handler.clone(),
+            None => {
+                let handler = self.computed_style_handler(node, pseudo);
+                self.computed_style_handlers
+                    .insert((node, pseudo), handler.clone());
+                handler
+            }
+        };
+        let proxy = Rc::new(ProxyData {
+            target: RefCell::new(Some(target)),
+            handler: RefCell::new(Some(Value::Object(handler))),
+            callable: false,
+            constructor: false,
+        });
+        self.has_proxies = true;
+        Value::Object(new_object(JsObject::with_prototype(
+            None,
+            ObjectClass::Proxy(proxy),
+        )))
+    }
+
+    fn computed_style_handler(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+    ) -> ObjectHandle {
         let mut handler = JsObject::default();
         handler.reserve(6);
         for (name, trap, arity) in [
@@ -2500,17 +2528,7 @@ impl ScriptRuntime {
                 )),
             );
         }
-        let proxy = Rc::new(ProxyData {
-            target: RefCell::new(Some(target)),
-            handler: RefCell::new(Some(Value::Object(new_object(handler)))),
-            callable: false,
-            constructor: false,
-        });
-        self.has_proxies = true;
-        Value::Object(new_object(JsObject::with_prototype(
-            None,
-            ObjectClass::Proxy(proxy),
-        )))
+        new_object(handler)
     }
 
     // a media query list from script, kept so a change in the answer fires its change event

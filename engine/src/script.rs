@@ -1506,6 +1506,8 @@ pub struct ScriptRuntime {
     computed_styles: Option<geometry::KeptComputed>,
     // the last getComputedStyle object, whose keys the next one takes when they match
     computed_style_template: Option<JsObject>,
+    // the proxy handler of each element's computed declarations, which every call shares
+    computed_style_handlers: HashMap<(NodeId, Option<crate::css::PseudoElement>), ObjectHandle>,
     // managed arena heap id for this runtime, destroyed cleanly when the runtime drops
     heap_id: u16,
     has_weak_refs: Cell<bool>,
@@ -2914,6 +2916,7 @@ impl ScriptRuntime {
             checked_version: 0,
             computed_styles: None,
             computed_style_template: None,
+            computed_style_handlers: HashMap::default(),
             heap_id,
             has_weak_refs: Cell::new(false),
             gc_safepoint_allowed: false,
@@ -20814,6 +20817,7 @@ impl ScriptRuntime {
             checked_version: _,
             computed_styles: _,
             computed_style_template: _,
+            computed_style_handlers: _,
             heap_id: _,
             has_weak_refs: _,
             gc_safepoint_allowed: _,
@@ -21026,6 +21030,9 @@ impl ScriptRuntime {
         }
         if let Some(template) = &self.computed_style_template {
             tracer.trace_jsobject(template);
+        }
+        for handler in self.computed_style_handlers.values() {
+            tracer.mark_object(handler.clone());
         }
     }
 
