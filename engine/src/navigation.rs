@@ -10375,6 +10375,32 @@ r.join('|')"#
     }
 
     #[test]
+    fn an_animated_box_grows_inside_a_flex_column_in_a_fixed_grid_row() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>@keyframes open { from { height: 0 } } #grid { display: grid; height: 400px; grid-template: 56px 1fr / 240px 1fr } main { display: flex; flex-direction: column } #box { height: 40px; animation: open 200ms linear }</style><div id="grid"><header></header><nav></nav><main><div><div id="box"></div></div></main></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("animated page should load");
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut heights = Vec::new();
+        for _ in 0..4 {
+            browser.sample_transitions(viewport).expect("motion");
+            browser.layout(viewport).expect("layout");
+            heights.push(
+                browser
+                    .evaluate_script("document.getElementById('box').offsetHeight")
+                    .expect("height"),
+            );
+            browser.advance_time(100).expect("time");
+        }
+        assert_eq!(heights, ["0", "20", "40", "40"]);
+    }
+
+    #[test]
     fn computed_animation_and_transition_read_whole_and_in_parts() {
         let mut browser = Browser::new(bundle(
             r#"<style>#one { animation: up .2s ease-out } #two { animation: .3s linear 1s infinite alternate both paused up, x 2s } #three { animation-name: up; animation-delay: 1s } #four { transition: all .15s cubic-bezier(.4,0,.2,1), opacity 0s 2s } #five { transition: none }</style><div id="one"></div><div id="two"></div><div id="three"></div><div id="four"></div><div id="five"></div><p id="status">idle</p><script>

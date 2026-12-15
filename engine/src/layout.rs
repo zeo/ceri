@@ -8848,6 +8848,18 @@ thread_local! {
 
 // the answer kept for the inputs when it is from this pass or still stands, and whether it
 // came from an earlier pass
+impl<Inputs, Answer> Kept<Inputs, Answer> {
+    // what is worked out from a kept answer stands for as little as the answer does
+    fn note_reads(&self) {
+        if self.momentary {
+            crate::css::report_moment();
+        }
+        if self.refers {
+            crate::svg::note_reference_read();
+        }
+    }
+}
+
 fn kept_answer<Key: Eq + std::hash::Hash, Inputs: PartialEq, Answer: Clone>(
     map: &mut KeptMap<Key, Inputs, Answer>,
     (key, inputs): (&Key, &Inputs),
@@ -8869,9 +8881,7 @@ fn kept_answer<Key: Eq + std::hash::Hash, Inputs: PartialEq, Answer: Clone>(
     }
     kept.pass = pass;
     kept.used = works;
-    if kept.refers {
-        crate::svg::note_reference_read();
-    }
+    kept.note_reads();
     Some((kept.answer.clone(), earlier))
 }
 
@@ -9222,9 +9232,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 }
                 entry.pass = pass;
                 entry.used = works;
-                if entry.refers {
-                    crate::svg::note_reference_read();
-                }
+                entry.note_reads();
                 Some((entry.answer.clone(), earlier))
             });
         Some((pass, stamp, works, hit))
