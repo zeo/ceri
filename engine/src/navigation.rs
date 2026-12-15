@@ -8650,6 +8650,47 @@ r.join('|')"#
     }
 
     #[test]
+    fn grid_templates_read_back_as_used_track_sizes() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            body { margin: 0; } .g { display: grid; width: 300px; line-height: 18px; }
+            #a { grid-template-columns: repeat(3, 1fr); gap: 0 30px; }
+            #b { grid-template-columns: [left] 100px [mid] 1fr [right]; grid-template-rows: 50px auto; }
+            #c { grid-template-columns: repeat(auto-fit, 100px); }
+            #d { grid-template-columns: 100px; grid-auto-columns: 50px; }
+            #e { display: none; grid-template-columns: 100px 1fr; }
+            #f { grid-template-columns: 100px 1fr; }
+            #h { grid-template-columns: 1fr 2fr; grid-template-rows: repeat(2, 40px); grid-auto-rows: 10px; }
+            </style>
+            <div class="g" id="a"><i>1</i><i>2</i><i>3</i></div>
+            <div class="g" id="b"><i>1</i><i>2</i><i>3</i></div>
+            <div class="g" id="c"><i>1</i></div>
+            <div class="g" id="d"><i>1</i><i style="grid-column: 3">2</i></div>
+            <div class="g" id="e"><i>1</i></div>
+            <div id="f"><i>1</i></div>
+            <div class="g" id="h"><i>1</i><i>2</i><i>3</i><i>4</i><i>5</i><i>6</i></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const all = [...'abcdefh'].map(id => {
+                        const s = getComputedStyle(document.getElementById(id));
+                        return s.gridTemplateColumns + ' / ' + s.getPropertyValue('grid-template-rows');
+                    });
+                    const one = document.getElementById('b');
+                    all.concat([getComputedStyle(one).gridTemplateRows]).join(' | ')"#
+                )
+                .expect("styles should read"),
+            "80px 80px 80px / 18px | [left] 100px [mid] 200px [right] / 50px 18px | \
+             100px 0px 0px / 18px | 100px 50px 50px / 18px | 100px 1fr / none | \
+             100px 1fr / none | 100px 200px / 40px 40px 10px | 50px 18px"
+        );
+    }
+
+    #[test]
     fn form_controls_override_form_members_and_group_radios() {
         let mut browser = Browser::new(bundle(
             r#"<form id="f" action="/go"><input name="action" value="A"><input name="id" value="I"><input type="radio" name="r" value="1"><input type="radio" name="r" value="2" checked></form>"#,

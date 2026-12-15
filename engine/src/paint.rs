@@ -16658,6 +16658,7 @@ mod tests {
                 has_anchor_data: false,
                 has_motion_path: false,
                 cached_extent: Default::default(),
+                grid_tracks: None,
             },
             images: Vec::new(),
             prose_selections: vec![crate::layout::ProseSpan {
@@ -17370,6 +17371,7 @@ mod tests {
                 has_anchor_data: false,
                 has_motion_path: false,
                 cached_extent: Default::default(),
+                grid_tracks: None,
             },
             images: Vec::new(),
             prose_selections: Vec::new(),
@@ -17555,6 +17557,7 @@ mod tests {
                 has_anchor_data: false,
                 has_motion_path: false,
                 cached_extent: Default::default(),
+                grid_tracks: None,
             },
             images: Vec::new(),
             prose_selections: Vec::new(),

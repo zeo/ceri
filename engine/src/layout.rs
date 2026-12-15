@@ -260,6 +260,16 @@ pub struct LayoutBox {
     pub(crate) has_anchor_data: bool,
     pub(crate) has_motion_path: bool,
     pub(crate) cached_extent: CachedExtent,
+    // a grid container's used track sizes, as getComputedStyle reads them back
+    pub(crate) grid_tracks: Option<Rc<GridTracks>>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct GridTracks {
+    // the columns, then the rows
+    pub(crate) sizes: [Vec<f32>; 2],
+    // the line names the template gave, at the lines they name
+    pub(crate) names: [Vec<(usize, String)>; 2],
 }
 
 impl Clone for LayoutBox {
@@ -331,6 +341,7 @@ impl Clone for LayoutBox {
             has_anchor_data: self.has_anchor_data,
             has_motion_path: self.has_motion_path,
             cached_extent: CachedExtent::default(),
+            grid_tracks: self.grid_tracks.clone(),
         }
     }
 }
@@ -2100,6 +2111,7 @@ pub fn layout_with_state(
         has_anchor_data: false,
         has_motion_path: false,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     // the root element's scrollbar styles draw the viewport's bars
     if let Some(html) = document.document_element() {
@@ -5915,6 +5927,16 @@ impl LayoutDocument {
     // a node's box when it scrolls, with where in the viewport its content shows
     pub(crate) fn scroll_box(&self, node: NodeId) -> Option<(ScrollTarget, Rect)> {
         find_scroll_box(&self.root, node, (0.0, 0.0))
+    }
+
+    pub(crate) fn grid_tracks(&self, node: NodeId) -> Option<Rc<GridTracks>> {
+        fn find(layout: &LayoutBox, node: NodeId) -> Option<Rc<GridTracks>> {
+            if layout.node == node && layout.grid_tracks.is_some() {
+                return layout.grid_tracks.clone();
+            }
+            layout.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.root, node)
     }
 
     pub(crate) fn scroll_margin(&self, node: NodeId) -> ResolvedEdges {
@@ -10723,6 +10745,7 @@ fn layout_skipped_element_box(
         has_anchor_data: style.anchor.is_some(),
         has_motion_path: style.has_motion_path(),
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(&mut layout, style, mode, position_block, font_size);
@@ -11082,6 +11105,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     // a checked box fills with the accent color, and a checked radio rings with it, unless
     // the page painted the box itself
@@ -11294,6 +11318,7 @@ fn anonymous_box(
         has_anchor_data: false,
         has_motion_path: false,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     }
 }
 
@@ -12823,6 +12848,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if !vertical {
         layout.flow_meta = if let Some(baseline_y) = first_line_baseline {
@@ -13155,6 +13181,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let auto_rows = implicit_track_sizes(style.grid_auto_rows);
     columns.pad_to(areas.columns, &auto_columns);
     rows.pad_to(areas.rows, &auto_rows);
+    let template_names = [columns.names.clone(), rows.names.clone()];
     for area in &areas.areas {
         rows.names
             .push((area.rows.0, format!("{}-start", area.name)));
@@ -13971,6 +13998,18 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: Some(Rc::new(GridTracks {
+            sizes: [
+                zero_collapsed(&column_sizes, &column_collapsed),
+                zero_collapsed(&row_sizes, &row_collapsed),
+            ],
+            names: [0, 1].map(|axis| {
+                template_names[axis]
+                    .iter()
+                    .map(|(line, name)| (line + shift[axis], name.clone()))
+                    .collect()
+            }),
+        })),
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -15133,6 +15172,7 @@ fn layout_vertical_block_element(
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -16205,6 +16245,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -18093,6 +18134,7 @@ fn layout_multicol_element(
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -18988,6 +19030,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -20816,6 +20859,7 @@ fn finalize_subgrid(
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     apply_relative_offset(&mut layout, &sub.style, env.containing_block, sub.font_size);
     apply_transform(&mut layout, &sub.style, sub.font_size);
@@ -23493,6 +23537,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_anchor_data,
         has_motion_path,
         cached_extent: CachedExtent::default(),
+        grid_tracks: None,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -25469,6 +25514,14 @@ fn size_grid_tracks(
 }
 
 // where each track starts, after content distribution places the tracks in the space
+fn zero_collapsed(sizes: &[f32], collapsed: &[bool]) -> Vec<f32> {
+    sizes
+        .iter()
+        .zip(collapsed)
+        .map(|(&size, &collapsed)| if collapsed { 0.0 } else { size })
+        .collect()
+}
+
 fn grid_track_offsets(
     sizes: &[f32],
     collapsed: &[bool],
@@ -30730,6 +30783,7 @@ impl LayoutBox {
             has_anchor_data: _,
             has_motion_path: _,
             cached_extent: _,
+            grid_tracks: _,
         } = self;
         let style_same = *node == other.node
             && *tag == other.tag

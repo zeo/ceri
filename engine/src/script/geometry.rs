@@ -827,6 +827,29 @@ fn transform_matrix(value: &str, width: f32, height: f32, font_size: f32) -> Opt
     })
 }
 
+// a laid out grid's tracks in pixels, with the line names the template gave between them
+fn grid_track_text(tracks: &crate::layout::GridTracks, axis: usize) -> Option<String> {
+    let sizes = &tracks.sizes[axis];
+    if sizes.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for line in 0..=sizes.len() {
+        let names = tracks.names[axis]
+            .iter()
+            .filter(|(at, _)| *at == line)
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            parts.push(format!("[{}]", names.join(" ")));
+        }
+        if let Some(&size) = sizes.get(line) {
+            parts.push(px(size));
+        }
+    }
+    Some(parts.join(" "))
+}
+
 fn px(value: f32) -> String {
     format!("{}px", css_number(f64::from(value)))
 }
@@ -2182,6 +2205,20 @@ impl ScriptRuntime {
                 }
             }
         }
+        if pseudo.is_none()
+            && let Some(tracks) = self
+                .measure()
+                .and_then(|measured| measured.layout.grid_tracks(node))
+        {
+            for (axis, property) in ["grid-template-columns", "grid-template-rows"]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(text) = grid_track_text(&tracks, axis) {
+                    values.insert(property.to_string(), text);
+                }
+            }
+        }
         if let Some(value) = values.get_mut("transform")
             && value != "none"
         {
@@ -2451,6 +2488,16 @@ impl ScriptRuntime {
         ) && let Some(base) = self.base_url.clone()
         {
             value = absolute_urls(&value, &base);
+        }
+        if let Some(axis) = ["grid-template-columns", "grid-template-rows"]
+            .iter()
+            .position(|&grid| grid == property)
+            && let Some(text) = self
+                .measure()
+                .and_then(|measured| measured.layout.grid_tracks(node))
+                .and_then(|tracks| grid_track_text(&tracks, axis))
+        {
+            value = text;
         }
         if property == "transform" && value != "none" {
             let geometry = self.node_boxes(node).first().copied();
