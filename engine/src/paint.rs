@@ -16657,6 +16657,7 @@ mod tests {
                 has_auto_visibility: false,
                 has_anchor_data: false,
                 has_motion_path: false,
+                anchoring: crate::layout::Anchoring::default(),
                 cached_extent: Default::default(),
                 grid_tracks: None,
             },
@@ -17370,6 +17371,7 @@ mod tests {
                 has_auto_visibility: false,
                 has_anchor_data: false,
                 has_motion_path: false,
+                anchoring: crate::layout::Anchoring::default(),
                 cached_extent: Default::default(),
                 grid_tracks: None,
             },
@@ -17386,7 +17388,7 @@ mod tests {
         focused.root.control_value = Some("A".to_string());
         focused.root.control_selection = Some(Box::new((0, 1, false)));
         focused.root.control_focused = true;
-        focused.root.control_text_origin = Some((4.0, 5.0));
+        focused.root.control_text_origin = Some(Box::new((4.0, 5.0)));
         let focused_canvas = paint(&focused);
         assert_ne!(
             focused_canvas.rgba_pixels(),
@@ -17515,7 +17517,7 @@ mod tests {
                 control_value: Some("ABCD".to_string()),
                 control_selection: Some(Box::new((2, 3, false))),
                 control_focused: true,
-                control_text_origin: Some((4.0, 5.0)),
+                control_text_origin: Some(Box::new((4.0, 5.0))),
                 children: Vec::new(),
                 position: crate::css::Position::Static,
                 visual_offset: (0.0, 0.0),
@@ -17556,6 +17558,7 @@ mod tests {
                 has_auto_visibility: false,
                 has_anchor_data: false,
                 has_motion_path: false,
+                anchoring: crate::layout::Anchoring::default(),
                 cached_extent: Default::default(),
                 grid_tracks: None,
             },

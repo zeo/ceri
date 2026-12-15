@@ -210,7 +210,7 @@ pub struct LayoutBox {
     pub(crate) control_value: Option<String>,
     pub(crate) control_selection: Option<Box<(usize, usize, bool)>>,
     pub(crate) control_focused: bool,
-    pub(crate) control_text_origin: Option<(f32, f32)>,
+    pub(crate) control_text_origin: Option<Box<(f32, f32)>>,
     pub children: Vec<Rc<LayoutBox>>,
     pub(crate) position: Position,
     pub(crate) visual_offset: (f32, f32),
@@ -259,6 +259,7 @@ pub struct LayoutBox {
     pub(crate) has_auto_visibility: bool,
     pub(crate) has_anchor_data: bool,
     pub(crate) has_motion_path: bool,
+    pub(crate) anchoring: Anchoring,
     pub(crate) cached_extent: CachedExtent,
     // a grid container's used track sizes, as getComputedStyle reads them back
     pub(crate) grid_tracks: Option<Rc<GridTracks>>,
@@ -302,7 +303,7 @@ impl Clone for LayoutBox {
             control_value: self.control_value.clone(),
             control_selection: self.control_selection.clone(),
             control_focused: self.control_focused,
-            control_text_origin: self.control_text_origin,
+            control_text_origin: self.control_text_origin.clone(),
             children: clone_vec_fast(&self.children),
             position: self.position,
             visual_offset: self.visual_offset,
@@ -340,6 +341,7 @@ impl Clone for LayoutBox {
             has_auto_visibility: self.has_auto_visibility,
             has_anchor_data: self.has_anchor_data,
             has_motion_path: self.has_motion_path,
+            anchoring: self.anchoring,
             cached_extent: CachedExtent::default(),
             grid_tracks: self.grid_tracks.clone(),
         }
@@ -353,6 +355,36 @@ pub(crate) enum BoxFlowMeta {
     RowBaseline(f32),
     BottomMarginNeg(f32),
     SelfCollapsing(f32),
+}
+
+// how a box stands toward the absolute boxes about it, in a byte as boxes are copied often: the
+// axes an out-of-flow box's insets fix to its containing block, which moving the boxes between
+// the two leaves alone, and whether a box is the containing block of the absolute boxes in it
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Anchoring(u8);
+
+impl Anchoring {
+    const PINNED_X: u8 = 1;
+    const PINNED_Y: u8 = 2;
+    const CONTAINS_ABSOLUTE: u8 = 4;
+
+    fn pinned(style: &Style) -> Self {
+        let x = style.inset.left != Length::Auto || style.inset.right != Length::Auto;
+        let y = style.inset.top != Length::Auto || style.inset.bottom != Length::Auto;
+        Self((u8::from(x) * Self::PINNED_X) | (u8::from(y) * Self::PINNED_Y))
+    }
+
+    fn pinned_axes(self) -> [bool; 2] {
+        [self.0 & Self::PINNED_X != 0, self.0 & Self::PINNED_Y != 0]
+    }
+
+    fn contains_absolute(self) -> bool {
+        self.0 & Self::CONTAINS_ABSOLUTE != 0
+    }
+
+    fn with_contains_absolute(self, contains: bool) -> Self {
+        Self((self.0 & !Self::CONTAINS_ABSOLUTE) | (u8::from(contains) * Self::CONTAINS_ABSOLUTE))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2110,6 +2142,7 @@ pub fn layout_with_state(
         has_auto_visibility: false,
         has_anchor_data: false,
         has_motion_path: false,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -6738,9 +6771,48 @@ fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
     }
 }
 
+// a box moved within its container carries its descendants along, save the out-of-flow ones
+// whose insets fix them to a containing block outside it, which keep their place along those
+// axes; this engine places fixed boxes against the viewport whatever lies between
+fn hold_pinned(layout: &mut LayoutBox, dx: f32, dy: f32) {
+    if layout.has_stacking_descendant && (dx != 0.0 || dy != 0.0) {
+        let absolute = !layout.anchoring.contains_absolute();
+        hold_pinned_children(layout, (dx, dy), absolute);
+    }
+}
+
+fn hold_pinned_children(layout: &mut LayoutBox, (dx, dy): (f32, f32), absolute: bool) {
+    for child in &mut layout.children {
+        let held = match child.position {
+            Position::Fixed => true,
+            Position::Absolute => absolute,
+            _ => false,
+        };
+        let [x, y] = if held {
+            child.anchoring.pinned_axes()
+        } else {
+            [false; 2]
+        };
+        let undo = (if x { -dx } else { 0.0 }, if y { -dy } else { 0.0 });
+        let carried = (dx + undo.0, dy + undo.1);
+        let descend = child.has_stacking_descendant && carried != (0.0, 0.0);
+        if undo == (0.0, 0.0) && !descend {
+            continue;
+        }
+        let deeper = absolute && !child.anchoring.contains_absolute();
+        let child = Rc::make_mut(child);
+        translate_layout_box(child, undo.0, undo.1);
+        if descend {
+            hold_pinned_children(child, carried, deeper);
+        }
+    }
+}
+
+// shift is what the boxes on the way here have yet to pass down to these children
 #[allow(clippy::too_many_arguments)]
 fn resolve_deferred_abspos(
     children: &mut [Rc<LayoutBox>],
+    shift: (f32, f32),
     deferred: &[DeferredAbspos],
     positioned_block: ContainingBlock,
     document: &Document,
@@ -6783,15 +6855,17 @@ fn resolve_deferred_abspos(
                 })
             {
                 let mut rebuilt_box = Rc::try_unwrap(rebuilt).unwrap_or_else(|rc| (*rc).clone());
-                let dx = if style.inset.left == Length::Auto && style.inset.right == Length::Auto {
+                rebuilt_box.anchoring = Anchoring::pinned(&style).with_contains_absolute(true);
+                let [pinned_x, pinned_y] = rebuilt_box.anchoring.pinned_axes();
+                let dx = if pinned_x {
+                    -shift.0
+                } else {
                     child.rect.x - rebuilt_box.rect.x
-                } else {
-                    0.0
                 };
-                let dy = if style.inset.top == Length::Auto && style.inset.bottom == Length::Auto {
-                    child.rect.y - rebuilt_box.rect.y
+                let dy = if pinned_y {
+                    -shift.1
                 } else {
-                    0.0
+                    child.rect.y - rebuilt_box.rect.y
                 };
                 if dx != 0.0 || dy != 0.0 {
                     translate_layout_box(&mut rebuilt_box, dx, dy);
@@ -6802,8 +6876,13 @@ fn resolve_deferred_abspos(
         }
         if child.position == Position::Static {
             let child_mut = Rc::make_mut(child);
+            let shift = (
+                shift.0 + child_mut.child_shift.0,
+                shift.1 + child_mut.child_shift.1,
+            );
             resolve_deferred_abspos(
                 &mut child_mut.children,
+                shift,
                 deferred,
                 positioned_block,
                 document,
@@ -6875,6 +6954,10 @@ fn append_positioned_nodes_with_static(
                     generated: node.generated.map(|(p, c)| (p, c.to_string())),
                     parent: parent.clone(),
                 });
+            }
+            let anchoring = Anchoring::pinned(&style).with_contains_absolute(true);
+            if layout.anchoring != anchoring {
+                Rc::make_mut(&mut layout).anchoring = anchoring;
             }
             if mode == LayoutMode::Absolute
                 && let Some((sx, sy)) = static_pos
@@ -9232,6 +9315,14 @@ fn layout_element_fresh_with_style(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
 ) -> Option<LayoutBox> {
+    let mut layout = lay_out_styled_element(input, style)?;
+    layout.anchoring = layout
+        .anchoring
+        .with_contains_absolute(!passes_containing_block(style));
+    Some(layout)
+}
+
+fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> Option<LayoutBox> {
     let _profile = crate::profile::scope("layout: element");
     if style.display == Display::None {
         return None;
@@ -9802,8 +9893,10 @@ fn layout_element_with_gutter(
             if !deferred.is_empty() {
                 let positioned_block = padding_block(&layout);
                 if positioned_block.height > 0.0 {
+                    let shift = layout.child_shift;
                     resolve_deferred_abspos(
                         &mut layout.children,
+                        shift,
                         &deferred,
                         positioned_block,
                         node.document,
@@ -10744,6 +10837,7 @@ fn layout_skipped_element_box(
         has_auto_visibility,
         has_anchor_data: style.anchor.is_some(),
         has_motion_path: style.has_motion_path(),
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -11055,7 +11149,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             .and_then(|own| style_state.text_selections.get(&own).copied())
             .map(Box::new),
         control_focused: node.own().is_some() && style_state.focused == node.own(),
-        control_text_origin,
+        control_text_origin: control_text_origin.map(Box::new),
         control_value,
         children,
         position: style.position,
@@ -11104,6 +11198,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         has_auto_visibility: child_has_auto_visibility,
         has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -11317,6 +11412,7 @@ fn anonymous_box(
         has_auto_visibility: false,
         has_anchor_data: false,
         has_motion_path: false,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     }
@@ -12727,7 +12823,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             };
             let (offset_x, offset_y) = (desired_x - child.rect.x, desired_y - child.rect.y);
             if offset_x != 0.0 || offset_y != 0.0 {
-                translate_layout_box(Rc::make_mut(&mut child), offset_x, offset_y);
+                let child = Rc::make_mut(&mut child);
+                translate_layout_box(child, offset_x, offset_y);
+                hold_pinned(child, offset_x, offset_y);
             }
             cursor += main_start_margin
                 + main_size
@@ -12847,6 +12945,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -13833,7 +13932,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             };
             let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
             if offset != (0.0, 0.0) {
-                translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
+                let child = Rc::make_mut(&mut child);
+                translate_layout_box(child, offset.0, offset.1);
+                hold_pinned(child, offset.0, offset.1);
             }
             grid_order.push((item.area[1].0, item.area[0].0, children.len()));
             children.push(child);
@@ -13884,7 +13985,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
         if offset != (0.0, 0.0) {
-            translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
+            let child = Rc::make_mut(&mut child);
+            translate_layout_box(child, offset.0, offset.1);
+            hold_pinned(child, offset.0, offset.1);
         }
         grid_order.push((item.area[1].0, item.area[0].0, children.len()));
         children.push(child);
@@ -13997,6 +14100,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: Some(Rc::new(GridTracks {
             sizes: [
@@ -15171,6 +15275,7 @@ fn layout_vertical_block_element(
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -16244,6 +16349,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
             || flags.has_auto_visibility,
         has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -18133,6 +18239,7 @@ fn layout_multicol_element(
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -18924,7 +19031,9 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
         if offset != (0.0, 0.0) {
-            translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
+            let child = Rc::make_mut(&mut child);
+            translate_layout_box(child, offset.0, offset.1);
+            hold_pinned(child, offset.0, offset.1);
         }
         children.push(child);
     }
@@ -19029,6 +19138,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -20658,7 +20768,9 @@ fn finalize_subgrid(
             };
             let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
             if offset != (0.0, 0.0) {
-                translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
+                let child = Rc::make_mut(&mut child);
+                translate_layout_box(child, offset.0, offset.1);
+                hold_pinned(child, offset.0, offset.1);
             }
             grid_order.push((area_row.0, area_col.0, children.len()));
             children.push(child);
@@ -20736,7 +20848,9 @@ fn finalize_subgrid(
         };
         let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
         if offset != (0.0, 0.0) {
-            translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
+            let child = Rc::make_mut(&mut child);
+            translate_layout_box(child, offset.0, offset.1);
+            hold_pinned(child, offset.0, offset.1);
         }
         grid_order.push((area_row.0, area_col.0, children.len()));
         children.push(child);
@@ -20858,6 +20972,7 @@ fn finalize_subgrid(
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -22641,9 +22756,9 @@ impl TableRowLayoutCtx<'_> {
                         run.x -= orig_b.left;
                         run.y -= orig_b.top;
                     }
-                    if let Some((ox, oy)) = &mut laid.control_text_origin {
-                        *ox -= orig_b.left;
-                        *oy -= orig_b.top;
+                    if let Some(origin) = &mut laid.control_text_origin {
+                        origin.0 -= orig_b.left;
+                        origin.1 -= orig_b.top;
                     }
                     if !laid.children.is_empty() {
                         laid.child_shift.0 -= orig_b.left;
@@ -22788,6 +22903,7 @@ fn layout_cached_table_row<'a>(
                     if !laid.children.is_empty() {
                         laid.child_shift.1 += vertical_shift;
                         laid.has_child_shift = true;
+                        hold_pinned(laid, 0.0, vertical_shift);
                     }
                     for run in &mut laid.text {
                         run.y += vertical_shift;
@@ -23099,6 +23215,7 @@ fn layout_table_rows_and_sections<'a>(
                 }
             }
             translate_layout_box(laid, offset.0, offset.1);
+            hold_pinned(laid, offset.0, offset.1 + vertical_shift);
         }
         cell_boxes[cell.row].push(laid_out);
     }
@@ -23536,6 +23653,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
+        anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -30782,6 +30900,7 @@ impl LayoutBox {
             has_auto_visibility: _,
             has_anchor_data: _,
             has_motion_path: _,
+            anchoring: _,
             cached_extent: _,
             grid_tracks: _,
         } = self;
@@ -32899,6 +33018,66 @@ mod tests {
         assert_eq!(overlay.rect.y, 20.0);
         assert_eq!(overlay.rect.width, 40.0);
         assert_eq!(overlay.rect.height, 20.0);
+    }
+
+    #[test]
+    fn absolute_boxes_inside_flex_items_place_against_the_positioned_flex_container() {
+        let document = Document::parse_markup(
+            "<style>#w { padding: 50px 0 0 100px; } .u { position: relative; display: flex; width: 400px; height: 64px; } .k { position: absolute; width: 20px; height: 20px; }</style><div id='w'><div class='u'><div style='flex: 1'><span class='k' style='top: 0; right: 0'></span></div></div><div class='u' style='align-items: center'><div style='flex: 1; height: 10px'><span class='k' style='top: 50%; right: 0'></span></div></div><div class='u' style='justify-content: center'><div style='width: 40px'><span class='k'></span></div></div></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 600.0,
+                height: 400.0,
+            },
+        );
+        let corner = |index: usize| {
+            let item = &result.root.children[0].children[index].children[0];
+            let badge = &item.children[0];
+            (badge.rect.x, badge.rect.y)
+        };
+        assert_eq!(corner(0), (480.0, 50.0));
+        assert_eq!(corner(1), (480.0, 146.0));
+        // with auto insets the box stays where its flex item put it
+        assert_eq!(corner(2), (280.0, 178.0));
+    }
+
+    #[test]
+    fn absolute_and_fixed_boxes_hold_their_insets_through_grid_table_and_nested_placement() {
+        let document = Document::parse_markup(
+            "<style>#w { padding: 50px 0 0 100px; } .u { position: relative; width: 400px; height: 64px; } .k { position: absolute; width: 20px; height: 20px; }</style><div id='w'><div class='u' style='display: grid; grid-template-columns: 200px 200px'><div></div><div style='align-self: center; height: 10px'><span class='k' style='top: 0; right: 0'></span></div></div><div style='display: flex; padding: 7px 0 0 30px'><div class='u' style='display: flex; align-items: center'><div style='flex: 1; height: 10px'><span class='k' style='top: 0; right: 0'></span></div></div></div><div class='u' style='display: flex; align-items: center'><div style='position: relative; flex: 1; height: 10px; margin-left: 40px'><span class='k' style='top: 0; right: 0'></span></div></div><div class='u' style='display: flex; height: auto'><div style='flex: 1; height: 30px; margin-top: 9px'><span class='k' style='bottom: 0; right: 0'></span><span class='k' style='top: 50%; left: 0'></span><span class='k' style='position: fixed; top: 5px; left: 6px'></span></div></div></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 600.0,
+                height: 400.0,
+            },
+        );
+        let wrapper = &result.root.children[0];
+        let at = |path: &[usize]| {
+            let found = path
+                .iter()
+                .fold(wrapper, |layout, &index| &layout.children[index]);
+            (found.rect.x, found.rect.y)
+        };
+        // a grid item centred in its row
+        assert_eq!(at(&[0, 1, 0]), (480.0, 50.0));
+        // a flex container that is itself an item of an offset flex container
+        assert_eq!(at(&[1, 0, 0, 0]), (510.0, 121.0));
+        // a positioned item is the containing block of its own badge
+        assert_eq!(at(&[2, 0, 0]), (480.0, 212.0));
+        // an auto height container resolves bottom and percentages once its height is known
+        assert_eq!(at(&[3, 0, 0]), (480.0, 268.0));
+        assert_eq!(at(&[3, 0, 1]), (100.0, 268.5));
+        assert_eq!(at(&[3, 0, 2]), (6.0, 5.0));
     }
 
     #[test]
