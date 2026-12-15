@@ -7054,7 +7054,19 @@ impl ScriptRuntime {
                         .unwrap_or_default()
                         .into(),
                 ),
-                _ => Value::Undefined,
+                // methods such as toString come down the prototype chain
+                _ => {
+                    let mut current = self.prototype_of(&Value::AnimatedClass(handle));
+                    let mut found = Value::Undefined;
+                    while let Some(object) = current {
+                        if let Some(value) = object.borrow().get(property) {
+                            found = value.clone();
+                            break;
+                        }
+                        current = self.prototype_of(&Value::Object(object));
+                    }
+                    found
+                }
             }),
             Value::ClassList(handle) => self.member_token_list(handle, TokenAttr::Class, property),
             Value::TokenList(list) => {

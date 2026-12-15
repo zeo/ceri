@@ -8605,6 +8605,23 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_class_name_reads_its_prototype_methods() {
+        let mut browser = Browser::new(bundle(r#"<svg id="s" class="a"></svg>"#));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const c = document.getElementById('s').className;
+                    [String(c), c.toString(), Object.prototype.toString.call(c), c.baseVal, c.hasOwnProperty('baseVal')].join('|')"#
+                )
+                .expect("class name should read"),
+            "[object SVGAnimatedString]|[object SVGAnimatedString]|[object SVGAnimatedString]|a|false"
+        );
+    }
+
+    #[test]
     fn part_and_sandbox_are_token_lists() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d" part="a b"></div><iframe id="f" sandbox="allow-scripts"></iframe>"#,
