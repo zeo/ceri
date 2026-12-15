@@ -14622,6 +14622,30 @@ bb</pre>
     }
 
     #[test]
+    fn registered_lengths_read_a_font_size_set_through_the_elements_own_property() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                @property --len { syntax: "<length>"; inherits: true; initial-value: 0px }
+                #p { --fs: 20px; font-size: var(--fs) }
+                #q { font-size: var(--fs) }
+                b { display: block; height: 4px; --len: 2em; width: var(--len) }
+            </style>
+            <div id="p"><b id="a"></b><div id="q"><b id="c"></b></div></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"[document.getElementById("a").offsetWidth, document.getElementById("c").offsetWidth].join()"#
+                )
+                .expect("the script should run"),
+            "40,40"
+        );
+    }
+
+    #[test]
     fn kept_custom_properties_follow_what_a_registration_reads() {
         let mut browser = Browser::new(bundle(
             r##"<style>

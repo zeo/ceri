@@ -11847,17 +11847,19 @@ impl Stylesheet {
                 &declared_custom,
             )
         };
-        // a registered value is checked against the font size and the viewport, and a font
-        // size may read the map, so neither kind of element shares
+        // a declared registered value is checked against the font size and the viewport, so
+        // only an element declaring none shares, and its font size reads the map it ends with
         let shares = !declared_custom
             .iter()
-            .any(|&(property, _)| regs.contains_key(property))
-            && font_size_raw.is_none_or(|raw| find_var_function(raw).is_none());
+            .any(|&(property, _)| regs.contains_key(property));
         let (own, font_size) = if shares {
-            (
-                kept_custom_map(inherited, &declared_custom, is_top, || make().0),
-                custom_font_size(font_size_raw, inherited, parent_font_size),
-            )
+            let own = kept_custom_map(inherited, &declared_custom, is_top, || make().0);
+            let font_size = custom_font_size(
+                font_size_raw,
+                own.as_deref().unwrap_or(inherited),
+                parent_font_size,
+            );
+            (own, font_size)
         } else {
             let (own, font_size) = make();
             if own.is_some() {
