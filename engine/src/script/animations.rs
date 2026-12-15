@@ -16,6 +16,7 @@ pub(crate) enum AnimMember {
     Pending,
     Id,
     Effect,
+    SetEffect,
     Finished,
     Ready,
     PlaybackRate,
@@ -50,6 +51,8 @@ pub(super) struct AnimState {
     ready: PromiseHandle,
     id: String,
     order: u64,
+    // script took the effect away, which ends the animation and everything it draws
+    detached: bool,
 }
 
 #[derive(Default)]
@@ -96,7 +99,6 @@ pub(super) fn create(
         ("playState", AnimMember::PlayState),
         ("pending", AnimMember::Pending),
         ("id", AnimMember::Id),
-        ("effect", AnimMember::Effect),
         ("finished", AnimMember::Finished),
         ("ready", AnimMember::Ready),
         ("playbackRate", AnimMember::PlaybackRate),
@@ -112,6 +114,12 @@ pub(super) fn create(
             "set currentTime",
             1,
         )),
+    );
+    define(
+        &prototype,
+        "effect",
+        getter("effect", AnimMember::Effect),
+        Some(build.function(Native::Anim(AnimMember::SetEffect), "set effect", 1)),
     );
     for (name, member) in [
         ("play", AnimMember::Play),
@@ -204,6 +212,7 @@ impl ScriptRuntime {
             .animations
             .states
             .values()
+            .filter(|state| !state.detached)
             .filter(|state| match state.phase {
                 Phase::Idle => false,
                 Phase::Finished => state.record.timing.fill_forwards,
@@ -378,6 +387,7 @@ impl ScriptRuntime {
                 ready,
                 id,
                 order: self.animations.next_order,
+                detached: false,
             },
         );
         // a running animation stays alive for its finish listeners
@@ -393,6 +403,7 @@ impl ScriptRuntime {
             .states
             .iter()
             .filter(|(_, state)| node.is_none_or(|node| state.node == node))
+            .filter(|(_, state)| !state.detached)
             .filter(|(_, state)| match state.phase {
                 Phase::Idle => false,
                 Phase::Finished => state.record.timing.fill_forwards,
@@ -414,6 +425,9 @@ impl ScriptRuntime {
     }
 
     fn end_time(state: &AnimState) -> f64 {
+        if state.detached {
+            return 0.0;
+        }
         let timing = &state.record.timing;
         timing.delay + timing.active_duration()
     }
@@ -536,6 +550,7 @@ impl ScriptRuntime {
             },
             AnimMember::PlayState => Value::String(
                 match phase {
+                    Phase::Running if state.detached => "finished",
                     Phase::Running => "running",
                     Phase::Paused => "paused",
                     Phase::Finished => "finished",
@@ -548,6 +563,18 @@ impl ScriptRuntime {
             AnimMember::PlaybackRate => Value::Number(1.0),
             AnimMember::Finished => Value::Promise(state.finished.clone()),
             AnimMember::Ready => Value::Promise(state.ready.clone()),
+            AnimMember::Effect if state.detached => Value::Null,
+            AnimMember::SetEffect => {
+                let detached = matches!(
+                    arguments.first().map(Value::resolve),
+                    Some(Value::Null | Value::Undefined)
+                );
+                if let Some(state) = self.animations.states.get_mut(&handle) {
+                    state.detached = detached;
+                }
+                self.schedule_finish(handle);
+                Value::Undefined
+            }
             AnimMember::Effect => {
                 let timing = state.record.timing;
                 let target = self.node_value(state.node);
