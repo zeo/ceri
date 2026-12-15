@@ -8605,6 +8605,34 @@ mod tests {
     }
 
     #[test]
+    fn part_and_sandbox_are_token_lists() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="d" part="a b"></div><iframe id="f" sandbox="allow-scripts"></iframe>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [], d = document.getElementById('d'), f = document.getElementById('f');
+r.push(String(d.part), d.part.length, d.part === d.part, d.part instanceof DOMTokenList, d.part.contains('b'));
+d.part.add('c'); d.part.remove('a'); r.push(d.getAttribute('part'));
+d.part = 'x y'; r.push(d.getAttribute('part'), d.part.value);
+try { d.part.supports('x'); r.push('ok'); } catch (e) { r.push(e.name); }
+r.push(typeof f.sandbox, String(f.sandbox), f.sandbox.supports('allow-forms'), f.sandbox.supports('allow-bogus'), f.sandbox.supports('ALLOW-FORMS'));
+f.sandbox = 'allow-forms'; r.push(f.getAttribute('sandbox'));
+f.sandbox.toggle('allow-popups'); r.push(f.getAttribute('sandbox'), [...f.sandbox].join('+'));
+const p = document.createElement('p'); r.push(p.part.length, p.getAttribute('part'), p.sandbox);
+const c = document.createElement('i'); c.classList = 'q w'; r.push(c.className);
+r.join('|')"#
+                )
+                .expect("token lists should read"),
+            "a b|2|true|true|true|b c|x y|x y|TypeError|object|allow-scripts|true|false|true|allow-forms|allow-forms allow-popups|allow-forms+allow-popups|0|||q w"
+        );
+    }
+
+    #[test]
     fn unwrapped_text_keeps_its_min_content_across_inline_elements() {
         let mut browser = Browser::new(bundle(
             r#"<style>.m { width: min-content; white-space: nowrap } .f { display: flex; width: 100px } .f > div { width: 90px; white-space: nowrap } .f > p { min-width: 80px; margin: 0 }</style>

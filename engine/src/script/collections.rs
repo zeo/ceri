@@ -50,7 +50,7 @@ pub(super) fn key_id(value: &Value) -> KeyId {
         Value::Dataset(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 2),
         Value::ClassList(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 3),
         Value::AnimatedClass(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 4),
-        Value::RelList(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 5),
+        Value::TokenList(list) => KeyId::Node(Rc::as_ptr(&list.0) as usize, 5 + list.1 as u8),
         Value::Object(handle) => KeyId::Object(handle.id()),
         Value::Array(handle) => KeyId::Array(handle.id()),
         other => KeyId::Address(value_address(other)),

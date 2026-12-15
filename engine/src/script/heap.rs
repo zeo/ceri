@@ -1784,8 +1784,8 @@ impl Tracer {
             | Value::Dataset(handle)
             | Value::Style(handle)
             | Value::ClassList(handle)
-            | Value::RelList(handle)
             | Value::AnimatedClass(handle) => self.trace_element(handle),
+            Value::TokenList(list) => self.trace_element(&list.0),
             Value::NodeList(list) => {
                 if self.visit_rc(list) {
                     for handle in list.current().iter() {

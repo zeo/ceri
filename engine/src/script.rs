@@ -833,7 +833,8 @@ enum Value {
     Error(ErrorHandle),
     Style(ElementHandle),
     ClassList(ElementHandle),
-    RelList(ElementHandle),
+    // a DOMTokenList over an attribute other than class
+    TokenList(Rc<(ElementHandle, TokenAttr)>),
     // an svg element's className, which reads and writes its class through baseVal
     AnimatedClass(ElementHandle),
     Event(Rc<events::EventRecord>),
@@ -993,6 +994,8 @@ pub(super) enum HeadersMember {
 pub(super) enum TokenAttr {
     Class,
     Rel,
+    Part,
+    Sandbox,
 }
 
 impl TokenAttr {
@@ -1002,6 +1005,8 @@ impl TokenAttr {
         match self {
             Self::Class => "\u{10ffff}#classList",
             Self::Rel => "\u{10ffff}#relList",
+            Self::Part => "\u{10ffff}#part",
+            Self::Sandbox => "\u{10ffff}#sandbox",
         }
     }
 
@@ -1009,13 +1014,15 @@ impl TokenAttr {
         match self {
             Self::Class => "class",
             Self::Rel => "rel",
+            Self::Part => "part",
+            Self::Sandbox => "sandbox",
         }
     }
 
     fn list_value(self, handle: ElementHandle) -> Value {
         match self {
             Self::Class => Value::ClassList(handle),
-            Self::Rel => Value::RelList(handle),
+            kind => Value::TokenList(Rc::new((handle, kind))),
         }
     }
 }
@@ -6607,7 +6614,11 @@ impl ScriptRuntime {
             "style" => Value::Style(handle),
             "classList" => Value::ClassList(handle),
             "relList" if is_named("link") || is_named("a") || is_named("area") => {
-                Value::RelList(handle)
+                Value::TokenList(Rc::new((handle, TokenAttr::Rel)))
+            }
+            "part" => Value::TokenList(Rc::new((handle, TokenAttr::Part))),
+            "sandbox" if is_named("iframe") => {
+                Value::TokenList(Rc::new((handle, TokenAttr::Sandbox)))
             }
             "querySelector" => bound(Builtin::ElementQuerySelector),
             "querySelectorAll" => bound(Builtin::ElementQuerySelectorAll),
@@ -7043,7 +7054,10 @@ impl ScriptRuntime {
                 _ => Value::Undefined,
             }),
             Value::ClassList(handle) => self.member_token_list(handle, TokenAttr::Class, property),
-            Value::RelList(handle) => self.member_token_list(handle, TokenAttr::Rel, property),
+            Value::TokenList(list) => {
+                let (handle, kind) = (*list).clone();
+                self.member_token_list(handle, kind, property)
+            }
             Value::Location(url) => Self::member_location(&url, property),
             Value::History(history) => {
                 Self::member_history(&history, property, self.builtins_only.get())
@@ -7458,6 +7472,10 @@ impl ScriptRuntime {
                     | "data"
                     | "textContent"
                     | "className"
+                    | "classList"
+                    | "relList"
+                    | "part"
+                    | "sandbox"
                     | "id"
                     | "innerHTML"
                     | "outerHTML"
@@ -7466,7 +7484,7 @@ impl ScriptRuntime {
                     | "text"
                     | "selectionDirection",
             ) | (Value::Dataset(_) | Value::Storage(_) | Value::Style(_), _)
-                | (Value::ClassList(_) | Value::RelList(_), "value")
+                | (Value::ClassList(_) | Value::TokenList(..), "value")
                 | (Value::AnimatedClass(_), "baseVal")
                 | (Value::Window, "location")
                 | (Value::Location(_), "href" | "hash")
@@ -7505,6 +7523,15 @@ impl ScriptRuntime {
                 // an svg element's className is read-only: its class is set through baseVal
                 "className" if self.is_svg(handle.id) => true,
                 "className" => self.set_element_attribute(&handle, "class", value_string),
+                // the token lists forward an assignment to their value
+                "classList" => self.set_element_attribute(&handle, "class", value_string),
+                "part" => self.set_element_attribute(&handle, "part", value_string),
+                "relList" if self.element_named_one_of(&handle, &["a", "area", "link"]) => {
+                    self.set_element_attribute(&handle, "rel", value_string)
+                }
+                "sandbox" if self.element_named_one_of(&handle, &["iframe"]) => {
+                    self.set_element_attribute(&handle, "sandbox", value_string)
+                }
                 "id" => self.set_element_attribute(&handle, "id", value_string),
                 "innerHTML" => self.set_element_inner_html(&handle, value_string)?,
                 "outerHTML" => self.set_element_outer_html(&handle, value_string)?,
@@ -7557,15 +7584,15 @@ impl ScriptRuntime {
             Value::ClassList(handle) if property == "value" => {
                 self.set_element_attribute(&handle, "class", value_string)
             }
-            Value::RelList(handle) if property == "value" => {
-                self.set_element_attribute(&handle, "rel", value_string)
+            Value::TokenList(list) if property == "value" => {
+                self.set_element_attribute(&list.0, list.1.attr_name(), value_string)
             }
             Value::ClassList(handle) => {
                 Self::set_on_token_list(&handle, TokenAttr::Class, property, value);
                 true
             }
-            Value::RelList(handle) => {
-                Self::set_on_token_list(&handle, TokenAttr::Rel, property, value);
+            Value::TokenList(list) => {
+                Self::set_on_token_list(&list.0, list.1, property, value);
                 true
             }
             Value::AnimatedClass(handle) if property == "baseVal" => {
@@ -13279,7 +13306,17 @@ impl ScriptRuntime {
                     .unwrap_or_default();
                 Ok(Value::Bool(rel_list_supports(&tag, &token)))
             }
-            Builtin::TokenListSupports(_, TokenAttr::Class) => Err(self.type_error(
+            Builtin::TokenListSupports(_, TokenAttr::Sandbox) => {
+                let token = arguments
+                    .first()
+                    .map(|value| self.coerce_string(value.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok(Value::Bool(SANDBOX_TOKENS.contains(
+                    &token.to_ascii_lowercase().as_str(),
+                )))
+            }
+            Builtin::TokenListSupports(_, TokenAttr::Class | TokenAttr::Part) => Err(self.type_error(
                 "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
             )),
             Builtin::TokenListToString(handle, kind) => Ok(Value::String(
@@ -14253,11 +14290,18 @@ impl ScriptRuntime {
             .collect()
     }
 
+    fn element_named_one_of(&self, handle: &ElementHandle, names: &[&str]) -> bool {
+        self.document
+            .borrow()
+            .element(handle.id)
+            .is_some_and(|element| names.contains(&&*element.name))
+    }
+
     fn token_list_contains(&self, handle: &ElementHandle, kind: TokenAttr, token: &str) -> bool {
         match kind {
             TokenAttr::Class => self.document.borrow().has_class(handle.id, token),
-            TokenAttr::Rel => self
-                .element_attribute(handle, "rel")
+            kind => self
+                .element_attribute(handle, kind.attr_name())
                 .is_some_and(|raw| raw.split_ascii_whitespace().any(|t| t == token)),
         }
     }
@@ -14274,12 +14318,14 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .edit_element(handle.id, "class", |element| element.add_class(token));
             }
-            TokenAttr::Rel => {
-                let raw = self.element_attribute(handle, "rel").unwrap_or_default();
+            kind => {
+                let raw = self
+                    .element_attribute(handle, kind.attr_name())
+                    .unwrap_or_default();
                 let mut names: Vec<&str> = raw.split_ascii_whitespace().collect();
                 if !names.contains(&token) {
                     names.push(token);
-                    self.set_element_attribute(handle, "rel", names.join(" "));
+                    self.set_element_attribute(handle, kind.attr_name(), names.join(" "));
                 }
             }
         }
@@ -14298,13 +14344,15 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .edit_element(handle.id, "class", |element| element.remove_class(token));
             }
-            TokenAttr::Rel => {
-                let raw = self.element_attribute(handle, "rel").unwrap_or_default();
+            kind => {
+                let raw = self
+                    .element_attribute(handle, kind.attr_name())
+                    .unwrap_or_default();
                 let next: Vec<&str> = raw
                     .split_ascii_whitespace()
                     .filter(|t| *t != token)
                     .collect();
-                self.set_element_attribute(handle, "rel", next.join(" "));
+                self.set_element_attribute(handle, kind.attr_name(), next.join(" "));
             }
         }
         Ok(())
@@ -14325,7 +14373,7 @@ impl ScriptRuntime {
                     element.toggle_class(token, force)
                 })
                 .ok_or_else(|| runtime_error("classList requires an element")),
-            TokenAttr::Rel => {
+            _ => {
                 let present = self.token_list_contains(handle, kind, token);
                 let want = force.unwrap_or(!present);
                 if want {
@@ -14338,6 +14386,24 @@ impl ScriptRuntime {
         }
     }
 }
+
+// the sandbox keywords an iframe understands
+const SANDBOX_TOKENS: &[&str] = &[
+    "allow-downloads",
+    "allow-forms",
+    "allow-modals",
+    "allow-orientation-lock",
+    "allow-pointer-lock",
+    "allow-popups",
+    "allow-popups-to-escape-sandbox",
+    "allow-presentation",
+    "allow-same-origin",
+    "allow-scripts",
+    "allow-storage-access-by-user-activation",
+    "allow-top-navigation",
+    "allow-top-navigation-by-user-activation",
+    "allow-top-navigation-to-custom-protocols",
+];
 
 // html spec relList supported token checks per element type
 fn rel_list_supports(tag: &str, token: &str) -> bool {
@@ -15496,7 +15562,7 @@ impl Value {
             Self::Error(error) => Self::Error(error.clone()),
             Self::Style(style) => Self::Style(style.clone()),
             Self::ClassList(list) => Self::ClassList(list.clone()),
-            Self::RelList(list) => Self::RelList(list.clone()),
+            Self::TokenList(list) => Self::TokenList(list.clone()),
             Self::AnimatedClass(class) => Self::AnimatedClass(class.clone()),
             Self::Event(event) => Self::Event(event.clone()),
             Self::Response(response) => Self::Response(response.clone()),
@@ -15647,7 +15713,7 @@ impl Value {
             Self::Error(error) => format!("{}: {}", error.name, error.message),
             Self::Style(_) => "[style]".to_string(),
             Self::ClassList(_) => "[classList]".to_string(),
-            Self::RelList(_) => "[object DOMTokenList]".to_string(),
+            Self::TokenList(..) => "[object DOMTokenList]".to_string(),
             Self::AnimatedClass(_) => "[object SVGAnimatedString]".to_string(),
             Self::Event(_) => "[event]".to_string(),
             Self::Request(_) => "[object Request]".to_string(),
@@ -19618,7 +19684,7 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::Dataset(_)
         | Value::Style(_)
         | Value::ClassList(_)
-        | Value::RelList(_)
+        | Value::TokenList(..)
         | Value::AnimatedClass(_)
         | Value::Event(_)
         | Value::Request(_)
@@ -20333,8 +20399,10 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::ArrayIter(left), Value::ArrayIter(right)) => left == right,
         (Value::Dataset(left), Value::Dataset(right))
         | (Value::ClassList(left), Value::ClassList(right))
-        | (Value::RelList(left), Value::RelList(right))
         | (Value::AnimatedClass(left), Value::AnimatedClass(right)) => Rc::ptr_eq(left, right),
+        (Value::TokenList(left), Value::TokenList(right)) => {
+            left.1 == right.1 && Rc::ptr_eq(&left.0, &right.0)
+        }
         (Value::Event(left), Value::Event(right)) => Rc::ptr_eq(left, right),
         (Value::FormData(left), Value::FormData(right)) => Rc::ptr_eq(left, right),
         (Value::Blob(left), Value::Blob(right)) => Rc::ptr_eq(left, right),

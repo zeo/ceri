@@ -713,9 +713,9 @@ impl ScriptRuntime {
             Value::ClassList(handle) => {
                 Ok(self.element_attribute(&handle, "class").unwrap_or_default())
             }
-            Value::RelList(handle) => {
-                Ok(self.element_attribute(&handle, "rel").unwrap_or_default())
-            }
+            Value::TokenList(list) => Ok(self
+                .element_attribute(&list.0, list.1.attr_name())
+                .unwrap_or_default()),
             other => {
                 let primitive = self.coerce_primitive(other, Hint::String)?;
                 self.coerce_string(primitive)
@@ -1232,7 +1232,7 @@ impl ScriptRuntime {
             Value::History(_) => intrinsics.hosts["History"].clone(),
             Value::Location(_) => intrinsics.hosts["Location"].clone(),
             Value::Storage(_) => intrinsics.hosts["Storage"].clone(),
-            Value::ClassList(_) | Value::RelList(_) => intrinsics.hosts["DOMTokenList"].clone(),
+            Value::ClassList(_) | Value::TokenList(..) => intrinsics.hosts["DOMTokenList"].clone(),
             Value::NodeList(_) => intrinsics.hosts["NodeList"].clone(),
             Value::Dataset(_) => intrinsics.hosts["DOMStringMap"].clone(),
             Value::AnimatedClass(_) => intrinsics.hosts["SVGAnimatedString"].clone(),
@@ -4111,8 +4111,8 @@ impl ScriptRuntime {
                 values: self.token_list_values(handle, "class"),
                 index: 0,
             }),
-            Value::RelList(handle) => Ok(VmIterator::List {
-                values: self.token_list_values(handle, "rel"),
+            Value::TokenList(list) => Ok(VmIterator::List {
+                values: self.token_list_values(&list.0, list.1.attr_name()),
                 index: 0,
             }),
             Value::NodeList(list) => Ok(VmIterator::Nodes {
