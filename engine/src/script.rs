@@ -1960,6 +1960,9 @@ fn resolve_runtime_resource(
     resolve_runtime_request(resources, provider, &ResourceRequest::get(url.clone()))
 }
 
+// a script waiting on the network in place, which is no work of its own
+const FETCH_IN_PLACE: &str = "script: fetch in place";
+
 fn resolve_runtime_request(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
@@ -1998,7 +2001,10 @@ fn resolve_runtime_request(
     let resolved = match resources.resource_at(request.url()) {
         Some(resource) if request.method() == "GET" => Ok(Some(resource.clone())),
         _ => provider
-            .map(|provider| provider.provide_request(request))
+            .map(|provider| {
+                let _profile = crate::profile::scope(FETCH_IN_PLACE);
+                provider.provide_request(request)
+            })
             .transpose()
             .map(|resource| resource.flatten())
             .map_err(|error| runtime_error(error.to_string())),
@@ -2017,6 +2023,7 @@ fn resolve_runtime_response_with_redirects(
     request: &ResourceRequest,
     redirect_mode: FetchRedirectMode,
 ) -> Result<Option<ResolvedRuntimeResponse>, ScriptError> {
+    let _profile = crate::profile::scope(FETCH_IN_PLACE);
     let mut request = request.clone();
     let mut redirected = false;
     for _ in 0..=MAX_FETCH_REDIRECTS {
@@ -14173,7 +14180,10 @@ impl ScriptRuntime {
             return promise;
         }
         let sent = crate::netlog::send();
-        let provided = provider.provide_external(&external);
+        let provided = {
+            let _profile = crate::profile::scope(FETCH_IN_PLACE);
+            provider.provide_external(&external)
+        };
         crate::netlog::record_to(
             sent,
             target.clone(),
