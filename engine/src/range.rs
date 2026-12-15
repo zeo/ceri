@@ -113,6 +113,23 @@ impl RangeBounds {
     }
 }
 
+// the number in the text of a number input, as its value gives it: none for a text that is no
+// number, while one still being typed may start with a plus or end with a point
+pub(crate) fn number_text(text: &str, typed: bool) -> Option<&str> {
+    let text = if typed {
+        let text = text.strip_prefix('+').unwrap_or(text);
+        text.strip_suffix('.').unwrap_or(text)
+    } else {
+        text
+    };
+    let valid = text.ends_with(|last: char| last.is_ascii_digit())
+        && text.starts_with(|first: char| first.is_ascii_digit() || "-.".contains(first))
+        && !text.contains(".e")
+        && !text.contains(".E")
+        && text.parse::<f64>().is_ok_and(f64::is_finite);
+    valid.then_some(text)
+}
+
 pub(crate) fn serialize(value: f64) -> String {
     // negative zero prints as 0, as a JS number does
     format!("{}", value + 0.0)

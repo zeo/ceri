@@ -651,8 +651,8 @@ struct EmulatedMetrics {
 
 #[derive(Clone, Copy)]
 struct SmoothScroll {
-    x: f32,
-    y: f32,
+    // what the first wheel took hold of, which keeps the whole scroll
+    node: crate::dom::NodeId,
     remaining_x: f32,
     remaining_y: f32,
 }
@@ -2194,10 +2194,9 @@ impl EngineHost {
                 let flushed = if preferences.reduced_motion
                     && let Some(state) = self.smooth_scroll.take()
                 {
-                    self.browser.scroll_at(
+                    self.browser.scroll_by(
                         self.viewport,
-                        state.x,
-                        state.y,
+                        state.node,
                         state.remaining_x,
                         state.remaining_y,
                     )?
@@ -2281,7 +2280,10 @@ impl EngineHost {
                 if primary && thumb_drag.is_none() {
                     self.range_drag = self.browser.press_range(self.viewport, x, y)?;
                 }
-                let grabbed = thumb_drag.is_some() || self.range_drag.is_some();
+                // a canceled mousedown keeps the selection, as a toolbar over a field needs
+                let grabbed = thumb_drag.is_some()
+                    || self.range_drag.is_some()
+                    || self.browser.press_prevented();
                 self.drag_press = (primary && !grabbed)
                     .then(|| self.browser.drag_source_at(self.viewport, x, y))
                     .flatten()
@@ -2402,22 +2404,21 @@ impl EngineHost {
                         }
                     } else {
                         let was_idle = self.smooth_scroll.is_none();
-                        let next = match self.smooth_scroll {
+                        self.smooth_scroll = match self.smooth_scroll {
                             Some(mut state) => {
-                                state.x = x;
-                                state.y = y;
                                 merge_scroll_axis(&mut state.remaining_x, delta_x);
                                 merge_scroll_axis(&mut state.remaining_y, delta_y);
-                                state
+                                Some(state)
                             }
-                            None => SmoothScroll {
-                                x,
-                                y,
-                                remaining_x: delta_x,
-                                remaining_y: delta_y,
-                            },
+                            None => self
+                                .browser
+                                .scroller_at(self.viewport, x, y, delta_x, delta_y)?
+                                .map(|(node, remaining_x, remaining_y)| SmoothScroll {
+                                    node,
+                                    remaining_x,
+                                    remaining_y,
+                                }),
                         };
-                        self.smooth_scroll = Some(next);
                         let moved = if was_idle {
                             let step_ms = self.browser.frame_interval().max(1);
                             self.step_smooth_scroll(step_ms)?
@@ -2601,7 +2602,7 @@ impl EngineHost {
         }
         let moved = self
             .browser
-            .scroll_at(self.viewport, state.x, state.y, step_x, step_y)?;
+            .scroll_by(self.viewport, state.node, step_x, step_y)?;
         if !moved || (state.remaining_x == 0.0 && state.remaining_y == 0.0) {
             self.smooth_scroll = None;
         } else {
@@ -3421,6 +3422,51 @@ mod tests {
             })
             .expect("scrolled document should layout");
         assert_eq!(layout.body().children[0].rect.y, -30.0);
+    }
+
+    #[test]
+    fn a_wheel_moves_the_innermost_scroller_that_can_still_go_its_way() {
+        let browser = Browser::new(bundle(
+            r#"<style>
+              body { margin: 0; height: 900px }
+              .s { width: 100px; height: 50px; overflow: auto }
+              .s p { height: 90px; margin: 0 }
+              #veil { position: fixed; inset: 0; pointer-events: none; overflow: auto }
+            </style>
+            <div class="s" id="a"><p></p></div>
+            <div class="s" id="b" style="overscroll-behavior: contain"><p></p></div>
+            <div id="veil"></div>"#,
+        ));
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 200.0,
+                height: 200.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        host.render().expect("the first frame should render");
+        for (y, delta_y, offsets) in [
+            (70.0, 100.0, "0,40,0"),
+            (70.0, 10.0, "0,40,0"),
+            (20.0, 100.0, "40,40,0"),
+            (20.0, 10.0, "40,40,10"),
+            (150.0, -10.0, "40,40,0"),
+        ] {
+            host.input(InputEvent::Scroll {
+                x: 10.0,
+                y,
+                delta_x: 0.0,
+                delta_y,
+            })
+            .expect("the wheel should turn");
+            assert_eq!(
+                host.evaluate("[a.scrollTop, b.scrollTop, scrollY].join()")
+                    .expect("offsets should read"),
+                offsets
+            );
+        }
     }
 
     #[test]
@@ -4434,7 +4480,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("Rus")
+            Some("usR")
         );
     }
 
@@ -4533,7 +4579,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("start|update:ab|input:abx|input:ab安|end:ab安")
+            Some("start|update:ab|input:xab|input:安ab|end:安ab")
         );
     }
 

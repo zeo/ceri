@@ -344,6 +344,8 @@ mod png;
 mod presenter;
 pub mod profile;
 mod range;
+#[cfg(test)]
+mod replay;
 mod script;
 mod segment;
 mod selection;

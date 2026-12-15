@@ -1346,6 +1346,8 @@ pub struct Browser {
     web_local_storages: RefCell<BTreeMap<String, StorageHandle>>,
     web_session_storages: RefCell<BTreeMap<String, StorageHandle>>,
     hovered_node: Option<NodeId>,
+    // where the pointer last pressed, which is what the scrolling keys scroll
+    pressed_at: Option<(f32, f32)>,
     // the scrollbar thumb under the pointer, which ::-webkit-scrollbar-thumb:hover matches
     hovered_thumb: Option<NodeId>,
     // query container sizes from the last layout, which container queries read
@@ -1800,6 +1802,7 @@ impl Browser {
             web_local_storages: RefCell::new(BTreeMap::new()),
             web_session_storages: RefCell::new(BTreeMap::new()),
             hovered_node: None,
+            pressed_at: None,
             hovered_thumb: None,
             container_sizes: std::cell::RefCell::default(),
             cursor: crate::css::Cursor::Default,
@@ -2635,6 +2638,7 @@ impl Browser {
             detail: format!("the site answered HTTP {served} with a page of its own"),
         });
         self.hovered_node = None;
+        self.pressed_at = None;
         self.hovered_thumb = None;
         self.commit_new_document(url, commit);
         Ok(self
@@ -3350,8 +3354,36 @@ impl Browser {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<bool, NavigationError> {
+        match self.scroller_at(viewport, x, y, delta_x, delta_y)? {
+            Some((node, delta_x, delta_y)) => self.scroll_by(viewport, node, delta_x, delta_y),
+            None => Ok(false),
+        }
+    }
+
+    // the scroller a scroll starting at a point takes hold of, and how far it may move it
+    pub(crate) fn scroller_at(
+        &mut self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<Option<(NodeId, f32, f32)>, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
-        let Some(target) = self.layout(viewport)?.scroll_target_at(x, y) else {
+        Ok(self
+            .layout(viewport)?
+            .scroll_target(x, y, (delta_x, delta_y))
+            .map(|(target, (delta_x, delta_y))| (target.node, delta_x, delta_y)))
+    }
+
+    pub(crate) fn scroll_by(
+        &mut self,
+        viewport: Size,
+        node: NodeId,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<bool, NavigationError> {
+        let Some((target, _)) = self.layout(viewport)?.scroll_box(node) else {
             return Ok(false);
         };
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
@@ -4010,6 +4042,7 @@ impl Browser {
         let node = page.runtime.pointer_target(node).map_err(script_error)?;
         // a press that reaches no element is dropped, so the profile says why, for a lost click
         if event == "pointerdown" {
+            self.pressed_at = Some((x, y));
             crate::profile::count(match (hit, node) {
                 (None, _) => "input: press hit no box",
                 (Some(_), None) => "input: press target given up",
@@ -4048,19 +4081,12 @@ impl Browser {
         };
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let handled = {
-            let focused = if event == "pointerdown" {
+            if event == "pointerdown" {
                 page.runtime.note_pointer_press();
-                page.runtime
-                    .focus_node(node)
-                    .map_err(|error| NavigationError::Script(error.to_string()))?
-            } else {
-                false
-            };
-            let dispatched = page
-                .runtime
+            }
+            page.runtime
                 .dispatch_pointer_event(node, event)
-                .map_err(|error| NavigationError::Script(error.to_string()))?;
-            focused || dispatched
+                .map_err(|error| NavigationError::Script(error.to_string()))?
         };
         self.last_script_ms
             .set(started.elapsed().as_secs_f64() * 1000.0);
@@ -4104,10 +4130,96 @@ impl Browser {
             .map_err(|error| NavigationError::Script(error.to_string()))?
         };
         if self.process_pending_navigation()?.is_some() {
-            Ok(true)
-        } else {
-            Ok(handled)
+            return Ok(true);
         }
+        let moved = self.move_caret_by_line()?;
+        let scrolled = self.scroll_by_key(key, modifiers)?;
+        Ok(handled || moved || scrolled)
+    }
+
+    // up or down a line in a text area, as its lines were last laid out
+    fn move_caret_by_line(&mut self) -> Result<bool, NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let Some(line_move) = page.runtime.take_line_move() else {
+            return Ok(false);
+        };
+        let (caret, goal) = page.runtime.field_caret(line_move.node);
+        let viewport = Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        let (offset, x) = {
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
+            let layout = self.layout(viewport)?;
+            let x = goal.or_else(|| layout.caret_x(line_move.node, caret));
+            let offset =
+                x.and_then(|x| layout.line_offset(line_move.node, caret, line_move.down, x));
+            (offset, x)
+        };
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime
+            .finish_line_move(line_move, offset, x)
+            .map_err(script_error)
+    }
+
+    // the keys that scroll when the page had no use for them: what the focused element is in,
+    // or what the pointer last pressed
+    fn scroll_by_key(
+        &mut self,
+        key: &str,
+        modifiers: KeyModifiers,
+    ) -> Result<bool, NavigationError> {
+        const LINE: f32 = 40.0;
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        if !page.runtime.take_unclaimed_key() || modifiers.alt || modifiers.meta {
+            return Ok(false);
+        }
+        let viewport = Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        let screen = viewport.height * 0.875;
+        let (delta_x, delta_y) = match key {
+            "Home" => (0.0, f32::MIN),
+            "End" => (0.0, f32::MAX),
+            _ if modifiers.control => return Ok(false),
+            "ArrowUp" => (0.0, -LINE),
+            "ArrowDown" => (0.0, LINE),
+            "ArrowLeft" => (-LINE, 0.0),
+            "ArrowRight" => (LINE, 0.0),
+            "PageUp" => (0.0, -screen),
+            "PageDown" => (0.0, screen),
+            " " if modifiers.shift => (0.0, -screen),
+            " " => (0.0, screen),
+            _ => return Ok(false),
+        };
+        let focused = page.runtime.active_element();
+        let middle = (viewport.width / 2.0, viewport.height / 2.0);
+        let (x, y) = match focused {
+            Some(node) => self
+                .layout(viewport)?
+                .find_node_boxes(node)
+                .first()
+                .map(|found| {
+                    (
+                        found.rect.x + found.rect.width / 2.0,
+                        found.rect.y + found.rect.height / 2.0,
+                    )
+                }),
+            None => self.pressed_at,
+        }
+        .filter(|&(x, y)| (0.0..viewport.width).contains(&x) && (0.0..viewport.height).contains(&y))
+        .unwrap_or(middle);
+        self.scroll_at(viewport, x, y, delta_x, delta_y)
+    }
+
+    pub(crate) fn press_prevented(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.runtime.press_prevented())
     }
 
     pub fn key_up(
@@ -8017,7 +8129,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("😀|ab😀")
+            Some("😀|😀ab")
         );
     }
 
@@ -9985,7 +10097,7 @@ r.join('|')"#
         assert!(element_text(&browser, "status").ends_with("|copy"));
         // left alone, a paste goes into the field as before
         assert!(browser.key_down_with_modifiers("v", control).unwrap());
-        assert_eq!(element_text(&browser, "value"), "keptset by the page");
+        assert_eq!(element_text(&browser, "value"), "set by the pagekept");
     }
 
     #[test]

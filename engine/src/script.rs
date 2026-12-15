@@ -50,6 +50,7 @@ mod display_names_data;
 mod displaynames;
 mod disposables;
 mod durationformat;
+mod editing;
 mod heap;
 #[cfg(all(
     target_arch = "x86_64",
@@ -138,9 +139,7 @@ pub(crate) use websocket::accept_key;
 use crate::Color;
 use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{Shared, StyleState};
-use crate::dom::{
-    AccessibilityNode, Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind,
-};
+use crate::dom::{Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind};
 use crate::hashing::{HashMap, HashSet};
 use crate::navigation::{
     AppUrl, ClipboardProvider, FilePicker, FilePickerRequest, NavigationError, Resource,
@@ -148,7 +147,6 @@ use crate::navigation::{
     is_http_redirect, is_javascript, is_json, normalize_headers,
 };
 use crate::shared_bytes::SharedBytes;
-use crate::text::{next_word_boundary, previous_word_boundary};
 use crate::wasm;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -1585,6 +1583,15 @@ pub struct ScriptRuntime {
     dirty_options: BTreeSet<NodeId>,
     dirty_controls: BTreeSet<NodeId>,
     last_user_edit: BTreeSet<NodeId>,
+    // the value a field had before its user's edits, until a change event reports them
+    uncommitted: HashMap<NodeId, String>,
+    edit_history: HashMap<NodeId, editing::EditHistory>,
+    line_move: Option<editing::LineMove>,
+    line_goal: Option<editing::LineGoal>,
+    // whether the last key did nothing here, which leaves it to scroll with
+    unclaimed_key: bool,
+    // the control a held space will click once it is let go
+    space_press: Option<NodeId>,
     resetting_forms: BTreeSet<NodeId>,
     custom_validity: BTreeMap<NodeId, String>,
     text_selections: HashMap<NodeId, TextSelection>,
@@ -2215,6 +2222,19 @@ pub struct KeyModifiers {
     pub control: bool,
     pub alt: bool,
     pub meta: bool,
+}
+
+impl KeyModifiers {
+    // whether a key held with these still types its character
+    pub(crate) fn type_text(self) -> bool {
+        let composes = if cfg!(target_os = "macos") {
+            !self.control
+        } else {
+            // AltGr arrives as control and alt together
+            self.control == self.alt
+        };
+        composes && !self.meta
+    }
 }
 
 struct HistoryData {
@@ -3026,6 +3046,12 @@ impl ScriptRuntime {
             dirty_options: BTreeSet::new(),
             dirty_controls: BTreeSet::new(),
             last_user_edit: BTreeSet::new(),
+            uncommitted: HashMap::default(),
+            edit_history: HashMap::default(),
+            line_move: None,
+            line_goal: None,
+            unclaimed_key: false,
+            space_press: None,
             resetting_forms: BTreeSet::new(),
             custom_validity: BTreeMap::new(),
             text_selections: HashMap::default(),
@@ -3537,6 +3563,8 @@ impl ScriptRuntime {
         self.dirty_options.retain(|node| !gone(*node));
         self.dirty_controls.retain(|node| !gone(*node));
         self.last_user_edit.retain(|node| !gone(*node));
+        self.uncommitted.retain(|node, _| !gone(*node));
+        self.edit_history.retain(|node, _| !gone(*node));
         self.resetting_forms.retain(|node| !gone(*node));
         self.custom_validity.retain(|node, _| !gone(*node));
         self.text_selections.retain(|node, _| !gone(*node));
@@ -4443,7 +4471,7 @@ impl ScriptRuntime {
 
     pub fn click_node(&mut self, node: NodeId) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        self.click(node, true)
+        self.click(node)
     }
 
     pub fn dispatch_node_event(&mut self, node: NodeId, event: &str) -> Result<bool, ScriptError> {
@@ -4469,21 +4497,13 @@ impl ScriptRuntime {
         if self.composition.is_some() {
             self.composition_cancel()?;
         }
+        if let Some(previous) = self.focused_element {
+            self.commit_edit(previous)?;
+        }
+        self.space_press = None;
         let previous = self.focused_element.replace(node);
         if let Some(previous) = previous {
             self.fire_focus_change(previous, "blur", Some(node))?;
-        }
-        if self.is_selection_control(node) && !self.text_selections.contains_key(&node) {
-            let value = self.control_value(node).unwrap_or_default();
-            let cursor = utf16_len(&value);
-            self.text_selections.insert(
-                node,
-                TextSelection {
-                    start: cursor,
-                    end: cursor,
-                    direction: SelectionDirection::None,
-                },
-            );
         }
         self.fire_focus_change(node, "focus", previous)?;
         Ok(true)
@@ -4492,6 +4512,10 @@ impl ScriptRuntime {
     pub(crate) fn blur_focused(&mut self) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let composition_changed = self.composition_cancel()?;
+        if let Some(focused) = self.focused_element {
+            self.commit_edit(focused)?;
+        }
+        self.space_press = None;
         let Some(node) = self.focused_element.take() else {
             return Ok(composition_changed);
         };
@@ -4513,598 +4537,80 @@ impl ScriptRuntime {
         Ok(false)
     }
 
-    fn move_focus_sequential(&mut self, backwards: bool) -> Result<bool, ScriptError> {
-        let mut entries = Vec::new();
-        let mut order = 0usize;
-        let tree = self.document.borrow().accessibility_tree();
-        collect_sequential_focus_nodes(&tree, &mut order, &mut entries, &self.document);
+    // what tab steps through: each thing that takes focus in the order its box comes in, those
+    // with a positive tabindex first, and the focused element itself whatever its tabindex
+    fn tab_stops(&self) -> Vec<NodeId> {
+        let document = self.document.borrow();
         // a modal dialog keeps tab inside itself
-        if let Some(&dialog) = self.modal_dialogs().last() {
-            let document = self.document.borrow();
-            entries.retain(|&(_, _, node)| document.is_inclusive_ancestor(dialog, node));
-        }
-        entries.sort_by_key(|(tabindex, order, _)| {
-            if *tabindex > 0 {
-                (0, *tabindex, *order)
-            } else {
-                (1, 0, *order)
+        let scope = self.modal_dialogs().last().copied();
+        let mut stops = Vec::new();
+        let mut pending = vec![scope.unwrap_or(document.root())];
+        while let Some(node) = pending.pop() {
+            pending.extend(document.flat_children(node).iter().rev());
+            if self.focused_element == Some(node)
+                || (self.is_focusable(node) && self.tab_index(node) >= 0)
+            {
+                stops.push(node);
             }
+        }
+        stops.sort_by_key(|&node| match self.tab_index(node) {
+            index if index > 0 => index,
+            _ => i32::MAX,
         });
-        let paths = entries
-            .into_iter()
-            .map(|(_, _, path)| path)
-            .collect::<Vec<_>>();
-        if paths.is_empty() {
-            return Ok(false);
+        stops
+    }
+
+    // tab stops once in a group of radio buttons, at the one that is on or else the first
+    fn tab_skips(&self, node: NodeId) -> bool {
+        let group = self.radio_group(node);
+        let on = group.iter().find(|&&other| self.is_control_checked(other));
+        on.or(group.first()).is_some_and(|&stop| stop != node)
+            || self
+                .focused_element
+                .is_some_and(|focused| group.contains(&focused))
+    }
+
+    fn move_focus_sequential(&mut self, backwards: bool) -> Result<bool, ScriptError> {
+        let mut stops = self.tab_stops();
+        if backwards {
+            stops.reverse();
         }
-        let next = match self
-            .focused_element
-            .as_ref()
-            .and_then(|focused| paths.iter().position(|path| path == focused))
+        if let Some(at) = stops
+            .iter()
+            .position(|&node| self.focused_element == Some(node))
         {
-            Some(index) if backwards => paths[(index + paths.len() - 1) % paths.len()],
-            Some(index) => paths[(index + 1) % paths.len()],
-            None if backwards => paths[paths.len() - 1],
-            None => paths[0],
-        };
-        self.focus_node(next)
-    }
-
-    // select all, copy, cut and paste inside a text control, through the host clipboard
-    fn run_editing_shortcut(&mut self, node: NodeId, shortcut: &str) -> Result<bool, ScriptError> {
-        let value = self.control_value(node).unwrap_or_default();
-        let units = value.encode_utf16().collect::<Vec<_>>();
-        let selection = self.selection_for(node, &value);
-        if shortcut == "a" {
-            return self.set_text_selection(node, 0, units.len(), SelectionDirection::Forward);
+            stops.rotate_left(at + 1);
+            stops.pop();
         }
-        let Some(clipboard) = self.clipboard_provider.clone() else {
-            return Ok(false);
-        };
-        if shortcut == "v" {
-            if self.is_readonly(node) {
-                return Ok(false);
+        let mut next = None;
+        for node in stops {
+            if !self.tab_skips(node) && self.is_shown(node) {
+                next = Some(node);
+                break;
             }
-            let text = clipboard
-                .read_text()
-                .map_err(|error| runtime_error(format!("clipboard read failed: {error}")))?;
-            let text = text.replace(['\r', '\n'], " ");
-            return self.insert_text(&text);
         }
-        let selected = String::from_utf16_lossy(&units[selection.start..selection.end]);
-        if selected.is_empty() {
-            return Ok(false);
-        }
-        clipboard
-            .write_text(&selected)
-            .map_err(|error| runtime_error(format!("clipboard write failed: {error}")))?;
-        if shortcut == "c" || self.is_readonly(node) {
-            return Ok(true);
-        }
-        self.insert_text("\u{8}")?;
-        let value = self.control_value(node).unwrap_or_default();
-        let mut remaining = value.encode_utf16().collect::<Vec<_>>();
-        // the backspace node leaves the cut range removed, so drop the sentinel it inserted
-        if remaining.last() == Some(&8) {
-            remaining.pop();
-        }
-        let cleaned: Vec<u16> = remaining.into_iter().filter(|unit| *unit != 8).collect();
-        self.control_values
-            .insert(node, String::from_utf16_lossy(&cleaned));
-        Ok(true)
-    }
-
-    // document.execCommand for what text controls and the document selection answer: copy
-    // and cut through the host clipboard while the page is transiently active, and in a
-    // focused text control insertText, delete, forwardDelete and selectAll; anything else is
-    // a command that is not enabled here and reports false
-    pub(super) fn exec_command(&mut self, command: &str, value: &str) -> Result<bool, ScriptError> {
-        let command = command.to_ascii_lowercase();
-        let control = self
-            .focused_element
-            .filter(|&node| self.is_text_control(node));
-        match (command.as_str(), control) {
-            ("copy" | "cut", _) if !self.transiently_active() => Ok(false),
-            ("copy", Some(node)) => self.run_editing_shortcut(node, "c"),
-            ("cut", Some(node)) => self.run_editing_shortcut(node, "x"),
-            ("copy", None) => {
-                let Some(range) = self.selection.range() else {
-                    return Ok(false);
-                };
-                let text = self.range_text(range.get());
-                let Some(clipboard) = self.clipboard_provider.clone() else {
-                    return Ok(false);
-                };
-                if text.is_empty() {
-                    return Ok(false);
-                }
-                clipboard
-                    .write_text(&text)
-                    .map_err(|error| runtime_error(format!("clipboard write failed: {error}")))?;
-                Ok(true)
-            }
-            ("selectall", Some(node)) => self.run_editing_shortcut(node, "a"),
-            ("inserttext", Some(_)) => self.insert_text(value),
-            ("delete" | "forwarddelete", Some(node)) if !self.is_readonly(node) => {
-                let text = self.control_value(node).unwrap_or_default();
-                let units = text.encode_utf16().collect::<Vec<_>>();
-                let selection = self.selection_for(node, &text);
-                let (start, end) = if selection.start != selection.end {
-                    (selection.start, selection.end)
-                } else if command == "delete" && selection.start > 0 {
-                    (
-                        previous_utf16_boundary(&units, selection.start),
-                        selection.start,
-                    )
-                } else if command == "forwarddelete" && selection.start < units.len() {
-                    (
-                        selection.start,
-                        next_utf16_boundary(&units, selection.start),
-                    )
-                } else {
-                    return Ok(false);
-                };
-                self.mark_user_edit(node);
-                self.set_range_text(
-                    node,
-                    &[
-                        Value::String(String::new().into()),
-                        Value::Number(start as f64),
-                        Value::Number(end as f64),
-                        Value::String("start".to_string().into()),
-                    ],
-                )?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    pub(crate) fn insert_text(&mut self, text: &str) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        if self.composition.is_some() {
-            return self.composition_commit(text);
-        }
-        if std::mem::take(&mut self.key_text_suppressed) || text.is_empty() {
-            return Ok(false);
-        }
-        let Some(control) = self.focused_element else {
+        let Some(next) = next else {
             return Ok(false);
         };
-        if !self.is_text_control(control) {
-            return Ok(false);
-        }
-        if self.is_readonly(control) {
-            return Ok(false);
-        }
-        let value = self.control_value(control).unwrap_or_default();
-        let value_units = value.encode_utf16().collect::<Vec<_>>();
-        let mut selection = self.selection_for(control, &value);
-        if !self.text_selections.contains_key(&control) {
-            let cursor = value_units.len();
-            selection = TextSelection {
-                start: cursor,
-                end: cursor,
-                direction: SelectionDirection::None,
-            };
-        }
-        let replacement_text = self
-            .user_input_max_length(control)
-            .map(|maximum| {
-                let occupied = value_units
-                    .len()
-                    .saturating_sub(selection.end.saturating_sub(selection.start));
-                truncate_utf16(text, maximum.saturating_sub(occupied))
-            })
-            .unwrap_or_else(|| text.to_string());
-        if replacement_text.is_empty() {
-            return Ok(false);
-        }
-        let replacement = replacement_text.encode_utf16().collect::<Vec<_>>();
-        let mut next_units = Vec::with_capacity(
-            value_units
-                .len()
-                .saturating_sub(selection.end.saturating_sub(selection.start))
-                .saturating_add(replacement.len()),
-        );
-        next_units.extend_from_slice(&value_units[..selection.start]);
-        next_units.extend_from_slice(&replacement);
-        next_units.extend_from_slice(&value_units[selection.end..]);
-        let value = String::from_utf16_lossy(&next_units);
-        let cursor = selection.start.saturating_add(replacement.len());
-        self.control_values.insert(control, value);
-        self.mark_user_edit(control);
-        self.text_selections.insert(
-            control,
-            TextSelection {
-                start: cursor,
-                end: cursor,
-                direction: SelectionDirection::None,
-            },
-        );
-        let dispatch = self.dispatch_event_with_details(control, "input", "", &replacement_text)?;
-        self.drain_microtasks()?;
-        Ok(dispatch.handled || !replacement_text.is_empty())
-    }
-
-    fn begin_composition(&mut self) -> Result<Option<NodeId>, ScriptError> {
-        if let Some(composition) = &self.composition {
-            return Ok(Some(composition.node));
-        }
-        let Some(control) = self.focused_element else {
-            return Ok(None);
-        };
-        if !self.is_selection_control(control) {
-            return Ok(None);
-        }
-        if self.is_readonly(control) {
-            return Ok(None);
-        }
-        let value = self.control_value(control).unwrap_or_default();
-        let mut selection = self.selection_for(control, &value);
-        if !self.text_selections.contains_key(&control) {
-            let cursor = utf16_len(&value);
-            selection = TextSelection {
-                start: cursor,
-                end: cursor,
-                direction: SelectionDirection::None,
-            };
-        }
-        let dispatch = self.dispatch_event_with_details(control, "compositionstart", "", "")?;
-        self.drain_microtasks()?;
-        if dispatch.default_prevented {
-            return Ok(None);
-        }
-        self.composition = Some(TextComposition {
-            node: control,
-            start: selection.start,
-            end: selection.end,
-        });
-        Ok(Some(control))
-    }
-
-    pub(crate) fn composition_update(
-        &mut self,
-        text: &str,
-        _cursor: Option<(usize, usize)>,
-    ) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        let Some(control) = self.begin_composition()? else {
-            return Ok(false);
-        };
-        let Some(composition) = self.composition.clone() else {
-            return Ok(false);
-        };
-        let update = self.dispatch_event_with_details(control, "compositionupdate", "", text)?;
-        self.drain_microtasks()?;
-        let value = self.control_value(control).unwrap_or_default();
-        let length = utf16_len(&value);
-        let start = composition.start.min(length);
-        let end = composition.end.min(length).max(start);
-        let replacement_text = self
-            .user_input_max_length(control)
-            .map(|maximum| {
-                let occupied = length.saturating_sub(end.saturating_sub(start));
-                truncate_utf16(text, maximum.saturating_sub(occupied))
-            })
-            .unwrap_or_else(|| text.to_string());
-        let (value, selection_end) = replace_utf16_range(&value, start, end, &replacement_text);
-        self.control_values.insert(control, value);
-        if start != end || !replacement_text.is_empty() {
-            self.mark_user_edit(control);
-        }
-        self.composition = Some(TextComposition {
-            node: control,
-            start,
-            end: selection_end,
-        });
-        self.text_selections.insert(
-            control,
-            TextSelection {
-                start: selection_end,
-                end: selection_end,
-                direction: SelectionDirection::None,
-            },
-        );
-        let input = self.dispatch_event_with_details(control, "input", "", &replacement_text)?;
-        self.drain_microtasks()?;
-        Ok(update.handled || input.handled || start != end || !replacement_text.is_empty())
-    }
-
-    pub(crate) fn composition_commit(&mut self, text: &str) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        let Some(composition) = self.composition.clone() else {
-            return self.insert_text(text);
-        };
-        let control = composition.node;
-        if !self.is_selection_control(control) {
-            self.composition = None;
-            return Ok(false);
-        }
-        if self.is_readonly(control) {
-            self.composition = None;
-            return Ok(false);
-        }
-        let value = self.control_value(control).unwrap_or_default();
-        let length = utf16_len(&value);
-        let start = composition.start.min(length);
-        let end = composition.end.min(length).max(start);
-        let replacement_text = self
-            .user_input_max_length(control)
-            .map(|maximum| {
-                let occupied = length.saturating_sub(end.saturating_sub(start));
-                truncate_utf16(text, maximum.saturating_sub(occupied))
-            })
-            .unwrap_or_else(|| text.to_string());
-        let (value, cursor) = replace_utf16_range(&value, start, end, &replacement_text);
-        self.control_values.insert(control, value);
-        if start != end || !replacement_text.is_empty() {
-            self.mark_user_edit(control);
-        }
-        self.text_selections.insert(
-            control,
-            TextSelection {
-                start: cursor,
-                end: cursor,
-                direction: SelectionDirection::None,
-            },
-        );
-        let input = self.dispatch_event_with_details(control, "input", "", &replacement_text)?;
-        self.drain_microtasks()?;
-        self.composition = None;
-        let end_event =
-            self.dispatch_event_with_details(control, "compositionend", "", &replacement_text)?;
-        self.drain_microtasks()?;
-        Ok(input.handled || end_event.handled || start != end || !replacement_text.is_empty())
-    }
-
-    pub(crate) fn composition_cancel(&mut self) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        let Some(composition) = self.composition.clone() else {
-            return Ok(false);
-        };
-        let control = composition.node;
-        if !self.is_selection_control(control) {
-            self.composition = None;
-            return Ok(false);
-        }
-        let update = self.dispatch_event_with_details(control, "compositionupdate", "", "")?;
-        self.drain_microtasks()?;
-        self.composition = None;
-        let value = self.control_value(control).unwrap_or_default();
-        let length = utf16_len(&value);
-        let start = composition.start.min(length);
-        let end = composition.end.min(length).max(start);
-        let (value, cursor) = replace_utf16_range(&value, start, end, "");
-        self.control_values.insert(control, value);
-        self.text_selections.insert(
-            control,
-            TextSelection {
-                start: cursor,
-                end: cursor,
-                direction: SelectionDirection::None,
-            },
-        );
-        let input = if start != end {
-            let input = self.dispatch_event_with_details(control, "input", "", "")?;
-            self.drain_microtasks()?;
-            input.handled
-        } else {
-            false
-        };
-        let end_event = self.dispatch_event_with_details(control, "compositionend", "", "")?;
-        self.drain_microtasks()?;
-        Ok(update.handled || input || end_event.handled || start != end)
-    }
-
-    pub(crate) fn key_down_with_modifiers(
-        &mut self,
-        key: &str,
-        modifiers: KeyModifiers,
-    ) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        // escape takes the page out of fullscreen before anything else sees it, as browsers do
-        if key == "Escape" && self.fullscreen_requested() {
-            return self.leave_fullscreen();
-        }
-        self.note_key_press(key);
-        let Some(focused) = self.key_target() else {
-            return Ok(false);
-        };
-        let dispatch =
-            self.dispatch_event_with_modifiers(focused, "keydown", key, "", modifiers)?;
-        self.drain_microtasks()?;
-        self.key_text_suppressed = dispatch.default_prevented && self.composition.is_none();
-        if self.composition.is_some() {
-            return Ok(dispatch.handled);
-        }
-        if key == "Escape"
-            && !dispatch.default_prevented
-            && let Some(popover) = self.topmost_auto_popover()
+        let moved = self.focus_node(next)?;
+        // a field reached by tab has its text selected, ready to type over
+        if self.focused_element == Some(next)
+            && self.is_selection_control(next)
+            && !self.is_text_area(next)
         {
-            self.hide_popover(popover, true)?;
-            self.drain_microtasks()?;
-            return Ok(true);
+            let length = utf16_len(&self.control_value(next).unwrap_or_default());
+            self.set_text_selection(next, 0, length, SelectionDirection::Forward)?;
         }
-        if key == "Escape"
-            && !dispatch.default_prevented
-            && let Some(&dialog) = self.modal_dialogs().last()
-        {
-            self.request_dialog_close(dialog, None)?;
-            self.drain_microtasks()?;
-            return Ok(true);
+        self.reveal_focus()?;
+        Ok(moved)
+    }
+
+    // scrolls to what just took focus, to its middle when none of it shows
+    fn reveal_focus(&mut self) -> Result<(), ScriptError> {
+        match self.focused_element {
+            Some(node) => self.scroll_into_view_if_needed(node, true),
+            None => Ok(()),
         }
-        if key == "Tab" && !modifiers.control && !modifiers.alt && !modifiers.meta {
-            if dispatch.default_prevented {
-                return Ok(dispatch.handled);
-            }
-            let moved = self.move_focus_sequential(modifiers.shift)?;
-            return Ok(dispatch.handled || moved);
-        }
-        if !dispatch.default_prevented && self.step_range_by_key(focused, key)? {
-            return Ok(true);
-        }
-        // the clipboard keys fire their events wherever the keys go, and a handler that takes
-        // one over leaves the element's own copying or pasting undone
-        if !dispatch.default_prevented
-            && (modifiers.control || modifiers.meta)
-            && !modifiers.alt
-            && matches!(key.to_ascii_lowercase().as_str(), "c" | "x" | "v")
-            && self.clipboard_shortcut(focused, &key.to_ascii_lowercase())?
-        {
-            return Ok(true);
-        }
-        if dispatch.default_prevented || !self.is_text_control(focused) {
-            return Ok(dispatch.handled);
-        }
-        if (modifiers.control || modifiers.meta) && !modifiers.alt {
-            let shortcut = key.to_ascii_lowercase();
-            if matches!(shortcut.as_str(), "a" | "c" | "x" | "v") {
-                let handled = self.run_editing_shortcut(focused, &shortcut)?;
-                return Ok(dispatch.handled || handled);
-            }
-        }
-        let value = self.control_value(focused).unwrap_or_default();
-        let units = value.encode_utf16().collect::<Vec<_>>();
-        let selection = self.selection_for(focused, &value);
-        if self.is_readonly(focused) && matches!(key, "Backspace" | "Delete" | "Enter") {
-            return Ok(dispatch.handled);
-        }
-        if key == "Enter"
-            && self
-                .document
-                .borrow()
-                .element(focused)
-                .is_some_and(|element| element.name == "textarea")
-        {
-            if let Some(maximum) = self.user_input_max_length(focused) {
-                let occupied = units
-                    .len()
-                    .saturating_sub(selection.end.saturating_sub(selection.start));
-                if occupied >= maximum {
-                    return Ok(dispatch.handled);
-                }
-            }
-            self.mark_user_edit(focused);
-            self.set_range_text(
-                focused,
-                &[
-                    Value::String("\n".to_string().into()),
-                    Value::Number(selection.start as f64),
-                    Value::Number(selection.end as f64),
-                    Value::String("end".to_string().into()),
-                ],
-            )?;
-            return Ok(true);
-        }
-        let by_word = word_modifier(modifiers);
-        if modifiers.shift {
-            let (anchor, focus) = selection_anchor_focus(selection);
-            let next_focus = match key {
-                "ArrowLeft" if by_word => previous_word_boundary(&units, focus),
-                "ArrowRight" if by_word => next_word_boundary(&units, focus),
-                "ArrowLeft" if focus > 0 => previous_utf16_boundary(&units, focus),
-                "ArrowRight" if focus < units.len() => next_utf16_boundary(&units, focus),
-                "Home" => 0,
-                "End" => units.len(),
-                _ => return Ok(dispatch.handled),
-            };
-            let direction = if next_focus < anchor {
-                SelectionDirection::Backward
-            } else if next_focus > anchor {
-                SelectionDirection::Forward
-            } else {
-                SelectionDirection::None
-            };
-            self.set_text_selection(
-                focused,
-                anchor.min(next_focus),
-                anchor.max(next_focus),
-                direction,
-            )?;
-            return Ok(true);
-        }
-        let (start, end) = match key {
-            "Backspace" if selection.start != selection.end => (selection.start, selection.end),
-            "Backspace" if by_word => (
-                previous_word_boundary(&units, selection.start),
-                selection.start,
-            ),
-            "Delete" if by_word && selection.start == selection.end => {
-                (selection.start, next_word_boundary(&units, selection.start))
-            }
-            "ArrowLeft" if by_word => {
-                let cursor = previous_word_boundary(&units, selection.start);
-                self.set_text_selection(focused, cursor, cursor, SelectionDirection::None)?;
-                return Ok(true);
-            }
-            "ArrowRight" if by_word => {
-                let cursor = next_word_boundary(&units, selection.end);
-                self.set_text_selection(focused, cursor, cursor, SelectionDirection::None)?;
-                return Ok(true);
-            }
-            "Backspace" if selection.start > 0 => (
-                previous_utf16_boundary(&units, selection.start),
-                selection.start,
-            ),
-            "Delete" if selection.start != selection.end => (selection.start, selection.end),
-            "Delete" if selection.start < units.len() => (
-                selection.start,
-                next_utf16_boundary(&units, selection.start),
-            ),
-            "ArrowLeft" if selection.start != selection.end => {
-                self.set_text_selection(
-                    focused,
-                    selection.start,
-                    selection.start,
-                    SelectionDirection::None,
-                )?;
-                return Ok(true);
-            }
-            "ArrowLeft" if selection.start > 0 => {
-                let cursor = previous_utf16_boundary(&units, selection.start);
-                self.set_text_selection(focused, cursor, cursor, SelectionDirection::None)?;
-                return Ok(true);
-            }
-            "ArrowRight" if selection.start != selection.end => {
-                self.set_text_selection(
-                    focused,
-                    selection.end,
-                    selection.end,
-                    SelectionDirection::None,
-                )?;
-                return Ok(true);
-            }
-            "ArrowRight" if selection.end < units.len() => {
-                let cursor = next_utf16_boundary(&units, selection.end);
-                self.set_text_selection(focused, cursor, cursor, SelectionDirection::None)?;
-                return Ok(true);
-            }
-            "Home" => {
-                self.set_text_selection(focused, 0, 0, SelectionDirection::None)?;
-                return Ok(true);
-            }
-            "End" => {
-                let cursor = units.len();
-                self.set_text_selection(focused, cursor, cursor, SelectionDirection::None)?;
-                return Ok(true);
-            }
-            _ => return Ok(dispatch.handled),
-        };
-        if start != end {
-            self.mark_user_edit(focused);
-            self.set_range_text(
-                focused,
-                &[
-                    Value::String(String::new().into()),
-                    Value::Number(start as f64),
-                    Value::Number(end as f64),
-                    Value::String("start".to_string().into()),
-                ],
-            )?;
-            return Ok(true);
-        }
-        Ok(dispatch.handled)
     }
 
     pub fn logs(&self) -> &[String] {
@@ -5264,12 +4770,7 @@ impl ScriptRuntime {
         start: usize,
         end: usize,
     ) -> Result<bool, ScriptError> {
-        let direction = if start == end {
-            SelectionDirection::None
-        } else {
-            SelectionDirection::Forward
-        };
-        self.set_text_selection(node, start, end, direction)
+        self.select_from(node, start, end)
     }
 
     pub(crate) fn note_pointer_press(&mut self) {
@@ -5489,26 +4990,17 @@ impl ScriptRuntime {
         if !self.is_selection_control(node) {
             return Ok(false);
         }
-        let focused = self.focus_node(node)?;
+        self.focus_node(node)?;
         let value = self.control_value(node).unwrap_or_default();
-        let length = utf16_len(&value);
-        let offset = offset.min(length);
-        let (start, end, direction) = if extend {
-            let current = self.selection_for(node, &value);
-            let anchor = match current.direction {
-                SelectionDirection::Backward => current.end,
-                _ => current.start,
-            };
-            if offset < anchor {
-                (offset, anchor, SelectionDirection::Backward)
-            } else {
-                (anchor, offset, SelectionDirection::Forward)
-            }
+        let offset = offset.min(utf16_len(&value));
+        let anchor = if extend {
+            selection_anchor_focus(self.selection_for(node, &value)).0
         } else {
-            (offset, offset, SelectionDirection::None)
+            offset
         };
-        let moved = self.set_text_selection(node, start, end, direction)?;
-        Ok(focused || moved)
+        self.select_from(node, anchor, offset)?;
+        // a press starts the selection gesture even where the caret already was
+        Ok(true)
     }
 
     // a pointer press or drag over prose moves or extends the document selection
@@ -5868,6 +5360,8 @@ impl ScriptRuntime {
         }
         self.dirty_controls.remove(&node);
         self.last_user_edit.remove(&node);
+        self.uncommitted.remove(&node);
+        self.edit_history.remove(&node);
         self.dirty_checked_controls.remove(&node);
         self.text_selections.remove(&node);
         self.selected_files.remove(&node);
@@ -6544,7 +6038,7 @@ impl ScriptRuntime {
             "parentNode" => related(self.document.borrow().parent(node)),
             "parentElement" => related(self.document.borrow().parent_element(node)),
             "files" => self.element_files(&handle),
-            "value" => Value::String(self.element_value(&handle).unwrap_or_default().into()),
+            "value" => Value::String(self.submitted_value(node).unwrap_or_default().into()),
             "valueAsNumber" => Value::Number(self.element_value_as_number(node)),
             "form" => self.element_form(&handle),
             "elements" => self.element_form_elements(&handle),
@@ -7490,8 +6984,7 @@ impl ScriptRuntime {
                     | "outerHTML"
                     | "value"
                     | "defaultValue"
-                    | "text"
-                    | "selectionDirection",
+                    | "text",
             ) | (Value::Dataset(_) | Value::Storage(_) | Value::Style(_), _)
                 | (Value::ClassList(_) | Value::TokenList(..), "value")
                 | (Value::AnimatedClass(_), "baseVal")
@@ -7552,10 +7045,9 @@ impl ScriptRuntime {
                 "selectedIndex" => self.set_element_selected_index(&handle, value.number()?)?,
                 "multiple" => self.set_element_multiple(&handle, truthy),
                 "text" => self.set_element_option_text(&handle, value_string)?,
-                "selectionStart" => self.set_element_selection_start(&handle, value.number()?)?,
-                "selectionEnd" => self.set_element_selection_end(&handle, value.number()?)?,
-                "selectionDirection" => {
-                    self.set_element_selection_direction(&handle, &value_string)?
+                "selectionStart" | "selectionEnd" | "selectionDirection" => {
+                    self.set_element_selection_property(handle.id, property, value)?;
+                    true
                 }
                 "checked" => self.set_element_checked(&handle, truthy),
                 "defaultChecked" => self.set_element_default_checked(&handle, truthy),
@@ -8449,6 +7941,7 @@ impl ScriptRuntime {
                 .attr("type")
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")),
             "a" => element.attr("href").is_some(),
+            "summary" => self.details_of_summary(node).is_some(),
             _ => false,
         }
     }
@@ -8491,7 +7984,8 @@ impl ScriptRuntime {
             if matches!(
                 element.name.as_str(),
                 "a" | "area" | "button" | "input" | "select" | "textarea" | "iframe"
-            ) {
+            ) || self.details_of_summary(node).is_some()
+            {
                 0
             } else {
                 -1
@@ -8663,7 +8157,7 @@ impl ScriptRuntime {
             .attr("type")
             .map(|kind| kind.to_ascii_lowercase())
             .unwrap_or_else(|| "text".to_string());
-        let value = self.control_value(node).unwrap_or_default();
+        let value = self.submitted_value(node).unwrap_or_default();
         let empty = if element.name == "select" {
             let selected = self
                 .options_of(node)
@@ -8722,6 +8216,12 @@ impl ScriptRuntime {
             pattern_mismatch,
             too_long,
             too_short,
+            bad_input: empty
+                && self.is_number_input(node)
+                && self
+                    .control_values
+                    .get(&node)
+                    .is_some_and(|text| !text.is_empty()),
             custom_error: self
                 .custom_validity
                 .get(&node)
@@ -9191,8 +8691,19 @@ impl ScriptRuntime {
         self.replace_element_text_content_at(node, text)
     }
 
-    fn element_value(&self, handle: &ElementHandle) -> Option<String> {
-        self.control_value(handle.id)
+    // what script and a form's data see of a control: the text in a number field only while it
+    // makes a number
+    fn submitted_value(&self, node: NodeId) -> Option<String> {
+        let value = self.control_value(node)?;
+        if !self.is_number_input(node) {
+            return Some(value);
+        }
+        let typed = self.last_user_edit.contains(&node);
+        Some(
+            crate::range::number_text(&value, typed)
+                .unwrap_or_default()
+                .to_string(),
+        )
     }
 
     fn is_numeric_input(&self, node: NodeId) -> bool {
@@ -9211,17 +8722,16 @@ impl ScriptRuntime {
         if !self.is_numeric_input(node) {
             return f64::NAN;
         }
-        self.control_value(node)
-            .and_then(|value| value.trim().parse::<f64>().ok())
-            .filter(|value| value.is_finite())
+        self.submitted_value(node)
+            .and_then(|value| value.parse().ok())
             .unwrap_or(f64::NAN)
     }
 
     // stepUp and stepDown on a number or range input: whole steps from the value, held
     // between min and max, without the events a person's change would fire
-    fn step_input(&mut self, handle: &ElementHandle, steps: f64) -> Result<(), ScriptError> {
-        let node = handle.id;
-        let (step, min, max) = {
+    // the number an input would hold some steps away from the one it has
+    fn stepped_number(&mut self, node: NodeId, steps: f64) -> Result<f64, ScriptError> {
+        let (step, min, max, base) = {
             let document = self.document.borrow();
             let number = |name: &str| {
                 document
@@ -9242,7 +8752,8 @@ impl ScriptRuntime {
                 Some(any) if any.eq_ignore_ascii_case("any") => None,
                 _ => Some(number("step").filter(|step| *step > 0.0).unwrap_or(1.0)),
             };
-            (step, min, max)
+            let base = min.or_else(|| number("value")).unwrap_or(0.0);
+            (step, min, max, base)
         };
         let Some(step) = step.filter(|_| self.is_numeric_input(node)) else {
             return Err(self.throw_value(dom_exception(
@@ -9252,7 +8763,6 @@ impl ScriptRuntime {
         };
         let value = self.element_value_as_number(node);
         let value = if value.is_nan() { 0.0 } else { value };
-        let base = min.unwrap_or(0.0);
         let mut next = value + step * steps;
         // a value off the step grid lands on the grid line in the direction it moved
         let offset = (next - base) / step;
@@ -9270,8 +8780,7 @@ impl ScriptRuntime {
         if let Some(max) = max {
             next = next.min(max);
         }
-        self.set_element_value_as_number(handle, next);
-        Ok(())
+        Ok(next)
     }
 
     fn set_element_value_as_number(&mut self, handle: &ElementHandle, number: f64) -> bool {
@@ -9399,7 +8908,7 @@ impl ScriptRuntime {
 
     fn element_selection_start(&self, handle: &ElementHandle) -> Result<Value, ScriptError> {
         let node = handle.id;
-        if !self.is_selection_control(node) || self.is_number_input(node) {
+        if !self.exposes_selection(node) {
             return Ok(Value::Null);
         }
         let value = self.control_value(node).unwrap_or_default();
@@ -9408,7 +8917,7 @@ impl ScriptRuntime {
 
     fn element_selection_end(&self, handle: &ElementHandle) -> Result<Value, ScriptError> {
         let node = handle.id;
-        if !self.is_selection_control(node) || self.is_number_input(node) {
+        if !self.exposes_selection(node) {
             return Ok(Value::Null);
         }
         let value = self.control_value(node).unwrap_or_default();
@@ -9417,7 +8926,7 @@ impl ScriptRuntime {
 
     fn element_selection_direction(&self, handle: &ElementHandle) -> Result<Value, ScriptError> {
         let node = handle.id;
-        if !self.is_selection_control(node) || self.is_number_input(node) {
+        if !self.exposes_selection(node) {
             return Ok(Value::Null);
         }
         let value = self.control_value(node).unwrap_or_default();
@@ -9428,57 +8937,47 @@ impl ScriptRuntime {
         ))
     }
 
-    fn set_element_selection_start(
-        &mut self,
-        handle: &ElementHandle,
-        start: f64,
-    ) -> Result<bool, ScriptError> {
-        let node = handle.id;
-        if !self.is_selection_control(node) {
-            return Ok(false);
-        }
-        let value = self.control_value(node).unwrap_or_default();
-        let selection = self.selection_for(node, &value);
-        let start = selection_offset(start);
-        self.set_text_selection(node, start, selection.end.max(start), selection.direction)
+    // whether script may read and move the selection of a field: not of an email or a number
+    fn exposes_selection(&self, node: NodeId) -> bool {
+        self.is_selection_control(node)
+            && !self
+                .document
+                .borrow()
+                .element(node)
+                .and_then(|element| element.attr("type"))
+                .is_some_and(|kind| {
+                    kind.eq_ignore_ascii_case("email") || kind.eq_ignore_ascii_case("number")
+                })
     }
 
-    fn set_element_selection_end(
-        &mut self,
-        handle: &ElementHandle,
-        end: f64,
-    ) -> Result<bool, ScriptError> {
-        let node = handle.id;
-        if !self.is_selection_control(node) {
-            return Ok(false);
+    fn require_selection(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        if self.exposes_selection(node) {
+            return Ok(());
         }
-        let value = self.control_value(node).unwrap_or_default();
-        let selection = self.selection_for(node, &value);
-        self.set_text_selection(
-            node,
-            selection.start,
-            selection_offset(end),
-            selection.direction,
-        )
+        Err(self.throw_value(dom_exception(
+            "InvalidStateError",
+            "The input element's type does not support selection.",
+        )))
     }
 
-    fn set_element_selection_direction(
+    fn set_element_selection_property(
         &mut self,
-        handle: &ElementHandle,
-        direction: &str,
-    ) -> Result<bool, ScriptError> {
-        let node = handle.id;
-        if !self.is_selection_control(node) {
-            return Ok(false);
+        node: NodeId,
+        property: &str,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        self.require_selection(node)?;
+        let mut selection = self.selection_for(node, &self.control_value(node).unwrap_or_default());
+        match property {
+            "selectionStart" => {
+                selection.start = selection_offset(value.number()?);
+                selection.end = selection.end.max(selection.start);
+            }
+            "selectionEnd" => selection.end = selection_offset(value.number()?),
+            _ => selection.direction = selection_direction(&self.coerce_string(value)?),
         }
-        let value = self.control_value(node).unwrap_or_default();
-        let selection = self.selection_for(node, &value);
-        self.set_text_selection(
-            node,
-            selection.start,
-            selection.end,
-            selection_direction(direction),
-        )
+        self.set_text_selection(node, selection.start, selection.end, selection.direction)?;
+        Ok(())
     }
 
     fn set_text_selection(
@@ -9488,32 +8987,37 @@ impl ScriptRuntime {
         end: usize,
         direction: SelectionDirection,
     ) -> Result<bool, ScriptError> {
-        if !self.is_selection_control(node) {
+        if !self.store_text_selection(node, start, end, direction) {
             return Ok(false);
         }
-        let value = self.control_value(node).unwrap_or_default();
-        let length = utf16_len(&value);
-        let start = start.min(length);
-        let end = end.min(length);
-        let (start, end) = if end <= start {
-            (end, end)
-        } else {
-            (start, end)
-        };
-        let next = TextSelection {
-            start,
-            end,
-            direction,
-        };
-        let previous = self.text_selections.get(&node).copied().unwrap_or_default();
-        if previous == next {
-            return Ok(false);
-        }
-        self.text_selections.insert(node, next);
         self.dispatch_event(node, "select")?;
         self.dispatch_event(node, "selectionchange")?;
         self.drain_microtasks()?;
         Ok(true)
+    }
+
+    // reports whether the selection of a field is another one now
+    fn store_text_selection(
+        &mut self,
+        node: NodeId,
+        start: usize,
+        end: usize,
+        direction: SelectionDirection,
+    ) -> bool {
+        if !self.is_selection_control(node) {
+            return false;
+        }
+        let length = utf16_len(&self.control_value(node).unwrap_or_default());
+        let end = end.min(length);
+        let next = TextSelection {
+            start: start.min(end),
+            end,
+            direction,
+        };
+        let previous = self.text_selections.insert(node, next).unwrap_or_default();
+        // which way a bare caret points is nothing to report
+        (previous.start, previous.end) != (next.start, next.end)
+            || (next.start != next.end && previous.direction != next.direction)
     }
 
     fn set_range_text(&mut self, node: NodeId, arguments: &[Value]) -> Result<(), ScriptError> {
@@ -9654,16 +9158,27 @@ impl ScriptRuntime {
                 .borrow_mut()
                 .insert(node, Rc::new(Vec::new()));
         }
-        let value_length = utf16_len(&value);
+        let value =
+            if self.is_number_input(node) && crate::range::number_text(&value, false).is_none() {
+                String::new()
+            } else {
+                value
+            };
+        // a new value puts the caret behind it
+        if self.is_selection_control(node) && self.control_value(node).as_ref() != Some(&value) {
+            let end = utf16_len(&value);
+            self.text_selections.insert(
+                node,
+                TextSelection {
+                    start: end,
+                    end,
+                    direction: SelectionDirection::None,
+                },
+            );
+        }
         self.control_values.insert(node, value);
         self.dirty_controls.insert(node);
         self.last_user_edit.remove(&node);
-        if self.is_selection_control(node)
-            && let Some(selection) = self.text_selections.get_mut(&node)
-        {
-            selection.start = selection.start.min(value_length);
-            selection.end = selection.end.min(value_length).max(selection.start);
-        }
         true
     }
 
@@ -10320,10 +9835,7 @@ impl ScriptRuntime {
                 }
                 continue;
             }
-            let value = self
-                .control_value(node)
-                .or_else(|| element.attr("value").map(str::to_string))
-                .unwrap_or_default();
+            let value = self.submitted_value(node).unwrap_or_default();
             pairs.push((name.to_string(), FormDataEntry::Text(value)));
         }
         Ok(Value::FormData(Rc::new(RefCell::new(FormDataData {
@@ -11527,9 +11039,15 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::ElementFocus(handle) => {
-                let node = handle.id;
-                self.focus_node(node)?;
-
+                let still = match arguments.first() {
+                    Some(options) if !operations::is_primitive(options) => {
+                        self.get_property(options, "preventScroll")?.truthy()
+                    }
+                    _ => false,
+                };
+                if self.focus_node(handle.id)? && !still {
+                    self.reveal_focus()?;
+                }
                 Ok(Value::Undefined)
             }
             Builtin::ElementBlur(handle) => {
@@ -11577,6 +11095,7 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
+                self.require_selection(node)?;
                 self.set_text_selection(node, start, end, selection_direction(&direction))?;
                 Ok(Value::Undefined)
             }
@@ -13018,7 +12537,7 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match builtin {
             Builtin::ElementClick(handle) => {
-                self.click(handle.id, false)?;
+                self.simulate_click(handle.id, false)?;
                 Ok(Value::Undefined)
             }
             Builtin::ElementAppendChild(parent) => {
@@ -14612,30 +14131,6 @@ fn rel_list_supports(tag: &str, token: &str) -> bool {
                 | "tag"
         ),
         _ => false,
-    }
-}
-
-fn collect_sequential_focus_nodes(
-    node: &AccessibilityNode,
-    order: &mut usize,
-    entries: &mut Vec<(i32, usize, NodeId)>,
-    document: &Rc<RefCell<Document>>,
-) {
-    if node.focusable {
-        let tabindex = document
-            .borrow()
-            .element(node.node)
-            .and_then(|element| {
-                element
-                    .attr("tabindex")
-                    .and_then(|value| value.parse().ok())
-            })
-            .unwrap_or(0);
-        entries.push((tabindex, *order, node.node));
-        *order += 1;
-    }
-    for child in &node.children {
-        collect_sequential_focus_nodes(child, order, entries, document);
     }
 }
 
@@ -19352,7 +18847,9 @@ fn selection_direction(value: &str) -> SelectionDirection {
 
 fn selection_direction_name(direction: SelectionDirection) -> &'static str {
     match direction {
-        SelectionDirection::None => "none",
+        // only macOS has selections without a direction
+        SelectionDirection::None if cfg!(target_os = "macos") => "none",
+        SelectionDirection::None => "forward",
         SelectionDirection::Forward => "forward",
         SelectionDirection::Backward => "backward",
     }
@@ -19362,30 +18859,6 @@ fn selection_anchor_focus(selection: TextSelection) -> (usize, usize) {
     match selection.direction {
         SelectionDirection::Backward => (selection.end, selection.start),
         SelectionDirection::Forward | SelectionDirection::None => (selection.start, selection.end),
-    }
-}
-
-fn previous_utf16_boundary(units: &[u16], offset: usize) -> usize {
-    let offset = offset.min(units.len());
-    if offset >= 2
-        && (0xdc00..=0xdfff).contains(&units[offset - 1])
-        && (0xd800..=0xdbff).contains(&units[offset - 2])
-    {
-        offset - 2
-    } else {
-        offset.saturating_sub(1)
-    }
-}
-
-fn next_utf16_boundary(units: &[u16], offset: usize) -> usize {
-    let offset = offset.min(units.len());
-    if offset + 1 < units.len()
-        && (0xd800..=0xdbff).contains(&units[offset])
-        && (0xdc00..=0xdfff).contains(&units[offset + 1])
-    {
-        offset + 2
-    } else {
-        offset.saturating_add(1).min(units.len())
     }
 }
 
@@ -20963,6 +20436,12 @@ impl ScriptRuntime {
             dirty_options: _,
             dirty_controls: _,
             last_user_edit: _,
+            uncommitted: _,
+            edit_history: _,
+            line_move: _,
+            line_goal: _,
+            unclaimed_key: _,
+            space_press: _,
             resetting_forms: _,
             custom_validity: _,
             text_selections: _,
@@ -24219,7 +23698,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("null:Rus|blur:null")
+            Some("null:usR|blur:null")
         );
     }
 
@@ -24325,7 +23804,7 @@ mod tests {
         );
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("3|3")
+            Some("0|0")
         );
         let note_path = document
             .borrow()
@@ -24366,7 +23845,7 @@ mod tests {
             .expect("script should read the updated value");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("scr!ipt")
+            Some("script!")
         );
     }
 
@@ -24397,7 +23876,7 @@ mod tests {
         );
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("😀|ab😀")
+            Some("😀|😀ab")
         );
         runtime
             .execute("code.value = \"script-long\"; status.textContent = code.value;")
@@ -24423,6 +23902,9 @@ mod tests {
                 .focus_node(ime_path)
                 .expect("IME input should focus")
         );
+        runtime
+            .key_down_with_modifiers("End", KeyModifiers::default())
+            .expect("the caret should move to the end");
         assert!(
             runtime
                 .composition_update("😀x", None)
@@ -24445,6 +23927,9 @@ mod tests {
                 .focus_node(note_path)
                 .expect("textarea should focus")
         );
+        runtime
+            .key_down_with_modifiers("End", KeyModifiers::default())
+            .expect("the caret should move to the end");
         assert!(
             runtime
                 .key_down_with_modifiers("Enter", KeyModifiers::default())
@@ -25378,7 +24863,7 @@ mod tests {
         assert_eq!(
             status_text(&document).as_deref(),
             Some(
-                "focusin:name:null,KeyboardEvent:A:KeyA:true:65:true:true,up:KeyA,leave-input,over:name,enter-button,pointerdown:0:1,pointerup:0,focusout:name:go,focusin:go:[object HTMLInputElement],PointerEvent:12:8:0:0:1:true"
+                "focusin:name:null,KeyboardEvent:A:KeyA:true:65:true:true,up:KeyA,leave-input,over:name,enter-button,pointerdown:0:1,focusout:name:go,focusin:go:[object HTMLInputElement],pointerup:0,PointerEvent:12:8:0:0:1:true"
             )
         );
     }
@@ -25763,7 +25248,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("1:4:backward|hio:2:2:none|hi:0:2|null|2:2")
+            Some("1:4:backward|hio:2:2:forward|hi:0:2|null|2:2")
         );
 
         let input_path = document
@@ -25820,6 +25305,9 @@ mod tests {
                 .focus_node(note_path)
                 .expect("textarea should focus")
         );
+        runtime
+            .key_down_with_modifiers("End", KeyModifiers::default())
+            .expect("the caret should move to the end");
         assert!(
             runtime
                 .key_down_with_modifiers("Enter", KeyModifiers::default())
@@ -25923,7 +25411,7 @@ mod tests {
         );
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("3|3|none")
+            Some("3|3|forward")
         );
     }
 

@@ -3789,7 +3789,7 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("textLength", Access::Get) => Value::Number(super::strings::utf16_length(
-                &self.element_value(handle).unwrap_or_default(),
+                &self.submitted_value(node).unwrap_or_default(),
             ) as f64),
             ("labels", Access::Get) => {
                 let found = {
@@ -3838,7 +3838,8 @@ impl ScriptRuntime {
                     value => self.coerce_number(value.clone())?.trunc(),
                 };
                 let sign = if member.name() == "stepUp" { 1.0 } else { -1.0 };
-                self.step_input(handle, sign * steps)?;
+                let next = self.stepped_number(handle.id, sign * steps)?;
+                self.set_element_value_as_number(handle, next);
                 Value::Undefined
             }
             ("scrollIntoView", Access::Call) => {

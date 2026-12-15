@@ -1347,6 +1347,13 @@ impl ScriptRuntime {
             .collect()
     }
 
+    // whether an element has a box to see, as far as a document nobody lays out can tell
+    pub(super) fn is_shown(&mut self, node: NodeId) -> bool {
+        self.layout_inputs.is_none()
+            || (!self.node_boxes(node).is_empty()
+                && self.computed_single_property(node, "visibility").as_deref() == Some("visible"))
+    }
+
     // whether an element is rendered, as Element.checkVisibility answers: it needs a box, and
     // the options can also ask for a nonzero opacity up its ancestry and a visible visibility
     pub(super) fn check_visibility(

@@ -596,7 +596,7 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         }
         "submit" => ("SubmitEvent", true, true),
         "reset" => ("Event", true, true),
-        "change" | "select" | "DOMContentLoaded" => ("Event", true, false),
+        "change" | "select" | "selectionchange" | "DOMContentLoaded" => ("Event", true, false),
         "invalid" => ("Event", false, true),
         "copy" | "cut" | "paste" => ("ClipboardEvent", true, true),
         "popstate" => ("PopStateEvent", false, false),
@@ -666,38 +666,102 @@ pub(super) struct PointerState {
     modifiers: KeyModifiers,
     // wheel delta carried while dispatching a trusted wheel event
     wheel_delta: (f32, f32),
+    // whether a press came ahead of the next click and settled the focus for it
+    pressed: bool,
+    // whether a listener canceled the mousedown of the last press, which keeps the focus and
+    // the selection where they were
+    press_prevented: bool,
 }
 
-// the legacy keyCode of a key, which older code still compares against
-fn legacy_key_code(key: &str) -> f64 {
-    let mut characters = key.chars();
-    if let (Some(character), None) = (characters.next(), characters.next()) {
-        return match character {
-            letter if letter.is_ascii_alphabetic() => f64::from(letter.to_ascii_uppercase() as u8),
-            digit if digit.is_ascii_digit() => f64::from(digit as u8),
-            ' ' => 32.0,
-            _ => 0.0,
+// the legacy keyCode of a key, which older code still compares against: that of the physical
+// key for a character, as on a US keyboard
+fn legacy_key_code(key: &str, code: &str) -> f64 {
+    let named = |name: &str| {
+        Some(match name {
+            "Backspace" => 8,
+            "Tab" => 9,
+            "Enter" | "NumpadEnter" => 13,
+            "Shift" => 16,
+            "Control" => 17,
+            "Alt" => 18,
+            "Pause" => 19,
+            "CapsLock" => 20,
+            "Escape" => 27,
+            "Space" | " " => 32,
+            "PageUp" => 33,
+            "PageDown" => 34,
+            "End" => 35,
+            "Home" => 36,
+            "ArrowLeft" => 37,
+            "ArrowUp" => 38,
+            "ArrowRight" => 39,
+            "ArrowDown" => 40,
+            "PrintScreen" => 44,
+            "Insert" => 45,
+            "Delete" => 46,
+            "Meta" => 91,
+            "ContextMenu" => 93,
+            "NumLock" => 144,
+            "ScrollLock" => 145,
+            _ => return None,
+        })
+    };
+    let physical = || {
+        Some(match code {
+            "NumpadMultiply" => 106,
+            "NumpadAdd" => 107,
+            "NumpadSubtract" => 109,
+            "NumpadDecimal" => 110,
+            "NumpadDivide" => 111,
+            "Semicolon" => 186,
+            "Equal" => 187,
+            "Comma" => 188,
+            "Minus" => 189,
+            "Period" => 190,
+            "Slash" => 191,
+            "Backquote" => 192,
+            "BracketLeft" => 219,
+            "Backslash" => 220,
+            "BracketRight" => 221,
+            "Quote" => 222,
+            "IntlBackslash" => 226,
+            _ => {
+                if let Some(digit) = code.strip_prefix("Numpad") {
+                    96 + digit.parse::<u32>().ok()?
+                } else {
+                    let letter = code
+                        .strip_prefix("Key")
+                        .or_else(|| code.strip_prefix("Digit"))?;
+                    u32::from(letter.chars().next()?)
+                }
+            }
+        })
+    };
+    let function = || {
+        let number = key.strip_prefix('F')?.parse::<u32>().ok()?;
+        (1..=24).contains(&number).then_some(111 + number)
+    };
+    let typed = || {
+        let mut characters = key.chars();
+        let (Some(character), None) = (characters.next(), characters.next()) else {
+            return None;
         };
-    }
-    match key {
-        "Backspace" => 8.0,
-        "Tab" => 9.0,
-        "Enter" => 13.0,
-        "Shift" => 16.0,
-        "Control" => 17.0,
-        "Alt" => 18.0,
-        "Escape" => 27.0,
-        "PageUp" => 33.0,
-        "PageDown" => 34.0,
-        "End" => 35.0,
-        "Home" => 36.0,
-        "ArrowLeft" => 37.0,
-        "ArrowUp" => 38.0,
-        "ArrowRight" => 39.0,
-        "ArrowDown" => 40.0,
-        "Delete" => 46.0,
-        _ => 0.0,
-    }
+        character
+            .is_ascii_alphanumeric()
+            .then(|| u32::from(character.to_ascii_uppercase()))
+    };
+    let typed = if code.starts_with("Numpad") {
+        None
+    } else {
+        typed()
+    };
+    f64::from(
+        named(key)
+            .or_else(function)
+            .or(typed)
+            .or_else(physical)
+            .unwrap_or(0),
+    )
 }
 
 // fields a host sets on a trusted event
@@ -705,6 +769,8 @@ fn legacy_key_code(key: &str) -> f64 {
 pub(super) struct HostEventFields {
     pub(super) key: String,
     pub(super) data: String,
+    // an InputEvent's inputType
+    pub(super) input_type: &'static str,
     pub(super) modifiers: KeyModifiers,
     pub(super) value: Option<Value>,
     pub(super) state: Option<Value>,
@@ -812,7 +878,16 @@ impl ScriptRuntime {
                         .key_detail
                         .clone()
                         .unwrap_or_else(|| (key_code_name(&fields.key), false));
-                    let key_code = legacy_key_code(&fields.key);
+                    let key_code = if event_type == "keypress" {
+                        let typed = match fields.key.as_str() {
+                            "Enter" => '\r',
+                            key => key.chars().next().unwrap_or_default(),
+                        };
+                        set("charCode", Value::Number(f64::from(u32::from(typed))));
+                        f64::from(u32::from(typed))
+                    } else {
+                        legacy_key_code(&fields.key, &code)
+                    };
                     set("code", Value::String(code.into()));
                     set("key", Value::String(fields.key.clone().into()));
                     set("repeat", Value::Bool(repeat));
@@ -828,12 +903,7 @@ impl ScriptRuntime {
                             Value::String(fields.data.clone().into())
                         },
                     );
-                    let input_type = if fields.data.is_empty() {
-                        ""
-                    } else {
-                        "insertText"
-                    };
-                    set("inputType", Value::String(input_type.into()));
+                    set("inputType", Value::String(fields.input_type.into()));
                 }
                 "CompositionEvent" => set("data", Value::String(fields.data.clone().into())),
                 "PointerEvent" | "MouseEvent" | "WheelEvent" | "DragEvent" => {
@@ -2143,19 +2213,49 @@ impl ScriptRuntime {
             _ => None,
         };
         let mut handled = pointer.handled;
+        let mut prevented = false;
         if let Some(mouse) = mouse
             && !self.pointer.suppress_mouse
             && self.document.borrow().is_connected(node)
         {
-            handled |= self
-                .fire(target, mouse, HostEventFields::default())?
-                .handled;
+            let mouse = self.fire(target, mouse, HostEventFields::default())?;
+            handled |= mouse.handled;
+            prevented = mouse.default_prevented;
+        }
+        if event_type == "pointerdown" {
+            self.pointer.pressed = true;
+            self.pointer.press_prevented = prevented;
+            if !prevented {
+                handled |= self.focus_for_press(node)?;
+            }
         }
         if event_type == "pointerup" {
             self.pointer.suppress_mouse = false;
         }
         self.drain_microtasks()?;
         Ok(handled)
+    }
+
+    // a press focuses the nearest thing that takes focus, and takes it from everything else
+    // when nothing there does
+    fn focus_for_press(&mut self, node: NodeId) -> Result<bool, ScriptError> {
+        let focusable = {
+            let document = self.document.borrow();
+            std::iter::successors(Some(node), |&node| document.composed_parent(node))
+                .find(|&node| self.is_focusable(node))
+        };
+        match focusable {
+            Some(focusable) => self.focus_node(focusable),
+            None => self.blur_focused(),
+        }
+    }
+
+    pub(super) fn take_press(&mut self) -> bool {
+        std::mem::take(&mut self.pointer.pressed)
+    }
+
+    pub(crate) fn press_prevented(&self) -> bool {
+        self.pointer.press_prevented
     }
 
     // where a pointer event goes: the capturing element, else the one under the pointer
@@ -2352,6 +2452,11 @@ impl ScriptRuntime {
         self.key_detail = None;
         let dispatch = dispatch?;
         self.drain_microtasks()?;
-        Ok(dispatch.handled)
+        let clicked = if key == " " && !dispatch.default_prevented {
+            self.release_space(target)?
+        } else {
+            false
+        };
+        Ok(dispatch.handled || clicked)
     }
 }

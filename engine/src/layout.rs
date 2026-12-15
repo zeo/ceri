@@ -5054,6 +5054,44 @@ impl LayoutDocument {
         Some((node, base + run_offset_at_x(&run, x - origin.0, &fonts)))
     }
 
+    // the x of a caret in a text area, in the space of its runs
+    pub(crate) fn caret_x(&self, node: NodeId, caret: usize) -> Option<f32> {
+        let runs = runs_with_bases(&find_control(&self.root, node)?.text);
+        let (base, run) = caret_run(&runs, caret)?;
+        let offset = (caret - base).min(utf16_length(run));
+        Some(run.x + run_caret_x(run, offset, &self.active_fonts()))
+    }
+
+    // the offset a line above or below a caret in a text area, as near an x as that line gets;
+    // none past the first and the last line
+    pub(crate) fn line_offset(
+        &self,
+        node: NodeId,
+        caret: usize,
+        down: bool,
+        x: f32,
+    ) -> Option<usize> {
+        let runs = runs_with_bases(&find_control(&self.root, node)?.text);
+        let (_, run) = caret_run(&runs, caret)?;
+        let line = runs
+            .iter()
+            .map(|(_, other)| other.y)
+            .filter(|&y| {
+                if down {
+                    y > run.y + 0.5
+                } else {
+                    y < run.y - 0.5
+                }
+            })
+            .min_by(|a, b| (a - run.y).abs().total_cmp(&(b - run.y).abs()))?;
+        let distance = |run: &TextRun| (run.x - x).max(x - (run.x + run.width)).max(0.0);
+        let &(base, run) = runs
+            .iter()
+            .filter(|(_, other)| (other.y - line).abs() <= 0.5)
+            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
+        Some(base + run_offset_at_x(run, x, &self.active_fonts()))
+    }
+
     // maps a viewport point to a caret target (node, utf-16 offset, visual 1px caret rect) across
     // both text controls and prose, respecting uax 9 bidi runs and shaped indic clusters
     pub fn caret_at_point(&self, x: f32, y: f32) -> Option<(NodeId, usize, Rect)> {
@@ -5631,20 +5669,48 @@ pub(crate) fn run_selection_span(
     }
 }
 
+// the runs of a control's text, each with the offset in the value it starts at
+fn runs_with_bases(runs: &[TextRun]) -> Vec<(usize, &TextRun)> {
+    let has_offsets = runs.iter().any(|r| r.source_len > 0);
+    let mut acc = 0usize;
+    let mut with_bases = Vec::with_capacity(runs.len());
+    for run in runs {
+        let base = if has_offsets { run.node_offset } else { acc };
+        with_bases.push((base, run));
+        acc += run.text.encode_utf16().count();
+    }
+    with_bases
+}
+
+fn utf16_length(run: &TextRun) -> usize {
+    run.text.encode_utf16().count()
+}
+
+// the run a caret is in, or at the end of when it is at the end of a line
+fn caret_run<'a>(runs: &[(usize, &'a TextRun)], caret: usize) -> Option<(usize, &'a TextRun)> {
+    runs.iter()
+        .find(|(base, run)| (*base..*base + utf16_length(run)).contains(&caret))
+        .or_else(|| runs.iter().rfind(|(base, _)| *base <= caret))
+        .copied()
+}
+
+fn find_control(layout_box: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
+    if layout_box.node == node && layout_box.control_value.is_some() {
+        return Some(layout_box);
+    }
+    layout_box
+        .children
+        .iter()
+        .find_map(|child| find_control(child, node))
+}
+
 fn control_run_at(
     runs: &[TextRun],
     origin: (f32, f32),
     x: f32,
     y: f32,
 ) -> Option<(TextRun, usize)> {
-    let has_offsets = runs.iter().any(|r| r.source_len > 0);
-    let mut acc = 0usize;
-    let mut with_bases: Vec<(usize, &TextRun)> = Vec::with_capacity(runs.len());
-    for run in runs {
-        let base = if has_offsets { run.node_offset } else { acc };
-        with_bases.push((base, run));
-        acc += run.text.encode_utf16().count();
-    }
+    let with_bases = runs_with_bases(runs);
     let mut line_runs: Vec<(usize, &TextRun)> = with_bases
         .iter()
         .copied()
@@ -6011,8 +6077,46 @@ impl LayoutDocument {
         }
     }
 
-    pub(crate) fn scroll_target_at(&self, x: f32, y: f32) -> Option<ScrollTarget> {
-        scroll_target_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+    // what scrolling at a point moves: the innermost scroller with somewhere left to go that
+    // way, as far out as overscroll-behavior lets it chain, and what of the scroll gets there
+    pub(crate) fn scroll_target(
+        &self,
+        x: f32,
+        y: f32,
+        (mut delta_x, mut delta_y): (f32, f32),
+    ) -> Option<(ScrollTarget, (f32, f32))> {
+        let mut chain = Vec::new();
+        match hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0)) {
+            Some(hit) => {
+                box_path(&self.root, hit.layout, &mut chain);
+            }
+            None => chain.push(&self.root),
+        }
+        chain.retain(|layout| layout.is_document() || layout.overflow == Overflow::Auto);
+        let moves = |delta: f32, offset: f32, max: f32| {
+            (delta > 0.0 && offset < max - 0.01) || (delta < 0.0 && offset > 0.01)
+        };
+        for layout in chain.into_iter().rev() {
+            let (max_x, max_y) = user_scroll_range(layout);
+            let offset = layout.scroll_offset;
+            if moves(delta_x, offset.0, max_x) || moves(delta_y, offset.1, max_y) {
+                let target = ScrollTarget {
+                    node: layout.node,
+                    max_x,
+                    max_y,
+                    offset,
+                };
+                return Some((target, (delta_x, delta_y)));
+            }
+            let [over_x, over_y] = layout.overscroll_behavior;
+            if over_x != crate::css::OverscrollBehavior::Auto {
+                delta_x = 0.0;
+            }
+            if over_y != crate::css::OverscrollBehavior::Auto {
+                delta_y = 0.0;
+            }
+        }
+        None
     }
 
     // a node's box when it scrolls, with where in the viewport its content shows
@@ -6047,10 +6151,10 @@ impl LayoutDocument {
     }
 
     pub fn scroll_offset(&self, node: NodeId) -> Option<(f32, f32)> {
-        find_scroll_offset(&self.root, node)
+        find_node_box(&self.root, node).map(|layout| layout.scroll_offset)
     }
 
-    // simulates directional wheel scrolling with overscroll-behavior chaining and scroll-snap settlement
+    // where a scroll of a point leaves its scroller once it has snapped
     pub fn settle_scroll_delta(
         &self,
         x: f32,
@@ -6058,51 +6162,16 @@ impl LayoutDocument {
         delta_x: f32,
         delta_y: f32,
     ) -> Option<(NodeId, (f32, f32))> {
-        let mut chain = Vec::new();
-        collect_scroll_chain(
-            &self.root,
-            x,
-            y,
-            Some(self.root.rect),
-            (0.0, 0.0),
-            &mut chain,
+        let (target, (delta_x, delta_y)) = self.scroll_target(x, y, (delta_x, delta_y))?;
+        let layout = find_node_box(&self.root, target.node)?;
+        let (max_x, max_y) = (target.max_x, target.max_y);
+        let moved = (
+            (target.offset.0 + delta_x).clamp(0.0, max_x),
+            (target.offset.1 + delta_y).clamp(0.0, max_y),
         );
-        let mut rem_x = if delta_x.is_finite() { delta_x } else { 0.0 };
-        let mut rem_y = if delta_y.is_finite() { delta_y } else { 0.0 };
-        for layout in chain.into_iter().rev() {
-            let (max_x, max_y) = user_scroll_range(layout);
-            let cur = layout.scroll_offset;
-            let can_x = (rem_x > 0.0 && cur.0 < max_x - 0.01) || (rem_x < 0.0 && cur.0 > 0.01);
-            let can_y = (rem_y > 0.0 && cur.1 < max_y - 0.01) || (rem_y < 0.0 && cur.1 > 0.01);
-            if can_x || can_y {
-                let raw = (
-                    if can_x {
-                        (cur.0 + rem_x).clamp(0.0, max_x)
-                    } else {
-                        cur.0
-                    },
-                    if can_y {
-                        (cur.1 + rem_y).clamp(0.0, max_y)
-                    } else {
-                        cur.1
-                    },
-                );
-                let settled = settle_container_scroll_snap(layout, raw, max_x, max_y, Some(cur));
-                return Some((layout.node, settled));
-            }
-            if rem_x != 0.0 && layout.overscroll_behavior[0] != crate::css::OverscrollBehavior::Auto
-            {
-                rem_x = 0.0;
-            }
-            if rem_y != 0.0 && layout.overscroll_behavior[1] != crate::css::OverscrollBehavior::Auto
-            {
-                rem_y = 0.0;
-            }
-            if rem_x == 0.0 && rem_y == 0.0 {
-                return None;
-            }
-        }
-        None
+        let settled =
+            settle_container_scroll_snap(layout, moved, max_x, max_y, Some(target.offset));
+        Some((target.node, settled))
     }
 
     // maps a pointer over a scrollbar thumb to the drag state that moves it
@@ -8022,140 +8091,29 @@ pub(crate) fn translate_rect(rect: Rect, offset: (f32, f32)) -> Rect {
     }
 }
 
-fn scroll_target_box(
-    layout: &LayoutBox,
-    x: f32,
-    y: f32,
-    clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
-) -> Option<ScrollTarget> {
-    if let Some(clip) = clip
-        && !contains_point(clip, x, y)
-    {
-        return None;
-    }
-    let (x, y) = local_point(layout, ancestor_offset, x, y)?;
-    let clip = if layout.transform.is_some() {
-        None
-    } else {
-        clip
-    };
-    let visual_offset = visual_offset_for(layout, ancestor_offset);
-    let rect = visual_rect_for(layout, ancestor_offset);
-    if !inside_clip_path(layout, rect, x, y) {
-        return None;
-    }
-    let inside_layout = contains_point(rect, x, y) && inside_corners(rect, layout.radii, x, y);
-    if inside_overflow_corners(layout, rect, x, y) {
-        let child_clip = if layout.overflow.clips() || layout.is_document() {
-            intersect_rect(
-                clip,
-                translate_rect(overflow_clip_rect(layout), visual_offset),
-            )
-        } else {
-            clip
-        };
-        for index in paint_order(&layout.children).into_iter().rev() {
-            if let Some(target) =
-                scroll_target_box(&layout.children[index], x, y, child_clip, visual_offset)
-            {
-                return Some(target);
-            }
-        }
-    }
-    if inside_layout {
-        let (max_x, max_y) = user_scroll_range(layout);
-        if max_x > 0.0 || max_y > 0.0 {
-            return Some(ScrollTarget {
-                node: layout.node,
-                max_x,
-                max_y,
-                offset: layout.scroll_offset,
-            });
-        }
-        // a non-overflowing scroll container with overscroll-behavior != auto on both axes stops scroll chaining
-        if layout.overflow == Overflow::Auto
-            && layout.overscroll_behavior[0] != crate::css::OverscrollBehavior::Auto
-            && layout.overscroll_behavior[1] != crate::css::OverscrollBehavior::Auto
-        {
-            return Some(ScrollTarget {
-                node: layout.node,
-                max_x: 0.0,
-                max_y: 0.0,
-                offset: (0.0, 0.0),
-            });
-        }
-    }
-    None
-}
-
-fn find_scroll_offset(layout: &LayoutBox, node: NodeId) -> Option<(f32, f32)> {
+fn find_node_box(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
     if layout.node == node {
-        return Some(layout.scroll_offset);
+        return Some(layout);
     }
     layout
         .children
         .iter()
-        .find_map(|child| find_scroll_offset(child, node))
+        .find_map(|child| find_node_box(child, node))
 }
 
-fn collect_scroll_chain<'a>(
-    layout: &'a LayoutBox,
-    x: f32,
-    y: f32,
-    clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
-    out: &mut Vec<&'a LayoutBox>,
-) -> bool {
-    if !layout.visible {
-        return false;
-    }
-    if let Some(clip) = clip
-        && !contains_point(clip, x, y)
+// the boxes from a tree's root down to one inside it
+fn box_path<'a>(layout: &'a LayoutBox, target: &LayoutBox, path: &mut Vec<&'a LayoutBox>) -> bool {
+    path.push(layout);
+    if std::ptr::eq(layout, target)
+        || layout
+            .children
+            .iter()
+            .any(|child| box_path(child, target, path))
     {
-        return false;
+        return true;
     }
-    let Some((x, y)) = local_point(layout, ancestor_offset, x, y) else {
-        return false;
-    };
-    let clip = if layout.transform.is_some() {
-        None
-    } else {
-        clip
-    };
-    let visual_offset = visual_offset_for(layout, ancestor_offset);
-    let rect = visual_rect_for(layout, ancestor_offset);
-    if !inside_clip_path(layout, rect, x, y) {
-        return false;
-    }
-    let inside_layout = contains_point(rect, x, y) && inside_corners(rect, layout.radii, x, y);
-    let is_scroll_container = layout.is_document() || layout.overflow == Overflow::Auto;
-    if is_scroll_container && inside_layout {
-        out.push(layout);
-    }
-    if inside_overflow_corners(layout, rect, x, y) {
-        let child_clip = if layout.overflow.clips() || layout.is_document() {
-            intersect_rect(
-                clip,
-                translate_rect(overflow_clip_rect(layout), visual_offset),
-            )
-        } else {
-            clip
-        };
-        for index in paint_order(&layout.children).into_iter().rev() {
-            if collect_scroll_chain(
-                &layout.children[index],
-                x,
-                y,
-                child_clip,
-                visual_offset,
-                out,
-            ) {
-                return true;
-            }
-        }
-    }
-    inside_layout
+    path.pop();
+    false
 }
 
 fn scroll_snap_for(style: &Style, font_size: f32) -> Option<Box<ScrollSnapBox>> {
@@ -33603,8 +33561,8 @@ mod tests {
         assert_eq!(result.hit_test(10.0, 4.0), Some(document.node_at(&[1, 0])));
         assert_eq!(result.hit_test(50.0, 4.0), None);
         assert_eq!(result.hit_test(10.0, 15.0), Some(document.node_at(&[1])));
-        let target = result
-            .scroll_target_at(10.0, 10.0)
+        let (target, _) = result
+            .scroll_target(10.0, 10.0, (0.0, 1.0))
             .expect("point should resolve to the scroll container");
         assert_eq!(target.node, document.node_at(&[1]));
         assert_eq!(target.max_x, 55.0);
@@ -34697,8 +34655,8 @@ mod tests {
         assert_eq!(metrics.scrollport.height, 100.0);
         assert!(metrics.horizontal_track.is_none());
         assert_eq!(metrics.vertical_track.unwrap().width, SCROLLBAR_THICKNESS);
-        let target = result
-            .scroll_target_at(10.0, 10.0)
+        let (target, _) = result
+            .scroll_target(10.0, 10.0, (0.0, 1.0))
             .expect("viewport should expose the document scroll target");
         assert_eq!(target.node, document.root());
         assert_eq!(target.max_y, 60.0);

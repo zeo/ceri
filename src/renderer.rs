@@ -8653,7 +8653,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // ime composition across ipc clamps mid-utf8-char offsets, reports candidate rect, and commits cleanly
         let ime_win = pool.window_mut("ime").unwrap();
         let focus_ack = ime_win
-            .input(WireInputEvent::Click { x: 40.0, y: 15.0 })
+            .input(WireInputEvent::PointerDown {
+                x: 40.0,
+                y: 15.0,
+                button: WirePointerButton::Primary,
+            })
             .expect("focus ime input");
         assert!(focus_ack.ime_cursor_area.is_some());
         let preedit_ack = ime_win

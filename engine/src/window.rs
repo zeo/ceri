@@ -2474,18 +2474,29 @@ impl AppWindow {
                     PhysicalKey::Code(code) => format!("{code:?}"),
                     PhysicalKey::Unidentified(_) => String::new(),
                 };
+                let modifiers = KeyModifiers {
+                    shift: self.modifiers.shift_key(),
+                    control: self.modifiers.control_key(),
+                    alt: self.modifiers.alt_key(),
+                    meta: self.modifiers.super_key(),
+                };
+                let pressed = event.state == ElementState::Pressed;
+                let text = event.text.filter(|text| {
+                    pressed && modifiers.type_text() && !text.contains(char::is_control)
+                });
                 self.submit(InputEvent::Key {
                     key,
                     code,
-                    modifiers: KeyModifiers {
-                        shift: self.modifiers.shift_key(),
-                        control: self.modifiers.control_key(),
-                        alt: self.modifiers.alt_key(),
-                        meta: self.modifiers.super_key(),
-                    },
+                    modifiers,
                     repeat: event.repeat,
-                    pressed: event.state == ElementState::Pressed,
+                    pressed,
                 });
+                // an input method sends its text as a commit, and a plain key only with the key
+                if let Some(text) = text {
+                    self.submit(InputEvent::TextInput {
+                        text: text.to_string(),
+                    });
+                }
             }
             WindowEvent::Ime(Ime::Enabled) => {}
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {

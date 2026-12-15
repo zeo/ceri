@@ -13,25 +13,129 @@ pub(super) struct Toggled {
 }
 
 impl ScriptRuntime {
-    // a click the user made when `trusted`, or one a script asked for with element.click()
-    pub(super) fn click(&mut self, node: NodeId, trusted: bool) -> Result<bool, ScriptError> {
+    // a click of the pointer, which focuses what it lands on unless a press already has
+    pub(super) fn click(&mut self, node: NodeId) -> Result<bool, ScriptError> {
         if self.is_disabled(node) {
             return Ok(false);
         }
-        let focused = trusted && self.focus_node(node)?;
-        let event = if trusted {
-            self.host_event("click", HostEventFields::default())
-        } else {
-            let event =
-                self.new_event("PointerEvent", "click".to_string(), true, true, true, false);
-            event.set_field("pointerId", Value::Number(-1.0));
-            event.set_field("which", Value::Number(1.0));
-            event.set_field("view", Value::Window);
-            event
-        };
+        let focused = !self.take_press() && self.focus_node(node)?;
+        let event = self.host_event("click", HostEventFields::default());
         let handled = self.dispatch(&event, ListenerTarget::Node(node))?;
         self.drain_microtasks()?;
         Ok(handled || focused)
+    }
+
+    // a click no pointer made: element.click(), which isn't trusted, or a key that presses the
+    // focused control, which is
+    pub(super) fn simulate_click(
+        &mut self,
+        node: NodeId,
+        trusted: bool,
+    ) -> Result<bool, ScriptError> {
+        if self.is_disabled(node) {
+            return Ok(false);
+        }
+        let event = self.new_event(
+            "PointerEvent",
+            "click".to_string(),
+            true,
+            true,
+            true,
+            trusted,
+        );
+        event.set_field("pointerId", Value::Number(-1.0));
+        event.set_field("which", Value::Number(1.0));
+        event.set_field("view", Value::Window);
+        let handled = self.dispatch(&event, ListenerTarget::Node(node))?;
+        self.drain_microtasks()?;
+        Ok(handled)
+    }
+
+    pub(super) fn is_link(&self, node: NodeId) -> bool {
+        self.with_element(node, |element| {
+            element.name == "a" && element.attr("href").is_some()
+        })
+        .unwrap_or(false)
+    }
+
+    // a space pressed on a button, checkbox or radio button clicks it when it is let go
+    pub(super) fn hold_space(&mut self, node: NodeId) {
+        let pressable = self.is_button(node)
+            || matches!(self.input_type(node).as_deref(), Some("checkbox" | "radio"));
+        self.space_press = pressable.then_some(node);
+    }
+
+    fn is_button(&self, node: NodeId) -> bool {
+        self.button_type(node).is_some()
+            || matches!(self.input_type(node).as_deref(), Some("color" | "file"))
+            || self.details_of_summary(node).is_some()
+    }
+
+    // what Enter, Space and the arrows do to a focused control that isn't a text field
+    pub(super) fn press_control(&mut self, node: NodeId, key: &str) -> Result<bool, ScriptError> {
+        let kind = self.input_type(node);
+        match key {
+            "Enter" if self.is_link(node) || self.is_button(node) => {
+                self.simulate_click(node, true)?
+            }
+            "Enter" if kind.is_some() => self.submit_implicitly(node)?,
+            // the click comes once the key is let go
+            " " => return Ok(self.space_press == Some(node)),
+            "ArrowUp" | "ArrowLeft" | "ArrowDown" | "ArrowRight"
+                if kind.as_deref() == Some("radio") =>
+            {
+                self.step_radio_group(node, matches!(key, "ArrowDown" | "ArrowRight"))?
+            }
+            _ => return Ok(false),
+        };
+        Ok(true)
+    }
+
+    pub(super) fn release_space(&mut self, node: NodeId) -> Result<bool, ScriptError> {
+        let pressed = self.space_press.take() == Some(node);
+        let on = self.input_type(node).as_deref() == Some("radio") && self.is_control_checked(node);
+        if !pressed || on {
+            return Ok(false);
+        }
+        self.simulate_click(node, true)?;
+        Ok(true)
+    }
+
+    fn step_radio_group(&mut self, node: NodeId, forward: bool) -> Result<bool, ScriptError> {
+        let mut group = self.radio_group(node);
+        group.retain(|&other| !self.is_disabled(other));
+        let Some(at) = group.iter().position(|&other| other == node) else {
+            return Ok(false);
+        };
+        let step = if forward { 1 } else { group.len() - 1 };
+        let next = group[(at + step) % group.len()];
+        if next == node {
+            return Ok(false);
+        }
+        self.focus_node(next)?;
+        self.reveal_focus()?;
+        self.simulate_click(next, true)
+    }
+
+    // Enter in a field submits its form through the first submit button, or without one when
+    // the form has no other field to fill in
+    pub(super) fn submit_implicitly(&mut self, field: NodeId) -> Result<bool, ScriptError> {
+        let (form, controls) = {
+            let document = self.document.borrow();
+            let Some(form) = document.form_owner(field) else {
+                return Ok(false);
+            };
+            (form, document.form_controls(form).unwrap_or_default())
+        };
+        if let Some(&button) = controls.iter().find(|&&node| self.is_submit_button(node)) {
+            return self.simulate_click(button, true);
+        }
+        let is_field = |node: NodeId| self.input_type(node).is_some() && self.is_text_control(node);
+        if !is_field(field) || controls.iter().filter(|&&node| is_field(node)).count() > 1 {
+            return Ok(false);
+        }
+        self.request_submit(form, None)?;
+        Ok(true)
     }
 
     // the element whose default action a click runs: the innermost one on its path that has
@@ -169,7 +273,12 @@ impl ScriptRuntime {
         }
         if let Some(control) = self.label_activation_control(node, target) {
             let focused = self.focus_node(control)?;
-            return Ok(self.click(control, trusted)? || focused);
+            let clicked = if trusted {
+                self.click(control)?
+            } else {
+                self.simulate_click(control, false)?
+            };
+            return Ok(clicked || focused);
         }
         if self.is_disabled(node) {
             return Ok(false);
