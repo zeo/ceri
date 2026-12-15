@@ -1414,6 +1414,11 @@ impl ScriptRuntime {
             Ok(value) => Ok(value),
             Err(error) if is_missing_property(&error) => {
                 let prototype = self.intrinsics.dom.prototype("Window");
+                if !self.has_property(&Value::Object(prototype.clone()), key)?
+                    && let Some(named) = self.window_named_property(key)
+                {
+                    return Ok(named);
+                }
                 self.ordinary_get(prototype, key, &Value::Window)
             }
             Err(error) => Err(error),
@@ -2897,7 +2902,7 @@ impl ScriptRuntime {
                     }
                     current = borrowed.prototype_or(&self.intrinsics);
                 }
-                Ok(false)
+                Ok(matches!(target, Value::Window) && self.window_named_property(key).is_some())
             }
             Err(error) => Err(error),
         }
@@ -3924,7 +3929,7 @@ impl ScriptRuntime {
             }
             current = borrowed.prototype_or(&self.intrinsics);
         }
-        None
+        self.window_named_property(name)
     }
 
     // the getter a global accessor runs, or undefined when it has none

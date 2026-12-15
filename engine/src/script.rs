@@ -634,6 +634,25 @@ enum LiveQuery {
     DocumentMember(NodeId, &'static str),
     // a form's controls with an id or name, as a radio group reads
     FormNamed(NodeId, String),
+    // the elements a window names by an id, or by the name of an embed, form, img or object
+    WindowNamed(String),
+}
+
+// every name the document gives the window, with the document and the stamp it was read at
+#[derive(Default)]
+struct WindowNames {
+    read: Option<(u64, u64)>,
+    nodes: HashMap<String, Vec<NodeId>>,
+}
+
+// the names an element gives the window it is in
+fn window_names(element: &crate::dom::Element) -> impl Iterator<Item = &str> {
+    let named = matches!(element.name.as_str(), "embed" | "form" | "img" | "object");
+    element
+        .attr("id")
+        .into_iter()
+        .chain(element.attr("name").filter(|_| named))
+        .filter(|name| !name.is_empty())
 }
 
 impl LiveQuery {
@@ -666,6 +685,9 @@ impl LiveQuery {
                         || document.attribute(control, "name") == Some(name)
                 })
                 .collect(),
+            Self::WindowNamed(name) => elements_under(document.root(), &|element| {
+                window_names(element).any(|named| named == name)
+            }),
             Self::DocumentMember(root, member) => elements_under(*root, &|element| match *member {
                 "forms" => element.name == "form",
                 "images" => element.name == "img",
@@ -1815,6 +1837,7 @@ pub struct ScriptRuntime {
     worker_resource_sender: Option<SyncSender<WorkerResourceRequest>>,
     worker_resource_receiver: Option<Receiver<WorkerResourceRequest>>,
     node_handles: RefCell<HashMap<NodeId, ElementHandle>>,
+    window_names: RefCell<WindowNames>,
     step_limit: Option<u64>,
     steps: u64,
     interrupted: bool,
@@ -3174,6 +3197,7 @@ impl ScriptRuntime {
             worker_resource_sender: None,
             worker_resource_receiver: None,
             node_handles: RefCell::new(HashMap::default()),
+            window_names: RefCell::default(),
             step_limit: None,
             steps: 0,
             interrupted: false,
@@ -8469,6 +8493,47 @@ impl ScriptRuntime {
             [only] => Some(self.node_value(*only)),
             _ => Some(Value::NodeList(NodeListData::live(query))),
         }
+    }
+
+    // an element the document names the window by, or every one that shares the name
+    fn window_named_property(&self, name: &str) -> Option<Value> {
+        let document = self.document.borrow();
+        let mut names = self.window_names.borrow_mut();
+        // only a change to the tree or to an id or name attribute moves a name
+        let current = names.read.is_some_and(|(identity, since)| {
+            identity == document.identity()
+                && document.structural_stamp() <= since
+                && document
+                    .selector_changes_since(since)
+                    .is_some_and(|mut changes| {
+                        changes.all(|(_, changed)| {
+                            !changed
+                                .iter()
+                                .any(|key| matches!(key.as_str(), "[id]" | "[name]" | "*"))
+                        })
+                    })
+        });
+        if !current {
+            names.nodes.clear();
+            for node in document.descendants(document.root()) {
+                if let Some(element) = document.element(node) {
+                    for named in window_names(element) {
+                        names.nodes.entry(named.to_string()).or_default().push(node);
+                    }
+                }
+            }
+            names.read = Some((document.identity(), document.change_stamp()));
+        }
+        let only = match names.nodes.get(name)?.as_slice() {
+            [only] => *only,
+            _ => {
+                let query = LiveQuery::WindowNamed(name.to_string());
+                return Some(Value::NodeList(NodeListData::live(query)));
+            }
+        };
+        drop(names);
+        drop(document);
+        Some(self.node_value(only))
     }
 
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
@@ -21178,6 +21243,7 @@ impl ScriptRuntime {
             worker_resource_sender: _,
             worker_resource_receiver: _,
             node_handles: _,
+            window_names: _,
             step_limit: _,
             steps: _,
             interrupted: _,

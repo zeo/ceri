@@ -14646,6 +14646,45 @@ bb</pre>
     }
 
     #[test]
+    fn elements_name_the_window_by_id_and_by_the_name_of_embeds_forms_images_and_objects() {
+        let mut browser = Browser::new(bundle(
+            r##"<div id="one"></div><div id="dup"></div><span id="dup"></span><img name="pic">
+            <div name="plain"></div><form name="f"></form><div id="alert"></div>
+            <div id="shadowed"></div><div id="gone"></div><div id="assigned"></div><div id="later"></div>
+            <script>var shadowed;</script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    r.push(one === document.getElementById("one"), window.one === one, "one" in window);
+                    r.push(dup.length, dup[1].tagName, Object.prototype.toString.call(dup));
+                    r.push(window.pic && pic.tagName, typeof plain, f.tagName);
+                    r.push(typeof alert, typeof shadowed);
+                    document.getElementById("gone").remove();
+                    r.push(typeof gone, "gone" in window);
+                    assigned = 5;
+                    r.push(assigned);
+                    document.getElementById("later").id = "renamed";
+                    r.push(typeof later, typeof renamed, typeof nothingHere, Object.keys(window).includes("one"));
+                    typeof fresh;
+                    const i = document.createElement("i");
+                    i.id = "fresh";
+                    document.documentElement.append(i);
+                    r.push(typeof fresh);
+                    pic.name = "pic2";
+                    r.push(typeof pic, window.pic2 && pic2.tagName);
+                    r.join("|")"#
+                )
+                .expect("the script should run"),
+            "true|true|true|2|SPAN|[object HTMLCollection]|IMG|undefined|FORM|function|undefined|undefined|false|5|undefined|object|undefined|false|object|undefined|IMG"
+        );
+    }
+
+    #[test]
     fn a_font_size_reads_the_elements_own_properties_and_falls_back_from_a_cycle() {
         let mut browser = Browser::new(bundle(
             r##"<style>
