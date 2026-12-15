@@ -2027,7 +2027,10 @@ impl ScriptRuntime {
                 });
             let root = pseudo.is_none() && document.document_element() == Some(node);
             let undisplayed = pseudo.is_some()
-                || style.display == crate::Display::None
+                || matches!(
+                    style.display,
+                    crate::Display::None | crate::Display::Contents
+                )
                 || undisplayed_ancestor(stylesheet, document, node, state);
             Some((
                 style,
@@ -2355,8 +2358,10 @@ impl ScriptRuntime {
                 let item = property == "display"
                     && is_flex_or_grid_parent(stylesheet, document, node, state);
                 let undisplayed = matches!(property, "width" | "height")
-                    && (computed.0.display == crate::Display::None
-                        || undisplayed_ancestor(stylesheet, document, node, state));
+                    && (matches!(
+                        computed.0.display,
+                        crate::Display::None | crate::Display::Contents
+                    ) || undisplayed_ancestor(stylesheet, document, node, state));
                 Some((Some(computed), own, ancestors, item || root, undisplayed))
             } else {
                 Some((None, own, ancestors, false, false))
@@ -2633,10 +2638,17 @@ impl ScriptRuntime {
             return declaration;
         }
         let first = shared.filled_at.is_none();
-        let values = self.style_snapshot(node, pseudo);
+        let mut values = self.style_snapshot(node, pseudo);
+        // an element out of the document has no style: every property reads empty and none
+        // are listed
+        let connected = self.document.borrow().is_connected(node);
+        if !connected {
+            values.retain(|property, _| !property.starts_with("--"));
+            values.values_mut().for_each(String::clear);
+        }
         // a name, its camel case twin and its index for each property
         let held = values.len() * 3;
-        let populated = self.build_computed_js_object(values, true);
+        let populated = self.build_computed_js_object(values, connected);
         // filled in place, so the declaration it replaces is freed now and not at a collection;
         // only the first filling adds to what the heap holds
         if first {
@@ -2714,6 +2726,9 @@ impl ScriptRuntime {
         pseudo: Option<crate::css::PseudoElement>,
         name: &str,
     ) -> Option<String> {
+        if !self.document.borrow().is_connected(node) {
+            return Some(String::new());
+        }
         match pseudo {
             None => self.computed_single_property(node, name),
             Some(pseudo) => {
@@ -3299,6 +3314,7 @@ impl ScriptRuntime {
                     }
                     if key_str.starts_with("--") {
                         let value = match pseudo {
+                            _ if !self.document.borrow().is_connected(node) => None,
                             None => self.computed_custom_property(node, key_str),
                             Some(_) => self.live_computed_property(node, pseudo, key_str),
                         };
@@ -3714,6 +3730,27 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                     // a size calc() takes below zero computes to zero
                     crate::css::Length::Percent(percent) => {
                         format!("{}%", css_number(f64::from(percent.max(0.0))))
+                    }
+                    // a percentage mixed with a length stays a calc() until there is a box to
+                    // take the percentage of
+                    size @ crate::css::Length::Calc(_)
+                        if let Some(terms) = size.as_terms()
+                            && terms.percent != 0.0 =>
+                    {
+                        let rest = crate::css::Length::from_terms(crate::css::LengthTerms {
+                            percent: 0.0,
+                            ..terms
+                        })
+                        .resolve(0.0, font_size)
+                        .unwrap_or(terms.px);
+                        let percent = css_number(f64::from(terms.percent));
+                        if rest == 0.0 {
+                            format!("{percent}%")
+                        } else if rest < 0.0 {
+                            format!("calc({percent}% - {})", px(-rest))
+                        } else {
+                            format!("calc({percent}% + {})", px(rest))
+                        }
                     }
                     size => size
                         .resolve(0.0, font_size)
@@ -4529,6 +4566,46 @@ mod tests {
         // thousand allocations
         let grown = crate::script::heap::allocs_since_gc(runtime.heap_id).saturating_sub(charged);
         assert!(grown < 40_000, "{grown}");
+    }
+
+    #[test]
+    fn boxless_and_detached_elements_read_computed_values_or_nothing() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(
+                "<div id=\"c\" style=\"display: contents; width: 100px; height: 20px\"></div>\
+                 <div id=\"d\" style=\"display: none; width: calc(50% - 10px)\"></div>",
+            )
+            .unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const c = getComputedStyle(document.getElementById('c'));
+                const d = getComputedStyle(document.getElementById('d'));
+                const loose = document.createElement('div');
+                loose.style.color = 'red';
+                loose.style.setProperty('--x', '2');
+                const cs = getComputedStyle(loose);
+                const out = [c.width, c.height, d.width, cs.length, JSON.stringify(cs.color),
+                    JSON.stringify(cs.getPropertyValue('--x')), 'color' in cs, String(cs['--x'])];
+                document.body.appendChild(loose);
+                out.push(cs.length > 0, cs.color);
+                out.join('|')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "100px|20px|calc(50% - 10px)|0|\"\"|\"\"|true|undefined|true|rgb(255, 0, 0)"
+        );
     }
 
     #[test]
