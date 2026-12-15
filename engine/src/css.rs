@@ -2,6 +2,9 @@ use crate::border::{BorderSide, BorderStyle, CornerLengths, OutlineStyle, SQUARE
 use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::grid::{Areas, GridLine, GridPlacement, Tracks, parse_line, parse_placement};
 use crate::hashing::HashMap;
+use crate::keyframes::{
+    Composite, Direction, Effect, EffectClock, EffectTiming, Stop, Track, Underlying,
+};
 use crate::media::{ContainerQuery, MediaQueryList};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -3223,6 +3226,23 @@ pub(crate) fn take_motion() -> Option<BTreeSet<NodeId>> {
         .map(|motion| motion.nodes)
 }
 
+thread_local! {
+    // the values a pass finds the transitions and animations of one element to give it, for a
+    // script that asks for its computed style
+    static MOVING: RefCell<Option<(NodeId, BTreeMap<String, String>)>> =
+        const { RefCell::new(None) };
+}
+
+fn note_moving_value(node: Option<NodeId>, property: &str, value: &str) {
+    MOVING.with(|moving| {
+        if let Some((asked, values)) = moving.borrow_mut().as_mut()
+            && node == Some(*asked)
+        {
+            values.insert(property.to_string(), value.to_string());
+        }
+    });
+}
+
 fn note_motion<'a>(node: Option<NodeId>, mut properties: impl Iterator<Item = &'a str>) {
     report_clock_read();
     MOTION.with(|motion| {
@@ -4181,7 +4201,8 @@ impl_empty_shared!(
     HashMap<NodeId, CustomMap>,
     BTreeMap<NodeId, (u32, u32)>,
     BTreeMap<NodeId, u64>,
-    BTreeMap<NodeId, Vec<ScriptAnimation>>,
+    BTreeMap<NodeId, Vec<Effect>>,
+    BTreeMap<NodeId, Vec<(String, EffectClock)>>,
     BTreeMap<NodeId, crate::media::ContainerSize>,
     Vec<NodeId>,
     BTreeMap<NodeId, BTreeSet<&'static str>>,
@@ -4223,9 +4244,9 @@ pub(crate) struct StyleState {
     // natural pixel sizes of decoded images, keyed by their element
     pub(crate) image_sizes: Shared<BTreeMap<NodeId, (u32, u32)>>,
     // when each element's current animation began, on the page clock
-    pub(crate) animation_starts: Shared<BTreeMap<NodeId, u64>>,
+    pub(crate) animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
     // the animations script made with Element.animate, oldest first, on each element
-    pub(crate) script_animations: Shared<BTreeMap<NodeId, Vec<ScriptAnimation>>>,
+    pub(crate) script_animations: Shared<BTreeMap<NodeId, Vec<Effect>>>,
     // query containers and their content sizes from the last layout
     pub(crate) container_sizes: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
     // modal dialogs above the page, bottom first
@@ -4301,7 +4322,7 @@ impl StyleState {
             && self.custom_properties == other.custom_properties
             && self.root == other.root
             && self.image_sizes == other.image_sizes
-            && self.animation_starts == other.animation_starts
+            && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
             && self.top_layer == other.top_layer
@@ -4334,7 +4355,7 @@ impl StyleState {
             && self.custom_properties == other.custom_properties
             && self.root == other.root
             && self.image_sizes == other.image_sizes
-            && self.animation_starts == other.animation_starts
+            && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
             && self.top_layer == other.top_layer
@@ -4366,7 +4387,7 @@ impl StyleState {
             && self.reduced_motion == other.reduced_motion
             && self.transitions == other.transitions
             && self.image_sizes == other.image_sizes
-            && self.animation_starts == other.animation_starts
+            && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
             && self.top_layer == other.top_layer
@@ -6126,59 +6147,17 @@ fn mutate_scroll_snap(style: &mut Style, edit: impl FnOnce(&mut ScrollSnapData))
     style.scroll_snap = ScrollSnapStyle::intern(data);
 }
 
-fn eval_scroll_animation_progress(animation: &Animation, raw: f32) -> Option<f32> {
-    if !raw.is_finite() {
-        return None;
+// an animation a scroll timeline drives: all its iterations fill the timeline, and the very end
+// of the timeline still belongs to the last one
+fn drive_by_timeline(effect: &mut Effect, progress: f64) {
+    let timing = &mut effect.timing;
+    if timing.iterations.is_infinite() {
+        timing.iterations = 1.0;
     }
-    let iterations = animation.iterations.unwrap_or(1.0);
-    if iterations <= 0.0 {
-        return None;
-    }
-    let (iter_idx, frac) = if raw < 0.0 {
-        if !animation.fill_backwards {
-            return None;
-        }
-        (0u64, 0.0f32)
-    } else if raw > 1.0 {
-        if !animation.fill_forwards {
-            return None;
-        }
-        let last_iter = if iterations.fract() == 0.0 {
-            (iterations as u64).saturating_sub(1)
-        } else {
-            iterations.floor() as u64
-        };
-        let end_frac = if iterations.fract() == 0.0 {
-            1.0
-        } else {
-            iterations.fract()
-        };
-        (last_iter, end_frac)
-    } else if raw >= 1.0 {
-        let last_iter = if iterations.fract() == 0.0 {
-            (iterations as u64).saturating_sub(1)
-        } else {
-            iterations.floor() as u64
-        };
-        let end_frac = if iterations.fract() == 0.0 {
-            1.0
-        } else {
-            iterations.fract()
-        };
-        (last_iter, end_frac)
-    } else {
-        let scaled = raw * iterations;
-        (scaled.floor() as u64, scaled.fract())
-    };
-    let mut directed = if animation.alternate && !iter_idx.is_multiple_of(2) {
-        1.0 - frac
-    } else {
-        frac
-    };
-    if animation.reverse {
-        directed = 1.0 - directed;
-    }
-    Some(animation.timing.apply(directed))
+    timing.delay = 0.0;
+    timing.duration = 1.0 / timing.iterations;
+    timing.fill_forwards |= progress == 1.0;
+    effect.clock = EffectClock::held(progress);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8937,19 +8916,36 @@ fn parse_property_rule(prelude: &str, body: &str) -> Option<PropertyRegistration
 struct Keyframes {
     name: String,
     stops: Vec<KeyframeStop>,
+    // the stops by property in a left to right horizontal writing mode
+    tracks: Rc<Vec<Track>>,
+    logical: bool,
+}
+
+impl Keyframes {
+    fn tracks(&self, mode: WritingMode, rtl: bool) -> Rc<Vec<Track>> {
+        if self.logical && (mode != WritingMode::HorizontalTb || rtl) {
+            Rc::new(keyframe_tracks(&self.stops, mode, rtl))
+        } else {
+            self.tracks.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct KeyframeStop {
-    progress: f32,
+    progress: f64,
+    easing: Option<Timing>,
+    composite: Option<Composite>,
     declarations: Vec<Declaration>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Timing {
     Linear,
     CubicBezier(f32, f32, f32, f32),
     Steps(u32, StepPosition),
+    // the points of a linear() function, by their input progress
+    Points(Rc<[(f64, f64)]>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8963,42 +8959,99 @@ pub(crate) enum StepPosition {
 impl Timing {
     pub(crate) const EASE: Self = Self::CubicBezier(0.25, 0.1, 0.25, 1.0);
 
-    pub(crate) fn apply(self, progress: f32) -> f32 {
-        let progress = progress.clamp(0.0, 1.0);
+    pub(crate) fn apply(&self, progress: f32) -> f32 {
+        self.ease(f64::from(progress.clamp(0.0, 1.0))) as f32
+    }
+
+    // an overshooting outer easing hands an inner one a progress outside the unit range
+    pub(crate) fn ease(&self, progress: f64) -> f64 {
         match self {
             Self::Linear => progress,
-            Self::CubicBezier(x1, y1, x2, y2) => cubic_bezier(x1, y1, x2, y2, progress),
+            Self::CubicBezier(x1, y1, x2, y2) => cubic_bezier(
+                f64::from(*x1),
+                f64::from(*y1),
+                f64::from(*x2),
+                f64::from(*y2),
+                progress,
+            ),
             Self::Steps(count, position) => {
-                let count = count.max(1) as f32;
+                let count = f64::from((*count).max(1));
                 let (jumps, offset) = match position {
                     StepPosition::End => (count, 0.0),
                     StepPosition::Start => (count, 1.0),
                     StepPosition::None => ((count - 1.0).max(1.0), 0.0),
                     StepPosition::Both => (count + 1.0, 1.0),
                 };
-                if progress >= 1.0 {
-                    return 1.0;
+                let mut step = (progress * count).floor() + offset;
+                if progress >= 0.0 {
+                    step = step.max(0.0);
                 }
-                (((progress * count).floor() + offset) / jumps).clamp(0.0, 1.0)
+                if progress <= 1.0 {
+                    step = step.min(jumps);
+                }
+                step / jumps
+            }
+            Self::Points(points) => {
+                let [first, .., last] = &points[..] else {
+                    return points.first().map_or(progress, |point| point.1);
+                };
+                let at = points
+                    .windows(2)
+                    .rposition(|pair| pair[0].0 <= progress)
+                    .unwrap_or(0);
+                let (from, to) = if progress < first.0 {
+                    (points[0], points[1])
+                } else if progress > last.0 {
+                    (points[points.len() - 2], *last)
+                } else {
+                    (points[at], points[at + 1])
+                };
+                if to.0 == from.0 {
+                    to.1
+                } else {
+                    from.1 + (to.1 - from.1) * (progress - from.0) / (to.0 - from.0)
+                }
             }
         }
     }
 }
 
-// solves x(t) = progress on the curve from (0, 0) to (1, 1), then returns y(t)
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, progress: f32) -> f32 {
-    let curve = |a: f32, b: f32, t: f32| {
+// solves x(t) = progress on the curve from (0, 0) to (1, 1), then returns y(t); outside the
+// unit range the curve goes on along its tangent
+fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, progress: f64) -> f64 {
+    if progress <= 0.0 {
+        return progress
+            * if x1 > 0.0 {
+                y1 / x1
+            } else if y1 == 0.0 && x2 > 0.0 {
+                y2 / x2
+            } else {
+                0.0
+            };
+    }
+    if progress >= 1.0 {
+        return 1.0
+            + (progress - 1.0)
+                * if x2 < 1.0 {
+                    (y2 - 1.0) / (x2 - 1.0)
+                } else if y2 == 1.0 && x1 < 1.0 {
+                    (y1 - 1.0) / (x1 - 1.0)
+                } else {
+                    0.0
+                };
+    }
+    let curve = |a: f64, b: f64, t: f64| {
         let inverse = 1.0 - t;
         3.0 * inverse * inverse * t * a + 3.0 * inverse * t * t * b + t * t * t
     };
-    let slope = |a: f32, b: f32, t: f32| {
+    let slope = |a: f64, b: f64, t: f64| {
         let inverse = 1.0 - t;
         3.0 * inverse * inverse * a + 6.0 * inverse * t * (b - a) + 3.0 * t * t * (1.0 - b)
     };
     let mut t = progress;
     for _ in 0..8 {
         let error = curve(x1, x2, t) - progress;
-        if error.abs() < 1e-6 {
+        if error.abs() < 1e-7 {
             return curve(y1, y2, t);
         }
         let derivative = slope(x1, x2, t);
@@ -9008,11 +9061,11 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, progress: f32) -> f32 {
         t = (t - error / derivative).clamp(0.0, 1.0);
     }
     // bisection when Newton steps stall on a flat stretch
-    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
     t = progress;
-    for _ in 0..32 {
+    for _ in 0..40 {
         let x = curve(x1, x2, t);
-        if (x - progress).abs() < 1e-6 {
+        if (x - progress).abs() < 1e-7 {
             break;
         }
         if x < progress {
@@ -9037,6 +9090,14 @@ fn timing_text(written: &str, timing: Timing) -> String {
         }
         Timing::Linear => "linear".to_string(),
         Timing::CubicBezier(x1, y1, x2, y2) => format!("cubic-bezier({x1}, {y1}, {x2}, {y2})"),
+        Timing::Points(points) => format!(
+            "linear({})",
+            points
+                .iter()
+                .map(|(at, output)| format!("{output} {}%", at * 100.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Timing::Steps(count, StepPosition::End) => format!("steps({count})"),
         Timing::Steps(count, position) => format!(
             "steps({count}, {})",
@@ -9080,6 +9141,8 @@ pub(crate) fn parse_timing(value: &str) -> Option<Timing> {
                     return None;
                 }
                 Timing::CubicBezier(*x1, *y1, *x2, *y2)
+            } else if let Some(points) = arguments("linear") {
+                parse_linear_points(&points)?
             } else {
                 let values = arguments("steps")?;
                 let count = values
@@ -9098,6 +9161,58 @@ pub(crate) fn parse_timing(value: &str) -> Option<Timing> {
             }
         }
     })
+}
+
+// the points of a linear() function: a missing input takes the space between its neighbours,
+// and none may come before an earlier one
+fn parse_linear_points(items: &[&str]) -> Option<Timing> {
+    let mut points: Vec<(Option<f64>, f64)> = Vec::new();
+    for item in items {
+        let mut output = None;
+        let mut inputs = Vec::new();
+        for word in item.split_whitespace() {
+            let percent = word.strip_suffix('%');
+            let number = percent
+                .unwrap_or(word)
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())?;
+            if percent.is_some() {
+                inputs.push(number / 100.0);
+            } else if output.replace(number).is_some() {
+                return None;
+            }
+        }
+        let output = output?;
+        match inputs[..] {
+            [] => points.push((None, output)),
+            [at] => points.push((Some(at), output)),
+            [from, to] => points.extend([(Some(from), output), (Some(to), output)]),
+            _ => return None,
+        }
+    }
+    let last = points.len().checked_sub(1)?;
+    points[0].0.get_or_insert(0.0);
+    points[last].0.get_or_insert(1.0);
+    let mut reached = f64::NEG_INFINITY;
+    for at in points.iter_mut().filter_map(|(at, _)| at.as_mut()) {
+        reached = reached.max(*at);
+        *at = reached;
+    }
+    let mut placed: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    for (index, &(at, output)) in points.iter().enumerate() {
+        let at = at.unwrap_or_else(|| {
+            let before = placed[index - 1].0;
+            let gap = points[index..]
+                .iter()
+                .position(|(at, _)| at.is_some())
+                .unwrap_or(0);
+            let after = points[index + gap].0.unwrap_or(before);
+            before + (after - before) / (gap + 1) as f64
+        });
+        placed.push((at, output));
+    }
+    Some(Timing::Points(placed.into()))
 }
 
 // the properties a transition can drive in this engine; packed u16 keeps BTreeMap keys small and branchless
@@ -9622,7 +9737,7 @@ impl AnimatableProperty {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Transition {
     pub(crate) property: AnimatableProperty,
     pub(crate) duration: u64,
@@ -9632,225 +9747,15 @@ pub(crate) struct Transition {
 
 pub(crate) const MAX_TRANSITIONS: usize = 12;
 
-impl Animation {
-    // milliseconds from a time since the animation started until its output next changes:
-    // the end of its delay, the next step of a stepped timing, at once for a continuous one,
-    // and never once it has finished
-    pub(crate) fn next_change(&self, now: u64) -> Option<u64> {
-        if self.duration == 0 {
-            return None;
-        }
-        if now < self.delay {
-            return Some(self.delay - now);
-        }
-        let elapsed = (now - self.delay) as f64;
-        let duration = self.duration as f64;
-        let remaining = self
-            .iterations
-            .map(|iterations| f64::from(iterations) * duration - elapsed);
-        if remaining.is_some_and(|remaining| remaining <= 0.0) {
-            return None;
-        }
-        let change = match self.timing {
-            Timing::Steps(count, _) => {
-                let step = duration / f64::from(count.max(1));
-                step - elapsed % step
-            }
-            Timing::Linear | Timing::CubicBezier(..) => 0.0,
-        };
-        let change = remaining.map_or(change, |remaining| change.min(remaining));
-        Some(change.ceil() as u64)
-    }
-}
-
-// an animation script made with Element.animate, as style sampling needs it
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ScriptAnimation {
-    // offsets from 0 to 1, each with the css properties and values it sets
-    pub(crate) keyframes: Vec<(f32, Vec<(String, String)>)>,
-    pub(crate) timing: ScriptTiming,
-    pub(crate) clock: ScriptClock,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScriptTiming {
-    pub(crate) delay: f64,
-    pub(crate) duration: f64,
-    // infinity for an animation that never ends
-    pub(crate) iterations: f64,
-    pub(crate) direction: ScriptDirection,
-    pub(crate) easing: Timing,
-    pub(crate) fill_backwards: bool,
-    pub(crate) fill_forwards: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScriptDirection {
-    Normal,
-    Reverse,
-    Alternate,
-    AlternateReverse,
-}
-
-// a running animation counts its local time from a page time, a paused one holds it
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ScriptClock {
-    Running(u64),
-    Held(f64),
-}
-
-impl ScriptTiming {
-    pub(crate) fn active_duration(&self) -> f64 {
-        if self.duration <= 0.0 || self.iterations <= 0.0 {
-            0.0
-        } else {
-            self.duration * self.iterations
-        }
-    }
-
-    // the eased progress through the keyframes at a local time, none where the animation
-    // has no effect
-    pub(crate) fn progress(&self, local: f64) -> Option<f32> {
-        let active = self.active_duration();
-        let (iteration, progress) = if local < self.delay {
-            if !self.fill_backwards {
-                return None;
-            }
-            (0.0, 0.0)
-        } else if local >= self.delay + active {
-            if !self.fill_forwards {
-                return None;
-            }
-            // an animation ends at the end of its last iteration, not the start of the next
-            let iterations = self.iterations.max(0.0);
-            match iterations.fract() {
-                0.0 if iterations > 0.0 => (iterations - 1.0, 1.0),
-                fraction => (iterations.floor(), fraction),
-            }
-        } else if self.duration <= 0.0 {
-            (0.0, 1.0)
-        } else {
-            let elapsed = local - self.delay;
-            (
-                (elapsed / self.duration).floor(),
-                (elapsed % self.duration) / self.duration,
-            )
-        };
-        let odd = iteration as u64 % 2 == 1;
-        let forward = match self.direction {
-            ScriptDirection::Normal => true,
-            ScriptDirection::Reverse => false,
-            ScriptDirection::Alternate => !odd,
-            ScriptDirection::AlternateReverse => odd,
-        };
-        let progress = if forward { progress } else { 1.0 - progress };
-        Some(self.easing.apply(progress as f32))
-    }
-}
-
-impl ScriptAnimation {
-    pub(crate) fn local_time(&self, clock: u64) -> f64 {
-        match self.clock {
-            ScriptClock::Running(start) => clock.saturating_sub(start) as f64,
-            ScriptClock::Held(time) => time,
-        }
-    }
-
-    // the values it sets at a page time, and how soon they change again while it runs
-    fn sample(&self, clock: u64) -> (Vec<(String, String)>, Option<u64>) {
-        self.sample_with(clock, |_| None)
-    }
-
-    fn sample_with<'a>(
-        &self,
-        clock: u64,
-        syntax_of: impl Fn(&str) -> Option<&'a PropertySyntax>,
-    ) -> (Vec<(String, String)>, Option<u64>) {
-        let local = self.local_time(clock);
-        let wake = match self.clock {
-            ScriptClock::Held(_) => None,
-            ScriptClock::Running(_) if local < self.timing.delay => {
-                Some((self.timing.delay - local).ceil() as u64)
-            }
-            ScriptClock::Running(_)
-                if local < self.timing.delay + self.timing.active_duration() =>
-            {
-                Some(0)
-            }
-            ScriptClock::Running(_) => None,
-        };
-        let Some(progress) = self.timing.progress(local) else {
-            return (Vec::new(), wake);
-        };
-        let mut properties: Vec<&str> = Vec::new();
-        for (_, values) in &self.keyframes {
-            for (property, _) in values {
-                if !properties.contains(&property.as_str()) {
-                    properties.push(property);
-                }
-            }
-        }
-        let values = properties
-            .into_iter()
-            .filter_map(|property| {
-                let stops: Vec<(f32, &str)> = self
-                    .keyframes
-                    .iter()
-                    .filter_map(|(offset, values)| {
-                        values
-                            .iter()
-                            .find(|(name, _)| name == property)
-                            .map(|(_, value)| (*offset, value.as_str()))
-                    })
-                    .collect();
-                let (first, last) = (stops.first()?, stops.last()?);
-                let value = if progress <= first.0 {
-                    first.1.to_string()
-                } else if progress >= last.0 {
-                    last.1.to_string()
-                } else {
-                    let at = stops.windows(2).find(|pair| progress <= pair[1].0)?;
-                    let (from, to) = (at[0], at[1]);
-                    let span = (to.0 - from.0).max(f32::EPSILON);
-                    let local = (progress - from.0) / span;
-                    if property.starts_with("--") {
-                        crate::interpolate::interpolate_custom_property(
-                            syntax_of(property),
-                            from.1,
-                            to.1,
-                            local,
-                        )
-                    } else {
-                        crate::interpolate::interpolate_value(property, from.1, to.1, local)
-                            .unwrap_or_else(|| if local < 0.5 { from.1 } else { to.1 }.to_string())
-                    }
-                };
-                Some((property.to_string(), value))
-            })
-            .collect();
-        (values, wake)
-    }
-}
-
-// the values a script animation sets at a page time
-pub(crate) fn sample_script_values(
-    animation: &ScriptAnimation,
-    clock: u64,
-) -> Vec<(String, String)> {
-    animation.sample(clock).0
-}
-
+// one entry of an element's animation list
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Animation {
     pub(crate) name: String,
-    pub(crate) duration: u64,
-    pub(crate) delay: u64,
-    pub(crate) timing: Timing,
-    pub(crate) iterations: Option<f32>,
-    pub(crate) alternate: bool,
-    pub(crate) reverse: bool,
-    pub(crate) fill_backwards: bool,
-    pub(crate) fill_forwards: bool,
+    pub(crate) timing: EffectTiming,
+    // how each keyframe without an easing of its own runs to the next
+    pub(crate) easing: Timing,
+    pub(crate) composite: Composite,
+    pub(crate) paused: bool,
 }
 
 impl Stylesheet {
@@ -10174,13 +10079,12 @@ impl Stylesheet {
             false,
             Display::Inline,
         );
-        let Some(animation) = identity.animation(custom_props) else {
-            return true;
-        };
-        let Some(frames) = self.keyframes.iter().find(|f| f.name == animation.name) else {
-            return true;
-        };
-        frames.stops.iter().all(|stop| {
+        let animations = identity.animations(custom_props);
+        let mut stops = animations
+            .iter()
+            .filter_map(|animation| self.keyframes_named(&animation.name))
+            .flat_map(|frames| &frames.stops);
+        stops.all(|stop| {
             stop.declarations.iter().all(|decl| {
                 matches!(
                     decl.property.as_str(),
@@ -10795,169 +10699,54 @@ impl Stylesheet {
         true
     }
 
-    // the animated values of an element at a normalized eased progress, blended between keyframes
-    #[allow(clippy::too_many_arguments)]
-    fn animated_values_at_progress(
-        &self,
-        document: &Document,
-        animation_name: &str,
-        progress: f32,
-        base: &BTreeMap<String, String>,
-        custom_properties: &BTreeMap<String, String>,
-        writing_mode: WritingMode,
-        rtl: bool,
-    ) -> Vec<(String, String)> {
-        let Some(keyframes) = self
-            .keyframes
-            .iter()
-            .find(|frames| frames.name == animation_name)
-        else {
-            return Vec::new();
-        };
-        if keyframes.stops.is_empty() {
-            return Vec::new();
-        }
-        let keyframes =
-            with_synthesized_endpoints(keyframes, base, custom_properties, writing_mode, rtl);
-        let keyframes = &keyframes;
-        if keyframes.stops.len() < 2 {
-            return Vec::new();
-        }
-        let progress = progress.clamp(0.0, 1.0);
-        let mut values = Vec::new();
-        for pair in keyframes.stops.windows(2) {
-            let (start, end) = (&pair[0], &pair[1]);
-            if progress > end.progress && end.progress < 1.0 {
-                continue;
-            }
-            let span = (end.progress - start.progress).max(f32::EPSILON);
-            let local = ((progress - start.progress) / span).clamp(0.0, 1.0);
-            for declaration in &start.declarations {
-                let target = end
-                    .declarations
-                    .iter()
-                    .find(|other| other.property == declaration.property);
-                let value = match target {
-                    Some(target) if declaration.property.starts_with("--") => {
-                        let syntax = self
-                            .registered_property(document, &declaration.property)
-                            .map(|reg| &reg.syntax);
-                        crate::interpolate::interpolate_custom_property(
-                            syntax,
-                            &declaration.value,
-                            &target.value,
-                            local,
-                        )
-                    }
-                    Some(target) => crate::interpolate::interpolate_value(
-                        &declaration.property,
-                        &declaration.value,
-                        &target.value,
-                        local,
-                    )
-                    .unwrap_or_else(|| declaration.value.clone()),
-                    None => declaration.value.clone(),
-                };
-                values.push((declaration.property.clone(), value));
-            }
-            break;
-        }
-        values
+    // the last rule of a name wins
+    fn keyframes_named(&self, name: &str) -> Option<&Keyframes> {
+        self.keyframes.iter().rfind(|frames| frames.name == name)
     }
 
-    // the animated values of an element at the current clock, blended between keyframes
-    #[allow(clippy::too_many_arguments)]
-    fn animated_values_for(
+    // an element's css animations as effects to sample: each on the clock it runs by, on its
+    // scroll timeline, or counting from `start` when it has only just been given
+    fn css_effects(
         &self,
-        document: &Document,
-        animation: &Animation,
+        animations: &[Animation],
+        clocks: &[(String, EffectClock)],
+        timeline: Option<f32>,
+        start: f64,
         now: u64,
-        base: &BTreeMap<String, String>,
-        custom_properties: &BTreeMap<String, String>,
-        writing_mode: WritingMode,
-        rtl: bool,
-    ) -> Vec<(String, String)> {
-        let Some(keyframes) = self
-            .keyframes
+        (mode, rtl): (WritingMode, bool),
+    ) -> Vec<Effect> {
+        animations
             .iter()
-            .find(|frames| frames.name == animation.name)
-        else {
-            return Vec::new();
-        };
-        if animation.duration == 0 || keyframes.stops.is_empty() {
-            return Vec::new();
-        }
-        let keyframes =
-            with_synthesized_endpoints(keyframes, base, custom_properties, writing_mode, rtl);
-        let keyframes = &keyframes;
-        if keyframes.stops.len() < 2 {
-            return Vec::new();
-        }
-        let elapsed = now.saturating_sub(animation.delay);
-        if now < animation.delay {
-            return keyframes
-                .stops
-                .first()
-                .map(|stop| declaration_pairs(&stop.declarations))
-                .unwrap_or_default();
-        }
-        let cycle = elapsed as f32 / animation.duration as f32;
-        if let Some(iterations) = animation.iterations
-            && cycle >= iterations
-        {
-            let ended = if animation.alternate && (iterations.ceil() as u64).is_multiple_of(2) {
-                keyframes.stops.first()
-            } else {
-                keyframes.stops.last()
-            };
-            return ended
-                .map(|stop| declaration_pairs(&stop.declarations))
-                .unwrap_or_default();
-        }
-        let mut progress = cycle.fract();
-        if animation.alternate && !(cycle.floor() as u64).is_multiple_of(2) {
-            progress = 1.0 - progress;
-        }
-        let progress = animation.timing.apply(progress);
-        let mut values = Vec::new();
-        for pair in keyframes.stops.windows(2) {
-            let (start, end) = (&pair[0], &pair[1]);
-            if progress > end.progress && end.progress < 1.0 {
-                continue;
-            }
-            let span = (end.progress - start.progress).max(f32::EPSILON);
-            let local = ((progress - start.progress) / span).clamp(0.0, 1.0);
-            for declaration in &start.declarations {
-                let target = end
-                    .declarations
+            .enumerate()
+            .filter_map(|(index, animation)| {
+                let named = |name: &String| *name == animation.name;
+                let frames = self.keyframes_named(&animation.name)?;
+                let earlier = animations[..index]
                     .iter()
-                    .find(|other| other.property == declaration.property);
-                let value = match target {
-                    Some(target) if declaration.property.starts_with("--") => {
-                        let syntax = self
-                            .registered_property(document, &declaration.property)
-                            .map(|reg| &reg.syntax);
-                        crate::interpolate::interpolate_custom_property(
-                            syntax,
-                            &declaration.value,
-                            &target.value,
-                            local,
-                        )
-                    }
-                    Some(target) => crate::interpolate::interpolate_value(
-                        &declaration.property,
-                        &declaration.value,
-                        &target.value,
-                        local,
-                    )
-                    .unwrap_or_else(|| declaration.value.clone()),
-                    None => declaration.value.clone(),
+                    .filter(|other| named(&other.name))
+                    .count();
+                let mut clock = clocks
+                    .iter()
+                    .filter(|(name, _)| named(name))
+                    .nth(earlier)
+                    .map_or_else(|| EffectClock::from(start), |(_, clock)| *clock);
+                if animation.paused && clock.held.is_none() {
+                    clock.pause(now as f64);
+                }
+                let mut effect = Effect {
+                    tracks: frames.tracks(mode, rtl),
+                    timing: animation.timing,
+                    easing: Timing::Linear,
+                    keyframe_easing: animation.easing.clone(),
+                    composite: animation.composite,
+                    clock,
                 };
-                values.push((declaration.property.clone(), value));
-            }
-            break;
-        }
-        values
+                if let Some(progress) = timeline {
+                    drive_by_timeline(&mut effect, f64::from(progress));
+                }
+                Some(effect)
+            })
+            .collect()
     }
 
     // a pass over the whole document, which script asks for on every computed style and box
@@ -10973,7 +10762,7 @@ impl Stylesheet {
         let state_key = StyleState {
             clock: 0,
             transitions: Shared::default(),
-            animation_starts: Shared::default(),
+            animation_clocks: Shared::default(),
             custom_properties: Shared::default(),
             root: None,
             ..state.clone()
@@ -11304,7 +11093,7 @@ impl Stylesheet {
         let state_key = StyleState {
             clock: 0,
             transitions: Shared::default(),
-            animation_starts: Shared::default(),
+            animation_clocks: Shared::default(),
             custom_properties: Shared::default(),
             root: None,
             ..state.clone()
@@ -11481,6 +11270,7 @@ impl Stylesheet {
                     .insert(name.to_string(), val);
             }
         }
+        let mut effects = Vec::new();
         if (self.has_custom_animations || (self.has_animations && has_active_scroll_timelines()))
             && document
                 .element(node)
@@ -11503,56 +11293,33 @@ impl Stylesheet {
                     false,
                     Display::Block,
                 );
-                if let Some(animation) = identity.animation(Some(custom_props)) {
-                    let base = BTreeMap::new();
-                    if let Some(raw_progress) = scroll_timeline_progress_for(node) {
-                        if let Some(eased) =
-                            eval_scroll_animation_progress(&animation, raw_progress)
-                        {
-                            for (prop, val) in self.animated_values_at_progress(
-                                document,
-                                &animation.name,
-                                eased,
-                                &base,
-                                custom_props,
-                                WritingMode::HorizontalTb,
-                                false,
-                            ) {
-                                if prop.starts_with("--") {
-                                    out.get_or_insert_with(BTreeMap::new).insert(prop, val);
-                                }
-                            }
-                        }
-                    } else if !non_auto_timeline && animation.duration > 0 {
-                        let started = state.animation_starts.get(&node).copied().unwrap_or(0);
-                        let now = state.clock.saturating_sub(started);
-                        for (prop, val) in self.animated_values_for(
-                            document,
-                            &animation,
-                            now,
-                            &base,
-                            custom_props,
-                            WritingMode::HorizontalTb,
-                            false,
-                        ) {
-                            if prop.starts_with("--") {
-                                out.get_or_insert_with(BTreeMap::new).insert(prop, val);
-                            }
-                        }
-                    }
+                let timeline = scroll_timeline_progress_for(node);
+                if timeline.is_some() || !non_auto_timeline {
+                    let clocks = state.animation_clocks.get(&node);
+                    effects = self.css_effects(
+                        &identity.animations(Some(custom_props)),
+                        clocks.map_or(&[], Vec::as_slice),
+                        timeline,
+                        state.clock as f64,
+                        state.clock,
+                        (WritingMode::HorizontalTb, false),
+                    );
                 }
             }
         }
-        if let Some(animations) = state.script_animations.get(&node) {
-            for animation in animations {
-                let (vals, _) = animation.sample_with(state.clock, |p| {
-                    self.registered_property(document, p).map(|reg| &reg.syntax)
-                });
-                for (prop, val) in vals {
-                    if prop.starts_with("--") {
-                        out.get_or_insert_with(BTreeMap::new).insert(prop, val);
-                    }
-                }
+        let script = state.script_animations.get(&node);
+        for effect in effects.iter().chain(script.into_iter().flatten()) {
+            let underlying = Underlying {
+                value: &|name| custom_props.get(name).cloned(),
+                syntax: &|name| {
+                    self.registered_property(document, name)
+                        .map(|registered| &registered.syntax)
+                },
+                substitute: &|value| substituted(value, custom_props),
+            };
+            for (name, value) in effect.values(state.clock, true, &underlying) {
+                out.get_or_insert_with(BTreeMap::new)
+                    .insert(name.to_string(), value);
             }
         }
         out
@@ -11629,22 +11396,16 @@ impl Stylesheet {
 
     #[cfg_attr(debug_assertions, inline(never))]
     #[allow(clippy::too_many_arguments)]
-    fn reapply_var_declarations_with_overrides(
+    fn reapply_var_declarations(
         &self,
         style: &mut Style,
         cascaded: &Cascade,
-        base_custom: &BTreeMap<String, String>,
-        overrides: &BTreeMap<String, String>,
-        extra_animated: &[(String, String)],
+        properties: &BTreeMap<String, String>,
         scheme_scope: &mut ColorSchemeScope,
         host_scheme: ColorScheme,
         element: Option<&Element>,
         parent_font_size: f32,
     ) {
-        let mut merged = base_custom.clone();
-        for (k, v) in overrides {
-            merged.insert(k.clone(), v.clone());
-        }
         let mut entries: Vec<(u8, Specificity, usize, &str, &str)> = Vec::new();
         for (property, (rank, order, value)) in cascaded.iter() {
             let prop = property.as_str();
@@ -11676,7 +11437,7 @@ impl Stylesheet {
             parent_font_size
         };
         for (_, _, _, property, raw) in entries {
-            let Some(mut resolved) = resolve_custom_value(raw, &merged) else {
+            let Some(mut resolved) = resolve_custom_value(raw, properties) else {
                 continue;
             };
             if may_have_attr {
@@ -11695,34 +11456,6 @@ impl Stylesheet {
             apply_declaration(style, property, &resolved);
             if property == "color-scheme" {
                 scheme_scope.sync(style.color_scheme.resolve(host_scheme));
-            }
-        }
-        for (property, raw) in extra_animated {
-            if !property.starts_with("--")
-                && find_var_function(raw).is_some()
-                && let Some(mut resolved) = resolve_custom_value(raw, &merged)
-            {
-                if may_have_attr {
-                    let fs = if property == "font-size" || property == "font" {
-                        parent_font_size
-                    } else {
-                        style
-                            .font_size
-                            .resolve(parent_font_size, parent_font_size)
-                            .unwrap_or(parent_font_size)
-                            .max(0.0)
-                    };
-                    let Some(attr_resolved) =
-                        resolve_attr_cold(resolved, element, fs, &mut dummy_shareable)
-                    else {
-                        continue;
-                    };
-                    resolved = attr_resolved;
-                }
-                apply_declaration(style, property, &resolved);
-                if property == "color-scheme" {
-                    scheme_scope.sync(style.color_scheme.resolve(host_scheme));
-                }
             }
         }
     }
@@ -12554,7 +12287,12 @@ impl Stylesheet {
             }
             values.push((priority, *rank, *order, prop, value.as_str()));
         }
-        let needs_base = !state.reduced_motion && has_animation;
+        let script_effects = own
+            .and_then(|node| state.script_animations.get(&node))
+            .map_or(&[][..], Vec::as_slice);
+        let needs_base = (!state.reduced_motion && has_animation) || !script_effects.is_empty();
+        // an important declaration outranks any animation of its property
+        let mut important: Vec<String> = Vec::new();
         if has_animation {
             animation_builder = Some(AnimationBuilder::default());
         }
@@ -12606,7 +12344,7 @@ impl Stylesheet {
         } else {
             parent_font_size
         };
-        for (_, _, _, property, value) in values {
+        for (_, rank, _, property, value) in values {
             let Some(mut value) = resolve_custom_value(value, custom_properties) else {
                 continue;
             };
@@ -12655,12 +12393,14 @@ impl Stylesheet {
                 for (longhand, part) in
                     expand_declaration_for_motion(property, &value, style.writing_mode, style.rtl)
                 {
+                    if rank.is_important() {
+                        important.push(longhand.clone());
+                    }
                     base_values.insert(longhand, part);
                 }
             }
         }
         let mut custom_overrides: Option<BTreeMap<String, String>> = None;
-        let mut animated_var_decls: Vec<(String, String)> = Vec::new();
         // inherited animated custom properties from ancestors
         if !state.reduced_motion
             && (self.has_registered_properties || document.has_registered_properties())
@@ -12705,6 +12445,7 @@ impl Stylesheet {
                             .insert(property.name().to_string(), active.from.clone());
                     } else {
                         apply_declaration(&mut style, property.name(), &active.from);
+                        note_moving_value(own, property.name(), &active.from);
                     }
                     continue;
                 }
@@ -12736,135 +12477,110 @@ impl Stylesheet {
                     active.timing.apply(progress),
                 ) {
                     apply_declaration(&mut style, property.name(), &value);
+                    note_moving_value(own, property.name(), &value);
                 }
             }
         }
         // animated values win over the normal cascade, as the animation origin requires
-        let animation = animation_builder.and_then(AnimationBuilder::finish);
-        if let Some(animation) = animation.filter(|_| !state.reduced_motion) {
-            let non_auto_timeline = style
+        let animations = animation_builder
+            .filter(|_| !state.reduced_motion)
+            .map(AnimationBuilder::finish)
+            .unwrap_or_default();
+        let mut css_effects = Vec::new();
+        if !animations.is_empty() {
+            *shareable = false;
+            let scrolled = style
                 .scroll_timeline
                 .as_ref()
                 .and_then(|h| h.data().animation_timeline.clone())
-                .is_some_and(|tl| !matches!(tl, AnimationTimeline::Auto));
-            if non_auto_timeline {
-                *shareable = false;
+                .is_some_and(|timeline| !matches!(timeline, AnimationTimeline::Auto));
+            let timeline = own.and_then(scroll_timeline_progress_for);
+            if scrolled {
                 report_moment();
-                if let Some(raw_progress) = own.and_then(scroll_timeline_progress_for)
-                    && let Some(eased) = eval_scroll_animation_progress(&animation, raw_progress)
-                {
-                    for (property, value) in self.animated_values_at_progress(
-                        document,
-                        &animation.name,
-                        eased,
-                        &base_values,
-                        custom_properties,
-                        style.writing_mode,
-                        style.rtl,
-                    ) {
-                        if property.starts_with("--") {
-                            custom_overrides
-                                .get_or_insert_with(BTreeMap::new)
-                                .insert(property, value);
-                            continue;
-                        }
-                        if find_var_function(&value).is_some() {
-                            animated_var_decls.push((property.clone(), value.clone()));
-                        }
-                        let Some(value) = resolve_custom_value(&value, custom_properties) else {
-                            continue;
-                        };
-                        apply_declaration(&mut style, &property, &value);
-                    }
-                }
-            } else if animation.duration > 0 {
-                *shareable = false;
-                let started = own
-                    .and_then(|node| state.animation_starts.get(&node).copied())
-                    .unwrap_or(0);
-                let now = state.clock.saturating_sub(started);
-                let keyframes = self
-                    .keyframes
-                    .iter()
-                    .find(|frames| frames.name == animation.name);
-                // a finished animation holds its values whatever the time, so the style stops
-                // reading the clock and a layout of it can stand from one frame to the next
-                if let Some(delay) = animation.next_change(now) {
-                    note_motion(
-                        own,
-                        keyframes
-                            .into_iter()
-                            .flat_map(|frames| &frames.stops)
-                            .flat_map(|stop| &stop.declarations)
-                            .map(|declaration| declaration.property.as_str()),
-                    );
-                    note_animation_wake(delay);
-                }
-                for (property, value) in self.animated_values_for(
-                    document,
-                    &animation,
-                    now,
-                    &base_values,
-                    custom_properties,
-                    style.writing_mode,
-                    style.rtl,
-                ) {
-                    if property.starts_with("--") {
-                        custom_overrides
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(property, value);
-                        continue;
-                    }
-                    if find_var_function(&value).is_some() {
-                        animated_var_decls.push((property.clone(), value.clone()));
-                    }
-                    let Some(value) = resolve_custom_value(&value, custom_properties) else {
-                        continue;
-                    };
-                    apply_declaration(&mut style, &property, &value);
-                }
+            }
+            if timeline.is_some() || !scrolled {
+                css_effects = self.css_effects(
+                    &animations,
+                    own.and_then(|node| state.animation_clocks.get(&node))
+                        .map_or(&[], Vec::as_slice),
+                    timeline.filter(|_| scrolled),
+                    // a generated box has no start of its own, so it runs on the page's
+                    own.map_or(0.0, |_| state.clock as f64),
+                    state.clock,
+                    (style.writing_mode, style.rtl),
+                );
             }
         }
         // script animations come above css ones, the latest made on top
-        if let Some(animations) = own.and_then(|node| state.script_animations.get(&node)) {
-            for animation in animations {
-                let (values, wake) = animation.sample_with(state.clock, |p| {
-                    self.registered_property(document, p).map(|reg| &reg.syntax)
-                });
-                if let Some(wake) = wake {
-                    note_motion(own, values.iter().map(|(property, _)| property.as_str()));
-                    note_animation_wake(wake);
-                }
-                for (property, value) in values {
-                    if property.starts_with("--") {
-                        custom_overrides
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(property, value);
-                        continue;
-                    }
-                    if find_var_function(&value).is_some() {
-                        animated_var_decls.push((property.clone(), value.clone()));
-                    }
-                    if let Some(value) = resolve_custom_value(&value, custom_properties) {
-                        apply_declaration(&mut style, &property, &value);
-                    }
-                }
+        let effects: Vec<&Effect> = css_effects.iter().chain(script_effects).collect();
+        for effect in &effects {
+            // an effect that is over holds its values whatever the time, so the style stops
+            // reading the clock and a layout of it can stand from one frame to the next
+            if let Some(wake) = effect.next_change(state.clock) {
+                note_motion(
+                    own,
+                    effect.tracks.iter().map(|track| track.property.as_str()),
+                );
+                note_animation_wake(wake);
             }
         }
+        let syntax = |property: &str| {
+            self.registered_property(document, property)
+                .map(|registered| &registered.syntax)
+        };
+        for effect in &effects {
+            let underlying = Underlying {
+                value: &|property| custom_properties.get(property).cloned(),
+                syntax: &syntax,
+                substitute: &|value| substituted(value, custom_properties),
+            };
+            for (property, value) in effect.values(state.clock, true, &underlying) {
+                custom_overrides
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(property.to_string(), value);
+            }
+        }
+        let mut moving_properties = None;
         if let Some(overrides) = custom_overrides {
             *shareable = false;
             report_moment();
-            self.reapply_var_declarations_with_overrides(
+            let mut properties = custom_properties.clone();
+            properties.extend(overrides);
+            self.reapply_var_declarations(
                 &mut style,
                 cascaded,
-                custom_properties,
-                &overrides,
-                &animated_var_decls,
+                &properties,
                 &mut scheme_scope,
                 state.color_scheme,
                 element,
                 parent_font_size,
             );
+            moving_properties = Some(properties);
+        }
+        let custom_properties = moving_properties.as_ref().unwrap_or(custom_properties);
+        let color = style.color;
+        for effect in effects {
+            let underlying = Underlying {
+                value: &|property| {
+                    base_values
+                        .get(property)
+                        .cloned()
+                        .or_else(|| match property {
+                            "color" => Some(crate::interpolate::color_text(color)),
+                            _ => initial_animatable_value(property).map(str::to_string),
+                        })
+                },
+                syntax: &syntax,
+                substitute: &|value| substituted(value, custom_properties),
+            };
+            for (property, value) in effect.values(state.clock, false, &underlying) {
+                if important.iter().any(|name| name == property) {
+                    continue;
+                }
+                apply_declaration(&mut style, property, &value);
+                note_moving_value(own, property, &value);
+                base_values.insert(property.to_string(), value);
+            }
         }
         // an image with no declared size takes its natural size; with one side
         // declared, the other follows the natural ratio
@@ -13564,7 +13280,7 @@ impl Stylesheet {
                                 .saturating_add(transition.duration),
                             delay: transition.delay,
                             duration: transition.duration,
-                            timing: transition.timing,
+                            timing: transition.timing.clone(),
                         },
                     ));
                 }
@@ -13769,6 +13485,27 @@ impl Stylesheet {
         }
         result
     }
+    // what an element declares, with the values its transitions and animations give it now
+    pub(crate) fn current_values(&self, context: StyleContext<'_>) -> BTreeMap<String, String> {
+        let (document, node, state) = (context.document, context.node, context.state);
+        let pseudo = context.pseudo;
+        let mut values = self.declared_values(context);
+        let moves = pseudo.is_none()
+            && !state.reduced_motion
+            && (values.contains_key("animation")
+                || values.contains_key("animation-name")
+                || state.script_animations.contains_key(&node)
+                || has_node_transition(state, node));
+        if moves {
+            MOVING.with(|moving| *moving.borrow_mut() = Some((node, BTreeMap::new())));
+            self.computed_style(document, node, state);
+            if let Some((_, moving)) = MOVING.with(|moving| moving.borrow_mut().take()) {
+                values.extend(moving);
+            }
+        }
+        values
+    }
+
     pub(crate) fn declared_values(&self, context: StyleContext<'_>) -> BTreeMap<String, String> {
         let values = self.cascaded_values(
             context.document,
@@ -14312,6 +14049,35 @@ impl Stylesheet {
         Some(sheet)
     }
 
+    // the elements a shadow tree's own sheet may move: those inside it, and the host and its
+    // children where the sheet has :host and ::slotted rules for them
+    pub(crate) fn shadow_motion_candidates(
+        &self,
+        document: &Document,
+        root: NodeId,
+        state: &StyleState,
+    ) -> Vec<NodeId> {
+        let sheet = self
+            .shadow_sheet(document, root)
+            .filter(|sheet| !motion_rules(&sheet.rules).is_empty());
+        let mut found: Vec<NodeId> = document
+            .descendants(root)
+            .filter(|&node| {
+                document.element(node).is_some_and(|element| {
+                    self.may_animate_element(document, node, element, state)
+                        || sheet.as_ref().is_some_and(|sheet| {
+                            sheet.may_animate_element(document, node, element, state)
+                        })
+                })
+            })
+            .collect();
+        if let Some((host, _)) = document.shadow_host(root).filter(|_| sheet.is_some()) {
+            let reached = document.children(host).iter().copied().chain([host]);
+            found.extend(reached.filter(|&node| document.element(node).is_some()));
+        }
+        found
+    }
+
     // every element asks this of each of its ancestors, so a style pass keeps the answers
     fn may_animate_element_kept(
         &self,
@@ -14418,7 +14184,7 @@ impl Stylesheet {
         elapsed_ms: u64,
         parent: (f32, Color, FontWeight, SharedText),
         state: &StyleState,
-        inherited_timing: (u64, u64, Timing),
+        inherited_timing: &(u64, u64, Timing),
     ) -> ViewTransitionPseudoStyle {
         let prev_only = VT_ONLY_CHILD.with(|flag| flag.replace(only_child));
         let mut vt_state = state.clone();
@@ -14481,35 +14247,21 @@ impl Stylesheet {
             }
         }
         let has_custom_anim = builder
-            .animation
-            .as_ref()
-            .is_some_and(|a| self.keyframes.iter().any(|f| f.name == a.name));
-        let duration = if inherit_duration && !has_explicit_duration {
-            inherited_timing.0
-        } else if let Some(d) = builder.duration {
-            d
-        } else if let Some(a) = &builder.animation {
-            a.duration
-        } else {
-            inherited_timing.0
+            .names
+            .iter()
+            .flatten()
+            .any(|name| self.has_keyframes(name));
+        let duration = match builder.durations.first() {
+            Some(duration) if !inherit_duration || has_explicit_duration => *duration as u64,
+            _ => inherited_timing.0,
         };
-        let delay = if inherit_delay && !has_explicit_delay {
-            inherited_timing.1
-        } else if let Some(d) = builder.delay {
-            d
-        } else if let Some(a) = &builder.animation {
-            a.delay
-        } else {
-            inherited_timing.1
+        let delay = match builder.delays.first() {
+            Some(delay) if !inherit_delay || has_explicit_delay => delay.max(0.0) as u64,
+            _ => inherited_timing.1,
         };
-        let timing = if inherit_timing && !has_explicit_timing {
-            inherited_timing.2
-        } else if let Some(t) = builder.timing {
-            t
-        } else if let Some(a) = &builder.animation {
-            a.timing
-        } else {
-            inherited_timing.2
+        let timing = match builder.easings.first() {
+            Some(easing) if !inherit_timing || has_explicit_timing => easing.clone(),
+            _ => inherited_timing.2.clone(),
         };
         let mut style = self.style_for(StyleContext {
             document,
@@ -14553,7 +14305,7 @@ impl Stylesheet {
         elapsed_ms: u64,
         parent: (f32, Color, FontWeight, SharedText),
         state: &StyleState,
-        inherited_timing: (u64, u64, Timing),
+        inherited_timing: &(u64, u64, Timing),
     ) -> (Box<Style>, u64, u64, Timing, bool) {
         let info = self.view_transition_pseudo_style_info(
             document,
@@ -14617,7 +14369,7 @@ impl Stylesheet {
                 0,
                 parent.clone(),
                 &state,
-                default_timing,
+                &default_timing,
             );
             if !g.suppress_ua_anim || g.has_custom_anim {
                 max_end = max_end.max(g.delay.saturating_add(g.duration));
@@ -14631,7 +14383,7 @@ impl Stylesheet {
                 0,
                 parent.clone(),
                 &state,
-                (g.duration, g.delay, g.timing),
+                &(g.duration, g.delay, g.timing),
             );
             if p.has_custom_anim {
                 max_end = max_end.max(p.delay.saturating_add(p.duration));
@@ -14647,7 +14399,7 @@ impl Stylesheet {
                     0,
                     parent.clone(),
                     &state,
-                    pair_timing,
+                    &pair_timing,
                 );
                 if !o.suppress_ua_anim || o.has_custom_anim {
                     max_end = max_end.max(o.delay.saturating_add(o.duration));
@@ -14663,7 +14415,7 @@ impl Stylesheet {
                     0,
                     parent.clone(),
                     &state,
-                    pair_timing,
+                    &pair_timing,
                 );
                 if !n.suppress_ua_anim || n.has_custom_anim {
                     max_end = max_end.max(n.delay.saturating_add(n.duration));
@@ -15167,7 +14919,7 @@ impl Stylesheet {
     }
 
     pub(crate) fn has_keyframes(&self, name: &str) -> bool {
-        self.keyframes.iter().any(|frames| frames.name == name)
+        self.keyframes_named(name).is_some()
     }
 
     pub(crate) fn has_animations(&self) -> bool {
@@ -17490,6 +17242,10 @@ const PRESENTATION_HINT: Specificity = Specificity((1 << LAYER_SHIFT) - 1, 0, 0)
 impl Specificity {
     const INLINE: Self = Self(1 << 29, 0, 0);
     const INLINE_IMPORTANT: Self = Self(u32::MAX, u32::MAX, u32::MAX);
+
+    fn is_important(self) -> bool {
+        self.0 & IMPORTANT != 0
+    }
 
     // later layers win among normal declarations and earlier ones among important ones
     fn ranked(self, important: bool, layer: u32) -> Self {
@@ -19825,110 +19581,37 @@ fn parse_attribute_value(source: &str, cursor: &mut usize) -> Result<String, Str
     }
 }
 
-// css fills a missing 0% or 100% keyframe with the element's own value for that property
-fn normalize_keyframe_declarations(
-    declarations: &[Declaration],
-    writing_mode: WritingMode,
-    rtl: bool,
-) -> Vec<Declaration> {
-    let mut normalized: Vec<Declaration> = Vec::with_capacity(declarations.len());
-    let mut put = |property: String, value: String| {
-        if let Some(existing) = normalized
-            .iter_mut()
-            .find(|entry| entry.property == property)
-        {
-            existing.value = value;
-        } else {
-            normalized.push(Declaration {
-                property,
-                value,
-                important: false,
-            });
-        }
-    };
-    for declaration in declarations {
-        for (longhand, value) in expand_declaration_for_motion(
-            &declaration.property,
-            &declaration.value,
-            writing_mode,
-            rtl,
-        ) {
-            put(longhand, value);
+// the stops by the property they set, shorthands first so a longhand beside one wins
+fn keyframe_tracks(stops: &[KeyframeStop], mode: WritingMode, rtl: bool) -> Vec<Track> {
+    let mut shorthands: Vec<Track> = Vec::new();
+    let mut tracks: Vec<Track> = Vec::new();
+    for stop in stops {
+        for declaration in &stop.declarations {
+            let parts =
+                expand_declaration_for_motion(&declaration.property, &declaration.value, mode, rtl);
+            let whole = parts.len() > 1;
+            for (property, value) in parts {
+                let list = if whole && property == declaration.property {
+                    &mut shorthands
+                } else {
+                    &mut tracks
+                };
+                let stops = &mut crate::keyframes::track(list, &property).stops;
+                // later declarations at an offset override earlier ones
+                stops.retain(|earlier| earlier.offset != stop.progress);
+                stops.push(Stop {
+                    offset: stop.progress,
+                    easing: stop.easing.clone(),
+                    composite: stop.composite,
+                    value,
+                });
+            }
         }
     }
-    normalized
+    shorthands.extend(tracks);
+    shorthands
 }
 
-fn with_synthesized_endpoints(
-    keyframes: &Keyframes,
-    base: &BTreeMap<String, String>,
-    custom_properties: &BTreeMap<String, String>,
-    writing_mode: WritingMode,
-    rtl: bool,
-) -> Keyframes {
-    let mut stops: Vec<KeyframeStop> = keyframes
-        .stops
-        .iter()
-        .map(|stop| KeyframeStop {
-            progress: stop.progress,
-            declarations: normalize_keyframe_declarations(&stop.declarations, writing_mode, rtl),
-        })
-        .collect();
-    let animated: Vec<String> = {
-        let mut properties: Vec<String> = stops
-            .iter()
-            .flat_map(|stop| stop.declarations.iter().map(|entry| entry.property.clone()))
-            .collect();
-        properties.sort();
-        properties.dedup();
-        properties
-    };
-    let endpoint = |progress: f32| KeyframeStop {
-        progress,
-        declarations: animated
-            .iter()
-            .filter_map(|property| {
-                if property.starts_with("--") {
-                    return custom_properties
-                        .get(property)
-                        .cloned()
-                        .map(|value| Declaration {
-                            property: property.clone(),
-                            value,
-                            important: false,
-                        });
-                }
-                base.get(property)
-                    .cloned()
-                    .or_else(|| initial_animatable_value(property).map(str::to_string))
-                    .map(|value| Declaration {
-                        property: property.clone(),
-                        value,
-                        important: false,
-                    })
-            })
-            .collect(),
-    };
-    if stops.first().is_none_or(|stop| stop.progress > 0.0) {
-        stops.insert(0, endpoint(0.0));
-    }
-    if stops.last().is_none_or(|stop| stop.progress < 1.0) {
-        stops.push(endpoint(1.0));
-    }
-    Keyframes {
-        name: keyframes.name.clone(),
-        stops,
-    }
-}
-
-fn declaration_pairs(declarations: &[Declaration]) -> Vec<(String, String)> {
-    declarations
-        .iter()
-        .map(|declaration| (declaration.property.clone(), declaration.value.clone()))
-        .collect()
-}
-
-// colors, numbers, lengths and translate transforms blend, anything else steps at the midpoint
 fn parse_keyframes(name: &str, body: &str) -> Option<Keyframes> {
     let name = name.trim().trim_matches(['"', '\'']).trim().to_string();
     if name.is_empty() {
@@ -19940,34 +19623,58 @@ fn parse_keyframes(name: &str, body: &str) -> Option<Keyframes> {
         let open = cursor + relative_open;
         let selector = body[cursor..open].trim().to_ascii_lowercase();
         let close = matching_brace(body, open).ok()?;
-        let declarations =
+        let mut declarations =
             parse_declarations(&body[open + 1..close], Some(&mut Vec::new())).ok()?;
         cursor = close + 1;
-        for stop in selector.split(',') {
-            let stop = stop.trim();
-            let progress = match stop {
-                "from" => 0.0,
-                "to" => 1.0,
-                other => match other.strip_suffix('%') {
-                    Some(percent) => percent.trim().parse::<f32>().ok()? / 100.0,
-                    None => continue,
-                },
-            };
-            stops.push(KeyframeStop {
-                progress: progress.clamp(0.0, 1.0),
-                declarations: declarations.clone(),
-            });
-        }
+        let offsets = selector
+            .split(',')
+            .map(|stop| match stop.trim() {
+                "from" => Some(0.0),
+                "to" => Some(1.0),
+                other => other
+                    .strip_suffix('%')
+                    .and_then(|percent| percent.trim().parse::<f64>().ok())
+                    .map(|percent| percent / 100.0)
+                    .filter(|offset| (0.0..=1.0).contains(offset)),
+            })
+            .collect::<Option<Vec<_>>>();
+        // a rule whose selector is invalid is dropped alone
+        let Some(offsets) = offsets else {
+            continue;
+        };
+        declarations.retain(|declaration| !declaration.important);
+        let own = |property: &str| {
+            declarations
+                .iter()
+                .rfind(|declaration| declaration.property == property)
+                .map(|declaration| first_top_level_item(&declaration.value).to_ascii_lowercase())
+        };
+        let easing = own("animation-timing-function").and_then(|text| parse_timing(&text));
+        let composite = own("animation-composition").and_then(|text| Composite::parse(&text));
+        declarations.retain(|declaration| !declaration.property.starts_with("animation-"));
+        stops.extend(offsets.into_iter().map(|progress| KeyframeStop {
+            progress,
+            easing: easing.clone(),
+            composite,
+            declarations: declarations.clone(),
+        }));
     }
-    if stops.is_empty() {
-        return None;
-    }
-    stops.sort_by(|left, right| {
-        left.progress
-            .partial_cmp(&right.progress)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    Some(Keyframes { name, stops })
+    stops.sort_by(|left, right| left.progress.total_cmp(&right.progress));
+    let logical = stops
+        .iter()
+        .flat_map(|stop| &stop.declarations)
+        .any(|declaration| {
+            let property = &declaration.property;
+            logical_corner_index(property, WritingMode::HorizontalTb, false).is_some()
+                || map_logical_single(property, WritingMode::HorizontalTb, false).is_some()
+                || map_logical_pair(property, WritingMode::HorizontalTb, false).is_some()
+        });
+    Some(Keyframes {
+        tracks: Rc::new(keyframe_tracks(&stops, WritingMode::HorizontalTb, false)),
+        name,
+        stops,
+        logical,
+    })
 }
 
 // transform accepts translate functions, and rotation, scale and skew remain gates
@@ -20017,7 +19724,7 @@ fn add_lengths(left: Length, right: Length) -> Option<Length> {
 }
 
 // transition: <property> <duration> [timing] [delay], repeated for each comma separated entry
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ParsedTransitionItem {
     properties: [Option<AnimatableProperty>; 2],
     duration: u64,
@@ -20081,7 +19788,7 @@ fn parse_transition_shorthand_items(
 
 #[cfg(test)]
 fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
-    let mut transitions = [None; MAX_TRANSITIONS];
+    let mut transitions = [const { None }; MAX_TRANSITIONS];
     let mut next = 0;
     for item in parse_transition_shorthand_items(value, WritingMode::HorizontalTb, false) {
         if item.duration == 0 && item.delay == 0 {
@@ -20103,7 +19810,7 @@ fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
                 property,
                 duration: item.duration,
                 delay: item.delay,
-                timing: item.timing,
+                timing: item.timing.clone(),
             });
             next += 1;
         }
@@ -20127,80 +19834,91 @@ fn rules_use_scroll_timelines(rules: &[Rule]) -> bool {
     })
 }
 
-fn parse_animation(value: &str) -> Option<Animation> {
-    let value = first_top_level_item(value).trim();
-    if value.eq_ignore_ascii_case("none") {
-        return None;
-    }
+// one entry of the animation shorthand and the keyframes it names, if any
+fn parse_animation(value: &str) -> Option<(Option<String>, Animation)> {
     let mut name = None;
-    let mut durations = Vec::new();
-    let mut timing = Timing::EASE;
-    let mut iterations = Some(1.0);
-    let mut alternate = false;
-    let mut reverse = false;
-    let mut fill_backwards = false;
-    let mut fill_forwards = false;
+    let mut times = Vec::new();
+    let mut entry = Animation {
+        name: String::new(),
+        timing: EffectTiming::default(),
+        easing: Timing::EASE,
+        composite: Composite::Replace,
+        paused: false,
+    };
     for token in split_words(value) {
         let lowered = token.to_ascii_lowercase();
-        if let Some(duration) = parse_duration(&lowered) {
-            durations.push(duration);
-            continue;
-        }
-        if let Some(parsed) = parse_timing(&lowered) {
-            timing = parsed;
-            continue;
-        }
-        match lowered.as_str() {
-            "infinite" => iterations = None,
-            "alternate" => {
-                alternate = true;
-                reverse = false;
-            }
-            "alternate-reverse" => {
-                alternate = true;
-                reverse = true;
-            }
-            "reverse" => {
-                alternate = false;
-                reverse = true;
-            }
-            "normal" => {
-                alternate = false;
-                reverse = false;
-            }
-            "forwards" => {
-                fill_forwards = true;
-                fill_backwards = false;
-            }
-            "backwards" => {
-                fill_backwards = true;
-                fill_forwards = false;
-            }
-            "both" => {
-                fill_backwards = true;
-                fill_forwards = true;
-            }
-            "none" | "running" | "paused" | "auto" => {}
-            other => {
-                if let Ok(count) = other.parse::<f32>() {
-                    iterations = Some(count.max(0.0));
-                } else if name.is_none() {
-                    name = Some(token.to_string());
-                }
-            }
+        if let Some(time) = parse_time(&lowered) {
+            times.push(time);
+        } else if let Some(easing) = parse_timing(&lowered) {
+            entry.easing = easing;
+        } else if let Some(iterations) = parse_iterations(&lowered) {
+            entry.timing.iterations = iterations;
+        } else if let Some(direction) = Direction::parse(&lowered) {
+            entry.timing.direction = direction;
+        } else if lowered == "none" || lowered == "auto" {
+            // no fill and no name read the same
+        } else if let Some((backwards, forwards)) = parse_fill(&lowered) {
+            entry.timing.fill_backwards = backwards;
+            entry.timing.fill_forwards = forwards;
+        } else if let Some(paused) = parse_play_state(&lowered) {
+            entry.paused = paused;
+        } else if name.is_none() {
+            name = keyframes_name(token);
+        } else {
+            return None;
         }
     }
-    Some(Animation {
-        name: name?,
-        duration: durations.first().copied().unwrap_or(0),
-        delay: durations.get(1).copied().unwrap_or(0),
-        timing,
-        iterations,
-        alternate,
-        reverse,
-        fill_backwards,
-        fill_forwards,
+    entry.timing.duration = times.first().copied().unwrap_or(0.0);
+    entry.timing.delay = times.get(1).copied().unwrap_or(0.0);
+    (entry.timing.duration >= 0.0 && times.len() <= 2).then_some((name, entry))
+}
+
+fn keyframes_name(item: &str) -> Option<String> {
+    let name = item.trim_matches(['"', '\'']).trim();
+    (!name.eq_ignore_ascii_case("none")).then(|| name.to_string())
+}
+
+fn parse_iterations(value: &str) -> Option<f64> {
+    if value == "infinite" {
+        return Some(f64::INFINITY);
+    }
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|count| count.is_finite() && *count >= 0.0)
+}
+
+// whether an animation holds its first and its last keyframe outside its run
+pub(crate) fn parse_fill(value: &str) -> Option<(bool, bool)> {
+    Some(match value {
+        "none" => (false, false),
+        "forwards" => (false, true),
+        "backwards" => (true, false),
+        "both" => (true, true),
+        _ => return None,
     })
+}
+
+fn parse_play_state(value: &str) -> Option<bool> {
+    match value {
+        "running" => Some(false),
+        "paused" => Some(true),
+        _ => None,
+    }
+}
+
+// milliseconds, which a delay may count backwards
+fn parse_time(value: &str) -> Option<f64> {
+    let (number, scale) = match value.strip_suffix("ms") {
+        Some(number) => (number, 1.0),
+        None => (value.strip_suffix('s')?, 1000.0),
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+        .map(|number| number * scale)
 }
 
 fn parse_duration(value: &str) -> Option<u64> {
@@ -24891,6 +24609,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "align-items",
     "align-self",
     "animation",
+    "animation-composition",
     "animation-delay",
     "animation-direction",
     "animation-duration",
@@ -31082,14 +30801,17 @@ impl CascadeIdentity {
             && delay_entry.is_none()
             && behavior_entry.is_none()
         {
-            return [None; MAX_TRANSITIONS];
+            return [const { None }; MAX_TRANSITIONS];
         }
         let (mut props, mut durations, mut timings, mut delays, mut behaviors) = match shorthand {
             Some((_, _, value)) => {
                 let items = parse_transition_shorthand_items(&value, self.1, self.2);
                 let props = items.iter().map(|item| item.properties).collect::<Vec<_>>();
                 let durations = items.iter().map(|item| item.duration).collect::<Vec<_>>();
-                let timings = items.iter().map(|item| item.timing).collect::<Vec<_>>();
+                let timings = items
+                    .iter()
+                    .map(|item| item.timing.clone())
+                    .collect::<Vec<_>>();
                 let delays = items.iter().map(|item| item.delay).collect::<Vec<_>>();
                 let behaviors = items.iter().map(|item| item.behavior).collect::<Vec<_>>();
                 (props, durations, timings, delays, behaviors)
@@ -31118,7 +30840,7 @@ impl CascadeIdentity {
             behaviors = parse_transition_behavior_list(&value);
         }
         if props.is_empty() || durations.is_empty() {
-            return [None; MAX_TRANSITIONS];
+            return [const { None }; MAX_TRANSITIONS];
         }
         if timings.is_empty() {
             timings.push(Timing::EASE);
@@ -31132,7 +30854,7 @@ impl CascadeIdentity {
         let mut collected = Vec::with_capacity(props.len());
         for (index, targets) in props.into_iter().enumerate() {
             let duration = durations[index % durations.len()];
-            let timing = timings[index % timings.len()];
+            let timing = &timings[index % timings.len()];
             let delay = delays[index % delays.len()];
             let behavior = behaviors[index % behaviors.len()];
             for property in targets.into_iter().flatten() {
@@ -31150,26 +30872,26 @@ impl CascadeIdentity {
                     property,
                     duration,
                     delay,
-                    timing,
+                    timing: timing.clone(),
                 });
             }
         }
         // reverse before truncating so the last matching css transition entries win
         collected.reverse();
         collected.truncate(MAX_TRANSITIONS);
-        let mut out = [None; MAX_TRANSITIONS];
+        let mut out = [const { None }; MAX_TRANSITIONS];
         for (slot, item) in out.iter_mut().zip(collected) {
             *slot = Some(item);
         }
         out
     }
 
-    pub(crate) fn animation(
+    pub(crate) fn animations(
         &self,
         custom_properties: Option<&BTreeMap<String, String>>,
-    ) -> Option<Animation> {
+    ) -> Vec<Animation> {
         if !self.0.contains_key("animation") && !self.0.contains_key("animation-name") {
-            return None;
+            return Vec::new();
         }
         let cutoff = self.all_cutoff();
         let mut entries = [
@@ -31181,6 +30903,8 @@ impl CascadeIdentity {
             "animation-iteration-count",
             "animation-direction",
             "animation-fill-mode",
+            "animation-play-state",
+            "animation-composition",
         ]
         .into_iter()
         .filter_map(|property| {
@@ -31188,9 +30912,6 @@ impl CascadeIdentity {
                 .map(|(rank, order, value)| (rank, order, property, value))
         })
         .collect::<Vec<_>>();
-        if entries.is_empty() {
-            return None;
-        }
         entries.sort_unstable_by_key(|(rank, order, _, _)| (*rank, *order));
         let mut builder = AnimationBuilder::default();
         for (_, _, property, value) in entries {
@@ -31200,17 +30921,18 @@ impl CascadeIdentity {
     }
 }
 
+// the animation longhands of an element, each a list the names cycle through
 #[derive(Default)]
 struct AnimationBuilder {
-    animation: Option<Animation>,
-    duration: Option<u64>,
-    delay: Option<u64>,
-    timing: Option<Timing>,
-    iterations: Option<Option<f32>>,
-    alternate: Option<bool>,
-    reverse: Option<bool>,
-    fill_backwards: Option<bool>,
-    fill_forwards: Option<bool>,
+    names: Vec<Option<String>>,
+    durations: Vec<f64>,
+    delays: Vec<f64>,
+    easings: Vec<Timing>,
+    iterations: Vec<f64>,
+    directions: Vec<Direction>,
+    fills: Vec<(bool, bool)>,
+    paused: Vec<bool>,
+    composites: Vec<Composite>,
 }
 
 fn first_top_level_item(value: &str) -> &str {
@@ -31228,175 +30950,105 @@ fn first_top_level_item(value: &str) -> &str {
 
 impl AnimationBuilder {
     fn apply(&mut self, property: &str, value: &str) -> bool {
-        let wide = css_wide_keyword(value).is_some();
+        // a list with an entry that does not parse is no declaration at all, and a css-wide
+        // keyword leaves the initial value an empty list stands for
+        fn list<T>(target: &mut Vec<T>, value: &str, parse: impl Fn(&str) -> Option<T>) {
+            if css_wide_keyword(value).is_some() {
+                target.clear();
+            } else if let Some(parsed) = split_top_level(value)
+                .into_iter()
+                .map(|item| parse(item.trim()))
+                .collect()
+            {
+                *target = parsed;
+            }
+        }
+        let lowered = |item: &str| item.to_ascii_lowercase();
         match property {
             "animation" => {
-                self.animation = if wide { None } else { parse_animation(value) };
-                self.duration = None;
-                self.delay = None;
-                self.timing = None;
-                self.iterations = None;
-                self.alternate = None;
-                self.reverse = None;
-                self.fill_backwards = None;
-                self.fill_forwards = None;
-                true
-            }
-            "animation-name" => {
-                let first = first_top_level_item(value);
-                if wide || first.is_empty() || first.eq_ignore_ascii_case("none") {
-                    self.animation = None;
-                } else if let Some(animation) = &mut self.animation {
-                    animation.name = first.to_string();
+                let entries = if css_wide_keyword(value).is_some() {
+                    Some(Vec::new())
                 } else {
-                    self.animation = Some(Animation {
-                        name: first.to_string(),
-                        duration: 0,
-                        delay: 0,
-                        timing: Timing::EASE,
-                        iterations: Some(1.0),
-                        alternate: false,
-                        reverse: false,
-                        fill_backwards: false,
-                        fill_forwards: false,
-                    });
-                }
-                true
-            }
-            "animation-duration" => {
-                if wide {
-                    self.duration = Some(0);
-                } else {
-                    let first = first_top_level_item(value).to_ascii_lowercase();
-                    if first == "auto" {
-                        self.duration = Some(0);
-                    } else if let Some(duration) = parse_duration(&first) {
-                        self.duration = Some(duration);
+                    split_top_level(value)
+                        .into_iter()
+                        .map(parse_animation)
+                        .collect::<Option<Vec<_>>>()
+                };
+                if let Some(entries) = entries {
+                    *self = Self::default();
+                    for (name, entry) in entries {
+                        self.names.push(name);
+                        self.durations.push(entry.timing.duration);
+                        self.delays.push(entry.timing.delay);
+                        self.easings.push(entry.easing);
+                        self.iterations.push(entry.timing.iterations);
+                        self.directions.push(entry.timing.direction);
+                        self.fills
+                            .push((entry.timing.fill_backwards, entry.timing.fill_forwards));
+                        self.paused.push(entry.paused);
                     }
                 }
-                true
             }
-            "animation-delay" => {
-                if wide {
-                    self.delay = Some(0);
-                } else if let Some(delay) =
-                    parse_duration(&first_top_level_item(value).to_ascii_lowercase())
-                {
-                    self.delay = Some(delay);
-                }
-                true
-            }
-            "animation-timing-function" => {
-                if wide {
-                    self.timing = Some(Timing::EASE);
-                } else if let Some(timing) =
-                    parse_timing(&first_top_level_item(value).to_ascii_lowercase())
-                {
-                    self.timing = Some(timing);
-                }
-                true
-            }
-            "animation-iteration-count" => {
-                if wide {
-                    self.iterations = Some(Some(1.0));
+            "animation-name" => list(&mut self.names, value, |item| {
+                (!item.is_empty()).then(|| keyframes_name(item))
+            }),
+            "animation-duration" => list(&mut self.durations, value, |item| {
+                if item.eq_ignore_ascii_case("auto") {
+                    Some(0.0)
                 } else {
-                    let first = first_top_level_item(value).to_ascii_lowercase();
-                    if first == "infinite" {
-                        self.iterations = Some(None);
-                    } else if let Ok(count) = first.parse::<f32>()
-                        && count.is_finite()
-                        && count >= 0.0
-                    {
-                        self.iterations = Some(Some(count));
-                    }
+                    parse_time(&lowered(item)).filter(|time| *time >= 0.0)
                 }
-                true
-            }
-            "animation-direction" => {
-                if wide {
-                    self.alternate = Some(false);
-                    self.reverse = Some(false);
-                } else {
-                    match first_top_level_item(value).to_ascii_lowercase().as_str() {
-                        "alternate" => {
-                            self.alternate = Some(true);
-                            self.reverse = Some(false);
-                        }
-                        "alternate-reverse" => {
-                            self.alternate = Some(true);
-                            self.reverse = Some(true);
-                        }
-                        "reverse" => {
-                            self.alternate = Some(false);
-                            self.reverse = Some(true);
-                        }
-                        "normal" => {
-                            self.alternate = Some(false);
-                            self.reverse = Some(false);
-                        }
-                        _ => {}
-                    }
-                }
-                true
-            }
+            }),
+            "animation-delay" => list(&mut self.delays, value, |item| parse_time(&lowered(item))),
+            "animation-timing-function" => list(&mut self.easings, value, parse_timing),
+            "animation-iteration-count" => list(&mut self.iterations, value, |item| {
+                parse_iterations(&lowered(item))
+            }),
+            "animation-direction" => list(&mut self.directions, value, |item| {
+                Direction::parse(&lowered(item))
+            }),
             "animation-fill-mode" => {
-                if wide {
-                    self.fill_backwards = Some(false);
-                    self.fill_forwards = Some(false);
-                } else {
-                    match first_top_level_item(value).to_ascii_lowercase().as_str() {
-                        "none" => {
-                            self.fill_backwards = Some(false);
-                            self.fill_forwards = Some(false);
-                        }
-                        "forwards" => {
-                            self.fill_backwards = Some(false);
-                            self.fill_forwards = Some(true);
-                        }
-                        "backwards" => {
-                            self.fill_backwards = Some(true);
-                            self.fill_forwards = Some(false);
-                        }
-                        "both" => {
-                            self.fill_backwards = Some(true);
-                            self.fill_forwards = Some(true);
-                        }
-                        _ => {}
-                    }
-                }
-                true
+                list(&mut self.fills, value, |item| parse_fill(&lowered(item)));
             }
-            _ => false,
+            "animation-play-state" => list(&mut self.paused, value, |item| {
+                parse_play_state(&lowered(item))
+            }),
+            "animation-composition" => list(&mut self.composites, value, |item| {
+                Composite::parse(&lowered(item))
+            }),
+            _ => return false,
         }
+        true
     }
 
-    fn finish(self) -> Option<Animation> {
-        let mut animation = self.animation?;
-        if let Some(duration) = self.duration {
-            animation.duration = duration;
+    fn finish(self) -> Vec<Animation> {
+        fn cycled<T: Clone>(list: &[T], index: usize, initial: T) -> T {
+            list.get(index % list.len().max(1))
+                .cloned()
+                .unwrap_or(initial)
         }
-        if let Some(delay) = self.delay {
-            animation.delay = delay;
-        }
-        if let Some(timing) = self.timing {
-            animation.timing = timing;
-        }
-        if let Some(iterations) = self.iterations {
-            animation.iterations = iterations;
-        }
-        if let Some(alternate) = self.alternate {
-            animation.alternate = alternate;
-        }
-        if let Some(reverse) = self.reverse {
-            animation.reverse = reverse;
-        }
-        if let Some(fill_backwards) = self.fill_backwards {
-            animation.fill_backwards = fill_backwards;
-        }
-        if let Some(fill_forwards) = self.fill_forwards {
-            animation.fill_forwards = fill_forwards;
-        }
-        Some(animation)
+        self.names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                let (fill_backwards, fill_forwards) = cycled(&self.fills, index, (false, false));
+                Some(Animation {
+                    name: name.clone()?,
+                    timing: EffectTiming {
+                        delay: cycled(&self.delays, index, 0.0),
+                        duration: cycled(&self.durations, index, 0.0),
+                        iterations: cycled(&self.iterations, index, 1.0),
+                        direction: cycled(&self.directions, index, Direction::Normal),
+                        fill_backwards,
+                        fill_forwards,
+                        ..EffectTiming::default()
+                    },
+                    easing: cycled(&self.easings, index, Timing::EASE),
+                    composite: cycled(&self.composites, index, Composite::Replace),
+                    paused: cycled(&self.paused, index, false),
+                })
+            })
+            .collect()
     }
 }
 
@@ -31979,6 +31631,10 @@ pub(crate) fn inherited_custom_properties<'a>(
     });
     let owner = owner?;
     state.custom_properties.get(&owner).map(|map| &**map)
+}
+
+fn substituted(value: &str, properties: &BTreeMap<String, String>) -> Option<String> {
+    resolve_custom_value(value, properties).map(Cow::into_owned)
 }
 
 fn resolve_custom_value<'a>(
@@ -36351,6 +36007,16 @@ mod tests {
         (document, parent)
     }
 
+    // an element alone in its document at a time, running an animation since the page began
+    fn animating(element: &Element, name: &str, clock: u64) -> StyleState {
+        let runs = vec![(name.to_string(), EffectClock::from(0.0))];
+        StyleState {
+            clock,
+            animation_clocks: Shared::new([(placed(element, &[]).1, runs)].into_iter().collect()),
+            ..StyleState::default()
+        }
+    }
+
     fn context<'a>(placed: &'a (Document, NodeId), state: &'a StyleState) -> StyleContext<'a> {
         document_context(&placed.0, placed.1, state)
     }
@@ -36725,10 +36391,7 @@ mod tests {
             let before = clock_reads();
             stylesheet.style_for(context(
                 &placed(&view, &[]),
-                &StyleState {
-                    clock,
-                    ..StyleState::default()
-                },
+                &animating(&view, "view-in", clock),
             ));
             clock_reads() != before
         };
@@ -36749,9 +36412,8 @@ mod tests {
                 stylesheet.style_for(context(
                     &placed(bar, &[]),
                     &StyleState {
-                        clock,
                         reduced_motion,
-                        ..StyleState::default()
+                        ..animating(bar, "slide", clock)
                     },
                 ))
             };
@@ -36776,13 +36438,7 @@ mod tests {
             .expect("stylesheet should parse");
             let opacity_at = |clock: u64| {
                 stepped
-                    .style_for(context(
-                        &placed(bar, &[]),
-                        &StyleState {
-                            clock,
-                            ..StyleState::default()
-                        },
-                    ))
+                    .style_for(context(&placed(bar, &[]), &animating(bar, "fade", clock)))
                     .opacity
             };
             assert_eq!(opacity_at(100), 1.0);
@@ -36795,14 +36451,8 @@ mod tests {
                 "@keyframes grow { from { width: 10px } to { width: 20px } } .bar { animation: grow 100ms linear }",
             )
             .expect("stylesheet should parse");
-            let ended = once.style_for(context(
-                &placed(bar, &[]),
-                &StyleState {
-                    clock: 5_000,
-                    ..StyleState::default()
-                },
-            ));
-            assert_eq!(ended.width.resolve(0.0, 16.0), Some(20.0));
+            let ended = once.style_for(context(&placed(bar, &[]), &animating(bar, "grow", 5_000)));
+            assert_eq!(ended.width, Length::Auto);
         }
 
         let mut bar = Element::new("div");
@@ -36810,6 +36460,30 @@ mod tests {
         check_slide(&bar);
         check_stepped(&bar);
         check_once(&bar);
+    }
+
+    #[test]
+    fn animations_build_on_the_value_beneath_them_and_read_custom_properties_as_they_move() {
+        let width_at = |keyframes: &str, rest: &str, clock: u64| {
+            let sheet = format!(
+                "@keyframes move {{ {keyframes} }} .bar {{ width: 100px; animation: move 1000ms linear; {rest} }}"
+            );
+            let mut bar = Element::new("div");
+            bar.attrs.insert("class".to_string(), "bar".to_string());
+            let style = Stylesheet::parse(&sheet)
+                .expect("stylesheet should parse")
+                .style_for(context(&placed(&bar, &[]), &animating(&bar, "move", clock)));
+            style.width.resolve(0.0, 16.0)
+        };
+        let grow = "from { width: 0px } to { width: 200px }";
+        assert_eq!(width_at(grow, "", 250), Some(50.0));
+        let add = "animation-composition: add";
+        assert_eq!(width_at(grow, add, 250), Some(150.0));
+        assert_eq!(width_at("to { width: 200px }", "", 500), Some(150.0));
+        let read = "from { --x: 0px; width: var(--x) } to { --x: 10px; width: calc(var(--x) * 2) }";
+        assert_eq!(width_at(read, "", 250), Some(0.0));
+        assert_eq!(width_at(read, "", 500), Some(15.0));
+        assert_eq!(width_at(grow, "width: 7px !important", 500), Some(7.0));
     }
 
     #[test]
@@ -36822,13 +36496,7 @@ mod tests {
             .expect("stylesheet should parse");
             let translate_at = |clock: u64| {
                 stylesheet
-                    .style_for(context(
-                        &placed(bar, &[]),
-                        &StyleState {
-                            clock,
-                            ..StyleState::default()
-                        },
-                    ))
+                    .style_for(context(&placed(bar, &[]), &animating(bar, "slide", clock)))
                     .translate
             };
             assert_eq!(translate_at(250), (Length::px(20.0), Length::px(0.0)));
@@ -36843,10 +36511,7 @@ mod tests {
             .expect("stylesheet should parse")
             .style_for(context(
                 &placed(bar, &[]),
-                &StyleState {
-                    clock: 500,
-                    ..StyleState::default()
-                },
+                &animating(bar, "drift", 500),
             ));
             let (x, y) = stepped.translate;
             assert_eq!(x.resolve(200.0, 16.0), Some(40.0));
@@ -36904,34 +36569,6 @@ mod tests {
     }
 
     #[test]
-    fn animations_report_when_their_output_next_changes() {
-        let animation = |timing: Timing, iterations: Option<f32>| Animation {
-            name: "blink".to_string(),
-            duration: 1000,
-            delay: 200,
-            timing,
-            iterations,
-            alternate: false,
-            reverse: false,
-            fill_backwards: false,
-            fill_forwards: false,
-        };
-        let stepped = animation(Timing::Steps(2, StepPosition::End), None);
-        assert_eq!(stepped.next_change(50), Some(150), "waits out the delay");
-        assert_eq!(stepped.next_change(200), Some(500));
-        assert_eq!(stepped.next_change(950), Some(250));
-        assert_eq!(stepped.next_change(1300), Some(400));
-        assert_eq!(animation(Timing::Linear, None).next_change(600), Some(0));
-        let once = animation(Timing::Steps(4, StepPosition::End), Some(1.0));
-        assert_eq!(once.next_change(1100), Some(100));
-        assert_eq!(
-            once.next_change(1200),
-            None,
-            "a finished animation never changes"
-        );
-    }
-
-    #[test]
     fn timing_functions_follow_their_curves_and_step_positions() {
         let close = |left: f32, right: f32| (left - right).abs() < 1e-3;
         assert!(
@@ -36966,7 +36603,7 @@ mod tests {
     #[test]
     fn transition_all_is_one_entry_that_covers_every_property() {
         let transitions = parse_transitions("all 200ms ease-out, opacity 1s 50ms steps(2)");
-        let first = transitions[0].expect("all");
+        let first = transitions[0].as_ref().expect("all");
         assert_eq!(first.property, AnimatableProperty::All);
         assert!(
             first
@@ -36975,7 +36612,7 @@ mod tests {
                 .any(|property| property == AnimatableProperty::Transform)
         );
         assert!(first.property.expand().count() > 30);
-        let second = transitions[1].expect("opacity");
+        let second = transitions[1].as_ref().expect("opacity");
         assert_eq!(
             (second.property, second.duration, second.delay),
             (AnimatableProperty::Opacity, 1000, 50)
@@ -36983,7 +36620,10 @@ mod tests {
         assert_eq!(second.timing, Timing::Steps(2, StepPosition::End));
         // a shorthand entry without a property name applies to all of them
         assert_eq!(
-            parse_transitions("300ms")[0].expect("bare").property,
+            parse_transitions("300ms")[0]
+                .as_ref()
+                .expect("bare")
+                .property,
             AnimatableProperty::All
         );
     }

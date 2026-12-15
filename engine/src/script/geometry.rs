@@ -987,7 +987,7 @@ impl ScriptRuntime {
         state.forced_colors = extras.forced_colors;
         state.clock = self.clock;
         state.transitions = extras.transitions.clone();
-        state.animation_starts = extras.animation_starts.clone();
+        state.animation_clocks = extras.animation_clocks.clone();
         state.image_sizes = extras.image_sizes.clone();
         // a canvas and a video know their own sizes before the page has first laid out
         let lists = self.element_lists();
@@ -1140,7 +1140,7 @@ impl ScriptRuntime {
         };
         for name in names {
             let vt_name = crate::css::ViewTransitionName::intern(name);
-            let mut inherited = default_timing;
+            let mut inherited = default_timing.clone();
             for (idx, pseudo) in pseudos_for(vt_name).into_iter().enumerate() {
                 let (_, dur, del, tim, custom) = inputs.stylesheet.view_transition_pseudo_style(
                     &document,
@@ -1151,7 +1151,7 @@ impl ScriptRuntime {
                     0,
                     parent.clone(),
                     &state,
-                    inherited,
+                    &inherited,
                 );
                 if custom || dur != default_timing.0 || del != 0 {
                     has_author_rule = true;
@@ -2006,7 +2006,7 @@ impl ScriptRuntime {
                 None => stylesheet.computed_style(document, node, state)?,
             };
             let declared_as = |target: NodeId, pseudo| {
-                stylesheet.declared_values(crate::css::StyleContext {
+                stylesheet.current_values(crate::css::StyleContext {
                     document,
                     node: target,
                     pseudo,
@@ -2336,7 +2336,7 @@ impl ScriptRuntime {
         let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             document.element(node)?;
             let declared = |target: NodeId| {
-                stylesheet.declared_values(crate::css::StyleContext {
+                stylesheet.current_values(crate::css::StyleContext {
                     document,
                     node: target,
                     pseudo: None,

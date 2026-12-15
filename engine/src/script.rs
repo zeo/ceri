@@ -1263,8 +1263,6 @@ enum Builtin {
     Btoa,
     CreateImageBitmap,
     WindowPostMessage,
-    // a function that hands back the same value each call
-    ReturnValue(Rc<Value>),
     ElementAnimate(ElementHandle),
     ElementGetAnimations(ElementHandle),
     DocumentGetAnimations,
@@ -3546,6 +3544,9 @@ impl ScriptRuntime {
             _ => true,
         });
         self.attribute_handlers.retain(|(node, _), _| !gone(*node));
+        for animation in self.animations.playing_on(gone) {
+            self.held_targets.remove(&animation);
+        }
         self.custom_states.retain(|node, _| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
         self.control_values.retain(|node, _| !gone(*node));
@@ -10401,7 +10402,6 @@ impl ScriptRuntime {
             | Builtin::FileListItem(_)
             | Builtin::CreateImageBitmap
             | Builtin::WindowPostMessage
-            | Builtin::ReturnValue(_)
             | Builtin::ElementAnimate(_)
             | Builtin::ElementGetAnimations(_)
             | Builtin::DocumentGetAnimations
@@ -11776,10 +11776,11 @@ impl ScriptRuntime {
             }
             Builtin::CreateImageBitmap => self.create_image_bitmap(&arguments),
             Builtin::WindowPostMessage => self.post_window_message(&arguments),
-            Builtin::ReturnValue(value) => Ok((*value).clone()),
             Builtin::ElementAnimate(handle) => self.animate_element(handle.id, &arguments),
-            Builtin::ElementGetAnimations(handle) => Ok(self.animations_of(Some(handle.id))),
-            Builtin::DocumentGetAnimations => Ok(self.animations_of(None)),
+            Builtin::ElementGetAnimations(handle) => {
+                self.animations_of(Some(handle.id), arguments.first())
+            }
+            Builtin::DocumentGetAnimations => self.animations_of(None, None),
             // a string of bytes, one to a character, to base64 and back
             Builtin::Btoa => {
                 let text =

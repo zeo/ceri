@@ -597,6 +597,7 @@ static INTERFACES: &[Interface] = &[
             ("styleSheets", ReadOnly),
             ("adoptedStyleSheets", ReadWrite),
             ("fonts", ReadOnly),
+            ("timeline", ReadOnly),
             ("fullscreenElement", ReadOnly),
             ("fullscreenEnabled", ReadOnly),
             ("fullscreen", ReadOnly),
@@ -2741,6 +2742,7 @@ impl ScriptRuntime {
                     Value::Promise(self.rejected_promise("Document not active"))
                 }
             }
+            ("timeline", Access::Get) if on_document => self.document_timeline(),
             ("fullscreenElement", Access::Get) if on_document => {
                 let element = self.fullscreen_element;
                 self.optional_node(element)

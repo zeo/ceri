@@ -4875,7 +4875,8 @@ mod tests {
         assert!(!quiet.frame_requested, "nothing changes between steps");
         assert!(host.render().expect("frame").is_none());
         let wake = host.next_wake().expect("the next step is due");
-        assert!(wake > 500, "{wake}");
+        // the two steps fall between each keyframe and the next
+        assert_eq!(wake, 368);
         let step = host
             .input(InputEvent::AdvanceTime(wake))
             .expect("tick to the step");

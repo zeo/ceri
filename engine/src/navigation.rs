@@ -6,6 +6,7 @@ use crate::dom::{AccessibilityNode, Document, NodeId, ScriptSource, StylesheetSo
 use crate::font::FontSet;
 use crate::hashing::HashMap;
 use crate::image::Image;
+use crate::keyframes::{EffectClock, Phase};
 use crate::layout::{
     ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
 };
@@ -1357,9 +1358,10 @@ pub struct Browser {
     cursor: crate::css::Cursor,
     transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
     declared: BTreeMap<(NodeId, AnimatableProperty), String>,
-    // each element's running keyframe animation, so it plays from when it was applied
-    animations: BTreeMap<NodeId, AnimationRun>,
-    animation_starts: Shared<BTreeMap<NodeId, u64>>,
+    // each element's css animations in the order it lists them, so they play from when they
+    // were applied
+    animations: BTreeMap<NodeId, Vec<AnimationRun>>,
+    animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
     motion_clock: Option<u64>,
     // what the last motion sample read: the document identity, rules and selector versions,
     // the sheet, the state without the clock and the viewport, so a frame that changed none
@@ -1462,7 +1464,7 @@ impl LayoutKey {
             ),
             (
                 last.transitions != next.transitions
-                    || last.animation_starts != next.animation_starts
+                    || last.animation_clocks != next.animation_clocks
                     || last.script_animations != next.script_animations,
                 "frame: layout key moved by motion",
             ),
@@ -1531,50 +1533,122 @@ struct MotionNode {
 }
 
 struct AnimationRun {
-    name: String,
-    started: u64,
-    delay: u64,
-    iteration: u64,
-    began: bool,
-    ended: bool,
-    // the timing it runs by, so a frame that rescans nothing can still move it on
     animation: crate::css::Animation,
+    clock: EffectClock,
+    // where the last look found it, none before the first
+    phase: Option<Phase>,
+    iteration: f64,
 }
 
 impl AnimationRun {
-    // the start, iteration and end it has passed by the clock time
+    fn new(animation: crate::css::Animation, now: f64) -> Self {
+        let mut clock = EffectClock::from(now);
+        if animation.paused {
+            clock.pause(now);
+        }
+        Self {
+            animation,
+            clock,
+            phase: None,
+            iteration: 0.0,
+        }
+    }
+
+    // the same entry of the element's list as it is declared now
+    fn update(&mut self, animation: crate::css::Animation, now: f64) {
+        match (self.animation.paused, animation.paused) {
+            (false, true) => self.clock.pause(now),
+            (true, false) => self.clock.resume(now),
+            _ => {}
+        }
+        self.animation = animation;
+    }
+
+    // whether time alone changes nothing about it
+    fn settled(&self) -> bool {
+        self.phase == Some(Phase::After) || (self.phase.is_some() && self.clock.held.is_some())
+    }
+
+    // the starts, iterations and ends it has passed by the clock time
     fn advance(&mut self, node: NodeId, clock: u64, events: &mut Vec<MotionEvent>) {
-        let elapsed = clock.saturating_sub(self.started);
-        if !self.began && elapsed >= self.animation.delay {
-            self.began = true;
+        let timing = &self.animation.timing;
+        let local = self.clock.local(clock as f64);
+        let phase = timing.phase(local, self.clock.rate);
+        let active = timing.active_duration();
+        let iteration = if phase == Phase::Active && timing.duration > 0.0 {
+            ((local - timing.delay) / timing.duration).floor()
+        } else {
+            self.iteration
+        };
+        let first = (-timing.delay).clamp(0.0, active);
+        let mut event = |kind, elapsed| {
+            events.push(MotionEvent::animation(node, &self.animation, kind, elapsed));
+        };
+        match (self.phase.unwrap_or(Phase::Before), phase) {
+            (Phase::Before, Phase::Active) => event("animationstart", first),
+            (Phase::Before, Phase::After) => {
+                event("animationstart", first);
+                event("animationend", active);
+            }
+            (Phase::Active, Phase::Active) if iteration != self.iteration => {
+                event("animationiteration", iteration * timing.duration);
+            }
+            (Phase::Active, Phase::After) => event("animationend", active),
+            (Phase::Active, Phase::Before) => event("animationend", 0.0),
+            (Phase::After, Phase::Active) => event("animationstart", active),
+            (Phase::After, Phase::Before) => {
+                event("animationstart", active);
+                event("animationend", 0.0);
+            }
+            _ => {}
+        }
+        self.phase = Some(phase);
+        self.iteration = iteration;
+    }
+
+    fn cancel(&self, node: NodeId, clock: u64, events: &mut Vec<MotionEvent>) {
+        if self.phase != Some(Phase::After) {
+            let timing = &self.animation.timing;
+            let elapsed = (self.clock.local(clock as f64) - timing.delay).max(0.0);
             events.push(MotionEvent::animation(
-                &node,
-                self,
-                "animationstart",
-                self.started + self.delay,
+                node,
+                &self.animation,
+                "animationcancel",
+                elapsed,
             ));
         }
-        let (duration, delay) = (self.animation.duration, self.animation.delay);
-        if self.began && !self.ended && duration > 0 {
-            let active = elapsed.saturating_sub(delay);
-            let current = active / duration;
-            let finished = self
-                .animation
-                .iterations
-                .is_some_and(|iterations| active as f32 >= iterations * duration as f32);
-            if finished {
-                self.ended = true;
-                events.push(MotionEvent::animation(&node, self, "animationend", clock));
-            } else if current > self.iteration {
-                self.iteration = current;
-                events.push(MotionEvent::animation(
-                    &node,
-                    self,
-                    "animationiteration",
-                    clock,
-                ));
+    }
+}
+
+// an element's animations as it lists them now: one keeps running under its name, matched
+// from the end of the list as css has it, and the rest are cancelled or begun
+fn update_runs(
+    runs: &mut Vec<AnimationRun>,
+    animations: Vec<crate::css::Animation>,
+    node: NodeId,
+    clock: u64,
+    events: &mut Vec<MotionEvent>,
+) {
+    let mut earlier = std::mem::take(runs);
+    for animation in animations.into_iter().rev() {
+        let kept = earlier
+            .iter()
+            .rposition(|run| run.animation.name == animation.name)
+            .map(|at| earlier.remove(at));
+        runs.push(match kept {
+            Some(mut run) => {
+                run.update(animation, clock as f64);
+                run
             }
-        }
+            None => AnimationRun::new(animation, clock as f64),
+        });
+    }
+    runs.reverse();
+    for run in earlier {
+        run.cancel(node, clock, events);
+    }
+    for run in runs {
+        run.advance(node, clock, events);
     }
 }
 
@@ -1600,12 +1674,17 @@ impl MotionEvent {
         }
     }
 
-    fn animation(node: &NodeId, run: &AnimationRun, kind: &'static str, clock: u64) -> Self {
+    fn animation(
+        node: NodeId,
+        animation: &crate::css::Animation,
+        kind: &'static str,
+        elapsed: f64,
+    ) -> Self {
         Self {
-            node: *node,
+            node,
             kind,
-            name: run.name.clone(),
-            elapsed: clock.saturating_sub(run.started + run.delay) as f64 / 1000.0,
+            name: animation.name.clone(),
+            elapsed: elapsed / 1000.0,
         }
     }
 }
@@ -1809,7 +1888,7 @@ impl Browser {
             transitions: Shared::default(),
             declared: BTreeMap::new(),
             animations: BTreeMap::new(),
-            animation_starts: Shared::default(),
+            animation_clocks: Shared::default(),
             motion_clock: None,
             motion_read: None,
             motion_since: 0,
@@ -2798,14 +2877,14 @@ impl Browser {
             self.transitions = Shared::default();
             self.declared.clear();
             self.animations.clear();
-            self.animation_starts = Shared::default();
+            self.animation_clocks = Shared::default();
             self.motion_read = None;
             self.motion_since = 0;
             self.motion_nodes.clear();
             self.motion_custom = Shared::default();
             let mut inputs = page.layout_inputs.borrow_mut();
             inputs.extras.transitions = Shared::default();
-            inputs.extras.animation_starts = Shared::default();
+            inputs.extras.animation_clocks = Shared::default();
             return Ok(false);
         }
         let clock = page.runtime.now();
@@ -2835,14 +2914,21 @@ impl Browser {
         // the declared values can only differ when something they read did, and a frame with
         // nothing in motion has no event to fire either
         let unchanged = self.motion_read.as_ref() == Some(&read);
-        let settled = self.transitions.is_empty() && self.animations.values().all(|run| run.ended);
+        let settled = self.transitions.is_empty()
+            && self
+                .animations
+                .values()
+                .flatten()
+                .all(AnimationRun::settled);
         if settled && unchanged {
             return Ok(false);
         }
         if unchanged {
             let mut events = Vec::new();
-            for (node, run) in &mut self.animations {
-                run.advance(*node, clock, &mut events);
+            for (node, runs) in &mut self.animations {
+                for run in runs {
+                    run.advance(*node, clock, &mut events);
+                }
             }
             if !self.transitions.is_empty() {
                 let mut expired = false;
@@ -2931,9 +3017,11 @@ impl Browser {
                             continue;
                         }
                         seen.extend(last.keys.iter().copied());
-                        if let Some(run) = self.animations.get_mut(&node) {
+                        if let Some(runs) = self.animations.get_mut(&node) {
                             seen_animations.insert(node);
-                            run.advance(node, clock, &mut events);
+                            for run in runs {
+                                run.advance(node, clock, &mut events);
+                            }
                         }
                         scanned.insert(node, last);
                     }
@@ -2968,7 +3056,7 @@ impl Browser {
             (usize, usize),
             [Option<crate::css::Transition>; crate::css::MAX_TRANSITIONS],
         > = HashMap::default();
-        let mut parsed_animations: HashMap<(usize, usize), Option<crate::css::Animation>> =
+        let mut parsed_animations: HashMap<(usize, usize), Vec<crate::css::Animation>> =
             HashMap::default();
         for node in candidates {
             let context = StyleContext {
@@ -2988,9 +3076,11 @@ impl Browser {
                 && last.cascade == identity
             {
                 seen.extend(last.keys.iter().copied());
-                if let Some(run) = self.animations.get_mut(&node) {
+                if let Some(runs) = self.animations.get_mut(&node) {
                     seen_animations.insert(node);
-                    run.advance(node, clock, &mut events);
+                    for run in runs {
+                        run.advance(node, clock, &mut events);
+                    }
                 }
                 scanned.insert(node, last);
                 continue;
@@ -3002,9 +3092,10 @@ impl Browser {
                 identity.ptr(),
                 custom_properties.map_or(0, |props| std::ptr::from_ref(props) as usize),
             );
-            let transitions = *parsed_transitions
+            let transitions = parsed_transitions
                 .entry(parse_key)
-                .or_insert_with(|| identity.transitions(custom_properties));
+                .or_insert_with(|| identity.transitions(custom_properties))
+                .clone();
             for transition in transitions.into_iter().flatten() {
                 for property in transition.property.expand() {
                     let Some(value) = identity.value(property.name(), custom_properties) else {
@@ -3038,7 +3129,7 @@ impl Browser {
                                             .saturating_add(transition.duration),
                                         delay: transition.delay,
                                         duration: transition.duration,
-                                        timing: transition.timing,
+                                        timing: transition.timing.clone(),
                                     },
                                 );
                                 events.push(MotionEvent::transition(&key, "transitionrun", 0));
@@ -3059,39 +3150,23 @@ impl Browser {
                     self.declared.insert(key, value.into_owned());
                 }
             }
-            let animation = parsed_animations
+            let animations = parsed_animations
                 .entry(parse_key)
-                .or_insert_with(|| identity.animation(custom_properties))
+                .or_insert_with(|| {
+                    let mut animations = identity.animations(custom_properties);
+                    animations.retain(|animation| stylesheet.has_keyframes(&animation.name));
+                    animations
+                })
                 .clone();
-            if let Some(animation) =
-                animation.filter(|animation| stylesheet.has_keyframes(&animation.name))
-            {
+            if !animations.is_empty() {
                 seen_animations.insert(node);
-                if self
-                    .animations
-                    .get(&node)
-                    .is_some_and(|run| run.name != animation.name)
-                    && let Some(replaced) = self.animations.remove(&node)
-                    && !replaced.ended
-                {
-                    events.push(MotionEvent::animation(
-                        &node,
-                        &replaced,
-                        "animationcancel",
-                        clock,
-                    ));
-                }
-                let run = self.animations.entry(node).or_insert_with(|| AnimationRun {
-                    name: animation.name.clone(),
-                    started: clock,
-                    delay: animation.delay,
-                    iteration: 0,
-                    began: false,
-                    ended: false,
-                    animation: animation.clone(),
-                });
-                run.animation = animation;
-                run.advance(node, clock, &mut events);
+                update_runs(
+                    self.animations.entry(node).or_default(),
+                    animations,
+                    node,
+                    clock,
+                    &mut events,
+                );
             }
             scanned.insert(
                 node,
@@ -3157,28 +3232,38 @@ impl Browser {
             }
         }
         self.declared.retain(|key, _| seen.contains(key));
-        let removed = self
-            .animations
-            .iter()
-            .filter(|(node, run)| !seen_animations.contains(*node) && !run.ended)
-            .map(|(node, run)| MotionEvent::animation(node, run, "animationcancel", clock))
-            .collect::<Vec<_>>();
-        events.extend(removed);
+        for (node, runs) in &self.animations {
+            if !seen_animations.contains(node) {
+                for run in runs {
+                    run.cancel(*node, clock, &mut events);
+                }
+            }
+        }
         self.animations
             .retain(|node, _| seen_animations.contains(node));
-        let starts_changed = self.animation_starts.len() != self.animations.len()
-            || self
-                .animations
-                .iter()
-                .any(|(node, run)| self.animation_starts.get(node) != Some(&run.started));
-        if starts_changed {
-            self.animation_starts = if self.animations.is_empty() {
+        let clocks_changed = self.animation_clocks.len() != self.animations.len()
+            || self.animations.iter().any(|(node, runs)| {
+                self.animation_clocks.get(node).is_none_or(|clocks| {
+                    !clocks
+                        .iter()
+                        .map(|(name, clock)| (name, clock))
+                        .eq(runs.iter().map(|run| (&run.animation.name, &run.clock)))
+                })
+            });
+        if clocks_changed {
+            self.animation_clocks = if self.animations.is_empty() {
                 Shared::default()
             } else {
                 Shared::new(
                     self.animations
                         .iter()
-                        .map(|(node, run)| (*node, run.started))
+                        .map(|(node, runs)| {
+                            let clocks = runs
+                                .iter()
+                                .map(|run| (run.animation.name.clone(), run.clock))
+                                .collect();
+                            (*node, clocks)
+                        })
                         .collect(),
                 )
             };
@@ -3187,7 +3272,7 @@ impl Browser {
         {
             let mut inputs = page.layout_inputs.borrow_mut();
             inputs.extras.transitions = self.transitions.clone();
-            inputs.extras.animation_starts = self.animation_starts.clone();
+            inputs.extras.animation_clocks = self.animation_clocks.clone();
         }
         // events run script, which may write what the memo assumed fixed
         drop(styles);
@@ -4511,7 +4596,7 @@ impl Browser {
         style_state.forced_colors = self.preferences.forced_colors;
         style_state.clock = page.runtime.now();
         style_state.transitions = self.transitions.clone();
-        style_state.animation_starts = self.animation_starts.clone();
+        style_state.animation_clocks = self.animation_clocks.clone();
         let _fonts = crate::font::use_fonts(self.fonts.clone(), eff_dpr);
         // found once per change to the document's elements, not walked for on every frame
         // found once per change to the document's elements, not walked for on every frame
@@ -4704,7 +4789,7 @@ impl Browser {
             reduced_motion: style_state.reduced_motion,
             forced_colors: style_state.forced_colors,
             transitions: style_state.transitions.clone(),
-            animation_starts: style_state.animation_starts.clone(),
+            animation_clocks: style_state.animation_clocks.clone(),
             image_sizes: style_state.image_sizes.clone(),
             container_sizes: style_state.container_sizes.clone(),
             ..StyleState::default()
@@ -6140,11 +6225,26 @@ fn collect_motion_candidates(
     state: &crate::css::StyleState,
     document: &Document,
 ) -> Vec<NodeId> {
-    document
+    let mut found: Vec<NodeId> = document
         .connected_elements()
         .filter(|&(node, element)| stylesheet.may_animate_element(document, node, element, state))
         .map(|(node, _)| node)
-        .collect()
+        .collect();
+    if document.has_shadow_roots() {
+        let mut trees = vec![document.root()];
+        while let Some(tree) = trees.pop() {
+            for root in document
+                .descendants(tree)
+                .filter_map(|node| document.shadow_root(node))
+            {
+                found.extend(stylesheet.shadow_motion_candidates(document, root, state));
+                trees.push(root);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+    }
+    found
 }
 
 // connected elements whose motion rules or cascade could have changed since `since`, or none
@@ -9934,7 +10034,7 @@ r.join('|')"#
                 grow.onfinish = (event) => (seen.push("finish:" + event.type + ":" + grow.playState + ":" + grow.currentTime), show());
                 grow.finished.then((done) => (seen.push("promise:" + (done === grow)), show()));
                 const fade = box.animate({ opacity: [0, 1] }, 1000);
-                fade.oncancel = () => seen.push("cancel");
+                fade.oncancel = () => (seen.push("cancel"), show());
                 fade.finished.catch((error) => (seen.push("rejected:" + error.name), show()));
                 document.getElementById("go").addEventListener("click", () => {
                     fade.pause();
@@ -9969,7 +10069,7 @@ r.join('|')"#
         assert_eq!(width(&browser), 110.0);
         assert_eq!(
             element_text(&browser, "status"),
-            "running|0|1|true|true|[object Animation]|finish:finish:finished:100|promise:true"
+            "running|0|1|true|true|[object Animation]|promise:true|finish:finish:finished:100"
         );
         browser
             .click_id("go")
@@ -9977,7 +10077,7 @@ r.join('|')"#
         browser.advance_time(1).expect("time should pass");
         assert!(
             element_text(&browser, "status")
-                .ends_with("|paused|110|cancel|idle||1|rejected:AbortError"),
+                .ends_with("|paused|110|idle||1|rejected:AbortError|cancel"),
             "{}",
             element_text(&browser, "status")
         );
@@ -10380,6 +10480,7 @@ r.join('|')"#
             browser
                 .navigate("https://app.ceri.invalid/")
                 .expect("motion page should load");
+            browser.sample_transitions(viewport).expect("first frame");
             browser.layout(viewport).expect("first layout");
             browser
         };
@@ -18073,31 +18174,49 @@ rustup</i></span></p>
     }
 
     #[test]
-    fn keyframes_in_a_shadow_tree_animate_its_elements() {
+    fn a_shadow_tree_animates_its_elements_its_host_and_what_it_slots() {
         let mut browser = Browser::new(bundle(
-            r#"<!doctype html><body><div id="host"></div>
+            r#"<!doctype html><body><div id="host"><b style="display: block">slotted</b></div>
             <script>
-              const root = document.getElementById("host").attachShadow({ mode: "open" });
+              const host = document.getElementById("host");
+              const root = host.attachShadow({ mode: "open" });
               root.innerHTML = "<style>@keyframes grow { from { width: 10px } to { width: 110px } }"
-                + " u { display: block; height: 4px; width: 10px; animation: grow 1s linear forwards }</style><u></u>";
+                + " u { display: block; height: 4px; width: 10px; animation: grow 1s linear forwards }"
+                + " i { display: block; height: 4px; width: 10px; transition: width 1s linear }"
+                + " i.wide { width: 110px } :host { animation: grow 2s linear }"
+                + " ::slotted(b) { animation: grow 4s linear }</style><u></u><i></i><slot></slot>";
               globalThis.inner = root.querySelector("u");
+              globalThis.slow = root.querySelector("i");
+              globalThis.seen = [];
+              for (const name of ["animationstart", "animationend", "transitionend"])
+                for (const target of [inner, slow]) target.addEventListener(name, () => seen.push(name));
+              globalThis.widths = () => [inner, slow, host, host.firstElementChild]
+                .map((node) => Math.round(parseFloat(getComputedStyle(node).width))).join();
             </script>"#,
         ));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        browser
-            .layout(Size {
-                width: 800.0,
-                height: 600.0,
-            })
-            .unwrap();
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
         browser.advance_time(3000).unwrap();
+        browser.sample_transitions(viewport).unwrap();
+        assert_eq!(browser.evaluate_script("widths()").unwrap(), "10,10,10,10");
         browser
-            .layout(Size {
-                width: 800.0,
-                height: 600.0,
-            })
+            .evaluate_script("slow.className = \"wide\"")
             .unwrap();
-        assert_eq!(browser.evaluate_script("inner.offsetWidth").unwrap(), "110");
+        browser.sample_transitions(viewport).unwrap();
+        browser.advance_time(500).unwrap();
+        browser.sample_transitions(viewport).unwrap();
+        assert_eq!(browser.evaluate_script("widths()").unwrap(), "60,60,35,23");
+        browser.advance_time(501).unwrap();
+        browser.sample_transitions(viewport).unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script("widths() + \" \" + seen.sort()")
+                .unwrap(),
+            "110,110,60,35 animationend,animationstart,transitionend"
+        );
     }
 
     #[test]

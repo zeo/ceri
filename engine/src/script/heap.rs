@@ -2068,7 +2068,6 @@ impl Tracer {
             | Builtin::WorkerGlobalPostMessage(_)
             | Builtin::WebAssemblyInstantiate
             | Builtin::WebAssemblyFunction(_) => {}
-            Builtin::ReturnValue(value) => self.trace_value(value),
             Builtin::Native(native) => self.trace_native(native),
             Builtin::ElementFocus(h)
             | Builtin::ElementBlur(h)

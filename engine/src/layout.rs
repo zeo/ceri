@@ -4814,7 +4814,7 @@ fn append_view_transition_overlay(
         elapsed,
         parent_tuple.clone(),
         style_state,
-        default_timing,
+        &default_timing,
     );
     if vt_ps.style.display == Display::None {
         return;
@@ -4836,7 +4836,7 @@ fn append_view_transition_overlay(
             elapsed,
             parent_tuple.clone(),
             style_state,
-            default_timing,
+            &default_timing,
         );
         if group_ps.style.display == Display::None {
             continue;
@@ -4848,7 +4848,7 @@ fn append_view_transition_overlay(
                 elapsed,
                 group_ps.delay,
                 group_ps.duration,
-                group_ps.timing,
+                group_ps.timing.clone(),
                 style_state.reduced_motion,
             )
         };
@@ -4893,7 +4893,7 @@ fn append_view_transition_overlay(
             elapsed,
             parent_tuple.clone(),
             style_state,
-            group_timing,
+            &group_timing,
         );
         let pair_timing = (pair_ps.duration, pair_ps.delay, pair_ps.timing);
         let mut pair_children = Vec::new();
@@ -4908,7 +4908,7 @@ fn append_view_transition_overlay(
                 elapsed,
                 parent_tuple.clone(),
                 style_state,
-                pair_timing,
+                &pair_timing,
             );
             if old_ps.style.display != Display::None {
                 let ot = vt_progress(
@@ -4948,7 +4948,7 @@ fn append_view_transition_overlay(
                 elapsed,
                 parent_tuple.clone(),
                 style_state,
-                pair_timing,
+                &pair_timing,
             );
             if new_ps.style.display != Display::None {
                 let nt = vt_progress(
@@ -34875,7 +34875,17 @@ mod tests {
             clock: 0,
             ..StyleState::default()
         };
-        start_state.animation_starts = crate::css::Shared::new([(badge, 0)].into_iter().collect());
+        start_state.animation_clocks = crate::css::Shared::new(
+            [(
+                badge,
+                vec![(
+                    "pulse".to_string(),
+                    crate::keyframes::EffectClock::from(0.0),
+                )],
+            )]
+            .into_iter()
+            .collect(),
+        );
         crate::css::record_motion();
         let initial = layout_with_state(&document, &stylesheet, viewport, &start_state);
         let nodes = crate::css::take_motion().expect("opacity animation should be repaint-only");

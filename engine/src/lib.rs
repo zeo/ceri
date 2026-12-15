@@ -331,6 +331,7 @@ mod inflate;
 mod intern;
 mod interpolate;
 mod jpeg;
+mod keyframes;
 mod layout;
 mod linebreak;
 mod media;

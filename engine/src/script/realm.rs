@@ -193,15 +193,20 @@ pub(super) enum Native {
     Stream(Rc<super::streams::StreamFunction>),
     Nav(Rc<super::navigator_apis::NavFunction>),
     Anim(super::animations::AnimMember),
+    AnimEffect(super::animations::EffectMember),
     AnimConstructor,
+    EffectConstructor,
     ClipboardItemConstructor,
     DomExceptionConstructor,
     // reports a value as an uncaught exception would be, without throwing
     ReportError,
     // the signal of the outside fetch with this id was aborted
     FetchAbort(u32),
-    // an animation of the given generation reaches its end
-    AnimFinish(u32, u64),
+    // an animation whose clock is of the given generation has something to do
+    AnimUpdate(u32, u64),
+    AnimFinish(u32),
+    // an animation's event and the bits of the current time it reports
+    AnimEvent(u32, &'static str, Option<u64>),
     Shape(super::geometry_values::ShapeMember),
     // DOMRect or DOMRectReadOnly, and DOMPoint or DOMPointReadOnly, by whether read only
     RectConstructor(bool),
@@ -324,6 +329,7 @@ impl Native {
                 | Native::ChannelConstructor
                 | Native::ReaderConstructor
                 | Native::AnimConstructor
+                | Native::EffectConstructor
                 | Native::ClipboardItemConstructor
                 | Native::DomExceptionConstructor
                 | Native::Path(super::path2d::PathMember::Constructor)
@@ -3007,7 +3013,8 @@ fn init_platform_web_apis(
     }
     let streams =
         super::streams::create(build, object_prototype, async_iterator_prototype, globals);
-    let animations = super::animations::create(build, event_target_prototype, globals);
+    let animations =
+        super::animations::create(build, object_prototype, event_target_prototype, globals);
     let clipboard_item = build.constructor(
         Native::ClipboardItemConstructor,
         "ClipboardItem",
@@ -4732,7 +4739,19 @@ impl ScriptRuntime {
             Native::Stream(function) => self.call_stream((**function).clone(), this, arguments),
             Native::Nav(function) => self.call_nav((**function).clone(), this, arguments),
             Native::Anim(member) => self.call_animation(*member, this, arguments),
-            Native::AnimFinish(id, generation) => self.deliver_animation_finish(*id, *generation),
+            Native::AnimEffect(member) => self.call_effect(*member, this, arguments),
+            Native::AnimUpdate(id, generation) => {
+                self.update_animation(*id, *generation);
+                Ok(Value::Undefined)
+            }
+            Native::AnimFinish(id) => {
+                self.finish_animation(*id);
+                Ok(Value::Undefined)
+            }
+            Native::AnimEvent(id, kind, time) => {
+                self.fire_animation_event(*id, kind, *time)?;
+                Ok(Value::Undefined)
+            }
             Native::Shape(member) => self.call_shape(*member, this, arguments),
             Native::PortDeliver => self.deliver_port_messages(),
             Native::Url(member) => self.call_url(*member, this, arguments),
@@ -6256,6 +6275,7 @@ impl ScriptRuntime {
             | Native::PortConstructor
             | Native::IllegalConstructor
             | Native::AnimConstructor
+            | Native::EffectConstructor
             | Native::ClipboardItemConstructor
             | Native::SourceConstructor
             | Native::ReportError
@@ -6513,7 +6533,12 @@ impl ScriptRuntime {
             Native::PortConstructor | Native::IllegalConstructor => {
                 Err(self.type_error("Illegal constructor"))
             }
-            Native::AnimConstructor => Err(self.type_error("Illegal constructor")),
+            Native::AnimConstructor => Err(self.type_error(
+                "Failed to construct 'Animation': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
+            Native::EffectConstructor => Err(self.type_error(
+                "Failed to construct 'KeyframeEffect': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
             Native::ClipboardItemConstructor => Err(self.type_error(
                 "Failed to construct 'ClipboardItem': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
@@ -6996,7 +7021,8 @@ impl ScriptRuntime {
             Native::ChannelConstructor => self.construct_channel(arguments, new_target),
             Native::ReaderConstructor => self.construct_reader(new_target),
             Native::MessageChannelConstructor => self.construct_message_channel(new_target),
-            Native::AnimConstructor => Err(self.type_error("Illegal constructor")),
+            Native::AnimConstructor => self.construct_animation(&arguments),
+            Native::EffectConstructor => self.construct_effect(&arguments),
             Native::DomExceptionConstructor => {
                 let message = match argument(&arguments, 0) {
                     Value::Undefined => String::new(),

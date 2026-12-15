@@ -132,7 +132,40 @@ pub(crate) fn interpolate_value(
             blended
         });
     }
+    // a side that is a math function has no tokens to blend, so one around both is the blend
+    if (from.ends_with(')') || to.ends_with(')'))
+        && let (Some(from), Some(to)) = (length_term(from), length_term(to))
+    {
+        return Some(format!(
+            "calc({from} * {} + {to} * {progress})",
+            1.0 - progress
+        ));
+    }
     Some(if progress < 0.5 { from } else { to }.to_string())
+}
+
+// a value added onto the one below it, none for a kind of value that has no sum
+pub(crate) fn add_values(property: &str, base: &str, value: &str) -> Option<String> {
+    let (base, value) = (base.trim(), value.trim());
+    if is_transform_property(property) || matches!(property, "filter" | "backdrop-filter") {
+        return Some(match (base, value) {
+            ("none", only) | (only, "none") => only.to_string(),
+            _ => format!("{base} {value}"),
+        });
+    }
+    match (tokenize(base)?.as_slice(), tokenize(value)?.as_slice()) {
+        ([Token::Number(left, left_unit)], [Token::Number(right, right_unit)]) => {
+            blend_numbers((left * 2.0, left_unit), (right * 2.0, right_unit), 0.5)
+        }
+        _ => None,
+    }
+}
+
+// a length as a term of calc(), where a zero has to have its unit
+fn length_term(value: &str) -> Option<&str> {
+    let written = value.starts_with(|first: char| first.is_ascii_digit() || "+-.".contains(first));
+    ((written || value.ends_with(')')) && crate::css::parse_length(value).is_some())
+        .then_some(if value == "0" { "0px" } else { value })
 }
 
 fn interpolate_keyword_around_none(from: &str, to: &str, progress: f32) -> String {
@@ -208,7 +241,7 @@ fn premul_mix(left: Color, right: Color, progress: f32) -> Color {
     )
 }
 
-fn color_text(color: Color) -> String {
+pub(crate) fn color_text(color: Color) -> String {
     format!(
         "#{:02x}{:02x}{:02x}{:02x}",
         color.red, color.green, color.blue, color.alpha
