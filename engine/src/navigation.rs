@@ -8650,6 +8650,34 @@ r.join('|')"#
     }
 
     #[test]
+    fn computed_styles_measure_rem_rlh_and_lh_against_the_page() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>html { font-size: 20px; line-height: 30px }</style>
+            <div id="f" style="line-height: 10px; padding-left: 10lh; margin-top: 2rlh; width: 0">f</div>
+            <div id="g" style="font-size: 2rem; margin-left: 1rem; padding-top: 1lh">g</div>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const f = getComputedStyle(document.getElementById('f')), g = getComputedStyle(document.getElementById('g'));
+                    [f.paddingLeft, f.marginTop, g.fontSize, g.marginLeft, g.paddingTop].join(',')"#
+                )
+                .expect("values should read"),
+            "100px,60px,40px,20px,30px"
+        );
+    }
+
+    #[test]
     fn line_height_units_measure_the_element_and_root_lines() {
         let mut browser = Browser::new(bundle(
             r#"<style>html { font-size: 16px; line-height: 24px } #c, #d { line-height: 30px }</style>

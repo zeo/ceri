@@ -1582,12 +1582,15 @@ impl ScriptRuntime {
         let inputs = self.layout_inputs.as_ref()?.borrow();
         let mut state = self.layout_state(&inputs);
         let document = self.document.borrow();
-        let _environment = self.use_viewport_environment();
+        let _environment = self.use_viewport_environment(INITIAL_ROOT);
         inputs
             .stylesheet
             .populate_custom_properties(&document, &mut state);
         let _styles = crate::css::memoize_styles();
+        let root = self.root_metrics(&inputs.stylesheet, &document, &state);
+        let _root_environment = self.use_viewport_environment(root);
         let (style, font_size) = inputs.stylesheet.computed_style(&document, node, &state)?;
+        let _unit_font = use_unit_font(&style, font_size);
         let padding = resolve_edges(style.padding, parent_width, font_size);
         let rect = geometry.rect;
         let border = geometry.border;
@@ -1785,16 +1788,42 @@ impl ScriptRuntime {
         .unwrap_or(true)
     }
 
-    // viewport units resolve against this runtime's viewport while the guard lives
-    fn use_viewport_environment(&self) -> crate::css::ActiveEnvironment {
+    // viewport units resolve against this runtime's viewport, and rem and rlh against the
+    // root font size and line height given, while the guard lives
+    fn use_viewport_environment(
+        &self,
+        (root_font_size, root_line_height): (f32, f32),
+    ) -> crate::css::ActiveEnvironment {
         crate::css::use_layout_environment(crate::css::LayoutEnvironment {
             viewport: Size {
                 width: self.viewport.width,
                 height: self.viewport.height,
             },
-            root_font_size: 16.0,
-            root_line_height: crate::css::INITIAL_LINE_HEIGHT,
+            root_font_size,
+            root_line_height,
         })
+    }
+
+    fn root_metrics(
+        &self,
+        stylesheet: &Stylesheet,
+        document: &Document,
+        state: &StyleState,
+    ) -> (f32, f32) {
+        let _environment = self.use_viewport_environment(INITIAL_ROOT);
+        let viewport = Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        crate::layout::root_metrics(document, stylesheet, viewport, state)
+    }
+
+    // the root metrics of the styles last worked out, which follow the document between reads
+    fn kept_root(&self) -> (f32, f32) {
+        self.computed_styles
+            .as_ref()
+            .and_then(|kept| kept.root)
+            .unwrap_or(INITIAL_ROOT)
     }
 
     fn with_styles_as_laid_out<R>(
@@ -1805,7 +1834,7 @@ impl ScriptRuntime {
         let inputs = inputs.borrow();
         let mut state = self.layout_state(&inputs);
         let document = self.document.borrow();
-        let _environment = self.use_viewport_environment();
+        let _environment = self.use_viewport_environment(INITIAL_ROOT);
         inputs
             .stylesheet
             .populate_custom_properties(&document, &mut state);
@@ -1821,9 +1850,21 @@ impl ScriptRuntime {
                 state: Box::new(state),
                 styles: crate::css::KeptStyles::default(),
                 pseudo_values: HashMap::default(),
+                root: None,
             });
-        let KeptComputed { state, styles, .. } = &mut kept;
+        let KeptComputed {
+            state,
+            styles,
+            root,
+            ..
+        } = &mut kept;
         let state: &StyleState = state;
+        let root = *root.get_or_insert_with(|| {
+            crate::css::with_kept_styles(styles, || {
+                self.root_metrics(&inputs.stylesheet, &document, state)
+            })
+        });
+        let _root_environment = self.use_viewport_environment(root);
         let worked_out =
             crate::css::with_kept_styles(styles, || work(&inputs.stylesheet, &document, state));
         self.computed_styles = Some(kept);
@@ -1969,7 +2010,8 @@ impl ScriptRuntime {
         let parent_width = parent
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
-        let _environment = self.use_viewport_environment();
+        let _environment = self.use_viewport_environment(self.kept_root());
+        let _unit_font = use_unit_font(&style, font_size);
         let padding = resolve_edges(style.padding, parent_width, font_size);
         let margin = resolve_margins(style.margin, parent_width, font_size);
         let computed = ComputedInputs {
@@ -2146,7 +2188,7 @@ impl ScriptRuntime {
         let state = self.layout_state(&inputs);
         let document = self.document.borrow();
         document.element(node)?;
-        let _environment = self.use_viewport_environment();
+        let _environment = self.use_viewport_environment(self.kept_root());
         inputs
             .stylesheet
             .custom_property_value(&document, node, name, &state)
@@ -2271,7 +2313,8 @@ impl ScriptRuntime {
                 .then(|| self.node_boxes(node).first().copied())
                 .flatten();
             let (padding, margin) = if needs_edges {
-                let _environment = self.use_viewport_environment();
+                let _environment = self.use_viewport_environment(self.kept_root());
+                let _unit_font = use_unit_font(&style, font_size);
                 let parent_width = self
                     .document
                     .borrow()
@@ -3752,6 +3795,19 @@ pub(super) struct KeptComputed {
     styles: crate::css::KeptStyles,
     // pseudo-element declarations read in full, by the document version they were read at
     pseudo_values: HashMap<(NodeId, crate::css::PseudoElement), (u64, Declaration)>,
+    // the root element's font size and line height, which rem and rlh measure
+    root: Option<(f32, f32)>,
+}
+
+const INITIAL_ROOT: (f32, f32) = (16.0, crate::css::INITIAL_LINE_HEIGHT);
+
+// ch, ex, cap and lh measure the font and line of the element whose lengths resolve
+fn use_unit_font(style: &crate::css::Style, font_size: f32) -> crate::css::ActiveZeroFont {
+    crate::css::use_zero_font(
+        style.font_family,
+        crate::layout::font_style(style, font_size),
+        crate::layout::used_line_height(style, font_size),
+    )
 }
 
 enum Rendered<'a> {

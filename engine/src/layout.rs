@@ -30348,7 +30348,7 @@ fn patch_motion(
 
 // rem resolves against the root element font size, which itself may only use absolute units
 // the root element's font size and line height, which rem and rlh measure
-fn root_metrics(
+pub(crate) fn root_metrics(
     document: &Document,
     stylesheet: &Stylesheet,
     _viewport: Size,
@@ -30378,7 +30378,7 @@ fn root_metrics(
 
 // chromium keeps line heights in 1/64 px units: a number scales the snapped font
 // size and truncates, a length or normal rounds
-fn used_line_height(style: &Style, font_size: f32) -> f32 {
+pub(crate) fn used_line_height(style: &Style, font_size: f32) -> f32 {
     let scale = crate::font::device_scale();
     let units = match style.line_height {
         Length::Em(em) => {
