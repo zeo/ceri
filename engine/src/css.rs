@@ -31443,81 +31443,128 @@ fn registered_custom_map(
     if is_top && !inherited.is_empty() && own.is_none() {
         own = Some(inherited.clone());
     }
-    let font_size = custom_font_size(
-        font_size_raw,
-        own.as_ref().unwrap_or(inherited),
-        parent_font_size,
-    );
-    if !declared_custom.is_empty() {
-        let fallback_for = |prop: &str| -> Option<String> {
-            if let Some(&reg) = regs.get(prop) {
-                if reg.inherits {
-                    inherited
-                        .get(prop)
-                        .cloned()
-                        .or_else(|| reg.initial_value.clone())
-                } else {
-                    reg.initial_value.clone()
-                }
+    if declared_custom.is_empty() {
+        let font_size = custom_font_size(
+            font_size_raw,
+            own.as_ref().unwrap_or(inherited),
+            parent_font_size,
+        );
+        return (own, font_size);
+    }
+    let fallback_for = |prop: &str| -> Option<String> {
+        if let Some(&reg) = regs.get(prop) {
+            if reg.inherits {
+                inherited
+                    .get(prop)
+                    .cloned()
+                    .or_else(|| reg.initial_value.clone())
             } else {
-                inherited.get(prop).cloned()
+                reg.initial_value.clone()
             }
-        };
-        // what a declaration leaves a property at before a registered one is checked
-        let declared_value = |prop: &str, raw: &str| -> Option<String> {
-            let keyword = raw.trim();
-            if keyword.eq_ignore_ascii_case("initial") {
-                regs.get(prop).and_then(|reg| reg.initial_value.clone())
-            } else if keyword.eq_ignore_ascii_case("inherit") {
-                inherited.get(prop).cloned()
-            } else if keyword.eq_ignore_ascii_case("unset") {
-                fallback_for(prop)
-            } else {
-                Some(raw.to_string())
-            }
-        };
-        // stage raw declarations so sibling var(--other) references resolve on the same
-        // element; only a registered property that reads another needs them
-        let staged = declared_custom
+        } else {
+            inherited.get(prop).cloned()
+        }
+    };
+    // what a declaration leaves a property at before a registered one is checked
+    let declared_value = |prop: &str, raw: &str| -> Option<String> {
+        let keyword = raw.trim();
+        if keyword.eq_ignore_ascii_case("initial") {
+            regs.get(prop).and_then(|reg| reg.initial_value.clone())
+        } else if keyword.eq_ignore_ascii_case("inherit") {
+            inherited.get(prop).cloned()
+        } else if keyword.eq_ignore_ascii_case("unset") {
+            fallback_for(prop)
+        } else {
+            Some(raw.to_string())
+        }
+    };
+    // a font size that reads a registered property written in the font's own units reads
+    // itself, so both fall back
+    let cyclic = |prop: &str, raw: &str| {
+        regs.contains_key(prop)
+            && font_size_raw.is_some_and(|font| reads_var(font, prop))
+            && font_relative(raw)
+    };
+    // stage raw declarations so sibling var(--other) references resolve on the same
+    // element; only a registered property that reads another and a font size that reads
+    // the map need them
+    let staged = (font_size_raw.is_some_and(|raw| find_var_function(raw).is_some())
+        || declared_custom
             .iter()
-            .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some())
-            .then(|| {
-                let mut staged = own.as_ref().unwrap_or(inherited).clone();
-                for &(prop, raw) in declared_custom {
-                    match declared_value(prop, raw) {
-                        Some(value) => staged.insert(prop.to_string(), value),
-                        None => staged.remove(prop),
-                    };
-                }
-                staged
-            });
+            .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some()))
+    .then(|| {
+        let mut staged = own.as_ref().unwrap_or(inherited).clone();
         for &(prop, raw) in declared_custom {
-            let keyword = raw.trim();
-            let checked = regs.get(prop).filter(|_| {
-                !["initial", "inherit", "unset"]
-                    .iter()
-                    .any(|wide| keyword.eq_ignore_ascii_case(wide))
-            });
-            let value = match checked {
-                Some(reg) => resolve_custom_value(raw, staged.as_ref().unwrap_or(inherited))
-                    .as_deref()
-                    .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
-                    .or_else(|| fallback_for(prop)),
-                None => declared_value(prop, raw),
-            };
-            // most elements declare what they already inherit, and a map with thousands of
-            // properties is copied only for one that changes something
-            if own.as_ref().unwrap_or(inherited).get(prop) == value.as_ref() {
-                continue;
-            }
-            let properties = own.get_or_insert_with(|| inherited.clone());
-            match value {
-                Some(value) => properties.insert(prop.to_string(), value),
-                None => properties.remove(prop),
+            match declared_value(prop, raw) {
+                Some(value) => staged.insert(prop.to_string(), value),
+                None => staged.remove(prop),
             };
         }
+        staged
+    });
+    let font_size = if declared_custom.iter().any(|&(prop, raw)| cyclic(prop, raw)) {
+        parent_font_size
+    } else {
+        custom_font_size(
+            font_size_raw,
+            staged.as_ref().or(own.as_ref()).unwrap_or(inherited),
+            parent_font_size,
+        )
+    };
+    for &(prop, raw) in declared_custom {
+        let keyword = raw.trim();
+        let checked = regs.get(prop).filter(|_| {
+            !["initial", "inherit", "unset"]
+                .iter()
+                .any(|wide| keyword.eq_ignore_ascii_case(wide))
+        });
+        let value = match checked {
+            _ if cyclic(prop, raw) => fallback_for(prop),
+            Some(reg) => resolve_custom_value(raw, staged.as_ref().unwrap_or(inherited))
+                .as_deref()
+                .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
+                .or_else(|| fallback_for(prop)),
+            None => declared_value(prop, raw),
+        };
+        // most elements declare what they already inherit, and a map with thousands of
+        // properties is copied only for one that changes something
+        if own.as_ref().unwrap_or(inherited).get(prop) == value.as_ref() {
+            continue;
+        }
+        let properties = own.get_or_insert_with(|| inherited.clone());
+        match value {
+            Some(value) => properties.insert(prop.to_string(), value),
+            None => properties.remove(prop),
+        };
     }
     (own, font_size)
+}
+
+// whether a value names a custom property in one of its var()s
+fn reads_var(value: &str, name: &str) -> bool {
+    value.match_indices("var(").any(|(at, _)| {
+        value[at + 4..]
+            .trim_start()
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.trim_start().starts_with([',', ')']))
+    })
+}
+
+// whether a length counts in units of the font it would size
+fn font_relative(value: &str) -> bool {
+    parse_length(value.trim())
+        .and_then(Length::as_terms)
+        .is_some_and(|terms| {
+            [
+                terms.em,
+                terms.zero_width,
+                terms.x_height,
+                terms.cap_height,
+                terms.line_height,
+            ]
+            .iter()
+            .any(|&units| units != 0.0)
+        })
 }
 
 // the font size an element's registered lengths resolve against

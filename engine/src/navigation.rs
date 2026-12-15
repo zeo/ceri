@@ -14646,6 +14646,34 @@ bb</pre>
     }
 
     #[test]
+    fn a_font_size_reads_the_elements_own_properties_and_falls_back_from_a_cycle() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                @property --len { syntax: "<length>"; inherits: false; initial-value: 0px }
+                @property --size { syntax: "<length>"; inherits: true; initial-value: 16px }
+                div { height: 2px; --len: 2em; width: var(--len) }
+                #p { --fs: 20px; font-size: var(--fs) }
+                #q { --size: 25px; font-size: var(--size) }
+                #r { --size: 2em; font-size: var(--size); --len: 1em }
+            </style>
+            <div id="p"></div><div id="q"></div><div id="r"></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = document.getElementById("r");
+                    [...document.querySelectorAll("div")].map(div => div.offsetWidth)
+                        .concat(getComputedStyle(r).fontSize, getComputedStyle(r).getPropertyValue("--size")).join()"#
+                )
+                .expect("the script should run"),
+            "40,50,16,16px,16px"
+        );
+    }
+
+    #[test]
     fn kept_registered_lengths_follow_the_viewport() {
         let mut browser = Browser::new(bundle(
             r##"<style>
