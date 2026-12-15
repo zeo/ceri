@@ -1815,6 +1815,7 @@ impl ScriptRuntime {
                 sheet,
                 state: Box::new(state),
                 styles: crate::css::KeptStyles::default(),
+                pseudo_values: HashMap::default(),
             });
         let KeptComputed { state, styles, .. } = &mut kept;
         let state: &StyleState = state;
@@ -2439,6 +2440,46 @@ impl ScriptRuntime {
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
     ) -> BTreeMap<String, String> {
+        match pseudo {
+            Some(pseudo) => (*self.pseudo_values(node, pseudo)).clone(),
+            None => self.read_style_snapshot(node, None),
+        }
+    }
+
+    // a pseudo-element's declaration in full, read again only once styles or the document change
+    fn pseudo_values(
+        &mut self,
+        node: NodeId,
+        pseudo: crate::css::PseudoElement,
+    ) -> Rc<BTreeMap<String, String>> {
+        // drops the kept styles, and the values with them, when they no longer hold
+        self.with_computed_styles(Some(node), |_, _, _| Some(()));
+        let version = self.document.borrow().version();
+        let kept = self
+            .computed_styles
+            .as_ref()
+            .and_then(|kept| kept.pseudo_values.get(&(node, pseudo)))
+            .filter(|(at, _)| *at == version)
+            .map(|(_, values)| values.clone());
+        if let Some(values) = kept {
+            return values;
+        }
+        let values = Rc::new(self.read_style_snapshot(node, Some(pseudo)));
+        if let Some(kept) = self.computed_styles.as_mut() {
+            if kept.pseudo_values.len() >= 64 {
+                kept.pseudo_values.clear();
+            }
+            kept.pseudo_values
+                .insert((node, pseudo), (version, values.clone()));
+        }
+        values
+    }
+
+    fn read_style_snapshot(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<crate::css::PseudoElement>,
+    ) -> BTreeMap<String, String> {
         let mut values = self.computed_snapshot(node, pseudo);
         // content: normal computes to none on these two
         if matches!(
@@ -2467,7 +2508,7 @@ impl ScriptRuntime {
                 } else {
                     name.to_ascii_lowercase()
                 };
-                self.style_snapshot(node, Some(pseudo)).remove(&name)
+                self.pseudo_values(node, pseudo).get(&name).cloned()
             }
         }
     }
@@ -3674,11 +3715,15 @@ fn known_css_property_key(key: &str) -> Option<String> {
 
 // the styles getComputedStyle worked out, kept for the next read while the style versions,
 // sheet and state they were worked out under stand
+type Declaration = Rc<BTreeMap<String, String>>;
+
 pub(super) struct KeptComputed {
     version: (u64, u64, u64, u64),
     sheet: crate::navigation::SheetIdentity,
     state: Box<StyleState>,
     styles: crate::css::KeptStyles,
+    // pseudo-element declarations read in full, by the document version they were read at
+    pseudo_values: HashMap<(NodeId, crate::css::PseudoElement), (u64, Declaration)>,
 }
 
 enum Rendered<'a> {
@@ -4118,6 +4163,39 @@ mod tests {
             ]
             .join(" ")
         );
+    }
+
+    #[test]
+    fn kept_pseudo_element_values_follow_changes_in_the_same_task() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(r#"<div id="box" style="color: rgb(1, 1, 1)">box</div>"#).unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(
+                Stylesheet::parse(r#"#box::before{content:"a"}#box.on::before{content:"b"}"#)
+                    .unwrap(),
+            ),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const box = document.getElementById('box');
+                const before = getComputedStyle(box, '::before');
+                const seen = [before.content, before.color];
+                box.style.color = 'rgb(2, 2, 2)';
+                seen.push(before.color);
+                box.classList.add('on');
+                seen.push(before.content, getComputedStyle(box, '::before').content, before.content);
+                seen.join(',')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(read, r#""a",rgb(1, 1, 1),rgb(2, 2, 2),"b","b","b""#);
     }
 
     #[test]
