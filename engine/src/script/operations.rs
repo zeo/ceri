@@ -4033,6 +4033,15 @@ impl ScriptRuntime {
         if self.worker_sender.is_some() && matches!(name, "onmessage" | "onerror") {
             return self.assign_member(Value::Window, name, value);
         }
+        // an event handler holds a callable object or nothing
+        let value = if self.worker_sender.is_none()
+            && is_primitive(&value)
+            && super::interfaces::is_window_handler(name)
+        {
+            Value::Null
+        } else {
+            value
+        };
         let accessor = self.global.borrow().accessors.get(name).cloned();
         if let Some(property) = accessor {
             return match property.slot {

@@ -14690,6 +14690,7 @@ bb</pre>
             r##"<div id="box"><span id="a1"></span></div><div id="dst"></div><div id="host"></div>
             <template><i id="intpl"></i></template><svg><rect id="svgr"></rect></svg>
             <div id="status"></div><div id="event"></div><div id="close"></div><div id="stop"></div>
+            <nav id="navigation"></nav><div id="toolbar"></div>
             <script>function stop() { return "mine"; }</script>"##,
         ));
         browser
@@ -14726,10 +14727,13 @@ bb</pre>
                     document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<i id="inshadow"></i>';
                     r.push(typeof inshadow, typeof intpl, typeof svgr);
                     r.push(typeof status, typeof event, typeof close, stop(), "focus" in window);
+                    r.push(window.navigation === document.getElementById("navigation"), window.toolbar === document.getElementById("toolbar"), "onhashchange" in window, window.onpopstate);
+                    onpopstate = 5;
+                    r.push(window.onpopstate, "oncopy" in window, "ondragstart" in document.body, "onscrollend" in document);
                     r.join("|")"#
                 )
                 .expect("the script should run"),
-            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true"
+            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true|false|false|true|||false|true|true"
         );
     }
 

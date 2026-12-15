@@ -6494,8 +6494,13 @@ impl ScriptRuntime {
                 .borrow()
                 .get("print")
                 .unwrap_or_else(|| Value::builtin(Builtin::WindowPrint))),
-            "onbeforeprint" | "onafterprint" if self.worker_sender.is_none() => {
-                Ok(self.global.borrow().get(property).unwrap_or(Value::Null))
+            _ if self.worker_sender.is_none() && interfaces::is_window_handler(property) => {
+                Ok(self
+                    .global
+                    .borrow()
+                    .get(property)
+                    .filter(|value| !operations::is_primitive(value))
+                    .unwrap_or(Value::Null))
             }
             // a top-level window is its own self, top and parent, with no frames in it
             "self" | "window" | "frames" => Ok(Value::Window),
@@ -8521,6 +8526,41 @@ impl ScriptRuntime {
 
     // an element the document names the window by, or every one that shares the name
     fn window_named_property(&self, name: &str) -> Option<Value> {
+        // members of a browser's window this one lacks, which in a browser win over an id
+        const UNNAMED: &[&str] = &[
+            "chrome",
+            "cookieStore",
+            "crashReport",
+            "credentialless",
+            "documentPictureInPicture",
+            "external",
+            "fetchLater",
+            "find",
+            "getDigitalGoodsService",
+            "getScreenDetails",
+            "launchQueue",
+            "locationbar",
+            "menubar",
+            "navigation",
+            "offscreenBuffering",
+            "personalbar",
+            "queryLocalFonts",
+            "requestResize",
+            "scrollbars",
+            "showDirectoryPicker",
+            "showOpenFilePicker",
+            "showSaveFilePicker",
+            "speechSynthesis",
+            "statusbar",
+            "styleMedia",
+            "toolbar",
+            "trustedTypes",
+            "viewport",
+            "when",
+        ];
+        if UNNAMED.contains(&name) {
+            return None;
+        }
         let document = self.document.borrow();
         let mut names = self.window_names.borrow_mut();
         // only a change to the tree or to an id or name attribute moves a name
