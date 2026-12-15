@@ -106,6 +106,10 @@ struct Slab<T> {
     live: Cell<usize>,
     active_borrows: Cell<usize>,
     pinned_chunks: Cell<usize>,
+    // when each slot's value was made, counted in allocations, beside the chunks so entries
+    // keep the size compiled code steps through them by
+    births: UnsafeCell<Vec<Vec<u64>>>,
+    next_birth: Cell<u64>,
 }
 
 impl<T> Default for Slab<T> {
@@ -118,6 +122,8 @@ impl<T> Default for Slab<T> {
             live: Cell::new(0),
             active_borrows: Cell::new(0),
             pinned_chunks: Cell::new(0),
+            births: UnsafeCell::new(Vec::new()),
+            next_birth: Cell::new(0),
         }
     }
 }
@@ -154,7 +160,11 @@ impl<T> Slab<T> {
         );
         unsafe {
             *entry.value.get() = Some(value);
+            *(&mut *self.births.get())
+                .get_unchecked_mut(chunk)
+                .get_unchecked_mut(offset) = self.next_birth.get();
         }
+        self.next_birth.set(self.next_birth.get() + 1);
         entry.meta.set(epoch | META_ALIVE);
         self.live.set(self.live.get() + 1);
         (index, epoch)
@@ -205,9 +215,12 @@ impl<T> Slab<T> {
                 );
                 chunks.push(std::ptr::null_mut());
                 chunk_gen.push(1);
+                unsafe { &mut *self.births.get() }.push(Vec::new());
                 slot
             }
         };
+        let births = unsafe { &mut *self.births.get() };
+        births[slot] = vec![0; CHUNK_SIZE];
         let initial_gen = chunk_gen[slot];
         let mut entries: Vec<Entry<T>> = Vec::with_capacity(CHUNK_SIZE);
         for _ in 0..CHUNK_SIZE {
@@ -358,12 +371,33 @@ impl<T> Slab<T> {
         }
     }
 
+    // marks every live value made before floor as a root, for a collection that may free only
+    // what came after
+    fn push_born_before(&self, floor: u64, out: &mut Vec<*const Entry<T>>) {
+        let chunks = unsafe { &*self.chunks.get() };
+        let births = unsafe { &*self.births.get() };
+        for (&ptr, born) in chunks.iter().zip(births) {
+            if ptr.is_null() {
+                continue;
+            }
+            for (offset, &birth) in born.iter().enumerate() {
+                let entry = unsafe { ptr.add(offset) };
+                let meta = unsafe { (*entry).meta.get() };
+                if birth < floor && (meta & (META_ALIVE | META_MARKED)) == META_ALIVE {
+                    unsafe { (*entry).meta.set(meta | META_MARKED) };
+                    out.push(entry);
+                }
+            }
+        }
+    }
+
     fn sweep_with(&self, mut on_dead: impl FnMut(&mut T)) -> usize {
         if self.active_borrows.get() != 0 {
             return 0;
         }
         let chunks = unsafe { &mut *self.chunks.get() };
         let chunk_gen = unsafe { &mut *self.chunk_gen.get() };
+        let births = unsafe { &mut *self.births.get() };
         let free_list = unsafe { &mut *self.free_list.get() };
         free_list.clear();
         let mut swept = 0usize;
@@ -419,6 +453,7 @@ impl<T> Slab<T> {
                 let slice_ptr = std::ptr::slice_from_raw_parts_mut(base, CHUNK_SIZE);
                 drop(unsafe { Box::from_raw(slice_ptr) });
                 *ptr = std::ptr::null_mut();
+                births[chunk_idx] = Vec::new();
                 let mut next_chunk_gen = (max_gen + 1) & META_GEN_MASK;
                 if next_chunk_gen == 0 {
                     next_chunk_gen = 1;
@@ -1104,9 +1139,31 @@ pub(super) fn gc_due(id: u16) -> bool {
     heap.allocs_since_gc.get() >= heap.gc_threshold.get()
 }
 
+// how many objects, arrays and scopes the heap has made so far: what a run makes is counted
+// from here
+#[inline]
+pub(super) fn birth_floor(id: u16) -> [u64; 3] {
+    heap_for(id).map_or([0; 3], |ptr| {
+        let heap = unsafe { &*ptr };
+        [
+            heap.objects.next_birth.get(),
+            heap.arrays.next_birth.get(),
+            heap.scopes.next_birth.get(),
+        ]
+    })
+}
+
 #[inline]
 pub(super) fn allocs_since_gc(id: u16) -> usize {
     heap_for(id).map_or(0, |ptr| unsafe { (*ptr).allocs_since_gc.get() })
+}
+
+// the most object slots the heap has had at once
+#[cfg(test)]
+pub(super) fn object_slots(id: u16) -> usize {
+    heap_for(id).map_or(0, |ptr| unsafe {
+        (*(*ptr).objects.chunks.get()).len() * CHUNK_SIZE
+    })
 }
 
 #[inline]
@@ -1675,6 +1732,12 @@ impl Tracer {
         .flatten()
         {
             self.trace_value(cb);
+        }
+        if let Some(tx) = &data.transaction {
+            self.trace_idb_tx(tx);
+        }
+        if let Some(db) = &data.database {
+            self.trace_idb_db(db);
         }
     }
 
@@ -2279,9 +2342,7 @@ impl Tracer {
             | ObjectClass::DataView(_)
             | ObjectClass::TextDecoder(_)
             | ObjectClass::Intl(_)
-            | ObjectClass::Url(_)
             | ObjectClass::UrlSearchParams(_)
-            | ObjectClass::Walk(_)
             | ObjectClass::Promise
             | ObjectClass::Path(_)
             | ObjectClass::Matrix(_)
@@ -2289,6 +2350,8 @@ impl Tracer {
             | ObjectClass::Segmenter(_)
             | ObjectClass::TypedArray(_)
             | ObjectClass::ImageBitmap(_) => {}
+            ObjectClass::Url(state) => self.mark_object(state.borrow().search_params.clone()),
+            ObjectClass::Walk(state) => self.trace_value(&state.borrow().filter),
             ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),
             ObjectClass::ArrayProto(array) => self.mark_array(array.clone()),
             ObjectClass::TypedArrayProto(array) => {
@@ -2479,7 +2542,27 @@ impl ScriptRuntime {
         self.collect_garbage()
     }
 
+    // for the vm loop only, where no native frame sits above the innermost run
+    pub(super) fn collect_at_safepoint(&mut self) -> usize {
+        if self.gc_inhibit != 0 || !gc_due(self.heap_id) {
+            return 0;
+        }
+        if self.nested_runs == 0 || (self.nested_runs == 1 && self.gc_safepoint_allowed) {
+            return self.collect_garbage();
+        }
+        // native code under this run may hold anything made before it began, out of sight of
+        // the tracer, so only what the run made itself may go
+        match self.young_floors.get(self.nested_runs - 1) {
+            Some(&floor) => self.collect_from(Some(floor)),
+            None => 0,
+        }
+    }
+
     pub(crate) fn collect_garbage(&mut self) -> usize {
+        self.collect_from(None)
+    }
+
+    fn collect_from(&mut self, young_from: Option<[u64; 3]>) -> usize {
         let Some(heap_ptr) = heap_for(self.heap_id) else {
             return 0;
         };
@@ -2495,6 +2578,11 @@ impl ScriptRuntime {
         heap.objects.push_pinned(&mut tracer.objects);
         heap.arrays.push_pinned(&mut tracer.arrays);
         heap.scopes.push_pinned(&mut tracer.scopes);
+        if let Some([objects, arrays, scopes]) = young_from {
+            heap.objects.push_born_before(objects, &mut tracer.objects);
+            heap.arrays.push_born_before(arrays, &mut tracer.arrays);
+            heap.scopes.push_born_before(scopes, &mut tracer.scopes);
+        }
         tracer.mark_object(self.intrinsics.object_prototype.clone());
         tracer.mark_object(self.intrinsics.function_prototype.clone());
         self.trace_roots(&mut tracer);

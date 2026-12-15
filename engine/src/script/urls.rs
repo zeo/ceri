@@ -113,7 +113,7 @@ pub(super) struct UrlInterfaces {
 pub(super) struct UrlState {
     pub(super) url: Url,
     params: Rc<RefCell<ParamsState>>,
-    search_params: ObjectHandle,
+    pub(super) search_params: ObjectHandle,
 }
 
 pub(super) struct ParamsState {

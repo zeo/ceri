@@ -1122,7 +1122,7 @@ impl ScriptRuntime {
         } else {
             this
         };
-        self.nested_runs += 1;
+        self.enter_nested_run();
         if self.nested_runs == 1 {
             crate::profile::script_entered();
         }
@@ -1266,7 +1266,7 @@ impl ScriptRuntime {
         if !self.enter_nested_stack_check(here) {
             return false;
         }
-        self.nested_runs += 1;
+        self.enter_nested_run();
         if self.nested_runs == 1 {
             crate::profile::script_entered();
         }
@@ -2123,7 +2123,7 @@ impl ScriptRuntime {
         if !self.enter_nested_stack_check(here) {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        self.nested_runs += 1;
+        self.enter_nested_run();
         if self.nested_runs == 1 {
             crate::profile::script_entered();
         }
@@ -2158,6 +2158,13 @@ impl ScriptRuntime {
         result
     }
 
+    fn enter_nested_run(&mut self) {
+        self.nested_runs += 1;
+        self.young_floors.truncate(self.nested_runs - 1);
+        self.young_floors
+            .push(super::heap::birth_floor(self.heap_id));
+    }
+
     fn safepoint_target(&self, sampling: bool) -> u64 {
         if self.interrupted {
             return 0;
@@ -2167,7 +2174,7 @@ impl ScriptRuntime {
             .map_or(u64::MAX, |limit| limit.saturating_add(1));
         if sampling {
             target = target.min(self.steps.saturating_add(1024));
-        } else if self.gc_safepoint_allowed && self.nested_runs == 1 {
+        } else if self.gc_inhibit == 0 {
             target = target.min(self.steps.saturating_add(32_768));
         }
         target
@@ -2185,7 +2192,7 @@ impl ScriptRuntime {
         if sampling {
             self.sample_script();
         }
-        self.collect_if_due();
+        self.collect_at_safepoint();
         Ok(self.safepoint_target(sampling))
     }
 

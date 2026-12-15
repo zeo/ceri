@@ -1021,6 +1021,7 @@ impl ScriptRuntime {
                     return Err(self.type_error("WeakRef: target must be an object"));
                 };
                 self.has_weak_refs.set(true);
+                self.kept_objects.insert(target.clone());
                 let prototype = match &new_target {
                     Some(target @ Value::Object(_)) => self.prototype_from_constructor_or(
                         target,
@@ -1106,10 +1107,13 @@ impl ScriptRuntime {
             }
             M::WeakRefDeref => match &this {
                 Value::Object(object) => match &object.borrow().class {
-                    ObjectClass::WeakRef(target) => Ok(target
-                        .upgrade()
-                        .map(Value::Object)
-                        .unwrap_or(Value::Undefined)),
+                    ObjectClass::WeakRef(target) => Ok(match target.upgrade() {
+                        Some(target) => {
+                            self.kept_objects.insert(target.clone());
+                            Value::Object(target)
+                        }
+                        None => Value::Undefined,
+                    }),
                     _ => Err(runtime_error(
                         "WeakRef.prototype.deref called on incompatible receiver",
                     )),

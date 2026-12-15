@@ -32,7 +32,7 @@ const SKIP: u8 = 3;
 pub(crate) struct WalkState {
     root: NodeId,
     what_to_show: u32,
-    filter: Value,
+    pub(super) filter: Value,
     // the walker's current node, or the iterator's reference node
     current: NodeId,
     // an iterator's pointer sits before its reference node

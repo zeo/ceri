@@ -1608,6 +1608,9 @@ pub struct ScriptRuntime {
     gc_safepoint_allowed: bool,
     gc_inhibit: usize,
     temp_roots: Vec<Value>,
+    // targets a weak ref was made for or read back in the current job, held until the
+    // microtask checkpoint ends
+    kept_objects: HashSet<ObjectHandle>,
     active_microtasks: Vec<MicrotaskKind>,
     active_module_scopes: Vec<vm::ScopeRef>,
     // active call frames across all nested runs, outermost first
@@ -1752,6 +1755,8 @@ pub struct ScriptRuntime {
     // how an iteration the vm starts names its value when it is not iterable
     iterable_callsite: Option<operations::Callsite>,
     nested_runs: usize,
+    // the heap's allocation counts as each run under way began, outermost first
+    young_floors: Vec<[u64; 3]>,
     // where the native stack stood when the outermost run began
     stack_base: usize,
     private_names: u64,
@@ -3016,6 +3021,7 @@ impl ScriptRuntime {
             gc_safepoint_allowed: false,
             gc_inhibit: 0,
             temp_roots: Vec::new(),
+            kept_objects: HashSet::default(),
             active_microtasks: Vec::new(),
             active_module_scopes: Vec::new(),
             frames: Vec::new(),
@@ -3121,6 +3127,7 @@ impl ScriptRuntime {
             pending_exception: None,
             iterable_callsite: None,
             nested_runs: 0,
+            young_floors: Vec::new(),
             stack_base: 0,
             private_names: 0,
             symbol_counter: 0,
@@ -13815,6 +13822,9 @@ impl ScriptRuntime {
         }
         self.report_unhandled_rejections();
         self.sync_selection_change()?;
+        if self.nested_runs == 0 {
+            self.kept_objects.clear();
+        }
         if self.nested_runs == 0
             && self.gc_inhibit == 0
             && (heap::gc_due(self.heap_id)
@@ -20981,6 +20991,7 @@ impl ScriptRuntime {
             gc_safepoint_allowed: _,
             gc_inhibit: _,
             temp_roots: _,
+            kept_objects: _,
             active_microtasks: _,
             active_module_scopes: _,
             frames: _,
@@ -21084,6 +21095,7 @@ impl ScriptRuntime {
             pending_exception: _,
             iterable_callsite: _,
             nested_runs: _,
+            young_floors: _,
             stack_base: _,
             private_names: _,
             symbol_counter: _,
@@ -21199,6 +21211,9 @@ impl ScriptRuntime {
     fn trace_roots_vm_and_tasks(&self, tracer: &mut heap::Tracer) {
         for value in &self.temp_roots {
             tracer.trace_value(value);
+        }
+        for object in &self.kept_objects {
+            tracer.mark_object(object.clone());
         }
         for frame in &self.frames {
             frame.trace(tracer);
@@ -32107,6 +32122,75 @@ mod tests {
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
             Some("true|object|function|function|function|true|ok|2|color: red;|false|true|true")
+        );
+    }
+
+    #[test]
+    fn objects_made_and_dropped_inside_callbacks_are_collected_before_the_callback_returns() {
+        let doc = document("<p></p>");
+        let mut runtime = ScriptRuntime::new(doc);
+        let kept = runtime
+            .evaluate_script(
+                r#"let kept;
+                [0].forEach(() => {
+                    const ref = new WeakRef({ held: true });
+                    for (let k = 0; k < 6500000; k++) { const o = { k }; }
+                    kept = ref.deref() !== undefined;
+                });
+                kept"#,
+            )
+            .unwrap();
+        assert_eq!(kept, "true");
+        // every one of those objects alive at once takes over six million slots
+        let slots = heap::object_slots(runtime.heap_id);
+        assert!(slots < 5_000_000, "{slots}");
+    }
+
+    #[test]
+    fn objects_held_only_by_native_state_survive_a_collection() {
+        let doc = document("<p><b></b><i></i></p>");
+        let mut runtime = ScriptRuntime::new(doc);
+        runtime
+            .evaluate_script(
+                r#"var url = new URL("https://example.com/?a=1");
+                url.searchParams.mark = "kept";
+                var walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT,
+                    (node) => node.localName === "i" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);"#,
+            )
+            .unwrap();
+        runtime.collect_garbage();
+        assert_eq!(
+            runtime
+                .evaluate_script(
+                    "[url.searchParams.mark, url.searchParams.get('a'), walker.nextNode().localName].join()"
+                )
+                .unwrap(),
+            "kept,1,i"
+        );
+    }
+
+    #[test]
+    fn weak_ref_targets_last_until_the_microtask_checkpoint() {
+        let doc = document("<p></p>");
+        let mut runtime = ScriptRuntime::new(doc);
+        runtime
+            .evaluate_script(
+                r#"var kept;
+                Promise.resolve().then(() => {
+                    const ref = new WeakRef({ held: true });
+                    for (let k = 0; k < 3500000; k++) { const o = { k }; }
+                    kept = ref.deref() !== undefined;
+                });
+                var later = new WeakRef({ dropped: true });"#,
+            )
+            .unwrap();
+        runtime.advance_time(10).unwrap();
+        runtime.collect_garbage();
+        assert_eq!(
+            runtime
+                .evaluate_script("[kept, later.deref() === undefined].join()")
+                .unwrap(),
+            "true,true"
         );
     }
 
