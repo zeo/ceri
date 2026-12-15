@@ -15151,7 +15151,7 @@ impl Stylesheet {
                                     Cow::Owned(declaration.property),
                                     (
                                         specificity,
-                                        (usize::MAX >> 1) | position,
+                                        INLINE_ORDER + position,
                                         Cow::Owned(declaration.value),
                                     ),
                                 );
@@ -15488,7 +15488,7 @@ impl Stylesheet {
                     &declaration.property,
                     node_depth,
                     specificity,
-                    (usize::MAX >> 1) | position,
+                    INLINE_ORDER + position,
                     &declaration.value,
                 );
             }
@@ -15557,7 +15557,7 @@ impl Stylesheet {
                         Cow::Owned(declaration.property),
                         (
                             specificity,
-                            (usize::MAX >> 1) | position,
+                            INLINE_ORDER + position,
                             Cow::Owned(declaration.value),
                         ),
                     );
@@ -15566,6 +15566,9 @@ impl Stylesheet {
         }
     }
 }
+
+// where a style attribute's declarations start, each later one above the last
+const INLINE_ORDER: usize = 1 << (usize::BITS - 2);
 
 fn push_rule_declarations<'a>(
     rule: &'a Rule,
@@ -36484,6 +36487,30 @@ mod tests {
         assert_eq!(width_at(read, "", 250), Some(0.0));
         assert_eq!(width_at(read, "", 500), Some(15.0));
         assert_eq!(width_at(grow, "width: 7px !important", 500), Some(7.0));
+    }
+
+    #[test]
+    fn a_later_inline_declaration_wins_over_an_earlier_shorthand_or_longhand() {
+        let sheet = Stylesheet::parse("@keyframes move { from { width: 0px } }").expect("sheet");
+        let style_of = |inline: &str| {
+            let mut div = Element::new("div");
+            div.attrs.insert("style".to_string(), inline.to_string());
+            sheet.style_for(context(&placed(&div, &[]), &StyleState::default()))
+        };
+        for (longhand, side) in [
+            ("margin-top", 0),
+            ("margin-right", 1),
+            ("margin-bottom", 2),
+            ("margin-left", 3),
+        ] {
+            let after = style_of(&format!("margin: 1px; {longhand}: 9px")).margin;
+            let before = style_of(&format!("{longhand}: 9px; margin: 1px")).margin;
+            let sides = |edges: Edges| [edges.top, edges.right, edges.bottom, edges.left];
+            assert_eq!(sides(after)[side], Length::px(9.0), "{longhand}");
+            assert_eq!(sides(before)[side], Length::px(1.0), "{longhand}");
+        }
+        let composed = "width: 100px; animation: move 1s -500ms paused; animation-composition: add";
+        assert_eq!(style_of(composed).width, Length::px(100.0));
     }
 
     #[test]
