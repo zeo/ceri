@@ -29707,6 +29707,7 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
             let mut lines = Vec::new();
             let mut style = "solid".to_string();
             let mut color = "currentcolor".to_string();
+            let mut thickness = "auto".to_string();
             for word in split_words(value) {
                 let lower = word.to_ascii_lowercase();
                 match lower.as_str() {
@@ -29714,7 +29715,9 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                         lines.push(lower)
                     }
                     "solid" | "double" | "dotted" | "dashed" | "wavy" => style = lower,
+                    "auto" | "from-font" => thickness = lower,
                     _ if Color::parse(word).is_some() => color = word.to_string(),
+                    _ if parse_length(word).is_some() => thickness = lower,
                     _ => {}
                 }
             }
@@ -29727,6 +29730,7 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                 ("text-decoration-line", lines),
                 ("text-decoration-style", style),
                 ("text-decoration-color", color),
+                ("text-decoration-thickness", thickness),
             ])
         }
         "background" | "mask" => {
@@ -29773,6 +29777,52 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
             let mut longhands = expand_shorthand_entries(property, value)?;
             longhands.push(("background-repeat", repeats));
             Some(longhands)
+        }
+        "transition" => {
+            let mut lists: [Vec<String>; 5] = Default::default();
+            for entry in split_top_level(value) {
+                let mut property = "all".to_string();
+                let mut times = Vec::new();
+                let mut timing = "ease".to_string();
+                let mut behavior = "normal".to_string();
+                for word in split_words(entry) {
+                    let lower = word.to_ascii_lowercase();
+                    if parse_duration(&lower).is_some() {
+                        times.push(lower);
+                    } else if parse_timing(&lower).is_some() {
+                        // end is the default jump and reads back without it
+                        timing = lower
+                            .replace(", jump-end)", ")")
+                            .replace(", end)", ")")
+                            .replace(",end)", ")");
+                    } else if matches!(lower.as_str(), "normal" | "allow-discrete") {
+                        behavior = lower;
+                    } else {
+                        property = if word.starts_with("--") {
+                            word.to_string()
+                        } else {
+                            lower
+                        };
+                    }
+                }
+                let mut times = times.into_iter();
+                let duration = times.next().unwrap_or_else(|| "0s".into());
+                let delay = times.next().unwrap_or_else(|| "0s".into());
+                for (list, part) in lists
+                    .iter_mut()
+                    .zip([property, duration, timing, delay, behavior])
+                {
+                    list.push(part);
+                }
+            }
+            let [property, duration, timing, delay, behavior] = lists.map(|list| list.join(", "));
+            Some(vec![
+                ("transition-property", property),
+                ("transition-duration", duration),
+                ("transition-timing-function", timing),
+                ("transition-delay", delay),
+                ("transition-behavior", behavior),
+            ])
         }
         _ => expand_shorthand_entries(property, value),
     }

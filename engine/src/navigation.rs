@@ -8650,6 +8650,45 @@ r.join('|')"#
     }
 
     #[test]
+    fn transition_longhands_read_from_the_shorthand() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            #a { transition: opacity 0.3s ease-in 0.1s; }
+            #b { transition: transform 200ms cubic-bezier(0.1, 0.7, 1, 0.1), color 1s; }
+            #c { transition: 0.5s; text-decoration: underline 3px; }
+            #d { transition: --x 1s steps(4, end) allow-discrete; }
+            #e { transition: opacity 1s; transition-duration: 2s; }
+            #f { transition-duration: 4s; transition: all 300ms linear; }
+            #g { transition: none; }
+            </style><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div><div id="f"></div><div id="g"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const t = [];
+                    for (const id of 'abcdefg') {
+                        const s = getComputedStyle(document.getElementById(id));
+                        t.push(['property', 'duration', 'timing-function', 'delay', 'behavior']
+                            .map(p => s.getPropertyValue('transition-' + p)).join(' / '));
+                    }
+                    t.push(getComputedStyle(document.getElementById('c')).textDecorationThickness);
+                    t.join(' | ')"#
+                )
+                .expect("styles should read"),
+            "opacity / 0.3s / ease-in / 0.1s / normal | \
+             transform, color / 0.2s, 1s / cubic-bezier(0.1, 0.7, 1, 0.1), ease / 0s, 0s / normal, normal | \
+             all / 0.5s / ease / 0s / normal | \
+             --x / 1s / steps(4) / 0s / allow-discrete | \
+             opacity / 2s / ease / 0s / normal | \
+             all / 0.3s / linear / 0s / normal | \
+             none / 0s / ease / 0s / normal | 3px"
+        );
+    }
+
+    #[test]
     fn collections_and_forms_find_elements_by_name() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d"><span id="sp">a</span><i name="nm">b</i></div><form id="f" name="ff"><input name="user"><input id="pw"></form>"#,
