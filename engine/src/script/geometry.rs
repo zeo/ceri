@@ -2357,7 +2357,11 @@ impl ScriptRuntime {
         Some(value)
     }
 
-    fn build_computed_js_object(&mut self, values: BTreeMap<String, String>) -> JsObject {
+    fn build_computed_js_object(
+        &mut self,
+        values: BTreeMap<String, String>,
+        listed: bool,
+    ) -> JsObject {
         let mut entries = Vec::with_capacity(values.len() * 3 + 2);
         let mut names = Vec::new();
         for (property, value) in &values {
@@ -2366,7 +2370,9 @@ impl ScriptRuntime {
             if property.contains('-') && !property.starts_with("--") {
                 entries.push((camel_case(property), Property::data(value)));
             }
-            names.push(Value::String(property.clone().into()));
+            if listed {
+                names.push(Value::String(property.clone().into()));
+            }
         }
         entries.push((
             "length".to_string(),
@@ -2423,7 +2429,7 @@ impl ScriptRuntime {
             return;
         }
         let values = self.style_snapshot(node, pseudo);
-        let populated = self.build_computed_js_object(values);
+        let populated = self.build_computed_js_object(values, true);
         *target.borrow_mut() = populated;
     }
 
@@ -2870,8 +2876,8 @@ impl ScriptRuntime {
                         match computed_pseudo_element(&name) {
                             Ok(None) => self.computed_style_object(handle.id, None),
                             Ok(Some(pseudo)) => self.computed_style_object(handle.id, Some(pseudo)),
-                            // a name that is no pseudo-element gets a declaration with every
-                            // property empty
+                            // a name that is no pseudo-element gets a declaration that lists no
+                            // properties and reads each one empty
                             Err(()) => {
                                 let values = self
                                     .computed_snapshot(handle.id, None)
@@ -2879,7 +2885,9 @@ impl ScriptRuntime {
                                     .filter(|property| !property.starts_with("--"))
                                     .map(|property| (property, String::new()))
                                     .collect();
-                                Value::Object(new_object(self.build_computed_js_object(values)))
+                                Value::Object(new_object(
+                                    self.build_computed_js_object(values, false),
+                                ))
                             }
                         }
                     }
@@ -3988,10 +3996,14 @@ mod tests {
         let read = runtime
             .evaluate_script(
                 r#"const box = document.getElementById('box');
-                [false, 0, 'foo', ' ::before', '', null, '::bogus', ':marker', '::before '].map((arg) => getComputedStyle(box, arg).width).join(',')"#,
+                [false, 0, 'foo', ' ::before', '', null, '::bogus', ':marker', '::before '].map((arg) => getComputedStyle(box, arg).width).join(',')
+                + '|' + getComputedStyle(box, '::bogus').length + ',' + getComputedStyle(box, '::bogus')[0] + ',' + (getComputedStyle(box).length > 0)"#,
             )
             .expect("script should succeed");
-        assert_eq!(read, "200px,200px,200px,200px,200px,200px,,,");
+        assert_eq!(
+            read,
+            "200px,200px,200px,200px,200px,200px,,,|0,undefined,true"
+        );
     }
 
     #[test]
