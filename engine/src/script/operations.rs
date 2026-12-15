@@ -1233,6 +1233,9 @@ impl ScriptRuntime {
             Value::Location(_) => intrinsics.hosts["Location"].clone(),
             Value::Storage(_) => intrinsics.hosts["Storage"].clone(),
             Value::ClassList(_) | Value::TokenList(..) => intrinsics.hosts["DOMTokenList"].clone(),
+            Value::NodeList(list) if list.is_collection() => {
+                intrinsics.hosts["HTMLCollection"].clone()
+            }
             Value::NodeList(_) => intrinsics.hosts["NodeList"].clone(),
             Value::Dataset(_) => intrinsics.hosts["DOMStringMap"].clone(),
             Value::AnimatedClass(_) => intrinsics.hosts["SVGAnimatedString"].clone(),
@@ -1266,7 +1269,13 @@ impl ScriptRuntime {
                 let object = self
                     .wrapper_object(value)
                     .expect("nodes and events have wrappers");
-                self.ordinary_get(object, key, value)
+                let found = self.ordinary_get(object, key, value)?;
+                if let (Value::Undefined, Value::Element(handle)) = (&found, value)
+                    && let Some(control) = self.form_named_control(handle.id, key)
+                {
+                    return Ok(control);
+                }
+                Ok(found)
             }
             Value::Bytes(bytes) => {
                 let object = self
@@ -1371,10 +1380,20 @@ impl ScriptRuntime {
         }
         match self.member(value.clone(), key) {
             Ok(found) => Ok(found),
-            Err(error) if is_missing_property(&error) => match self.prototype_of(value) {
-                Some(prototype) => self.ordinary_get(prototype, key, value),
-                None => Ok(Value::Undefined),
-            },
+            Err(error) if is_missing_property(&error) => {
+                let found = match self.prototype_of(value) {
+                    Some(prototype) => self.ordinary_get(prototype, key, value)?,
+                    None => Value::Undefined,
+                };
+                Ok(match value {
+                    Value::NodeList(list)
+                        if matches!(found, Value::Undefined) && list.is_collection() =>
+                    {
+                        self.named_item(list, key).unwrap_or(found)
+                    }
+                    _ => found,
+                })
+            }
             Err(error) => Err(error),
         }
     }
@@ -1426,7 +1445,14 @@ impl ScriptRuntime {
                 let object = self
                     .wrapper_object(value)
                     .expect("nodes and events have wrappers");
-                self.ordinary_get_tail(object, key, value)
+                let found = self.ordinary_get_tail(object, key, value)?;
+                if let (GetOutcome::Value(Value::Undefined), Value::Element(handle)) =
+                    (&found, value)
+                    && let Some(control) = self.form_named_control(handle.id, key)
+                {
+                    return Ok(GetOutcome::Value(control));
+                }
+                Ok(found)
             }
             Value::Bytes(bytes) => {
                 let object = self
@@ -2854,6 +2880,9 @@ impl ScriptRuntime {
     fn host_has(&mut self, target: &Value, key: &str) -> Result<bool, ScriptError> {
         match self.member(target.clone(), key) {
             Ok(_) => Ok(true),
+            Err(_) if matches!(target, Value::NodeList(list) if list.is_collection() && self.named_item(list, key).is_some()) => {
+                Ok(true)
+            }
             Err(error) if is_missing_property(&error) => {
                 let mut current = self.prototype_of(target);
                 while let Some(object) = current {

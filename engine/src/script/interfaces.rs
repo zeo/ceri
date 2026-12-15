@@ -1873,10 +1873,15 @@ impl ScriptRuntime {
 
     pub(super) fn new_node_wrapper(&self, node: NodeId) -> ObjectHandle {
         let interface = interface_of(&self.document.borrow(), node);
-        new_object(JsObject::with_prototype(
+        let mut wrapper = JsObject::with_prototype(
             Some(self.intrinsics.dom.prototype(interface)),
             ObjectClass::Ordinary,
-        ))
+        );
+        // a form's controls read as its members, which a cached miss would hide
+        if interface == "HTMLFormElement" {
+            wrapper.jit_flags |= super::object::JIT_FLAG_NO_PROTO_IC;
+        }
+        new_object(wrapper)
     }
 
     // the node a DOM method runs on, with the document standing in as its root node
@@ -3433,32 +3438,10 @@ impl ScriptRuntime {
             (
                 "forms" | "images" | "links" | "scripts" | "embeds" | "plugins" | "anchors",
                 Access::Get,
-            ) if on_document => {
-                let found = {
-                    let document = self.document.borrow();
-                    document
-                        .descendants(node)
-                        .filter(|&candidate| {
-                            document
-                                .element(candidate)
-                                .is_some_and(|element| match member.name() {
-                                    "forms" => element.name == "form",
-                                    "images" => element.name == "img",
-                                    "scripts" => element.name == "script",
-                                    "embeds" | "plugins" => element.name == "embed",
-                                    "anchors" => {
-                                        element.name == "a" && element.attr("name").is_some()
-                                    }
-                                    _ => {
-                                        matches!(element.name.as_str(), "a" | "area")
-                                            && element.attr("href").is_some()
-                                    }
-                                })
-                        })
-                        .collect()
-                };
-                self.node_list(found)
-            }
+            ) if on_document => Value::NodeList(NodeListData::live(LiveQuery::DocumentMember(
+                node,
+                member.name(),
+            ))),
             ("getElementsByName", Access::Call) => {
                 let name = self.coerce_string(first.clone())?;
                 Value::NodeList(NodeListData::live(LiveQuery::Name(node, name)))

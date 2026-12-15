@@ -8650,6 +8650,30 @@ r.join('|')"#
     }
 
     #[test]
+    fn collections_and_forms_find_elements_by_name() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="d"><span id="sp">a</span><i name="nm">b</i></div><form id="f" name="ff"><input name="user"><input id="pw"></form>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const d = document.getElementById('d'), f = document.getElementById('f');
+                    let hot = 0;
+                    for (let i = 0; i < 300; i++) if (f.user && f.user.name === 'user') hot++;
+                    [d.children.sp.id, d.children.namedItem('nm').tagName, f.elements.user.name, f.elements.pw.id,
+                     f.elements.namedItem('user').name, document.forms.ff.id, document.forms.f.id, f.pw.id, hot,
+                     'sp' in d.children, d.children instanceof HTMLCollection, typeof d.children.forEach,
+                     Object.prototype.toString.call(document.forms), d.children.nope].join(',')"#
+                )
+                .expect("names should read"),
+            "sp,I,user,pw,user,f,f,pw,300,true,true,undefined,[object HTMLCollection],"
+        );
+    }
+
+    #[test]
     fn element_collections_follow_the_document() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d"><span class="x">a</span><b class="x">b</b></div><form id="f"><input name="a"></form>"#,

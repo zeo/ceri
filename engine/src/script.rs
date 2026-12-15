@@ -630,6 +630,8 @@ enum LiveQuery {
     Name(NodeId, String),
     // a form's controls
     FormControls(NodeId),
+    // the forms, images, links and the like under a document, by the member that asks
+    DocumentMember(NodeId, &'static str),
 }
 
 impl LiveQuery {
@@ -653,7 +655,22 @@ impl LiveQuery {
                 element.attr("name") == Some(name.as_str())
             }),
             Self::FormControls(form) => document.form_controls(*form).unwrap_or_default(),
+            Self::DocumentMember(root, member) => elements_under(*root, &|element| match *member {
+                "forms" => element.name == "form",
+                "images" => element.name == "img",
+                "scripts" => element.name == "script",
+                "embeds" | "plugins" => element.name == "embed",
+                "anchors" => element.name == "a" && element.attr("name").is_some(),
+                _ => {
+                    matches!(element.name.as_str(), "a" | "area") && element.attr("href").is_some()
+                }
+            }),
         }
+    }
+
+    // an HTMLCollection, where a NodeList is the rest
+    fn is_collection(&self) -> bool {
+        !matches!(self, Self::Children(_, false) | Self::Name(..))
     }
 }
 
@@ -672,6 +689,10 @@ impl NodeListData {
             live: Some(query),
             version: Cell::new(u64::MAX),
         })
+    }
+
+    fn is_collection(&self) -> bool {
+        self.live.as_ref().is_some_and(LiveQuery::is_collection)
     }
 
     fn current(&self) -> std::cell::Ref<'_, Vec<ElementHandle>> {
@@ -1184,6 +1205,7 @@ enum Builtin {
     FileUint8(FileHandle),
     FileListItem(FileListHandle),
     NodeListItem(NodeListHandle),
+    NodeListNamedItem(NodeListHandle),
     NodeListForEach(NodeListHandle),
     NodeListKeys(NodeListHandle),
     NodeListValues(NodeListHandle),
@@ -7396,9 +7418,16 @@ impl ScriptRuntime {
                         _ => Builtin::SelectRemove(select),
                     }))
                 }
+                "namedItem" if nodes.is_collection() => {
+                    Ok(Value::builtin(Builtin::NodeListNamedItem(nodes)))
+                }
+                "@@iterator" => Ok(Value::builtin(Builtin::NodeListValues(nodes))),
+                "forEach" | "keys" | "values" | "entries" if nodes.is_collection() => Err(
+                    runtime_error(format!("HTMLCollection has no property {property}")),
+                ),
                 "forEach" => Ok(Value::builtin(Builtin::NodeListForEach(nodes))),
                 "keys" => Ok(Value::builtin(Builtin::NodeListKeys(nodes))),
-                "values" | "@@iterator" => Ok(Value::builtin(Builtin::NodeListValues(nodes))),
+                "values" => Ok(Value::builtin(Builtin::NodeListValues(nodes))),
                 "entries" => Ok(Value::builtin(Builtin::NodeListEntries(nodes))),
                 _ => {
                     let index = property.parse::<usize>().map_err(|_| {
@@ -8349,6 +8378,37 @@ impl ScriptRuntime {
         }
         lists.insert((parent, elements), Rc::downgrade(&list));
         list
+    }
+
+    // the first element of a collection whose id, or name attribute, is the name
+    fn named_item(&self, list: &NodeListData, name: &str) -> Option<Value> {
+        if name.is_empty() {
+            return None;
+        }
+        let nodes = self.list_nodes(list);
+        let document = self.document.borrow();
+        nodes
+            .iter()
+            .find(|handle| {
+                document.attribute(handle.id, "id") == Some(name)
+                    || document.attribute(handle.id, "name") == Some(name)
+            })
+            .cloned()
+            .map(Value::Element)
+    }
+
+    // a form's control by its id or name, which reads as a member of the form
+    fn form_named_control(&self, form: NodeId, name: &str) -> Option<Value> {
+        let document = self.document.borrow();
+        if document.element(form)?.name != "form" || name.is_empty() {
+            return None;
+        }
+        let control = document.form_controls(form)?.into_iter().find(|&control| {
+            document.attribute(control, "id") == Some(name)
+                || document.attribute(control, "name") == Some(name)
+        })?;
+        drop(document);
+        Some(self.node_value(control))
     }
 
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
@@ -10768,6 +10828,7 @@ impl ScriptRuntime {
             | Builtin::FileText(_)
             | Builtin::FileBytes(_)
             | Builtin::NodeListItem(_)
+            | Builtin::NodeListNamedItem(_)
             | Builtin::NodeListForEach(_)
             | Builtin::NodeListKeys(_)
             | Builtin::NodeListValues(_)
@@ -12068,6 +12129,13 @@ impl ScriptRuntime {
                     .cloned()
                     .map(Value::Element)
                     .unwrap_or(Value::Null))
+            }
+            Builtin::NodeListNamedItem(nodes) => {
+                let name = match arguments.first() {
+                    Some(value) => self.coerce_string(value.clone())?,
+                    None => String::new(),
+                };
+                Ok(self.named_item(&nodes, &name).unwrap_or(Value::Null))
             }
             Builtin::NodeListForEach(nodes) => {
                 let callback = arguments.first().cloned().unwrap_or(Value::Undefined);

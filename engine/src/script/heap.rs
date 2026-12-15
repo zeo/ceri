@@ -2064,6 +2064,7 @@ impl Tracer {
             | Builtin::StyleRemoveProperty(h) => self.trace_element(h),
             Builtin::TokenListWalk(boxed) => self.trace_element(&boxed.0),
             Builtin::NodeListItem(list)
+            | Builtin::NodeListNamedItem(list)
             | Builtin::NodeListForEach(list)
             | Builtin::NodeListKeys(list)
             | Builtin::NodeListValues(list)

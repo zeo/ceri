@@ -599,7 +599,7 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
             ("entries", 0),
         ],
     ),
-    ("HTMLCollection", &[("item", 1)]),
+    ("HTMLCollection", &[("item", 1), ("namedItem", 1)]),
     (
         "Storage",
         &[
