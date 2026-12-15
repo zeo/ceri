@@ -146,13 +146,8 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onanimationiteration", Handler),
     ("onanimationstart", Handler),
     ("onauxclick", Handler),
-    ("onbeforecopy", Handler),
-    ("onbeforecut", Handler),
     ("onbeforeinput", Handler),
-    ("onbeforematch", Handler),
-    ("onbeforepaste", Handler),
     ("onbeforetoggle", Handler),
-    ("onbeforexrselect", Handler),
     ("onblur", Handler),
     ("oncancel", Handler),
     ("oncanplay", Handler),
@@ -160,22 +155,11 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onchange", Handler),
     ("onclick", Handler),
     ("onclose", Handler),
-    ("oncommand", Handler),
-    ("oncontentvisibilityautostatechange", Handler),
-    ("oncontextlost", Handler),
     ("oncontextmenu", Handler),
-    ("oncontextrestored", Handler),
     ("oncopy", Handler),
-    ("oncuechange", Handler),
     ("oncut", Handler),
     ("ondblclick", Handler),
-    ("ondrag", Handler),
-    ("ondragend", Handler),
-    ("ondragenter", Handler),
-    ("ondragleave", Handler),
-    ("ondragover", Handler),
     ("ondragstart", Handler),
-    ("ondrop", Handler),
     ("ondurationchange", Handler),
     ("onemptied", Handler),
     ("onended", Handler),
@@ -183,12 +167,9 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onfocus", Handler),
     ("onfocusin", Handler),
     ("onfocusout", Handler),
-    ("onformdata", Handler),
     ("onfullscreenchange", Handler),
-    ("onfullscreenerror", Handler),
     ("ongotpointercapture", Handler),
     ("oninput", Handler),
-    ("oninstallresult", Handler),
     ("oninvalid", Handler),
     ("onkeydown", Handler),
     ("onkeypress", Handler),
@@ -205,7 +186,6 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onmouseout", Handler),
     ("onmouseover", Handler),
     ("onmouseup", Handler),
-    ("onmousewheel", Handler),
     ("onpaste", Handler),
     ("onpause", Handler),
     ("onplay", Handler),
@@ -217,24 +197,16 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onpointermove", Handler),
     ("onpointerout", Handler),
     ("onpointerover", Handler),
-    ("onpointerrawupdate", Handler),
     ("onpointerup", Handler),
     ("onprogress", Handler),
     ("onratechange", Handler),
     ("onreset", Handler),
     ("onresize", Handler),
     ("onscroll", Handler),
-    ("onscrollend", Handler),
-    ("onscrollsnapchange", Handler),
-    ("onscrollsnapchanging", Handler),
-    ("onsearch", Handler),
-    ("onsecuritypolicyviolation", Handler),
     ("onseeked", Handler),
     ("onseeking", Handler),
     ("onselect", Handler),
     ("onselectionchange", Handler),
-    ("onselectstart", Handler),
-    ("onslotchange", Handler),
     ("onstalled", Handler),
     ("onsubmit", Handler),
     ("onsuspend", Handler),
@@ -246,39 +218,26 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("ontransitionstart", Handler),
     ("onvolumechange", Handler),
     ("onwaiting", Handler),
-    ("onwebkitanimationend", Handler),
-    ("onwebkitanimationiteration", Handler),
-    ("onwebkitanimationstart", Handler),
-    ("onwebkitfullscreenchange", Handler),
-    ("onwebkitfullscreenerror", Handler),
-    ("onwebkittransitionend", Handler),
     ("onwheel", Handler),
 ];
 const HANDLING: &[&str] = &["Document", "HTMLElement", "SVGElement"];
 
 // the handlers of the mixin a window leaves to elements and the document
 const ELEMENT_HANDLERS: &[&str] = &[
-    "onbeforecopy",
-    "onbeforecut",
-    "onbeforepaste",
     "oncopy",
     "oncut",
     "onfocusin",
     "onfocusout",
     "onfullscreenchange",
-    "onfullscreenerror",
     "onpaste",
-    "onwebkitfullscreenchange",
-    "onwebkitfullscreenerror",
 ];
 
-// the WindowEventHandlers mixin and the window's own device, gamepad and install events
+// the window's own events this engine fires, and those a desktop browser never fires either
 const WINDOW_HANDLERS: &[&str] = &[
     "onafterprint",
     "onappinstalled",
     "onbeforeinstallprompt",
     "onbeforeprint",
-    "onbeforeunload",
     "ondevicemotion",
     "ondeviceorientation",
     "ondeviceorientationabsolute",
@@ -287,24 +246,15 @@ const WINDOW_HANDLERS: &[&str] = &[
     "onhashchange",
     "onlanguagechange",
     "onmessage",
-    "onmessageerror",
-    "onoffline",
-    "ononline",
-    "onpagehide",
-    "onpagereveal",
-    "onpageshow",
-    "onpageswap",
     "onpopstate",
-    "onrejectionhandled",
-    "onstorage",
     "onunhandledrejection",
-    "onunload",
 ];
 
 pub(super) fn is_window_handler(name: &str) -> bool {
-    WINDOW_HANDLERS.contains(&name)
-        || (!ELEMENT_HANDLERS.contains(&name)
-            && EVENT_HANDLERS.iter().any(|&(handler, _)| handler == name))
+    name.starts_with("on")
+        && (WINDOW_HANDLERS.contains(&name)
+            || (!ELEMENT_HANDLERS.contains(&name)
+                && EVENT_HANDLERS.iter().any(|&(handler, _)| handler == name)))
 }
 
 // the ARIAMixin every element has, as WAI-ARIA 1.3 lists it, less the element references

@@ -14729,11 +14729,11 @@ bb</pre>
                     r.push(typeof status, typeof event, typeof close, stop(), "focus" in window);
                     r.push(window.navigation === document.getElementById("navigation"), window.toolbar === document.getElementById("toolbar"), "onhashchange" in window, window.onpopstate);
                     onpopstate = 5;
-                    r.push(window.onpopstate, "oncopy" in window, "ondragstart" in document.body, "onscrollend" in document);
+                    r.push(window.onpopstate, "oncopy" in window, "ondragstart" in document.body, "onanimationcancel" in document, "onscrollend" in window);
                     r.join("|")"#
                 )
                 .expect("the script should run"),
-            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true|false|false|true|||false|true|true"
+            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true|false|false|true|||false|true|true|false"
         );
     }
 
