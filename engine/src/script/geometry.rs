@@ -1578,13 +1578,7 @@ impl ScriptRuntime {
         let inputs = self.layout_inputs.as_ref()?.borrow();
         let mut state = self.layout_state(&inputs);
         let document = self.document.borrow();
-        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-            viewport: Size {
-                width: self.viewport.width,
-                height: self.viewport.height,
-            },
-            root_font_size: 16.0,
-        });
+        let _environment = self.use_viewport_environment();
         inputs
             .stylesheet
             .populate_custom_properties(&document, &mut state);
@@ -1787,6 +1781,17 @@ impl ScriptRuntime {
         .unwrap_or(true)
     }
 
+    // viewport units resolve against this runtime's viewport while the guard lives
+    fn use_viewport_environment(&self) -> crate::css::ActiveEnvironment {
+        crate::css::use_layout_environment(crate::css::LayoutEnvironment {
+            viewport: Size {
+                width: self.viewport.width,
+                height: self.viewport.height,
+            },
+            root_font_size: 16.0,
+        })
+    }
+
     fn with_styles_as_laid_out<R>(
         &mut self,
         work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,
@@ -1795,13 +1800,7 @@ impl ScriptRuntime {
         let inputs = inputs.borrow();
         let mut state = self.layout_state(&inputs);
         let document = self.document.borrow();
-        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-            viewport: Size {
-                width: self.viewport.width,
-                height: self.viewport.height,
-            },
-            root_font_size: 16.0,
-        });
+        let _environment = self.use_viewport_environment();
         inputs
             .stylesheet
             .populate_custom_properties(&document, &mut state);
@@ -1964,6 +1963,7 @@ impl ScriptRuntime {
         let parent_width = parent
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
+        let _environment = self.use_viewport_environment();
         let padding = resolve_edges(style.padding, parent_width, font_size);
         let margin = resolve_margins(style.margin, parent_width, font_size);
         let computed = ComputedInputs {
@@ -2140,13 +2140,7 @@ impl ScriptRuntime {
         let state = self.layout_state(&inputs);
         let document = self.document.borrow();
         document.element(node)?;
-        let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-            viewport: Size {
-                width: self.viewport.width,
-                height: self.viewport.height,
-            },
-            root_font_size: 16.0,
-        });
+        let _environment = self.use_viewport_environment();
         inputs
             .stylesheet
             .custom_property_value(&document, node, name, &state)
@@ -2271,6 +2265,7 @@ impl ScriptRuntime {
                 .then(|| self.node_boxes(node).first().copied())
                 .flatten();
             let (padding, margin) = if needs_edges {
+                let _environment = self.use_viewport_environment();
                 let parent_width = self
                     .document
                     .borrow()
@@ -3997,6 +3992,39 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, "200px,200px,200px,200px,200px,200px,,,");
+    }
+
+    #[test]
+    fn computed_edges_resolve_viewport_units_against_the_viewport() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(
+                r#"<div id="box" style="padding-left: calc(1em + 1.5vw); margin-top: 2vh">box</div>"#,
+            )
+            .unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.set_viewport_metrics(crate::script::ViewportMetrics {
+            width: 1280.0,
+            height: 500.0,
+            ..crate::script::ViewportMetrics::default()
+        });
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const style = getComputedStyle(document.getElementById('box'));
+                const box = document.getElementById('box');
+                [style.paddingLeft, style.marginTop, box.computedStyleMap().get('padding-left').toString()].join(',')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(read, "35.2px,10px,35.2px");
     }
 
     #[test]
