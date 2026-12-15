@@ -8689,6 +8689,31 @@ r.join('|')"#
     }
 
     #[test]
+    fn relative_times_follow_locale_style_and_number_format() {
+        let mut browser = Browser::new(bundle("<p>times</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = (l, o) => new Intl.RelativeTimeFormat(l, o);
+                    [r('en', { style: 'short' }).format(-5, 'minutes'), r('en', { style: 'narrow' }).format(2, 'hour'),
+                     r('en', { numeric: 'auto' }).format(0, 'minute'), r('en', { style: 'short', numeric: 'auto' }).format(-1, 'year'),
+                     r('de', { numeric: 'auto' }).format(-1, 'day'), r('de', { numeric: 'auto' }).format(2, 'day'), r('fr').format(-3, 'week'),
+                     r('ru').format(-2, 'day'), r('ru').format(-5, 'day'), r('ja').format(1, 'month'), r('en').format(1234.5, 'day'),
+                     r('en').formatToParts(-1234, 'days').map(p => p.type + ':' + (p.unit || '-')).join(' '),
+                     JSON.stringify(r('en-GB', { style: 'short' }).resolvedOptions())].join(' | ')"#
+                )
+                .expect("times should format"),
+            "5 min. ago | in 2h | this minute | last yr. | gestern | übermorgen | il y a 3 semaines | \
+             2 дня назад | 5 дней назад | 1 か月後 | in 1,234.5 days | \
+             integer:day group:day integer:day literal:- | \
+             {\"locale\":\"en-GB\",\"style\":\"short\",\"numeric\":\"always\",\"numberingSystem\":\"latn\"}"
+        );
+    }
+
+    #[test]
     fn date_ranges_collapse_the_fields_both_ends_share() {
         let mut browser = Browser::new(bundle("<p>dates</p>"));
         browser

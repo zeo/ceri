@@ -2644,12 +2644,20 @@ fn init_intl_and_hosts(
                     1,
                 );
             }
-            _ => build.method(
-                &prototype,
-                "format",
-                Native::Intl(Rc::new(I::RelativeFormat)),
-                2,
-            ),
+            _ => {
+                build.method(
+                    &prototype,
+                    "format",
+                    Native::Intl(Rc::new(I::RelativeFormat)),
+                    2,
+                );
+                build.method(
+                    &prototype,
+                    "formatToParts",
+                    Native::Intl(Rc::new(I::RelativeFormatToParts)),
+                    2,
+                );
+            }
         }
         if name == "NumberFormat" {
             build.method(

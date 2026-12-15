@@ -10,6 +10,7 @@ use super::*;
 mod compact_patterns_data;
 mod date_patterns;
 mod date_patterns_data;
+mod relative_patterns_data;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Language {
@@ -594,6 +595,8 @@ pub(super) struct PluralOptions {
 
 #[derive(Clone, Debug)]
 pub(super) struct RelativeOptions {
+    number: NumberOptions,
+    style: &'static str,
     auto: bool,
 }
 
@@ -702,6 +705,7 @@ pub(super) enum IntlMethod {
     CompareGetter,
     Select,
     RelativeFormat,
+    RelativeFormatToParts,
     ResolvedOptions,
     FormatNumber(Rc<NumberOptions>),
     FormatDate(Rc<DateOptions>),
@@ -1293,46 +1297,71 @@ fn plural_category(options: &PluralOptions, value: f64) -> &'static str {
     }
 }
 
-fn relative_text(options: &RelativeOptions, value: f64, unit: &str) -> Option<String> {
-    let unit = unit.trim_end_matches('s');
+// a value said relative to now, as parts whose flag marks the number; none for an unknown unit
+fn relative_parts(
+    options: &RelativeOptions,
+    value: f64,
+    unit: &str,
+) -> Option<Vec<(&'static str, String, bool)>> {
+    use relative_patterns_data::{RELATIVE_PATTERNS, RELATIVE_PHRASES};
+    let unit = unit.strip_suffix('s').unwrap_or(unit);
     if !matches!(
         unit,
         "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year"
     ) {
         return None;
     }
-    if options.auto {
-        let phrase = match (unit, value as i64, value.fract() == 0.0) {
-            ("day", 0, true) => Some("today"),
-            ("day", -1, true) => Some("yesterday"),
-            ("day", 1, true) => Some("tomorrow"),
-            ("second", 0, true) => Some("now"),
-            ("week" | "month" | "quarter" | "year", -1, true) => Some("last"),
-            ("week" | "month" | "quarter" | "year", 0, true) => Some("this"),
-            ("week" | "month" | "quarter" | "year", 1, true) => Some("next"),
-            _ => None,
-        };
+    let locale = &options.number.locale;
+    let language = locale.split(['-', '_']).next().unwrap_or("en");
+    // the locale itself, then its language, then english
+    let chain = [locale.as_str(), language, "en"];
+    let style = options.style;
+    if options.auto && value.fract() == 0.0 && (-2.0..=2.0).contains(&value) {
+        let wanted = value as i8;
+        let phrase = chain.iter().find_map(|tag| {
+            RELATIVE_PHRASES
+                .iter()
+                .find(|row| {
+                    row.0.eq_ignore_ascii_case(tag)
+                        && (row.1, row.2, row.3) == (style, unit, wanted)
+                })
+                .map(|row| row.4)
+        });
         if let Some(phrase) = phrase {
-            return Some(match phrase {
-                "last" | "this" | "next" => format!("{phrase} {unit}"),
-                other => other.to_string(),
-            });
+            return Some(vec![("literal", phrase.to_string(), false)]);
         }
     }
-    let magnitude = value.abs();
-    let count = super::number_to_string(magnitude);
-    let noun = if magnitude == 1.0 {
-        unit.to_string()
-    } else {
-        format!("{unit}s")
+    let future = !value.is_sign_negative();
+    let plural = PluralOptions {
+        locale: locale.clone(),
+        ordinal: false,
     };
-    Some(
-        if value < 0.0 || (value == 0.0 && value.is_sign_negative()) {
-            format!("{count} {noun} ago")
-        } else {
-            format!("in {count} {noun}")
-        },
-    )
+    let category = plural_category(&plural, value.abs());
+    let pattern = [category, "other"].iter().find_map(|count| {
+        chain.iter().find_map(|tag| {
+            RELATIVE_PATTERNS
+                .iter()
+                .find(|row| {
+                    row.0.eq_ignore_ascii_case(tag)
+                        && (row.1, row.2, row.3, row.4) == (style, unit, future, *count)
+                })
+                .map(|row| row.5)
+        })
+    })?;
+    let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
+    let mut parts = Vec::new();
+    if !before.is_empty() {
+        parts.push(("literal", before.to_string(), false));
+    }
+    parts.extend(
+        format_number_parts(&options.number, value.abs())
+            .into_iter()
+            .map(|(kind, text)| (kind, text, true)),
+    );
+    if !after.is_empty() {
+        parts.push(("literal", after.to_string(), false));
+    }
+    Some(parts)
 }
 
 fn natural_compare(left: &str, right: &str, base: bool) -> std::cmp::Ordering {
@@ -1655,7 +1684,7 @@ impl ScriptRuntime {
                 .copied()
                 .ok_or_else(|| {
                     self.range_error(format!(
-                        "Value {text} out of range for Intl.NumberFormat options property {key}"
+                        "Value {text} out of range for options property {key}"
                     ))
                 }),
         }
@@ -2015,10 +2044,16 @@ impl ScriptRuntime {
                 ))
             }
             M::RelativeTimeFormatConstructor => {
-                let auto = self.option_text(&second, "numeric")?.as_deref() == Some("auto");
+                let number = self.number_options(&first, &Value::Undefined)?;
+                let style = self.number_choice(&second, "style", &["long", "short", "narrow"])?;
+                let auto = self.number_choice(&second, "numeric", &["always", "auto"])? == "auto";
                 let prototype = self.intrinsics.intl_prototypes[4].clone();
                 Ok(self.intl_object(
-                    IntlState::Relative(Rc::new(RelativeOptions { auto })),
+                    IntlState::Relative(Rc::new(RelativeOptions {
+                        number,
+                        style,
+                        auto,
+                    })),
                     prototype,
                 ))
             }
@@ -2255,7 +2290,7 @@ impl ScriptRuntime {
                 let number = self.coerce_number(first)?;
                 Ok(Value::String(plural_category(&options, number).into()))
             }
-            M::RelativeFormat => {
+            M::RelativeFormat | M::RelativeFormatToParts => {
                 let state = self.intl_state(&this)?;
                 let IntlState::Relative(options) = &*state else {
                     return Err(self.type_error("format is not available on this object"));
@@ -2263,13 +2298,36 @@ impl ScriptRuntime {
                 let options = options.clone();
                 let value = self.coerce_number(first)?;
                 let unit = self.coerce_string(second)?;
-                match relative_text(&options, value, &unit) {
-                    Some(text) => Ok(Value::String(text.into())),
-                    None => {
-                        Err(self
-                            .range_error(format!("Invalid unit argument for format() '{unit}'")))
-                    }
+                if !value.is_finite() {
+                    return Err(self.range_error("Invalid number value"));
                 }
+                let Some(parts) = relative_parts(&options, value, &unit) else {
+                    return Err(
+                        self.range_error(format!("Invalid unit argument for format() '{unit}'"))
+                    );
+                };
+                if matches!(method, M::RelativeFormat) {
+                    let text: String = parts.into_iter().map(|(_, text, _)| text).collect();
+                    return Ok(Value::String(text.into()));
+                }
+                let singular = unit.strip_suffix('s').unwrap_or(&unit).to_string();
+                let parts = parts
+                    .into_iter()
+                    .map(|(kind, text, number)| {
+                        let mut entries = vec![
+                            ("type".to_string(), Value::String(kind.into())),
+                            ("value".to_string(), Value::String(text.into())),
+                        ];
+                        if number {
+                            entries.push((
+                                "unit".to_string(),
+                                Value::String(singular.as_str().into()),
+                            ));
+                        }
+                        self.object_from_entries(entries)
+                    })
+                    .collect();
+                Ok(Self::new_array(parts))
             }
             M::ResolvedOptions => self.call_intl_resolved_options(&this),
         }
@@ -2426,6 +2484,18 @@ impl ScriptRuntime {
                     "style".to_string(),
                     Value::String(options.style.as_str().into()),
                 ),
+            ],
+            IntlState::Relative(options) => vec![
+                (
+                    "locale".to_string(),
+                    Value::String(options.number.locale.as_str().into()),
+                ),
+                ("style".to_string(), Value::String(options.style.into())),
+                (
+                    "numeric".to_string(),
+                    Value::String(if options.auto { "auto" } else { "always" }.into()),
+                ),
+                ("numberingSystem".to_string(), Value::String("latn".into())),
             ],
             _ => vec![(
                 "locale".to_string(),
@@ -2592,15 +2662,22 @@ mod tests {
             [1.0, 2.0, 3.0, 11.0, 22.0].map(|n| plural_category(&plural, n)),
             ["one", "two", "few", "other", "two"]
         );
-        let relative = RelativeOptions { auto: true };
-        assert_eq!(
-            relative_text(&relative, -1.0, "day").as_deref(),
-            Some("yesterday")
-        );
-        assert_eq!(
-            relative_text(&relative, 3.0, "hours").as_deref(),
-            Some("in 3 hours")
-        );
+        let relative = RelativeOptions {
+            number: options("en", NumberStyle::Decimal, 0, 3),
+            style: "long",
+            auto: true,
+        };
+        let text = |value, unit| {
+            relative_parts(&relative, value, unit).map(|parts| {
+                parts
+                    .into_iter()
+                    .map(|(_, text, _)| text)
+                    .collect::<String>()
+            })
+        };
+        assert_eq!(text(-1.0, "day").as_deref(), Some("yesterday"));
+        assert_eq!(text(3.0, "hours").as_deref(), Some("in 3 hours"));
+        assert_eq!(text(3.0, "decade"), None);
         assert_eq!(
             natural_compare("item10", "item9", false),
             std::cmp::Ordering::Greater

@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- read by tools/relative_patterns.py in a headless Edge: for each locale, style and unit it
+     formats a sample of every plural count to parts and writes back the pattern around the
+     number, and the words numeric auto uses in place of a number -->
+<pre id="out"></pre>
+<script>
+const LOCALES = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+const UNITS = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
+const SAMPLES = [1, 2, 3, 5, 0, 11, 21, 22, 25, 100, 101, 1000000, 1.5, 0.5];
+const found = {};
+for (const locale of LOCALES) {
+  const plural = new Intl.PluralRules(locale);
+  const samples = plural.resolvedOptions().pluralCategories.map(count => [count, SAMPLES.find(n => plural.select(n) === count)]);
+  const rows = (found[locale] = { patterns: [], phrases: [] });
+  for (const style of ["long", "short", "narrow"]) {
+    const always = new Intl.RelativeTimeFormat(locale, { style });
+    const auto = new Intl.RelativeTimeFormat(locale, { style, numeric: "auto" });
+    for (const unit of UNITS) {
+      for (const [count, sample] of samples) {
+        if (sample === undefined) continue;
+        for (const [future, value] of [[false, -sample], [true, sample]]) {
+          const parts = always.formatToParts(value, unit);
+          const pattern = parts.map(part => ("unit" in part ? "\u0000" : part.value)).join("").replace(/\u0000+/, "{0}");
+          rows.patterns.push([style, unit, future, count, pattern]);
+        }
+      }
+      for (const value of [-2, -1, 0, 1, 2]) {
+        const parts = auto.formatToParts(value, unit);
+        if (parts.length === 1 && !("unit" in parts[0])) rows.phrases.push([style, unit, value, parts[0].value]);
+      }
+    }
+  }
+}
+document.getElementById("out").textContent = JSON.stringify(found);
+</script>
