@@ -27759,11 +27759,15 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.clip = clip;
             }
         }
+        // a zero translate skips the bare translate path, as unlike none it still makes a
+        // containing block and a stacking context
         "transform" => {
             if value.trim().eq_ignore_ascii_case("none") {
                 style.translate = (Length::px(0.0), Length::px(0.0));
                 style.transform = None;
-            } else if let Some(translate) = parse_translate(value) {
+            } else if let Some(translate) = parse_translate(value)
+                .filter(|&translate| translate != (Length::px(0.0), Length::px(0.0)))
+            {
                 style.translate = translate;
                 style.transform = None;
             } else if let Some(list) = crate::transform::parse_transform_list(value)
