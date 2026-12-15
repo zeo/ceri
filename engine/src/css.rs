@@ -11853,7 +11853,7 @@ impl Stylesheet {
             .iter()
             .any(|&(property, _)| regs.contains_key(property));
         let (own, font_size) = if shares {
-            let own = kept_custom_map(inherited, &declared_custom, is_top, || make().0);
+            let (own, _) = kept_custom_map(inherited, &declared_custom, is_top, None, make);
             let font_size = custom_font_size(
                 font_size_raw,
                 own.as_deref().unwrap_or(inherited),
@@ -11861,11 +11861,8 @@ impl Stylesheet {
             );
             (own, font_size)
         } else {
-            let (own, font_size) = make();
-            if own.is_some() {
-                crate::profile::count("style: custom property map made");
-            }
-            (own.map(Rc::new), font_size)
+            let sized = SizedBy::new(font_size_raw, parent_font_size);
+            kept_custom_map(inherited, &declared_custom, is_top, Some(sized), make)
         };
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
@@ -11908,9 +11905,10 @@ impl Stylesheet {
         let own = if declared_custom.is_empty() {
             None
         } else {
-            kept_custom_map(inherited, &declared_custom, false, || {
-                custom_map(inherited, &declared_custom)
+            kept_custom_map(inherited, &declared_custom, false, None, || {
+                (custom_map(inherited, &declared_custom), 0.0)
             })
+            .0
         };
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
@@ -31580,7 +31578,40 @@ struct MadeCustomMap {
     inherited: CustomMap,
     declared: Box<[(Box<str>, Box<str>)]>,
     is_top: bool,
+    sized: Option<SizedBy>,
     own: Option<CustomMap>,
+    font_size: f32,
+}
+
+// what an element declaring a registered property checks its values against: its font size
+// as written, its parent's, and the viewport, root and container sizes a length may name
+#[derive(Hash, PartialEq)]
+struct SizedBy {
+    font_size: Option<Box<str>>,
+    parent_font_size: u32,
+    environment: [u32; 8],
+}
+
+impl SizedBy {
+    fn new(font_size: Option<&str>, parent_font_size: f32) -> Self {
+        let environment = layout_environment();
+        let (width, height, inline, block) = active_container_axes(environment);
+        Self {
+            font_size: font_size.map(Into::into),
+            parent_font_size: parent_font_size.to_bits(),
+            environment: [
+                environment.viewport.width,
+                environment.viewport.height,
+                environment.root_font_size,
+                environment.root_line_height,
+                width,
+                height,
+                inline,
+                block,
+            ]
+            .map(f32::to_bits),
+        }
+    }
 }
 
 // the maps of the last pass over a sheet and document. A page declares a few properties on
@@ -31634,13 +31665,15 @@ fn kept_custom_map(
     inherited: &CustomMap,
     declared: &[(&str, &str)],
     is_top: bool,
-    make: impl FnOnce() -> Option<BTreeMap<String, String>>,
-) -> Option<CustomMap> {
+    sized: Option<SizedBy>,
+    make: impl FnOnce() -> (Option<BTreeMap<String, String>>, f32),
+) -> (Option<CustomMap>, f32) {
     use std::hash::{Hash, Hasher};
     let mut hasher = crate::hashing::Fast::default();
     Rc::as_ptr(inherited).hash(&mut hasher);
     declared.hash(&mut hasher);
     is_top.hash(&mut hasher);
+    sized.hash(&mut hasher);
     let hash = hasher.finish();
     let kept = KEPT_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
@@ -31648,6 +31681,7 @@ fn kept_custom_map(
         let made = kept.made.get_mut(&hash)?.iter_mut().find(|made| {
             Rc::ptr_eq(&made.inherited, inherited)
                 && made.is_top == is_top
+                && made.sized == sized
                 && made.declared.len() == declared.len()
                 && made
                     .declared
@@ -31656,13 +31690,31 @@ fn kept_custom_map(
                     .all(|((property, value), declared)| (&**property, &**value) == *declared)
         })?;
         made.pass = pass;
-        Some(made.own.clone())
+        Some((made.own.clone(), made.font_size))
     });
     if let Some(kept) = kept {
+        if cfg!(feature = "recheck") {
+            let (own, font_size) = make();
+            assert_eq!(
+                kept.0.as_deref(),
+                own.as_ref(),
+                "a kept custom property map went stale"
+            );
+            if sized.is_some() {
+                assert_eq!(
+                    kept.1.to_bits(),
+                    font_size.to_bits(),
+                    "a kept font size went stale"
+                );
+            }
+        }
         return kept;
     }
-    crate::profile::count("style: custom property map made");
-    let own = make().map(Rc::new);
+    let (own, font_size) = make();
+    if own.is_some() {
+        crate::profile::count("style: custom property map made");
+    }
+    let own = own.map(Rc::new);
     KEPT_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
         let pass = kept.pass;
@@ -31674,10 +31726,12 @@ fn kept_custom_map(
                 .map(|&(property, value)| (property.into(), value.into()))
                 .collect(),
             is_top,
+            sized,
             own: own.clone(),
+            font_size,
         });
     });
-    own
+    (own, font_size)
 }
 
 // whether each element may animate, under the style pass, sheet and state asked in

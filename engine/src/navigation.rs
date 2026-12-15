@@ -14646,6 +14646,62 @@ bb</pre>
     }
 
     #[test]
+    fn kept_registered_lengths_follow_the_viewport() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                @property --len { syntax: "<length>"; inherits: false; initial-value: 0px }
+                b { display: block; height: 4px; --len: 10vw; width: var(--len) }
+            </style>
+            <b></b><b></b><b></b>"##,
+        ));
+        let mut widths = Vec::new();
+        for width in [400.0, 600.0, 400.0] {
+            browser.set_viewport(
+                Size {
+                    width,
+                    height: 300.0,
+                },
+                1.0,
+            );
+            if widths.is_empty() {
+                browser
+                    .navigate("https://app.ceri.invalid/")
+                    .expect("page should load");
+            }
+            widths.push(
+                browser
+                    .evaluate_script(
+                        r#"[...document.querySelectorAll("b")].map(b => b.offsetWidth).join()"#,
+                    )
+                    .expect("the script should run"),
+            );
+        }
+        assert_eq!(widths, ["40,40,40", "60,60,60", "40,40,40"]);
+    }
+
+    #[test]
+    fn kept_registered_values_follow_a_rewritten_registration() {
+        let mut browser = Browser::new(bundle(
+            r##"<style id="reg">@property --len { syntax: "<length>"; inherits: false; initial-value: 5px }</style>
+            <style>b { display: block; height: 4px; --len: red; width: var(--len) }</style>
+            <b></b><b></b>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut seen = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; [...document.querySelectorAll("b")].map(b => b.offsetWidth).join()"#
+                ))
+                .expect("the script should run")
+        };
+        assert_eq!(seen("0"), "5,5");
+        let rewrite = r#"const reg = document.getElementById("reg"); reg.textContent = reg.textContent.replace("5px", "7px")"#;
+        assert_eq!(seen(rewrite), "7,7");
+    }
+
+    #[test]
     fn kept_custom_properties_follow_what_a_registration_reads() {
         let mut browser = Browser::new(bundle(
             r##"<style>
