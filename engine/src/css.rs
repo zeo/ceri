@@ -7351,7 +7351,6 @@ pub struct Stylesheet {
     slotted_selectors: Vec<(u32, u16)>,
     part_selectors: Vec<(u32, u16)>,
     has_custom_properties: bool,
-    has_transitions: bool,
     has_animations: bool,
     has_custom_animations: bool,
     has_container_queries: bool,
@@ -9865,17 +9864,8 @@ impl Stylesheet {
                 .unwrap_or_default();
         let content_rules = generated_content_rules(&rules);
         let has_generated_content = !content_rules.is_empty();
-        let has_transitions = rules
-            .iter()
-            .any(|rule| !rule.starting_style && rule_declares_transition(rule));
-        let has_animations = !keyframes.is_empty()
-            && rules.iter().any(|rule| {
-                !rule.starting_style
-                    && rule.declarations.iter().any(|declaration| {
-                        declaration.property == "animation"
-                            || declaration.property == "animation-name"
-                    })
-            });
+        // a style attribute can name keyframes that no rule does
+        let has_animations = !keyframes.is_empty();
         let has_custom_animations = has_animations
             && keyframes.iter().any(|kf| {
                 kf.stops.iter().any(|stop| {
@@ -9981,7 +9971,6 @@ impl Stylesheet {
             slotted_selectors,
             part_selectors,
             has_custom_properties,
-            has_transitions,
             has_animations,
             has_custom_animations,
             has_container_queries,
@@ -12729,10 +12718,6 @@ impl Stylesheet {
         }))
     }
 
-    pub(crate) fn has_transitions(&self) -> bool {
-        self.has_transitions
-    }
-
     // an element's style with the inherited values of its ancestors, as layout computes it,
     // and its font size in pixels
     pub(crate) fn computed_style(
@@ -14920,10 +14905,6 @@ impl Stylesheet {
 
     pub(crate) fn has_keyframes(&self, name: &str) -> bool {
         self.keyframes_named(name).is_some()
-    }
-
-    pub(crate) fn has_animations(&self) -> bool {
-        self.has_animations
     }
 
     pub(crate) fn forget_cascades(&self) {
@@ -36456,7 +36437,6 @@ mod tests {
                 "@keyframes slide { from { width: 40px; background: #000000 } to { width: 240px; background: #ffffff } } .bar { animation: slide 1000ms linear infinite }",
             )
             .expect("stylesheet should parse");
-            assert!(stylesheet.has_animations());
             let style_at = |clock: u64, reduced_motion: bool| {
                 stylesheet.style_for(context(
                     &placed(bar, &[]),
@@ -38104,7 +38084,7 @@ mod tests {
         #[cfg_attr(debug_assertions, inline(never))]
         fn check_has_transitions(css: &str, expected: bool) {
             let sheet = Stylesheet::parse(css).unwrap();
-            assert_eq!(sheet.has_transitions(), expected);
+            assert_eq!(!motion_rules(&sheet.rules).is_empty(), expected);
         }
 
         #[cfg_attr(debug_assertions, inline(never))]
@@ -38123,7 +38103,7 @@ mod tests {
                 ",
             )
             .unwrap();
-            assert!(sheet.has_transitions());
+            assert!(!motion_rules(&sheet.rules).is_empty());
 
             let doc = Document::parse_markup(
                 "<div id='none'></div><div id='delayed'></div><div id='many'></div>",

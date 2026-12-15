@@ -1363,9 +1363,9 @@ pub struct Browser {
     animations: BTreeMap<NodeId, Vec<AnimationRun>>,
     animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
     motion_clock: Option<u64>,
-    // what the last motion sample read: the document identity, rules and selector versions,
-    // the sheet, the state without the clock and the viewport, so a frame that changed none
-    // of them and has nothing moving skips
+    // what the last motion sample read: the document identity, its rules version, the sum of
+    // its selector and inline style versions, the sheet, the state without the clock and the
+    // viewport, so a frame that changed none of them and has nothing moving skips
     motion_read: Option<(u64, u64, u64, SheetIdentity, StyleState, Size)>,
     // the document change stamp of the last full or incremental motion scan
     motion_since: u64,
@@ -2872,8 +2872,7 @@ impl Browser {
             return Ok(false);
         };
         let stylesheet = self.stylesheet(page);
-        let has_motion = stylesheet.has_transitions() || stylesheet.has_animations();
-        if !has_motion || self.preferences.reduced_motion {
+        if self.preferences.reduced_motion {
             self.transitions = Shared::default();
             self.declared.clear();
             self.animations.clear();
@@ -2905,7 +2904,8 @@ impl Browser {
         let read = (
             document.identity(),
             document.rules_version(),
-            document.selector_version(),
+            // both only grow, so their sum moves when either does
+            document.selector_version() + document.inline_style_version(),
             SheetIdentity::of(&stylesheet),
             state.clone(),
             viewport,
@@ -10371,6 +10371,66 @@ r.join('|')"#
         assert_eq!(
             element_text(&browser, "status"),
             "1s, 0.25s|1.5s|url(\"https://app.ceri.invalid/a.png\"), none|matrix(0.707107, 0.707107, -0.707107, 0.707107, 10, 20)|none|matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 5, 1)"
+        );
+    }
+
+    #[test]
+    fn a_style_write_starts_the_transition_a_rule_declares() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#box { width: 100px; transition: width 100ms linear }</style><div id="box"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        for (script, width) in [
+            ("", "100"),
+            ("box.style.width = '200px'", "150"),
+            ("", "200"),
+        ] {
+            browser.evaluate_script(script).expect("script");
+            browser.sample_transitions(viewport).expect("motion");
+            browser.advance_time(50).expect("time");
+            browser.sample_transitions(viewport).expect("motion");
+            let shown = browser
+                .evaluate_script("document.getElementById('box').offsetWidth")
+                .expect("width");
+            assert_eq!(shown, width);
+        }
+    }
+
+    #[test]
+    fn motion_that_only_style_attributes_declare_runs_and_fires_its_events() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>@keyframes grow { from { width: 0 } }</style><div id="box" style="width: 100px; transition: height 100ms linear; height: 0"></div><script>
+            const box = document.getElementById("box"), seen = [];
+            for (const kind of ["transitionrun", "transitionend", "animationstart", "animationend"]) box.addEventListener(kind, () => seen.push(kind));
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut sample = |script: &str| {
+            let value = browser.evaluate_script(script).expect("script");
+            browser.sample_transitions(viewport).expect("motion");
+            browser.advance_time(50).expect("time");
+            browser.sample_transitions(viewport).expect("motion");
+            value
+        };
+        sample("");
+        sample("box.style.height = '80px'; box.style.animation = 'grow 100ms linear'");
+        assert_eq!(sample("box.offsetWidth + ' ' + box.offsetHeight"), "50 40");
+        sample("");
+        assert_eq!(
+            sample("seen.sort().join()"),
+            "animationend,animationstart,transitionend,transitionrun"
         );
     }
 
