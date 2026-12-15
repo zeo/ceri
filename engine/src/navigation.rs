@@ -8605,6 +8605,37 @@ mod tests {
     }
 
     #[test]
+    fn unwrapped_text_keeps_its_min_content_across_inline_elements() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>.m { width: min-content; white-space: nowrap } .f { display: flex; width: 100px } .f > div { width: 90px; white-space: nowrap } .f > p { min-width: 80px; margin: 0 }</style>
+            <div class="m" id="split">ab<span>c</span> d<span>e</span> f</div>
+            <div class="m" id="whole">abc de f</div>
+            <div style="width: min-content" id="wraps">ab<span>c</span> d<span>e</span> f</div>
+            <div class="f"><div id="item">ab<span>c</span> d</div><p></p></div>
+            <div class="m" id="short">abc d</div>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const w = (id) => document.getElementById(id).getBoundingClientRect().width;
+                    [w('split') === w('whole'), w('wraps') < w('whole'), w('item') === w('short'), w('short') < 90].join(',')"#
+                )
+                .expect("sizes should read"),
+            "true,true,true,true"
+        );
+    }
+
+    #[test]
     fn inner_and_outer_text_write_lines_with_breaks() {
         let mut browser = Browser::new(bundle(
             r#"<div id="w">a<span id="s">old</span>b</div><div id="d"></div><div id="e">x</div>"#,

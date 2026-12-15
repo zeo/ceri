@@ -24132,6 +24132,15 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             text.space_collapse,
             SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
         );
+    // content that cannot wrap is one line at its narrowest too, so it adds up across elements
+    let one_line = minimum
+        && !text.wrap
+        && !row_flex
+        && !matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+    let wraps_to_min = minimum && !one_line;
     let mut children = Vec::new();
     for_each_display_child(
         node,
@@ -24283,7 +24292,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 }
                 if minimum && item && nowrap_row {
                     inline += narrowest;
-                } else if minimum {
+                } else if wraps_to_min {
                     widest_block = widest_block.max(narrowest);
                 } else {
                     // a collapsed space beside an element still takes its width on the line
@@ -24343,7 +24352,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     },
                     minimum,
                 );
-                let side_by_side = if minimum {
+                let side_by_side = if wraps_to_min {
                     nowrap_row
                 } else {
                     // a flex column or a grid makes blocks of its inline children, which stack
@@ -24369,7 +24378,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 }
                 // a space that ends an inline child's text, or starts it after a sibling that
                 // did not end in one, keeps its width between the two
-                if !minimum && keeps_spaces && child_display == Display::Inline {
+                if !wraps_to_min && keeps_spaces && child_display == Display::Inline {
                     let words = |at: usize| match children.get(at) {
                         Some(Child::Element(other)) if other.generated.is_none() => {
                             Some(other.document.text_content(other.node))
