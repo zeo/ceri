@@ -614,10 +614,47 @@ type NodeListHandle = Rc<NodeListData>;
 
 struct NodeListData {
     nodes: RefCell<Vec<ElementHandle>>,
-    // the node whose children a live list shows and whether it keeps only the elements,
-    // read again whenever the document has changed since
-    live: Option<(NodeId, bool)>,
+    // what a live list shows, read again whenever the document has changed since
+    live: Option<LiveQuery>,
     version: Cell<u64>,
+}
+
+enum LiveQuery {
+    // a node's children, or only its element children
+    Children(NodeId, bool),
+    // the elements under a node with a tag name, or any for *
+    TagName(NodeId, String),
+    // the elements under a node with every class named
+    ClassNames(NodeId, Vec<String>),
+    // the elements under a node with a name attribute
+    Name(NodeId, String),
+    // a form's controls
+    FormControls(NodeId),
+}
+
+impl LiveQuery {
+    fn nodes(&self, document: &crate::dom::Document) -> Vec<NodeId> {
+        let elements_under = |root: NodeId, keep: &dyn Fn(&crate::dom::Element) -> bool| {
+            document
+                .descendants(root)
+                .filter(|&candidate| document.element(candidate).is_some_and(keep))
+                .collect()
+        };
+        match self {
+            Self::Children(parent, true) => document.element_children(*parent).collect(),
+            Self::Children(parent, false) => document.children(*parent).to_vec(),
+            Self::TagName(root, name) => {
+                elements_under(*root, &|element| name == "*" || element.name == *name)
+            }
+            Self::ClassNames(root, classes) => elements_under(*root, &|element| {
+                !classes.is_empty() && classes.iter().all(|class| element.has_class(class))
+            }),
+            Self::Name(root, name) => elements_under(*root, &|element| {
+                element.attr("name") == Some(name.as_str())
+            }),
+            Self::FormControls(form) => document.form_controls(*form).unwrap_or_default(),
+        }
+    }
 }
 
 impl NodeListData {
@@ -626,6 +663,14 @@ impl NodeListData {
             nodes: RefCell::new(nodes),
             live: None,
             version: Cell::new(0),
+        })
+    }
+
+    fn live(query: LiveQuery) -> NodeListHandle {
+        Rc::new(Self {
+            nodes: RefCell::default(),
+            live: Some(query),
+            version: Cell::new(u64::MAX),
         })
     }
 
@@ -8298,11 +8343,7 @@ impl ScriptRuntime {
         {
             return list;
         }
-        let list = Rc::new(NodeListData {
-            nodes: RefCell::default(),
-            live: Some((parent, elements)),
-            version: Cell::new(u64::MAX),
-        });
+        let list = NodeListData::live(LiveQuery::Children(parent, elements));
         if lists.len() >= 64 {
             lists.retain(|_, list| list.strong_count() > 0);
         }
@@ -8311,20 +8352,13 @@ impl ScriptRuntime {
     }
 
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
-        if let Some((parent, elements)) = list.live {
+        if let Some(query) = &list.live {
             let version = self.document.borrow().version();
             if list.version.get() != version {
-                let children = {
-                    let document = self.document.borrow();
-                    if elements {
-                        document.element_children(parent).collect::<Vec<_>>()
-                    } else {
-                        document.children(parent).to_vec()
-                    }
-                };
-                *list.nodes.borrow_mut() = children
+                let found = query.nodes(&self.document.borrow());
+                *list.nodes.borrow_mut() = found
                     .into_iter()
-                    .map(|child| self.node_handle(child))
+                    .map(|node| self.node_handle(node))
                     .collect();
                 list.version.set(version);
             }
@@ -8898,16 +8932,7 @@ impl ScriptRuntime {
     }
 
     fn element_form_elements(&self, handle: &ElementHandle) -> Value {
-        let node = handle.id;
-        let nodes = self
-            .document
-            .borrow()
-            .form_controls(node)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|node| self.node_handle(node))
-            .collect();
-        Value::NodeList(NodeListData::fixed(nodes))
+        Value::NodeList(NodeListData::live(LiveQuery::FormControls(handle.id)))
     }
 
     fn set_option_selected_state(&mut self, node: NodeId, selected: bool, dirty: bool) {

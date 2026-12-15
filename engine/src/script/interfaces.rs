@@ -3057,18 +3057,7 @@ impl ScriptRuntime {
             }
             ("getElementsByTagName", Access::Call) => {
                 let name = self.coerce_string(first.clone())?.to_ascii_lowercase();
-                let found = {
-                    let document = self.document.borrow();
-                    document
-                        .descendants(node)
-                        .filter(|&candidate| {
-                            document
-                                .element(candidate)
-                                .is_some_and(|element| name == "*" || element.name == name)
-                        })
-                        .collect()
-                };
-                self.node_list(found)
+                Value::NodeList(NodeListData::live(LiveQuery::TagName(node, name)))
             }
             ("getElementsByTagNameNS", Access::Call) => {
                 let namespace = match first {
@@ -3096,20 +3085,8 @@ impl ScriptRuntime {
             }
             ("getElementsByClassName", Access::Call) => {
                 let names = self.coerce_string(first.clone())?;
-                let classes = names.split_ascii_whitespace().collect::<Vec<_>>();
-                let found = {
-                    let document = self.document.borrow();
-                    document
-                        .descendants(node)
-                        .filter(|&candidate| {
-                            !classes.is_empty()
-                                && document.element(candidate).is_some_and(|element| {
-                                    classes.iter().all(|class| element.has_class(class))
-                                })
-                        })
-                        .collect()
-                };
-                self.node_list(found)
+                let classes = names.split_ascii_whitespace().map(String::from).collect();
+                Value::NodeList(NodeListData::live(LiveQuery::ClassNames(node, classes)))
             }
             ("getElementById", Access::Call) if !on_document => {
                 let id = self.coerce_string(first.clone())?;
@@ -3484,16 +3461,7 @@ impl ScriptRuntime {
             }
             ("getElementsByName", Access::Call) => {
                 let name = self.coerce_string(first.clone())?;
-                let found = {
-                    let document = self.document.borrow();
-                    document
-                        .descendants(node)
-                        .filter(|&candidate| {
-                            document.attribute(candidate, "name") == Some(name.as_str())
-                        })
-                        .collect()
-                };
-                self.node_list(found)
+                Value::NodeList(NodeListData::live(LiveQuery::Name(node, name)))
             }
             _ => return Ok(None),
         };

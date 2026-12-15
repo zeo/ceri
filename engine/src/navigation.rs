@@ -8650,6 +8650,33 @@ r.join('|')"#
     }
 
     #[test]
+    fn element_collections_follow_the_document() {
+        let mut browser = Browser::new(bundle(
+            r#"<div id="d"><span class="x">a</span><b class="x">b</b></div><form id="f"><input name="a"></form>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const d = document.getElementById('d'), f = document.getElementById('f');
+                    const tags = d.getElementsByTagName('span'), classes = document.getElementsByClassName('x');
+                    const controls = f.elements, named = document.getElementsByName('a'), query = d.querySelectorAll('span');
+                    const span = d.appendChild(document.createElement('span'));
+                    const input = f.appendChild(document.createElement('input'));
+                    input.name = 'a';
+                    const grown = [tags.length, controls.length, named.length, query.length, tags[1] === span];
+                    let passes = 0;
+                    while (classes.length && passes++ < 10) classes[0].classList.remove('x');
+                    [...grown, classes.length, passes].join(',')"#
+                )
+                .expect("collections should read"),
+            "2,2,2,1,true,0,2"
+        );
+    }
+
+    #[test]
     fn computed_styles_measure_rem_rlh_and_lh_against_the_page() {
         let mut browser = Browser::new(bundle(
             r#"<style>html { font-size: 20px; line-height: 30px }</style>
