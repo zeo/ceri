@@ -34816,8 +34816,10 @@ mod tests {
                 x-shell { display: block; }
                 x-shell::part(outer-chip) { background-color: #2244cc; }
                 x-shell::part(outer-chip)::before { content: "P"; }
+                #far::before { content: "F"; }
             </style>
-            <x-shell id="shell"><div id="light" style="width: 40px; height: 20px;"></div></x-shell>"#,
+            <x-shell id="shell"><div id="light" style="width: 40px; height: 20px;"></div></x-shell>
+            <p id="far"></p>"#,
         )
         .expect("document should parse");
         let shell = document.find_element_by_id("shell").expect("shell");
@@ -34830,6 +34832,7 @@ mod tests {
             x-leaf { display: block; }
             ::slotted(div) { background-color: #00aa44; }
             ::slotted(div)::before { content: "ok"; }
+            :host::after { content: "H"; }
             "#,
         );
         document.append_child(outer_style, outer_css).unwrap();
@@ -34869,6 +34872,17 @@ mod tests {
                     .iter()
                     .any(|child| child.text.iter().any(|run| run.text.contains("ok")))
         );
+
+        let shows = |node, text| {
+            fn walk(layout: &LayoutBox, text: &str) -> bool {
+                layout.text.iter().any(|run| run.text.contains(text))
+                    || layout.children.iter().any(|child| walk(child, text))
+            }
+            walk(find_box_by_node(&result.root, node).expect("box"), text)
+        };
+        assert!(shows(shell, "H"));
+        let far = document.find_element_by_id("far").expect("far");
+        assert!(shows(far, "F"));
 
         let chip_box = find_box_by_node(&result.root, chip).expect("exported part box");
         assert_eq!(chip_box.background, Color::opaque(0x22, 0x44, 0xcc));

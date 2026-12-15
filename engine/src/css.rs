@@ -7996,6 +7996,9 @@ struct SelectorEntry {
     // low 28 bits hold the selector index inside the rule; top 4 bits hold required state flags
     selector_and_flags: u32,
     subject_class_bloom: u64,
+    // the classes of a subject :is() or :where() whose every branch needs one, of which
+    // the element holds at least one; zero where no such list stands on the subject
+    any_class_bloom: u64,
     ancestor_bloom: u128,
 }
 
@@ -8012,6 +8015,19 @@ impl SelectorEntry {
             rule: rule as u32,
             selector_and_flags: (selector_index as u32 & SELECTOR_INDEX_MASK) | flags,
             subject_class_bloom: subject.class_bloom,
+            any_class_bloom: subject
+                .pseudo_classes
+                .iter()
+                .find_map(|class| match class {
+                    PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                        list.iter().try_fold(0, |union, branch| {
+                            let mask = branch.parts.last()?.compound.class_bloom;
+                            (mask != 0).then_some(union | mask)
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0),
             ancestor_bloom: selector.ancestor_bloom,
         }
     }
@@ -8034,6 +8050,7 @@ impl SelectorEntry {
         active_flags: u8,
     ) -> bool {
         (elem_class_bloom & self.subject_class_bloom) == self.subject_class_bloom
+            && (self.any_class_bloom == 0 || (elem_class_bloom & self.any_class_bloom) != 0)
             && (node_ancestor_bloom & self.ancestor_bloom) == self.ancestor_bloom
             && (self.state_flags() & !active_flags) == 0
     }
@@ -10662,9 +10679,10 @@ impl Stylesheet {
             .and_then(|(_, _, qv)| Quotes::parse(qv));
         let empty = BTreeMap::new();
         let inherited = inherited_custom_properties(context.state, context.document, context.node);
-        let own = context
-            .pseudo
-            .and_then(|_| with_own_custom_properties(values, inherited));
+        // a pseudo-element's own custom properties matter only to a content that reads one
+        let own = (context.pseudo.is_some() && find_var_function(raw).is_some())
+            .then(|| with_own_custom_properties(values, inherited))
+            .flatten();
         let custom_properties = own.as_ref().or(inherited).unwrap_or(&empty);
         let Some(resolved) = resolve_custom_value(raw, custom_properties) else {
             return ContentResult::Normal;
@@ -11939,11 +11957,12 @@ impl Stylesheet {
         node: NodeId,
         state: &StyleState,
     ) -> [Option<String>; 2] {
-        if !self.has_generated_content() && !document.has_shadow_roots() {
+        let shadow = is_shadow_participant(document, node);
+        if !self.has_generated_content() && !shadow {
             return [None, None];
         }
         let mut check = [true, true];
-        if !document.has_shadow_roots() {
+        if !shadow {
             let Some(element) = document.element(node) else {
                 return [None, None];
             };
@@ -12009,7 +12028,7 @@ impl Stylesheet {
 
     // the content string of a generated box, which is what decides whether it exists
     pub(crate) fn generated_content(&self, context: StyleContext<'_>) -> Option<String> {
-        if !self.has_generated_content() && !context.document.has_shadow_roots() {
+        if !self.has_generated_content() && !is_shadow_participant(context.document, context.node) {
             return None;
         }
         let key = (context.node, pseudo_cache_key(context.pseudo));
@@ -12027,7 +12046,9 @@ impl Stylesheet {
     }
 
     fn cascade_content(&self, context: StyleContext<'_>) -> Option<String> {
-        if !context.document.has_shadow_roots() {
+        // a shadow tree's sheets reach only the elements taking part in it, which the
+        // document's index leaves out
+        if !is_shadow_participant(context.document, context.node) {
             let element = context.document.element(context.node)?;
             let is_root = is_root_element(context.document, context.node, context.state);
             let elem_bloom = element.class_bloom();
@@ -12088,7 +12109,7 @@ impl Stylesheet {
         node: NodeId,
         state: &StyleState,
     ) -> bool {
-        if document.has_shadow_roots() {
+        if is_shadow_participant(document, node) {
             return true;
         }
         let Some(element) = document.element(node) else {
@@ -38572,6 +38593,29 @@ mod tests {
             sheet.generated_content_pair(&document, other, &state),
             [Some("\u{f15c}\u{f143}".to_string()), None]
         );
+    }
+
+    #[test]
+    fn a_subject_is_list_reaches_each_branchs_class_and_a_pseudo_reads_its_own_properties() {
+        let document = Document::parse_markup(
+            "<b id='one' class='a'></b><b id='two' class='b c'></b><b id='three' class='c'></b><b id='four'></b>",
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(
+            ":root { --w: 'root'; } :is(.a, .b.c)::before { --v: 'x'; content: var(--v); }
+            :where(.c, b#four)::after { --v: 'z'; content: 'y'; }",
+        )
+        .unwrap();
+        let state = StyleState::default();
+        let pair = |id| {
+            let node = document.find_element_by_id(id).unwrap();
+            sheet.generated_content_pair(&document, node, &state)
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(pair("one"), [some("x"), None]);
+        assert_eq!(pair("two"), [some("x"), some("y")]);
+        assert_eq!(pair("three"), [None, some("y")]);
+        assert_eq!(pair("four"), [None, some("y")]);
     }
 
     #[test]
