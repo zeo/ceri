@@ -1063,9 +1063,10 @@ pub(super) fn format_number_parts(
             body_parts.push(("exponentInteger", power.unsigned_abs().to_string()));
         }
     }
-    let has_nonzero = body_parts
-        .iter()
-        .any(|(_, part)| part.bytes().any(|byte| byte != b'0'));
+    let has_nonzero = body_parts.iter().any(|(kind, part)| {
+        matches!(*kind, "integer" | "fraction" | "infinity")
+            && part.bytes().any(|byte| byte != b'0')
+    });
     let negative = scaled.is_sign_negative();
     let sign = match options.sign {
         "never" => None,

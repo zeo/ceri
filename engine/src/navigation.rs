@@ -8748,6 +8748,26 @@ r.join('|')"#
     }
 
     #[test]
+    fn zero_takes_no_sign_and_short_months_keep_their_abbreviation() {
+        let mut browser = Browser::new(bundle("<p>zero</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const n = o => new Intl.NumberFormat('en-US', o).format;
+                    const d = (l, o) => new Intl.DateTimeFormat(l, Object.assign({ timeZone: 'UTC' }, o)).format(Date.UTC(2024, 3, 9));
+                    [n({ signDisplay: 'exceptZero', minimumFractionDigits: 2 })(0), n({ signDisplay: 'negative', style: 'currency', currency: 'USD' })(-0.001),
+                     n({ signDisplay: 'exceptZero', notation: 'scientific' })(0), d('de-DE', { month: 'short', day: 'numeric' }),
+                     d('lt-LT', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' })].join(' | ')"#
+                )
+                .expect("values should format"),
+            "0.00 | $0.00 | 0E0 | 9. Apr. | 2024 m. bal. 9 d., antradienis"
+        );
+    }
+
+    #[test]
     fn number_formats_take_sign_rounding_currency_and_notation_options() {
         let mut browser = Browser::new(bundle("<p>numbers</p>"));
         browser

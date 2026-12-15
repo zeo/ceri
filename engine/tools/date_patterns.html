@@ -37,7 +37,11 @@ function names(locale) {
   const take = (parts, type) => (parts.find((part) => part.type === type) || { value: "" }).value;
   const monthsOf = (width, standalone) => Array.from({ length: 12 }, (_, month) => {
     const time = Date.UTC(2024, month, 4);
-    return take(format(standalone ? { month: width } : { month: width, day: "numeric" }, time), "month");
+    const named = take(format(standalone ? { month: width } : { month: width, day: "numeric" }, time), "month");
+    // bulgarian and lithuanian write a short month with a day as digits and spell it out only
+    // beside a weekday and year
+    if (standalone || !/^\d+$/.test(named)) return named;
+    return take(format({ weekday: "long", year: "numeric", month: width, day: "numeric" }, time), "month");
   });
   const weekdaysOf = (width, standalone) => Array.from({ length: 7 }, (_, day) => take(format(standalone ? { weekday: width } : { weekday: width, year: "numeric", month: "numeric", day: "numeric" }, Date.UTC(2024, 6, 7 + day)), "weekday"));
   const months = [monthsOf("long", false), monthsOf("short", false), monthsOf("narrow", false), monthsOf("long", true), monthsOf("short", true), monthsOf("narrow", true)];
@@ -57,6 +61,9 @@ function pattern(locale, options, table) {
   const morning = make(SAMPLE);
   const afternoon = make(AFTERNOON);
   const midnight = make(MIDNIGHT);
+  // july alone cannot tell a long month from a short one where both are the same word, as
+  // german juli is, so april's form is matched as well
+  const april = (make(Date.UTC(2024, 3, 4, 9, 5, 7)).find((part) => part.type === "month") || { value: "" }).value;
   const fromNative = (value) => value.replace(/./g, (c) => { const index = table.digits.indexOf(c); return index < 0 ? c : String(index); });
   let out = "";
   morning.forEach((part, index) => {
@@ -67,7 +74,10 @@ function pattern(locale, options, table) {
       case "month": {
         if (/^\d+$/.test(fromNative(value))) { out += fromNative(value).length === 2 ? "MM" : "M"; break; }
         const forms = ["MMMM", "MMM", "MMMMM", "LLLL", "LLL", "LLLLL"];
-        const found = table.months.findIndex((list) => list[6] === value);
+        // some locales abbreviate a month differently where it stands with a day alone, so
+        // failing both months, any list that spells april the same way gives the right words
+        const both = table.months.findIndex((list) => list[6] === value && list[3] === april);
+        const found = both < 0 ? table.months.findIndex((list) => list[3] === april) : both;
         out += forms[found < 0 ? 0 : found];
         break;
       }
