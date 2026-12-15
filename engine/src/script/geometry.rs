@@ -2571,6 +2571,12 @@ impl ScriptRuntime {
             Some(handler) => handler.clone(),
             None => {
                 let handler = self.computed_style_handler(node, pseudo);
+                // elements a page made only to measure would otherwise keep their handlers
+                if self.computed_style_handlers.len() >= 1024 {
+                    let document = self.document.borrow();
+                    self.computed_style_handlers
+                        .retain(|&(node, _), _| document.is_connected(node));
+                }
                 self.computed_style_handlers
                     .insert((node, pseudo), handler.clone());
                 handler
@@ -4280,6 +4286,34 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, r#""a",rgb(1, 1, 1),rgb(2, 2, 2),"b","b","b""#);
+    }
+
+    #[test]
+    fn computed_style_handlers_let_go_of_removed_elements() {
+        let document = Rc::new(RefCell::new(
+            Document::parse("<div id=\"a\"></div>").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        runtime
+            .evaluate_script(
+                r#"for (let i = 0; i < 3000; i++) {
+                    const probe = document.body.appendChild(document.createElement('span'));
+                    getComputedStyle(probe).display;
+                    probe.remove();
+                }
+                getComputedStyle(document.getElementById('a')).display"#,
+            )
+            .expect("script should succeed");
+        assert!(runtime.computed_style_handlers.len() <= 1024);
     }
 
     #[test]
