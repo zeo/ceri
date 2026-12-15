@@ -3093,6 +3093,9 @@ struct CustomPropertyPass {
     state: StyleState,
     properties: Shared<HashMap<NodeId, CustomMap>>,
     root: Option<NodeId>,
+    // what each :has() answered when a write last reached it, so a write that leaves the
+    // answer alone does not send the pass back to the root
+    has_answers: HasAnswers,
 }
 
 pub(crate) struct MemoizedStyles {
@@ -10994,6 +10997,7 @@ impl Stylesheet {
             state.root = root;
             return;
         }
+        let mut has_answers = None;
         // when only selector_version moved, reuse the last pass if nothing written or reached
         // could add, remove, or change any element's custom properties
         if versioned {
@@ -11012,31 +11016,50 @@ impl Stylesheet {
                     })
                     .map(|(index, pass)| (index, pass.since, pass.properties.clone(), pass.root))
             });
-            if let Some((index, since, properties, root)) = candidate
-                && self.custom_properties_unchanged_since(document, state, since, root, &properties)
-            {
-                let stamp = document.change_stamp();
-                CUSTOM_PROPERTY_PASSES.with(|passes| {
-                    if let Some(pass) = passes.borrow_mut().get_mut(index) {
-                        pass.version = document_key;
-                        pass.since = stamp;
-                    }
+            if let Some((index, since, properties, root)) = candidate {
+                let mut answers = CUSTOM_PROPERTY_PASSES.with(|passes| {
+                    passes
+                        .borrow_mut()
+                        .get_mut(index)
+                        .map(|pass| std::mem::take(&mut pass.has_answers))
+                        .unwrap_or_default()
                 });
-                if cfg!(feature = "recheck") {
-                    let mut fresh = state.clone();
-                    self.populate_custom_properties_afresh(document, &mut fresh);
-                    assert_eq!(
-                        properties, fresh.custom_properties,
-                        "incremental custom property reuse went stale"
-                    );
-                    assert_eq!(
-                        root, fresh.root,
-                        "incremental root element reuse went stale"
-                    );
+                let unchanged = self.custom_properties_unchanged_since(
+                    document,
+                    state,
+                    since,
+                    root,
+                    &properties,
+                    &mut answers,
+                );
+                // answers taken now hold for the document as it is, which is what the pass
+                // stands for from here whether it is kept or worked out again
+                has_answers = Some(answers);
+                if unchanged {
+                    let stamp = document.change_stamp();
+                    CUSTOM_PROPERTY_PASSES.with(|passes| {
+                        if let Some(pass) = passes.borrow_mut().get_mut(index) {
+                            pass.version = document_key;
+                            pass.since = stamp;
+                            pass.has_answers = has_answers.take().unwrap_or_default();
+                        }
+                    });
+                    if cfg!(feature = "recheck") {
+                        let mut fresh = state.clone();
+                        self.populate_custom_properties_afresh(document, &mut fresh);
+                        assert_eq!(
+                            properties, fresh.custom_properties,
+                            "incremental custom property reuse went stale"
+                        );
+                        assert_eq!(
+                            root, fresh.root,
+                            "incremental root element reuse went stale"
+                        );
+                    }
+                    state.custom_properties = properties;
+                    state.root = root;
+                    return;
                 }
-                state.custom_properties = properties;
-                state.root = root;
-                return;
             }
         }
         crate::profile::count("style: custom properties worked out again");
@@ -11055,6 +11078,7 @@ impl Stylesheet {
                     state: state_key,
                     properties: state.custom_properties.clone(),
                     root: state.root,
+                    has_answers: has_answers.unwrap_or_default(),
                 },
             );
             passes.truncate(2);
@@ -11084,6 +11108,7 @@ impl Stylesheet {
         since: u64,
         cached_root: Option<NodeId>,
         cached: &HashMap<NodeId, CustomMap>,
+        answers: &mut HasAnswers,
     ) -> bool {
         let written = document.written_since(since);
         if written.is_empty() {
@@ -11097,13 +11122,22 @@ impl Stylesheet {
             .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
         let has_written_element = written.iter().any(|&node| document.element(node).is_some());
         if reach == SelectorReach::Anywhere && has_written_element {
-            let Some(has_roots) = self.has_reach(
+            answers.retain(|(node, _), _| document.contains(*node));
+            let elements = written
+                .iter()
+                .copied()
+                .filter(|&node| document.element(node).is_some())
+                .collect::<Vec<_>>();
+            let saved_root = state.root;
+            state.root = cached_root;
+            let has_roots = self.has_reach_internal(
                 document,
-                written
-                    .iter()
-                    .copied()
-                    .filter(|&node| document.element(node).is_some()),
-            ) else {
+                &elements,
+                Some(since),
+                Some((&mut *answers, &*state)),
+            );
+            state.root = saved_root;
+            let Some(has_roots) = has_roots else {
                 return false;
             };
             roots.extend(has_roots);

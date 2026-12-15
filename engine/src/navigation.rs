@@ -14511,6 +14511,26 @@ bb</pre>
         assert_eq!(seen(&mut browser, "0"), "10,4");
         assert_eq!(seen(&mut browser, toggle), "30,4");
         assert_eq!(seen(&mut browser, toggle), "10,4");
+
+        // once the :has() answer is known, elements added that leave it alone cost no pass
+        let append = r#"document.getElementById("plain").append(document.createElement("i"))"#;
+        assert_eq!(seen(&mut browser, append), "10,4");
+        crate::profile::enable(true);
+        assert_eq!(seen(&mut browser, append), "10,4");
+        assert_eq!(seen(&mut browser, append), "10,4");
+        assert_eq!(
+            again(),
+            0,
+            "an added element that moved no :has() answer cost a pass"
+        );
+        crate::profile::enable(false);
+        assert_eq!(
+            seen(
+                &mut browser,
+                r#"document.querySelector("i").className = "on""#
+            ),
+            "30,4"
+        );
     }
 
     #[test]
