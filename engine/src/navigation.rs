@@ -10375,6 +10375,28 @@ r.join('|')"#
     }
 
     #[test]
+    fn computed_animation_and_transition_read_whole_and_in_parts() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>#one { animation: up .2s ease-out } #two { animation: .3s linear 1s infinite alternate both paused up, x 2s } #three { animation-name: up; animation-delay: 1s } #four { transition: all .15s cubic-bezier(.4,0,.2,1), opacity 0s 2s } #five { transition: none }</style><div id="one"></div><div id="two"></div><div id="three"></div><div id="four"></div><div id="five"></div><p id="status">idle</p><script>
+                const style = (id) => getComputedStyle(document.getElementById(id));
+                const two = style("two");
+                document.getElementById("status").textContent = [
+                    style("one").animationName, style("one").animationDuration, style("one").animation,
+                    two.animationName, two.animationDelay, two.animationFillMode, two.animationPlayState, two.animation,
+                    style("three").animation, style("four").transition, style("four").animation, style("five").transition,
+                ].join("|");
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("computed animation page should load");
+        assert_eq!(
+            element_text(&browser, "status"),
+            "up|0.2s|0.2s ease-out up|up, x|1s, 0s|both, none|paused, running|0.3s linear 1s infinite alternate both paused up, 2s x|0s 1s up|0.15s cubic-bezier(0.4, 0, 0.2, 1), opacity 0s 2s|none|none"
+        );
+    }
+
+    #[test]
     fn script_measures_layout_computed_style_and_media_queries() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } #box { position: relative; width: 100px; height: 40px; padding: 10px; border: 2px solid red; margin: 5px 0 0 8px; color: rgb(10, 20, 30) } #inner { height: 10px } @media (max-width: 500px) { #box { width: 50px } }</style><div id="box"><div id="inner"></div></div><p id="status">idle</p><script>

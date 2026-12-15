@@ -374,7 +374,74 @@ const DERIVED_SHORTHANDS: &[(&str, &[&str])] = &[
     ("overflow", &["overflow-x", "overflow-y"]),
     ("gap", &["row-gap", "column-gap"]),
     ("inset", &["top", "right", "bottom", "left"]),
+    (
+        "animation",
+        &[
+            "animation-duration",
+            "animation-timing-function",
+            "animation-delay",
+            "animation-iteration-count",
+            "animation-direction",
+            "animation-fill-mode",
+            "animation-play-state",
+            "animation-name",
+        ],
+    ),
+    (
+        "transition",
+        &[
+            "transition-property",
+            "transition-duration",
+            "transition-timing-function",
+            "transition-delay",
+            "transition-behavior",
+        ],
+    ),
 ];
+
+fn derived_shorthand(shorthand: &str, parts: Vec<String>) -> String {
+    match shorthand {
+        "animation" => motion_list(
+            &parts,
+            (7, 0),
+            &["0s", "ease", "0s", "1", "normal", "none", "running", "none"],
+            "none",
+        ),
+        "transition" => motion_list(
+            &parts,
+            (0, 1),
+            &["all", "0s", "ease", "0s", "normal"],
+            "all",
+        ),
+        _ => shortest_sides(parts),
+    }
+}
+
+// one entry for each item of the list that names them, the shorter lists starting over, with
+// the parts that say anything; a delay is read as the duration unless one stands before it
+fn motion_list(
+    parts: &[String],
+    (names, duration): (usize, usize),
+    initial: &[&str],
+    nothing: &str,
+) -> String {
+    let lists = parts
+        .iter()
+        .map(|part| crate::css::split_top_level(part))
+        .collect::<Vec<_>>();
+    let entries = (0..lists[names].len()).map(|entry| {
+        let part = |at: usize| lists[at][entry % lists[at].len()].trim();
+        let said = (0..lists.len())
+            .filter(|&at| part(at) != initial[at] || (at == duration && part(at + 2) != "0s"))
+            .map(part)
+            .collect::<Vec<_>>();
+        match said.is_empty() {
+            true => nothing.to_string(),
+            false => said.join(" "),
+        }
+    });
+    entries.collect::<Vec<_>>().join(", ")
+}
 
 // one to four values that repeat the way css shorthands do: the second stands for the
 // fourth, the first for the third and the first for the second
@@ -1979,7 +2046,7 @@ impl ScriptRuntime {
                 .map(|longhand| values.get(*longhand).cloned())
                 .collect::<Option<Vec<_>>>();
             if let Some(parts) = parts {
-                values.insert(shorthand.to_string(), shortest_sides(parts));
+                values.insert(shorthand.to_string(), derived_shorthand(shorthand, parts));
             }
         }
         values
@@ -2314,7 +2381,7 @@ impl ScriptRuntime {
                 .iter()
                 .map(|longhand| self.computed_single_property(node, longhand))
                 .collect::<Option<Vec<_>>>()?;
-            return Some(shortest_sides(parts));
+            return Some(derived_shorthand(property, parts));
         }
         let is_computed = COMPUTED.contains(&property);
         let plain_initial = PLAIN

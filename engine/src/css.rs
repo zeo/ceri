@@ -29602,6 +29602,52 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                 ("container-type", kind.trim().to_string()),
             ])
         }
+        "animation" => {
+            let mut lists: [Vec<String>; 8] = Default::default();
+            for entry in split_top_level(value) {
+                parse_animation(entry)?;
+                let mut parts = ["0s", "ease", "0s", "1", "normal", "none", "running", "none"]
+                    .map(str::to_string);
+                let mut times = 0;
+                for word in split_words(entry) {
+                    let lower = word.to_ascii_lowercase();
+                    let (at, text) = if parse_time(&lower).is_some() {
+                        times += 1;
+                        (if times == 1 { 0 } else { 2 }, lower)
+                    } else if let Some(timing) = parse_timing(&lower) {
+                        (1, timing_text(&lower, timing))
+                    } else if parse_iterations(&lower).is_some() {
+                        (3, lower)
+                    } else if Direction::parse(&lower).is_some() {
+                        (4, lower)
+                    } else if matches!(lower.as_str(), "none" | "auto") {
+                        continue;
+                    } else if parse_fill(&lower).is_some() {
+                        (5, lower)
+                    } else if parse_play_state(&lower).is_some() {
+                        (6, lower)
+                    } else {
+                        (7, word.trim_matches(['"', '\'']).to_string())
+                    };
+                    parts[at] = text;
+                }
+                for (list, part) in lists.iter_mut().zip(parts) {
+                    list.push(part);
+                }
+            }
+            let longhands = [
+                "animation-duration",
+                "animation-timing-function",
+                "animation-delay",
+                "animation-iteration-count",
+                "animation-direction",
+                "animation-fill-mode",
+                "animation-play-state",
+                "animation-name",
+            ];
+            let lists = lists.map(|list| list.join(", "));
+            Some(longhands.into_iter().zip(lists).collect())
+        }
         "transition" => {
             let mut lists: [Vec<String>; 5] = Default::default();
             for entry in split_top_level(value) {
