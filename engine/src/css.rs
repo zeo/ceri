@@ -7996,9 +7996,6 @@ struct SelectorEntry {
     // low 28 bits hold the selector index inside the rule; top 4 bits hold required state flags
     selector_and_flags: u32,
     subject_class_bloom: u64,
-    // the classes of a subject :is() or :where() whose every branch needs one, of which
-    // the element holds at least one; zero where no such list stands on the subject
-    any_class_bloom: u64,
     ancestor_bloom: u128,
 }
 
@@ -8015,19 +8012,6 @@ impl SelectorEntry {
             rule: rule as u32,
             selector_and_flags: (selector_index as u32 & SELECTOR_INDEX_MASK) | flags,
             subject_class_bloom: subject.class_bloom,
-            any_class_bloom: subject
-                .pseudo_classes
-                .iter()
-                .find_map(|class| match class {
-                    PseudoClass::Is(list) | PseudoClass::Where(list) => {
-                        list.iter().try_fold(0, |union, branch| {
-                            let mask = branch.parts.last()?.compound.class_bloom;
-                            (mask != 0).then_some(union | mask)
-                        })
-                    }
-                    _ => None,
-                })
-                .unwrap_or(0),
             ancestor_bloom: selector.ancestor_bloom,
         }
     }
@@ -8050,7 +8034,6 @@ impl SelectorEntry {
         active_flags: u8,
     ) -> bool {
         (elem_class_bloom & self.subject_class_bloom) == self.subject_class_bloom
-            && (self.any_class_bloom == 0 || (elem_class_bloom & self.any_class_bloom) != 0)
             && (node_ancestor_bloom & self.ancestor_bloom) == self.ancestor_bloom
             && (self.state_flags() & !active_flags) == 0
     }
