@@ -24337,6 +24337,13 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     continue;
                 }
                 let child_display = child_style.display;
+                // a line break ends the line the content so far sat on
+                if child.name() == "br" && child_display != Display::None && !row_flex {
+                    widest_block = widest_block.max(inline);
+                    inline = 0.0;
+                    after_element = false;
+                    continue;
+                }
                 after_element = true;
                 let width = intrinsic_width(
                     MaxContentInput {

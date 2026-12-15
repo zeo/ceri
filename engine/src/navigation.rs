@@ -8640,7 +8640,9 @@ r.join('|')"#
             <div class="m" id="whole">abc de f</div>
             <div style="width: min-content" id="wraps">ab<span>c</span> d<span>e</span> f</div>
             <div class="f"><div id="item">ab<span>c</span> d</div><p></p></div>
-            <div class="m" id="short">abc d</div>"#,
+            <div class="m" id="short">abc d</div>
+            <div class="m" id="broken">abc de f<br>g</div>
+            <div style="width: max-content" id="widest">abc de f<br>g</div>"#,
         ));
         browser.set_viewport(
             Size {
@@ -8656,10 +8658,10 @@ r.join('|')"#
             browser
                 .evaluate_script(
                     r#"const w = (id) => document.getElementById(id).getBoundingClientRect().width;
-                    [w('split') === w('whole'), w('wraps') < w('whole'), w('item') === w('short'), w('short') < 90].join(',')"#
+                    [w('split') === w('whole'), w('wraps') < w('whole'), w('item') === w('short'), w('short') < 90, w('broken') === w('whole'), w('widest') === w('whole')].join(',')"#
                 )
                 .expect("sizes should read"),
-            "true,true,true,true"
+            "true,true,true,true,true,true"
         );
     }
 
