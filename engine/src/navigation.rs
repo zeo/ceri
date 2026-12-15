@@ -8650,6 +8650,29 @@ r.join('|')"#
     }
 
     #[test]
+    fn form_controls_override_form_members_and_group_radios() {
+        let mut browser = Browser::new(bundle(
+            r#"<form id="f" action="/go"><input name="action" value="A"><input name="id" value="I"><input type="radio" name="r" value="1"><input type="radio" name="r" value="2" checked></form>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const f = document.getElementById('f');
+                    const read = form => form.action.value + form['id'].value + form.r.value;
+                    let hot = '';
+                    for (let i = 0; i < 200; i++) hot = read(f);
+                    [hot, 'r' in f, 'nope' in f, Object.prototype.toString.call(f.elements.r), f.elements.r instanceof NodeList,
+                     f.elements.namedItem('r').length, f.elements.r[0].value, f.elements.action.value].join(',')"#
+                )
+                .expect("controls should read"),
+            "AI2,true,false,[object RadioNodeList],true,2,1,A"
+        );
+    }
+
+    #[test]
     fn computed_styles_resolve_accent_size_bounds_and_containers() {
         let mut browser = Browser::new(bundle(
             r#"<style>
@@ -8688,7 +8711,11 @@ r.join('|')"#
             #e { transition: opacity 1s; transition-duration: 2s; }
             #f { transition-duration: 4s; transition: all 300ms linear; }
             #g { transition: none; }
-            </style><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div><div id="f"></div><div id="g"></div>"#,
+            #h { transition: opacity 1s cubic-bezier(.4,0,.2,1); }
+            #i { transition: opacity 1s step-start; }
+            #k { transition: inherit; container: inherit; }
+            </style><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div><div id="f"></div><div id="g"></div>
+            <div id="h"><div id="k"></div></div><div id="i"></div>"#,
         ));
         browser
             .navigate("https://app.ceri.invalid/")
@@ -8697,7 +8724,7 @@ r.join('|')"#
             browser
                 .evaluate_script(
                     r#"const t = [];
-                    for (const id of 'abcdefg') {
+                    for (const id of 'abcdefghik') {
                         const s = getComputedStyle(document.getElementById(id));
                         t.push(['property', 'duration', 'timing-function', 'delay', 'behavior']
                             .map(p => s.getPropertyValue('transition-' + p)).join(' / '));
@@ -8712,7 +8739,10 @@ r.join('|')"#
              --x / 1s / steps(4) / 0s / allow-discrete | \
              opacity / 2s / ease / 0s / normal | \
              all / 0.3s / linear / 0s / normal | \
-             none / 0s / ease / 0s / normal | 3px"
+             none / 0s / ease / 0s / normal | \
+             opacity / 1s / cubic-bezier(0.4, 0, 0.2, 1) / 0s / normal | \
+             opacity / 1s / steps(1, start) / 0s / normal | \
+             opacity / 1s / cubic-bezier(0.4, 0, 0.2, 1) / 0s / normal | 3px"
         );
     }
 

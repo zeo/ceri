@@ -644,6 +644,7 @@ const HOST_INTERFACES: &[&str] = &[
     "NamedNodeMap",
     "DOMTokenList",
     "NodeList",
+    "RadioNodeList",
     "HTMLCollection",
     "DOMRectList",
     "DOMStringMap",
@@ -2690,7 +2691,10 @@ fn init_intl_and_hosts(
     }
     let mut hosts = HashMap::default();
     for name in HOST_INTERFACES {
-        let prototype = plain(object_prototype);
+        let prototype = match *name {
+            "RadioNodeList" => plain(&hosts["NodeList"]),
+            _ => plain(object_prototype),
+        };
         build.value(&prototype, "@@toStringTag", Value::String((*name).into()));
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, &prototype);
         globals.push((name, Value::Object(constructor)));

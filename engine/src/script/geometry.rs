@@ -443,6 +443,25 @@ const LOGICAL: &[&str] = &[
 ];
 
 // the prefixed content-size keywords compute to the plain ones
+// a declared value through the css-wide keywords, walking from the element up its ancestors
+fn cascaded<'a>(
+    levels: impl IntoIterator<Item = &'a BTreeMap<String, String>>,
+    property: &str,
+    inherits: bool,
+    initial: &str,
+) -> String {
+    for values in levels {
+        let value = values.get(property);
+        match value.map(|value| crate::css::css_wide_keyword(value)) {
+            None | Some(Some("unset" | "revert" | "revert-layer")) if inherits => continue,
+            Some(Some("inherit")) => continue,
+            None | Some(Some(_)) => break,
+            Some(None) => return value.cloned().unwrap_or_default(),
+        }
+    }
+    initial.to_string()
+}
+
 // a min() or max() bound with no percentage in it computes to its length
 fn bound_size(value: &str, font_size: f32) -> Option<String> {
     let length = crate::css::parse_length(value).filter(|_| value.contains('('))?;
@@ -2048,14 +2067,21 @@ impl ScriptRuntime {
         }
         drop(fonts);
         for &(property, initial) in PLAIN {
-            let value = own
-                .get(property)
-                .cloned()
-                .unwrap_or_else(|| initial.to_string());
+            let value = cascaded(
+                std::iter::once(&own).chain(&ancestors),
+                property,
+                false,
+                initial,
+            );
             values.insert(property.to_string(), value);
         }
         for &(property, initial) in INHERITED {
-            let value = inherited(property).unwrap_or_else(|| initial.to_string());
+            let value = cascaded(
+                std::iter::once(&own).chain(&ancestors),
+                property,
+                true,
+                initial,
+            );
             values.insert(property.to_string(), value);
         }
         for (property, value) in &own {
@@ -2268,7 +2294,10 @@ impl ScriptRuntime {
             } else {
                 BTreeMap::new()
             };
-            let ancestors = if needs_ancestors {
+            let keyworded = own
+                .get(property)
+                .is_some_and(|value| crate::css::css_wide_keyword(value).is_some());
+            let ancestors = if needs_ancestors || keyworded {
                 document
                     .ancestors(node)
                     .filter(|&ancestor| document.element(ancestor).is_some())
@@ -2359,11 +2388,19 @@ impl ScriptRuntime {
             );
             computed_value(property, &computed)
         } else if let Some(initial) = plain_initial {
-            own.get(property)
-                .cloned()
-                .unwrap_or_else(|| initial.to_string())
+            cascaded(
+                std::iter::once(&own).chain(&ancestors),
+                property,
+                false,
+                initial,
+            )
         } else if let Some(initial) = inherited_initial {
-            inherited(property).unwrap_or_else(|| initial.to_string())
+            cascaded(
+                std::iter::once(&own).chain(&ancestors),
+                property,
+                true,
+                initial,
+            )
         } else {
             own.get(property).cloned()?
         };

@@ -1236,6 +1236,9 @@ impl ScriptRuntime {
             Value::NodeList(list) if list.is_collection() => {
                 intrinsics.hosts["HTMLCollection"].clone()
             }
+            Value::NodeList(list) if list.is_radio_list() => {
+                intrinsics.hosts["RadioNodeList"].clone()
+            }
             Value::NodeList(_) => intrinsics.hosts["NodeList"].clone(),
             Value::Dataset(_) => intrinsics.hosts["DOMStringMap"].clone(),
             Value::AnimatedClass(_) => intrinsics.hosts["SVGAnimatedString"].clone(),
@@ -1266,16 +1269,15 @@ impl ScriptRuntime {
             | Value::Range(_)
             | Value::Selection(_)
             | Value::Promise(_) => {
-                let object = self
-                    .wrapper_object(value)
-                    .expect("nodes and events have wrappers");
-                let found = self.ordinary_get(object, key, value)?;
-                if let (Value::Undefined, Value::Element(handle)) = (&found, value)
+                if let Value::Element(handle) = value
                     && let Some(control) = self.form_named_control(handle.id, key)
                 {
                     return Ok(control);
                 }
-                Ok(found)
+                let object = self
+                    .wrapper_object(value)
+                    .expect("nodes and events have wrappers");
+                self.ordinary_get(object, key, value)
             }
             Value::Bytes(bytes) => {
                 let object = self
@@ -1442,17 +1444,15 @@ impl ScriptRuntime {
             | Value::Range(_)
             | Value::Selection(_)
             | Value::Promise(_) => {
-                let object = self
-                    .wrapper_object(value)
-                    .expect("nodes and events have wrappers");
-                let found = self.ordinary_get_tail(object, key, value)?;
-                if let (GetOutcome::Value(Value::Undefined), Value::Element(handle)) =
-                    (&found, value)
+                if let Value::Element(handle) = value
                     && let Some(control) = self.form_named_control(handle.id, key)
                 {
                     return Ok(GetOutcome::Value(control));
                 }
-                Ok(found)
+                let object = self
+                    .wrapper_object(value)
+                    .expect("nodes and events have wrappers");
+                self.ordinary_get_tail(object, key, value)
             }
             Value::Bytes(bytes) => {
                 let object = self
@@ -2678,6 +2678,11 @@ impl ScriptRuntime {
     }
 
     pub(super) fn has_property(&mut self, target: &Value, key: &str) -> Result<bool, ScriptError> {
+        if let Value::Element(handle) = target
+            && self.form_named_control(handle.id, key).is_some()
+        {
+            return Ok(true);
+        }
         if let Some(object) = self.wrapper_object(target) {
             return self.has_property(&Value::Object(object), key);
         }

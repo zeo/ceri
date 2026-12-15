@@ -632,6 +632,8 @@ enum LiveQuery {
     FormControls(NodeId),
     // the forms, images, links and the like under a document, by the member that asks
     DocumentMember(NodeId, &'static str),
+    // a form's controls with an id or name, as a radio group reads
+    FormNamed(NodeId, String),
 }
 
 impl LiveQuery {
@@ -655,6 +657,15 @@ impl LiveQuery {
                 element.attr("name") == Some(name.as_str())
             }),
             Self::FormControls(form) => document.form_controls(*form).unwrap_or_default(),
+            Self::FormNamed(form, name) => document
+                .form_controls(*form)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&control| {
+                    document.attribute(control, "id") == Some(name)
+                        || document.attribute(control, "name") == Some(name)
+                })
+                .collect(),
             Self::DocumentMember(root, member) => elements_under(*root, &|element| match *member {
                 "forms" => element.name == "form",
                 "images" => element.name == "img",
@@ -670,7 +681,10 @@ impl LiveQuery {
 
     // an HTMLCollection, where a NodeList is the rest
     fn is_collection(&self) -> bool {
-        !matches!(self, Self::Children(_, false) | Self::Name(..))
+        !matches!(
+            self,
+            Self::Children(_, false) | Self::Name(..) | Self::FormNamed(..)
+        )
     }
 }
 
@@ -693,6 +707,17 @@ impl NodeListData {
 
     fn is_collection(&self) -> bool {
         self.live.as_ref().is_some_and(LiveQuery::is_collection)
+    }
+
+    fn controls_of(&self) -> Option<NodeId> {
+        match self.live {
+            Some(LiveQuery::FormControls(form)) => Some(form),
+            _ => None,
+        }
+    }
+
+    fn is_radio_list(&self) -> bool {
+        matches!(self.live, Some(LiveQuery::FormNamed(..)))
     }
 
     fn current(&self) -> std::cell::Ref<'_, Vec<ElementHandle>> {
@@ -7418,6 +7443,22 @@ impl ScriptRuntime {
                         _ => Builtin::SelectRemove(select),
                     }))
                 }
+                // the checked radio's value
+                "value" if nodes.is_radio_list() => Ok(Value::String(
+                    self.list_nodes(&nodes)
+                        .iter()
+                        .find(|handle| {
+                            self.is_control_checked(handle.id)
+                                && self
+                                    .document
+                                    .borrow()
+                                    .attribute(handle.id, "type")
+                                    .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+                        })
+                        .map(|handle| self.control_value(handle.id).unwrap_or_else(|| "on".into()))
+                        .unwrap_or_default()
+                        .into(),
+                )),
                 "namedItem" if nodes.is_collection() => {
                     Ok(Value::builtin(Builtin::NodeListNamedItem(nodes)))
                 }
@@ -8382,6 +8423,9 @@ impl ScriptRuntime {
 
     // the first element of a collection whose id, or name attribute, is the name
     fn named_item(&self, list: &NodeListData, name: &str) -> Option<Value> {
+        if let Some(form) = list.controls_of() {
+            return self.form_named_control(form, name);
+        }
         if name.is_empty() {
             return None;
         }
@@ -8397,18 +8441,25 @@ impl ScriptRuntime {
             .map(Value::Element)
     }
 
-    // a form's control by its id or name, which reads as a member of the form
+    // a form's control by its id or name, which reads as a member of the form, or every one
+    // that shares it
     fn form_named_control(&self, form: NodeId, name: &str) -> Option<Value> {
-        let document = self.document.borrow();
-        if document.element(form)?.name != "form" || name.is_empty() {
+        if name.is_empty()
+            || self
+                .document
+                .borrow()
+                .element(form)
+                .is_none_or(|element| element.name != "form")
+        {
             return None;
         }
-        let control = document.form_controls(form)?.into_iter().find(|&control| {
-            document.attribute(control, "id") == Some(name)
-                || document.attribute(control, "name") == Some(name)
-        })?;
-        drop(document);
-        Some(self.node_value(control))
+        let query = LiveQuery::FormNamed(form, name.to_string());
+        let found = query.nodes(&self.document.borrow());
+        match found.as_slice() {
+            [] => None,
+            [only] => Some(self.node_value(*only)),
+            _ => Some(Value::NodeList(NodeListData::live(query))),
+        }
     }
 
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
@@ -24526,7 +24577,7 @@ mod tests {
     #[test]
     fn form_reset_restores_values_checkedness_and_defaults() {
         let document = document(
-            r#"<form id="profile"><input id="name" value="initial"><input id="remember" type="checkbox" checked><textarea id="note">draft</textarea><button id="reset" type="reset">Reset</button></form><p id="status">idle</p>"#,
+            r#"<form id="profile"><input id="name" value="initial"><input id="remember" type="checkbox" checked><textarea id="note">draft</textarea><button id="clear" type="reset">Reset</button></form><p id="status">idle</p>"#,
         );
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime
@@ -24564,7 +24615,7 @@ mod tests {
         );
         assert!(
             runtime
-                .click_id("reset")
+                .click_id("clear")
                 .expect("reset button should activate")
         );
         status = document

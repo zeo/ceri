@@ -9018,6 +9018,30 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, progress: f32) -> f32 {
     curve(y1, y2, t)
 }
 
+// a keyword reads back as written and a function in its canonical form
+fn timing_text(written: &str, timing: Timing) -> String {
+    match timing {
+        _ if matches!(
+            written,
+            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out"
+        ) =>
+        {
+            written.to_string()
+        }
+        Timing::Linear => "linear".to_string(),
+        Timing::CubicBezier(x1, y1, x2, y2) => format!("cubic-bezier({x1}, {y1}, {x2}, {y2})"),
+        Timing::Steps(count, StepPosition::End) => format!("steps({count})"),
+        Timing::Steps(count, position) => format!(
+            "steps({count}, {})",
+            match position {
+                StepPosition::Start => "start",
+                StepPosition::None => "jump-none",
+                _ => "jump-both",
+            }
+        ),
+    }
+}
+
 pub(crate) fn parse_timing(value: &str) -> Option<Timing> {
     let lowered = value.trim().to_ascii_lowercase();
     let arguments = |name: &str| {
@@ -13716,10 +13740,17 @@ impl Stylesheet {
             .collect::<Vec<_>>();
         shorthands.sort_unstable();
         for (rank, order, property) in shorthands {
-            let Some(longhands) = declared
-                .get(property)
-                .and_then(|value| declared_longhands(property, value))
-            else {
+            let Some(longhands) = declared.get(property).and_then(|value| {
+                let longhands = declared_longhands(property, value)?;
+                // a css-wide keyword reaches every longhand as itself
+                Some(match css_wide_keyword(value) {
+                    Some(keyword) => longhands
+                        .into_iter()
+                        .map(|(longhand, _)| (longhand, keyword.to_string()))
+                        .collect(),
+                    None => longhands,
+                })
+            }) else {
                 continue;
             };
             for (longhand, part) in longhands {
@@ -23918,7 +23949,7 @@ fn parse_container_name(value: &str) -> Option<u32> {
 
 // font: style and weight words, then a size with an optional line height, then the families
 #[inline]
-fn css_wide_keyword(value: &str) -> Option<&'static str> {
+pub(crate) fn css_wide_keyword(value: &str) -> Option<&'static str> {
     let value = value.trim();
     let b = value.as_bytes();
     if !(5..=12).contains(&b.len()) {
@@ -29796,12 +29827,8 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                     let lower = word.to_ascii_lowercase();
                     if parse_duration(&lower).is_some() {
                         times.push(lower);
-                    } else if parse_timing(&lower).is_some() {
-                        // end is the default jump and reads back without it
-                        timing = lower
-                            .replace(", jump-end)", ")")
-                            .replace(", end)", ")")
-                            .replace(",end)", ")");
+                    } else if let Some(parsed) = parse_timing(&lower) {
+                        timing = timing_text(&lower, parsed);
                     } else if matches!(lower.as_str(), "normal" | "allow-discrete") {
                         behavior = lower;
                     } else {
