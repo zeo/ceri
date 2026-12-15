@@ -903,7 +903,7 @@ static INTERFACES: &[Interface] = &[
             ("maxLength", ReadWrite),
             ("minLength", ReadWrite),
             ("files", ReadOnly),
-            ("type", Attr("type")),
+            ("type", ReadWrite),
             ("name", Attr("name")),
             ("placeholder", Attr("placeholder")),
             ("dirName", Attr("dirname")),
@@ -990,7 +990,11 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLFieldSetElement",
         parent: "HTMLElement",
-        members: &[("name", Attr("name")), ("disabled", Flag("disabled"))],
+        members: &[
+            ("name", Attr("name")),
+            ("type", ReadOnly),
+            ("disabled", Flag("disabled")),
+        ],
     },
     Interface {
         name: "HTMLButtonElement",
@@ -1230,7 +1234,11 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLStyleElement",
         parent: "HTMLElement",
-        members: &[("sheet", ReadOnly), ("media", Attr("media"))],
+        members: &[
+            ("sheet", ReadOnly),
+            ("media", Attr("media")),
+            ("type", Attr("type")),
+        ],
     },
     Interface {
         name: "HTMLMetaElement",
@@ -1264,17 +1272,17 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLUListElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("type", Attr("type"))],
     },
     Interface {
         name: "HTMLOListElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("type", Attr("type"))],
     },
     Interface {
         name: "HTMLLIElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("type", Attr("type"))],
     },
     Interface {
         name: "HTMLBodyElement",
@@ -1439,7 +1447,7 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLOutputElement",
         parent: "HTMLElement",
-        members: &[("name", Attr("name"))],
+        members: &[("name", Attr("name")), ("type", ReadOnly)],
     },
     Interface {
         name: "HTMLProgressElement",
@@ -3705,6 +3713,9 @@ impl ScriptRuntime {
                         }
                         Some("select") => "select-one",
                         Some("textarea") => "textarea",
+                        Some("output") => "output",
+                        Some("fieldset") => "fieldset",
+                        Some("input") => input_type(element.and_then(|e| e.attr("type"))),
                         _ => match element
                             .and_then(|e| e.attr("type"))
                             .map(str::to_ascii_lowercase)
@@ -4139,6 +4150,37 @@ impl ScriptRuntime {
         };
         Ok(self.node_value(node))
     }
+}
+
+// the type an input has, where one it doesn't know or leaves out is a text field
+fn input_type(attribute: Option<&str>) -> &'static str {
+    const KNOWN: &[&str] = &[
+        "button",
+        "checkbox",
+        "color",
+        "date",
+        "datetime-local",
+        "email",
+        "file",
+        "hidden",
+        "image",
+        "month",
+        "number",
+        "password",
+        "radio",
+        "range",
+        "reset",
+        "search",
+        "submit",
+        "tel",
+        "text",
+        "time",
+        "url",
+        "week",
+    ];
+    attribute
+        .and_then(|kind| KNOWN.iter().find(|known| known.eq_ignore_ascii_case(kind)))
+        .unwrap_or(&"text")
 }
 
 fn equal_nodes(document: &Document, left: NodeId, right: NodeId) -> bool {
