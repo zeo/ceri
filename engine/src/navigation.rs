@@ -8650,6 +8650,34 @@ r.join('|')"#
     }
 
     #[test]
+    fn computed_styles_resolve_accent_size_bounds_and_containers() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            #a { accent-color: red; container: card / inline-size; min-width: min(10px, 5vw); max-width: max(10px, 10vw); max-height: min(50%, 20px); }
+            #b { accent-color: auto; color: blue; container-type: size; min-height: max(2em, 10px); }
+            </style><div id="a"></div><div id="b"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const read = id => {
+                        const s = getComputedStyle(document.getElementById(id));
+                        return ['accent-color', 'container-name', 'container-type', 'min-width', 'max-width', 'max-height', 'min-height']
+                            .map(p => s.getPropertyValue(p)).join(' / ');
+                    };
+                    const single = getComputedStyle(document.getElementById('a'));
+                    [read('a'), read('b'), single.maxWidth, single.accentColor].join(' | ')"#
+                )
+                .expect("styles should read"),
+            "rgb(255, 0, 0) / card / inline-size / 10px / 80px / min(50%, 20px) / 0px | \
+             auto / none / size / 0px / none / none / 32px | 80px | rgb(255, 0, 0)"
+        );
+    }
+
+    #[test]
     fn transition_longhands_read_from_the_shorthand() {
         let mut browser = Browser::new(bundle(
             r#"<style>

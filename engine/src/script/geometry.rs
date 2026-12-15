@@ -443,6 +443,15 @@ const LOGICAL: &[&str] = &[
 ];
 
 // the prefixed content-size keywords compute to the plain ones
+// a min() or max() bound with no percentage in it computes to its length
+fn bound_size(value: &str, font_size: f32) -> Option<String> {
+    let length = crate::css::parse_length(value).filter(|_| value.contains('('))?;
+    (!length.has_percent())
+        .then(|| length.resolve(0.0, font_size))
+        .flatten()
+        .map(|size| px(size.max(0.0)))
+}
+
 fn unprefixed_size(value: &str) -> Option<&'static str> {
     match value.to_ascii_lowercase().as_str() {
         "-webkit-fit-content" => Some("fit-content"),
@@ -469,6 +478,9 @@ const RESOLVED_COLORS: &[&str] = &[
 ];
 
 fn resolved_color(property: &str, value: &str, color: crate::Color) -> Option<String> {
+    if property == "accent-color" && value != "auto" {
+        return crate::css::parse_color_with_current(value, color).map(color_text);
+    }
     if !RESOLVED_COLORS.contains(&property) {
         return None;
     }
@@ -2127,10 +2139,12 @@ impl ScriptRuntime {
             return values;
         }
         for property in ["min-width", "min-height", "max-width", "max-height"] {
-            if let Some(value) = values.get_mut(property)
-                && let Some(plain) = unprefixed_size(value)
-            {
-                *value = plain.to_string();
+            if let Some(value) = values.get_mut(property) {
+                if let Some(plain) = unprefixed_size(value) {
+                    *value = plain.to_string();
+                } else if let Some(size) = bound_size(value, font_size) {
+                    *value = size;
+                }
             }
         }
         if !self.min_size_stays_auto(node, pseudo.is_some()) {
@@ -2359,7 +2373,7 @@ impl ScriptRuntime {
         ) {
             value = seconds_list(&value);
         }
-        if RESOLVED_COLORS.contains(&property) {
+        if RESOLVED_COLORS.contains(&property) || property == "accent-color" {
             let color = self
                 .computed_single_property(node, "color")
                 .and_then(|color| crate::css::parse_color(&color))
@@ -2374,9 +2388,19 @@ impl ScriptRuntime {
         if matches!(
             property,
             "min-width" | "min-height" | "max-width" | "max-height"
-        ) && let Some(plain) = unprefixed_size(&value)
-        {
-            value = plain.to_string();
+        ) {
+            if let Some(plain) = unprefixed_size(&value) {
+                value = plain.to_string();
+            } else if value.contains('(') {
+                let font_size = self
+                    .computed_single_property(node, "font-size")
+                    .and_then(|size| size.strip_suffix("px")?.parse::<f32>().ok())
+                    .unwrap_or(16.0);
+                let _environment = self.use_viewport_environment(self.kept_root());
+                if let Some(size) = bound_size(&value, font_size) {
+                    value = size;
+                }
+            }
         }
         if matches!(property, "min-width" | "min-height")
             && value == "auto"

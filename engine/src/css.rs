@@ -29778,6 +29778,13 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
             longhands.push(("background-repeat", repeats));
             Some(longhands)
         }
+        "container" => {
+            let (names, kind) = value.split_once('/').unwrap_or((value, "normal"));
+            Some(vec![
+                ("container-name", names.trim().to_string()),
+                ("container-type", kind.trim().to_string()),
+            ])
+        }
         "transition" => {
             let mut lists: [Vec<String>; 5] = Default::default();
             for entry in split_top_level(value) {
