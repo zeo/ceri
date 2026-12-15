@@ -347,7 +347,7 @@ pub(super) enum ObjectClass {
     Set(Rc<RefCell<super::collections::Collection>>),
     WeakMap(Rc<RefCell<super::collections::Collection>>),
     WeakSet(Rc<RefCell<super::collections::Collection>>),
-    WeakRef(ObjectWeak),
+    WeakRef(Rc<super::collections::WeakTarget>),
     // an Array Iterator, which reads its target live on every step
     ArrayIterator(Rc<RefCell<ArrayIteration>>),
     // a regexp string iterator from matchall

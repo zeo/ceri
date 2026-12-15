@@ -3,7 +3,7 @@
 // deletions, and weak keys that are pruned once their object is gone
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, SYMBOL_PREFIX, new_object};
-use super::operations::{is_callable, is_primitive};
+use super::operations::{is_callable, is_primitive, strict_equals};
 use super::*;
 use crate::hashing::HashMap;
 use std::rc::Weak;
@@ -384,14 +384,70 @@ impl Registry {
         tracer.trace_value(&self.cleanup);
         for cell in &self.cells {
             tracer.trace_value(&cell.held);
+            cell.target.trace(tracer);
+            if let Some(token) = &cell.token {
+                token.trace(tracer);
+            }
         }
     }
 }
 
 struct RegistryCell {
-    target: super::object::ObjectWeak,
+    target: WeakTarget,
     held: Value,
-    token: Option<super::object::ObjectWeak>,
+    token: Option<WeakTarget>,
+}
+
+// what a weak ref or a registry watches; a kind that has no weak handle is held instead, which
+// only means it is never reported gone
+pub(super) enum WeakTarget {
+    Object(super::object::ObjectWeak),
+    Node(NodeId),
+    Held(Value),
+}
+
+impl WeakTarget {
+    // none for a value that can't be held weakly
+    fn new(value: &Value) -> Option<Self> {
+        match value {
+            Value::Object(object) => Some(Self::Object(object.downgrade())),
+            Value::Element(element) => Some(Self::Node(element.id)),
+            Value::Symbol(symbol) if !is_registered_symbol(symbol) => {
+                Some(Self::Held(value.clone()))
+            }
+            value if is_primitive(value) => None,
+            value => Some(Self::Held(value.clone())),
+        }
+    }
+
+    fn is(&self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Object(held), Value::Object(object)) => held.matches(object),
+            (Self::Node(held), Value::Element(element)) => *held == element.id,
+            (Self::Held(held), value) => strict_equals(held, value),
+            _ => false,
+        }
+    }
+
+    fn is_alive(&self, document: &Document) -> bool {
+        match self {
+            Self::Object(object) => object.is_alive(),
+            Self::Node(node) => document.contains(*node),
+            Self::Held(_) => true,
+        }
+    }
+
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let Self::Held(value) = self {
+            tracer.trace_value(value);
+        }
+    }
+}
+
+fn is_registered_symbol(symbol: &str) -> bool {
+    symbol
+        .strip_prefix(SYMBOL_PREFIX)
+        .is_some_and(|rest| rest.starts_with("for:"))
 }
 
 fn argument(arguments: &[Value], index: usize) -> Value {
@@ -426,10 +482,7 @@ impl ScriptRuntime {
     fn check_weak_key(&mut self, key: &Value) -> Result<(), ScriptError> {
         match key {
             Value::Symbol(sym) => {
-                if sym
-                    .strip_prefix(SYMBOL_PREFIX)
-                    .is_some_and(|rest| rest.starts_with("for:"))
-                {
+                if is_registered_symbol(sym) {
                     return Err(
                         self.type_error("Registered symbol not allowed as weak collection key")
                     );
@@ -1017,11 +1070,13 @@ impl ScriptRuntime {
                 if new_target.is_none() {
                     return Err(self.type_error("Constructor WeakRef requires 'new'"));
                 }
-                let Value::Object(target) = &first else {
+                let Some(target) = WeakTarget::new(&first) else {
                     return Err(self.type_error("WeakRef: target must be an object"));
                 };
                 self.has_weak_refs.set(true);
-                self.kept_objects.insert(target.clone());
+                if let Value::Object(target) = &first {
+                    self.kept_objects.insert(target.clone());
+                }
                 let prototype = match &new_target {
                     Some(target @ Value::Object(_)) => self.prototype_from_constructor_or(
                         target,
@@ -1031,7 +1086,7 @@ impl ScriptRuntime {
                 };
                 Ok(Value::Object(new_object(JsObject::with_prototype(
                     Some(prototype),
-                    ObjectClass::WeakRef(target.downgrade()),
+                    ObjectClass::WeakRef(Rc::new(target)),
                 ))))
             }
             M::RegistryConstructor => {
@@ -1073,56 +1128,69 @@ impl ScriptRuntime {
                     ));
                 };
                 let token = argument(&arguments, if method == M::Register { 2 } else { 0 });
-                let token = match token {
-                    Value::Object(token) => Some(token),
-                    Value::Undefined if method == M::Register => None,
-                    _ => return Err(self.type_error("Invalid unregisterToken")),
-                };
+                let watched_token = WeakTarget::new(&token);
+                if watched_token.is_none()
+                    && !(method == M::Register && matches!(token, Value::Undefined))
+                {
+                    return Err(self.type_error("Invalid unregisterToken"));
+                }
                 if method == M::Unregister {
-                    let token = token.expect("an object token");
                     let mut registry = registry.borrow_mut();
                     let before = registry.cells.len();
-                    registry.cells.retain(|cell| {
-                        cell.token.as_ref().is_none_or(|held| !held.matches(&token))
-                    });
+                    registry
+                        .cells
+                        .retain(|cell| cell.token.as_ref().is_none_or(|held| !held.is(&token)));
                     return Ok(Value::Bool(registry.cells.len() != before));
                 }
-                let Value::Object(target) = &first else {
+                let Some(target) = WeakTarget::new(&first) else {
                     return Err(
                         self.type_error("FinalizationRegistry.prototype.register: invalid target")
                     );
                 };
                 let held = argument(&arguments, 1);
-                if matches!(&held, Value::Object(held) if ObjectHandle::ptr_eq(held, target)) {
+                if target.is(&held) {
                     return Err(self.type_error(
                         "FinalizationRegistry.prototype.register: target and holdings must not be same",
                     ));
                 }
                 registry.borrow_mut().cells.push(RegistryCell {
-                    target: target.downgrade(),
+                    target,
                     held,
-                    token: token.as_ref().map(ObjectHandle::downgrade),
+                    token: watched_token,
                 });
                 Ok(Value::Undefined)
             }
-            M::WeakRefDeref => match &this {
-                Value::Object(object) => match &object.borrow().class {
-                    ObjectClass::WeakRef(target) => Ok(match target.upgrade() {
+            M::WeakRefDeref => {
+                let target = match &this {
+                    Value::Object(object) => match &object.borrow().class {
+                        ObjectClass::WeakRef(target) => Some(target.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match target.as_deref() {
+                    Some(WeakTarget::Object(target)) => Ok(match target.upgrade() {
                         Some(target) => {
                             self.kept_objects.insert(target.clone());
                             Value::Object(target)
                         }
                         None => Value::Undefined,
                     }),
-                    _ => Err(runtime_error(
-                        "WeakRef.prototype.deref called on incompatible receiver",
-                    )),
-                },
-                _ => Err(runtime_error(
-                    "WeakRef.prototype.deref called on incompatible receiver",
-                )),
+                    Some(WeakTarget::Node(node)) => {
+                        let alive = self.document.borrow().contains(*node);
+                        Ok(if alive {
+                            self.node_value(*node)
+                        } else {
+                            Value::Undefined
+                        })
+                    }
+                    Some(WeakTarget::Held(value)) => Ok(value.clone()),
+                    None => {
+                        Err(self
+                            .type_error("WeakRef.prototype.deref called on incompatible receiver"))
+                    }
+                }
             }
-            .map_err(|error| self.type_error(error.message)),
         }
     }
 }
@@ -1136,17 +1204,20 @@ impl ScriptRuntime {
         self.registries
             .retain(|registry| registry.strong_count() > 0);
         let mut due = Vec::new();
+        let document = self.document.clone();
+        let document = document.borrow();
         for registry in self.registries.iter().filter_map(Weak::upgrade) {
             let mut registry = registry.borrow_mut();
             let cleanup = registry.cleanup.clone();
             registry.cells.retain(|cell| {
-                let alive = cell.target.is_alive();
+                let alive = cell.target.is_alive(&document);
                 if !alive {
                     due.push((cleanup.clone(), cell.held.clone()));
                 }
                 alive
             });
         }
+        drop(document);
         for (cleanup, held) in due {
             self.schedule_callback(cleanup, vec![held]);
         }
@@ -1204,6 +1275,54 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("TypeError|TypeError|TypeError|TypeError|42|TypeError|1|2|c!|1,2|false|true")
+        );
+    }
+
+    #[test]
+    fn weak_refs_and_registries_take_nodes_the_window_arrays_and_plain_symbols() {
+        let document = crate::dom::Document::parse(r#"<p id="out"></p><i id="kept"></i>"#)
+            .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const kept = document.getElementById("kept");
+                const list = [1], symbol = Symbol("s"), log = [];
+                for (const value of [window, document, kept, list, symbol, () => 1])
+                    log.push(new WeakRef(value).deref() === value);
+                for (const value of [1, "a", null, undefined, Symbol.for("s")])
+                    try { new WeakRef(value); log.push("took"); } catch (e) { log.push(e.name[0]); }
+                globalThis.gone = new WeakRef(document.createElement("b"));
+                globalThis.stays = new WeakRef(kept);
+                const registry = new FinalizationRegistry(held => {
+                    document.getElementById("out").textContent += " " + held;
+                });
+                globalThis.registry = registry;
+                registry.register(document.createElement("u"), "collected");
+                registry.register(kept, "never", kept);
+                log.push(registry.unregister(kept), registry.unregister(kept));
+                document.getElementById("out").textContent = log.join();
+                "#,
+            )
+            .expect("script should run");
+        let text = |document: &Rc<RefCell<Document>>| {
+            let document = document.borrow();
+            let out = document.find_element_by_id("out").expect("out");
+            document.text_content(out)
+        };
+        assert!(text(&document).starts_with("true,true,true,true,true,true,T,T,T,T,T,true,false"));
+        runtime.advance_time(1).expect("cleanup should run");
+        runtime
+            .execute(
+                r#"document.getElementById("out").textContent +=
+                    " " + gone.deref() + " " + stays.deref().id;"#,
+            )
+            .expect("script should run");
+        assert!(
+            text(&document).ends_with("collected undefined kept"),
+            "{}",
+            text(&document)
         );
     }
 }

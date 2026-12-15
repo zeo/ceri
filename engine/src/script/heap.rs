@@ -2337,7 +2337,6 @@ impl Tracer {
             | ObjectClass::Error
             | ObjectClass::RegExp(_)
             | ObjectClass::Date(_)
-            | ObjectClass::WeakRef(_)
             | ObjectClass::EventTarget(_)
             | ObjectClass::Observer(_)
             | ObjectClass::DataView(_)
@@ -2411,6 +2410,7 @@ impl Tracer {
                     self.weak_maps.push(collection.clone());
                 }
             }
+            ObjectClass::WeakRef(target) => target.trace(self),
             ObjectClass::ArrayIterator(iter) => {
                 if self.visit_rc(iter) {
                     self.trace_value(&iter.borrow().target);
