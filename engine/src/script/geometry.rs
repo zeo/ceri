@@ -3832,11 +3832,9 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
         ("after", 0..=2, false) => Ok(Some(PseudoElement::After)),
         ("first-line" | "first-letter", 1..=2, false) => Ok(Some(PseudoElement::Unstyled)),
         (_, 0, _) => Ok(None),
-        (_, 1, _) => Err(()),
+        (_, 1 | 3.., _) => Err(()),
         ("marker", _, false) => Ok(Some(PseudoElement::Marker)),
-        ("placeholder" | "-webkit-input-placeholder", _, false) => {
-            Ok(Some(PseudoElement::Placeholder))
-        }
+        ("placeholder", _, false) => Ok(Some(PseudoElement::Placeholder)),
         ("selection", _, false) => Ok(Some(PseudoElement::Selection)),
         ("backdrop", _, false) => Ok(Some(PseudoElement::Backdrop)),
         ("-webkit-scrollbar", _, false) => Ok(Some(PseudoElement::Scrollbar)),
@@ -3845,8 +3843,21 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
         ("-webkit-scrollbar-corner", _, false) => Ok(Some(PseudoElement::ScrollbarCorner)),
         ("-webkit-slider-thumb", _, false) => Ok(Some(PseudoElement::SliderThumb)),
         ("-webkit-slider-runnable-track", _, false) => Ok(Some(PseudoElement::SliderTrack)),
-        // a pseudo-element that cannot hang off this kind of element reads as the element
-        ("cue", _, false) => Ok(None),
+        // names chrome reads as the element itself
+        ("cue" | "-webkit-input-placeholder", _, false) => Ok(None),
+        ("view-transition", _, false) => Ok(Some(PseudoElement::ViewTransition)),
+        ("view-transition-group", _, true) => Ok(Some(PseudoElement::ViewTransitionGroup(
+            crate::css::ViewTransitionTarget::Any,
+        ))),
+        ("view-transition-image-pair", _, true) => Ok(Some(
+            PseudoElement::ViewTransitionImagePair(crate::css::ViewTransitionTarget::Any),
+        )),
+        ("view-transition-old", _, true) => Ok(Some(PseudoElement::ViewTransitionOld(
+            crate::css::ViewTransitionTarget::Any,
+        ))),
+        ("view-transition-new", _, true) => Ok(Some(PseudoElement::ViewTransitionNew(
+            crate::css::ViewTransitionTarget::Any,
+        ))),
         (
             "file-selector-button"
             | "spelling-error"
@@ -3857,24 +3868,13 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
             | "checkmark"
             | "picker-icon"
             | "column"
-            | "view-transition"
             | "-webkit-scrollbar-button"
             | "-webkit-scrollbar-track-piece"
             | "-webkit-resizer",
             _,
             false,
         )
-        | (
-            "highlight"
-            | "picker"
-            | "scroll-button"
-            | "view-transition-group"
-            | "view-transition-image-pair"
-            | "view-transition-old"
-            | "view-transition-new",
-            _,
-            true,
-        ) => Ok(Some(PseudoElement::Unstyled)),
+        | ("highlight" | "picker" | "scroll-button", _, true) => Ok(Some(PseudoElement::Unstyled)),
         _ => Err(()),
     }
 }
@@ -4075,7 +4075,7 @@ mod tests {
         let read = runtime
             .evaluate_script(
                 r#"const box = document.getElementById('box');
-                ['before', ':before', '::first-line', ':first-letter', '::-webkit-scrollbar', '::file-selector-button', '::highlight(x)', '::highlight(x', '::cue', '::-moz-selection', '::part(x)']
+                ['before', ':before', '::first-line', ':first-letter', '::-webkit-scrollbar', '::file-selector-button', '::highlight(x)', '::highlight(x', '::cue', '::-webkit-input-placeholder', '::view-transition', '::view-transition-group(x)', '::-moz-selection', '::part(x)', ':::before']
                     .map((n) => { const s = getComputedStyle(box, n); return [s.display, s.width, s.color, s.content, s.length > 0].join('/'); }).join(' ')"#,
             )
             .expect("script should succeed");
@@ -4091,6 +4091,10 @@ mod tests {
                 "inline/auto/rgb(9, 9, 9)/normal/true",
                 "inline/auto/rgb(9, 9, 9)/normal/true",
                 "block/200px/rgb(9, 9, 9)/normal/true",
+                "block/200px/rgb(9, 9, 9)/normal/true",
+                "block/auto/rgb(9, 9, 9)/normal/true",
+                "block/auto/rgb(9, 9, 9)/normal/true",
+                "////false",
                 "////false",
                 "////false",
             ]
