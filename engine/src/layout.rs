@@ -2005,6 +2005,7 @@ pub fn layout_with_state(
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
         root_font_size: 16.0,
+        root_line_height: crate::css::INITIAL_LINE_HEIGHT,
     });
     let mut computed_state = style_state.clone();
     // a caller may hand over a state whose custom properties it resolved already
@@ -2015,10 +2016,11 @@ pub fn layout_with_state(
     let _color_scheme_pass = crate::css::enter_color_scheme_pass(style_state);
     let _styles = crate::css::memoize_styles();
     stylesheet.sync_starting_styles(document, style_state);
-    let root_font = root_font_size(document, stylesheet, viewport, style_state);
+    let (root_font, root_line_height) = root_metrics(document, stylesheet, viewport, style_state);
     let _root_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
         root_font_size: root_font,
+        root_line_height,
     });
     let _counters = (stylesheet.has_css_counters() || document.has_quote_element())
         .then(|| CounterSnapshotGuard::install(document, stylesheet, style_state, root_font));
@@ -8483,7 +8485,7 @@ struct BoxInputs {
     weight: FontWeight,
     text: SharedText,
     mode: LayoutMode,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
     container_env: u32,
     // laid out inside a block formatting context's float area, which it found empty
@@ -8566,7 +8568,7 @@ struct TableRowInputs {
     color: Color,
     weight: FontWeight,
     text: SharedText,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
     container_env: u32,
 }
@@ -8576,7 +8578,7 @@ impl TableRowInputs {
         &self,
         font_size_bits: u32,
         parent: &ParentStyle,
-        zero_font: (crate::font::FontStack, crate::font::FontStyle),
+        zero_font: crate::css::UnitFont,
         environment: crate::css::LayoutEnvironment,
         container_env: u32,
     ) -> bool {
@@ -8614,7 +8616,7 @@ struct TableAutoRowInputs {
     color: Color,
     weight: FontWeight,
     text: SharedText,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
     container_env: u32,
 }
@@ -9367,7 +9369,11 @@ fn layout_element_with_gutter(
         .resolve(parent.font_size, parent.font_size)
         .unwrap_or(parent.font_size)
         .max(0.0);
-    let _zero_font = crate::css::use_zero_font(style.font_family, font_style(style, font_size));
+    let _zero_font = crate::css::use_zero_font(
+        style.font_family,
+        font_style(style, font_size),
+        used_line_height(style, font_size),
+    );
     let mut margin = resolve_margins(style.margin, containing_width, font_size);
     let padding = resolve_edges(style.padding, containing_width, font_size);
     let border = used_border(style);
@@ -18153,7 +18159,7 @@ fn paginate_document(
     };
     let full = layout_with_state(document, stylesheet, content_viewport, &state);
     let _styles = crate::css::memoize_styles();
-    let root_font = root_font_size(document, stylesheet, content_viewport, &state);
+    let (root_font, _) = root_metrics(document, stylesheet, content_viewport, &state);
     let root_parent = ParentStyle {
         font_size: root_font,
         color: Color::BLACK,
@@ -21740,7 +21746,7 @@ fn collect_table_cells<'a>(
     font_size: f32,
     content_width: f32,
     kept_pass: TableKeptPass,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
     structure: &mut TableStructure<'a>,
 ) -> TableCellGrid<'a> {
@@ -22479,7 +22485,7 @@ struct TableRowLayoutCtx<'a> {
     column_x: &'a [f32],
     vx: &'a [f32],
     kept_pass: TableKeptPass,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
 }
 
@@ -23810,7 +23816,7 @@ struct IntrinsicInputs {
     font_size: u32,
     weight: FontWeight,
     text: SharedText,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
     container_env: u32,
 }
@@ -23938,7 +23944,11 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         .resolve(parent.font_size, parent.font_size)
         .unwrap_or(parent.font_size)
         .max(0.0);
-    let _zero_font = crate::css::use_zero_font(style.font_family, font_style(&style, font_size));
+    let _zero_font = crate::css::use_zero_font(
+        style.font_family,
+        font_style(&style, font_size),
+        used_line_height(&style, font_size),
+    );
     let edges = [style.margin, style.padding];
     if edges
         .iter()
@@ -30193,14 +30203,16 @@ pub(crate) fn repaint_motion(
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
         root_font_size: 16.0,
+        root_line_height: crate::css::INITIAL_LINE_HEIGHT,
     });
-    let root_font = {
+    let (root_font, root_line_height) = {
         let _styles = crate::css::memoize_styles();
-        root_font_size(document, stylesheet, viewport, next_state)
+        root_metrics(document, stylesheet, viewport, next_state)
     };
     let _root_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
         root_font_size: root_font,
+        root_line_height,
     });
     let mut styles: HashMap<NodeId, Box<Style>> = HashMap::default();
     {
@@ -30335,31 +30347,33 @@ fn patch_motion(
 }
 
 // rem resolves against the root element font size, which itself may only use absolute units
-fn root_font_size(
+// the root element's font size and line height, which rem and rlh measure
+fn root_metrics(
     document: &Document,
     stylesheet: &Stylesheet,
     _viewport: Size,
     style_state: &StyleState,
-) -> f32 {
+) -> (f32, f32) {
     const INITIAL_FONT_SIZE: f32 = 16.0;
     let Some(root) = document.document_element() else {
-        return INITIAL_FONT_SIZE;
+        return (INITIAL_FONT_SIZE, crate::css::INITIAL_LINE_HEIGHT);
     };
-    stylesheet
-        .style_for(Subject::new(document, root).style_context(
-            &ParentStyle {
-                font_size: INITIAL_FONT_SIZE,
-                color: Color::BLACK,
-                weight: FontWeight::NORMAL,
-                text: SharedText::default(),
-                opacity: 1.0,
-            },
-            style_state,
-        ))
+    let style = stylesheet.style_for(Subject::new(document, root).style_context(
+        &ParentStyle {
+            font_size: INITIAL_FONT_SIZE,
+            color: Color::BLACK,
+            weight: FontWeight::NORMAL,
+            text: SharedText::default(),
+            opacity: 1.0,
+        },
+        style_state,
+    ));
+    let font_size = style
         .font_size
         .resolve(INITIAL_FONT_SIZE, INITIAL_FONT_SIZE)
         .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(INITIAL_FONT_SIZE)
+        .unwrap_or(INITIAL_FONT_SIZE);
+    (font_size, used_line_height(&style, font_size))
 }
 
 // chromium keeps line heights in 1/64 px units: a number scales the snapped font

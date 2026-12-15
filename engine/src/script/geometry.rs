@@ -1793,6 +1793,7 @@ impl ScriptRuntime {
                 height: self.viewport.height,
             },
             root_font_size: 16.0,
+            root_line_height: crate::css::INITIAL_LINE_HEIGHT,
         })
     }
 

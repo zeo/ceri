@@ -8650,6 +8650,36 @@ r.join('|')"#
     }
 
     #[test]
+    fn line_height_units_measure_the_element_and_root_lines() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>html { font-size: 16px; line-height: 24px } #c, #d { line-height: 30px }</style>
+            <div id="a" style="width: 2lh">a</div>
+            <div id="b" style="width: 3rlh; line-height: 10px">b</div>
+            <div id="c" style="width: calc(1lh + 1px)">c</div>
+            <div id="d"><p id="e" style="width: 2lh; margin: 0">e</p></div>
+            <div id="f" style="line-height: 10px; padding-left: 10lh; width: 0">f</div>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"['a', 'b', 'c', 'e', 'f'].map((id) => document.getElementById(id).getBoundingClientRect().width).join(',')"#
+                )
+                .expect("sizes should read"),
+            "48,72,31,60,100"
+        );
+    }
+
+    #[test]
     fn unwrapped_text_keeps_its_min_content_across_inline_elements() {
         let mut browser = Browser::new(bundle(
             r#"<style>.m { width: min-content; white-space: nowrap } .f { display: flex; width: 100px } .f > div { width: 90px; white-space: nowrap } .f > p { min-width: 80px; margin: 0 }</style>

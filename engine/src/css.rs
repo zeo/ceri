@@ -1725,6 +1725,9 @@ pub(crate) struct LengthTerms {
     // ex and cap, the font's x-height and cap height
     pub(crate) x_height: f32,
     pub(crate) cap_height: f32,
+    // lh and rlh, the element's and the root's line height
+    pub(crate) line_height: f32,
+    pub(crate) root_line_height: f32,
 }
 
 impl PartialEq for LengthTerms {
@@ -1739,6 +1742,8 @@ impl PartialEq for LengthTerms {
             && self.zero_width == other.zero_width
             && self.x_height == other.x_height
             && self.cap_height == other.cap_height
+            && self.line_height == other.line_height
+            && self.root_line_height == other.root_line_height
     }
 }
 
@@ -1754,6 +1759,8 @@ impl LengthTerms {
             zero_width: self.zero_width * factor,
             x_height: self.x_height * factor,
             cap_height: self.cap_height * factor,
+            line_height: self.line_height * factor,
+            root_line_height: self.root_line_height * factor,
         }
     }
 
@@ -1768,6 +1775,8 @@ impl LengthTerms {
             zero_width: self.zero_width + other.zero_width,
             x_height: self.x_height + other.x_height,
             cap_height: self.cap_height + other.cap_height,
+            line_height: self.line_height + other.line_height,
+            root_line_height: self.root_line_height + other.root_line_height,
         }
     }
 
@@ -1781,6 +1790,8 @@ impl LengthTerms {
             self.zero_width,
             self.x_height,
             self.cap_height,
+            self.line_height,
+            self.root_line_height,
         ]
         .iter()
         .any(|&term| term != 0.0)
@@ -1793,7 +1804,9 @@ impl LengthTerms {
             | self.viewport_height.to_bits()
             | self.zero_width.to_bits()
             | self.x_height.to_bits()
-            | self.cap_height.to_bits())
+            | self.cap_height.to_bits()
+            | self.line_height.to_bits()
+            | self.root_line_height.to_bits())
             & 0x7fff_ffff;
         if env_bits == 0 {
             if ((self.em.to_bits() | self.percent.to_bits()) & 0x7fff_ffff) == 0 {
@@ -1824,6 +1837,8 @@ impl LengthTerms {
                 self.x_height * font_height(font_size, false)
                     + self.cap_height * font_height(font_size, true)
             }
+            + self.line_height * line_height()
+            + self.root_line_height * environment.root_line_height
     }
 
     fn is_finite(self) -> bool {
@@ -1837,6 +1852,8 @@ impl LengthTerms {
             self.zero_width,
             self.x_height,
             self.cap_height,
+            self.line_height,
+            self.root_line_height,
         ]
         .iter()
         .all(|value| value.is_finite())
@@ -1852,7 +1869,10 @@ impl Length {
             + usize::from(terms.viewport_width != 0.0)
             + usize::from(terms.viewport_height != 0.0)
             + usize::from(terms.zero_width != 0.0);
-        let font_heights = terms.x_height != 0.0 || terms.cap_height != 0.0;
+        let font_heights = terms.x_height != 0.0
+            || terms.cap_height != 0.0
+            || terms.line_height != 0.0
+            || terms.root_line_height != 0.0;
         if non_zero == 0 && !font_heights {
             Self::Px(0.0)
         } else if non_zero == 1 && !font_heights {
@@ -1883,6 +1903,8 @@ impl Length {
                 zero_width: clean(terms.zero_width),
                 x_height: clean(terms.x_height),
                 cap_height: clean(terms.cap_height),
+                line_height: clean(terms.line_height),
+                root_line_height: clean(terms.root_line_height),
             }]))
         }
     }
@@ -2270,6 +2292,7 @@ pub(crate) fn push_container_env_from_map(
 pub(crate) struct LayoutEnvironment {
     pub(crate) viewport: crate::layout::Size,
     pub(crate) root_font_size: f32,
+    pub(crate) root_line_height: f32,
 }
 
 impl Default for LayoutEnvironment {
@@ -2280,6 +2303,7 @@ impl Default for LayoutEnvironment {
                 height: 600.0,
             },
             root_font_size: 16.0,
+            root_line_height: INITIAL_LINE_HEIGHT,
         }
     }
 }
@@ -2306,7 +2330,7 @@ struct StyleInputs {
     state: *const StyleState,
     parent: (f32, Color, FontWeight, SharedText),
     environment: LayoutEnvironment,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: UnitFont,
 }
 
 // inputs that uniquely determine a pure style computed from a shared cascade
@@ -2323,7 +2347,7 @@ struct CascadeStyleKey {
     reduced_motion: bool,
     parent: (f32, Color, FontWeight, SharedText),
     environment: LayoutEnvironment,
-    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    zero_font: UnitFont,
 }
 
 impl CascadeStyleKey {
@@ -3211,6 +3235,7 @@ thread_local! {
         const { std::cell::Cell::new(LayoutEnvironment {
             viewport: crate::layout::Size { width: 800.0, height: 600.0 },
             root_font_size: 16.0,
+            root_line_height: INITIAL_LINE_HEIGHT,
         }) };
 }
 
@@ -3224,13 +3249,22 @@ impl Drop for ActiveEnvironment {
     }
 }
 
+// the font ch, ex and cap measure with and the line height lh measures
+pub(crate) type UnitFont = (crate::font::FontStack, crate::font::FontStyle, f32);
+
 thread_local! {
-    static ZERO_FONT: std::cell::Cell<(crate::font::FontStack, crate::font::FontStyle)> =
-        std::cell::Cell::new((crate::font::FontStack::default(), crate::font::FontStyle::NORMAL));
+    static ZERO_FONT: std::cell::Cell<UnitFont> = std::cell::Cell::new((
+        crate::font::FontStack::default(),
+        crate::font::FontStyle::NORMAL,
+        INITIAL_LINE_HEIGHT,
+    ));
 }
 
+// a normal line at the initial 16px font, before any element sets one
+pub(crate) const INITIAL_LINE_HEIGHT: f32 = 18.0;
+
 pub(crate) struct ActiveZeroFont {
-    previous: (crate::font::FontStack, crate::font::FontStyle),
+    previous: UnitFont,
 }
 
 impl Drop for ActiveZeroFont {
@@ -3243,14 +3277,15 @@ impl Drop for ActiveZeroFont {
 pub(crate) fn use_zero_font(
     stack: crate::font::FontStack,
     style: crate::font::FontStyle,
+    line_height: f32,
 ) -> ActiveZeroFont {
-    let previous = ZERO_FONT.with(|current| current.replace((stack, style)));
+    let previous = ZERO_FONT.with(|current| current.replace((stack, style, line_height)));
     ActiveZeroFont { previous }
 }
 
 // the x-height, or the cap height, of the font the ch unit measures with
 fn font_height(font_size: f32, cap: bool) -> f32 {
-    let (stack, _) = ZERO_FONT.with(|current| current.get());
+    let (stack, _, _) = ZERO_FONT.with(|current| current.get());
     let fonts = crate::font::active_fonts();
     if cap {
         fonts.cap_height(stack, font_size)
@@ -3260,8 +3295,12 @@ fn font_height(font_size: f32, cap: bool) -> f32 {
 }
 
 fn zero_advance(font_size: f32) -> f32 {
-    let (stack, style) = ZERO_FONT.with(|current| current.get());
+    let (stack, style, _) = ZERO_FONT.with(|current| current.get());
     crate::font::active_fonts().advance('0', stack, font_size, style)
+}
+
+fn line_height() -> f32 {
+    ZERO_FONT.with(|current| current.get().2)
 }
 
 // viewport and root-relative units resolve against the pass the layout runs in
@@ -3271,7 +3310,7 @@ pub(crate) fn use_layout_environment(environment: LayoutEnvironment) -> ActiveEn
 }
 
 // the font the ch unit measures with where the caller is
-pub(crate) fn zero_font() -> (crate::font::FontStack, crate::font::FontStyle) {
+pub(crate) fn zero_font() -> UnitFont {
     ZERO_FONT.with(std::cell::Cell::get)
 }
 
@@ -28200,7 +28239,7 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
                 }
             }
         }
-        "ex" | "cap" | "ic" | "ric" => {
+        "ex" | "cap" | "ic" | "ric" | "lh" | "rlh" => {
             let terms = parse_length_unit(&format!("{number}{unit}"))?;
             Length::from_terms(terms)
         }
@@ -28295,6 +28334,8 @@ fn parse_length_unit(value: &str) -> Option<LengthTerms> {
         "ch" => terms.zero_width = number,
         "ex" => terms.x_height = number,
         "cap" => terms.cap_height = number,
+        "lh" => terms.line_height = number,
+        "rlh" => terms.root_line_height = number,
         // the advance of a cjk water ideograph, an em in fonts without one
         "ic" => terms.em = number,
         "ric" => terms.rem = number,
@@ -32964,7 +33005,9 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
 }
 
 pub(crate) mod math {
-    use super::{Length, active_container_axes, font_height, layout_environment, zero_advance};
+    use super::{
+        Length, active_container_axes, font_height, layout_environment, line_height, zero_advance,
+    };
     use crate::hashing::HashMap;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -33033,6 +33076,8 @@ pub(crate) mod math {
         Ch(f64),
         Ex(f64),
         Cap(f64),
+        Lh(f64),
+        Rlh(f64),
         Cqw(f64),
         Cqh(f64),
         Cqi(f64),
@@ -33199,6 +33244,8 @@ pub(crate) mod math {
             UnitVal::Ch(v) => v * f64::from(zero_advance(font_size as f32)),
             UnitVal::Ex(v) => v * f64::from(font_height(font_size as f32, false)),
             UnitVal::Cap(v) => v * f64::from(font_height(font_size as f32, true)),
+            UnitVal::Lh(v) => v * f64::from(line_height()),
+            UnitVal::Rlh(v) => v * f64::from(layout_environment().root_line_height),
             UnitVal::Cqw(v) => {
                 let (w, _, _, _) = active_container_axes(layout_environment());
                 v * f64::from(w) / 100.0
@@ -33632,6 +33679,8 @@ pub(crate) mod math {
                 "ch" => (ValueKind::Length, UnitVal::Ch(num)),
                 "ex" => (ValueKind::Length, UnitVal::Ex(num)),
                 "cap" => (ValueKind::Length, UnitVal::Cap(num)),
+                "lh" => (ValueKind::Length, UnitVal::Lh(num)),
+                "rlh" => (ValueKind::Length, UnitVal::Rlh(num)),
                 "ic" => (ValueKind::Length, UnitVal::Em(num)),
                 "ric" => (ValueKind::Length, UnitVal::Rem(num)),
                 "cqw" => (ValueKind::Length, UnitVal::Cqw(num)),
@@ -36807,6 +36856,7 @@ mod tests {
                 height: 500.0,
             },
             root_font_size: 20.0,
+            root_line_height: INITIAL_LINE_HEIGHT,
         });
         let resolve = |source: &str| {
             parse_length(source)
