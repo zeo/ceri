@@ -605,6 +605,10 @@ const INHERITED: &[(&str, &str)] = &[
 
 const COMPUTED: &[&str] = &[
     "display",
+    "text-wrap",
+    "text-wrap-mode",
+    "text-wrap-style",
+    "white-space-collapse",
     "quotes",
     "font-style",
     "position",
@@ -3406,6 +3410,29 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             },
         ),
         "quotes" => style.quotes.serialize(),
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            let mode = if style.wrap { "wrap" } else { "nowrap" };
+            let wrap_style = match style.text_wrap_style {
+                crate::css::TextWrapStyle::Auto => "auto",
+                crate::css::TextWrapStyle::Balance => "balance",
+                crate::css::TextWrapStyle::Pretty => "pretty",
+                crate::css::TextWrapStyle::Stable => "stable",
+            };
+            match property {
+                "text-wrap-mode" => mode.to_string(),
+                "text-wrap-style" => wrap_style.to_string(),
+                _ if wrap_style == "auto" => mode.to_string(),
+                _ if style.wrap => wrap_style.to_string(),
+                _ => format!("{mode} {wrap_style}"),
+            }
+        }
+        "white-space-collapse" => match style.space_collapse {
+            crate::css::SpaceCollapse::Collapse => "collapse",
+            crate::css::SpaceCollapse::Preserve => "preserve",
+            crate::css::SpaceCollapse::PreserveBreaks => "preserve-breaks",
+            crate::css::SpaceCollapse::BreakSpaces => "break-spaces",
+        }
+        .to_string(),
         "line-height" => style
             .line_height
             .resolve(font_size, font_size)
@@ -4196,6 +4223,38 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, r#""a",rgb(1, 1, 1),rgb(2, 2, 2),"b","b","b""#);
+    }
+
+    #[test]
+    fn text_wrap_and_space_collapse_read_from_the_style() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(
+                r#"<div id="a">x</div><div id="b" style="text-wrap: balance">x</div><div id="c" style="white-space: nowrap">x</div><div id="d" style="white-space: pre-wrap">x</div>"#,
+            )
+            .unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"['a', 'b', 'c', 'd'].map((id) => {
+                    const s = getComputedStyle(document.getElementById(id));
+                    return [s.textWrap, s.textWrapMode, s.textWrapStyle, s.whiteSpaceCollapse, s.getPropertyValue('text-wrap')].join('/');
+                }).join(' ')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "wrap/wrap/auto/collapse/wrap balance/wrap/balance/collapse/balance nowrap/nowrap/auto/collapse/nowrap wrap/wrap/auto/preserve/wrap"
+        );
     }
 
     #[test]
