@@ -936,10 +936,14 @@ fn split_css_tokens(value: &str) -> Vec<&str> {
                     i += 2;
                     continue;
                 }
+                i += 1;
+                // a string ends its token, so two strings written together are two tokens
                 if b == q {
                     quote = None;
+                    if depth == 0 {
+                        break;
+                    }
                 }
-                i += 1;
                 continue;
             }
             match b {
@@ -36139,6 +36143,13 @@ mod color5 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_written_together_are_separate_tokens_that_content_joins() {
+        assert_eq!(split_css_tokens("'it''s' \"b\""), ["'it'", "'s'", "\"b\""]);
+        assert_eq!(split_css_tokens("url('a b') x"), ["url('a b')", "x"]);
+        assert_eq!(computed_content("'it''s' \"\\41 b\"", None), "\"itsAb\"");
+    }
 
     #[test]
     fn a_style_stays_small_enough_to_keep_one_per_element() {
