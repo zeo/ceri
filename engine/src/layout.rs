@@ -12057,12 +12057,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block =
-        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
-            inherited_containing_block
-        } else {
-            containing_block
-        };
+    let item_block = containing_block;
     let available_width = if vertical {
         explicit_width
     } else {
@@ -13110,12 +13105,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block =
-        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
-            inherited_containing_block
-        } else {
-            containing_block
-        };
+    let item_block = containing_block;
     let column_gap = style
         .gap
         .resolve(content_width, font_size)
@@ -18558,12 +18548,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block =
-        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
-            inherited_containing_block
-        } else {
-            containing_block
-        };
+    let item_block = containing_block;
     let column_gap = style
         .gap
         .resolve(content_height.unwrap_or(0.0), font_size)
@@ -23360,12 +23345,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block =
-        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
-            inherited_containing_block
-        } else {
-            containing_block
-        };
+    let item_block = containing_block;
     let mut structure =
         collect_table_structure(node, stylesheet, style_state, &child_parent, font_size);
     let kept_pass = content_height
@@ -25824,6 +25804,10 @@ fn passes_containing_block(style: &Style) -> bool {
         && style.content_visibility == ContentVisibility::Visible
         && !style.transform_style_3d
         && style.perspective.is_none()
+        && style.transform.is_none()
+        && style.translate == (Length::px(0.0), Length::px(0.0))
+        && style.filter.is_none()
+        && style.backdrop_filter.is_none()
         && !style.creates_motion_or_individual_cb()
 }
 
@@ -33044,6 +33028,32 @@ mod tests {
         assert_eq!(corner(1), (480.0, 146.0));
         // with auto insets the box stays where its flex item put it
         assert_eq!(corner(2), (280.0, 178.0));
+    }
+
+    #[test]
+    fn transforms_and_filters_contain_the_absolute_boxes_inside_them() {
+        let document = Document::parse_markup(
+            "<style>#w { padding: 30px 0 0 50px; } .o { position: relative; width: 300px; height: 80px; } .i { margin: 20px 0 0 40px; width: 100px; height: 30px; } .k { position: absolute; top: 0; left: 0; width: 10px; height: 10px; }</style><div id='w'><div class='o'><div class='i' style='transform: translateX(1px)'><span class='k'></span></div></div><div class='o'><div class='i' style='filter: blur(0px)'><span class='k'></span></div></div><div class='o' style='display: flex'><div class='i' style='backdrop-filter: blur(1px)'><span class='k'></span></div></div><div class='o'><div class='i' style='opacity: 0.5'><span class='k'></span></div></div></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 600.0,
+                height: 500.0,
+            },
+        );
+        let badge = |index: usize| {
+            let badge = &result.root.children[0].children[index].children[0].children[0];
+            (badge.rect.x, badge.rect.y)
+        };
+        assert_eq!(badge(0), (90.0, 50.0));
+        assert_eq!(badge(1), (90.0, 150.0));
+        assert_eq!(badge(2), (90.0, 250.0));
+        // opacity makes a stacking context but no containing block
+        assert_eq!(badge(3), (50.0, 330.0));
     }
 
     #[test]
