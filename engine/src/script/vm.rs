@@ -2182,7 +2182,7 @@ impl ScriptRuntime {
         if self.interrupted {
             return Err(super::runtime_error("script exceeded its step limit"));
         }
-        if sampling {
+        if sampling && crate::profile::sample_due() {
             if let Some(top) = self.frames.last_mut() {
                 top.pc = pc;
             }
@@ -2224,7 +2224,7 @@ impl ScriptRuntime {
         sampling: bool,
     ) -> Result<Option<RunResult>, ScriptError> {
         self.steps += 1;
-        if sampling && self.steps.is_multiple_of(1024) {
+        if sampling && self.steps.is_multiple_of(1024) && crate::profile::sample_due() {
             self.sample_script();
         }
         if self.step_limit.is_some_and(|limit| self.steps > limit) {

@@ -37,6 +37,15 @@ pub fn script_entered() {
     }
 }
 
+// whether a script sample is worth taking yet: walking a deep stack every few thousand steps
+// slows a script down by orders of magnitude, and a later sample takes the time skipped
+pub fn sample_due() -> bool {
+    LAST_SAMPLE.with(|last| {
+        last.get()
+            .is_none_or(|since| since.elapsed() >= std::time::Duration::from_micros(500))
+    })
+}
+
 // one sample of the script stack, outermost first, weighed by the time since the one before,
 // so the host work a script waits on, such as a layout it forces, counts for that script
 pub fn sample(stack: &[std::rc::Rc<str>]) {
