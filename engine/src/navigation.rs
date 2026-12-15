@@ -8650,6 +8650,102 @@ r.join('|')"#
     }
 
     #[test]
+    fn iterator_concat_opens_each_iterable_in_turn() {
+        let mut browser = Browser::new(bundle("<p>concat</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const log = [];
+                    const tracked = (name, values) => ({ [Symbol.iterator]() {
+                        log.push('open ' + name);
+                        let i = 0;
+                        return {
+                            next() { return i < values.length ? { value: values[i++], done: false } : { done: true }; },
+                            return() { log.push('close ' + name); return {}; },
+                        };
+                    } });
+                    const errors = [() => Iterator.concat('ab'), () => Iterator.concat(1), () => Iterator.concat({})].map(f => {
+                        try { f(); return 'none'; } catch (e) { return e.name; }
+                    });
+                    const lazy = Iterator.concat(tracked('a', [1]), tracked('b', [2]));
+                    log.push('made');
+                    lazy.next();
+                    lazy.next();
+                    const closing = Iterator.concat(tracked('c', [1, 2]));
+                    closing.next();
+                    closing.return();
+                    Iterator.concat(tracked('d', [1])).return();
+                    [[...Iterator.concat([1, 2], new Set([3]))].join(), log.join('/'), JSON.stringify(closing.next()),
+                     JSON.stringify(Iterator.concat().next()), Object.prototype.toString.call(Iterator.concat()),
+                     Iterator.concat([1, 2, 3]).map(x => x * 2).toArray().join(), Iterator.concat.length, ...errors].join(' | ')"#
+                )
+                .expect("concat should run"),
+            "1,2,3 | made/open a/open b/open c/close c | {\"done\":true} | {\"done\":true} | \
+             [object Iterator Helper] | 2,4,6 | 0 | TypeError | TypeError | TypeError"
+        );
+    }
+
+    #[test]
+    fn number_format_units_read_in_english_forms() {
+        let mut browser = Browser::new(bundle("<p>units</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const f = (unit, display, n) => new Intl.NumberFormat('en', { style: 'unit', unit, unitDisplay: display }).format(n);
+                    const errors = [{ style: 'unit' }, { style: 'unit', unit: 'parsec' }].map(o => {
+                        try { new Intl.NumberFormat('en', o); return 'none'; } catch (e) { return e.name; }
+                    });
+                    const resolved = new Intl.NumberFormat('en', { style: 'unit', unit: 'meter' }).resolvedOptions();
+                    [f('kilometer', 'short', 5), f('day', 'short', 1), f('day', 'short', 5), f('foot', 'long', 1), f('foot', 'long', 5),
+                     f('celsius', 'short', -5), f('hour', 'narrow', 5), f('kilometer-per-hour', 'long', 1), f('mile-per-hour', 'short', 5),
+                     f('megabyte-per-second', 'narrow', 2.5), f('kilogram', 'long', 1.5),
+                     JSON.stringify(new Intl.NumberFormat('en', { style: 'unit', unit: 'kilometer-per-hour' }).formatToParts(5)),
+                     resolved.style + '/' + resolved.unit + '/' + resolved.unitDisplay, ...errors].join(' | ')"#
+                )
+                .expect("units should format"),
+            "5 km | 1 day | 5 days | 1 foot | 5 feet | -5\u{b0}C | 5h | 1 kilometer per hour | 5 mph | 2.5MB/s | \
+             1.5 kilograms | [{\"type\":\"integer\",\"value\":\"5\"},{\"type\":\"literal\",\"value\":\" \"},\
+             {\"type\":\"unit\",\"value\":\"km/h\"}] | unit/meter/short | TypeError | RangeError"
+        );
+    }
+
+    #[test]
+    fn number_ranges_format_like_icu() {
+        let mut browser = Browser::new(bundle("<p>ranges</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const en = new Intl.NumberFormat('en');
+                    const usd = new Intl.NumberFormat('en', { style: 'currency', currency: 'USD' });
+                    const errors = [() => en.formatRange(NaN, 1), () => en.formatRange(1)].map(f => {
+                        try { f(); return 'none'; } catch (e) { return e.name; }
+                    });
+                    [en.formatRange(1, 5), en.formatRange(3, 3), en.formatRange(-5, -1), en.formatRange(1000, 5000),
+                     usd.formatRange(3, 5), usd.formatRange(3, 3),
+                     new Intl.NumberFormat('en', { style: 'percent' }).formatRange(0.1, 0.2),
+                     new Intl.NumberFormat('en', { style: 'unit', unit: 'kilometer' }).formatRange(1, 5),
+                     new Intl.NumberFormat('de', { style: 'currency', currency: 'EUR' }).formatRange(3, 5),
+                     en.formatRange(1n, 5n), en.format(12n),
+                     en.formatRangeToParts(1, 5).map(p => p.type + ':' + p.value + ':' + p.source).join(' '),
+                     ...errors].join(' | ').replace(/\u2013/g, '-')"#
+                )
+                .expect("ranges should format"),
+            "1-5 | ~3 | -5 - -1 | 1,000-5,000 | $3.00 - $5.00 | ~$3.00 | 10% - 20% | 1-5 km | \
+             3,00-5,00\u{a0}\u{20ac} | 1-5 | 12 | integer:1:startRange literal:-:shared integer:5:endRange | \
+             RangeError | TypeError"
+        );
+    }
+
+    #[test]
     fn grid_templates_read_back_as_used_track_sizes() {
         let mut browser = Browser::new(bundle(
             r#"<style>

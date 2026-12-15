@@ -24,6 +24,7 @@ pub(super) enum HelperMember {
     Next,
     Return,
     From,
+    Concat,
     Constructor,
 }
 
@@ -36,6 +37,9 @@ enum Step {
     FlatMap(Value, Option<(Value, Value)>),
     // Iterator.from around an iterator that does not inherit the helpers
     Wrap,
+    // Iterator.concat: each iterable with its iterator method, the next to open, and the one
+    // being read
+    Concat(Vec<(Value, Value)>, usize, Option<(Value, Value)>),
 }
 
 pub(super) struct HelperState {
@@ -57,6 +61,12 @@ impl HelperState {
                 if let Some((iter, next)) = inner {
                     tracer.trace_value(iter);
                     tracer.trace_value(next);
+                }
+            }
+            Step::Concat(items, _, inner) => {
+                for (iterable, method) in items.iter().chain(inner) {
+                    tracer.trace_value(iterable);
+                    tracer.trace_value(method);
                 }
             }
             Step::Take(_) | Step::Drop(_) | Step::Wrap => {}
@@ -122,6 +132,7 @@ pub(super) fn create(
         iterator_prototype,
     );
     method(&constructor, "from", HelperMember::From, 1);
+    method(&constructor, "concat", HelperMember::Concat, 0);
     globals.push(("Iterator", Value::Object(constructor)));
     HelperInterfaces { helper, wrap }
 }
@@ -264,6 +275,7 @@ impl ScriptRuntime {
                 };
             }
             HelperMember::From => return self.iterator_from(first.resolve()),
+            HelperMember::Concat => return self.iterator_concat(arguments),
             _ => {}
         }
         if is_primitive(&this) {
@@ -372,6 +384,28 @@ impl ScriptRuntime {
         Ok(Self::helper_object(&wrap, iterator, next, Step::Wrap))
     }
 
+    fn iterator_concat(&mut self, items: Vec<Value>) -> Result<Value, ScriptError> {
+        let mut sources = Vec::with_capacity(items.len());
+        for item in items {
+            let item = item.resolve();
+            if is_primitive(&item) {
+                return Err(self.type_error("Iterator.concat requires iterable objects"));
+            }
+            let method = self.get_property(&item, "@@iterator")?;
+            if !is_callable(&method) {
+                return Err(self.type_error("Iterator.concat requires iterable objects"));
+            }
+            sources.push((item, method));
+        }
+        let prototype = self.intrinsics.helpers.helper.clone();
+        Ok(Self::helper_object(
+            &prototype,
+            Value::Undefined,
+            Value::Undefined,
+            Step::Concat(sources, 0, None),
+        ))
+    }
+
     fn helper_next(&mut self, state: &Rc<RefCell<HelperState>>) -> Result<Value, ScriptError> {
         let result = self.advance_helper(state);
         if !matches!(result, Ok(Some(_))) {
@@ -410,6 +444,28 @@ impl ScriptRuntime {
         state: &Rc<RefCell<HelperState>>,
     ) -> Result<Option<Value>, ScriptError> {
         loop {
+            if let Step::Concat(sources, at, inner) = step {
+                if let Some((inner_iterator, inner_next)) = inner.clone() {
+                    match self.step_iterator(&inner_iterator, &inner_next)? {
+                        Some(value) => return Ok(Some(value)),
+                        None => *inner = None,
+                    }
+                    continue;
+                }
+                let Some((iterable, method)) = sources.get(*at).cloned() else {
+                    return Ok(None);
+                };
+                *at += 1;
+                let opened = self.call_function(method, iterable, Vec::new())?;
+                if is_primitive(&opened) {
+                    return Err(
+                        self.type_error("Result of the Symbol.iterator method is not an object")
+                    );
+                }
+                let opened_next = self.get_property(&opened, "next")?;
+                *inner = Some((opened, opened_next));
+                continue;
+            }
             if let Step::FlatMap(_, inner) = step
                 && let Some((inner_iterator, inner_next)) = inner.clone()
             {
@@ -465,7 +521,9 @@ impl ScriptRuntime {
                     let mapped = self.call_closing(iterator, &callback, vec![value, counter])?;
                     *inner = Some(self.flat_inner(iterator, mapped)?);
                 }
-                Step::Take(_) | Step::Drop(_) | Step::Wrap => return Ok(Some(value)),
+                Step::Take(_) | Step::Drop(_) | Step::Wrap | Step::Concat(..) => {
+                    return Ok(Some(value));
+                }
             }
         }
     }
@@ -502,7 +560,7 @@ impl ScriptRuntime {
         let (iterator, inner, done) = {
             let mut state = state.borrow_mut();
             let inner = match &mut state.step {
-                Step::FlatMap(_, inner) => inner.take(),
+                Step::FlatMap(_, inner) | Step::Concat(_, _, inner) => inner.take(),
                 _ => None,
             };
             let done = std::mem::replace(&mut state.done, true);
@@ -514,7 +572,10 @@ impl ScriptRuntime {
             {
                 return Err(self.fail_closing(&iterator, err));
             }
-            self.close_iterator(&iterator)?;
+            // a concat reads no iterator of its own
+            if !matches!(iterator, Value::Undefined) {
+                self.close_iterator(&iterator)?;
+            }
         }
         Ok(self.iterator_result(Value::Undefined, true))
     }

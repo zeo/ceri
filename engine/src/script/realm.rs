@@ -2658,6 +2658,18 @@ fn init_intl_and_hosts(
                 Native::Intl(Rc::new(I::FormatNumberToParts)),
                 1,
             );
+            build.method(
+                &prototype,
+                "formatRange",
+                Native::Intl(Rc::new(I::FormatNumberRange)),
+                2,
+            );
+            build.method(
+                &prototype,
+                "formatRangeToParts",
+                Native::Intl(Rc::new(I::FormatNumberRangeToParts)),
+                2,
+            );
         }
         if name == "DateTimeFormat" {
             build.method(

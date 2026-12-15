@@ -94,6 +94,320 @@ pub(super) enum NumberStyle {
     Decimal,
     Percent,
     Currency(String),
+    // a sanctioned unit or two joined by -per-, and short, long or narrow
+    Unit(String, &'static str),
+}
+
+// english forms of the sanctioned units: short for one and other, long for one and other, then
+// narrow
+const UNITS: &[(&str, [&str; 5])] = &[
+    (
+        "acre",
+        ["{0} ac", "{0} ac", "{0} acre", "{0} acres", "{0}ac"],
+    ),
+    (
+        "bit",
+        ["{0} bit", "{0} bit", "{0} bit", "{0} bits", "{0}bit"],
+    ),
+    (
+        "byte",
+        ["{0} byte", "{0} byte", "{0} byte", "{0} bytes", "{0}B"],
+    ),
+    (
+        "celsius",
+        [
+            "{0}\u{b0}C",
+            "{0}\u{b0}C",
+            "{0} degree Celsius",
+            "{0} degrees Celsius",
+            "{0}\u{b0}C",
+        ],
+    ),
+    (
+        "centimeter",
+        [
+            "{0} cm",
+            "{0} cm",
+            "{0} centimeter",
+            "{0} centimeters",
+            "{0}cm",
+        ],
+    ),
+    (
+        "day",
+        ["{0} day", "{0} days", "{0} day", "{0} days", "{0}d"],
+    ),
+    (
+        "degree",
+        [
+            "{0} deg",
+            "{0} deg",
+            "{0} degree",
+            "{0} degrees",
+            "{0}\u{b0}",
+        ],
+    ),
+    (
+        "fahrenheit",
+        [
+            "{0}\u{b0}F",
+            "{0}\u{b0}F",
+            "{0} degree Fahrenheit",
+            "{0} degrees Fahrenheit",
+            "{0}\u{b0}",
+        ],
+    ),
+    (
+        "fluid-ounce",
+        [
+            "{0} fl oz",
+            "{0} fl oz",
+            "{0} fluid ounce",
+            "{0} fluid ounces",
+            "{0}fl oz",
+        ],
+    ),
+    (
+        "foot",
+        ["{0} ft", "{0} ft", "{0} foot", "{0} feet", "{0}\u{2032}"],
+    ),
+    (
+        "gallon",
+        ["{0} gal", "{0} gal", "{0} gallon", "{0} gallons", "{0}gal"],
+    ),
+    (
+        "gigabit",
+        ["{0} Gb", "{0} Gb", "{0} gigabit", "{0} gigabits", "{0}Gb"],
+    ),
+    (
+        "gigabyte",
+        ["{0} GB", "{0} GB", "{0} gigabyte", "{0} gigabytes", "{0}GB"],
+    ),
+    ("gram", ["{0} g", "{0} g", "{0} gram", "{0} grams", "{0}g"]),
+    (
+        "hectare",
+        ["{0} ha", "{0} ha", "{0} hectare", "{0} hectares", "{0}ha"],
+    ),
+    (
+        "hour",
+        ["{0} hr", "{0} hr", "{0} hour", "{0} hours", "{0}h"],
+    ),
+    (
+        "inch",
+        ["{0} in", "{0} in", "{0} inch", "{0} inches", "{0}\u{2033}"],
+    ),
+    (
+        "kilobit",
+        ["{0} kb", "{0} kb", "{0} kilobit", "{0} kilobits", "{0}kb"],
+    ),
+    (
+        "kilobyte",
+        ["{0} kB", "{0} kB", "{0} kilobyte", "{0} kilobytes", "{0}kB"],
+    ),
+    (
+        "kilogram",
+        ["{0} kg", "{0} kg", "{0} kilogram", "{0} kilograms", "{0}kg"],
+    ),
+    (
+        "kilometer",
+        [
+            "{0} km",
+            "{0} km",
+            "{0} kilometer",
+            "{0} kilometers",
+            "{0}km",
+        ],
+    ),
+    (
+        "liter",
+        ["{0} L", "{0} L", "{0} liter", "{0} liters", "{0}L"],
+    ),
+    (
+        "megabit",
+        ["{0} Mb", "{0} Mb", "{0} megabit", "{0} megabits", "{0}Mb"],
+    ),
+    (
+        "megabyte",
+        ["{0} MB", "{0} MB", "{0} megabyte", "{0} megabytes", "{0}MB"],
+    ),
+    (
+        "meter",
+        ["{0} m", "{0} m", "{0} meter", "{0} meters", "{0}m"],
+    ),
+    (
+        "microsecond",
+        [
+            "{0} \u{3bc}s",
+            "{0} \u{3bc}s",
+            "{0} microsecond",
+            "{0} microseconds",
+            "{0}\u{3bc}s",
+        ],
+    ),
+    (
+        "mile",
+        ["{0} mi", "{0} mi", "{0} mile", "{0} miles", "{0}mi"],
+    ),
+    (
+        "mile-scandinavian",
+        [
+            "{0} smi",
+            "{0} smi",
+            "{0} mile-scandinavian",
+            "{0} miles-scandinavian",
+            "{0}smi",
+        ],
+    ),
+    (
+        "milliliter",
+        [
+            "{0} mL",
+            "{0} mL",
+            "{0} milliliter",
+            "{0} milliliters",
+            "{0}mL",
+        ],
+    ),
+    (
+        "millimeter",
+        [
+            "{0} mm",
+            "{0} mm",
+            "{0} millimeter",
+            "{0} millimeters",
+            "{0}mm",
+        ],
+    ),
+    (
+        "millisecond",
+        [
+            "{0} ms",
+            "{0} ms",
+            "{0} millisecond",
+            "{0} milliseconds",
+            "{0}ms",
+        ],
+    ),
+    (
+        "minute",
+        ["{0} min", "{0} min", "{0} minute", "{0} minutes", "{0}m"],
+    ),
+    (
+        "month",
+        ["{0} mth", "{0} mths", "{0} month", "{0} months", "{0}m"],
+    ),
+    (
+        "nanosecond",
+        [
+            "{0} ns",
+            "{0} ns",
+            "{0} nanosecond",
+            "{0} nanoseconds",
+            "{0}ns",
+        ],
+    ),
+    (
+        "ounce",
+        ["{0} oz", "{0} oz", "{0} ounce", "{0} ounces", "{0}oz"],
+    ),
+    (
+        "percent",
+        ["{0}%", "{0}%", "{0} percent", "{0} percent", "{0}%"],
+    ),
+    (
+        "petabyte",
+        ["{0} PB", "{0} PB", "{0} petabyte", "{0} petabytes", "{0}PB"],
+    ),
+    (
+        "pound",
+        ["{0} lb", "{0} lb", "{0} pound", "{0} pounds", "{0}#"],
+    ),
+    (
+        "second",
+        ["{0} sec", "{0} sec", "{0} second", "{0} seconds", "{0}s"],
+    ),
+    (
+        "stone",
+        ["{0} st", "{0} st", "{0} stone", "{0} stones", "{0}st"],
+    ),
+    (
+        "terabit",
+        ["{0} Tb", "{0} Tb", "{0} terabit", "{0} terabits", "{0}Tb"],
+    ),
+    (
+        "terabyte",
+        ["{0} TB", "{0} TB", "{0} terabyte", "{0} terabytes", "{0}TB"],
+    ),
+    (
+        "week",
+        ["{0} wk", "{0} wks", "{0} week", "{0} weeks", "{0}w"],
+    ),
+    (
+        "yard",
+        ["{0} yd", "{0} yd", "{0} yard", "{0} yards", "{0}yd"],
+    ),
+    (
+        "year",
+        ["{0} yr", "{0} yrs", "{0} year", "{0} years", "{0}y"],
+    ),
+];
+
+fn unit_forms(unit: &str) -> Option<&'static [&'static str; 5]> {
+    UNITS
+        .iter()
+        .find(|(name, _)| *name == unit)
+        .map(|(_, forms)| forms)
+}
+
+fn is_sanctioned_unit(unit: &str) -> bool {
+    unit_forms(unit).is_some()
+        || unit
+            .split_once("-per-")
+            .is_some_and(|(over, under)| unit_forms(over).is_some() && unit_forms(under).is_some())
+}
+
+// the pattern a unit formats with, {0} standing for the number
+fn unit_pattern(unit: &str, display: &str, one: bool) -> String {
+    if let Some(forms) = unit_forms(unit) {
+        return match display {
+            "long" => forms[2 + usize::from(!one)],
+            "narrow" => forms[4],
+            _ => forms[usize::from(!one)],
+        }
+        .to_string();
+    }
+    let Some((over, under)) = unit.split_once("-per-") else {
+        return "{0}".to_string();
+    };
+    let symbol = |unit: &str| {
+        unit_forms(unit).map_or(String::new(), |forms| {
+            forms[1].trim_start_matches("{0}").trim_start().to_string()
+        })
+    };
+    let per = match under {
+        "hour" => "h".to_string(),
+        "minute" => "min".to_string(),
+        "second" => "s".to_string(),
+        "day" => "d".to_string(),
+        "week" => "w".to_string(),
+        "month" => "m".to_string(),
+        "year" => "y".to_string(),
+        other => symbol(other),
+    };
+    let short = match unit {
+        "mile-per-hour" => "mph".to_string(),
+        "mile-per-gallon" => "mpg".to_string(),
+        _ => format!("{}/{per}", symbol(over)),
+    };
+    match display {
+        "long" => format!(
+            "{} per {}",
+            unit_pattern(over, "long", one),
+            unit_pattern(under, "long", true).trim_start_matches("{0} ")
+        ),
+        "narrow" => format!("{{0}}{short}"),
+        _ => format!("{{0}} {short}"),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -368,6 +682,8 @@ pub(super) enum IntlMethod {
     ListFormatToParts,
     FormatDateToParts,
     FormatNumberToParts,
+    FormatNumberRange,
+    FormatNumberRangeToParts,
     GetCanonicalLocales,
     SupportedLocalesOf,
     // getters that hand back a bound format or compare function
@@ -630,8 +946,113 @@ pub(super) fn format_number_parts(
             parts.push(("currency", symbol.to_string()));
         }
         NumberStyle::Currency(_) => {}
+        NumberStyle::Unit(unit, display) => {
+            let one = !parts.iter().any(|(kind, _)| *kind == "fraction")
+                && parts
+                    .iter()
+                    .filter(|(kind, _)| matches!(*kind, "integer" | "group"))
+                    .map(|(_, text)| text.as_str())
+                    .eq(["1"]);
+            let pattern = unit_pattern(unit, display, one);
+            let suffix = pattern.trim_start_matches("{0}");
+            if let Some(name) = suffix.strip_prefix(' ') {
+                parts.push(("literal", " ".to_string()));
+                parts.push(("unit", name.to_string()));
+            } else if !suffix.is_empty() {
+                parts.push(("unit", suffix.to_string()));
+            }
+        }
     }
     parts
+}
+
+// both ends with their source, an affix they share past one character said once as icu does,
+// and spaces around the dash when an affix repeats
+fn format_number_range_parts(
+    options: &NumberOptions,
+    start: f64,
+    end: f64,
+) -> Vec<(&'static str, String, &'static str)> {
+    let ends = [start, end].map(|value| format_number_parts(options, value));
+    let text = |parts: &[(&'static str, String)]| {
+        parts
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect::<String>()
+    };
+    if text(&ends[0]) == text(&ends[1]) {
+        return std::iter::once(("approximatelySign", "~".to_string(), "shared"))
+            .chain(
+                ends[0]
+                    .iter()
+                    .map(|(kind, value)| (*kind, value.clone(), "shared")),
+            )
+            .collect();
+    }
+    let core = |kind: &str| {
+        !matches!(
+            kind,
+            "minusSign" | "plusSign" | "currency" | "percentSign" | "unit" | "literal"
+        )
+    };
+    let split = |parts: &[(&'static str, String)]| {
+        let first = parts
+            .iter()
+            .position(|(kind, _)| core(kind))
+            .unwrap_or(parts.len());
+        let last = parts
+            .iter()
+            .rposition(|(kind, _)| core(kind))
+            .map_or(first, |last| last + 1);
+        (first, last.max(first))
+    };
+    let [(start_first, start_last), (end_first, end_last)] = [split(&ends[0]), split(&ends[1])];
+    let shared = |one: &[(&'static str, String)], other: &[(&'static str, String)]| {
+        text(one) == text(other) && text(one).chars().count() > 1
+    };
+    let shared_prefix = shared(&ends[0][..start_first], &ends[1][..end_first]);
+    let shared_suffix = shared(&ends[0][start_last..], &ends[1][end_last..]);
+    let repeats = |range: &[(&'static str, String)]| !range.is_empty();
+    let spaced = (!shared_prefix
+        && (repeats(&ends[0][..start_first]) || repeats(&ends[1][..end_first])))
+        || (!shared_suffix && (repeats(&ends[0][start_last..]) || repeats(&ends[1][end_last..])))
+        || ends
+            .iter()
+            .flatten()
+            .any(|(kind, _)| matches!(*kind, "compact" | "exponentSeparator"));
+    let tag = |parts: &[(&'static str, String)], source: &'static str| {
+        parts
+            .iter()
+            .map(move |(kind, value)| (*kind, value.clone(), source))
+            .collect::<Vec<_>>()
+    };
+    let mut out = Vec::new();
+    out.extend(tag(
+        &ends[0][..start_first],
+        if shared_prefix {
+            "shared"
+        } else {
+            "startRange"
+        },
+    ));
+    out.extend(tag(&ends[0][start_first..start_last], "startRange"));
+    if !shared_suffix {
+        out.extend(tag(&ends[0][start_last..], "startRange"));
+    }
+    out.push((
+        "literal",
+        if spaced { " \u{2013} " } else { "\u{2013}" }.to_string(),
+        "shared",
+    ));
+    if !shared_prefix {
+        out.extend(tag(&ends[1][..end_first], "endRange"));
+    }
+    out.extend(tag(&ends[1][end_first..end_last], "endRange"));
+    out.extend(tag(
+        &ends[1][end_last..],
+        if shared_suffix { "shared" } else { "endRange" },
+    ));
+    out
 }
 
 pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
@@ -852,7 +1273,28 @@ impl ScriptRuntime {
     ) -> Result<NumberOptions, ScriptError> {
         let locale = self.locale_argument(locales)?;
         let style = match self.option_text(options, "style")?.as_deref() {
-            None | Some("decimal") | Some("unit") => NumberStyle::Decimal,
+            None | Some("decimal") => NumberStyle::Decimal,
+            Some("unit") => {
+                let Some(unit) = self.option_text(options, "unit")? else {
+                    return Err(self.type_error("Unit is required with unit style."));
+                };
+                if !is_sanctioned_unit(&unit) {
+                    return Err(self.range_error(format!(
+                        "Invalid unit argument for Intl.NumberFormat() '{unit}'"
+                    )));
+                }
+                let display = match self.option_text(options, "unitDisplay")?.as_deref() {
+                    None | Some("short") => "short",
+                    Some("long") => "long",
+                    Some("narrow") => "narrow",
+                    Some(other) => {
+                        return Err(self.range_error(format!(
+                            "Value {other} out of range for Intl.NumberFormat options property unitDisplay"
+                        )));
+                    }
+                };
+                NumberStyle::Unit(unit, display)
+            }
             Some("percent") => NumberStyle::Percent,
             Some("currency") => match self.option_text(options, "currency")? {
                 Some(code) => NumberStyle::Currency(code.to_ascii_uppercase()),
@@ -1172,6 +1614,14 @@ impl ScriptRuntime {
         )))
     }
 
+    // a number to format, where a bigint reads as its digits
+    fn intl_number(&mut self, value: Value) -> Result<f64, ScriptError> {
+        match value {
+            Value::BigInt(big) => Ok(big.to_string_radix(10).parse().unwrap_or(f64::NAN)),
+            other => self.coerce_number(other),
+        }
+    }
+
     pub(super) fn call_intl(
         &mut self,
         method: IntlMethod,
@@ -1316,8 +1766,44 @@ impl ScriptRuntime {
                 };
                 Ok(self.native_function(Native::Intl(Rc::new(M::Compare(options.clone()))), "", 2))
             }
+            M::FormatNumberRange | M::FormatNumberRangeToParts => {
+                let state = self.intl_state(&this)?;
+                let IntlState::Number(options) = &*state else {
+                    return Err(self.type_error("formatRange is not available on this object"));
+                };
+                let options = options.clone();
+                if matches!(first, Value::Undefined) || matches!(second, Value::Undefined) {
+                    return Err(self.type_error("start and end are required"));
+                }
+                let start = self.intl_number(first)?;
+                let end = self.intl_number(second)?;
+                if start.is_nan() || end.is_nan() {
+                    return Err(self.range_error("Invalid range"));
+                }
+                let parts = format_number_range_parts(&options, start, end);
+                if matches!(method, M::FormatNumberRange) {
+                    return Ok(Value::String(
+                        parts
+                            .into_iter()
+                            .map(|(_, value, _)| value)
+                            .collect::<String>()
+                            .into(),
+                    ));
+                }
+                let parts = parts
+                    .into_iter()
+                    .map(|(kind, value, source)| {
+                        self.object_from_entries(vec![
+                            ("type".to_string(), Value::String(kind.into())),
+                            ("value".to_string(), Value::String(value.into())),
+                            ("source".to_string(), Value::String(source.into())),
+                        ])
+                    })
+                    .collect();
+                Ok(Self::new_array(parts))
+            }
             M::FormatNumber(options) => {
-                let number = self.coerce_number(first)?;
+                let number = self.intl_number(first)?;
                 Ok(Value::String(format_number(&options, number).into()))
             }
             M::FormatNumberToParts => {
@@ -1326,7 +1812,7 @@ impl ScriptRuntime {
                     return Err(self.type_error("formatToParts is not available on this object"));
                 };
                 let options = options.clone();
-                let number = self.coerce_number(first)?;
+                let number = self.intl_number(first)?;
                 let parts = format_number_parts(&options, number)
                     .into_iter()
                     .map(|(kind, value)| {
@@ -1404,8 +1890,26 @@ impl ScriptRuntime {
                     ),
                     ("numberingSystem".to_string(), Value::String("latn".into())),
                 ];
+                let text =
+                    |name: &str, value: &str| (name.to_string(), Value::String(value.into()));
+                match &options.style {
+                    NumberStyle::Decimal => entries.push(text("style", "decimal")),
+                    NumberStyle::Percent => entries.push(text("style", "percent")),
+                    NumberStyle::Currency(code) => entries.extend([
+                        text("style", "currency"),
+                        text("currency", code),
+                        text("currencyDisplay", "symbol"),
+                        text("currencySign", "standard"),
+                    ]),
+                    NumberStyle::Unit(unit, display) => entries.extend([
+                        text("style", "unit"),
+                        text("unit", unit),
+                        text("unitDisplay", display),
+                    ]),
+                }
                 let number =
                     |name: &str, value: usize| (name.to_string(), Value::Number(value as f64));
+                entries.push(number("minimumIntegerDigits", options.minimum_integer));
                 if options.significant.is_none() || options.priority != "auto" {
                     entries.push(number("minimumFractionDigits", options.minimum_fraction));
                     entries.push(number("maximumFractionDigits", options.maximum_fraction));
