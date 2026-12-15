@@ -2175,17 +2175,14 @@ impl ScriptRuntime {
 
     #[cold]
     #[inline(never)]
-    fn hit_safepoint(&mut self, sampling: bool, pc: usize) -> Result<u64, ScriptError> {
+    fn hit_safepoint(&mut self, sampling: bool) -> Result<u64, ScriptError> {
         if self.step_limit.is_some_and(|limit| self.steps > limit) {
             self.interrupted = true;
         }
         if self.interrupted {
             return Err(super::runtime_error("script exceeded its step limit"));
         }
-        if sampling && crate::profile::sample_due() {
-            if let Some(top) = self.frames.last_mut() {
-                top.pc = pc;
-            }
+        if sampling {
             self.sample_script();
         }
         self.collect_if_due();
@@ -2224,7 +2221,7 @@ impl ScriptRuntime {
         sampling: bool,
     ) -> Result<Option<RunResult>, ScriptError> {
         self.steps += 1;
-        if sampling && self.steps.is_multiple_of(1024) && crate::profile::sample_due() {
+        if sampling && self.steps.is_multiple_of(1024) {
             self.sample_script();
         }
         if self.step_limit.is_some_and(|limit| self.steps > limit) {
@@ -4758,7 +4755,7 @@ impl ScriptRuntime {
                 if target <= op_pc {
                     self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                     if self.steps >= *safepoint_at {
-                        *safepoint_at = self.hit_safepoint(sampling, target)?;
+                        *safepoint_at = self.hit_safepoint(sampling)?;
                     }
                     reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
                     enter_jit = true;
@@ -4779,7 +4776,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
@@ -4804,7 +4801,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
@@ -4844,7 +4841,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
@@ -4888,7 +4885,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
@@ -4909,7 +4906,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
@@ -4966,7 +4963,7 @@ impl ScriptRuntime {
                 if *pc <= op_pc {
                     self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                     if self.steps >= *safepoint_at {
-                        *safepoint_at = self.hit_safepoint(sampling, *pc)?;
+                        *safepoint_at = self.hit_safepoint(sampling)?;
                     }
                     reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
                 }
@@ -5723,7 +5720,7 @@ impl ScriptRuntime {
                         if target <= op_pc {
                             self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                             if self.steps >= *safepoint_at {
-                                *safepoint_at = self.hit_safepoint(sampling, target)?;
+                                *safepoint_at = self.hit_safepoint(sampling)?;
                             }
                             reserve_headroom(&mut self.vm_stack, unsafe {
                                 (&*code).max_pushes as usize
@@ -5782,7 +5779,7 @@ impl ScriptRuntime {
     ) -> Result<bool, ScriptError> {
         self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
         if self.steps >= *safepoint_at {
-            *safepoint_at = self.hit_safepoint(sampling, op_pc)?;
+            *safepoint_at = self.hit_safepoint(sampling)?;
         }
         unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
         let heap = unsafe { &*heap_ptr };
@@ -6129,7 +6126,7 @@ impl ScriptRuntime {
         self.vm_stack.push(getter);
         self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
         if self.steps >= *safepoint_at {
-            *safepoint_at = self.hit_safepoint(sampling, op_pc)?;
+            *safepoint_at = self.hit_safepoint(sampling)?;
         }
         unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
         self.call_ic_getter(heap)
@@ -6408,12 +6405,8 @@ impl ScriptRuntime {
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
     ))]
-    pub(super) fn jit_hit_safepoint(
-        &mut self,
-        sampling: bool,
-        pc: usize,
-    ) -> Result<u64, ScriptError> {
-        self.hit_safepoint(sampling, pc)
+    pub(super) fn jit_hit_safepoint(&mut self, sampling: bool) -> Result<u64, ScriptError> {
+        self.hit_safepoint(sampling)
     }
 
     #[cfg(all(
@@ -7188,7 +7181,7 @@ impl ScriptRuntime {
                 self.vm_stack.push(getter);
                 self.steps += 1;
                 if self.steps >= *safepoint_at {
-                    *safepoint_at = self.hit_safepoint(sampling, op_pc)?;
+                    *safepoint_at = self.hit_safepoint(sampling)?;
                 }
                 unsafe { self.frames.get_unchecked_mut(top) }.pc = next_pc;
                 let _ = self.call_ic_getter(heap)?;
@@ -7789,7 +7782,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += 1;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                     }
                     unsafe { self.frames.get_unchecked_mut(top) }.pc = target;
@@ -7819,7 +7812,7 @@ impl ScriptRuntime {
                     if target <= op_pc {
                         self.steps += 1;
                         if self.steps >= *safepoint_at {
-                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            *safepoint_at = self.hit_safepoint(sampling)?;
                         }
                     }
                     unsafe { self.frames.get_unchecked_mut(top) }.pc = target;
@@ -8237,7 +8230,7 @@ impl ScriptRuntime {
                         if target <= op_pc {
                             self.steps += 1;
                             if self.steps >= *safepoint_at {
-                                *safepoint_at = self.hit_safepoint(sampling, target)?;
+                                *safepoint_at = self.hit_safepoint(sampling)?;
                             }
                         }
                         unsafe { self.frames.get_unchecked_mut(top) }.pc = target;
@@ -8359,7 +8352,7 @@ impl ScriptRuntime {
                 if target_pc <= op_pc {
                     self.steps += 1;
                     if self.steps >= *safepoint_at {
-                        *safepoint_at = self.hit_safepoint(sampling, target_pc)?;
+                        *safepoint_at = self.hit_safepoint(sampling)?;
                     }
                 }
                 Ok(None)
@@ -11119,8 +11112,7 @@ impl ScriptRuntime {
         self.steps += 1;
         // run safepoint while this, callee and arguments are still rooted on vm_stack
         if (self.steps & 1023) == 0 {
-            let pc = self.frames.last().map_or(0, |frame| frame.pc);
-            self.hit_safepoint(false, pc)?;
+            self.hit_safepoint(false)?;
         }
         let arguments = match op {
             Op::TailCallMethod(count) | Op::TailCallEval(count) => {

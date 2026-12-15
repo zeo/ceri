@@ -3527,11 +3527,11 @@ extern "sysv64-unwind" fn helper_end_finally_normal(run: *mut JitRun) -> u32 {
     }
 }
 
-extern "sysv64-unwind" fn helper_safepoint(run: *mut JitRun, pc: usize) -> u32 {
+extern "sysv64-unwind" fn helper_safepoint(run: *mut JitRun) -> u32 {
     unsafe {
         let rt = sync_from_jit(run);
         let sampling = (*run).ctx.sampling != 0;
-        match rt.jit_hit_safepoint(sampling, pc) {
+        match rt.jit_hit_safepoint(sampling) {
             Ok(next_target) => {
                 (*run).ctx.safepoint_at = next_target;
                 sync_to_jit(run, rt, false);
@@ -9226,7 +9226,6 @@ enum Stub {
     },
     Safepoint {
         label: usize,
-        pc: usize,
         cont: usize,
     },
     ReserveHeadroom {
@@ -10940,7 +10939,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_safepoint_inline(&mut self, op_pc: usize, target_pc: usize, check_headroom: bool) {
+    fn emit_safepoint_inline(&mut self, op_pc: usize, check_headroom: bool) {
         let block_ops = (op_pc + 1).saturating_sub(self.block_start).max(1) as i32;
         self.asm.add_m64_imm(R_CTX, OFF_CTX_STEPS, block_ops);
         self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STEPS);
@@ -10951,7 +10950,6 @@ impl<'a> Compiler<'a> {
         self.asm.bind(after_sp);
         self.stubs.push(Stub::Safepoint {
             label: sp_stub,
-            pc: target_pc,
             cont: after_sp,
         });
         if check_headroom {
@@ -11256,7 +11254,7 @@ impl<'a> Compiler<'a> {
                 };
                 self.asm.jcc(cc_true, end_label);
                 if target <= cmp_pc {
-                    self.emit_safepoint_inline(cmp_pc, target, true);
+                    self.emit_safepoint_inline(cmp_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -11289,7 +11287,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.asm.bind(take_jump);
                 if target <= cmp_pc {
-                    self.emit_safepoint_inline(cmp_pc, target, true);
+                    self.emit_safepoint_inline(cmp_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12197,7 +12195,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_m32_imm(R11, 8, -1);
                 self.asm.bind(done_iter);
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12254,7 +12252,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jmp(next_label);
                 self.asm.bind(done_iter);
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12332,7 +12330,7 @@ impl<'a> Compiler<'a> {
                 let target = target as usize;
                 if !self.has_handlers && !self.has_push_scope && handlers == 0 && scopes == 0 {
                     if target <= op_pc {
-                        self.emit_safepoint_inline(op_pc, target, true);
+                        self.emit_safepoint_inline(op_pc, true);
                     }
                     self.asm.jmp(self.pc_labels[target]);
                 } else {
@@ -12345,7 +12343,7 @@ impl<'a> Compiler<'a> {
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     if target <= op_pc {
-                        self.emit_safepoint_inline(op_pc, target, true);
+                        self.emit_safepoint_inline(op_pc, true);
                     }
                     self.asm.jmp(self.pc_labels[target]);
                 }
@@ -12603,7 +12601,7 @@ impl<'a> Compiler<'a> {
             Op::Jump(target) => {
                 let target = target as usize;
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12622,7 +12620,7 @@ impl<'a> Compiler<'a> {
                 }
                 if target <= op_pc {
                     self.asm.bind(take);
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                     self.asm.jmp(self.pc_labels[target]);
                 }
             }
@@ -12637,7 +12635,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.asm.bind(take);
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12647,7 +12645,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
                 self.asm.jcc(CC_BE, next_label);
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12656,7 +12654,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_UNDEFINED);
                 self.asm.jcc(CC_E, next_label);
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12681,7 +12679,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.asm.bind(take);
                 if target <= op_pc {
-                    self.emit_safepoint_inline(op_pc, target, true);
+                    self.emit_safepoint_inline(op_pc, true);
                 }
                 self.asm.jmp(self.pc_labels[target]);
             }
@@ -12724,7 +12722,7 @@ impl<'a> Compiler<'a> {
                         };
                         self.asm.jcc(cc_true, next_label);
                         if target <= op_pc {
-                            self.emit_safepoint_inline(op_pc, target, true);
+                            self.emit_safepoint_inline(op_pc, true);
                         }
                         self.asm.jmp(self.pc_labels[target]);
                     }
@@ -12761,7 +12759,7 @@ impl<'a> Compiler<'a> {
                         self.asm.test_r32(RAX, RAX);
                         self.asm.jcc(CC_NE, next_label);
                         if target <= op_pc {
-                            self.emit_safepoint_inline(op_pc, target, true);
+                            self.emit_safepoint_inline(op_pc, true);
                         }
                         self.asm.jmp(self.pc_labels[target]);
                     }
@@ -12816,7 +12814,7 @@ impl<'a> Compiler<'a> {
                         };
                         self.asm.jcc(cc_true, next_label);
                         if target <= op_pc {
-                            self.emit_safepoint_inline(op_pc, target, true);
+                            self.emit_safepoint_inline(op_pc, true);
                         }
                         self.asm.jmp(self.pc_labels[target]);
                     }
@@ -12828,7 +12826,7 @@ impl<'a> Compiler<'a> {
                         self.asm.test_r32(RAX, RAX);
                         self.asm.jcc(CC_NE, next_label);
                         if target <= op_pc {
-                            self.emit_safepoint_inline(op_pc, target, true);
+                            self.emit_safepoint_inline(op_pc, true);
                         }
                         self.asm.jmp(self.pc_labels[target]);
                     }
@@ -13048,7 +13046,7 @@ impl<'a> Compiler<'a> {
             call_ic_ptr,
             cont: next_label,
         });
-        self.emit_safepoint_inline(op_pc, op_pc, false);
+        self.emit_safepoint_inline(op_pc, false);
         let callee_off = -((count as i32 + 1) * VAL_SIZE);
         self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
         self.asm.jcc(CC_NE, slow_call);
@@ -13177,7 +13175,7 @@ impl<'a> Compiler<'a> {
             call_ic_ptr,
             cont: next_label,
         });
-        self.emit_safepoint_inline(op_pc, op_pc, false);
+        self.emit_safepoint_inline(op_pc, false);
         self.asm.cmp_m32_imm(R_CTX, OFF_CTX_FAST_DEPTH, 0);
         self.asm.jcc(CC_E, slow_tail);
         let callee_off = -((count as i32 + 1) * VAL_SIZE);
@@ -13307,11 +13305,10 @@ impl<'a> Compiler<'a> {
                         .call_abs(helper_require_coercible_err as *const () as usize);
                     self.asm.jmp(self.epilogue);
                 }
-                Stub::Safepoint { label, pc, cont } => {
+                Stub::Safepoint { label, cont } => {
                     self.asm.bind(label);
                     self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
                     self.asm.mov_rr(RDI, R_CTX);
-                    self.asm.mov_ri32(RSI, pc as u32);
                     self.asm.call_abs(helper_safepoint as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_NE, self.epilogue);
@@ -13341,7 +13338,7 @@ impl<'a> Compiler<'a> {
                         .call_abs(helper_nullish_chain as *const () as usize);
                     self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
                     if target <= op_pc {
-                        self.emit_safepoint_inline(op_pc, target, true);
+                        self.emit_safepoint_inline(op_pc, true);
                     }
                     self.asm.jmp(self.pc_labels[target]);
                 }
@@ -14153,10 +14150,7 @@ impl<'a> JitCallbackSession<'a> {
     fn hit_safepoint_cold(&mut self) -> Result<(), ScriptError> {
         self.pop_reusable_frame();
         self.rt.steps = self.run.ctx.steps;
-        match self
-            .rt
-            .jit_hit_safepoint(self.sampling, self.closure.code.entry)
-        {
+        match self.rt.jit_hit_safepoint(self.sampling) {
             Ok(next) => {
                 self.run.ctx.safepoint_at = next;
                 self.resync_after_external();
