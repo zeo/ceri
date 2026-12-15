@@ -3822,14 +3822,59 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
     let lower = name.to_ascii_lowercase();
     let bare = lower.trim_start_matches(':');
     let colons = lower.len() - bare.len();
-    match (bare, colons) {
-        ("before", 0..=2) => Ok(Some(PseudoElement::Before)),
-        ("after", 0..=2) => Ok(Some(PseudoElement::After)),
-        ("marker", 2) => Ok(Some(PseudoElement::Marker)),
-        ("placeholder", 2) => Ok(Some(PseudoElement::Placeholder)),
-        ("selection", 2) => Ok(Some(PseudoElement::Selection)),
-        ("backdrop", 2) => Ok(Some(PseudoElement::Backdrop)),
-        (_, 0) => Ok(None),
+    // a functional name answers for any argument, closed or left open at the end
+    let (bare, functional) = match bare.split_once('(') {
+        Some((head, _)) => (head, true),
+        None => (bare, false),
+    };
+    match (bare, colons, functional) {
+        ("before", 0..=2, false) => Ok(Some(PseudoElement::Before)),
+        ("after", 0..=2, false) => Ok(Some(PseudoElement::After)),
+        ("first-line" | "first-letter", 1..=2, false) => Ok(Some(PseudoElement::Unstyled)),
+        (_, 0, _) => Ok(None),
+        (_, 1, _) => Err(()),
+        ("marker", _, false) => Ok(Some(PseudoElement::Marker)),
+        ("placeholder" | "-webkit-input-placeholder", _, false) => {
+            Ok(Some(PseudoElement::Placeholder))
+        }
+        ("selection", _, false) => Ok(Some(PseudoElement::Selection)),
+        ("backdrop", _, false) => Ok(Some(PseudoElement::Backdrop)),
+        ("-webkit-scrollbar", _, false) => Ok(Some(PseudoElement::Scrollbar)),
+        ("-webkit-scrollbar-track", _, false) => Ok(Some(PseudoElement::ScrollbarTrack)),
+        ("-webkit-scrollbar-thumb", _, false) => Ok(Some(PseudoElement::ScrollbarThumb)),
+        ("-webkit-scrollbar-corner", _, false) => Ok(Some(PseudoElement::ScrollbarCorner)),
+        ("-webkit-slider-thumb", _, false) => Ok(Some(PseudoElement::SliderThumb)),
+        ("-webkit-slider-runnable-track", _, false) => Ok(Some(PseudoElement::SliderTrack)),
+        // a pseudo-element that cannot hang off this kind of element reads as the element
+        ("cue", _, false) => Ok(None),
+        (
+            "file-selector-button"
+            | "spelling-error"
+            | "grammar-error"
+            | "target-text"
+            | "search-text"
+            | "details-content"
+            | "checkmark"
+            | "picker-icon"
+            | "column"
+            | "view-transition"
+            | "-webkit-scrollbar-button"
+            | "-webkit-scrollbar-track-piece"
+            | "-webkit-resizer",
+            _,
+            false,
+        )
+        | (
+            "highlight"
+            | "picker"
+            | "scroll-button"
+            | "view-transition-group"
+            | "view-transition-image-pair"
+            | "view-transition-old"
+            | "view-transition-new",
+            _,
+            true,
+        ) => Ok(Some(PseudoElement::Unstyled)),
         _ => Err(()),
     }
 }
@@ -4003,6 +4048,53 @@ mod tests {
         assert_eq!(
             read,
             "200px,200px,200px,200px,200px,200px,,,|0,undefined,true"
+        );
+    }
+
+    #[test]
+    fn known_pseudo_elements_read_as_styles_and_unknown_ones_as_empty() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(
+                r#"<div id="box" style="width: 200px; overflow: scroll; color: rgb(9, 9, 9)">box</div>"#,
+            )
+            .unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(
+                Stylesheet::parse(r#"#box::-webkit-scrollbar{width:7px}#box::before{content:"x"}"#)
+                    .unwrap(),
+            ),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const box = document.getElementById('box');
+                ['before', ':before', '::first-line', ':first-letter', '::-webkit-scrollbar', '::file-selector-button', '::highlight(x)', '::highlight(x', '::cue', '::-moz-selection', '::part(x)']
+                    .map((n) => { const s = getComputedStyle(box, n); return [s.display, s.width, s.color, s.content, s.length > 0].join('/'); }).join(' ')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            [
+                r#"inline/auto/rgb(9, 9, 9)/"x"/true"#,
+                r#"inline/auto/rgb(9, 9, 9)/"x"/true"#,
+                "inline/auto/rgb(9, 9, 9)/normal/true",
+                "inline/auto/rgb(9, 9, 9)/normal/true",
+                "inline/7px/rgb(9, 9, 9)/normal/true",
+                "inline/auto/rgb(9, 9, 9)/normal/true",
+                "inline/auto/rgb(9, 9, 9)/normal/true",
+                "inline/auto/rgb(9, 9, 9)/normal/true",
+                "block/200px/rgb(9, 9, 9)/normal/true",
+                "////false",
+                "////false",
+            ]
+            .join(" ")
         );
     }
 

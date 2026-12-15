@@ -16930,6 +16930,9 @@ pub(crate) enum PseudoElement {
     // a pseudo-element the engine does not draw, such as ::placeholder; its rules parse and
     // never apply
     Unrendered,
+    // one getComputedStyle names that no selector here reaches, such as ::first-line: it
+    // reads as what it inherits
+    Unstyled,
 }
 
 #[inline]
@@ -16965,6 +16968,7 @@ impl PseudoElement {
             Self::HorizontalScrollbar => 19,
             Self::HorizontalScrollbarTrack => 20,
             Self::HorizontalScrollbarThumb => 21,
+            Self::Unstyled => 22,
         }
     }
 }
@@ -17007,6 +17011,7 @@ impl PseudoElement {
             Self::ViewTransitionOld(_) => "::view-transition-old",
             Self::ViewTransitionNew(_) => "::view-transition-new",
             Self::Unrendered => "::unrendered",
+            Self::Unstyled => "::unstyled",
         }
     }
 
