@@ -1900,6 +1900,7 @@ struct FlexLayoutInput<'a> {
     viewport: Size,
     containing_block: ContainingBlock,
     inherited_containing_block: ContainingBlock,
+    relative_basis: RelativeBasis,
     mode: LayoutMode,
     track_viewport: bool,
 }
@@ -1940,6 +1941,7 @@ struct GridLayoutInput<'a> {
     viewport: Size,
     containing_block: ContainingBlock,
     inherited_containing_block: ContainingBlock,
+    relative_basis: RelativeBasis,
     mode: LayoutMode,
     track_viewport: bool,
 }
@@ -1985,6 +1987,23 @@ fn padding_block(layout: &LayoutBox) -> ContainingBlock {
         width: (layout.rect.width - border.left - border.right).max(0.0),
         height: (layout.rect.height - border.top - border.bottom).max(0.0),
     }
+}
+
+// the containing block a box gives its absolute children: its padding box less a scrollbar's
+// gutter, which is what its content width leaves of it
+fn positioned_block_of(
+    layout: &LayoutBox,
+    style: &Style,
+    padding: ResolvedEdges,
+    content_width: f32,
+) -> ContainingBlock {
+    let mut block = padding_block(layout);
+    if style.overflow_axes()[1] == Overflow::Auto {
+        block.width = block
+            .width
+            .min((content_width + padding.left + padding.right).max(0.0));
+    }
+    block
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5740,6 +5759,11 @@ pub(crate) struct BoxGeometry {
     // the border box less any scrollbar, which client sizes start from
     pub(crate) scrollport: Rect,
     pub(crate) scroll_size: Size,
+    // used margins, auto ones resolved
+    pub(crate) margin: ResolvedEdges,
+    // for an absolute or fixed box the room between its margin box and its containing block's
+    // padding box, and for a relative box the offset it is drawn at, a bare translate included
+    pub(crate) inset: ResolvedEdges,
 }
 
 impl LayoutDocument {
@@ -5758,9 +5782,37 @@ impl LayoutDocument {
         None
     }
 
+    // the initial containing block, which scrolls with the document, and the viewport, both
+    // the viewport less its scrollbars
+    fn initial_blocks(&self) -> (Rect, Rect) {
+        let scrollport = scrollbar_metrics(&self.root).scrollport;
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: scrollport.width,
+            height: scrollport.height,
+        };
+        let (x, y) = self.root.scroll_offset;
+        (
+            Rect {
+                x: -x,
+                y: -y,
+                ..viewport
+            },
+            viewport,
+        )
+    }
+
     pub(crate) fn find_node_boxes(&self, target: NodeId) -> Vec<BoxGeometry> {
         let mut boxes = Vec::new();
-        collect_node_boxes(&self.root, (0.0, 0.0), None, target, &mut boxes);
+        collect_node_boxes(
+            &self.root,
+            (0.0, 0.0),
+            None,
+            self.initial_blocks(),
+            target,
+            &mut boxes,
+        );
         boxes
     }
 
@@ -5771,7 +5823,13 @@ impl LayoutDocument {
 
     pub(crate) fn box_index(&self) -> HashMap<NodeId, Vec<BoxGeometry>> {
         let mut index = HashMap::default();
-        index_boxes(&self.root, (0.0, 0.0), None, &mut index);
+        index_boxes(
+            &self.root,
+            (0.0, 0.0),
+            None,
+            self.initial_blocks(),
+            &mut index,
+        );
         index
     }
 
@@ -7012,6 +7070,7 @@ fn collect_node_boxes(
     layout: &LayoutBox,
     ancestor_offset: (f32, f32),
     transform: Option<crate::transform::Matrix>,
+    blocks: (Rect, Rect),
     target: NodeId,
     found: &mut Vec<BoxGeometry>,
 ) {
@@ -7036,6 +7095,8 @@ fn collect_node_boxes(
             position: layout.position,
             scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
             scroll_size: layout.scroll_content,
+            margin: layout.margin,
+            inset: used_inset(layout, blocks),
         });
     }
     if let Some(scene) = &layout.svg {
@@ -7060,6 +7121,8 @@ fn collect_node_boxes(
                     width: rect.width,
                     height: rect.height,
                 },
+                margin: ResolvedEdges::default(),
+                inset: ResolvedEdges::default(),
             });
         }
         for fo in scene.foreign_objects() {
@@ -7085,10 +7148,12 @@ fn collect_node_boxes(
                         width: rect.width,
                         height: rect.height,
                     },
+                    margin: ResolvedEdges::default(),
+                    inset: ResolvedEdges::default(),
                 });
             }
             for child in &fo.layout.children {
-                collect_node_boxes(child, fo_offset, fo_transform, target, found);
+                collect_node_boxes(child, fo_offset, fo_transform, blocks, target, found);
             }
         }
     }
@@ -7112,10 +7177,13 @@ fn collect_node_boxes(
                 width: rect.width,
                 height: rect.height,
             },
+            margin: ResolvedEdges::default(),
+            inset: ResolvedEdges::default(),
         });
     }
+    let blocks = inner_blocks(layout, blocks);
     for child in &layout.children {
-        collect_node_boxes(child, offset, transform, target, found);
+        collect_node_boxes(child, offset, transform, blocks, target, found);
     }
 }
 
@@ -7135,6 +7203,8 @@ fn find_pseudo_box(
             position: layout.position,
             scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
             scroll_size: layout.scroll_content,
+            margin: layout.margin,
+            inset: ResolvedEdges::default(),
         });
     }
     layout
@@ -7147,6 +7217,7 @@ fn index_boxes(
     layout: &LayoutBox,
     ancestor_offset: (f32, f32),
     transform: Option<crate::transform::Matrix>,
+    blocks: (Rect, Rect),
     index: &mut HashMap<NodeId, Vec<BoxGeometry>>,
 ) {
     let offset = visual_offset_for(layout, ancestor_offset);
@@ -7189,6 +7260,8 @@ fn index_boxes(
             position: layout.position,
             scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
             scroll_size: layout.scroll_content,
+            margin: layout.margin,
+            inset: used_inset(layout, blocks),
         });
     }
     // what an svg draws has no boxes of its own, so its elements are measured by their shapes
@@ -7211,6 +7284,8 @@ fn index_boxes(
                     width: rect.width,
                     height: rect.height,
                 },
+                margin: ResolvedEdges::default(),
+                inset: ResolvedEdges::default(),
             });
         }
         for fo in scene.foreign_objects() {
@@ -7236,10 +7311,12 @@ fn index_boxes(
                         width: rect.width,
                         height: rect.height,
                     },
+                    margin: ResolvedEdges::default(),
+                    inset: ResolvedEdges::default(),
                 });
             }
             for child in &fo.layout.children {
-                index_boxes(child, fo_offset, fo_transform, index);
+                index_boxes(child, fo_offset, fo_transform, blocks, index);
             }
         }
     }
@@ -7264,10 +7341,54 @@ fn index_boxes(
                 width: rect.width,
                 height: rect.height,
             },
+            margin: ResolvedEdges::default(),
+            inset: ResolvedEdges::default(),
         });
     }
+    let blocks = inner_blocks(layout, blocks);
     for child in &layout.children {
-        index_boxes(child, offset, transform, index);
+        index_boxes(child, offset, transform, blocks, index);
+    }
+}
+
+// the padding boxes absolute and fixed children of a box are placed in, where its children are
+// laid out: moved by its scroll offset, and leaving relative offsets out
+fn inner_blocks(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> (Rect, Rect) {
+    if !layout.anchoring.contains_absolute() {
+        return (absolute, fixed);
+    }
+    let border = layout.border.widths;
+    let scrollport = scrollbar_metrics(layout).scrollport;
+    let padding_box = Rect {
+        x: scrollport.x + border.left - layout.scroll_offset.0,
+        y: scrollport.y + border.top - layout.scroll_offset.1,
+        width: (scrollport.width - border.left - border.right).max(0.0),
+        height: (scrollport.height - border.top - border.bottom).max(0.0),
+    };
+    (padding_box, fixed)
+}
+
+fn used_inset(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> ResolvedEdges {
+    let block = match layout.position {
+        Position::Absolute => absolute,
+        Position::Fixed => fixed,
+        Position::Relative => {
+            let (x, y) = layout.visual_offset;
+            return ResolvedEdges {
+                top: y,
+                right: 0.0 - x,
+                bottom: 0.0 - y,
+                left: x,
+            };
+        }
+        _ => return ResolvedEdges::default(),
+    };
+    let (rect, margin) = (layout.rect, layout.margin);
+    ResolvedEdges {
+        top: rect.y - margin.top - block.y,
+        right: block.x + block.width - rect.x - rect.width - margin.right,
+        bottom: block.y + block.height - rect.y - rect.height - margin.bottom,
+        left: rect.x - margin.left - block.x,
     }
 }
 
@@ -9186,9 +9307,11 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         input.context.style_state,
         style,
     );
+    let relative = style.position == Position::Relative;
     let reads_height = [style.height, style.min_height, style.max_height]
         .into_iter()
-        .any(Length::has_percent);
+        .any(Length::has_percent)
+        || relative && (style.inset.top.has_percent() || style.inset.bottom.has_percent());
     if !reads_height {
         inputs.heights.0 = Some(ANY_DIM);
     }
@@ -9206,6 +9329,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     ]
     .into_iter()
     .any(Length::has_percent)
+        || relative && (style.inset.left.has_percent() || style.inset.right.has_percent())
         || (input.context.mode == LayoutMode::Flow
             && (style.margin.left == Length::Auto || style.margin.right == Length::Auto))
         || style.display == Display::Table
@@ -9830,7 +9954,7 @@ fn layout_element_with_gutter(
                 has_auto_visibility,
             ),
             (margin, padding),
-            (mode, position_block, containing_block),
+            (mode, position_block, (containing_width, containing_height)),
             (stylesheet, style_state),
         );
     }
@@ -9891,7 +10015,8 @@ fn layout_element_with_gutter(
         if let Some(guard) = deferred_cb.take() {
             let deferred = guard.take_items();
             if !deferred.is_empty() {
-                let positioned_block = padding_block(&layout);
+                let mut positioned_block = padding_block(&layout);
+                positioned_block.width = (positioned_block.width - gutter).max(0.0);
                 if positioned_block.height > 0.0 {
                     let shift = layout.child_shift;
                     resolve_deferred_abspos(
@@ -9954,6 +10079,7 @@ fn layout_element_with_gutter(
                 viewport,
                 descendant_block,
                 containing_block,
+                (containing_width, containing_height),
                 mode,
                 track_viewport,
             ),
@@ -10601,6 +10727,7 @@ fn layout_element_with_gutter(
         mode,
         position_block,
         containing_block,
+        relative_basis: (containing_width, containing_height),
         viewport,
         track_viewport,
     });
@@ -10740,7 +10867,7 @@ fn layout_skipped_element_box(
     (explicit_height, min_height, max_height, vertical_inner): (Option<f32>, f32, f32, f32),
     (content_width, font_size, parent_opacity, has_auto_visibility): (f32, f32, f32, bool),
     (margin, padding): (ResolvedEdges, ResolvedEdges),
-    (mode, position_block, containing_block): (LayoutMode, ContainingBlock, ContainingBlock),
+    (mode, position_block, relative_basis): (LayoutMode, ContainingBlock, RelativeBasis),
     (stylesheet, style_state): (&Stylesheet, &StyleState),
 ) -> Option<LayoutBox> {
     let intrinsic_height =
@@ -10844,7 +10971,7 @@ fn layout_skipped_element_box(
     if mode != LayoutMode::Flow {
         position_layout_box(&mut layout, style, mode, position_block, font_size);
     }
-    apply_relative_offset(&mut layout, style, containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     finalize_scroll(&mut layout, padding, style_state);
     Some(layout)
@@ -10867,10 +10994,11 @@ fn layout_special_display_element(
     (parent_opacity, parent_text): (f32, &SharedText),
     (margin, padding, border): (ResolvedEdges, ResolvedEdges, ResolvedEdges),
     (rect, content_x, content_y, content_width, font_size): (Rect, f32, f32, f32, f32),
-    (viewport, descendant_block, containing_block, mode, track_viewport): (
+    (viewport, descendant_block, containing_block, relative_basis, mode, track_viewport): (
         Size,
         ContainingBlock,
         ContainingBlock,
+        RelativeBasis,
         LayoutMode,
         bool,
     ),
@@ -10898,6 +11026,7 @@ fn layout_special_display_element(
             viewport,
             containing_block: descendant_block,
             inherited_containing_block: containing_block,
+            relative_basis,
             mode,
             track_viewport,
         });
@@ -10924,6 +11053,7 @@ fn layout_special_display_element(
         viewport,
         containing_block: descendant_block,
         inherited_containing_block: containing_block,
+        relative_basis,
         mode,
         track_viewport,
     };
@@ -10973,6 +11103,7 @@ struct BlockBoxFinish<'a> {
     mode: LayoutMode,
     position_block: ContainingBlock,
     containing_block: ContainingBlock,
+    relative_basis: RelativeBasis,
     viewport: Size,
     track_viewport: bool,
 }
@@ -11012,6 +11143,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         mode,
         position_block,
         containing_block,
+        relative_basis,
         viewport,
         track_viewport,
     } = input;
@@ -11223,9 +11355,9 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
     if mode != LayoutMode::Flow {
         position_layout_box(&mut layout, style, mode, position_block, font_size);
     }
-    apply_relative_offset(&mut layout, style, containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
-    let positioned_block = padding_block(&layout);
+    let positioned_block = positioned_block_of(&layout, style, padding, content_width);
     append_positioned_with_static_to(
         &mut layout,
         positioned,
@@ -12020,6 +12152,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         viewport,
         containing_block,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport,
     } = input;
@@ -12822,6 +12955,35 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 translate_layout_box(child, offset_x, offset_y);
                 hold_pinned(child, offset_x, offset_y);
             }
+            // auto margins keep the room flex gave them, as script reads them back
+            if item.auto_margins.contains(&true) {
+                let free_cross = (cross_size - outer_cross).max(0.0);
+                let cross_auto = match (item.auto_margins[2], item.auto_margins[3]) {
+                    (true, true) => (free_cross / 2.0, free_cross / 2.0),
+                    (true, false) => (free_cross, 0.0),
+                    (false, true) => (0.0, free_cross),
+                    (false, false) => (0.0, 0.0),
+                };
+                let main = (main_start_margin + start_auto, main_end_margin + end_auto);
+                let cross = (
+                    cross_start_margin + cross_auto.0,
+                    cross_end_margin + cross_auto.1,
+                );
+                let main = if main_reverse { (main.1, main.0) } else { main };
+                let cross = if cross_reverse {
+                    (cross.1, cross.0)
+                } else {
+                    cross
+                };
+                let ((left, right), (top, bottom)) =
+                    if row { (main, cross) } else { (cross, main) };
+                Rc::make_mut(&mut child).margin = ResolvedEdges {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                };
+            }
             cursor += main_start_margin
                 + main_size
                 + main_end_margin
@@ -12973,9 +13135,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
-    let positioned_block = padding_block(&layout);
+    let positioned_block = positioned_block_of(&layout, style, padding, content_width);
     let content_box = Rect {
         x: layout.rect.x + border.left + padding.left,
         y: layout.rect.y + border.top + padding.top,
@@ -13093,6 +13255,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         viewport,
         containing_block,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport,
     } = input;
@@ -13956,8 +14119,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ]
         .iter()
         .any(|length| length.has_percent())
+            || item.style.position == Position::Relative
+                && (item.style.inset.top.has_percent() || item.style.inset.bottom.has_percent())
         {
-            // rows were sized with percentage heights as auto; now they resolve against the area
+            // rows were sized with percentages of a height as auto; now they resolve against the area
             child = lay_out(item, origin, cell_width, Some(cell_height), None).unwrap_or(child);
         }
         let free_x = cell_width - child.rect.width - item.margin.left - item.margin.right;
@@ -14118,9 +14283,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
-    let positioned_block = padding_block(&layout);
+    let positioned_block = positioned_block_of(&layout, style, padding, content_width);
     append_positioned_to(
         &mut layout,
         positioned,
@@ -14428,6 +14593,7 @@ fn layout_vertical_block_element(
         viewport,
         containing_block,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport,
     } = input;
@@ -15282,7 +15448,7 @@ fn layout_vertical_block_element(
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
     append_positioned_to(
@@ -16196,6 +16362,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         viewport,
         containing_block: _,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport: _,
     } = input;
@@ -16356,7 +16523,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     layout
 }
@@ -17648,6 +17815,7 @@ fn layout_multicol_element(
         viewport,
         containing_block,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport,
         ..
@@ -18246,7 +18414,7 @@ fn layout_multicol_element(
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
     append_positioned_to(
@@ -18535,6 +18703,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         viewport,
         containing_block,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport,
     } = input;
@@ -19140,7 +19309,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
     append_positioned_to(
@@ -20961,7 +21130,15 @@ fn finalize_subgrid(
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
-    apply_relative_offset(&mut layout, &sub.style, env.containing_block, sub.font_size);
+    apply_relative_offset(
+        &mut layout,
+        &sub.style,
+        (
+            env.containing_block.width,
+            Some(env.containing_block.height),
+        ),
+        sub.font_size,
+    );
     apply_transform(&mut layout, &sub.style, sub.font_size);
     let positioned_block = padding_block(&layout);
     let mut positioned = std::mem::take(&mut sub.positioned);
@@ -23334,6 +23511,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         viewport,
         containing_block,
         inherited_containing_block,
+        relative_basis,
         mode,
         track_viewport,
     } = input;
@@ -23650,7 +23828,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             font_size,
         );
     }
-    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
     append_positioned_to(
@@ -26112,10 +26290,13 @@ fn apply_perspective(layout: &mut LayoutBox, style: &Style, font_size: f32) {
     }
 }
 
+// the parent's content box a relative offset's percentages refer to, its height only when definite
+type RelativeBasis = (f32, Option<f32>);
+
 fn apply_relative_offset(
     layout: &mut LayoutBox,
     style: &Style,
-    containing: ContainingBlock,
+    (width, height): RelativeBasis,
     font_size: f32,
 ) {
     // a pure transform translate moves the visual subtree; combined transforms fold it into the ctm
@@ -26139,7 +26320,22 @@ fn apply_relative_offset(
         layout.visual_offset = translate;
         return;
     }
-    let inset = resolve_insets(style.inset, containing, font_size);
+    let containing = ContainingBlock {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height: height.unwrap_or(0.0),
+    };
+    let mut inset = resolve_insets(style.inset, containing, font_size);
+    // a percentage of an indefinite height leaves the offset auto
+    if height.is_none() {
+        if style.inset.top.has_percent() {
+            inset.top = None;
+        }
+        if style.inset.bottom.has_percent() {
+            inset.bottom = None;
+        }
+    }
     layout.visual_offset = (
         translate.0
             + inset
@@ -33028,6 +33224,59 @@ mod tests {
         assert_eq!(corner(1), (480.0, 146.0));
         // with auto insets the box stays where its flex item put it
         assert_eq!(corner(2), (280.0, 178.0));
+    }
+
+    #[test]
+    fn absolute_boxes_in_a_scroller_stop_at_its_scrollbar() {
+        for display in ["block", "flex", "grid"] {
+            let document = Document::parse_markup(&format!(
+                "<style>#s {{ position: relative; overflow: auto; width: 600px; height: 100px; display: {display}; }} .t {{ height: 400px; flex: none; }} #b {{ position: absolute; right: 6px; top: 5px; width: 20px; height: 20px; }}</style><div id='s'><div class='t'></div><div id='b'></div></div>"
+            ))
+            .expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let result = layout(
+                &document,
+                &stylesheet,
+                Size {
+                    width: 800.0,
+                    height: 600.0,
+                },
+            );
+            let scroller = &result.root.children[0];
+            let port = scrollbar_metrics(scroller).scrollport;
+            assert!(
+                port.width < 600.0 && port.height == 100.0,
+                "{display} {port:?}"
+            );
+            let badge = &scroller.children[1].rect;
+            assert_eq!(badge.right(), port.width - 6.0, "{display}");
+        }
+    }
+
+    #[test]
+    fn relative_offsets_take_percentages_of_the_parent_content_box() {
+        let document = Document::parse_markup(
+            "<style>div { height: 5px; } .p { width: 600px; height: 100px; } .r { position: relative; top: 10%; left: 10%; width: 50px; }</style><div class='p' style='padding: 10px 20px; border: 3px solid'><div class='r'></div></div><div style='width: 600px; height: auto'><div class='r'></div></div><div class='p' style='display: flex'><div class='r'></div></div><div class='p' style='display: grid; grid-template-columns: 200px 400px'><div></div><div class='r'></div></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        let offset = |parent: usize, child: usize| {
+            result.root.children[parent].children[child].visual_offset
+        };
+        assert_eq!(offset(0, 0), (60.0, 10.0));
+        // a percentage of an auto height is no offset at all
+        assert_eq!(offset(1, 0), (60.0, 0.0));
+        assert_eq!(offset(2, 0), (60.0, 10.0));
+        // a grid item's containing block is its grid area
+        assert_eq!(offset(3, 1), (40.0, 10.0));
     }
 
     #[test]

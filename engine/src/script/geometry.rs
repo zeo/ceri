@@ -911,24 +911,31 @@ pub(crate) type MeasuredFrame = (
 );
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn is_flex_or_grid_parent(
+fn parent_display(
     stylesheet: &crate::css::Stylesheet,
     document: &Document,
     node: NodeId,
     state: &StyleState,
-) -> bool {
+) -> Option<crate::Display> {
     document
         .parent_element(node)
         .and_then(|parent| stylesheet.computed_style(document, parent, state))
-        .is_some_and(|(parent, _)| {
-            matches!(
-                parent.display,
-                crate::Display::Flex
-                    | crate::Display::InlineFlex
-                    | crate::Display::Grid
-                    | crate::Display::InlineGrid
-            )
-        })
+        .map(|(parent, _)| parent.display)
+}
+
+fn is_flex_or_grid(display: Option<crate::Display>) -> bool {
+    is_grid(display)
+        || matches!(
+            display,
+            Some(crate::Display::Flex | crate::Display::InlineFlex)
+        )
+}
+
+fn is_grid(display: Option<crate::Display>) -> bool {
+    matches!(
+        display,
+        Some(crate::Display::Grid | crate::Display::InlineGrid)
+    )
 }
 
 fn is_navigation_timing_mark(name: &str) -> bool {
@@ -1289,6 +1296,8 @@ impl ScriptRuntime {
                     position: part.position,
                     scrollport: rect,
                     scroll_size: part.scroll_size,
+                    margin: Default::default(),
+                    inset: Default::default(),
                 }),
             }
         }
@@ -2014,17 +2023,11 @@ impl ScriptRuntime {
                 Some(_) => Some(node),
                 None => document.parent_element(node),
             };
-            let item = parent
+            let parent_display = parent
                 .and_then(|parent| stylesheet.computed_style(document, parent, state))
-                .is_some_and(|(parent, _)| {
-                    matches!(
-                        parent.display,
-                        crate::Display::Flex
-                            | crate::Display::InlineFlex
-                            | crate::Display::Grid
-                            | crate::Display::InlineGrid
-                    )
-                });
+                .map(|(parent, _)| parent.display);
+            let grid_item = is_grid(parent_display);
+            let item = is_flex_or_grid(parent_display);
             let root = pseudo.is_none() && document.document_element() == Some(node);
             let undisplayed = pseudo.is_some()
                 || matches!(
@@ -2039,10 +2042,13 @@ impl ScriptRuntime {
                 ancestors,
                 custom,
                 item || root,
+                grid_item,
                 undisplayed,
             ))
         });
-        let Some((style, font_size, own, ancestors, custom, item, undisplayed)) = worked_out else {
+        let Some((style, font_size, own, ancestors, custom, item, grid_item, undisplayed)) =
+            worked_out
+        else {
             return values;
         };
         let blockified =
@@ -2080,6 +2086,7 @@ impl ScriptRuntime {
             inherited: &inherited,
             own: &own,
             blockified,
+            grid_item,
             undisplayed,
         };
         // a box that is not laid out still snaps its border widths to device pixels
@@ -2256,7 +2263,7 @@ impl ScriptRuntime {
                 container(style.display)
             } else {
                 style.display != crate::Display::None
-                    && is_flex_or_grid_parent(stylesheet, document, node, state)
+                    && is_flex_or_grid(parent_display(stylesheet, document, node, state))
             })
         })
         .unwrap_or(false)
@@ -2355,19 +2362,31 @@ impl ScriptRuntime {
                 let computed = stylesheet
                     .computed_style(document, node, state)
                     .map(Box::new)?;
-                let item = property == "display"
-                    && is_flex_or_grid_parent(stylesheet, document, node, state);
-                let undisplayed = matches!(property, "width" | "height")
-                    && (matches!(
+                let parent = (property == "display" || property.starts_with("margin-"))
+                    .then(|| parent_display(stylesheet, document, node, state))
+                    .flatten();
+                let item = property == "display" && is_flex_or_grid(parent);
+                let undisplayed =
+                    matches!(
+                        property,
+                        "width" | "height" | "top" | "right" | "bottom" | "left"
+                    ) && (matches!(
                         computed.0.display,
                         crate::Display::None | crate::Display::Contents
                     ) || undisplayed_ancestor(stylesheet, document, node, state));
-                Some((Some(computed), own, ancestors, item || root, undisplayed))
+                Some((
+                    Some(computed),
+                    own,
+                    ancestors,
+                    item || root,
+                    is_grid(parent),
+                    undisplayed,
+                ))
             } else {
-                Some((None, own, ancestors, false, false))
+                Some((None, own, ancestors, false, false, false))
             }
         });
-        let (computed_style, own, ancestors, item, undisplayed) = worked_out?;
+        let (computed_style, own, ancestors, item, grid_item, undisplayed) = worked_out?;
         let blockified = if let Some(ref boxed) = computed_style {
             let (ref style, _) = **boxed;
             item || style.float != crate::css::Float::None || style.position.is_out_of_flow()
@@ -2395,6 +2414,7 @@ impl ScriptRuntime {
                     | "padding-left"
             );
             let needs_geometry = needs_edges
+                || matches!(property, "top" | "right" | "bottom" | "left")
                 || property.ends_with("-radius")
                 || property.ends_with("-width")
                 || property.ends_with("-origin");
@@ -2426,6 +2446,7 @@ impl ScriptRuntime {
                 inherited: &inherited,
                 own: &own,
                 blockified,
+                grid_item,
                 undisplayed,
             };
             let _fonts = crate::font::use_fonts(
@@ -3567,6 +3588,7 @@ struct ComputedInputs<'a> {
     // a flex or grid item, a float, an out of flow box and the root compute to a block-level
     // display whatever they declare
     blockified: bool,
+    grid_item: bool,
     // display: none on it or an ancestor, the one way browsers leave an element without a box
     undisplayed: bool,
 }
@@ -3585,6 +3607,46 @@ fn undisplayed_ancestor(
     })
 }
 
+fn edge_index(side: &str) -> usize {
+    ["top", "right", "bottom", "left"]
+        .iter()
+        .position(|&edge| side.ends_with(edge))
+        .unwrap_or_default()
+}
+
+fn edge_values(edges: crate::layout::ResolvedEdges) -> [f32; 4] {
+    [edges.top, edges.right, edges.bottom, edges.left]
+}
+
+// a length as computed, where a percentage stays one, alone or in a calc() with the rest
+fn computed_length(length: crate::css::Length, font_size: f32) -> String {
+    match length {
+        crate::css::Length::Percent(percent) => format!("{}%", css_number(f64::from(percent))),
+        length @ crate::css::Length::Calc(_)
+            if let Some(terms) = length.as_terms()
+                && terms.percent != 0.0 =>
+        {
+            let rest = crate::css::Length::from_terms(crate::css::LengthTerms {
+                percent: 0.0,
+                ..terms
+            })
+            .resolve(0.0, font_size)
+            .unwrap_or(terms.px);
+            let percent = css_number(f64::from(terms.percent));
+            if rest == 0.0 {
+                format!("{percent}%")
+            } else if rest < 0.0 {
+                format!("calc({percent}% - {})", px(-rest))
+            } else {
+                format!("calc({percent}% + {})", px(rest))
+            }
+        }
+        length => length
+            .resolve(0.0, font_size)
+            .map_or_else(|| "auto".to_string(), px),
+    }
+}
+
 fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
     let ComputedInputs {
         style,
@@ -3595,6 +3657,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         inherited,
         own,
         blockified,
+        grid_item,
         undisplayed,
     } = *inputs;
     let border = geometry.map_or_else(|| used_border(style), |geometry| geometry.border);
@@ -3734,23 +3797,9 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                     // a percentage mixed with a length stays a calc() until there is a box to
                     // take the percentage of
                     size @ crate::css::Length::Calc(_)
-                        if let Some(terms) = size.as_terms()
-                            && terms.percent != 0.0 =>
+                        if size.as_terms().is_some_and(|terms| terms.percent != 0.0) =>
                     {
-                        let rest = crate::css::Length::from_terms(crate::css::LengthTerms {
-                            percent: 0.0,
-                            ..terms
-                        })
-                        .resolve(0.0, font_size)
-                        .unwrap_or(terms.px);
-                        let percent = css_number(f64::from(terms.percent));
-                        if rest == 0.0 {
-                            format!("{percent}%")
-                        } else if rest < 0.0 {
-                            format!("calc({percent}% - {})", px(-rest))
-                        } else {
-                            format!("calc({percent}% + {})", px(rest))
-                        }
+                        computed_length(size, font_size)
                     }
                     size => size
                         .resolve(0.0, font_size)
@@ -3758,10 +3807,18 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 },
             },
         },
-        "margin-top" => px(margin.top),
-        "margin-right" => px(margin.right),
-        "margin-bottom" => px(margin.bottom),
-        "margin-left" => px(margin.left),
+        side @ ("margin-top" | "margin-right" | "margin-bottom" | "margin-left") => {
+            let index = edge_index(side);
+            let declared = style.margin;
+            let declared = [declared.top, declared.right, declared.bottom, declared.left];
+            match geometry {
+                _ if declared[index] != crate::css::Length::Auto => px(edge_values(margin)[index]),
+                // a grid item's auto margins align it without being kept as margins
+                Some(_) if grid_item => px(0.0),
+                Some(geometry) => px(edge_values(geometry.margin)[index]),
+                None => "auto".to_string(),
+            }
+        }
         "padding-top" => px(padding.top),
         "padding-right" => px(padding.right),
         "padding-bottom" => px(padding.bottom),
@@ -3861,6 +3918,43 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 .and_then(|index| style.border[index].color)
                 .unwrap_or(style.color),
         ),
+        // an absolute box reports the offsets layout used, and so does a relative one whose offset
+        // is a percentage, less any bare translate it is drawn with
+        side @ ("top" | "right" | "bottom" | "left")
+            if let Some(geometry) = geometry
+                && !undisplayed
+                && (matches!(style.position, Position::Absolute | Position::Fixed)
+                    || style.position == Position::Relative
+                        && (style.display != crate::Display::Inline || blockified)
+                        && match side {
+                            "top" | "bottom" => [style.inset.top, style.inset.bottom],
+                            _ => [style.inset.left, style.inset.right],
+                        }
+                        .into_iter()
+                        .any(crate::css::Length::has_percent)) =>
+        {
+            let used = edge_values(geometry.inset);
+            if style.position != Position::Relative {
+                return px(used[edge_index(side)]);
+            }
+            let (x, y) = if style.has_transform() {
+                (0.0, 0.0)
+            } else {
+                (
+                    style
+                        .translate
+                        .0
+                        .resolve(geometry.rect.width, font_size)
+                        .unwrap_or(0.0),
+                    style
+                        .translate
+                        .1
+                        .resolve(geometry.rect.height, font_size)
+                        .unwrap_or(0.0),
+                )
+            };
+            px([used[0] - y, used[1] + x, used[2] + y, used[3] - x][edge_index(side)])
+        }
         // a relatively positioned box reports an auto offset as the negation of the opposite one
         side @ ("top" | "right" | "bottom" | "left")
             if style.position == Position::Relative && !undisplayed =>
@@ -3868,18 +3962,18 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             let inset = style.inset;
             let declared = [inset.top, inset.right, inset.bottom, inset.left]
                 .map(|value| value.resolve(0.0, font_size));
-            let index = ["top", "right", "bottom", "left"]
-                .iter()
-                .position(|&found| found == side)
-                .unwrap_or_default();
+            let index = edge_index(side);
             px(declared[index]
                 .or(declared[(index + 2) % 4].map(|offset| 0.0 - offset))
                 .unwrap_or_default())
         }
-        "top" => length(style.inset.top, 0.0),
-        "right" => length(style.inset.right, 0.0),
-        "bottom" => length(style.inset.bottom, 0.0),
-        "left" => length(style.inset.left, 0.0),
+        side @ ("top" | "right" | "bottom" | "left") => {
+            let inset = style.inset;
+            computed_length(
+                [inset.top, inset.right, inset.bottom, inset.left][edge_index(side)],
+                font_size,
+            )
+        }
         "z-index" => style
             .z_index
             .map_or_else(|| "auto".to_string(), |index| index.to_string()),
@@ -4566,6 +4660,54 @@ mod tests {
         // thousand allocations
         let grown = crate::script::heap::allocs_since_gc(runtime.heap_id).saturating_sub(charged);
         assert!(grown < 40_000, "{grown}");
+    }
+
+    #[test]
+    fn margins_and_insets_read_back_as_layout_used_them() {
+        let row = "position: relative; width: 600px; height: 100px";
+        let abs = "position: absolute; width: 20px; height: 20px";
+        let document = Rc::new(RefCell::new(
+            Document::parse_markup(&format!(
+                "<div style=\"{row}\"><p id=\"a\" style=\"width: 200px; margin: 0 auto\"></p></div>\
+                 <div style=\"{row}; display: flex\"><p id=\"b\" style=\"width: 100px; height: 20px; margin: auto\"></p></div>\
+                 <div style=\"{row}; display: grid\"><p id=\"c\" style=\"width: 100px; height: 20px; margin: auto\"></p></div>\
+                 <div style=\"{row}; padding: 10px 20px; border: 3px solid\"><p id=\"d\" style=\"{abs}; margin: 0; bottom: 5%; left: 5px\"></p></div>\
+                 <div style=\"{row}\"><p id=\"e\" style=\"position: relative; margin: 0; top: 10%; left: 5%; transform: translateY(50%); height: 10px\"></p></div>\
+                 <div style=\"{row}\"><p id=\"f\" style=\"margin: 0; top: 10%; left: 3px\"></p></div>\
+                 <div style=\"display: none\"><p id=\"g\" style=\"margin: auto; position: relative; top: 5%\"></p></div>",
+            ))
+            .unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"[...'abcdefg'].map(id => {
+                    const el = document.getElementById(id);
+                    const all = ['margin-top', 'margin-left', 'top', 'right', 'bottom', 'left'];
+                    const whole = getComputedStyle(el);
+                    return all.map(name => {
+                        const one = getComputedStyle(el).getPropertyValue(name);
+                        return whole[name] === one ? one : whole[name] + '!=' + one;
+                    }).join(' ');
+                }).join(' | ')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "0px 200px auto auto auto auto | 40px 250px auto auto auto auto | \
+             0px 0px auto auto auto auto | 0px 0px 94px 615px 6px 5px | \
+             0px 0px 10px -30px -10px 30px | 0px 0px 10% auto auto 3px | \
+             auto auto 5% auto auto auto"
+        );
     }
 
     #[test]
