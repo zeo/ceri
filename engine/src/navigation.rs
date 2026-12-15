@@ -10034,7 +10034,7 @@ r.join('|')"#
                 grow.onfinish = (event) => (seen.push("finish:" + event.type + ":" + grow.playState + ":" + grow.currentTime), show());
                 grow.finished.then((done) => (seen.push("promise:" + (done === grow)), show()));
                 const fade = box.animate({ opacity: [0, 1] }, 1000);
-                fade.oncancel = () => (seen.push("cancel"), show());
+                fade.oncancel = (event) => (seen.push("cancel:" + event.currentTime), show());
                 fade.finished.catch((error) => (seen.push("rejected:" + error.name), show()));
                 document.getElementById("go").addEventListener("click", () => {
                     fade.pause();
@@ -10077,7 +10077,7 @@ r.join('|')"#
         browser.advance_time(1).expect("time should pass");
         assert!(
             element_text(&browser, "status")
-                .ends_with("|paused|110|idle||1|rejected:AbortError|cancel"),
+                .ends_with("|paused|110|idle||1|rejected:AbortError|cancel:null"),
             "{}",
             element_text(&browser, "status")
         );

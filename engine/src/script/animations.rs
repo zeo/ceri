@@ -1501,7 +1501,7 @@ impl ScriptRuntime {
             AnimMember::Cancel => {
                 if play_state != "idle" {
                     self.cancel_animation(handle);
-                    self.schedule_animation_event(handle, "cancel", current);
+                    self.schedule_animation_event(handle, "cancel", None);
                 }
             }
             AnimMember::Persist => self.animation_mut(handle).replace = "persisted",
