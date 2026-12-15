@@ -2123,6 +2123,9 @@ impl ScriptRuntime {
             }
         }
         insert_logical_values(&mut values, &style);
+        if let Some(content) = values.get_mut("content") {
+            *content = crate::css::computed_content(content, self.document.borrow().element(node));
+        }
         for property in [
             "transition-duration",
             "transition-delay",
@@ -2139,6 +2142,7 @@ impl ScriptRuntime {
                 "list-style-image",
                 "border-image-source",
                 "mask-image",
+                "content",
             ] {
                 if let Some(value) = values.get_mut(property) {
                     *value = absolute_urls(value, &base);
@@ -2482,9 +2486,16 @@ impl ScriptRuntime {
         {
             value = "0px".to_string();
         }
+        if property == "content" {
+            value = crate::css::computed_content(&value, self.document.borrow().element(node));
+        }
         if matches!(
             property,
-            "background-image" | "list-style-image" | "border-image-source" | "mask-image"
+            "background-image"
+                | "list-style-image"
+                | "border-image-source"
+                | "mask-image"
+                | "content"
         ) && let Some(base) = self.base_url.clone()
         {
             value = absolute_urls(&value, &base);
@@ -2554,6 +2565,11 @@ impl ScriptRuntime {
                 "getPropertyValue",
                 1,
             )),
+        ));
+        // a computed declaration serializes to nothing
+        entries.push((
+            "cssText".to_string(),
+            Property::hidden(Value::String("".into())),
         ));
         super::heap::charge_allocations(entries.len());
         // elements read one after another mostly report the same properties, so the object

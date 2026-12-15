@@ -8899,6 +8899,33 @@ r.join('|')"#
     }
 
     #[test]
+    fn computed_content_reads_as_double_quoted_strings() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            body:after { content: 'desktop'; display: none; }
+            #a::before { content: "x" attr(data-k) counter(c) OPEN-QUOTE; }
+            #b::before { content: "a\"b" "c" / 'alt'; }
+            #c::after { content: url(img.png); }
+            #d { content: "own"; }
+            </style><div id="a" data-k="K"></div><div id="b"></div><div id="c"></div><div id="d"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const read = (id, pseudo) => getComputedStyle(document.getElementById(id), pseudo).content;
+                    const style = getComputedStyle(document.body, ':after');
+                    [style.content, style.cssText === '', read('a', '::before'), read('b', '::before'),
+                     read('c', '::after'), read('d'), getComputedStyle(document.getElementById('d')).getPropertyValue('content')].join(' | ')"#
+                )
+                .expect("content should read"),
+            r#""desktop" | true | "xK" counter(c) open-quote | "a\"bc" / "alt" | url("https://app.ceri.invalid/img.png") | "own" | "own""#
+        );
+    }
+
+    #[test]
     fn computed_styles_resolve_accent_size_bounds_and_containers() {
         let mut browser = Browser::new(bundle(
             r#"<style>

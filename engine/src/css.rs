@@ -31857,6 +31857,38 @@ enum AttrType {
     Syntax(PropertySyntax),
 }
 
+// content as getComputedStyle gives it: attr() read in, neighbouring strings joined into one
+// double quoted string and keywords lowercased
+pub(crate) fn computed_content(value: &str, element: Option<&Element>) -> String {
+    let resolved = resolve_attr_functions(value, element, 16.0, true);
+    let resolved = resolved.as_deref().unwrap_or(value);
+    let mut tokens = Vec::new();
+    let mut text: Option<String> = None;
+    for token in split_css_tokens(resolved) {
+        if let Some(string) = parse_css_string(token) {
+            text.get_or_insert_with(String::new).push_str(&string);
+            continue;
+        }
+        if let Some(string) = text.take() {
+            tokens.push(quote_css_string(&string));
+        }
+        tokens.push(
+            if token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+            {
+                token.to_ascii_lowercase()
+            } else {
+                token.to_string()
+            },
+        );
+    }
+    if let Some(string) = text {
+        tokens.push(quote_css_string(&string));
+    }
+    tokens.join(" ")
+}
+
 fn quote_css_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
