@@ -8689,6 +8689,36 @@ r.join('|')"#
     }
 
     #[test]
+    fn number_formats_take_sign_rounding_currency_and_notation_options() {
+        let mut browser = Browser::new(bundle("<p>numbers</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const n = (o, v, l = 'en-US') => new Intl.NumberFormat(l, o).format(v);
+                    const modes = ['ceil', 'floor', 'trunc', 'halfEven'].map(mode =>
+                        [2.5, -2.5, 3.5, -0.001].map(v => n({ maximumFractionDigits: 0, roundingMode: mode }, v)).join(','));
+                    [...modes,
+                     [5, -5, 0, -0].map(v => n({ signDisplay: 'exceptZero' }, v)).join(','),
+                     [5, -0].map(v => n({ signDisplay: 'always' }, v)).join(','),
+                     n({ style: 'currency', currency: 'USD', currencySign: 'accounting' }, -5),
+                     n({ style: 'currency', currency: 'EUR', currencyDisplay: 'code' }, 5),
+                     n({ style: 'currency', currency: 'CAD', currencyDisplay: 'narrowSymbol' }, 5),
+                     n({ style: 'currency', currency: 'CHF' }, 5),
+                     [12345, 0.000123, 9.9999].map(v => n({ notation: 'scientific' }, v)).join(','),
+                     n({ notation: 'engineering' }, 1234567),
+                     n({ minimumFractionDigits: 2, trailingZeroDisplay: 'stripIfInteger' }, 5),
+                     n({}, 1234567.89, 'en-IN')].join(' | ')"#
+                )
+                .expect("numbers should format"),
+            "3,-2,4,-0 | 2,-3,3,-1 | 2,-2,3,-0 | 2,-2,4,-0 | +5,-5,0,0 | +5,-0 | ($5.00) | \
+             EUR\u{a0}5.00 | $5.00 | CHF\u{a0}5.00 | 1.235E4,1.23E-4,1E1 | 1.235E6 | 5 | 12,34,567.89"
+        );
+    }
+
+    #[test]
     fn number_format_units_read_in_english_forms() {
         let mut browser = Browser::new(bundle("<p>units</p>"));
         browser

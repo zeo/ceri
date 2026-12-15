@@ -424,6 +424,15 @@ pub(super) struct NumberOptions {
     priority: &'static str,
     // Some(true) for long compact names, Some(false) for short ones
     compact: Option<bool>,
+    // the power an exponent steps by: 1 for scientific notation, 3 for engineering
+    exponent_step: Option<i32>,
+    sign: &'static str,
+    rounding: &'static str,
+    // trailingZeroDisplay: stripIfInteger
+    strip_integer_zeros: bool,
+    // currencySign: accounting, negatives in parentheses where the locale writes them so
+    accounting: bool,
+    currency_display: &'static str,
 }
 
 // an offset zone as +hh:mm, from +hh, +hhmm or +hh:mm
@@ -706,11 +715,65 @@ pub(super) enum IntlState {
     List(Rc<ListOptions>),
 }
 
-// the digits rounded at 10^position with halves away from zero, as integer and fraction text,
-// trailing fraction zeros dropped down to keep of them
-fn decimal_at(digits: &[u8], exponent: i32, position: i32, keep: usize) -> (String, String) {
+// the first count digits, the rest rounded off by an ECMA-402 rounding mode for a number of
+// that sign
+fn round_digits_by(
+    digits: &[u8],
+    exponent: i32,
+    count: usize,
+    mode: &str,
+    negative: bool,
+) -> (Vec<u8>, i32) {
+    let dropped = digits.get(count..).unwrap_or_default();
+    let first = dropped.first().copied().unwrap_or(0);
+    let rest = dropped.iter().skip(1).any(|&digit| digit != 0);
+    let inexact = first != 0 || rest;
+    let above_half = first > 5 || (first == 5 && rest);
+    let half = first == 5 && !rest;
+    let last_odd = count
+        .checked_sub(1)
+        .and_then(|index| digits.get(index))
+        .is_some_and(|digit| digit % 2 == 1);
+    let up = match mode {
+        "ceil" => inexact && !negative,
+        "floor" => inexact && negative,
+        "expand" => inexact,
+        "trunc" => false,
+        "halfCeil" => above_half || (half && !negative),
+        "halfFloor" => above_half || (half && negative),
+        "halfTrunc" => above_half,
+        "halfEven" => above_half || (half && last_odd),
+        _ => first >= 5,
+    };
+    // round_digits rounds up from a dropped five, so the decision is handed to it as a digit
+    let mut decided: Vec<u8> = digits.iter().copied().take(count).collect();
+    decided.resize(count, 0);
+    decided.push(if up { 9 } else { 0 });
+    round_digits(&decided, exponent, count)
+}
+
+// the digits rounded at 10^position by the rounding mode, as integer and fraction text, trailing
+// fraction zeros dropped down to keep of them
+fn decimal_at(
+    digits: &[u8],
+    exponent: i32,
+    position: i32,
+    keep: usize,
+    (mode, negative): (&str, bool),
+) -> (String, String) {
     let (digits, exponent) = match usize::try_from(exponent - position + 1) {
-        Ok(count) => round_digits(digits, exponent, count),
+        Ok(count) => round_digits_by(digits, exponent, count, mode, negative),
+        // the whole number lies below the rounding position, so only a directed mode lifts it
+        Err(_)
+            if digits.iter().any(|&digit| digit != 0)
+                && match mode {
+                    "ceil" => !negative,
+                    "floor" => negative,
+                    _ => mode == "expand",
+                } =>
+        {
+            (vec![1], position)
+        }
         Err(_) => (vec![0], position),
     };
     let digit = |power: i32| {
@@ -736,16 +799,30 @@ fn decimal_at(digits: &[u8], exponent: i32, position: i32, keep: usize) -> (Stri
 
 // the value as ECMA-402 rounds it, by fraction digits, significant digits or the more or less
 // precise of the two
-fn rounded(options: &NumberOptions, digits: &[u8], exponent: i32) -> (String, String) {
+fn rounded(
+    options: &NumberOptions,
+    digits: &[u8],
+    exponent: i32,
+    negative: bool,
+) -> (String, String) {
+    let how = (options.rounding, negative);
     let fixed_position = -(options.maximum_fraction as i32);
-    let fixed = || decimal_at(digits, exponent, fixed_position, options.minimum_fraction);
+    let fixed = || {
+        decimal_at(
+            digits,
+            exponent,
+            fixed_position,
+            options.minimum_fraction,
+            how,
+        )
+    };
     let Some((minimum, maximum)) = options.significant else {
         return fixed();
     };
-    let (digits, exponent) = round_digits(digits, exponent, maximum);
+    let (digits, exponent) = round_digits_by(digits, exponent, maximum, options.rounding, negative);
     let position = exponent - maximum as i32 + 1;
     let keep = usize::try_from(minimum as i32 - 1 - exponent).unwrap_or(0);
-    let significant = || decimal_at(&digits, exponent, position, keep);
+    let significant = || decimal_at(&digits, exponent, position, keep, how);
     match options.priority {
         "morePrecision" if position > fixed_position => fixed(),
         "lessPrecision" if position <= fixed_position => fixed(),
@@ -811,7 +888,46 @@ fn push_compact_affix(affix: &str, parts: &mut Vec<(&'static str, String)>) {
     }
 }
 
-fn push_grouped_integer(integer: &str, separator: &str, parts: &mut Vec<(&'static str, String)>) {
+// a currency as the display option names it
+fn currency_text(code: &str, display: &str) -> String {
+    let symbol = currency_symbol(code).0;
+    match display {
+        "code" => code.to_string(),
+        "narrowSymbol" => match symbol.as_str() {
+            "CA$" | "A$" | "MX$" | "US$" => "$".to_string(),
+            "CN\u{a5}" => "\u{a5}".to_string(),
+            _ => symbol,
+        },
+        _ => symbol,
+    }
+}
+
+fn push_grouped_integer(
+    integer: &str,
+    separator: &str,
+    indian: bool,
+    parts: &mut Vec<(&'static str, String)>,
+) {
+    // indian grouping keeps three digits at the end and pairs before them
+    if indian && integer.len() > 3 {
+        let (head, tail) = integer.split_at(integer.len() - 3);
+        let first = head.len() % 2;
+        let mut start = 0;
+        if first > 0 {
+            parts.push(("integer", head[..first].to_string()));
+            start = first;
+        }
+        while start < head.len() {
+            if start > 0 {
+                parts.push(("group", separator.to_string()));
+            }
+            parts.push(("integer", head[start..start + 2].to_string()));
+            start += 2;
+        }
+        parts.push(("group", separator.to_string()));
+        parts.push(("integer", tail.to_string()));
+        return;
+    }
     let mut start = 0;
     let first_len = integer.len() % 3;
     if first_len > 0 {
@@ -842,6 +958,7 @@ pub(super) fn format_number_parts(
         value
     };
     let mut body_parts = Vec::new();
+    let mut exponent_parts = None;
     if scaled.is_infinite() {
         body_parts.push(("infinity", "∞".to_string()));
     } else {
@@ -850,7 +967,22 @@ pub(super) fn format_number_parts(
         } else {
             shortest_digits(scaled.abs())
         };
-        let (mut integer, mut fraction) = rounded(options, &digits, exponent);
+        let below_zero = scaled.is_sign_negative();
+        let (mut integer, mut fraction) = rounded(options, &digits, exponent, below_zero);
+        if let Some(step) = options.exponent_step {
+            let mut power = if scaled == 0.0 {
+                0
+            } else {
+                exponent - exponent.rem_euclid(step)
+            };
+            (integer, fraction) = rounded(options, &digits, exponent - power, below_zero);
+            // a carry such as 9.9999 to 10 moves the exponent on
+            if scaled != 0.0 && integer.len() as i32 > exponent - power + 1 {
+                power = exponent + 1 - (exponent + 1).rem_euclid(step);
+                (integer, fraction) = rounded(options, &digits, exponent - power, below_zero);
+            }
+            exponent_parts = Some(power);
+        }
         let mut affixes = None;
         if let (Some(long), false) = (options.compact, scaled == 0.0) {
             let mut magnitude = exponent;
@@ -861,7 +993,7 @@ pub(super) fn format_number_parts(
                 let shift = pattern.map_or(0, |pattern| {
                     magnitude.min(14) - pattern.matches('0').count() as i32 + 1
                 });
-                (integer, fraction) = rounded(options, &digits, exponent - shift);
+                (integer, fraction) = rounded(options, &digits, exponent - shift, below_zero);
                 // rounding can carry into the next size up, 999,999 becoming 1M and not 1000K
                 let rounded_magnitude = integer.len() as i32 - 1 + shift;
                 if !carried && integer != "0" && rounded_magnitude > magnitude {
@@ -892,13 +1024,21 @@ pub(super) fn format_number_parts(
                 break;
             }
         }
+        if options.strip_integer_zeros && fraction.bytes().all(|digit| digit == b'0') {
+            fraction.clear();
+        }
         let shows_number = affixes.is_none_or(|(_, _, number)| number);
         if let Some((prefix, _, _)) = affixes {
             push_compact_affix(prefix, &mut body_parts);
         }
         let integer = format!("{integer:0>width$}", width = options.minimum_integer);
         if shows_number && options.grouping && integer.len() >= options.grouping_from {
-            push_grouped_integer(&integer, group_separator, &mut body_parts);
+            let mut subtags = options.locale.split(['-', '_']);
+            let indian = subtags
+                .next()
+                .is_some_and(|language| language.eq_ignore_ascii_case("hi"))
+                || subtags.any(|subtag| subtag.eq_ignore_ascii_case("in"));
+            push_grouped_integer(&integer, group_separator, indian, &mut body_parts);
         } else if shows_number {
             body_parts.push(("integer", integer));
         }
@@ -909,20 +1049,46 @@ pub(super) fn format_number_parts(
         if let Some((_, suffix, _)) = affixes {
             push_compact_affix(suffix, &mut body_parts);
         }
+        if let Some(power) = exponent_parts {
+            body_parts.push(("exponentSeparator", "E".to_string()));
+            if power < 0 {
+                body_parts.push(("exponentMinusSign", "-".to_string()));
+            }
+            body_parts.push(("exponentInteger", power.unsigned_abs().to_string()));
+        }
     }
     let has_nonzero = body_parts
         .iter()
         .any(|(_, part)| part.bytes().any(|byte| byte != b'0'));
-    let negative = scaled < 0.0 || (scaled == 0.0 && scaled.is_sign_negative() && has_nonzero);
-    let mut parts = Vec::with_capacity(body_parts.len() + 3);
-    if negative {
-        parts.push(("minusSign", "-".to_string()));
+    let negative = scaled.is_sign_negative();
+    let sign = match options.sign {
+        "never" => None,
+        "always" => Some(negative),
+        "exceptZero" => has_nonzero.then_some(negative),
+        "negative" => (negative && has_nonzero).then_some(true),
+        _ => negative.then_some(true),
+    };
+    let parenthesized = sign == Some(true)
+        && options.accounting
+        && matches!(options.style, NumberStyle::Currency(_))
+        && matches!(language, Language::English);
+    let mut parts = Vec::with_capacity(body_parts.len() + 4);
+    match sign {
+        _ if parenthesized => parts.push(("literal", "(".to_string())),
+        Some(true) => parts.push(("minusSign", "-".to_string())),
+        Some(false) => parts.push(("plusSign", "+".to_string())),
+        None => {}
     }
     if let NumberStyle::Currency(code) = &options.style
         && !currency_after
     {
-        let (symbol, _) = currency_symbol(code);
-        parts.push(("currency", symbol.to_string()));
+        let text = currency_text(code, options.currency_display);
+        // a currency that ends in a letter is spaced from the digits
+        let spaced = text.chars().last().is_some_and(char::is_alphabetic);
+        parts.push(("currency", text));
+        if spaced {
+            parts.push(("literal", "\u{a0}".to_string()));
+        }
     }
     parts.extend(body_parts);
     match &options.style {
@@ -941,9 +1107,8 @@ pub(super) fn format_number_parts(
             }
         },
         NumberStyle::Currency(code) if currency_after => {
-            let (symbol, _) = currency_symbol(code);
             parts.push(("literal", "\u{a0}".to_string()));
-            parts.push(("currency", symbol.to_string()));
+            parts.push(("currency", currency_text(code, options.currency_display)));
         }
         NumberStyle::Currency(_) => {}
         NumberStyle::Unit(unit, display) => {
@@ -962,6 +1127,9 @@ pub(super) fn format_number_parts(
                 parts.push(("unit", suffix.to_string()));
             }
         }
+    }
+    if parenthesized {
+        parts.push(("literal", ")".to_string()));
     }
     parts
 }
@@ -1309,6 +1477,11 @@ impl ScriptRuntime {
             }
         };
         let notation = self.option_text(options, "notation")?;
+        let exponent_step = match notation.as_deref() {
+            Some("scientific") => Some(1),
+            Some("engineering") => Some(3),
+            _ => None,
+        };
         let compact = match notation.as_deref() {
             None | Some("standard" | "scientific" | "engineering") => false,
             Some("compact") => true,
@@ -1429,7 +1602,61 @@ impl ScriptRuntime {
             significant,
             priority,
             compact,
+            exponent_step,
+            sign: self.number_choice(
+                options,
+                "signDisplay",
+                &["auto", "never", "always", "exceptZero", "negative"],
+            )?,
+            rounding: self.number_choice(
+                options,
+                "roundingMode",
+                &[
+                    "halfExpand",
+                    "ceil",
+                    "floor",
+                    "expand",
+                    "trunc",
+                    "halfCeil",
+                    "halfFloor",
+                    "halfTrunc",
+                    "halfEven",
+                ],
+            )?,
+            strip_integer_zeros: self.number_choice(
+                options,
+                "trailingZeroDisplay",
+                &["auto", "stripIfInteger"],
+            )? == "stripIfInteger",
+            accounting: self.number_choice(options, "currencySign", &["standard", "accounting"])?
+                == "accounting",
+            currency_display: self.number_choice(
+                options,
+                "currencyDisplay",
+                &["symbol", "narrowSymbol", "code", "name"],
+            )?,
         })
+    }
+
+    // a string option that must be one of the allowed values, the first when it is left out
+    fn number_choice(
+        &mut self,
+        options: &Value,
+        key: &str,
+        allowed: &[&'static str],
+    ) -> Result<&'static str, ScriptError> {
+        match self.option_text(options, key)? {
+            None => Ok(allowed[0]),
+            Some(text) => allowed
+                .iter()
+                .find(|&&choice| choice == text)
+                .copied()
+                .ok_or_else(|| {
+                    self.range_error(format!(
+                        "Value {text} out of range for Intl.NumberFormat options property {key}"
+                    ))
+                }),
+        }
     }
 
     pub(super) fn date_options(
@@ -1898,8 +2125,15 @@ impl ScriptRuntime {
                     NumberStyle::Currency(code) => entries.extend([
                         text("style", "currency"),
                         text("currency", code),
-                        text("currencyDisplay", "symbol"),
-                        text("currencySign", "standard"),
+                        text("currencyDisplay", options.currency_display),
+                        text(
+                            "currencySign",
+                            if options.accounting {
+                                "accounting"
+                            } else {
+                                "standard"
+                            },
+                        ),
                     ]),
                     NumberStyle::Unit(unit, display) => entries.extend([
                         text("style", "unit"),
@@ -1924,19 +2158,31 @@ impl ScriptRuntime {
                     (true, _) => Value::String("auto".into()),
                 };
                 entries.push(("useGrouping".to_string(), grouping));
-                let notation = if options.compact.is_some() {
-                    "compact"
-                } else {
-                    "standard"
+                let notation = match (options.compact, options.exponent_step) {
+                    (Some(_), _) => "compact",
+                    (_, Some(1)) => "scientific",
+                    (_, Some(_)) => "engineering",
+                    _ => "standard",
                 };
                 entries.push(("notation".to_string(), Value::String(notation.into())));
                 if let Some(long) = options.compact {
                     let display = if long { "long" } else { "short" };
                     entries.push(("compactDisplay".to_string(), Value::String(display.into())));
                 }
+                entries.push(text("signDisplay", options.sign));
+                entries.push(("roundingIncrement".to_string(), Value::Number(1.0)));
+                entries.push(text("roundingMode", options.rounding));
                 entries.push((
                     "roundingPriority".to_string(),
                     Value::String(options.priority.into()),
+                ));
+                entries.push(text(
+                    "trailingZeroDisplay",
+                    if options.strip_integer_zeros {
+                        "stripIfInteger"
+                    } else {
+                        "auto"
+                    },
                 ));
                 entries
             }
@@ -2036,6 +2282,12 @@ mod tests {
             significant: None,
             priority: "auto",
             compact: None,
+            exponent_step: None,
+            sign: "auto",
+            rounding: "halfExpand",
+            strip_integer_zeros: false,
+            accounting: false,
+            currency_display: "symbol",
         }
     }
 
