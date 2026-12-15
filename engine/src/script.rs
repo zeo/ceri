@@ -1167,6 +1167,8 @@ enum Builtin {
     WindowConfirm,
     WindowPrompt,
     WindowPrint,
+    // close, focus, blur, stop and the like, which a page in a tab has no say over
+    WindowNoop,
     WindowOpen,
     WindowGetSelection,
     ClipboardReadText,
@@ -6501,6 +6503,28 @@ impl ScriptRuntime {
             "opener" | "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
             "length" if self.worker_sender.is_none() => Ok(Value::Number(0.0)),
             "closed" if self.worker_sender.is_none() => Ok(Value::Bool(false)),
+            "close" | "focus" | "blur" | "stop" | "moveTo" | "moveBy" | "resizeTo" | "resizeBy"
+            | "captureEvents" | "releaseEvents"
+                if self.worker_sender.is_none() =>
+            {
+                Ok(Value::builtin(Builtin::WindowNoop))
+            }
+            "status" if self.worker_sender.is_none() => Ok(self
+                .global
+                .borrow()
+                .get(property)
+                .unwrap_or_else(|| Value::String("".into()))),
+            // the event being dispatched, which this engine does not track, so none
+            "event" if self.worker_sender.is_none() => Ok(self
+                .global
+                .borrow()
+                .get(property)
+                .unwrap_or(Value::Undefined)),
+            "clientInformation" if self.worker_sender.is_none() => Ok(Value::Navigator),
+            "originAgentCluster" => Ok(Value::Bool(false)),
+            "webkitURL" => Ok(self.lookup_global("URL").unwrap_or(Value::Undefined)),
+            "webkitRequestAnimationFrame" => Ok(Value::builtin(Builtin::RequestAnimationFrame)),
+            "webkitCancelAnimationFrame" => Ok(Value::builtin(Builtin::CancelAnimationFrame)),
             "name" if self.worker_sender.is_none() => Ok(Value::String("".into())),
             "origin" => Ok(Value::String(
                 self.location.borrow().origin().to_string().into(),
@@ -10889,6 +10913,7 @@ impl ScriptRuntime {
             | Builtin::WindowConfirm
             | Builtin::WindowPrompt
             | Builtin::WindowPrint
+            | Builtin::WindowNoop
             | Builtin::LocationAssign
             | Builtin::LocationReplace
             | Builtin::LocationReload
@@ -11537,6 +11562,7 @@ impl ScriptRuntime {
                     }
                 })
             }
+            Builtin::WindowNoop => Ok(Value::Undefined),
             Builtin::WindowPrint => {
                 if self.worker_sender.is_some() || self.printing {
                     return Ok(Value::Undefined);

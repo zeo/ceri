@@ -1968,6 +1968,7 @@ impl Tracer {
             | Builtin::WindowConfirm
             | Builtin::WindowPrompt
             | Builtin::WindowPrint
+            | Builtin::WindowNoop
             | Builtin::WindowOpen
             | Builtin::WindowGetSelection
             | Builtin::ClipboardReadText

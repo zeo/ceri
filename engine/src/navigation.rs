@@ -14685,6 +14685,55 @@ bb</pre>
     }
 
     #[test]
+    fn named_elements_follow_bulk_tree_writes_and_leave_window_members_alone() {
+        let mut browser = Browser::new(bundle(
+            r##"<div id="box"><span id="a1"></span></div><div id="dst"></div><div id="host"></div>
+            <template><i id="intpl"></i></template><svg><rect id="svgr"></rect></svg>
+            <div id="status"></div><div id="event"></div><div id="close"></div><div id="stop"></div>
+            <script>function stop() { return "mine"; }</script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const r = [];
+                    const box = document.getElementById("box");
+                    typeof a1;
+                    box.innerHTML = "";
+                    r.push(typeof a1);
+                    box.innerHTML = '<b id="b1"></b>';
+                    r.push(typeof b1);
+                    box.textContent = "";
+                    r.push(typeof b1);
+                    box.insertAdjacentHTML("beforeend", '<b id="b2"></b>');
+                    r.push(typeof b2);
+                    box.replaceChildren();
+                    r.push(typeof b2);
+                    box.innerHTML = '<b id="b3"></b>';
+                    typeof b3;
+                    box.firstChild.outerHTML = '<b id="b4"></b>';
+                    r.push(typeof b3, typeof b4);
+                    const b = document.getElementById("b4");
+                    b.setAttribute("id", "b5");
+                    r.push(typeof b4, typeof b5);
+                    b.toggleAttribute("id");
+                    r.push(typeof b5);
+                    b.id = "b6";
+                    document.getElementById("dst").append(b);
+                    r.push(typeof b6);
+                    document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<i id="inshadow"></i>';
+                    r.push(typeof inshadow, typeof intpl, typeof svgr);
+                    r.push(typeof status, typeof event, typeof close, stop(), "focus" in window);
+                    r.join("|")"#
+                )
+                .expect("the script should run"),
+            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true"
+        );
+    }
+
+    #[test]
     fn a_font_size_reads_the_elements_own_properties_and_falls_back_from_a_cycle() {
         let mut browser = Browser::new(bundle(
             r##"<style>
