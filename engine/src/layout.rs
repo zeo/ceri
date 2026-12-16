@@ -2067,6 +2067,7 @@ impl InlineContext {
     fn font(&self) -> FontStyle {
         FontStyle {
             weight: self.weight.0,
+            stretch: self.text.font_stretch,
             italic: self.text.italic,
             variations: self.text.font_variations,
             optical_size: optical_size(self.text.optical_sizing, self.font_size),
@@ -10584,6 +10585,7 @@ fn layout_element_with_clamp(
             m.text_fill = marker.text_fill;
             m.font_size = marker.font_size;
             m.font_weight = marker.font_weight;
+            m.font_stretch = marker.font_stretch;
             m.italic = marker.italic;
             m.font_family = marker.font_family;
             m.font_variations = marker.font_variations;
@@ -30101,8 +30103,13 @@ fn dp_balance_lines(
     out
 }
 
-// dp optimization for text-wrap: pretty that minimizes raggedness and penalizes short single-word
-// orphan last lines without increasing line count above `max_lines`
+// one word alone on less than a third of the last line
+fn leaves_orphan(words: usize, width: f32, available: f32) -> bool {
+    words == 1 && width < available / 3.0
+}
+
+// dp optimization for text-wrap: pretty that fills the lines from `offset` as evenly as they go
+// without an orphan on the last, without increasing line count above `max_lines`
 fn dp_pretty_lines(
     tokens: &[BalanceToken],
     offset: usize,
@@ -30118,7 +30125,6 @@ fn dp_pretty_lines(
     let mut dp = vec![vec![f32::INFINITY; n + 1]; max_lines + 1];
     let mut prev = vec![vec![0usize; n + 1]; max_lines + 1];
     dp[0][0] = 0.0;
-    let orphan_penalty = (available * 0.85) * (available * 0.85);
 
     for l in 1..=max_lines {
         for end in l..=n {
@@ -30138,12 +30144,13 @@ fn dp_pretty_lines(
                 if !base.is_finite() {
                     continue;
                 }
-                let slack = (available - w).max(0.0);
-                let line_cost = if is_last_line {
-                    let short_orphan = end - start == 1 && w < available * 0.45;
-                    slack * slack * 0.15 + if short_orphan { orphan_penalty } else { 0.0 }
-                } else {
+                let line_cost = if !is_last_line {
+                    let slack = (available - w).max(0.0);
                     slack * slack
+                } else if leaves_orphan(end - start, w, available) {
+                    available * available
+                } else {
+                    0.0
                 };
                 let cost = base + line_cost;
                 if cost < best_cost {
@@ -30241,14 +30248,16 @@ fn flush_balanced_paragraph(
         } else {
             greedy
         }
-    } else if g <= 8 && tokens.len() <= 128 {
-        dp_pretty_lines(&tokens, 0, g, available, slop)
+    } else if let Some(&(last, end)) = greedy.last()
+        && leaves_orphan(end - last, tokens[last].width, available)
+    {
+        let kept = g.saturating_sub(4);
+        let start = greedy[kept].0;
+        let mut lines = greedy[..kept].to_vec();
+        lines.extend(dp_pretty_lines(&tokens, start, g - kept, available, slop));
+        lines
     } else {
-        let split = g - 4;
-        let mut combined = greedy[..split].to_vec();
-        let tail_start = greedy[split].0;
-        combined.extend(dp_pretty_lines(&tokens, tail_start, 4, available, slop));
-        combined
+        greedy
     };
 
     let mut token_slots: Vec<Option<BalanceToken>> = tokens.into_iter().map(Some).collect();
@@ -31692,10 +31701,11 @@ fn half_leading(line_height: f32, stack: FontStack, font_size: f32) -> f32 {
     ((leading_units / 2.0).trunc() / 64.0).floor() / scale
 }
 
-// the weight, slant, axis settings, optical size and features a style asks its font for
+// the weight, width, slant, axis settings, optical size and features a style asks its font for
 pub(crate) fn font_style(style: &Style, font_size: f32) -> FontStyle {
     FontStyle {
         weight: style.font_weight.0,
+        stretch: style.font_stretch,
         italic: style.italic,
         variations: style.font_variations,
         optical_size: optical_size(style.optical_sizing, font_size),

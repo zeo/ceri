@@ -3695,6 +3695,7 @@ pub(crate) struct InheritedText {
     pub(crate) color_scheme: ColorSchemePref,
     pub(crate) quotes: Quotes,
     pub(crate) italic: bool,
+    pub(crate) font_stretch: u16,
     pub(crate) font_variations: crate::font::FontVariations,
     pub(crate) optical_sizing: bool,
     pub(crate) font_features: crate::font::FontFeatures,
@@ -3743,6 +3744,7 @@ impl Default for InheritedText {
             color_scheme: ColorSchemePref::Normal,
             quotes: Quotes::AUTO,
             italic: false,
+            font_stretch: crate::font::NORMAL_STRETCH,
             font_variations: crate::font::FontVariations::default(),
             optical_sizing: true,
             font_features: crate::font::FontFeatures::default(),
@@ -3840,6 +3842,7 @@ impl InheritedText {
             color_scheme,
             quotes,
             italic,
+            font_stretch,
             font_variations,
             optical_sizing,
             font_features,
@@ -3885,6 +3888,7 @@ impl InheritedText {
             && *color_scheme == style.color_scheme
             && *quotes == style.quotes
             && *italic == style.italic
+            && *font_stretch == style.font_stretch
             && *font_variations == style.font_variations
             && *optical_sizing == style.optical_sizing
             && *font_features == style.font_features
@@ -3897,6 +3901,9 @@ impl InheritedText {
         use std::hash::{Hash, Hasher};
         let mut h = crate::hashing::Fast::default();
         self.family.hash(&mut h);
+        if self.font_stretch != crate::font::NORMAL_STRETCH {
+            self.font_stretch.hash(&mut h);
+        }
         if self.font_variations != crate::font::FontVariations::default() {
             self.font_variations.hash(&mut h);
         }
@@ -4109,6 +4116,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         color_scheme: style.color_scheme,
         quotes: style.quotes,
         italic: style.italic,
+        font_stretch: style.font_stretch,
         font_variations: style.font_variations,
         optical_sizing: style.optical_sizing,
         font_features: style.font_features,
@@ -4197,6 +4205,38 @@ impl TextAlign {
             _ => 0.0,
         }
     }
+}
+
+// the font-stretch keywords and their widths in hundredths of a percent
+pub(crate) const FONT_WIDTHS: [(&str, u16); 9] = [
+    ("normal", crate::font::NORMAL_STRETCH),
+    ("ultra-condensed", 5_000),
+    ("extra-condensed", 6_250),
+    ("condensed", 7_500),
+    ("semi-condensed", 8_750),
+    ("semi-expanded", 11_250),
+    ("expanded", 12_500),
+    ("extra-expanded", 15_000),
+    ("ultra-expanded", 20_000),
+];
+
+pub(crate) fn parse_font_stretch(value: &str) -> Option<u16> {
+    let value = value.trim();
+    if let Some(&(_, width)) = FONT_WIDTHS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(value))
+    {
+        return Some(width);
+    }
+    // a bare zero is a length
+    let terms = parse_length(value)
+        .filter(|_| value.contains('%'))?
+        .as_terms()?;
+    let plain = LengthTerms {
+        percent: terms.percent,
+        ..LengthTerms::default()
+    };
+    (terms == plain && terms.percent >= 0.0).then(|| (terms.percent * 100.0).round() as u16)
 }
 
 // a css font weight from 1 to 1000
@@ -7266,6 +7306,8 @@ pub(crate) struct Style {
     pub(crate) quotes: Quotes,
     // font-style italic or oblique
     pub italic: bool,
+    // in hundredths of a percent
+    pub font_stretch: u16,
     pub font_variations: crate::font::FontVariations,
     // font-optical-sizing auto
     pub optical_sizing: bool,
@@ -7612,6 +7654,7 @@ impl Style {
             color_scheme: parent_text.color_scheme,
             quotes: parent_text.quotes,
             italic: parent_text.italic,
+            font_stretch: parent_text.font_stretch,
             font_variations: parent_text.font_variations,
             optical_sizing: parent_text.optical_sizing,
             font_features: parent_text.font_features,
@@ -20902,7 +20945,7 @@ pub(crate) struct FontFaceRule {
     pub(crate) family: String,
     // urls in order of preference, with formats this engine cannot read left out
     pub(crate) sources: Vec<String>,
-    pub(crate) weights: Option<(u16, u16)>,
+    pub(crate) used_for: crate::font::FaceRange,
     pub(crate) italic: bool,
     pub(crate) ranges: Vec<(u32, u32)>,
 }
@@ -20950,6 +20993,15 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
             _ => None,
         }
     });
+    // a lone normal leaves the widths to the face too, as it does in blink
+    let stretch = value("font-stretch")
+        .filter(|stretch| !stretch.eq_ignore_ascii_case("normal"))
+        .and_then(|stretch| {
+            let mut parts = split_words(stretch).into_iter().map(parse_font_stretch);
+            let first = parts.next()??;
+            let second = parts.next().unwrap_or(Some(first))?;
+            Some((first.min(second), first.max(second)))
+        });
     let italic = value("font-style").is_some_and(|style| {
         let style = style.trim().to_ascii_lowercase();
         style.starts_with("italic") || style.starts_with("oblique")
@@ -20958,7 +21010,7 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
     Some(FontFaceRule {
         family,
         sources,
-        weights,
+        used_for: crate::font::FaceRange { weights, stretch },
         italic,
         ranges,
     })
@@ -23709,6 +23761,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
             style.font_size = from.font_size;
             style.font_weight = from.font_weight;
             style.italic = from.italic;
+            style.font_stretch = from.font_stretch;
             style.font_variations = from.font_variations;
             style.optical_sizing = from.optical_sizing;
             style.font_features = from.font_features;
@@ -23719,6 +23772,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "font-size" => style.font_size = from.font_size,
         "font-weight" => style.font_weight = from.font_weight,
         "font-style" => style.italic = from.italic,
+        "font-stretch" => style.font_stretch = from.font_stretch,
         "font-variation-settings" => style.font_variations = from.font_variations,
         "font-optical-sizing" => style.optical_sizing = from.optical_sizing,
         "font-variant" => {
@@ -24381,6 +24435,7 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     // the shorthand resets what it leaves out
     style.italic = false;
     style.font_weight = FontWeight::NORMAL;
+    style.font_stretch = crate::font::NORMAL_STRETCH;
     style.font_variations = crate::font::FontVariations::default();
     style.optical_sizing = true;
     style.font_features = crate::font::FontFeatures::default();
@@ -24393,6 +24448,8 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
             other => {
                 if let Some(weight) = FontWeight::parse(other, style.font_weight) {
                     style.font_weight = weight;
+                } else if let Some(stretch) = parse_font_stretch(other) {
+                    style.font_stretch = stretch;
                 }
             }
         }
@@ -24512,6 +24569,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-overflow",
     "font",
     "font-style",
+    "font-stretch",
     "font-variation-settings",
     "font-optical-sizing",
     "font-variant",
@@ -25711,6 +25769,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
             matches!(lower.as_str(), "normal" | "bold" | "bolder" | "lighter")
                 || number_token(&lower).is_some_and(|weight| (1.0..=1000.0).contains(&weight))
         }
+        "font-stretch" => parse_font_stretch(&lower).is_some(),
         "vertical-align" => {
             matches!(
                 lower.as_str(),
@@ -25906,9 +25965,15 @@ fn split_declaration(text: &str) -> Result<Declaration, String> {
     if property.is_empty() || (value.is_empty() && !property.starts_with("--")) {
         return Err(format!("invalid declaration: {text}"));
     }
+    // a custom property keeps its value as written
+    let value = if property.starts_with("--") {
+        value.to_string()
+    } else {
+        spaced_tokens(value).into_owned()
+    };
     Ok(Declaration {
         property,
-        value: value.to_string(),
+        value,
         important,
     })
 }
@@ -27389,6 +27454,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "font-weight" => {
             style.font_weight =
                 FontWeight::parse(value, style.font_weight).unwrap_or(style.font_weight);
+        }
+        "font-stretch" => {
+            style.font_stretch = parse_font_stretch(value).unwrap_or(style.font_stretch);
         }
         "font-style" => match value
             .trim()
@@ -31503,18 +31571,21 @@ fn resolve_custom_value<'a>(
     {
         if let Some(raw) = properties.get(name) {
             if find_var_function(raw).is_none() {
-                return Some(Cow::Borrowed(raw.as_str()));
+                return Some(spaced_tokens(raw));
             }
         } else {
             let fb = fallback?;
             if find_var_function(fb).is_none() {
-                return Some(Cow::Borrowed(fb));
+                return Some(spaced_tokens(fb));
             }
         }
     }
     let mut output = String::with_capacity(value.len());
     let mut stack = Vec::new();
     resolve_custom_value_into(value, first, properties, &mut stack, &mut output)?;
+    if let Cow::Owned(spaced) = spaced_tokens(&output) {
+        output = spaced;
+    }
     Some(Cow::Owned(output))
 }
 
@@ -32268,6 +32339,60 @@ fn parse_origin(value: &str) -> Option<(Length, Length)> {
         .collect::<Vec<_>>()
         .join(" ");
     parse_background_position(&words)
+}
+
+// puts a space between tokens that touch, as a minifier leaves them in `calc(1px + 2px)0` and
+// `solid#fff`, so whitespace alone tells a value's words apart
+fn spaced_tokens(value: &str) -> Cow<'_, str> {
+    let bytes = value.as_bytes();
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut index = 0;
+    // the byte the last token ended with, none after whitespace or a separator
+    let mut before = None;
+    while let Some(&byte) = bytes.get(index) {
+        let closed = matches!(before, Some(b')' | b']' | b'"' | b'\'' | b'%'));
+        let opens = matches!(byte, b'#' | b'[' | b'"' | b'\'');
+        let starts = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'-' | b'+' | b'_' | b'\\')
+            || !byte.is_ascii();
+        if (before.is_some() && opens) || (closed && starts) {
+            output.push_str(&value[copied..index]);
+            output.push(' ');
+            copied = index;
+        }
+        before = (opens || starts || matches!(byte, b')' | b']' | b'%')).then_some(byte);
+        index += match byte {
+            b'"' | b'\'' => string_length(&bytes[index..]),
+            // an unquoted address is one token whatever it holds
+            b'(' if index >= 3
+                && bytes[index - 3..index].eq_ignore_ascii_case(b"url")
+                && !value[index + 1..].trim_start().starts_with(['"', '\'']) =>
+            {
+                value[index..].find(')').unwrap_or(bytes.len())
+            }
+            b'\\' => 2,
+            _ => 1,
+        };
+    }
+    if output.is_empty() {
+        return Cow::Borrowed(value);
+    }
+    output.push_str(&value[copied..]);
+    Cow::Owned(output)
+}
+
+// how many bytes the string at the start of the text takes, its quotes included
+fn string_length(text: &[u8]) -> usize {
+    let mut index = 1;
+    while index < text.len() {
+        match text[index] {
+            b'\\' => index += 2,
+            byte if byte == text[0] => return index + 1,
+            _ => index += 1,
+        }
+    }
+    text.len()
 }
 
 // splits on whitespace outside parentheses, so url(...) and functions stay whole
@@ -35978,6 +36103,96 @@ mod tests {
     }
 
     #[test]
+    fn tokens_that_touch_are_told_apart() {
+        for (written, spaced) in [
+            ("calc(1px + 2px)0", "calc(1px + 2px) 0"),
+            (
+                "polygon(0 0,calc(100% - 7px)0)",
+                "polygon(0 0,calc(100% - 7px) 0)",
+            ),
+            ("1px solid#f00", "1px solid #f00"),
+            (
+                "translate(10px)rotate(90deg)",
+                "translate(10px) rotate(90deg)",
+            ),
+            ("[a]50px[b]1fr", "[a] 50px [b] 1fr"),
+            ("12px\"A B\",serif", "12px \"A B\",serif"),
+            ("rgb(0 0 0)0%,red 10%", "rgb(0 0 0) 0%,red 10%"),
+            ("'a)b'attr(x)", "'a)b' attr(x)"),
+            ("'it\\'s)x'", "'it\\'s)x'"),
+            ("url(a[1]b#c)0 0", "url(a[1]b#c) 0 0"),
+            ("rgb(1 2 3/50%)", "rgb(1 2 3/50%)"),
+            ("calc((1px + 2px)*3)", "calc((1px + 2px)*3)"),
+        ] {
+            assert_eq!(spaced_tokens(written), spaced);
+        }
+        let stylesheet = Stylesheet::parse(
+            ":root { --edge: 1px solid#f00; --n: ; --x: calc(1px)2px }
+             p { margin: calc(1px + 2px)0; border: var(--edge); padding: var(--n)4px }",
+        )
+        .expect("stylesheet should parse");
+        let style = style_within(
+            &stylesheet,
+            &Element::new("p"),
+            &[],
+            16.0,
+            Color::BLACK,
+            FontWeight::NORMAL,
+        );
+        assert_eq!(style.margin.top, Length::Px(3.0));
+        assert_eq!(style.margin.left, Length::Px(0.0));
+    }
+
+    #[test]
+    fn font_stretch_takes_keywords_and_percentages() {
+        for (value, stretch) in [
+            ("condensed", Some(7_500)),
+            ("Ultra-Expanded", Some(20_000)),
+            ("62%", Some(6_200)),
+            ("62.5%", Some(6_250)),
+            ("calc(50% + 12%)", Some(6_200)),
+            ("0%", Some(0)),
+            ("-5%", None),
+            ("110", None),
+            ("0", None),
+            ("calc(50% + 1px)", None),
+            ("thin", None),
+        ] {
+            assert_eq!(parse_font_stretch(value), stretch, "{value}");
+        }
+        let stylesheet = Stylesheet::parse(
+            "@font-face { font-family: A; src: url(a.woff2); font-stretch: 75% 62% }
+             @font-face { font-family: B; src: url(a.woff2); font-stretch: 75% }
+             @font-face { font-family: C; src: url(a.woff2); font-stretch: normal }
+             @font-face { font-family: D; src: url(a.woff2) }
+             p { font: italic condensed 12px serif }
+             em { font-stretch: 62%; font: 12px serif }",
+        )
+        .expect("stylesheet should parse");
+        let faces = stylesheet
+            .font_faces()
+            .iter()
+            .map(|face| face.used_for.stretch)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            faces,
+            [Some((6_200, 7_500)), Some((7_500, 7_500)), None, None]
+        );
+        let style = |tag: &str| {
+            style_within(
+                &stylesheet,
+                &Element::new(tag),
+                &[],
+                16.0,
+                Color::BLACK,
+                FontWeight::NORMAL,
+            )
+        };
+        assert_eq!(style("p").font_stretch, 7_500);
+        assert_eq!(style("em").font_stretch, crate::font::NORMAL_STRETCH);
+    }
+
+    #[test]
     fn font_variation_settings_and_font_face_weight_ranges() {
         let stylesheet = Stylesheet::parse(
             "@font-face { font-family: Ranged; src: url(a.woff2); font-weight: 700 200 }
@@ -35990,7 +36205,7 @@ mod tests {
         let weights = stylesheet
             .font_faces()
             .iter()
-            .map(|face| face.weights)
+            .map(|face| face.used_for.weights)
             .collect::<Vec<_>>();
         assert_eq!(weights, vec![Some((200, 700)), None, None]);
         let style = |tag: &str| {
@@ -37218,7 +37433,7 @@ mod tests {
              p { width: 10px; width: bogus; color: red; color: }",
         );
         assert_eq!(dropped.len(), 2, "{dropped:?}");
-        assert_eq!(sheet.font_faces[0].weights, Some((100, 900)));
+        assert_eq!(sheet.font_faces[0].used_for.weights, Some((100, 900)));
         let element = Element::new("p");
         let placed = placed(&element, &[]);
         assert_eq!(

@@ -5557,7 +5557,7 @@ fn load_web_fonts(
             let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
             fonts.add_lazy_web_face(
                 &rule.family,
-                rule.weights,
+                rule.used_for,
                 rule.italic,
                 rule.ranges.clone(),
                 Rc::new(move || {
@@ -5573,7 +5573,7 @@ fn load_web_fonts(
         }) {
             fonts.add_web_face(
                 &rule.family,
-                rule.weights,
+                rule.used_for,
                 rule.italic,
                 rule.ranges.clone(),
                 Rc::new(face),
@@ -5588,7 +5588,10 @@ fn add_script_fonts(document: &Document, inputs: &mut LayoutInputs) {
     for font in fonts {
         inputs.fonts.add_web_face(
             &font.family,
-            font.weights,
+            crate::font::FaceRange {
+                weights: font.weights,
+                stretch: None,
+            },
             font.italic,
             Vec::new(),
             font.face.clone(),

@@ -196,12 +196,15 @@ impl FontFace {
         })
     }
 
-    // the instance of a variable face that draws a style: font-weight on the wght axis within
-    // the weights the face is used for, italic on ital or else slnt, opsz at the optical size,
-    // and font-variation-settings over all of them
-    pub(crate) fn instance(self: &Rc<Self>, style: FontStyle, weights: (u16, u16)) -> Rc<Self> {
+    // the instance of a variable face that draws a style: font-weight on the wght axis and
+    // font-stretch on wdth within what the face is used for, italic on ital or else slnt, opsz
+    // at the optical size, and font-variation-settings over all of them
+    pub(crate) fn instance(self: &Rc<Self>, style: FontStyle, used_for: FaceRange) -> Rc<Self> {
         let Some(variations) = &self.variations else {
             return self.clone();
+        };
+        let within = |value: u16, range: Option<(u16, u16)>| {
+            f32::from(range.map_or(value, |(low, high)| value.clamp(low, high)))
         };
         let settings = font_variation_values(style.variations);
         let has_ital = variations.axis(b"ital").is_some();
@@ -210,7 +213,8 @@ impl FontFace {
             .iter()
             .map(|axis| {
                 let requested = match &axis.tag {
-                    b"wght" => Some(f32::from(style.weight.clamp(weights.0, weights.1))),
+                    b"wght" => Some(within(style.weight, used_for.weights)),
+                    b"wdth" => Some(within(style.stretch, used_for.stretch) / 100.0),
                     b"ital" if style.italic => Some(1.0),
                     // css oblique's default angle, counter-clockwise as slnt measures it
                     b"slnt" if style.italic && !has_ital => Some(-14.0),
@@ -282,6 +286,19 @@ impl FontFace {
             .and_then(|variations| variations.axis(b"wght"))
             .map_or((self.weight, self.weight), |axis| {
                 (axis.minimum.round() as u16, axis.maximum.round() as u16)
+            })
+    }
+
+    // the widths a face can draw, in hundredths of a percent: its wdth axis, or the normal one
+    fn stretch_range(&self) -> (u16, u16) {
+        self.variations
+            .as_ref()
+            .and_then(|variations| variations.axis(b"wdth"))
+            .map_or((NORMAL_STRETCH, NORMAL_STRETCH), |axis| {
+                (
+                    (axis.minimum * 100.0).round() as u16,
+                    (axis.maximum * 100.0).round() as u16,
+                )
             })
     }
 
@@ -1082,10 +1099,15 @@ pub(crate) struct ShapedRun {
 
 type ShapeKey = (String, FontStack, u32, FontStyle, bool);
 
-// the weight and slant text asks for, and how it tunes a variable face's axes
+// font-stretch normal, in hundredths of a percent
+pub(crate) const NORMAL_STRETCH: u16 = 10_000;
+
+// the weight, width and slant text asks for, and how it tunes a variable face's axes
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FontStyle {
     pub weight: u16,
+    // in hundredths of a percent
+    pub stretch: u16,
     pub italic: bool,
     pub variations: FontVariations,
     // the opsz font-optical-sizing auto asks for, the font size in css pixels as f32 bits, or
@@ -1097,6 +1119,7 @@ pub struct FontStyle {
 impl FontStyle {
     pub const NORMAL: Self = Self {
         weight: 400,
+        stretch: NORMAL_STRETCH,
         italic: false,
         variations: FontVariations(0),
         optical_size: 0,
@@ -1471,13 +1494,19 @@ fn range_contains(ranges: &[(u32, u32)], character: char) -> bool {
         .any(|&(first, last)| (first..=last).contains(&point))
 }
 
-type PrimaryFace = (Rc<FontFace>, Option<(u16, u16)>);
+type PrimaryFace = (Rc<FontFace>, FaceRange);
 
-// a face loaded from an @font-face rule, for one family, weight range and slant
+// the weights and the widths a face is used for, all it can draw where none are given
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FaceRange {
+    pub(crate) weights: Option<(u16, u16)>,
+    pub(crate) stretch: Option<(u16, u16)>,
+}
+
+// a face loaded from an @font-face rule, for one family, range of weights and widths, and slant
 struct WebFace {
     family: String,
-    // none when @font-face omitted font-weight; variable faces use their wght range once loaded
-    weights: Option<(u16, u16)>,
+    used_for: FaceRange,
     italic: bool,
     // code point ranges the face is used for, all of them when empty
     ranges: Rc<[(u32, u32)]>,
@@ -1485,28 +1514,46 @@ struct WebFace {
 }
 
 impl WebFace {
-    fn match_weights(&self) -> (u16, u16) {
-        if let Some(weights) = self.weights {
-            return weights;
-        }
-        match &self.source {
-            FaceSource::Ready(face) => face.weight_range(),
-            FaceSource::Lazy(lazy) => lazy
-                .loaded
-                .get()
-                .and_then(|loaded| loaded.as_ref())
-                .map_or((400, 400), |face| face.weight_range()),
-        }
+    // how far this face is from a style, by width, then slant, then weight. a width with no
+    // face takes the nearest narrower one up to normal and the nearest wider one above it, and
+    // only then one from the other side
+    fn distance(&self, style: FontStyle) -> (bool, u16, bool, u16) {
+        let face = match &self.source {
+            FaceSource::Ready(face) => Some(face),
+            FaceSource::Lazy(lazy) => lazy.loaded.get().and_then(|loaded| loaded.as_ref()),
+        };
+        let weights = self.used_for.weights;
+        let (light, heavy) = weights
+            .or_else(|| Some(face?.weight_range()))
+            .unwrap_or((400, 400));
+        let stretch = self.used_for.stretch;
+        let (narrow, wide) = stretch
+            .or_else(|| Some(face?.stretch_range()))
+            .unwrap_or((NORMAL_STRETCH, NORMAL_STRETCH));
+        let wider = narrow.saturating_sub(style.stretch);
+        let narrower = style.stretch.saturating_sub(wide);
+        let other_side = if style.stretch <= NORMAL_STRETCH {
+            wider
+        } else {
+            narrower
+        };
+        (
+            other_side > 0,
+            wider.max(narrower),
+            self.italic != style.italic,
+            light
+                .saturating_sub(style.weight)
+                .max(style.weight.saturating_sub(heavy)),
+        )
     }
 }
 
-// a face in a stack, limited to an @font-face unicode-range when it has one, and the weights
-// it is used for
+// a face in a stack, limited to an @font-face unicode-range when it has one
 #[derive(Clone)]
 struct StackFace {
     source: FaceSource,
     ranges: Rc<[(u32, u32)]>,
-    weights: Option<(u16, u16)>,
+    used_for: FaceRange,
 }
 
 impl StackFace {
@@ -1516,10 +1563,6 @@ impl StackFace {
         }
         let face = self.source.resolve()?;
         face.has_glyph(character).then_some(face)
-    }
-
-    fn weights_for(&self, face: &FontFace) -> (u16, u16) {
-        self.weights.unwrap_or_else(|| face.weight_range())
     }
 }
 
@@ -1532,9 +1575,9 @@ pub(crate) struct ChosenFace {
 }
 
 impl ChosenFace {
-    // a variable face draws at the instance the style picks within the weights it is used for
-    fn new(face: &Rc<FontFace>, style: FontStyle, weights: (u16, u16)) -> Self {
-        let face = face.instance(style, weights);
+    // a variable face draws at the instance the style picks within what it is used for
+    fn new(face: &Rc<FontFace>, style: FontStyle, used_for: FaceRange) -> Self {
+        let face = face.instance(style, used_for);
         Self {
             synthetic_bold: style.weight >= 600 && face.weight() <= 500,
             synthetic_italic: style.italic && !face.is_italic(),
@@ -1647,37 +1690,30 @@ impl FontSet {
         !has_usable
     }
 
-    // registers a face from an @font-face rule; it is chosen before installed faces, and a
-    // rule without font-weight covers the weights the face itself can draw
+    // registers a face from an @font-face rule; it is chosen before installed faces
     pub(crate) fn add_web_face(
         &self,
         family: &str,
-        weights: Option<(u16, u16)>,
+        used_for: FaceRange,
         italic: bool,
         ranges: Vec<(u32, u32)>,
         face: Rc<FontFace>,
     ) {
-        self.push_web_face(
-            family,
-            Some(weights.unwrap_or_else(|| face.weight_range())),
-            italic,
-            ranges,
-            FaceSource::Ready(face),
-        );
+        self.push_web_face(family, used_for, italic, ranges, FaceSource::Ready(face));
     }
 
     // registers an @font-face rule whose bytes fetch and parse on first matching glyph
     pub(crate) fn add_lazy_web_face(
         &self,
         family: &str,
-        weights: Option<(u16, u16)>,
+        used_for: FaceRange,
         italic: bool,
         ranges: Vec<(u32, u32)>,
         loader: Rc<dyn Fn() -> Option<Rc<FontFace>>>,
     ) {
         self.push_web_face(
             family,
-            weights,
+            used_for,
             italic,
             ranges,
             FaceSource::Lazy(Rc::new(LazyWebFace {
@@ -1690,14 +1726,14 @@ impl FontSet {
     fn push_web_face(
         &self,
         family: &str,
-        weights: Option<(u16, u16)>,
+        used_for: FaceRange,
         italic: bool,
         ranges: Vec<(u32, u32)>,
         source: FaceSource,
     ) {
         self.web_faces.borrow_mut().push(WebFace {
             family: family.to_ascii_lowercase(),
-            weights,
+            used_for,
             italic,
             ranges: ranges.into(),
             source,
@@ -2091,27 +2127,23 @@ impl FontSet {
         let faces = self.stack_faces(stack, style);
         for entry in faces.iter() {
             if let Some(face) = entry.covers(character) {
-                let weights = entry.weights_for(&face);
-                return Some(ChosenFace::new(&face, style, weights));
+                return Some(ChosenFace::new(&face, style, entry.used_for));
             }
         }
         if !character.is_whitespace()
             && !character.is_control()
             && let Some(face) = self.fallback(character, style)
         {
-            return Some(ChosenFace::new(&face, style, face.weight_range()));
+            return Some(ChosenFace::new(&face, style, FaceRange::default()));
         }
         self.primary_entry(stack, style, &faces)
-            .map(|(face, weights)| {
-                let weights = weights.unwrap_or_else(|| face.weight_range());
-                ChosenFace::new(&face, style, weights)
-            })
+            .map(|(face, used_for)| ChosenFace::new(&face, style, used_for))
     }
 
     fn emoji_face(&self, character: char, style: FontStyle) -> Option<ChosenFace> {
         let face = self.source.as_ref()?.emoji(style)?;
         face.has_glyph(character)
-            .then(|| ChosenFace::new(&face, FontStyle::NORMAL, face.weight_range()))
+            .then(|| ChosenFace::new(&face, FontStyle::NORMAL, FaceRange::default()))
     }
 
     fn primary(&self, stack: FontStack, style: FontStyle) -> Option<Rc<FontFace>> {
@@ -2145,11 +2177,11 @@ impl FontSet {
         faces
             .iter()
             .filter(|entry| range_contains(&entry.ranges, ' '))
-            .find_map(|entry| entry.source.resolve().map(|face| (face, entry.weights)))
+            .find_map(|entry| entry.source.resolve().map(|face| (face, entry.used_for)))
             .or_else(|| {
                 faces
                     .iter()
-                    .find_map(|entry| entry.source.resolve().map(|face| (face, entry.weights)))
+                    .find_map(|entry| entry.source.resolve().map(|face| (face, entry.used_for)))
             })
     }
 
@@ -2209,9 +2241,9 @@ impl FontSet {
                 .and_then(|source| source.face(family, style))
             {
                 push(StackFace {
-                    weights: Some(face.weight_range()),
                     source: FaceSource::Ready(face),
                     ranges: Rc::from([]),
+                    used_for: FaceRange::default(),
                 });
             }
         }
@@ -2222,30 +2254,21 @@ impl FontSet {
         faces
     }
 
-    // the @font-face faces of a family, nearest in slant and weight first, each covering only
-    // its unicode-range
+    // the @font-face faces of a family, nearest to the style first, each covering only its
+    // unicode-range
     fn web_faces_for(&self, family: &str, style: FontStyle) -> Vec<StackFace> {
         let web_faces = self.web_faces.borrow();
         let mut matching = web_faces
             .iter()
             .filter(|web| web.family == family)
             .collect::<Vec<_>>();
-        let distance = |web: &&WebFace| {
-            let (low, high) = web.match_weights();
-            let weight = if style.weight < low {
-                low - style.weight
-            } else {
-                style.weight.saturating_sub(high)
-            };
-            (u16::from(web.italic != style.italic), weight)
-        };
-        matching.sort_by_key(distance);
+        matching.sort_by_key(|web| web.distance(style));
         matching
             .into_iter()
             .map(|web| StackFace {
                 source: web.source.clone(),
                 ranges: web.ranges.clone(),
-                weights: web.weights,
+                used_for: web.used_for,
             })
             .collect()
     }
@@ -2693,12 +2716,16 @@ mod tests {
     // up, and the advance phantom point 100 units right; with an HVAR table the advance grows
     // by 50 instead
     fn synthetic_variable_font(hvar: bool) -> Vec<u8> {
+        synthetic_axis_font(b"wght", [100, 400, 900], hvar)
+    }
+
+    fn synthetic_axis_font(tag: &[u8; 4], range: [i32; 3], hvar: bool) -> Vec<u8> {
         let mut fvar = Vec::new();
         for value in [1_u16, 0, 16, 2, 1, 20, 0, 8] {
             fvar.extend_from_slice(&value.to_be_bytes());
         }
-        fvar.extend_from_slice(b"wght");
-        for value in [100_i32, 400, 900] {
+        fvar.extend_from_slice(tag);
+        for value in range {
             fvar.extend_from_slice(&(value << 16).to_be_bytes());
         }
         fvar.extend_from_slice(&[0, 0, 1, 0]);
@@ -2752,17 +2779,27 @@ mod tests {
         }
     }
 
+    fn weights(low: u16, high: u16) -> FaceRange {
+        FaceRange {
+            weights: Some((low, high)),
+            stretch: None,
+        }
+    }
+
     #[test]
     fn variable_instances_move_points_and_advances_with_gvar() {
         let face = Rc::new(FontFace::parse(synthetic_variable_font(false)).expect("font"));
         assert_eq!(face.weight_range(), (100, 900));
-        let heaviest = face.instance(weight(900), (100, 900));
+        let heaviest = face.instance(weight(900), weights(100, 900));
         assert!(!Rc::ptr_eq(&heaviest, &face));
         assert!(Rc::ptr_eq(
             &heaviest,
-            &face.instance(weight(900), (100, 900))
+            &face.instance(weight(900), weights(100, 900))
         ));
-        assert!(Rc::ptr_eq(&face.instance(weight(400), (100, 900)), &face));
+        assert!(Rc::ptr_eq(
+            &face.instance(weight(400), weights(100, 900)),
+            &face
+        ));
         assert_eq!(heaviest.weight(), 900);
         let corners = |face: &FontFace| {
             face.outline(1).expect("outline").contours[0]
@@ -2779,13 +2816,14 @@ mod tests {
             vec![(100.0, 0.0), (700.0, 0.0), (700.0, 750.0), (100.0, 750.0)]
         );
         assert_eq!(heaviest.advance(1, 1000.0), 700.0);
-        let middle = face.instance(weight(650), (100, 900));
+        let middle = face.instance(weight(650), weights(100, 900));
         assert_eq!(middle.advance(1, 1000.0), 650.0);
         assert_eq!(corners(&middle)[2], (650.0, 725.0));
 
         let hvar = Rc::new(FontFace::parse(synthetic_variable_font(true)).expect("font"));
         assert_eq!(
-            hvar.instance(weight(900), (100, 900)).advance(1, 1000.0),
+            hvar.instance(weight(900), weights(100, 900))
+                .advance(1, 1000.0),
             650.0
         );
     }
@@ -2797,8 +2835,8 @@ mod tests {
             None,
         );
         let variable = || Rc::new(FontFace::parse(synthetic_variable_font(false)).expect("font"));
-        fonts.add_web_face("Ranged", Some((400, 650)), false, Vec::new(), variable());
-        fonts.add_web_face("Open", None, false, Vec::new(), variable());
+        fonts.add_web_face("Ranged", weights(400, 650), false, Vec::new(), variable());
+        fonts.add_web_face("Open", FaceRange::default(), false, Vec::new(), variable());
         let ranged = intern_font_stack("Ranged");
         let open = intern_font_stack("Open");
         // 900 clamps to 650, halfway up the axis, and draws without synthetic bold
@@ -2812,10 +2850,46 @@ mod tests {
         };
         assert_eq!(fonts.measure("A", open, 1000.0, settings), 650.0);
 
-        let chosen = ChosenFace::new(&variable(), weight(900), (100, 900));
+        let chosen = ChosenFace::new(&variable(), weight(900), weights(100, 900));
         assert!(!chosen.synthetic_bold);
-        let ranged_light = ChosenFace::new(&variable(), weight(900), (100, 500));
+        let ranged_light = ChosenFace::new(&variable(), weight(900), weights(100, 500));
         assert!(ranged_light.synthetic_bold);
+    }
+
+    #[test]
+    fn font_stretch_picks_the_wdth_axis_and_the_nearest_face() {
+        let fonts = FontSet::new(
+            Rc::new(FontFace::parse(synthetic_font()).expect("font")),
+            None,
+        );
+        let add = |family, stretch, font| {
+            let used_for = FaceRange {
+                weights: None,
+                stretch,
+            };
+            let face = Rc::new(FontFace::parse(font).expect("font"));
+            fonts.add_web_face(family, used_for, false, Vec::new(), face);
+        };
+        let axis = || synthetic_axis_font(b"wdth", [75, 100, 125], false);
+        let width = |family, stretch| {
+            let style = FontStyle {
+                stretch,
+                ..FontStyle::NORMAL
+            };
+            fonts.measure("A", intern_font_stack(family), 1000.0, style)
+        };
+        add("Open", None, axis());
+        assert_eq!(width("Open", 10_000), 600.0);
+        assert_eq!(width("Open", 11_250), 650.0);
+        assert_eq!(width("Open", 20_000), 700.0);
+        add("Ranged", Some((10_000, 11_250)), axis());
+        assert_eq!(width("Ranged", 12_500), 650.0);
+        // the plain face is 600 wide, the axis at 125% 700
+        add("Pair", Some((7_500, 7_500)), synthetic_font());
+        add("Pair", Some((12_500, 12_500)), axis());
+        assert_eq!(width("Pair", 10_000), 600.0);
+        assert_eq!(width("Pair", 10_500), 700.0);
+        assert_eq!(width("Pair", 5_000), 600.0);
     }
 
     #[test]
@@ -3183,7 +3257,7 @@ mod tests {
         let cyrillic_count = cyrillic_loads.clone();
         fonts.add_lazy_web_face(
             "Lazy Face",
-            Some((400, 400)),
+            weights(400, 400),
             false,
             vec![(0x0400, 0x04ff)],
             Rc::new(move || {
@@ -3193,7 +3267,7 @@ mod tests {
         );
         fonts.add_lazy_web_face(
             "Lazy Face",
-            Some((400, 400)),
+            weights(400, 400),
             false,
             vec![(0x0000, 0x00ff)],
             Rc::new(move || {
@@ -3222,7 +3296,7 @@ mod tests {
         let count = attempts.clone();
         fonts.add_lazy_web_face(
             "Missing Face",
-            Some((400, 400)),
+            weights(400, 400),
             false,
             Vec::new(),
             Rc::new(move || {

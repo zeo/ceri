@@ -811,9 +811,10 @@ fn derived_shorthand(shorthand: &str, parts: Vec<String>) -> String {
             else {
                 return String::new();
             };
-            let stretch = FONT_WIDTHS
+            let stretch = crate::css::parse_font_stretch(stretch);
+            let stretch = crate::css::FONT_WIDTHS
                 .iter()
-                .find_map(|&(width, name)| (width == stretch).then_some(name));
+                .find_map(|&(name, width)| (Some(width) == stretch).then_some(name));
             let (Some(stretch), "normal" | "small-caps", "normal", "normal") = (
                 stretch,
                 variant.as_str(),
@@ -901,18 +902,6 @@ fn derived_shorthand(shorthand: &str, parts: Vec<String>) -> String {
         _ => shortest_sides(parts),
     }
 }
-
-const FONT_WIDTHS: &[(&str, &str)] = &[
-    ("100%", "normal"),
-    ("50%", "ultra-condensed"),
-    ("62.5%", "extra-condensed"),
-    ("75%", "condensed"),
-    ("87.5%", "semi-condensed"),
-    ("112.5%", "semi-expanded"),
-    ("125%", "expanded"),
-    ("150%", "extra-expanded"),
-    ("200%", "ultra-expanded"),
-];
 
 // the parts that differ from what leaving them out means
 fn said(parts: &[String], plain: &[&str]) -> String {
@@ -4405,6 +4394,10 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         "font-size" => px(font_size),
         "font-weight" => style.font_weight.0.to_string(),
         "font-style" => if style.italic { "italic" } else { "normal" }.to_string(),
+        "font-stretch" => {
+            let percent = css_number(f64::from(style.font_stretch) / 100.0);
+            format!("{percent}%")
+        }
         "font-family" => crate::font::font_stack_names(style.font_family).map_or_else(
             || "sans-serif".to_string(),
             |names| {
