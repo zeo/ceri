@@ -12914,13 +12914,22 @@ impl Stylesheet {
             style.line_height = Length::px(height);
         }
         // spacing in font units is measured in this element's font, and inherited in pixels
-        for length in [&mut style.letter_spacing, &mut style.text_indent] {
-            if !matches!(*length, Length::Px(_)) && !length.has_percent() {
-                let font_size = style
-                    .font_size
-                    .resolve(parent_font_size, parent_font_size)
-                    .unwrap_or(parent_font_size);
-                *length = Length::px(length.resolve(font_size, font_size).unwrap_or(0.0));
+        let in_font_units =
+            |length: Length| !matches!(length, Length::Px(_)) && !length.has_percent();
+        if in_font_units(style.letter_spacing) || in_font_units(style.text_indent) {
+            let font_size = style
+                .font_size
+                .resolve(parent_font_size, parent_font_size)
+                .unwrap_or(parent_font_size);
+            let _own_font = use_zero_font(
+                style.font_family,
+                crate::layout::font_style(&style, font_size),
+                crate::layout::used_line_height(&style, font_size),
+            );
+            for length in [&mut style.letter_spacing, &mut style.text_indent] {
+                if in_font_units(*length) {
+                    *length = Length::px(length.resolve(font_size, font_size).unwrap_or(0.0));
+                }
             }
         }
         if let Some(palette) = state.forced_colors.filter(|_| !style.keep_colors) {

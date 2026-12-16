@@ -281,9 +281,13 @@ pub struct LayoutBox {
     pub(crate) grid_tracks: Option<Rc<GridTracks>>,
 }
 
-// what moves a box away from where layout placed it, save for relative insets
+// what moves a box away from where layout placed it, save for relative insets, and what sets
+// its turn to paint apart from its place among its parent's children
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Placement {
+    // for a box out of the flow, which is kept after the children in flow: the index of the
+    // first positioned one among them that comes after it in the document
+    paints_before: Option<usize>,
     // a sticky box's insets, and the padding of the box around it, which it also keeps inside
     sticky: Option<(Edges, ResolvedEdges)>,
     // the part of the visual offset a translate makes, which offsetLeft and offsetTop leave out
@@ -306,6 +310,10 @@ impl LayoutBox {
         self.placement
             .as_ref()
             .map_or((0.0, 0.0), |placement| placement.translated)
+    }
+
+    fn paints_before(&self) -> Option<usize> {
+        self.placement.as_ref()?.paints_before
     }
 
     fn set_translated(&mut self, translated: (f32, f32)) {
@@ -1682,6 +1690,27 @@ impl<'a> Subject<'a> {
             node,
             generated: None,
         }
+    }
+
+    // the index given with the first of some boxes in document order that comes after this one
+    fn next_among(self, boxes: &[(usize, NodeId)]) -> Option<usize> {
+        let (last, _) = boxes.last()?;
+        let pseudo = self.generated.map(|(pseudo, _)| pseudo);
+        let comes_first = |&(_, other): &(usize, NodeId)| {
+            let inside = || self.document.ancestors(other).any(|node| node == self.node);
+            match self.document.tree_order(other, self.node) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => pseudo != Some(PseudoElement::Before),
+                std::cmp::Ordering::Greater => pseudo == Some(PseudoElement::After) && inside(),
+            }
+        };
+        // most boxes out of the flow come after everything in it
+        if comes_first(&(*last, boxes.last()?.1)) {
+            return None;
+        }
+        boxes
+            .get(boxes.partition_point(comes_first))
+            .map(|&(index, _)| index)
     }
 
     fn element(self) -> Option<&'a Element> {
@@ -7192,10 +7221,7 @@ fn append_positioned_with_static_to(
         if child.has_sticky {
             layout.has_sticky = true;
         }
-        if child.creates_stacking_context
-            || child.paints_positioned()
-            || child.has_stacking_descendant
-        {
+        if child.paints_in_layers() {
             layout.has_stacking_descendant = true;
         }
         if child.has_backdrop_filter {
@@ -7428,6 +7454,12 @@ fn append_positioned_nodes_with_static(
         style_state,
         track_viewport,
     } = context;
+    let stacked = children
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| !child.position.is_out_of_flow() && child.paints_in_layers())
+        .map(|(index, child)| (index, child.node))
+        .collect::<Vec<_>>();
     for (node, static_spot) in nodes {
         let before_style = crate::css::moment_reports();
         let style = stylesheet.style_for_rc(node.style_context(&parent, style_state));
@@ -7486,6 +7518,13 @@ fn append_positioned_nodes_with_static(
                     0.0
                 };
                 settle_static(&mut layout, &style, (x - width, y));
+            }
+            let paints_before = node.next_among(&stacked);
+            if layout.paints_before() != paints_before {
+                Rc::make_mut(&mut layout)
+                    .placement
+                    .get_or_insert_default()
+                    .paints_before = paints_before;
             }
             children.push(layout);
         }
@@ -8185,8 +8224,16 @@ fn collect_stacking_contexts<'a>(
     }
     let visual_offset = visual_offset_for(layout, ancestor_offset);
     let child_clip = stacking_child_clip(layout, clip, visual_offset);
-    for_each_paint_order(&layout.children, |index| {
-        let child = &layout.children[index];
+    let children = &layout.children;
+    let mut in_tree_order = (0..children.len()).collect::<Vec<_>>();
+    if children.iter().any(|child| child.paints_before().is_some()) {
+        in_tree_order.sort_by_key(|&index| match children[index].paints_before() {
+            Some(next) => (next, false),
+            None => (index, true),
+        });
+    }
+    for index in in_tree_order {
+        let child = &children[index];
         let child_order = *order;
         *order += 1;
         // a positioned box that makes no context of its own still paints with the contexts
@@ -8212,7 +8259,7 @@ fn collect_stacking_contexts<'a>(
                 clippers.pop();
             }
         }
-    });
+    }
 }
 
 fn stacking_child_clip(
@@ -8240,6 +8287,11 @@ impl LayoutBox {
     pub(crate) fn paints_positioned(&self) -> bool {
         self.position != Position::Static && !self.creates_stacking_context && !self.inline
     }
+
+    // whether the box, or one in it, paints apart from the content in flow
+    fn paints_in_layers(&self) -> bool {
+        self.creates_stacking_context || self.paints_positioned() || self.has_stacking_descendant
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -8261,9 +8313,7 @@ fn child_flags(children: &[Rc<LayoutBox>]) -> ChildFlags {
     for child in children {
         flags.has_child_shift |= child.has_child_shift;
         flags.has_sticky |= child.has_sticky;
-        flags.has_stacking_descendant |= child.creates_stacking_context
-            || child.paints_positioned()
-            || child.has_stacking_descendant;
+        flags.has_stacking_descendant |= child.paints_in_layers();
         flags.has_backdrop_filter |= child.has_backdrop_filter;
         flags.has_blend_descendant |= child.mix_blend_mode != crate::css::BlendMode::Normal
             || (!child.creates_stacking_context && child.has_blend_descendant);

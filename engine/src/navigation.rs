@@ -13095,6 +13095,30 @@ bb</pre>
             "<div style='position:relative;width:100px;height:100px'>{over}<div style='height:100px;background:red'></div></div>"
         );
         assert_eq!(pixel_and_hit(&page), blue);
+        // and under a positioned one that comes after it, whatever lays the two out
+        let under = "<span style='position:absolute;inset:0;background:red'></span>";
+        let later = "<div id='over' style='position:relative;height:100px;background:blue'></div>";
+        for (display, body) in [
+            ("block", format!("{under}{later}")),
+            ("flex; flex-direction:column", format!("{under}{later}")),
+            ("grid", format!("{under}{later}")),
+            ("block", format!("<b>{under}</b>{later}")),
+            (
+                "block",
+                format!("<div style='float:left;position:relative'>{under}</div>{later}"),
+            ),
+            (
+                "block",
+                format!("<div style='position:relative'></div>{under}<div>{later}</div>"),
+            ),
+            ("block", format!("<i></i>{later}")),
+        ] {
+            let page = format!(
+                "<style>i::before {{ content: ''; position: absolute; inset: 0; background: red }}</style>
+                 <div style='position:relative;width:100px;height:100px;display:{display}'>{body}</div>"
+            );
+            assert_eq!(pixel_and_hit(&page), blue, "{body}");
+        }
     }
 
     #[test]
