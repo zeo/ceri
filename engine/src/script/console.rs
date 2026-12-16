@@ -422,7 +422,7 @@ impl ScriptRuntime {
             M::GroupEnd => self.console_depth = self.console_depth.saturating_sub(1),
             M::Time => {
                 let label = label();
-                self.console_timers.insert(label, self.clock);
+                self.console_timers.insert(label, self.page_time.now());
             }
             M::TimeLog | M::TimeEnd => {
                 let label = label();
@@ -433,7 +433,7 @@ impl ScriptRuntime {
                 };
                 let (kind, text) = match started {
                     Some(started) => {
-                        let elapsed = self.clock.saturating_sub(started);
+                        let elapsed = geometry::css_number(self.page_time.now() - started);
                         let kind = if method == M::TimeEnd {
                             "timeEnd"
                         } else {

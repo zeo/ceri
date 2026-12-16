@@ -1818,11 +1818,11 @@ pub struct ScriptRuntime {
     console_depth: usize,
     inspector: inspector::Inspector,
     debugger: debugger::Debugger,
-    console_timers: HashMap<String, u64>,
+    console_timers: HashMap<String, f64>,
     console_counts: HashMap<String, u64>,
     // wall-clock milliseconds when the page clock started
     time_origin: f64,
-    wall_started: std::time::Instant,
+    page_time: dates::PageTime,
     time_zone: Rc<dyn dates::TimeZone>,
     // the locale Intl and navigator.language fall back to
     locale: String,
@@ -2842,6 +2842,8 @@ struct ScheduledTask {
 }
 
 const MAX_TASKS_PER_ADVANCE: usize = 10_000;
+// how far back, in milliseconds, the missed turns of an interval are made up for
+const INTERVAL_CATCH_UP: u64 = 1_000;
 const MAX_MICROTASKS_PER_DRAIN: usize = 1 << 20;
 const RUNTIME_INFO_REQUEST: &str = r#"{"method":"runtimeInfo","version":1}"#;
 
@@ -3208,10 +3210,8 @@ impl ScriptRuntime {
             debugger: debugger::Debugger::default(),
             console_timers: HashMap::default(),
             console_counts: HashMap::default(),
-            time_origin: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0.0, |elapsed| elapsed.as_millis() as f64),
-            wall_started: std::time::Instant::now(),
+            time_origin: dates::system_milliseconds(),
+            page_time: dates::PageTime::new(),
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
             host_runtime_info,
@@ -5673,7 +5673,7 @@ impl ScriptRuntime {
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: tick");
-        let target = self.clock.saturating_add(milliseconds);
+        let target = self.page_time.step(self.clock, milliseconds, one_frame);
         let mut executed = 0;
         // the first task id an animation frame asked for during this frame would have
         let mut next_frame = None;
@@ -5689,6 +5689,9 @@ impl ScriptRuntime {
             }
             let task = self.tasks.remove(index);
             self.clock = self.clock.max(task.due);
+            if !one_frame {
+                self.page_time.reached = self.clock;
+            }
             let arguments = match task.kind {
                 TaskKind::Timeout | TaskKind::Interval(_) => task.arguments.clone(),
                 TaskKind::AnimationFrame => vec![Value::Number(self.clock as f64)],
@@ -5696,10 +5699,12 @@ impl ScriptRuntime {
             };
             let callback = task.callback.clone();
             if let TaskKind::Interval(period) = task.kind {
-                self.tasks.push(ScheduledTask {
-                    due: task.due.saturating_add(period.max(1)),
-                    ..task
-                });
+                let mut due = task.due.saturating_add(period.max(1));
+                // a machine that slept for hours does not run an interval for each of them
+                if one_frame {
+                    due = due.max(target.saturating_sub(INTERVAL_CATCH_UP));
+                }
+                self.tasks.push(ScheduledTask { due, ..task });
             }
             let _profile = crate::profile::scope("script: callback");
             let prev_gc = self.gc_safepoint_allowed;
@@ -5713,6 +5718,7 @@ impl ScriptRuntime {
             executed += 1;
         }
         self.clock = target;
+        self.page_time.reached = target;
         self.pump_view_transition()?;
         {
             let _profile = crate::profile::scope("script: cycles");
@@ -13867,11 +13873,15 @@ impl ScriptRuntime {
             TaskKind::Interval(_) => TaskKind::Interval(delay),
             kind => kind,
         };
+        let from = match kind {
+            TaskKind::Timeout | TaskKind::Interval(_) => self.timers_from(),
+            TaskKind::AnimationFrame | TaskKind::Idle => self.clock,
+        };
         let id = self.next_task_id;
         self.next_task_id = self.next_task_id.saturating_add(1);
         self.tasks.push(ScheduledTask {
             id,
-            due: self.clock.saturating_add(delay),
+            due: from.saturating_add(delay),
             callback,
             arguments: arguments.into_iter().skip(2).collect(),
             kind,
@@ -20600,7 +20610,7 @@ impl ScriptRuntime {
             console_timers: _,
             console_counts: _,
             time_origin: _,
-            wall_started: _,
+            page_time: _,
             time_zone: _,
             locale: _,
             host_runtime_info: _,

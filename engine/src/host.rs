@@ -1394,6 +1394,7 @@ fn run_live_engine_worker(
             .into_iter()
             .chain(quiet.filter(|quiet| !quiet.is_zero()))
             .min();
+        let waiting = Instant::now();
         let command = match held.take().or_else(|| queued.borrow_mut().pop_front()) {
             Some(command) => Some(command),
             None => match wait {
@@ -1413,6 +1414,7 @@ fn run_live_engine_worker(
                 },
             },
         };
+        let waited = waiting.elapsed().as_millis() as u64;
         // only the newest of a run of queued pointer moves matters, so a fast mouse cannot
         // queue more work than one frame needs
         let command = match command {
@@ -1456,14 +1458,14 @@ fn run_live_engine_worker(
                         .as_ref()
                         .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
         if !skip_pre_tick {
-            let raw_elapsed = last_tick.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let max_step = if last_frame.is_none() { 50 } else { 100 };
-            let elapsed = raw_elapsed.min(max_step);
-            if raw_elapsed > max_step {
-                last_tick = Instant::now();
+            let gone = last_tick.elapsed().as_millis() as u64;
+            last_tick += Duration::from_millis(gone);
+            // until the page first shows, its timers are not charged for what loading it took
+            let elapsed = if last_frame.is_none() {
+                gone.min(waited.max(50))
             } else {
-                last_tick += Duration::from_millis(elapsed);
-            }
+                gone
+            };
             // the clock starts with the first page
             if host.browser.current_url().is_some()
                 && let Err(error) = host.tick(elapsed)
@@ -7053,6 +7055,50 @@ mod tests {
         host.input(InputEvent::AdvanceTime(100))
             .expect("the clock should advance");
         assert_eq!(seen(&mut host), "108,10");
+    }
+
+    #[test]
+    fn a_timer_in_an_idle_window_fires_when_it_is_due_by_the_clocks_script_reads() {
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 240.0,
+                height: 160.0,
+            },
+            || {
+                Ok(Browser::new(bundle(
+                    "<p>idle</p><script>const now = performance.now(), date = Date.now(); let fired = 'waiting'; setTimeout(() => { fired = [performance.now() - now, Date.now() - date].map((gone) => gone >= 799 && gone < 1200).join(); }, 800);</script>",
+                )))
+            },
+            Arc::new(|| {}),
+        )
+        .expect("a live worker");
+        worker
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        let mut asked = None;
+        let mut answer = String::new();
+        let began = std::time::Instant::now();
+        while answer.is_empty() && began.elapsed().as_secs() < 10 {
+            for event in worker.poll() {
+                match event {
+                    EngineWorkerEvent::Navigated { .. } => {
+                        worker.render().expect("render");
+                    }
+                    EngineWorkerEvent::Evaluated {
+                        id,
+                        result: Ok(text),
+                    } if Some(id) == asked => answer = text,
+                    _ => {}
+                }
+            }
+            // asking wakes the page, so it is asked once and after the timer is due
+            if asked.is_none() && began.elapsed().as_millis() > 1500 {
+                asked = worker.evaluate("fired".to_string()).ok();
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        worker.shutdown();
+        assert_eq!(answer, "true,true");
     }
 
     #[test]

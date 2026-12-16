@@ -10115,12 +10115,14 @@ r.join('|')"#
             r#"<p id="status">idle</p><script>
                 const seen = [];
                 performance.mark("start");
+                const start = performance.now(), date = Date.now();
+                while (performance.now() - start < 2 || Date.now() === date);
                 setTimeout(() => {
                     performance.mark("end");
                     const measure = performance.measure("span", "start", "end");
-                    seen.push(performance.now(), measure.duration, performance.getEntriesByType("mark").length, typeof performance.timeOrigin);
+                    seen.push(performance.now() >= 25, measure.duration > 2 && measure.duration <= performance.now(), performance.getEntriesByType("mark").length, typeof performance.timeOrigin);
                     requestIdleCallback((deadline) => {
-                        seen.push("idle:" + deadline.timeRemaining() + ":" + deadline.didTimeout);
+                        const left = deadline.timeRemaining(); seen.push("idle:" + (left > 0 && left <= 50) + ":" + deadline.didTimeout);
                         document.getElementById("status").textContent = seen.join(",");
                     });
                     cancelIdleCallback(requestIdleCallback(() => seen.push("cancelled")));
@@ -10142,7 +10144,7 @@ r.join('|')"#
         let status = document.find_element_by_id("status").expect("status");
         assert_eq!(
             document.element_text_content(status).as_deref(),
-            Some("ping:3:true,true,false,25,25,2,number,idle:50:false")
+            Some("ping:3:true,true,false,true,true,2,number,idle:true:false")
         );
     }
 

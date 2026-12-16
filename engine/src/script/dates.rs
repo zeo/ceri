@@ -543,10 +543,76 @@ fn argument(arguments: &[Value], index: usize) -> Value {
     arguments.get(index).cloned().unwrap_or(Value::Undefined)
 }
 
+pub(super) fn system_milliseconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+}
+
+// the page clock as script reads it, which goes on while a script runs: where the clock was
+// last moved to, and the real time gone since
+pub(super) struct PageTime {
+    pub(super) reached: u64,
+    since: std::time::Instant,
+    // a window moves the clock by the time that has gone, where a host that steps it decides
+    // what time it is
+    live: bool,
+    // the latest time read, which no later read comes before
+    read: std::cell::Cell<f64>,
+}
+
+impl PageTime {
+    pub(super) fn new() -> Self {
+        Self {
+            reached: 0,
+            since: std::time::Instant::now(),
+            live: false,
+            read: std::cell::Cell::new(0.0),
+        }
+    }
+
+    // where the clock gets to from `clock` by a step of some milliseconds
+    pub(super) fn step(&mut self, clock: u64, milliseconds: u64, live: bool) -> u64 {
+        let mut target = clock.saturating_add(milliseconds);
+        self.reached = clock;
+        if live {
+            // a window leaves out what loading took, which script may have seen go by
+            target = target.max(self.read.get() as u64);
+            self.reached = target;
+        }
+        self.live = live;
+        self.since = std::time::Instant::now();
+        target
+    }
+
+    pub(super) fn gone(&self) -> f64 {
+        self.since.elapsed().as_micros() as f64 / 1000.0
+    }
+
+    pub(super) fn now(&self) -> f64 {
+        let now = (self.reached as f64 + self.gone()).max(self.read.get());
+        self.read.set(now);
+        now
+    }
+}
+
 impl ScriptRuntime {
-    // the current time: the wall clock at startup plus simulated ticks and live wall elapsed time
     pub(super) fn now_milliseconds(&self) -> f64 {
-        self.time_origin + self.clock as f64 + self.wall_started.elapsed().as_millis() as f64
+        if self.page_time.live {
+            system_milliseconds()
+        } else {
+            self.time_origin + self.page_time.now().floor()
+        }
+    }
+
+    // what a timer set now counts its delay from: the script setting it in a window may have
+    // run for a while
+    pub(super) fn timers_from(&self) -> u64 {
+        if self.page_time.live {
+            self.page_time.now() as u64
+        } else {
+            self.clock
+        }
     }
 
     fn offset_ms(&self, utc: f64) -> f64 {

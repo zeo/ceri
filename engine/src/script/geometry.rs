@@ -3307,7 +3307,6 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
-        let now = self.clock as f64;
         Ok(match method {
             WindowMethod::GetComputedStyle => match first.resolve() {
                 Value::Element(handle) => match arguments.get(1).map(Value::resolve) {
@@ -3387,7 +3386,7 @@ impl ScriptRuntime {
             WindowMethod::ComputedStyleTrap(trap, node, pseudo) => {
                 self.call_computed_style_trap(trap, node, pseudo, first, &arguments)?
             }
-            WindowMethod::PerformanceNow => Value::Number(now),
+            WindowMethod::PerformanceNow => Value::Number(self.page_time.now()),
             WindowMethod::VisualViewport(name) => {
                 let (left, top) = self.document_scroll_offset();
                 Value::Number(f64::from(match name {
@@ -3409,7 +3408,7 @@ impl ScriptRuntime {
             | WindowMethod::PerformanceEntriesByType
             | WindowMethod::PerformanceClearMarks
             | WindowMethod::PerformanceClearMeasures => {
-                self.call_performance_method(method, first, now, &arguments)?
+                self.call_performance_method(method, first, self.page_time.now(), &arguments)?
             }
             WindowMethod::RequestIdleCallback => {
                 if !is_callable(&first) {
@@ -3424,7 +3423,9 @@ impl ScriptRuntime {
                 self.tasks.retain(|task| task.id != id);
                 Value::Undefined
             }
-            WindowMethod::IdleTimeRemaining => Value::Number(IDLE_PERIOD),
+            WindowMethod::IdleTimeRemaining => {
+                Value::Number((IDLE_PERIOD - self.page_time.gone()).max(0.0))
+            }
             WindowMethod::NavigationTimingJson => self.navigation_timing_json(),
         })
     }

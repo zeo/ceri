@@ -642,7 +642,7 @@ impl ScriptRuntime {
                 self.next_task_id = self.next_task_id.saturating_add(1);
                 self.tasks.push(ScheduledTask {
                     id,
-                    due: self.clock.saturating_add(delay),
+                    due: self.timers_from().saturating_add(delay),
                     callback: Value::builtin(Builtin::native(native(NavFunction::RunTask(
                         task.clone(),
                     )))),
