@@ -782,6 +782,9 @@ impl ScriptRuntime {
         {
             return Ok(true);
         }
+        if self.is_select(focused) {
+            return self.press_select_key(focused, key, modifiers);
+        }
         if !self.is_text_control(focused) {
             return Ok(!command && !modifiers.alt && self.press_control(focused, key)?);
         }

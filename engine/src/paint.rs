@@ -371,6 +371,24 @@ impl Canvas {
         canvas
     }
 
+    // a copy with an opaque canvas of the same scale laid over it, its corner at a layout point
+    pub(crate) fn stamped(&self, over: &Self, x: f32, y: f32) -> Self {
+        let mut canvas = self.clone();
+        let at = |point: f32, limit: u32| ((point * self.scale).round().max(0.0) as u32).min(limit);
+        let (left, top) = (at(x, self.width), at(y, self.height));
+        let columns = over.width.min(self.width - left) as usize * 4;
+        for row in 0..over.height.min(self.height - top) {
+            let from = (row * over.width) as usize * 4;
+            let to = ((top + row) * self.width + left) as usize * 4;
+            canvas.pixels[to..to + columns].copy_from_slice(&over.pixels[from..from + columns]);
+        }
+        canvas.revision = Revision {
+            id: next_revision(),
+            changed: None,
+        };
+        canvas
+    }
+
     fn fill_rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: Color) {
         self.fill_snapped(x, y, width, height, color, [0, self.width, 0, self.height]);
     }

@@ -961,6 +961,7 @@ static INTERFACES: &[Interface] = &[
             ("add", Method(1)),
             ("item", Method(1)),
             ("selectedOptions", ReadOnly),
+            ("showPicker", Method(0)),
             ("type", ReadOnly),
             ("labels", ReadOnly),
             ("disabled", ReadWrite),

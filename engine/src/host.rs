@@ -626,6 +626,8 @@ pub struct EngineHost {
     last_press: Option<Press>,
     // the press in progress went to a drag region, so its release and click stay out of the page
     region_press: bool,
+    // a press was let go on a select's menu, so the click that follows isn't the page's
+    menu_release: bool,
     // where a primary press on a draggable element began, until it moves far enough to drag
     drag_press: Option<(f32, f32, crate::dom::NodeId)>,
     // the frames go to a presenter that can show videos under the canvas
@@ -1952,6 +1954,7 @@ impl EngineHost {
             ticking: false,
             last_press: None,
             region_press: false,
+            menu_release: false,
             drag_press: None,
             planes: false,
             smooth_scroll: None,
@@ -2152,6 +2155,12 @@ impl EngineHost {
             _ if picked => InputResult {
                 handled: true,
                 frame_requested: true,
+                ..InputResult::default()
+            },
+            _ if self.menu_input(&event)? => InputResult {
+                handled: true,
+                frame_requested: true,
+                cursor: Some(crate::css::Cursor::Default),
                 ..InputResult::default()
             },
             InputEvent::Resize(viewport) => {
@@ -2502,6 +2511,7 @@ impl EngineHost {
             }
         };
         self.pump_workers()?;
+        self.dirty |= self.browser.settle_menu()?;
         // state changes may start a transition, which needs frames until it finishes
         let transitioning = self.browser.sample_transitions(self.viewport)?;
         self.dirty |= result.frame_requested
@@ -2530,8 +2540,67 @@ impl EngineHost {
         })
     }
 
+    // whether the open menu of a select takes an input, which then never reaches the page
+    fn menu_input(&mut self, event: &InputEvent) -> Result<bool, NavigationError> {
+        // the click that follows a release on the menu
+        if matches!(event, InputEvent::Click { .. }) {
+            return Ok(std::mem::take(&mut self.menu_release));
+        }
+        if matches!(event, InputEvent::PointerDown { .. }) {
+            self.menu_release = false;
+        }
+        if !self.browser.menu_is_open() {
+            return Ok(false);
+        }
+        Ok(match event {
+            InputEvent::PointerMove { x, y } => self.browser.point_menu(*x, *y),
+            InputEvent::PointerDown { x, y, .. } => self.browser.press_menu(*x, *y)?,
+            InputEvent::PointerUp { x, y, button } if *button == PointerButton::Primary => {
+                let pressed = self.pointer_buttons & button_mask(*button) != 0;
+                self.menu_release = self.browser.release_on_menu(*x, *y, pressed)?;
+                if self.menu_release {
+                    self.pointer_buttons &= !button_mask(*button);
+                }
+                self.menu_release
+            }
+            InputEvent::Scroll { x, y, delta_y, .. }
+            | InputEvent::SmoothScroll { x, y, delta_y, .. } => {
+                self.browser.scroll_menu(*x, *y, *delta_y)
+            }
+            InputEvent::KeyDown { key } => {
+                self.browser.press_menu_key(key, KeyModifiers::default())?;
+                true
+            }
+            InputEvent::KeyDownWithModifiers { key, modifiers } => {
+                self.browser.press_menu_key(key, *modifiers)?;
+                true
+            }
+            InputEvent::Key {
+                key,
+                modifiers,
+                pressed,
+                ..
+            } => {
+                if *pressed {
+                    self.browser.press_menu_key(key, *modifiers)?;
+                }
+                true
+            }
+            InputEvent::TextInput { .. }
+            | InputEvent::CompositionUpdate { .. }
+            | InputEvent::CompositionCommit { .. }
+            | InputEvent::CompositionCancel => true,
+            InputEvent::Blur => {
+                self.browser.dismiss_menu()?;
+                false
+            }
+            _ => false,
+        })
+    }
+
     pub fn render(&mut self) -> Result<Option<Frame>, NavigationError> {
         self.pump_workers()?;
+        self.dirty |= self.browser.settle_menu()?;
         if !self.is_dirty() {
             return Ok(None);
         }
@@ -5215,6 +5284,372 @@ mod tests {
             modifiers,
         })
         .expect("key should be accepted");
+    }
+
+    // a select at the top left whose events, each with what is selected, join up in `out`
+    fn select_host(attributes: &str, options: &str) -> EngineHost {
+        prose_host(
+            &format!(
+                "<style>body {{ margin: 0; height: 900px }} #s {{ position: absolute; left: 0; top: 0; width: 200px; font: 16px/20px Arial }}</style><select id=s {attributes}>{options}</select><script>const out = []; const s = document.getElementById('s'); const v = () => [...s.selectedOptions].map((o) => o.value).join('+') || '-'; for (const t of ['mousedown', 'mouseup', 'click', 'keydown', 'input', 'change', 'blur']) s.addEventListener(t, () => out.push(t + ':' + v())); const said = () => out.splice(0).join(' ');</script>"
+            ),
+            400.0,
+            300.0,
+        )
+        .0
+    }
+
+    const FRUIT: &str = "<option>apple<option disabled>bad<option>bee<option>berry<option>cat<option>dog<option>egg<option>fig<option>goat<option>hen<option>ink<option>jam";
+
+    fn said(host: &mut EngineHost, script: &str) -> String {
+        host.browser_mut()
+            .evaluate_script(script)
+            .expect("script should run")
+    }
+
+    fn keys(host: &mut EngineHost, keys: &str) {
+        for key in keys.split(' ') {
+            let (modifier, key) = key.split_once('+').unwrap_or(("", key));
+            let modifiers = KeyModifiers {
+                shift: modifier == "shift",
+                control: modifier == "ctrl",
+                alt: modifier == "alt",
+                meta: false,
+            };
+            chord(host, if key == "Space" { " " } else { key }, modifiers);
+        }
+    }
+
+    // every expectation in these is what edge logs for the same keys and presses
+    #[test]
+    fn keys_step_a_closed_select() {
+        let mut host = select_host("", FRUIT);
+        for (pressed, expected) in [
+            ("ArrowDown", "dog"),
+            ("ArrowUp", "berry"),
+            ("ArrowRight", "dog"),
+            ("ArrowLeft", "berry"),
+            ("Home", "apple"),
+            ("End", "jam"),
+            ("PageDown", "fig"),
+            ("PageUp", "apple"),
+        ] {
+            said(&mut host, "s.value = 'cat'; s.focus(); said()");
+            keys(&mut host, pressed);
+            assert_eq!(
+                said(&mut host, "said()"),
+                format!("keydown:cat input:{expected} change:{expected}"),
+                "{pressed}"
+            );
+        }
+        said(&mut host, "s.value = 'apple'; said()");
+        keys(&mut host, "b");
+        assert_eq!(said(&mut host, "v()"), "bee");
+        keys(&mut host, "e r");
+        assert_eq!(said(&mut host, "v()"), "berry");
+        host.input(InputEvent::AdvanceTime(1500))
+            .expect("time passes");
+        keys(&mut host, "b b");
+        assert_eq!(said(&mut host, "v()"), "berry");
+        said(&mut host, "s.onkeydown = (e) => e.preventDefault()");
+        keys(&mut host, "End");
+        assert_eq!(said(&mut host, "v()"), "berry");
+    }
+
+    #[test]
+    fn a_menu_chooses_by_keys_and_keeps_them_from_the_page() {
+        let mut host = select_host("", FRUIT);
+        for (pressed, expected) in [
+            (
+                "Space ArrowDown ArrowDown Enter",
+                "input:dog change:dog click:dog",
+            ),
+            (
+                "Enter ArrowDown Tab",
+                "input:berry change:berry click:berry",
+            ),
+            ("F4 ArrowDown ArrowDown Escape", "input:dog change:dog"),
+            ("Enter Enter", "click:bee"),
+            (
+                "alt+ArrowDown ArrowUp alt+ArrowUp",
+                "input:apple change:apple",
+            ),
+            (
+                "Enter ArrowDown Space ArrowLeft F4 Enter",
+                "input:berry change:berry click:berry",
+            ),
+            ("Enter PageDown Enter", "input:jam change:jam click:jam"),
+            ("Enter Home Enter", "input:apple change:apple click:apple"),
+            ("Enter c Enter", "input:cat change:cat click:cat"),
+        ] {
+            let start = if pressed.starts_with("Space") || pressed.starts_with("F4") {
+                "berry"
+            } else {
+                "bee"
+            };
+            said(
+                &mut host,
+                &format!("s.value = '{start}'; s.focus(); said()"),
+            );
+            keys(&mut host, pressed);
+            assert_eq!(
+                said(&mut host, "said()"),
+                format!("keydown:{start} {expected}"),
+                "{pressed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_opens_a_menu_over_the_page_and_another_closes_it() {
+        let mut host = select_host("", FRUIT);
+        let closed = host.render().expect("renders").expect("a frame");
+        let page = said(
+            &mut host,
+            "JSON.stringify(document.body.getBoundingClientRect())",
+        );
+        let on_select = (50.0, 8.0);
+        press(&mut host, on_select);
+        release(&mut host, on_select);
+        assert_eq!(
+            said(&mut host, "said()"),
+            "mousedown:apple mouseup:apple click:apple"
+        );
+        let open = host.render().expect("renders").expect("a frame");
+        let pixel = |frame: &Frame, x: usize, y: usize| {
+            let canvas = &frame.canvas;
+            let at = (y * canvas.width() as usize + x) * 4;
+            <[u8; 4]>::try_from(&canvas.rgba_pixels()[at..at + 4]).expect("a pixel")
+        };
+        assert_eq!(pixel(&closed, 150, 60), [255; 4]);
+        assert_ne!(pixel(&closed, 150, 25), pixel(&open, 150, 25));
+        assert_eq!(
+            said(
+                &mut host,
+                "JSON.stringify(document.body.getBoundingClientRect())"
+            ),
+            page
+        );
+        assert_eq!(
+            said(&mut host, "document.elementFromPoint(50, 60).localName"),
+            "body"
+        );
+
+        // the third row of the menu, which starts under the select
+        let row = said(&mut host, "s.offsetHeight")
+            .parse::<f32>()
+            .expect("a height")
+            + 1.0
+            + 22.0 * 2.5;
+        drag(&mut host, (50.0, row));
+        press(&mut host, (50.0, row));
+        release(&mut host, (50.0, row));
+        assert_eq!(said(&mut host, "said()"), "input:bee change:bee click:bee");
+        let chosen = host.render().expect("renders").expect("a frame");
+        assert_eq!(pixel(&chosen, 150, 60), [255; 4]);
+
+        press(&mut host, on_select);
+        release(&mut host, on_select);
+        press(&mut host, on_select);
+        release(&mut host, on_select);
+        said(&mut host, "said()");
+        keys(&mut host, "ArrowDown");
+        assert_eq!(
+            said(&mut host, "said()"),
+            "keydown:bee input:berry change:berry"
+        );
+
+        // held from the select into the menu and let go there
+        press(&mut host, on_select);
+        drag(&mut host, (50.0, row));
+        release(&mut host, (50.0, row));
+        assert_eq!(
+            said(&mut host, "said()"),
+            "mousedown:berry mouseup:berry input:bee change:bee click:bee"
+        );
+
+        said(
+            &mut host,
+            "s.blur(); s.onmousedown = (e) => e.preventDefault(); said()",
+        );
+        press(&mut host, on_select);
+        release(&mut host, on_select);
+        keys(&mut host, "ArrowDown");
+        assert_eq!(
+            said(&mut host, "said()"),
+            "mousedown:bee mouseup:bee click:bee"
+        );
+    }
+
+    #[test]
+    fn a_menu_follows_its_select_and_closes_without_it() {
+        let mut host = select_host("", FRUIT);
+        let choose = |host: &mut EngineHost, between: &str| {
+            said(host, "s.value = 'cat'; s.focus(); said()");
+            keys(host, "Enter ArrowDown");
+            said(host, between);
+            host.render().expect("renders");
+            keys(host, "Enter");
+            said(host, "said()")
+        };
+        assert_eq!(
+            choose(&mut host, "s.value = 'jam'"),
+            "keydown:cat input:dog change:dog click:dog"
+        );
+        assert_eq!(
+            choose(
+                &mut host,
+                "s.options[0].remove(); s.options[4].text = 'DOG'; 0"
+            ),
+            "keydown:cat input:egg change:egg click:egg".replace("egg", "DOG")
+        );
+        said(&mut host, "s.options[4].text = 'dog'; 0");
+        assert_eq!(
+            choose(&mut host, "s.blur()"),
+            "keydown:cat blur:cat input:dog change:dog"
+        );
+        // the menu is gone by the last key, which the select itself gets
+        for gone in ["s.disabled = true", "s.style.display = 'none'"] {
+            assert_eq!(
+                choose(&mut host, gone),
+                "keydown:cat input:dog change:dog keydown:dog",
+                "{gone}"
+            );
+            said(&mut host, "s.disabled = false; said()");
+        }
+    }
+
+    #[test]
+    fn show_picker_opens_a_menu_only_after_a_gesture() {
+        let mut host = select_host("", FRUIT);
+        let show = "(() => { try { s.showPicker(); return 'shown' } catch (error) { return error.name } })()";
+        assert_eq!(said(&mut host, show), "NotAllowedError");
+        press(&mut host, (300.0, 200.0));
+        release(&mut host, (300.0, 200.0));
+        assert_eq!(said(&mut host, show), "shown");
+        host.render().expect("renders");
+        keys(&mut host, "ArrowDown Enter");
+        assert_eq!(said(&mut host, "said()"), "input:bee change:bee click:bee");
+        assert_eq!(
+            said(
+                &mut host,
+                "s.disabled = true; document.createElement('input').showPicker"
+            ),
+            "undefined"
+        );
+        assert_eq!(said(&mut host, show), "InvalidStateError");
+    }
+
+    // the option that draws a word in a list box
+    fn option_point(host: &mut EngineHost, value: &str) -> (f32, f32) {
+        let at = said(
+            host,
+            &format!(
+                "{{ const r = [...s.options].find((o) => o.value === '{value}').getBoundingClientRect(); r.x + 9 + ',' + (r.y + r.height / 2) }}"
+            ),
+        );
+        let (x, y) = at.split_once(',').expect("a point");
+        (x.parse().expect("a number"), y.parse().expect("a number"))
+    }
+
+    #[test]
+    fn a_list_box_chooses_by_presses_drags_and_keys() {
+        let mut host = select_host("size=6", FRUIT);
+        let bee = option_point(&mut host, "bee");
+        let cat = option_point(&mut host, "cat");
+        let bad = option_point(&mut host, "bad");
+        press(&mut host, bee);
+        assert_eq!(said(&mut host, "said()"), "mousedown:-");
+        release(&mut host, bee);
+        assert_eq!(
+            said(&mut host, "said()"),
+            "mouseup:bee input:bee change:bee click:bee"
+        );
+        press(&mut host, bee);
+        release(&mut host, bee);
+        assert_eq!(
+            said(&mut host, "said()"),
+            "mousedown:bee mouseup:bee click:bee"
+        );
+        press(&mut host, bee);
+        drag(&mut host, cat);
+        release(&mut host, cat);
+        assert_eq!(
+            said(&mut host, "said().replace(/ click.*/, '')"),
+            "mousedown:bee mouseup:cat input:cat change:cat"
+        );
+        press(&mut host, bad);
+        release(&mut host, bad);
+        assert_eq!(said(&mut host, "said(), v()"), "cat");
+        for (pressed, expected) in [
+            ("ArrowDown", "keydown:cat input:dog change:dog"),
+            ("ArrowUp", "keydown:cat input:berry change:berry"),
+            ("ArrowRight", "keydown:cat"),
+            ("Home", "keydown:cat input:apple change:apple"),
+            ("End", "keydown:cat input:jam change:jam"),
+            ("PageDown", "keydown:cat input:hen change:hen"),
+            ("PageUp", "keydown:cat input:apple change:apple"),
+            ("Space", "keydown:cat"),
+            ("b", "keydown:cat change:bee"),
+        ] {
+            said(&mut host, "s.value = 'cat'; s.focus(); said()");
+            keys(&mut host, pressed);
+            assert_eq!(said(&mut host, "said()"), expected, "{pressed}");
+        }
+        for (pressed, expected) in [("ArrowDown", "apple"), ("ArrowUp", "jam")] {
+            said(&mut host, "s.selectedIndex = -1; said()");
+            keys(&mut host, pressed);
+            assert_eq!(said(&mut host, "v()"), expected);
+        }
+        assert_eq!(said(&mut host, "s.scrollTop > 0"), "true");
+    }
+
+    #[test]
+    fn control_and_shift_choose_several_options_of_a_list_box() {
+        let mut host = select_host("size=6 multiple", FRUIT);
+        let points = ["apple", "bee", "berry", "cat"].map(|value| option_point(&mut host, value));
+        let [apple, bee, berry, cat] = points;
+        let click = |host: &mut EngineHost, at: (f32, f32), shift: bool, control: bool| {
+            host.input(InputEvent::ModifiersChanged(KeyModifiers {
+                shift,
+                control,
+                ..KeyModifiers::default()
+            }))
+            .expect("modifiers change");
+            press(host, at);
+            release(host, at);
+            said(host, "said(), v()")
+        };
+        assert_eq!(click(&mut host, bee, false, false), "bee");
+        assert_eq!(click(&mut host, cat, false, true), "bee+cat");
+        assert_eq!(click(&mut host, bee, false, true), "cat");
+        assert_eq!(click(&mut host, bee, false, false), "bee");
+        assert_eq!(click(&mut host, cat, true, false), "bee+berry+cat");
+        assert_eq!(click(&mut host, apple, true, false), "apple+bee");
+        host.input(InputEvent::ModifiersChanged(KeyModifiers::default()))
+            .expect("modifiers change");
+        press(&mut host, bee);
+        drag(&mut host, cat);
+        drag(&mut host, berry);
+        release(&mut host, berry);
+        assert_eq!(said(&mut host, "said(), v()"), "bee+berry");
+        said(&mut host, "s.value = 'cat'; said()");
+        for (pressed, expected) in [
+            ("ArrowDown", "dog"),
+            ("shift+ArrowDown", "dog+egg"),
+            ("shift+ArrowDown", "dog+egg+fig"),
+            ("shift+ArrowUp", "dog+egg"),
+            ("ctrl+a", "apple+bee+berry+cat+dog+egg+fig+goat+hen+ink+jam"),
+        ] {
+            keys(&mut host, pressed);
+            assert_eq!(said(&mut host, "v()"), expected, "{pressed}");
+        }
+        said(&mut host, "s.value = 'cat'; said()");
+        keys(&mut host, "ctrl+ArrowDown ctrl+ArrowDown");
+        assert_eq!(said(&mut host, "said()"), "keydown:cat keydown:cat");
+        keys(&mut host, "ctrl+Space");
+        assert_eq!(said(&mut host, "v()"), "cat+egg");
+        keys(&mut host, "Space");
+        assert_eq!(said(&mut host, "v()"), "cat");
     }
 
     fn copied(host: &mut EngineHost, clipboard: &SharedClipboard) -> String {

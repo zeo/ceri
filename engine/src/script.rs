@@ -1,3 +1,5 @@
+pub(crate) use select::Choices;
+
 mod activation;
 mod animations;
 mod arrays;
@@ -95,6 +97,7 @@ mod regexp;
 mod rsa;
 mod script_elements;
 mod segmenter;
+mod select;
 mod sockets;
 mod streams;
 mod strings;
@@ -1293,6 +1296,7 @@ enum Builtin {
     ElementHasChildNodes(ElementHandle),
     ElementCloneNode(ElementHandle),
     ElementSelect(ElementHandle),
+    ElementShowPicker(ElementHandle),
     ElementSetSelectionRange(ElementHandle),
     ElementSetRangeText(ElementHandle),
     ElementSplitText(ElementHandle),
@@ -1592,6 +1596,7 @@ pub struct ScriptRuntime {
     unclaimed_key: bool,
     // the control a held space will click once it is let go
     space_press: Option<NodeId>,
+    select_input: select::SelectInput,
     resetting_forms: BTreeSet<NodeId>,
     custom_validity: BTreeMap<NodeId, String>,
     text_selections: HashMap<NodeId, TextSelection>,
@@ -3059,6 +3064,7 @@ impl ScriptRuntime {
             followed_caret: None,
             unclaimed_key: false,
             space_press: None,
+            select_input: Default::default(),
             resetting_forms: BTreeSet::new(),
             custom_validity: BTreeMap::new(),
             text_selections: HashMap::default(),
@@ -6204,6 +6210,7 @@ impl ScriptRuntime {
             "focus" => bound(Builtin::ElementFocus),
             "blur" => bound(Builtin::ElementBlur),
             "select" => bound(Builtin::ElementSelect),
+            "showPicker" if self.is_select(handle.id) => bound(Builtin::ElementShowPicker),
             "setSelectionRange" => bound(Builtin::ElementSetSelectionRange),
             "setRangeText" => bound(Builtin::ElementSetRangeText),
             "requestSubmit" if is_named("form") => bound(Builtin::ElementRequestSubmit),
@@ -8488,13 +8495,7 @@ impl ScriptRuntime {
         let Some(select_node) = self.document.borrow().select_ancestor(node) else {
             return false;
         };
-        if self
-            .document
-            .borrow()
-            .attribute(select_node, "multiple")
-            .map(str::to_string)
-            .is_some()
-        {
+        if !self.drops_down(select_node) {
             return false;
         }
         self.options_of(select_node)
@@ -8608,7 +8609,7 @@ impl ScriptRuntime {
         }
         self.set_option_selected_raw(node, selected, dirty);
         if !selected
-            && !multiple
+            && self.drops_down(select_node)
             && !options
                 .iter()
                 .any(|option| self.is_option_selected(*option))
@@ -8645,9 +8646,10 @@ impl ScriptRuntime {
                 self.set_option_selected_raw(*option, false, dirty);
             }
             self.set_option_selected_raw(*last, true, dirty);
-        } else if let Some(first) = options
-            .iter()
-            .find(|option| !self.is_option_disabled(**option))
+        } else if self.drops_down(node)
+            && let Some(first) = options
+                .iter()
+                .find(|option| !self.is_option_disabled(**option))
         {
             self.set_option_selected_raw(*first, true, dirty);
         }
@@ -10339,6 +10341,7 @@ impl ScriptRuntime {
             | Builtin::ElementBlur(_)
             | Builtin::WindowGetSelection) => self.call_builtin_worker_window(builtin, arguments),
             builtin @ (Builtin::ElementSelect(_)
+            | Builtin::ElementShowPicker(_)
             | Builtin::ElementSetSelectionRange(_)
             | Builtin::ElementSetRangeText(_)
             | Builtin::ElementSplitText(_)
@@ -11105,6 +11108,7 @@ impl ScriptRuntime {
 
                 Ok(Value::Undefined)
             }
+            Builtin::ElementShowPicker(handle) => self.show_select_picker(handle.id),
             Builtin::ElementSetSelectionRange(handle) => {
                 let node = handle.id;
                 let start = arguments
@@ -20442,6 +20446,7 @@ impl ScriptRuntime {
             followed_caret: _,
             unclaimed_key: _,
             space_press: _,
+            select_input: _,
             resetting_forms: _,
             custom_validity: _,
             text_selections: _,

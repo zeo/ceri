@@ -51,6 +51,10 @@ impl Rect {
     pub fn right(self) -> f32 {
         self.x + self.width
     }
+
+    pub(crate) fn contains(self, x: f32, y: f32) -> bool {
+        (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24438,21 +24442,17 @@ fn select_label(node: Subject<'_>, style_state: &StyleState) -> String {
                 .is_some_and(|element| style_state.is_checked(element, **option))
         })
         .or(options.first());
-    chosen.map_or_else(String::new, |option| {
-        let element = document.element(*option);
-        element
-            .and_then(|element| element.attr("label"))
-            .map_or_else(
-                || {
-                    document
-                        .text_content(*option)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                },
-                str::to_string,
-            )
-    })
+    chosen.map_or_else(String::new, |option| option_label(document, *option))
+}
+
+pub(crate) fn option_label(document: &Document, option: NodeId) -> String {
+    document.attribute(option, "label").map_or_else(
+        || {
+            let text = document.text_content(option);
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        },
+        str::to_string,
+    )
 }
 
 const FILE_BUTTON_LABEL: &str = "Choose File";

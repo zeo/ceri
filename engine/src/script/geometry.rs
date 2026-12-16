@@ -2518,7 +2518,7 @@ impl ScriptRuntime {
     // versions unchanged
     // a read about one element names it as the scope, and lays the page out first only when
     // the element sits in a size container, whose laid out size its style may answer to
-    fn with_computed_styles<R>(
+    pub(super) fn with_computed_styles<R>(
         &mut self,
         scope: Option<NodeId>,
         work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,

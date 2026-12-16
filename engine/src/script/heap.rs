@@ -2099,6 +2099,7 @@ impl Tracer {
             | Builtin::ElementHasChildNodes(h)
             | Builtin::ElementCloneNode(h)
             | Builtin::ElementSelect(h)
+            | Builtin::ElementShowPicker(h)
             | Builtin::ElementSetSelectionRange(h)
             | Builtin::ElementSetRangeText(h)
             | Builtin::ElementSplitText(h)

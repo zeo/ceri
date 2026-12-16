@@ -668,7 +668,7 @@ pub(super) struct PointerState {
     // the capture the last release had, which its click goes to
     released_capture: Option<NodeId>,
     // keyboard modifiers active for pointer, mouse, wheel, and drag events
-    modifiers: KeyModifiers,
+    pub(super) modifiers: KeyModifiers,
     // wheel delta carried while dispatching a trusted wheel event
     wheel_delta: (f32, f32),
     // whether a press came ahead of the next click and settled the focus for it
@@ -2197,6 +2197,10 @@ impl ScriptRuntime {
         event_type: &str,
     ) -> Result<bool, ScriptError> {
         let target = ListenerTarget::Node(node);
+        let mut closed_menu = None;
+        if event_type == "pointerdown" {
+            closed_menu = self.begin_press();
+        }
         match event_type {
             "pointerdown" if self.pointer.button == 0 => self.active_node = Some(node),
             "pointerup" => self.active_node = None,
@@ -2233,10 +2237,17 @@ impl ScriptRuntime {
             self.pointer.press_prevented = prevented;
             if !prevented {
                 handled |= self.focus_for_press(node)?;
+                if self.pointer.button == 0 {
+                    handled |= self.press_select(node, closed_menu)?;
+                }
             }
+        }
+        if event_type == "pointermove" {
+            handled |= self.drag_select(node);
         }
         if event_type == "pointerup" {
             self.pointer.suppress_mouse = false;
+            handled |= self.release_select()?;
         }
         self.drain_microtasks()?;
         Ok(handled)

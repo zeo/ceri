@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod inspector;
+mod menu;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TouchEventPoint {
@@ -1274,6 +1275,8 @@ struct Page {
     animation_wake: Cell<Option<u64>>,
     // the animated images of the document, each playing from when it was first decoded
     animated: RefCell<Vec<crate::animated::Animation>>,
+    // the open menu of a closed select
+    menu: Option<menu::Menu>,
     // decoded once per document and shared by every frame; failures are remembered too
 }
 
@@ -2526,6 +2529,7 @@ impl Browser {
             applied_user_stylesheet,
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
+            menu: None,
         });
         let answered = match served {
             200 => NavigationStatus::Loaded,
@@ -3343,6 +3347,7 @@ impl Browser {
             "c" | "C" if command && points.is_some_and(|(anchor, focus)| anchor != focus) => {
                 ProseKey::Copy
             }
+            _ if page.runtime.focused_list_box() => return Ok(None),
             "a" | "A" if command => ProseKey::SelectAll,
             "ArrowLeft" | "ArrowRight" | "Home" | "End" if modifiers.shift && points.is_some() => {
                 ProseKey::Extend
@@ -3631,7 +3636,10 @@ impl Browser {
             }
         }
         let Some(node) = node else {
-            return Ok(hover_changed);
+            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+            let chosen =
+                event == "pointerup" && page.runtime.release_select().map_err(script_error)?;
+            return Ok(hover_changed || chosen);
         };
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let handled = {
@@ -4519,9 +4527,14 @@ impl Browser {
             planes,
             generation,
         });
-        // the highlight goes on a copy, so the kept frame repaints and scrolls without it
+        // the highlight and a select's menu go on a copy, so the kept frame repaints and scrolls
+        // without them
         let canvas = match self.inspection.fills() {
             Some(fills) => Arc::new(canvas.overlaid(fills)),
+            None => canvas,
+        };
+        let canvas = match self.page.as_ref().and_then(|page| page.menu.as_ref()) {
+            Some(menu) => Arc::new(menu.drawn_over(&canvas, device_pixel_ratio)),
             None => canvas,
         };
         self.last_paint_ms
@@ -5125,6 +5138,7 @@ impl Browser {
             applied_user_stylesheet: RefCell::new(None),
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
+            menu: None,
         });
     }
 }
