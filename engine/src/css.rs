@@ -7490,6 +7490,13 @@ pub(crate) enum ObjectFit {
 }
 
 impl Style {
+    // whether a container may stretch the box across an axis, which a size of its own forbids,
+    // a keyword one included
+    pub(crate) fn stretches(&self, axis: usize) -> bool {
+        [self.width, self.height][axis] == Length::Auto
+            && self.content_size[axis] == ContentSize::None
+    }
+
     // a scrolling axis turns the other one from visible into auto, and from clip into hidden
     pub(crate) fn overflow_axes(&self) -> [Overflow; 2] {
         let scrolls = |axis: Overflow| matches!(axis, Overflow::Hidden | Overflow::Auto);
@@ -27497,11 +27504,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             style.flex_shrink = parse_number(value).unwrap_or(style.flex_shrink).max(0.0);
         }
         "flex-basis" => {
-            style.flex_basis = if value.trim().eq_ignore_ascii_case("content") {
-                Length::Auto
-            } else {
-                parse_length(value).unwrap_or(style.flex_basis)
-            };
+            style.flex_basis = parse_flex_basis(value).unwrap_or(style.flex_basis);
         }
         "order" => {
             if let Some(order) = math::eval_integer(value) {
@@ -32619,6 +32622,17 @@ fn parse_align(value: &str) -> Option<AlignItems> {
     })
 }
 
+fn parse_flex_basis(value: &str) -> Option<Length> {
+    if value.trim().eq_ignore_ascii_case("content") {
+        return Some(Length::Auto);
+    }
+    // a basis of no percent differs from one of no pixels where the container's size is open
+    Some(match parse_length(value)? {
+        Length::Px(0.0) if value.trim_end().ends_with('%') => Length::Percent(0.0),
+        basis => basis,
+    })
+}
+
 // the flex shorthand: none, auto, initial, or up to two numbers and a basis
 fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -32632,10 +32646,8 @@ fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
     for word in split_words(value) {
         if let Some(number) = parse_number(word) {
             numbers.push(number);
-        } else if word.eq_ignore_ascii_case("content") {
-            basis = Some(Length::Auto);
         } else {
-            basis = Some(parse_length(word)?);
+            basis = Some(parse_flex_basis(word)?);
         }
     }
     let grow = numbers.first().copied();
@@ -32645,7 +32657,7 @@ fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
     }
     // a bare flex factor sets the basis to zero, so items share all the space
     let basis = basis.unwrap_or(if grow.is_some() {
-        Length::px(0.0)
+        Length::Percent(0.0)
     } else {
         Length::Auto
     });

@@ -12786,6 +12786,41 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     }
 
     // lays an item out with a content-box main size and, when known, a cross size
+    // an element item at the content sizes decided for it, or as tall as its content is where
+    // the height it asks for is put aside
+    let lay_out_element = |item: &FlexItem<'_>, size_override, own_height: bool| {
+        let input = ElementLayoutInput {
+            node: item.source.subject().expect("element source"),
+            containing_x: 0.0,
+            containing_y: 0.0,
+            // item percentages resolve against the flex container, never its own solved box
+            containing_width: available_width.unwrap_or(content_width),
+            containing_height: if row { available_cross } else { available_main },
+            size_override,
+            floats: None,
+            list_ordinal: 1,
+            parent: child_parent.clone(),
+            context: LayoutContext {
+                viewport,
+                containing_block: item_block,
+                mode: LayoutMode::Flow,
+                stylesheet,
+                style_state,
+                track_viewport,
+            },
+            pre_style: Some((item.style.clone(), item.style_momentary)),
+        };
+        if own_height {
+            return layout_element_rc(input);
+        }
+        let mut open_style = *item.style;
+        open_style.height = Length::Auto;
+        layout_element_fresh(ElementLayoutInput {
+            pre_style: Some((Rc::new(open_style), item.style_momentary)),
+            ..input
+        })
+        .map(Rc::new)
+    };
     let lay_out =
         |item: &FlexItem<'_>, main: Option<f32>, cross: Option<f32>| -> Option<Rc<LayoutBox>> {
             let (width, height) = if row { (main, cross) } else { (cross, main) };
@@ -12800,27 +12835,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     }
                     Some(Rc::new(layout))
                 }
-                _ => layout_element_rc(ElementLayoutInput {
-                    node: item.source.subject().expect("element source"),
-                    containing_x: 0.0,
-                    containing_y: 0.0,
-                    // item percentages resolve against the flex container, never its own solved box
-                    containing_width: available_width.unwrap_or(content_width),
-                    containing_height: if row { available_cross } else { available_main },
-                    size_override: (width, height),
-                    floats: None,
-                    list_ordinal: 1,
-                    parent: child_parent.clone(),
-                    context: LayoutContext {
-                        viewport,
-                        containing_block: item_block,
-                        mode: LayoutMode::Flow,
-                        stylesheet,
-                        style_state,
-                        track_viewport,
-                    },
-                    pre_style: Some((item.style.clone(), item.style_momentary)),
-                }),
+                _ => lay_out_element(item, (width, height), true),
             }
         };
     // the content width an item takes at its narrowest or widest, measured only when asked
@@ -12872,8 +12887,24 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let fills_container = |item: &FlexItem<'_>| {
         !wrap
             && item.align(style.align_items) == AlignItems::Stretch
+            && item.style.stretches(usize::from(row))
             && !item.auto_margins[2]
             && !item.auto_margins[3]
+    };
+    // the width of a column's item in the room its column has
+    let cross_width = |item: &FlexItem<'_>, room: f32| {
+        if fills_container(item) {
+            return room;
+        }
+        if item.style.content_size[0] == ContentSize::Min {
+            return intrinsic_width_of(item, true);
+        }
+        let widest = intrinsic_width_of(item, false);
+        if widest <= room || item.style.content_size[0] == ContentSize::Max {
+            widest
+        } else {
+            intrinsic_width_of(item, true).max(room)
+        }
     };
     // flex base and hypothetical main sizes
     for item in &mut items {
@@ -12923,28 +12954,39 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     - item.cross_margins(row)
                     - item.cross_inner(row))
                 .max(0.0);
-                Some(if fills_container(item) {
-                    available
-                } else {
-                    intrinsic_width_of(item, false).min(available)
-                })
+                Some(cross_width(item, available))
             }
         };
-        item.base =
-            match resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property)) {
-                Some(size) => to_content(size),
-                None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
-                None if row => intrinsic_width_of(item, false),
-                None => {
-                    let cross = col_cross(item);
-                    let measured = lay_out(item, None, cross);
-                    let base = measured
-                        .as_ref()
-                        .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
-                    item.layout = measured;
-                    base
+        // how tall an item's content is, whatever height the item asks for
+        let mut measured = None;
+        let mut content_height = |item: &FlexItem<'_>| -> f32 {
+            let layout = measured.get_or_insert_with(|| {
+                let cross = col_cross(item);
+                if item.style.height == Length::Auto {
+                    lay_out(item, None, cross)
+                } else {
+                    lay_out_element(item, (cross, None), false)
                 }
-            };
+            });
+            layout
+                .as_ref()
+                .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0))
+        };
+        // a percentage of a height still to be found is as good as no basis, and the item
+        // starts from its content
+        let basis_is_open =
+            available_main.is_none() && matches!(item.style.flex_basis, Length::Percent(_));
+        let basis = if basis_is_open {
+            None
+        } else {
+            resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property))
+        };
+        item.base = match basis {
+            Some(size) => to_content(size),
+            None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
+            None if row => intrinsic_width_of(item, false),
+            None => content_height(item),
+        };
         let min_property = if row {
             item.style.min_width
         } else {
@@ -12986,23 +13028,22 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 } else if row {
                     let min_width = get_min(item);
                     specified.map_or(min_width, |specified| specified.min(min_width))
+                } else if item.base >= specified.unwrap_or(f32::INFINITY)
+                    && (item.style.flex_shrink == 0.0
+                        || available_main.is_none() && height_bounds.1.is_infinite())
+                {
+                    // nothing takes it below its base
+                    0.0
                 } else {
-                    let content_height = if let Some(measured) = item.layout.as_ref() {
-                        (measured.rect.height - inner).max(0.0)
-                    } else {
-                        let cross = col_cross(item);
-                        let measured = lay_out(item, None, cross);
-                        let height = measured
-                            .as_ref()
-                            .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
-                        item.layout = measured;
-                        height
-                    };
-                    specified.map_or(content_height, |specified| specified.min(content_height))
+                    let content = content_height(item);
+                    specified.map_or(content, |specified| specified.min(content))
                 }
             }
             None => 0.0,
         };
+        if item.style.height == Length::Auto {
+            item.layout = measured.flatten();
+        }
         item.hypothetical = item.base.min(item.max_main).max(item.min_main);
         item.target = item.hypothetical;
     }
@@ -13077,11 +13118,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     - item.cross_margins(row)
                     - item.cross_inner(row))
                 .max(0.0);
-                Some(if fills_container(item) {
-                    available
-                } else {
-                    intrinsic_width_of(item, false).min(available)
-                })
+                Some(cross_width(item, available))
             }
             None if !row && vertical && !item.style.writing_mode.is_vertical() => {
                 let available =
@@ -13194,13 +13231,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let cross_size = line_cross[line_index];
         // stretched items take the line's cross size
         for item in &mut items[line.clone()] {
-            let explicit_cross = if row {
-                item.style.height != Length::Auto
-            } else {
-                item.style.width != Length::Auto
-            };
             let stretch = item.align(style.align_items) == AlignItems::Stretch
-                && !explicit_cross
+                && item.style.stretches(usize::from(row))
                 && !item.auto_margins[2]
                 && !item.auto_margins[3];
             if stretch && (row || wrap || (vertical && available_cross.is_none())) {
@@ -14451,7 +14483,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 continue;
             };
             let item_align = align(item);
-            if item_align == AlignItems::Stretch && item.style.height == Length::Auto {
+            if item_align == AlignItems::Stretch && item.style.stretches(1) {
                 let inner =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -14489,7 +14521,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let item_align = align(item);
         let origin = (content_x + cell_x, content_y + cell_y);
-        if item_align == AlignItems::Stretch && item.style.height == Length::Auto {
+        if item_align == AlignItems::Stretch && item.style.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -19547,8 +19579,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     for item in &mut items {
         let cell_height = span_size(&column_offsets, &column_sizes, item.area[0]);
         let item_justify = justify(item);
-        let override_h = if item_justify == AlignItems::Stretch && item.style.height == Length::Auto
-        {
+        let override_h = if item_justify == AlignItems::Stretch && item.style.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             Some((cell_height - item.margin.top - item.margin.bottom - inner).max(0.0))
@@ -19630,13 +19661,11 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let item_align = align(item);
         let item_justify = justify(item);
-        if item_align == AlignItems::Stretch && item.style.width == Length::Auto {
+        if item_align == AlignItems::Stretch && item.style.stretches(0) {
             let inner =
                 item.padding.left + item.padding.right + item.border.left + item.border.right;
             let target_w = (cell_width - item.margin.left - item.margin.right - inner).max(0.0);
-            let target_h = if item_justify == AlignItems::Stretch
-                && item.style.height == Length::Auto
-            {
+            let target_h = if item_justify == AlignItems::Stretch && item.style.stretches(1) {
                 let inner_h =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 Some((cell_height - item.margin.top - item.margin.bottom - inner_h).max(0.0))
@@ -21392,7 +21421,7 @@ fn finalize_subgrid(
             let item = &sub.items[index];
             let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
                 .unwrap_or(item.style.align_self.unwrap_or(sub.style.align_items));
-            if item_align == AlignItems::Stretch && item.style.height == Length::Auto {
+            if item_align == AlignItems::Stretch && item.style.stretches(1) {
                 let inner =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -21470,7 +21499,7 @@ fn finalize_subgrid(
                 }),
             }
         };
-        if item_align == AlignItems::Stretch && item.style.height == Length::Auto {
+        if item_align == AlignItems::Stretch && item.style.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -23002,6 +23031,7 @@ fn resolve_table_column_widths(
     font_size: f32,
     effective_content_width: f32,
     fills_width: bool,
+    least_width: f32,
     spacing_x: f32,
     spacing_total: f32,
     kept_pass: TableKeptPass,
@@ -23260,6 +23290,7 @@ fn resolve_table_column_widths(
         (sum_max + spacing_total)
             .min(effective_content_width)
             .max(sum_min + spacing_total)
+            .max(least_width)
     } else {
         effective_content_width.max(sum_min + spacing_total)
     };
@@ -23983,7 +24014,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         content_height,
         height_bounds: _,
         explicit_width,
-        width_bounds: _,
+        width_bounds: (least_width, _),
         parent_opacity,
         parent_text,
         node,
@@ -24095,6 +24126,11 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         effective_content_width,
         // a flex or grid container hands an auto width table the width it stretches to
         style.width != Length::Auto || mode == LayoutMode::Flow && explicit_width.is_some(),
+        if use_collapsed_grid && least_width > 0.0 {
+            least_width + border.left + border.right
+        } else {
+            least_width
+        },
         spacing_x,
         spacing_total,
         kept_pass,
@@ -35078,6 +35114,122 @@ mod tests {
         assert_eq!(width("visible"), 400.0);
         assert_eq!(width("auto"), 150.0);
         assert_eq!(width("hidden"), 150.0);
+    }
+
+    // the size of each `i` in turn, whose `b` children are 10 tall and 20 wide
+    fn sizes_of_items(markup: &str) -> Vec<(f32, f32)> {
+        fn collect(layout: &LayoutBox, sizes: &mut Vec<(f32, f32)>) {
+            if layout.tag == "i" {
+                sizes.push((layout.rect.width, layout.rect.height));
+            }
+            for child in &layout.children {
+                collect(child, sizes);
+            }
+        }
+        let markup = format!(
+            "<style>* {{ margin: 0; }} i, b {{ display: block; }} b {{ width: 20px; height: 10px; }} section {{ display: flex; flex-direction: column; width: 100px; }}</style>{markup}"
+        );
+        let document = Document::parse_markup(&markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let mut sizes = Vec::new();
+        collect(&result.root, &mut sizes);
+        sizes
+    }
+
+    #[test]
+    fn a_percentage_basis_in_a_column_without_a_height_is_the_content() {
+        // the room a min-height adds is shared on top of what the items hold
+        assert_eq!(
+            sizes_of_items(
+                "<section style='min-height: 100px'><i style='flex: 1'><b></b><b></b><b></b></i><i style='flex: 1'><b></b></i></section>"
+            ),
+            [(100.0, 60.0), (100.0, 40.0)]
+        );
+        assert_eq!(
+            sizes_of_items(
+                "<section style='min-height: 100px'><i style='flex: 1 1 0px'><b></b><b></b><b></b></i><i style='flex: 1 1 0px'><b></b></i></section>"
+            ),
+            [(100.0, 50.0), (100.0, 50.0)]
+        );
+        // a scroller holds its content until a max-height takes room away
+        assert_eq!(
+            sizes_of_items(
+                "<section style='max-height: 25px'><i style='flex: 1; overflow: hidden'><b></b><b></b><b></b></i></section>"
+            ),
+            [(100.0, 25.0)]
+        );
+        assert_eq!(
+            sizes_of_items(
+                "<section><i style='flex: 1 1 0%; height: 50px'><b></b></i><i style='flex: 1 1 0px; height: 50px'><b></b></i></section>"
+            ),
+            [(100.0, 10.0), (100.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn a_column_shrinks_an_item_to_its_content_and_no_further() {
+        assert_eq!(
+            sizes_of_items(
+                "<section style='height: 30px'><i style='height: 50px'><b></b></i></section>"
+            ),
+            [(100.0, 30.0)]
+        );
+        assert_eq!(
+            sizes_of_items(
+                "<section style='height: 5px'><i style='height: 50px'><b></b></i></section>"
+            ),
+            [(100.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn an_item_with_a_keyword_size_is_not_stretched() {
+        assert_eq!(
+            sizes_of_items(
+                "<section><i style='width: fit-content'><b></b></i><i><b></b></i></section>"
+            ),
+            [(20.0, 10.0), (100.0, 10.0)]
+        );
+        assert_eq!(
+            sizes_of_items(
+                "<section style='flex-direction: row; height: 40px'><i style='height: fit-content'><b></b></i><i><b></b></i></section>"
+            ),
+            [(20.0, 10.0), (20.0, 40.0)]
+        );
+        assert_eq!(
+            sizes_of_items(
+                "<section style='display: grid; grid-template-rows: 40px 40px'><i style='height: max-content'><b></b></i><i><b></b></i></section>"
+            ),
+            [(100.0, 10.0), (100.0, 40.0)]
+        );
+        // a column narrower than the widest word lets the item past its edge
+        assert_eq!(
+            sizes_of_items(
+                "<section style='width: 10px; align-items: flex-start'><i><b></b></i></section>"
+            ),
+            [(20.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn a_table_is_at_least_its_min_width() {
+        let cell_width = |style: &str| {
+            sizes_of_items(&format!(
+                "<div style='width: 200px'><div style='display: table; {style}'><i><b></b></i></div></div>"
+            ))[0]
+                .0
+        };
+        assert_eq!(cell_width(""), 20.0);
+        assert_eq!(cell_width("min-width: 100%"), 200.0);
+        assert_eq!(cell_width("min-width: 80px"), 80.0);
     }
 
     #[test]
