@@ -17030,6 +17030,27 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_grid_area_stretches_the_controls_and_tables_in_it() {
+        let mut browser = scrolling_page(
+            "<div style='display: grid; grid-template-columns: 90px 117px'>
+             <i>a</i><input style='min-width: 0'>
+             <i>b</i><input style='min-width: 0; margin: 0 5px; padding: 10px; border: 3px solid'>
+             <i>c</i><select><option>one</select>
+             <i>d</i><textarea style='min-width: 0'></textarea>
+             <i>e</i><table></table>
+             <i>f</i><select style='width: 40px; box-sizing: border-box'></select>
+             <i>g</i><progress></progress></div>
+             <div style='display: flex; flex-direction: column; width: 207px'><i></i><table><tr><td>t</table></div>",
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "Array.from(document.querySelectorAll('i + *'), (item) => item.offsetWidth).join()"
+            ),
+            Ok("117,107,117,117,117,40,160,207".to_string())
+        );
+    }
+
+    #[test]
     fn browser_scrolls_the_document_and_preserves_fixed_viewport_chrome() {
         let mut browser = Browser::new(bundle(
             r##"<style>

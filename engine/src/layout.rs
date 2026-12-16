@@ -13849,7 +13849,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
         // a stretched element fills its area as a block fills its container
         let width = match (&item.source, justify(item)) {
-            (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => None,
+            (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => {
+                stretched_width(item, cell_width)
+            }
             _ if item.style.width != Length::Auto => None,
             (FlexSource::Text(_), AlignItems::Stretch) => Some(cell_width),
             (_, _) => {
@@ -20548,7 +20550,9 @@ fn prepare_subgrid_for_rows(
         let justify = auto_margin_alignment(item.style.margin.left, item.style.margin.right)
             .unwrap_or(item.style.justify_self.unwrap_or(sub.style.justify_items));
         let width = match (&item.source, justify) {
-            (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => None,
+            (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => {
+                stretched_width(item, cell_width)
+            }
             _ if item.style.width != Length::Auto => None,
             (FlexSource::Text(_), AlignItems::Stretch) => Some(cell_width),
             _ => {
@@ -20711,7 +20715,9 @@ fn finalize_subgrid(
             let justify = auto_margin_alignment(item.style.margin.left, item.style.margin.right)
                 .unwrap_or(item.style.justify_self.unwrap_or(sub.style.justify_items));
             let width = match (&item.source, justify) {
-                (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => None,
+                (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => {
+                    stretched_width(item, cell_width)
+                }
                 _ if item.style.width != Length::Auto => None,
                 (FlexSource::Text(_), AlignItems::Stretch) => Some(cell_width),
                 _ => {
@@ -22519,6 +22525,7 @@ fn resolve_table_column_widths(
     child_parent: &ParentStyle,
     font_size: f32,
     effective_content_width: f32,
+    fills_width: bool,
     spacing_x: f32,
     spacing_total: f32,
     kept_pass: TableKeptPass,
@@ -22773,7 +22780,7 @@ fn resolve_table_column_widths(
     }
     let sum_min = column_min.iter().sum::<f32>();
     let sum_max = column_max.iter().sum::<f32>();
-    let table_width = if style.width == Length::Auto {
+    let table_width = if !fills_width {
         (sum_max + spacing_total)
             .min(effective_content_width)
             .max(sum_min + spacing_total)
@@ -23543,7 +23550,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let GridLayoutInput {
         content_height,
         height_bounds: _,
-        explicit_width: _,
+        explicit_width,
         width_bounds: _,
         parent_opacity,
         parent_text,
@@ -23654,6 +23661,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &child_parent,
         font_size,
         effective_content_width,
+        // a flex or grid container hands an auto width table the width it stretches to
+        style.width != Length::Auto || mode == LayoutMode::Flow && explicit_width.is_some(),
         spacing_x,
         spacing_total,
         kept_pass,
@@ -24000,6 +24009,30 @@ fn select_label(node: Subject<'_>, style_state: &StyleState) -> String {
 
 const FILE_BUTTON_LABEL: &str = "Choose File";
 const FILE_EMPTY_LABEL: &str = "No file chosen";
+
+// the content width a grid area stretches a control or a table to, which as a block would keep
+// a width of its own
+fn stretched_width(item: &GridItem<'_>, area_width: f32) -> Option<f32> {
+    let style = &item.style;
+    let element = item.source.subject()?.element()?;
+    let keeps_own_width = match element.name.as_str() {
+        "textarea" | "select" => true,
+        "input" => !matches!(input_type(element).as_str(), "color" | "image"),
+        _ => matches!(style.display, Display::Table | Display::InlineTable),
+    };
+    let stretches = keeps_own_width
+        && style.width == Length::Auto
+        && style.content_size[0] == ContentSize::None;
+    stretches.then(|| {
+        let outside = item.margin.left
+            + item.margin.right
+            + item.padding.left
+            + item.padding.right
+            + item.border.left
+            + item.border.right;
+        (area_width - outside).max(0.0)
+    })
+}
 
 // the content size a control takes when its width or height is auto: text fields from their
 // size, cols and rows attributes, buttons and selects from their labels
