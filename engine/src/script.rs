@@ -1784,6 +1784,8 @@ pub struct ScriptRuntime {
     next_task_id: u64,
     tasks: Vec<ScheduledTask>,
     microtasks: VecDeque<Microtask>,
+    // how many microtasks one drain runs before it gives up on the queue ever emptying
+    microtask_limit: usize,
     // promises rejected with nothing waiting on them, reported once the microtasks have run
     rejections: RefCell<Vec<PromiseHandle>>,
     pending_navigation: Option<NavigationRequest>,
@@ -2860,7 +2862,9 @@ struct ScheduledTask {
 const MAX_TASKS_PER_ADVANCE: usize = 10_000;
 // how far back, in milliseconds, the missed turns of an interval are made up for
 const INTERVAL_CATCH_UP: u64 = 1_000;
-const MAX_MICROTASKS_PER_DRAIN: usize = 1 << 20;
+// a browser drains the queue however long it runs; this gives up on a chain that never ends
+// after about ten seconds of it, well past the jobs a million awaits in a row take
+const MAX_MICROTASKS_PER_DRAIN: usize = 1 << 22;
 const RUNTIME_INFO_REQUEST: &str = r#"{"method":"runtimeInfo","version":1}"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3199,6 +3203,7 @@ impl ScriptRuntime {
             next_task_id: 1,
             tasks: Vec::new(),
             microtasks: VecDeque::new(),
+            microtask_limit: MAX_MICROTASKS_PER_DRAIN,
             rejections: RefCell::default(),
             pending_navigation: None,
             pending_history: Vec::new(),
@@ -13299,14 +13304,14 @@ impl ScriptRuntime {
             let Some(task) = self.microtasks.pop_front() else {
                 break;
             };
-            if executed == MAX_MICROTASKS_PER_DRAIN {
+            if executed == self.microtask_limit {
                 // what is left goes too: a chain that never ends would pick up again at the
                 // next drain, and several of them hold the page for as long as it lives
                 let dropped = self.microtasks.len() + 1;
                 self.microtasks.clear();
                 let line = format!(
-                    "Dropped {dropped} queued microtasks: {MAX_MICROTASKS_PER_DRAIN} ran without \
-                     the queue emptying{}",
+                    "Dropped {dropped} queued microtasks: {} ran without the queue emptying{}",
+                    self.microtask_limit,
                     microtask_origin(&task.callback)
                 );
                 self.push_console_entry("error", line.clone());
@@ -20593,6 +20598,7 @@ impl ScriptRuntime {
             next_task_id: _,
             tasks: _,
             microtasks: _,
+            microtask_limit: _,
             rejections: _,
             pending_navigation: _,
             pending_history: _,
@@ -22743,6 +22749,7 @@ mod tests {
     fn promise_chains_that_never_end_are_dropped_together_and_named() {
         let document = document("<p></p>");
         let mut runtime = ScriptRuntime::new(document);
+        runtime.microtask_limit = 1 << 16;
         let error = runtime
             .execute(
                 "globalThis.turns = 0;

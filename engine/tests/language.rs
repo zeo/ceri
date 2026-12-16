@@ -30,6 +30,57 @@ fn check(cases: &[(&str, &str, &str)]) {
 }
 
 #[test]
+fn strings_built_by_appending_keep_every_alias_apart() {
+    check(&[
+        (
+            "a loop of appends",
+            "let s = ''; for (let i = 0; i < 20000; i++) s += 'ab' + (i % 7); console.log(s.length, s.slice(-6), s.charCodeAt(5))",
+            "60000 ab6ab0 49",
+        ),
+        (
+            "copies taken along the way",
+            "let s = 'x'.repeat(100); const keep = []; for (let i = 0; i < 300; i++) { if (i % 50 == 0) keep.push(s); s += 'y'; } console.log(keep.map((k) => k.length).join(','), s.length, keep[0].endsWith('xx'), keep[1].endsWith('xy'))",
+            "100,150,200,250,300,350 400 true false",
+        ),
+        (
+            "two names for one string",
+            "let s = 'ab'.repeat(40); let t = s; s = s + 'c'; t = t + 'd'; console.log(s.slice(-2), t.slice(-2), s.length, t.length)",
+            "bc bd 81 81",
+        ),
+        (
+            "a hot function",
+            "function build(n) { let s = ''; for (let i = 0; i < n; i++) { s = s + String.fromCharCode(97 + i % 26); } return s } let all = ''; for (let r = 0; r < 50; r++) all = build(1000); console.log(all.length, all.slice(0, 3), all.slice(-3))",
+            "1000 abc jkl",
+        ),
+        (
+            "wide characters",
+            "let s = 'é'; for (let i = 0; i < 100; i++) s += 'ü'; console.log(s.length, s.charCodeAt(100), s.codePointAt(0))",
+            "101 252 233",
+        ),
+        (
+            "a string added to itself",
+            "let s = 'ab'.repeat(40); s += s; s = s + s; console.log(s.length, s.slice(78, 82))",
+            "320 abab",
+        ),
+        (
+            "a symbol on the right throws and leaves the string",
+            "(() => { let s = 'x'.repeat(40); try { s = s + Symbol() } catch {} let t = 'x'.repeat(40); for (let i = 0; i < 3000; i++) { try { t = t + Symbol() } catch {} } console.log(typeof s + s.length, typeof t + t.length) })()",
+            "string40 string40",
+        ),
+        (
+            "a throwing toString on the right leaves the string",
+            "(() => { let s = 'x'.repeat(40); for (let i = 0; i < 3000; i++) { try { s = s + { toString() { throw 1 } } } catch {} } console.log(typeof s + s.length) })()",
+            "string40",
+        ),
+        (
+            "a toString on the right reads the string being appended to",
+            "(() => { let s = 'x'.repeat(40); s = s + { toString() { return s.length } }; let t = 'y'.repeat(40); for (let i = 0; i < 3000; i++) t = t.slice(0, 40) + { toString() { return t.length } }; console.log(s.slice(38), t.slice(38)) })()",
+            "xx40 yy42",
+        ),
+    ]);
+}
+
+#[test]
 fn operators_follow_the_specification() {
     check(&[
         (
@@ -629,6 +680,11 @@ fn generators_iterate_lazily() {
 #[test]
 fn async_functions_suspend_on_pending_promises() {
     check(&[
+        (
+            "half a million awaits in one drain",
+            "(async () => { const step = async (n) => n + 1; let n = 0; for (let i = 0; i < 600000; i++) n = await step(n); console.log(n) })()",
+            "600000",
+        ),
         (
             "ordering",
             "async function f() { console.log('start'); await null; console.log('after'); } f(); console.log('sync')",

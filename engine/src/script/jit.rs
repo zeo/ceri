@@ -3238,6 +3238,15 @@ extern "sysv64-unwind" fn helper_str_concat(
         let (Value::String(sl), Value::String(sr)) = (&*l, &*r) else {
             unreachable!();
         };
+        if drop_inputs != 0 && !sl.is_empty() {
+            let Value::String(owned) = std::ptr::read(l) else {
+                unreachable!();
+            };
+            let res = JsStr::concat_owned(owned, sr);
+            std::ptr::read(r).fast_drop();
+            std::ptr::write(out, Value::String(res));
+            return;
+        }
         let res = if sl.is_empty() {
             sr.clone()
         } else if sr.is_empty() {
@@ -3251,6 +3260,10 @@ extern "sysv64-unwind" fn helper_str_concat(
         }
         std::ptr::write(out, Value::String(res));
     }
+}
+
+extern "sysv64-unwind" fn helper_release_append_target(left: *const Value, slot: *mut Value) {
+    unsafe { super::vm::release_append_target(&*left, &mut *slot) }
 }
 
 #[inline(always)]
@@ -12498,6 +12511,14 @@ impl<'a> Compiler<'a> {
                     self.asm.jcc(CC_NE, slow);
                     self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_STRING);
                     self.asm.jcc(CC_NE, slow);
+                    if let Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) =
+                        self.code.ops.get(next_pc).copied()
+                    {
+                        self.asm.lea_mem(RDI, R_SP, -2 * VAL_SIZE);
+                        self.asm.lea_mem(RSI, R_REGS, reg as i32 * VAL_SIZE);
+                        self.asm
+                            .call_abs(helper_release_append_target as *const () as usize);
+                    }
                     self.asm.lea_mem(RDI, R_SP, -2 * VAL_SIZE);
                     self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                     self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);

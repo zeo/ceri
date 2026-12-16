@@ -4599,6 +4599,15 @@ impl ScriptRuntime {
                         return Ok(());
                     }
                 }
+                if matches!(operator, super::ast::BinaryOperator::Add)
+                    && let Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) =
+                        unsafe { (&*code).ops.get(pc).copied() }
+                    // any other right operand may throw or run code that reads the register
+                    && matches!(self.vm_stack[len - 1], Value::String(_))
+                {
+                    let (below, operands) = self.vm_stack.split_at_mut(len - 2);
+                    release_append_target(&operands[0], &mut below[reg_base + reg as usize]);
+                }
                 unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
                 let right = pop_fast(&mut self.vm_stack);
                 let left = pop_fast(&mut self.vm_stack);
@@ -11959,6 +11968,18 @@ impl Frame {
             flags: 0,
             extra,
         }
+    }
+}
+
+// `s = s + t` and `s += t` on a register: the register is written next with the sum, so the
+// string it holds is let go of first, which leaves the operand the one handle to it and lets
+// the sum grow it in place instead of copying it
+pub(super) fn release_append_target(left: &Value, slot: &mut Value) {
+    if let (Value::String(operand), Value::String(held)) = (left, &*slot)
+        && JsStr::ptr_eq(operand, held)
+        && operand.handles() == 2
+    {
+        *slot = Value::Undefined;
     }
 }
 

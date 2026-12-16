@@ -71,15 +71,24 @@ const SMALL32_CAP: usize = 32;
 const SMALL64_CAP: usize = 64;
 const POOL_LIMIT: usize = 4096;
 
+// the bytes an allocation holding len bytes has room for: past the pooled sizes, the next of
+// eight steps between powers of two, so a string built up by appending grows in place until
+// it outgrows its step, and the drop of any string finds its layout from its length alone
 #[inline(always)]
-fn layout_for(len: usize) -> (Layout, usize) {
-    let bucket = if len <= SMALL32_CAP {
+fn capacity_for(len: usize) -> usize {
+    if len <= SMALL32_CAP {
         SMALL32_CAP
     } else if len <= SMALL64_CAP {
         SMALL64_CAP
     } else {
-        len
-    };
+        let step = (len.next_power_of_two() / 8).max(16);
+        len.div_ceil(step) * step
+    }
+}
+
+#[inline(always)]
+fn layout_for(len: usize) -> (Layout, usize) {
+    let bucket = capacity_for(len);
     let size = DATA_OFFSET
         .checked_add(bucket)
         .expect("a string fits in memory");
@@ -120,8 +129,7 @@ impl Drop for StrPool {
 #[derive(Default)]
 struct CachedWideStr {
     ptr: usize,
-    utf16_len: usize,
-    units: Option<Vec<u16>>,
+    units: Option<std::rc::Rc<[u16]>>,
 }
 
 thread_local! {
@@ -136,10 +144,10 @@ thread_local! {
     // 4-slot cache for strings > SMALL64_CAP so Header stays 16 bytes (JIT offsets 0/8/16)
     static STR_CACHE: std::cell::RefCell<[CachedWideStr; 4]> = const {
         std::cell::RefCell::new([
-            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
-            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
-            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
-            CachedWideStr { ptr: 0, utf16_len: 0, units: None },
+            CachedWideStr { ptr: 0, units: None },
+            CachedWideStr { ptr: 0, units: None },
+            CachedWideStr { ptr: 0, units: None },
+            CachedWideStr { ptr: 0, units: None },
         ])
     };
 }
@@ -238,6 +246,50 @@ impl JsStr {
             ASCII_UNKNOWN
         };
         Self::concat_with_flags(a, b, flags)
+    }
+
+    // a + b where a is given up: a string nothing else holds takes b's bytes into the room
+    // after its own, or into a larger allocation that keeps them, instead of being copied
+    pub(crate) fn concat_owned(a: Self, b: &Self) -> Self {
+        let fa = a.header().flags.get();
+        let fb = b.header().flags.get();
+        if a.header().count.get() != 1 || ((fa | fb) & HAS_SURROGATE) != 0 || b.is_empty() {
+            return Self::concat_js(&a, b);
+        }
+        let len = a.header().len;
+        let added = b.header().len;
+        let total = len + added;
+        let flags = if fa == ASCII_YES && fb == ASCII_YES {
+            ASCII_YES
+        } else {
+            ASCII_UNKNOWN
+        };
+        let a = std::mem::ManuallyDrop::new(a);
+        let mut raw = a.0.as_ptr().cast::<u8>();
+        // safety: the one handle to this allocation is ours; it was allocated, pooled or not,
+        // with layout_for(len), and holds capacity_for(len) bytes after the header
+        unsafe {
+            forget_wide_units(raw);
+            if total > capacity_for(len) {
+                let (old, _) = layout_for(len);
+                let (new, _) = layout_for(total);
+                raw = std::alloc::realloc(raw, old, new.size());
+                if raw.is_null() {
+                    handle_alloc_error(new);
+                }
+            }
+            std::ptr::copy_nonoverlapping(b.as_ptr(), raw.add(DATA_OFFSET + len), added);
+            let header = raw.cast::<Header>();
+            (*header).len = total;
+            (*header).flags.set(flags);
+            Self(NonNull::new_unchecked(header))
+        }
+    }
+
+    // how many handles hold this string
+    #[inline(always)]
+    pub(crate) fn handles(&self) -> u32 {
+        self.header().count.get()
     }
 
     pub(crate) fn from_utf16(units: &[u16]) -> Self {
@@ -503,30 +555,31 @@ impl JsStr {
             let units: Vec<u16> = self.as_str().encode_utf16().collect();
             return f(&units);
         }
+        f(&self.utf16_shared())
+    }
+
+    // the utf-16 units of a string, kept for the last few long strings read so a loop over one
+    // subject encodes it once; the handle outlives any call made while it is held
+    pub(crate) fn utf16_shared(&self) -> std::rc::Rc<[u16]> {
+        if let Some(units) = self.surrogate_units() {
+            return units.into();
+        }
+        if self.header().len <= SMALL64_CAP {
+            return self.as_str().encode_utf16().collect();
+        }
         let key = self.0.as_ptr() as usize;
         STR_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            let pos = if let Some(pos) = cache.iter().position(|e| e.ptr == key) {
-                if pos != 0 {
-                    cache.swap(0, pos);
-                }
-                0
+            if let Some(pos) = cache.iter().position(|e| e.ptr == key && e.units.is_some()) {
+                cache.swap(0, pos);
             } else {
-                let units: Vec<u16> = self.as_str().encode_utf16().collect();
                 cache.rotate_right(1);
                 cache[0] = CachedWideStr {
                     ptr: key,
-                    utf16_len: units.len(),
-                    units: Some(units),
+                    units: Some(self.as_str().encode_utf16().collect()),
                 };
-                0
-            };
-            if cache[pos].units.is_none() {
-                let units: Vec<u16> = self.as_str().encode_utf16().collect();
-                cache[pos].utf16_len = units.len();
-                cache[pos].units = Some(units);
             }
-            f(cache[pos].units.as_deref().expect("units populated"))
+            cache[0].units.clone().expect("units populated")
         })
     }
 
@@ -586,17 +639,22 @@ impl JsStr {
             }
         }
         let (layout, _) = layout_for(len);
-        let _ = STR_CACHE.try_with(|cell| {
-            let mut cache = cell.borrow_mut();
-            for entry in &mut *cache {
-                if entry.ptr == ptr as usize {
-                    *entry = CachedWideStr::default();
-                }
-            }
-        });
+        forget_wide_units(ptr);
         // safety: this was the last handle, and the layout matches allocation
         unsafe { dealloc(ptr, layout) }
     }
+}
+
+// the utf-16 units kept for a string whose allocation is going away or changing
+fn forget_wide_units(ptr: *mut u8) {
+    let _ = STR_CACHE.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in &mut *cache {
+            if entry.ptr == ptr as usize {
+                *entry = CachedWideStr::default();
+            }
+        }
+    });
 }
 
 impl Clone for JsStr {
@@ -766,5 +824,30 @@ mod tests {
         let (a, b) = (JsStr::from("a"), JsStr::from("b"));
         assert!(a < b);
         assert_eq!(JsStr::from(String::from("x")), "x");
+    }
+
+    #[test]
+    fn a_string_nothing_else_holds_grows_in_place_and_a_shared_one_is_copied() {
+        let mut built = JsStr::from("");
+        let mut expected = String::new();
+        let mut moves = 0;
+        for i in 0..20_000 {
+            let piece = JsStr::from(format!("ab{}", i % 7).as_str());
+            let before = built.as_ptr();
+            built = JsStr::concat_owned(built, &piece);
+            moves += usize::from(before != built.as_ptr());
+            expected.push_str(&piece);
+        }
+        assert_eq!(&*built, expected);
+        assert!(moves < 200, "{moves} moves");
+        let kept = built.clone();
+        let grown = JsStr::concat_owned(built, &JsStr::from("é"));
+        assert_eq!(&*kept, expected);
+        assert_eq!(&*grown, format!("{expected}é"));
+        assert_eq!(grown.utf16_len(), expected.len() + 1);
+        let wide = JsStr::concat_owned(JsStr::from("ü".repeat(40).as_str()), &JsStr::from("x"));
+        assert_eq!(wide.with_utf16_units(<[u16]>::len), 41);
+        let wider = JsStr::concat_owned(wide, &JsStr::from("y"));
+        assert_eq!(wider.with_utf16_units(<[u16]>::len), 42);
     }
 }
