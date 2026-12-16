@@ -235,8 +235,7 @@ fn installed_in<'a>(
     best_matching_face(&index.faces[start..end], style)
 }
 
-// the css font matching order: slant first, then the weight nearest in the direction
-// the requested weight leans
+// slant first, then the weight that stands nearest to the one asked for
 fn best_matching_face(matching: &[IndexedFace], style: FontStyle) -> Option<&IndexedFace> {
     if matching.is_empty() {
         return None;
@@ -292,6 +291,7 @@ fn windows_standard_faces(family: &str) -> Option<(&'static str, &'static [Stand
                 ("ariali.ttf", 400, true),
                 ("arialbd.ttf", 700, false),
                 ("arialbi.ttf", 700, true),
+                ("ariblk.ttf", 900, false),
             ],
         ),
         "consolas" => (
@@ -484,9 +484,24 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "noto sans hebrew",
 ];
 
-// how far a face's weight is from the one asked for, by the css matching rules: up to 500
-// look lighter first, then heavier; past 500 the reverse
+// how far an installed face's weight is from the one asked for: windows takes the nearest, so
+// a medium text is drawn in a semibold face there
 fn weight_distance(wanted: u16, weight: u16) -> (u8, u16) {
+    if cfg!(target_os = "windows") {
+        nearest_distance(wanted, weight)
+    } else {
+        css_distance(wanted, weight)
+    }
+}
+
+// of two weights as near, the one further from regular
+fn nearest_distance(wanted: u16, weight: u16) -> (u8, u16) {
+    let toward_regular = (weight > wanted) == (wanted < 400);
+    (0, weight.abs_diff(wanted) * 2 + u16::from(toward_regular))
+}
+
+// by the css matching rules: up to 500 look lighter first, then heavier; past 500 the reverse
+fn css_distance(wanted: u16, weight: u16) -> (u8, u16) {
     let wanted = i32::from(wanted);
     let weight = i32::from(weight);
     let heavier = weight >= wanted;
@@ -1102,8 +1117,8 @@ fn read_name(table: &[u8], wanted: &[u16]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CustomIndex, FontIndex, IndexedFace, SystemFonts, generic_family, shared_index,
-        weight_distance,
+        CustomIndex, FontIndex, IndexedFace, SystemFonts, css_distance, generic_family,
+        nearest_distance, shared_index,
     };
     use ceri_engine::{FontSource, FontStyle};
     use std::cell::RefCell;
@@ -1207,11 +1222,38 @@ mod tests {
     }
 
     #[test]
+    fn windows_matches_the_nearest_weight() {
+        let nearest = |wanted, weights: &[u16]| {
+            *weights
+                .iter()
+                .min_by_key(|weight| nearest_distance(wanted, **weight))
+                .expect("weights")
+        };
+        // the faces edge draws segoe ui, arial and calibri with
+        let segoe = [300, 350, 400, 600, 700, 900];
+        for (wanted, face) in [
+            (100, 300),
+            (350, 350),
+            (400, 400),
+            (450, 400),
+            (500, 600),
+            (600, 600),
+            (650, 700),
+            (800, 900),
+        ] {
+            assert_eq!(nearest(wanted, &segoe), face, "{wanted}");
+        }
+        assert_eq!(nearest(500, &[400, 700, 900]), 400);
+        assert_eq!(nearest(550, &[400, 700, 900]), 700);
+        assert_eq!(nearest(350, &[300, 400, 700]), 300);
+    }
+
+    #[test]
     fn weights_match_by_the_css_order() {
         let nearest = |wanted, weights: &[u16]| {
             *weights
                 .iter()
-                .min_by_key(|weight| weight_distance(wanted, **weight))
+                .min_by_key(|weight| css_distance(wanted, **weight))
                 .expect("weights")
         };
         assert_eq!(nearest(400, &[300, 500, 700]), 500);
