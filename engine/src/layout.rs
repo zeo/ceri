@@ -24153,6 +24153,43 @@ fn layout_table_rows_and_sections<'a>(
             translate_layout_box(laid, offset.0, offset.1);
             hold_pinned(laid, offset.0, offset.1 + vertical_shift);
         }
+        if let Some(ref cgrid) = grid.collapsed_grid {
+            // a cell's box runs between the middles of the lines around it, and its border is
+            // half its own widest edge on each side, which the strips paint
+            let (rows, columns) = (
+                cell.row..cell.row + cell.rows,
+                cell.column..cell.column + cell.columns,
+            );
+            let line_x = |line: usize| ctx.table_x + ctx.vx[line] + cgrid.v_widths[line] / 2.0;
+            let line_y = |line: usize| hy[line] + cgrid.h_widths[line] / 2.0;
+            let across = |line: usize| {
+                columns
+                    .clone()
+                    .map(|column| cgrid.h_edges[line * cgrid.columns + column].width)
+                    .fold(0.0, f32::max)
+                    / 2.0
+            };
+            let down = |line: usize| {
+                rows.clone()
+                    .map(|row| cgrid.v_edges[row * (cgrid.columns + 1) + line].width)
+                    .fold(0.0, f32::max)
+                    / 2.0
+            };
+            let laid = Rc::make_mut(&mut laid_out);
+            let (left, top) = (line_x(columns.start), line_y(rows.start));
+            laid.rect = Rect {
+                x: left,
+                y: top,
+                width: (line_x(columns.end) - left).max(0.0),
+                height: (line_y(rows.end) - top).max(0.0),
+            };
+            laid.border.widths = ResolvedEdges {
+                top: across(rows.start),
+                right: down(columns.end),
+                bottom: across(rows.end),
+                left: down(columns.start),
+            };
+        }
         cell_boxes[cell.row].push(laid_out);
     }
 
@@ -24184,6 +24221,19 @@ fn layout_table_rows_and_sections<'a>(
                     (row_y[index], row_heights[index])
                 };
                 let mut row_box = ctx.section_box(row_node, row_style, box_top, box_height);
+                if let Some(ref cgrid) = grid.collapsed_grid {
+                    // a row runs between the middles of the lines around it
+                    let line_x =
+                        |line: usize| ctx.table_x + ctx.vx[line] + cgrid.v_widths[line] / 2.0;
+                    let line_y = |line: usize| hy[line] + cgrid.h_widths[line] / 2.0;
+                    let (left, top) = (line_x(0), line_y(index));
+                    row_box.rect = Rect {
+                        x: left,
+                        y: top,
+                        width: (line_x(cgrid.columns) - left).max(0.0),
+                        height: (line_y(index + 1) - top).max(0.0),
+                    };
+                }
                 row_box.children = cells_here;
                 let flags = child_flags(&row_box.children);
                 row_box.has_child_shift = flags.has_child_shift;
@@ -24220,6 +24270,18 @@ fn layout_table_rows_and_sections<'a>(
                     .map(|row| row.rect.bottom())
                     .fold(f32::NEG_INFINITY, f32::max);
                 let mut group_box = ctx.section_box(group_node, group_style, top, bottom - top);
+                if grid.collapsed_grid.is_some() {
+                    // and a group spans its rows, which run between the middles of the lines
+                    let left = contents
+                        .iter()
+                        .map(|row| row.rect.x)
+                        .fold(f32::INFINITY, f32::min);
+                    let right = (contents.iter())
+                        .map(|row| row.rect.right())
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    group_box.rect.x = left;
+                    group_box.rect.width = (right - left).max(0.0);
+                }
                 group_box.children = contents;
                 let flags = child_flags(&group_box.children);
                 group_box.has_child_shift = flags.has_child_shift;
@@ -35252,8 +35314,8 @@ mod tests {
         };
         // a rule under each row has nothing to share with the row below it
         assert_eq!(pitch("border-bottom: 2px solid;"), 22.0);
-        // rules all round share the one between two rows
-        assert_eq!(pitch("border: 2px solid;"), 22.0);
+        // rules all round share the one between two rows, whose box starts in its middle
+        assert_eq!(pitch("border: 2px solid;"), 23.0);
         // a rule over the last row alone leaves the rows above it as they were
         let markup = "<style>* { margin: 0; padding: 0; } table { border-collapse: collapse; } td { height: 20px; border-bottom: 2px solid; } #last td { border-top: 2px solid; }</style><table><tr><td>a</td></tr><tr id='second'><td>b</td></tr><tr id='last'><td>c</td></tr></table>";
         let document = Document::parse_markup(markup).expect("document should parse");
@@ -35272,7 +35334,7 @@ mod tests {
                 .rect
                 .y
         };
-        assert_eq!([top("second"), top("last")], [22.0, 42.0]);
+        assert_eq!([top("second"), top("last")], [21.0, 43.0]);
     }
 
     #[test]

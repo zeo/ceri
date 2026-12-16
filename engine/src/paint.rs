@@ -7455,7 +7455,8 @@ fn paint_border(
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    if border.is_none() {
+    // a collapsed table and its cells hold border room whose lines are painted apart
+    if border.is_none() || border.styles == [BorderStyle::None; 4] {
         return;
     }
     let look = border.styles[0];

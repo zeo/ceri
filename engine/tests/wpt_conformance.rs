@@ -11948,6 +11948,29 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn collapsed_table_cells_meet_in_the_middle_of_their_borders() {
+        let html = r##"<!doctype html><html><body style="margin: 8px">
+            <style>table { border-collapse: collapse } td { padding: 4px } i { display: block; width: 10px; height: 18px }</style>
+            <table id="a" style="border: 4px solid"><tbody id="b"><tr id="r"><td id="a1" style="border: 1px solid"><i></i></td><td id="a2" style="border: 6px solid"><i></i></td></tr><tr><td id="a3" style="border: 2px dashed"><i></i></td><td id="a4"><i></i></td></tr></tbody></table>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent = ["b", "r", "a1", "a2", "a3", "a4"].map((id) => {
+                    const el = document.getElementById(id);
+                    const box = el.getBoundingClientRect();
+                    return [box.x, box.y, box.width, box.height, el.clientTop, el.clientLeft].join(" ");
+                }).join(",");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "10 11 47 63 0 0,10 11 47 32 0 0,10 11 23 32 2 2,33 11 24 32 3 3,10 43 23 31 1 2,33 43 24 31 3 1"
+        );
+    }
+
+    #[test]
     fn a_mouse_event_measures_its_offset_from_the_target_padding_edge() {
         let html = r##"<!doctype html><html><body style="margin: 0">
             <div id="t" style="margin: 30px 0 0 50px; padding: 5px; border: 3px solid; width: 100px; height: 50px"></div>
