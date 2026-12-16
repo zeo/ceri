@@ -1715,7 +1715,7 @@ impl<'a> Subject<'a> {
         let pseudo = self.generated.map(|(pseudo, _)| pseudo);
         let comes_first = |&(_, other): &(usize, NodeId)| {
             let inside = || self.document.ancestors(other).any(|node| node == self.node);
-            match self.document.tree_order(other, self.node) {
+            match flat_tree_order(self.document, other, self.node) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Equal => pseudo != Some(PseudoElement::Before),
                 std::cmp::Ordering::Greater => pseudo == Some(PseudoElement::After) && inside(),
@@ -1953,6 +1953,46 @@ impl<'a> Subject<'a> {
                 node: self.node,
                 generated: Some((PseudoElement::After, content)),
             }));
+        }
+    }
+}
+
+// the order boxes are built in, where a slotted node sits in its slot and a shadow tree stands
+// in for its host's children
+fn flat_tree_order(document: &Document, left: NodeId, right: NodeId) -> std::cmp::Ordering {
+    if !document.has_shadow_roots() {
+        return document.tree_order(left, right);
+    }
+    let parent = |node: NodeId| {
+        document.assigned_slot(node).or_else(|| {
+            let parent = document.parent(node)?;
+            Some(
+                document
+                    .shadow_host(parent)
+                    .map_or(parent, |(host, _)| host),
+            )
+        })
+    };
+    let chain = |node: NodeId| {
+        let mut chain = std::iter::successors(Some(node), |&node| parent(node)).collect::<Vec<_>>();
+        chain.reverse();
+        chain
+    };
+    let (left_chain, right_chain) = (chain(left), chain(right));
+    let shared = (left_chain.iter().zip(&right_chain))
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == 0 {
+        return left_chain[0].cmp(&right_chain[0]);
+    }
+    match (left_chain.get(shared), right_chain.get(shared)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, _) => std::cmp::Ordering::Less,
+        (_, None) => std::cmp::Ordering::Greater,
+        (Some(&a), Some(&b)) => {
+            let siblings = document.flat_children(left_chain[shared - 1]);
+            let position = |node| siblings.iter().position(|&child| child == node);
+            position(a).cmp(&position(b))
         }
     }
 }

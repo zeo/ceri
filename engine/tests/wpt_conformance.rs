@@ -11971,6 +11971,43 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_slotted_positioned_box_paints_over_an_absolute_one_before_its_slot() {
+        let html = r##"<!doctype html><html><body style="margin: 0">
+            <div id="host" style="position: relative; height: 60px"></div>
+            <div id="out"></div>
+            <script>
+                const host = document.getElementById("host");
+                host.attachShadow({ mode: "open" }).innerHTML =
+                    '<div id="under" style="position: absolute; left: 0; top: 0; width: 40px; height: 40px"></div><slot></slot>';
+                host.innerHTML = '<div id="over" style="position: relative; width: 40px; height: 40px"></div>';
+                document.getElementById("out").textContent = document.elementFromPoint(20, 20).id;
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "over");
+    }
+
+    #[test]
+    fn a_positioned_shadow_box_after_its_slot_paints_over_an_absolute_slotted_one() {
+        let html = r##"<!doctype html><html><body style="margin: 0">
+            <div id="host" style="position: relative; height: 60px"><div id="under" style="position: absolute; left: 0; top: 0; width: 40px; height: 40px"></div></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+                    '<slot></slot><div id="over" style="position: relative; width: 40px; height: 40px"></div>';
+                const under = document.elementFromPoint(20, 20).id == "under";
+                document.getElementById("out").textContent = under ? "under" : "over";
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "over");
+    }
+
+    #[test]
     fn a_mouse_event_measures_its_offset_from_the_target_padding_edge() {
         let html = r##"<!doctype html><html><body style="margin: 0">
             <div id="t" style="margin: 30px 0 0 50px; padding: 5px; border: 3px solid; width: 100px; height: 50px"></div>
