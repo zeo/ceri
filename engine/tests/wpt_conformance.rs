@@ -12115,6 +12115,38 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_flexed_column_item_gives_percentages_a_base_only_when_its_basis_is_definite() {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <div id="host"></div>
+            <div id="out"></div>
+            <script>
+                const host = document.getElementById("host");
+                const seen = [];
+                for (const [container, item] of [
+                    ["min-height:100px", "flex:1"],
+                    ["min-height:100px", "flex-grow:1"],
+                    ["min-height:100px", "flex:1 1 0px"],
+                    ["min-height:100px", "height:60px;flex-grow:1"],
+                    ["height:100px", "flex:1"],
+                ]) {
+                    host.innerHTML = `<div style="display:flex;flex-direction:column;width:100px;${container}">` +
+                        `<div style="${item}"><div style="height:100%"></div></div></div>`;
+                    const flexed = host.firstChild.firstChild;
+                    seen.push(flexed.getBoundingClientRect().height + "/" + flexed.firstChild.getBoundingClientRect().height);
+                }
+                document.getElementById("out").textContent = seen.join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "100/0 100/0 100/100 100/100 100/100"
+        );
+    }
+
+    #[test]
     fn a_column_item_takes_its_flex_basis_over_its_content_height() {
         let html = r##"<!doctype html><html><body style="margin:0">
             <div id="c" style="display:flex;flex-direction:column;min-height:100px;width:100px">
