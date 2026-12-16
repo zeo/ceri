@@ -3474,7 +3474,7 @@ impl ScriptRuntime {
             }
             WindowMethod::CancelIdleCallback => {
                 let id = self.coerce_number(first)? as u64;
-                self.tasks.retain(|task| task.id != id);
+                self.cancel_task(id);
                 Value::Undefined
             }
             WindowMethod::IdleTimeRemaining => {

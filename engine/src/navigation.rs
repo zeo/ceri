@@ -16995,7 +16995,7 @@ rustup</i></span></p>
         );
         browser
             .evaluate_script(
-                "var seen = []; $('a').addEventListener('scroll', (event) => seen.push('a' + event.bubbles + $('a').scrollTop)); document.addEventListener('scroll', (event) => seen.push('document' + event.bubbles + (event.target === document))); addEventListener('scroll', () => seen.push('window')); requestAnimationFrame(() => seen.push('frame')); $('a').scrollTop = 20; $('a').scrollTop = 30; scrollTo(0, 10); seen.push('script')",
+                "var seen = []; $('a').addEventListener('scroll', (event) => seen.push('a' + event.bubbles + $('a').scrollTop)); document.addEventListener('scroll', (event) => seen.push('document' + event.bubbles + (event.target === document))); addEventListener('scroll', () => seen.push('window')); requestAnimationFrame(() => seen.push('frame')); $('a').scrollTop = 20; $('a').scrollTop = 30; scrollTo(0, 10); clearTimeout(0); cancelAnimationFrame(0); seen.push('script')",
             )
             .expect("the page should scroll");
         browser.advance_time(17).expect("a frame should pass");

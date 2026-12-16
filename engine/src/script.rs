@@ -12583,7 +12583,7 @@ impl ScriptRuntime {
                     .map(Value::number)
                     .transpose()?
                     .unwrap_or(0.0) as u64;
-                self.tasks.retain(|task| task.id != id);
+                self.cancel_task(id);
                 Ok(Value::Undefined)
             }
             Builtin::RequestAnimationFrame => {
@@ -12595,7 +12595,7 @@ impl ScriptRuntime {
                     .map(Value::number)
                     .transpose()?
                     .unwrap_or(0.0) as u64;
-                self.tasks.retain(|task| task.id != id);
+                self.cancel_task(id);
                 Ok(Value::Undefined)
             }
             Builtin::CeriInvoke => self.ceri_invoke(&arguments),
@@ -13983,6 +13983,12 @@ impl ScriptRuntime {
             kind,
         });
         Ok(Value::Number(id as f64))
+    }
+
+    // a page may cancel any id, zero among them, which is no task of its own
+    pub(super) fn cancel_task(&mut self, id: u64) {
+        self.tasks
+            .retain(|task| task.id != id || matches!(task.kind, TaskKind::Scroll));
     }
 
     // the animation frames asked for from next_frame on wait for the frame after this one
