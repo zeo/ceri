@@ -3610,6 +3610,7 @@ impl RubyAlign {
 pub(crate) struct InheritedText {
     pub(crate) transform: TextTransform,
     pub(crate) letter_spacing: Length,
+    pub(crate) text_indent: Length,
     pub(crate) family: crate::font::FontStack,
     pub(crate) visibility: Visibility,
     pub(crate) cursor: Cursor,
@@ -3660,6 +3661,7 @@ impl Default for InheritedText {
         Self {
             transform: TextTransform::None,
             letter_spacing: Length::px(0.0),
+            text_indent: Length::px(0.0),
             family: crate::font::FontStack::default(),
             visibility: Visibility::Visible,
             cursor: Cursor::Auto,
@@ -3755,6 +3757,7 @@ impl InheritedText {
         let Self {
             transform,
             letter_spacing,
+            text_indent,
             family,
             visibility,
             cursor,
@@ -3799,6 +3802,7 @@ impl InheritedText {
             && *line_height == style.line_height
             && *cursor == style.cursor
             && *letter_spacing == style.letter_spacing
+            && *text_indent == style.text_indent
             && *family == style.font_family
             && *svg == style.svg
             && *transform == style.text_transform
@@ -3897,6 +3901,9 @@ impl InheritedText {
         }
         self.line_height.hash_key().hash(&mut h);
         self.letter_spacing.hash_key().hash(&mut h);
+        if self.text_indent != Length::px(0.0) {
+            self.text_indent.hash_key().hash(&mut h);
+        }
         if let Some(c) = self.text_fill {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
         }
@@ -4011,6 +4018,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
     InheritedText {
         transform: style.text_transform,
         letter_spacing: style.letter_spacing,
+        text_indent: style.text_indent,
         family: style.font_family,
         visibility: style.visibility,
         cursor: style.cursor,
@@ -4213,14 +4221,44 @@ pub(crate) enum AlignContent {
     SpaceEvenly,
 }
 
+impl AlignContent {
+    fn of(keyword: &str) -> Self {
+        match keyword {
+            "flex-start" | "start" => Self::FlexStart,
+            "flex-end" | "end" => Self::FlexEnd,
+            "center" => Self::Center,
+            "space-between" => Self::SpaceBetween,
+            "space-around" => Self::SpaceAround,
+            "space-evenly" => Self::SpaceEvenly,
+            _ => Self::Stretch,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JustifyContent {
+    // also stretch, which only a grid's auto tracks tell from start
+    Normal,
     FlexStart,
     Center,
     FlexEnd,
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
+}
+
+impl JustifyContent {
+    fn of(keyword: &str) -> Self {
+        match keyword {
+            "center" => Self::Center,
+            "flex-end" | "end" | "right" => Self::FlexEnd,
+            "space-between" => Self::SpaceBetween,
+            "space-around" => Self::SpaceAround,
+            "space-evenly" => Self::SpaceEvenly,
+            "flex-start" | "start" | "left" => Self::FlexStart,
+            _ => Self::Normal,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7185,6 +7223,7 @@ pub(crate) struct Style {
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
     pub letter_spacing: Length,
+    pub(crate) text_indent: Length,
     pub font_family: crate::font::FontStack,
     pub font_weight: FontWeight,
     pub flex_direction: FlexDirection,
@@ -7519,10 +7558,11 @@ impl Style {
             text_align,
             text_transform: parent_text.transform,
             letter_spacing: parent_text.letter_spacing,
+            text_indent: parent_text.text_indent,
             font_family: parent_text.family,
             font_weight: parent_weight,
             flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::FlexStart,
+            justify_content: JustifyContent::Normal,
             align_items: AlignItems::Stretch,
             align_self: None,
             align_content: AlignContent::Stretch,
@@ -7637,7 +7677,6 @@ pub struct Stylesheet {
     has_generated_content: bool,
     has_css_counters: bool,
     has_attr_functions: bool,
-    has_subgrid: bool,
     has_registered_properties: bool,
     has_scroll_timelines: bool,
     registered_properties: BTreeMap<String, PropertyRegistration>,
@@ -10219,7 +10258,6 @@ impl Stylesheet {
                     && contains_ascii_ci(&declaration.value, b"attr(")
             })
         });
-        let has_subgrid = rules_use_subgrid(&rules);
         let has_registered_properties = !registered_properties.is_empty();
         let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
@@ -10250,7 +10288,6 @@ impl Stylesheet {
             has_generated_content,
             has_css_counters,
             has_attr_functions,
-            has_subgrid,
             has_registered_properties,
             has_scroll_timelines,
             registered_properties,
@@ -10371,10 +10408,6 @@ impl Stylesheet {
 
     pub(crate) fn has_css_counters(&self) -> bool {
         self.has_css_counters
-    }
-
-    pub(crate) fn has_subgrid(&self) -> bool {
-        self.has_subgrid
     }
 
     pub(crate) fn has_bidi_properties(&self) -> bool {
@@ -12771,6 +12804,16 @@ impl Stylesheet {
                 .resolve(font_size, font_size)
                 .unwrap_or_else(|| crate::layout::normal_line_height(style.font_family, font_size));
             style.line_height = Length::px(height);
+        }
+        // spacing in font units is measured in this element's font, and inherited in pixels
+        for length in [&mut style.letter_spacing, &mut style.text_indent] {
+            if !matches!(*length, Length::Px(_)) && !length.has_percent() {
+                let font_size = style
+                    .font_size
+                    .resolve(parent_font_size, parent_font_size)
+                    .unwrap_or(parent_font_size);
+                *length = Length::px(length.resolve(font_size, font_size).unwrap_or(0.0));
+            }
         }
         if let Some(palette) = state.forced_colors.filter(|_| !style.keep_colors) {
             // a colour the author gave as a system colour stands, any other is forced
@@ -19990,27 +20033,6 @@ fn rules_use_css_counters(rules: &[Rule]) -> bool {
         })
 }
 
-fn rules_use_subgrid(rules: &[Rule]) -> bool {
-    rules.iter().any(|rule| {
-        rule.declarations.iter().any(|decl| {
-            matches!(
-                decl.property.as_str(),
-                "grid-template-columns" | "grid-template-rows" | "grid-template" | "grid"
-            ) && (decl
-                .value
-                .as_bytes()
-                .windows(7)
-                .any(|w| w.eq_ignore_ascii_case(b"subgrid"))
-                || decl
-                    .value
-                    .as_bytes()
-                    .windows(4)
-                    .any(|w| w.eq_ignore_ascii_case(b"var("))
-                || decl.value.trim().eq_ignore_ascii_case("inherit"))
-        })
-    })
-}
-
 #[cfg_attr(debug_assertions, inline(never))]
 fn apply_all_reset(
     style: &mut Style,
@@ -23650,6 +23672,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "color-scheme" => style.color_scheme = from.color_scheme,
         "quotes" => style.quotes = from.quotes,
         "letter-spacing" => style.letter_spacing = from.letter_spacing,
+        "text-indent" => style.text_indent = from.text_indent,
         "text-align" => style.text_align = from.text_align,
         "text-transform" => style.text_transform = from.text_transform,
         "text-decoration" | "text-decoration-line" => {
@@ -24623,6 +24646,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "page",
     "perspective",
     "perspective-origin",
+    "place-content",
     "place-items",
     "place-self",
     "pointer-events",
@@ -24681,6 +24705,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "scale",
     "table-layout",
     "text-align",
+    "text-indent",
     "text-transform",
     "top",
     // the engine turns no touch into a pan or a zoom of its own
@@ -25356,6 +25381,10 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "justify-self" => (
             2,
             "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
+        ),
+        "place-content" => (
+            4,
+            "baseline center end first flex-end flex-start last left normal right safe space-around space-between space-evenly start stretch unsafe",
         ),
         "place-items" => (
             4,
@@ -27354,14 +27383,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "justify-content" => {
-            style.justify_content = match last_keyword(value).as_str() {
-                "center" => JustifyContent::Center,
-                "flex-end" | "end" | "right" => JustifyContent::FlexEnd,
-                "space-between" => JustifyContent::SpaceBetween,
-                "space-around" => JustifyContent::SpaceAround,
-                "space-evenly" => JustifyContent::SpaceEvenly,
-                _ => JustifyContent::FlexStart,
-            };
+            style.justify_content = JustifyContent::of(&last_keyword(value));
         }
         "align-items" => style.align_items = parse_align(value).unwrap_or(AlignItems::Stretch),
         "align-self" => {
@@ -27379,15 +27401,17 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "align-content" => {
-            style.align_content = match last_keyword(value).as_str() {
-                "flex-start" | "start" => AlignContent::FlexStart,
-                "flex-end" | "end" => AlignContent::FlexEnd,
-                "center" => AlignContent::Center,
-                "space-between" => AlignContent::SpaceBetween,
-                "space-around" => AlignContent::SpaceAround,
-                "space-evenly" => AlignContent::SpaceEvenly,
-                _ => AlignContent::Stretch,
-            };
+            style.align_content = AlignContent::of(&last_keyword(value));
+        }
+        "place-content" => {
+            let value = ascii_lower(value);
+            let mut words = value
+                .split_ascii_whitespace()
+                .filter(|word| !matches!(*word, "safe" | "unsafe" | "first" | "last"));
+            if let Some(align) = words.next() {
+                style.align_content = AlignContent::of(align);
+                style.justify_content = JustifyContent::of(words.next().unwrap_or(align));
+            }
         }
         "gap" => {
             let mut parts = split_words(value).into_iter().filter_map(parse_gap_length);
@@ -27556,6 +27580,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.letter_spacing = Length::px(0.0);
             } else if let Some(length) = parse_length(value) {
                 style.letter_spacing = length;
+            }
+        }
+        "text-indent" => {
+            if let Some(length) = parse_length(value).filter(|length| *length != Length::Auto) {
+                style.text_indent = length;
             }
         }
         property if crate::svg::PROPERTIES.contains(&property) => {

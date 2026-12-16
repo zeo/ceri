@@ -20975,20 +20975,113 @@ c</pre>
     }
 
     #[test]
+    fn justified_text_widens_between_ideographs_and_kept_spaces_and_a_word_ends_before_its_space() {
+        let mut browser = scrolling_page(
+            "<style>div { width: 100px; text-align: justify }</style><div>中文字符测试排版对齐效果很好看的文字内容在这里</div>
+            <div style='white-space: pre-wrap'>aa  aa aa   aa aa aa aa aa aa aa</div>
+            <div style='text-wrap: pretty'>aa aa aa aa aa aa aa aa aa aa aa</div>
+            <div style='display: flex'>aa aa aa aa aa aa aa aa aa aa aa</div>
+            <p><span>aa </span><b>aa</b> <u>aa</u></p>",
+        );
+        let lines = browser.evaluate_script(
+            "const range = document.createRange(); [...document.querySelectorAll('div')].map(div => {
+                range.selectNodeContents(div); const rows = new Map();
+                for (const box of range.getClientRects()) rows.set(box.top, Math.max(rows.get(box.top) ?? 0, Math.round(box.right - 8)));
+                const ends = [...rows.values()]; return ends.slice(0, -1).every(end => end >= 100) + ' ' + (ends.length > 1) + ' ' + (ends.at(-1) < 100);
+            }).join()",
+        );
+        assert_eq!(
+            lines.as_deref(),
+            Ok("true true true,true true true,true true true,true true true")
+        );
+        let widths = browser.evaluate_script(
+            "const width = text => { range.setStart(text, 0); range.setEnd(text, 2); return range.getBoundingClientRect().width };
+            const [spaced, plain] = ['span', 'u'].map(name => width(document.querySelector(name).firstChild));
+            range.selectNodeContents(document.querySelector('span')); Math.abs(spaced - plain) < 0.1 && range.getBoundingClientRect().width > plain + 1",
+        );
+        assert_eq!(widths.as_deref(), Ok("true"));
+    }
+
+    #[test]
+    fn a_text_indent_moves_the_first_line_of_a_block() {
+        let mut browser = scrolling_page(
+            "<style>div { width: 100px; text-indent: 20px } i { display: inline-block; width: 40px; height: 5px; text-indent: 0 } p { margin: 0 }</style>
+            <div><i></i><i></i><br><i></i></div><div><p><i></i></p><i></i></div><div><br><i></i></div>
+            <div style='text-align: center'><i></i></div><div style='direction: rtl'><i></i></div><div style='text-indent: -10%'><i></i></div>
+            <div><u style='float: left; width: 30px; height: 5px'></u><i></i></div><div style='text-indent: 0'><i></i></div>
+            <section style='font-size: 20px; text-indent: 2em; letter-spacing: .1em; width: fit-content'><i></i><b style='font-size: 40px'></b></section>",
+        );
+        let lefts = browser.evaluate_script(
+            "[...document.querySelectorAll('i')].map(box => Math.round(box.getBoundingClientRect().left - 8)).join()",
+        );
+        assert_eq!(lefts.as_deref(), Ok("20,60,0,20,0,0,40,40,-10,50,0,40"));
+        let computed = browser.evaluate_script(
+            "const b = getComputedStyle(document.querySelector('b')); [b.textIndent, b.letterSpacing,
+                getComputedStyle(document.querySelectorAll('div')[5]).textIndent, document.querySelector('section').offsetWidth].join()",
+        );
+        assert_eq!(computed.as_deref(), Ok("40px,2px,-10%,80"));
+    }
+
+    #[test]
+    fn a_grid_as_wide_as_its_content_gives_every_fr_the_room_the_widest_item_asks_for() {
+        let mut browser = scrolling_page(
+            "<style>section { display: grid; width: max-content } i { display: inline-block; width: 50px; height: 5px } u { display: block; width: 10px }</style>
+            <section style='grid-template-columns: 1fr 1fr'><b><i></i><i></i></b><u></u></section>
+            <section style='grid-template-columns: 2fr 1fr'><b><i></i><i></i></b><u></u></section>
+            <section style='grid-template-columns: .2fr .3fr'><b><i></i><i></i></b><u></u></section>
+            <section style='grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px'><b><i></i><i></i></b><u></u></section>
+            <section style='grid-auto-flow: column; grid-auto-columns: 1fr'><b><i></i><i></i></b><u></u></section>
+            <section style='grid-template-columns: 1fr 1fr'><b style='grid-column: span 2'><i></i><i></i></b><u></u><u></u></section>
+            <section style='grid-template-columns: 1fr 1fr; width: min-content'><b><i></i><i></i></b><u></u></section>
+            <section style='grid-template-columns: 30px auto'><u></u><b><i></i><i></i></b></section>",
+        );
+        let widths = browser.evaluate_script(
+            "[...document.querySelectorAll('section')].map(grid => grid.offsetWidth).join()",
+        );
+        assert_eq!(widths.as_deref(), Ok("200,150,65,310,200,100,60,130"));
+    }
+
+    #[test]
+    fn a_block_button_shrinks_to_fit_where_no_container_stretches_it() {
+        let mut browser = scrolling_page(
+            "<style>section { width: 300px; margin: 0 } button { padding: 0; border: 0 } i { display: block; width: 40px; height: 5px }</style>
+            <section><button style='display: flex'><i></i><i></i></button></section>
+            <section><button style='display: block; margin: 0 auto'><i></i></button></section>
+            <section><button style='display: block; width: 100%'><i></i></button></section>
+            <section style='width: 30px'><button style='display: block'><i></i></button></section>
+            <section style='display: grid'><button style='display: flex'><i></i></button></section>
+            <section style='display: flex; flex-direction: column'><button><i></i></button></section>
+            <section style='display: grid; height: 45px; place-content: center'><button><i></i></button></section>
+            <section style='display: grid; height: 45px; place-content: end start'><button><i></i></button></section>",
+        );
+        let boxes = browser.evaluate_script(
+            "[...document.querySelectorAll('button')].map(box => {
+                const own = box.getBoundingClientRect(), outer = box.parentNode.getBoundingClientRect();
+                return [own.left - outer.left, own.top - outer.top, own.width].join(' ');
+            }).join()",
+        );
+        assert_eq!(
+            boxes.as_deref(),
+            Ok("0 0 80,130 0 40,0 0 300,0 0 40,0 0 300,0 0 300,130 20 40,0 40 40")
+        );
+    }
+
+    #[test]
     fn the_columns_of_a_wrapping_flexbox_are_as_wide_as_what_is_in_them() {
         let mut browser = scrolling_page(
             "<style>.f { display: flex; flex-flow: column wrap; width: 300px; height: 50px; align-content: flex-start }
                 .f > * { height: 40px } i { display: block; width: 30px; height: 5px }</style>
             <div class=f><b><i></i></b><b><i></i><i style='width: 70px'></i></b><b style='width: 20px'></b></div>
             <div class=f style='align-content: normal'><b><i></i></b><b><i></i></b><b style='align-self: center'><i></i></b></div>
-            <div class=f style='height: auto'><b><i></i></b><b><i></i></b></div>",
+            <div class=f style='height: auto'><b><i></i></b><b><i></i></b></div>
+            <div class=f style='height: auto; max-height: 50px'><b><i></i></b><b><i></i></b></div>",
         );
         let boxes = browser.evaluate_script(
             "[...document.querySelectorAll('b')].map(box => box.offsetLeft - box.parentNode.offsetLeft + ' ' + box.offsetWidth).join()",
         );
         assert_eq!(
             boxes.as_deref(),
-            Ok("0 30,30 70,100 20,0 100,100 100,235 30,0 30,0 30")
+            Ok("0 30,30 70,100 20,0 100,100 100,235 30,0 30,0 30,0 30,30 30")
         );
     }
 

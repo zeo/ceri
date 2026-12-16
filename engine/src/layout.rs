@@ -111,8 +111,11 @@ impl TextRun {
                 (prefix + offset - self.node_offset).min(length)
             }
         };
+        // a collapsed space drawn after the word lies past the word's own end
+        let word_end = self.node_offset + self.source_len;
+        let spaced = end == word_end && self.text.len() > 1 && self.text.ends_with(' ');
         let from = if continued { 0 } else { index(start) };
-        let to = index(end);
+        let to = index(end) - usize::from(spaced && !self.text.trim().is_empty());
         (from < to).then_some((from, to))
     }
 }
@@ -674,6 +677,8 @@ struct InlineLine {
     // how far floats reach into this line from the left and right of the content box
     left: f32,
     right: f32,
+    // the text-indent of a block's first line, until that line ends
+    first_indent: f32,
     // the block's line height, the band a fresh line checks floats against
     band: f32,
     // the block's own font above and below the baseline, resolved lazily on first flushed line
@@ -736,14 +741,16 @@ struct BalanceItem {
 
 struct BalanceBuffer {
     style: TextWrapStyle,
+    justify: bool,
     items: Vec<BalanceItem>,
     pending_opening_edges: Vec<InlineFragment>,
 }
 
 impl BalanceBuffer {
-    fn new(style: TextWrapStyle) -> Self {
+    fn new(style: TextWrapStyle, align: TextAlign) -> Self {
         Self {
             style,
+            justify: align == TextAlign::Justify,
             items: Vec::new(),
             pending_opening_edges: Vec::new(),
         }
@@ -979,9 +986,18 @@ impl InlineLine {
 
     // a fresh line narrows to the floats beside it
     fn fit_to_floats(&mut self, content_x: f32, content_width: f32) {
-        if let Some(floats) = &self.floats {
-            (self.left, self.right) =
-                floats.line_insets(self.y, self.band, content_x, content_width);
+        (self.left, self.right) = self.insets(content_x, content_width);
+    }
+
+    // the room that floats, and the indent of a block's first line, take at each edge
+    fn insets(&self, content_x: f32, content_width: f32) -> (f32, f32) {
+        let (left, right) = self.floats.as_ref().map_or((0.0, 0.0), |floats| {
+            floats.line_insets(self.y, self.band, content_x, content_width)
+        });
+        if self.rtl {
+            (left, right + self.first_indent)
+        } else {
+            (left + self.first_indent, right)
         }
     }
 
@@ -4634,6 +4650,7 @@ fn layout_document_children(
                 height: 0.0,
                 left: 0.0,
                 right: 0.0,
+                first_indent: 0.0,
                 band: 1.0,
                 strut: LineStrut::Resolved(0.0, 0.0),
                 floats: Some(root_floats.clone()),
@@ -10002,54 +10019,53 @@ fn layout_element_with_clamp(
     let content_width = specified_width
         .or_else(|| {
             // an out-of-flow box with an auto width shrinks to fit the room its insets leave,
-            // as fit-content does in flow
-            (!style.writing_mode.is_vertical()
-                && (mode != LayoutMode::Flow || style.content_size[0] != ContentSize::None))
-                .then(|| {
-                    if skip_contents {
-                        return resolve_contain_intrinsic(
-                            style,
-                            0,
-                            node.document,
-                            node.own(),
-                            font_size,
-                        )
-                        .unwrap_or(0.0);
-                    }
-                    let measure = |minimum: bool| {
-                        intrinsic_width(
-                            MaxContentInput {
-                                node,
-                                stylesheet,
-                                style_state,
-                                parent: parent.clone(),
-                                containing_width,
-                                containing_height: style
-                                    .writing_mode
-                                    .is_vertical()
-                                    .then_some(containing_height)
-                                    .flatten(),
-                                own_width: true,
-                                definite: true,
-                                pre_style: None,
-                            },
-                            minimum,
-                        )
-                    };
-                    let room = if mode == LayoutMode::Flow {
-                        containing_width
-                    } else {
-                        position_block.width
-                            - inset.left.unwrap_or(0.0)
-                            - inset.right.unwrap_or(0.0)
-                    };
-                    let width = match style.content_size[0] {
-                        ContentSize::Max => measure(false),
-                        ContentSize::Min => measure(true),
-                        _ => measure(false).min(room.max(measure(true))),
-                    };
-                    width - horizontal_extras
-                })
+            // as fit-content and a button do in flow
+            let shrinks = mode != LayoutMode::Flow
+                || style.content_size[0] != ContentSize::None
+                || (name == "button" && size_override.0.is_none() && floats.is_some());
+            (shrinks && !style.writing_mode.is_vertical()).then(|| {
+                if skip_contents {
+                    return resolve_contain_intrinsic(
+                        style,
+                        0,
+                        node.document,
+                        node.own(),
+                        font_size,
+                    )
+                    .unwrap_or(0.0);
+                }
+                let measure = |minimum: bool| {
+                    intrinsic_width(
+                        MaxContentInput {
+                            node,
+                            stylesheet,
+                            style_state,
+                            parent: parent.clone(),
+                            containing_width,
+                            containing_height: style
+                                .writing_mode
+                                .is_vertical()
+                                .then_some(containing_height)
+                                .flatten(),
+                            own_width: true,
+                            definite: true,
+                            pre_style: None,
+                        },
+                        minimum,
+                    )
+                };
+                let room = if mode == LayoutMode::Flow {
+                    containing_width
+                } else {
+                    position_block.width - inset.left.unwrap_or(0.0) - inset.right.unwrap_or(0.0)
+                };
+                let width = match style.content_size[0] {
+                    ContentSize::Max => measure(false),
+                    ContentSize::Min => measure(true),
+                    _ => measure(false).min(room.max(measure(true))),
+                };
+                width - horizontal_extras
+            })
         })
         .unwrap_or((containing_width - horizontal_extras).max(0.0))
         .max(0.0);
@@ -10311,7 +10327,7 @@ fn layout_element_with_clamp(
             SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
         )
         && content_width > 0.0)
-        .then(|| Box::new(BalanceBuffer::new(style.text_wrap_style)));
+        .then(|| Box::new(BalanceBuffer::new(style.text_wrap_style, style.text_align)));
     let mut line = InlineLine {
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
@@ -10327,6 +10343,7 @@ fn layout_element_with_clamp(
         height: line_height,
         left: 0.0,
         right: 0.0,
+        first_indent: used_indent(style.text_indent, content_width, font_size),
         band: line_height,
         strut: LineStrut::Pending(line_height, style.font_family, font_size),
         floats: Some(float_area.clone()),
@@ -11916,6 +11933,10 @@ fn slider_parts(
     (track, start, (travel, thumb_width))
 }
 
+fn used_indent(indent: Length, width: f32, font_size: f32) -> f32 {
+    indent.resolve(width, font_size).unwrap_or(0.0)
+}
+
 // a br among the text of a flex or grid container, which breaks the line its text is on
 const LINE_BREAK: (Option<NodeId>, &str) = (None, "\u{2028}");
 
@@ -11941,13 +11962,19 @@ fn layout_text_item(
             SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
         )
         && width > 0.0)
-        .then(|| Box::new(BalanceBuffer::new(context.text.text_wrap_style)));
+        .then(|| {
+            Box::new(BalanceBuffer::new(
+                context.text.text_wrap_style,
+                context.align,
+            ))
+        });
     let mut line = InlineLine {
         y: 0.0,
         used: 0.0,
         height: context.line_height,
         left: 0.0,
         right: 0.0,
+        first_indent: used_indent(context.text.text_indent, width, context.font_size),
         band: context.line_height,
         strut: LineStrut::Pending(context.line_height, context.text.family, context.font_size),
         floats: None,
@@ -11996,7 +12023,7 @@ fn layout_text_item(
             &mut line,
         );
     }
-    flush_line(&mut line, &mut text, 0.0, width, context.align);
+    flush_line(&mut line, &mut text, 0.0, width, context.align.last_line());
     let rect = Rect {
         x: 0.0,
         y: 0.0,
@@ -12038,12 +12065,20 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
             letter_spacing,
         )
     };
+    let mut indent = used_indent(context.text.text_indent, 0.0, context.font_size);
     pieces
         .split(|piece| *piece == LINE_BREAK)
         .map(|line| {
             let joined = line.iter().map(|(_, value)| *value).collect::<String>();
             let joined = context.text.transform.apply(&joined);
-            text_extents(&joined, &context.text, &measure)
+            let (narrowest, widest) = text_extents(&joined, &context.text, &measure);
+            match std::mem::take(&mut indent) {
+                0.0 => (narrowest, widest),
+                indent => {
+                    let first = joined.split_whitespace().next().unwrap_or_default();
+                    (narrowest.max(measure(first) + indent), widest + indent)
+                }
+            }
         })
         .fold((0.0, 0.0), |widest: (f32, f32), line| {
             (widest.0.max(line.0), widest.1.max(line.1))
@@ -12888,7 +12923,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
 
     // collect items into contiguous line ranges
     let mut lines: Vec<std::ops::Range<usize>> = Vec::with_capacity(1);
-    match available_main.filter(|_| wrap) {
+    let most_main = if row { width_bounds.1 } else { height_bounds.1 };
+    let wraps_at = available_main.or(Some(most_main).filter(|most| most.is_finite()));
+    match wraps_at.filter(|_| wrap) {
         Some(limit) => {
             let mut start = 0_usize;
             let mut used = 0.0;
@@ -13444,7 +13481,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 free / 2.0
             }
             JustifyContent::FlexEnd => free,
-            JustifyContent::FlexStart | JustifyContent::SpaceBetween => 0.0,
+            JustifyContent::Normal | JustifyContent::FlexStart | JustifyContent::SpaceBetween => {
+                0.0
+            }
         };
         let cross_offset = |free: f32| match child_style.align_self.unwrap_or(style.align_items) {
             AlignItems::Center => free / 2.0,
@@ -13852,7 +13891,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 available: Some(content_width),
                 gap: column_gap,
                 font_size,
-                stretch: style.justify_content == JustifyContent::FlexStart,
+                stretch: style.justify_content == JustifyContent::Normal,
             },
             &column_items,
             &mut |index, need| {
@@ -13904,7 +13943,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 available: Some(content_width),
                 gap: column_gap,
                 font_size,
-                stretch: style.justify_content == JustifyContent::FlexStart,
+                stretch: style.justify_content == JustifyContent::Normal,
             },
             &spans,
             &mut |contrib_index, need| match &contributors[contrib_index] {
@@ -18246,6 +18285,7 @@ fn layout_multicol_element(
         height: line_height,
         left: 0.0,
         right: 0.0,
+        first_indent: used_indent(style.text_indent, col_width, font_size),
         band: line_height,
         strut: LineStrut::Pending(line_height, style.font_family, font_size),
         floats: None,
@@ -19347,7 +19387,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             available: content_height,
             gap: column_gap,
             font_size,
-            stretch: style.justify_content == JustifyContent::FlexStart,
+            stretch: style.justify_content == JustifyContent::Normal,
         },
         &col_items,
         &mut |index, _| {
@@ -19369,7 +19409,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     available: Some(bounded),
                     gap: column_gap,
                     font_size,
-                    stretch: style.justify_content == JustifyContent::FlexStart,
+                    stretch: style.justify_content == JustifyContent::Normal,
                 },
                 &col_items,
                 &mut |index, _| {
@@ -20749,7 +20789,7 @@ fn resolve_subgrid_own_columns(
             available: Some(content_width),
             gap: sub.gaps[0],
             font_size: sub.font_size,
-            stretch: sub.style.justify_content == JustifyContent::FlexStart,
+            stretch: sub.style.justify_content == JustifyContent::Normal,
         },
         &spans,
         &mut |contrib_index, need| match &contributors[contrib_index] {
@@ -24846,12 +24886,14 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let font = font_style(&style, font_size);
     let mut inline = 0.0_f32;
     let mut widest_block = 0.0_f32;
+    let mut indent = used_indent(style.text_indent, 0.0, font_size);
     let text = *child_parent.text;
     // flex and grid containers drop the spaces around their items
-    let keeps_spaces = !matches!(
+    let keeps_lines = !matches!(
         style.display,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-    ) && !row_flex
+    ) && !row_flex;
+    let keeps_spaces = keeps_lines
         && !matches!(
             text.space_collapse,
             SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
@@ -24875,116 +24917,18 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         0,
         &mut |child, _, _| children.push(child),
     );
-    // a grid with columns of its own is as wide as they are: each the length it names, or
-    // the widest of the items that land in it, taken in turn
-    let columns = style.grid_template_columns.list();
-    if matches!(style.display, Display::Grid | Display::InlineGrid) && !columns.subgrid {
-        let may_have_subgrid = stylesheet.has_subgrid()
-            || children.iter().any(|child| {
-                matches!(
-                    child,
-                    Child::Element(el) if el.element().is_some_and(|e| e.attr("style").is_some())
-                )
-            });
-        if may_have_subgrid
-            && children.iter().any(|child| {
-                let Child::Element(child) = *child else {
-                    return false;
-                };
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                matches!(child_style.display, Display::Grid | Display::InlineGrid)
-                    && child_style.display != Display::None
-                    && !child_style.position.is_out_of_flow()
-                    && child_style.content_visibility != ContentVisibility::Hidden
-                    && child_style.grid_template_columns.is_subgrid()
-            })
-        {
-            let total = measure_grid_subgrid_intrinsic_width(
+    if matches!(style.display, Display::Grid | Display::InlineGrid) {
+        return extras
+            + bounded(measure_grid_intrinsic_width(
                 &style,
                 stylesheet,
                 style_state,
                 &child_parent,
                 &children,
-                containing_width,
+                (containing_width, child_containing_height),
                 font_size,
                 minimum,
-            );
-            return extras + bounded(total);
-        }
-        if columns.repeat.is_none() && !columns.tracks.is_empty() {
-            let breadth =
-                |track: &crate::grid::TrackSize| if minimum { track.min } else { track.max };
-            let gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
-            if columns
-                .tracks
-                .iter()
-                .all(|track| matches!(breadth(track), crate::grid::Breadth::Length(_)))
-            {
-                let total = columns
-                    .tracks
-                    .iter()
-                    .map(|track| match breadth(track) {
-                        crate::grid::Breadth::Length(length) => {
-                            length.resolve(0.0, font_size).unwrap_or(0.0).max(0.0)
-                        }
-                        _ => 0.0,
-                    })
-                    .sum::<f32>()
-                    + gap * (columns.tracks.len() - 1) as f32;
-                return extras + bounded(total);
-            }
-            let mut widths = vec![0.0_f32; columns.tracks.len()];
-            let mut placed = 0;
-            for child in &children {
-                let Child::Element(child) = *child else {
-                    continue;
-                };
-                let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                let child_momentary = crate::css::moment_reports() != before_style;
-                if child_style.display == Display::None || child_style.position.is_out_of_flow() {
-                    continue;
-                }
-                let column = placed % widths.len();
-                placed += 1;
-                if matches!(
-                    breadth(&columns.tracks[column]),
-                    crate::grid::Breadth::Length(_)
-                ) {
-                    continue;
-                }
-                let width = intrinsic_width(
-                    MaxContentInput {
-                        node: child,
-                        stylesheet,
-                        style_state,
-                        parent: child_parent.clone(),
-                        containing_width,
-                        containing_height: child_containing_height,
-                        own_width: true,
-                        definite: false,
-                        pre_style: Some((child_style, child_momentary)),
-                    },
-                    minimum,
-                );
-                widths[column] = widths[column].max(width);
-            }
-            let total = columns
-                .tracks
-                .iter()
-                .zip(&widths)
-                .map(|(track, width)| match breadth(track) {
-                    crate::grid::Breadth::Length(length) => {
-                        length.resolve(0.0, font_size).unwrap_or(0.0).max(0.0)
-                    }
-                    _ => *width,
-                })
-                .sum::<f32>()
-                + gap * (widths.len() - 1) as f32;
-            return extras + bounded(total);
-        }
+            ));
     }
     let mut joined = String::new();
     let mut after_element = false;
@@ -25011,6 +24955,13 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     measure_text(text, style.font_family, font_size, font, letter_spacing)
                 };
                 let (narrowest, widest) = text_extents(&value, &text, &measure);
+                let (mut narrowest, mut widest) = (narrowest, widest);
+                if indent != 0.0 && !value.trim().is_empty() {
+                    let first = value.split_whitespace().next().unwrap_or_default();
+                    narrowest = narrowest.max(measure(first) + indent);
+                    widest += indent;
+                    indent = 0.0;
+                }
                 // a run of text in a flex row is an item of its own, with gaps beside it
                 let item =
                     row_flex && style.display != Display::TableRow && !value.trim().is_empty();
@@ -25073,6 +25024,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 if child.name() == "br" && child_display != Display::None && !row_flex {
                     widest_block = widest_block.max(inline);
                     inline = 0.0;
+                    indent = 0.0;
                     after_element = false;
                     continue;
                 }
@@ -25098,6 +25050,21 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     },
                     minimum,
                 );
+                let width = if matches!(
+                    child_display,
+                    Display::Inline
+                        | Display::InlineBlock
+                        | Display::InlineFlex
+                        | Display::InlineGrid
+                ) && keeps_lines
+                {
+                    width + std::mem::take(&mut indent)
+                } else {
+                    width
+                };
+                if child_display != Display::None {
+                    indent = 0.0;
+                }
                 let side_by_side = if wraps_to_min {
                     nowrap_row
                 } else {
@@ -25176,13 +25143,14 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
 
 #[cfg_attr(debug_assertions, inline(never))]
 #[allow(clippy::too_many_arguments)]
-fn measure_grid_subgrid_intrinsic_width(
+// how wide a grid's columns are once its items are placed and asked for their widths
+fn measure_grid_intrinsic_width(
     style: &Style,
     stylesheet: &Stylesheet,
     style_state: &StyleState,
     child_parent: &ParentStyle,
     children: &[Child<'_>],
-    containing_width: f32,
+    (containing_width, containing_height): (f32, Option<f32>),
     font_size: f32,
     minimum: bool,
 ) -> f32 {
@@ -25423,7 +25391,7 @@ fn measure_grid_subgrid_intrinsic_width(
                 text_context,
                 child_parent,
                 containing_width,
-                None,
+                containing_height,
                 font_size,
                 (stylesheet, style_state),
                 need,
@@ -26144,36 +26112,35 @@ fn size_grid_tracks(
         .filter(|track| flexible(*track))
         .collect::<Vec<_>>();
     if !flex_tracks.is_empty() {
+        // the size of an fr that fills so much room with these tracks, where a track already
+        // wider than its share keeps its size
+        let fr_in = |range: std::ops::Range<usize>, room: f32| {
+            let mut sharing = range
+                .clone()
+                .filter(|track| flexible(*track))
+                .collect::<Vec<_>>();
+            loop {
+                let kept = range
+                    .clone()
+                    .filter(|track| !sharing.contains(track))
+                    .map(|track| base[track])
+                    .sum::<f32>();
+                if sharing.is_empty() {
+                    return 0.0;
+                }
+                let factors = sharing.iter().copied().map(factor).sum::<f32>().max(1.0);
+                let size = (room - kept).max(0.0) / factors;
+                let before = sharing.len();
+                sharing.retain(|track| size * factor(*track) >= base[*track]);
+                if sharing.len() == before {
+                    return size;
+                }
+            }
+        };
         let fr_size = match available {
             Some(available) => {
-                let mut inflexible = vec![false; tracks.len()];
-                loop {
-                    let fixed_space = (0..tracks.len())
-                        .filter(|track| !flexible(*track) || inflexible[*track])
-                        .map(|track| base[track])
-                        .sum::<f32>();
-                    let gaps = grid_tracks_total(&vec![0.0; tracks.len()], collapsed, gap);
-                    let factors = flex_tracks
-                        .iter()
-                        .filter(|track| !inflexible[**track])
-                        .map(|track| factor(*track))
-                        .sum::<f32>()
-                        .max(1.0);
-                    let size = (available - fixed_space - gaps).max(0.0) / factors;
-                    let newly = flex_tracks
-                        .iter()
-                        .filter(|track| {
-                            !inflexible[**track] && size * factor(**track) < base[**track]
-                        })
-                        .copied()
-                        .collect::<Vec<_>>();
-                    if newly.is_empty() {
-                        break size;
-                    }
-                    for track in newly {
-                        inflexible[track] = true;
-                    }
-                }
+                let gaps = grid_tracks_total(&vec![0.0; tracks.len()], collapsed, gap);
+                fr_in(0..tracks.len(), available - gaps)
             }
             None => {
                 let mut size = flex_tracks
@@ -26188,16 +26155,8 @@ fn size_grid_tracks(
                     })
                     .fold(0.0, f32::max);
                 for (range, max_content) in flex_items {
-                    let span = range.len();
-                    let rest = max_content
-                        - gap * (span - 1) as f32
-                        - range
-                            .clone()
-                            .filter(|track| !flexible(*track))
-                            .map(|track| base[track])
-                            .sum::<f32>();
-                    let factors = range.map(factor).sum::<f32>().max(1.0);
-                    size = size.max(rest / factors);
+                    let gaps = gap * (range.len() - 1) as f32;
+                    size = size.max(fr_in(range, max_content - gaps));
                 }
                 size
             }
@@ -27970,6 +27929,7 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             line.used = 0.0;
             line.height = self.line_height;
             line.fragments.clear();
+            line.first_indent = 0.0;
             line.fit_to_floats(self.content_x, self.content_width);
             self.children.push(child_box);
         }
@@ -28161,6 +28121,7 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
         }
         line.height = 0.0;
         line.spots.clear();
+        line.first_indent = 0.0;
         line.fit_to_floats(context.content_x, context.content_width);
     }
     line.advance_bidi_paragraph();
@@ -30005,6 +29966,11 @@ fn flush_balanced_paragraph(
 
     let mut token_slots: Vec<Option<BalanceToken>> = tokens.into_iter().map(Some).collect();
     for (start, end) in chosen {
+        let align = if buf.justify && end < token_slots.len() {
+            TextAlign::Justify
+        } else {
+            align
+        };
         line.fit_to_floats(content_x, content_width);
         for (idx, slot) in token_slots[start..end].iter_mut().enumerate() {
             let Some(tok) = slot.take() else {
@@ -30289,6 +30255,7 @@ fn flush_line_inner(
     line.used = 0.0;
     line.height = 0.0;
     line.last_break = None;
+    line.first_indent = 0.0;
     line.fit_to_floats(content_x, content_width);
     start
 }
@@ -30533,38 +30500,62 @@ fn reversed_for_display(text: &str) -> String {
 // shares the room a line leaves among the spaces between its words, where its text runs left to
 // right
 fn justify_spaces(line: &mut InlineLine, room: f32) {
-    let holds_text =
-        |fragment: &InlineFragment| fragment.atomic.is_some() || !fragment.text.trim().is_empty();
+    let blank = |fragment: &InlineFragment| {
+        fragment.atomic.is_none() && fragment.text.trim_matches(' ').is_empty()
+    };
     if line.rtl || line.fragments.iter().any(|fragment| fragment.level > 0) {
         return;
     }
-    let shown = line.fragments.iter().position(holds_text);
-    let last = line.fragments.iter().rposition(holds_text);
-    let (Some(first), Some(last)) = (shown, last) else {
+    let first = line.fragments.iter().position(|it| !blank(it));
+    let last = line.fragments.iter().rposition(|it| !blank(it));
+    let (Some(first), Some(last)) = (first, last) else {
         return;
     };
-    let leads = |index: usize, fragment: &InlineFragment| {
-        (first + 1..=last).contains(&index) && fragment.text.starts_with(' ')
+    // kept spaces that end the line hang past its edge
+    let hanging = line.fragments[last + 1..]
+        .iter()
+        .map(|fragment| fragment.width)
+        .sum::<f32>();
+    let room = room + hanging;
+    let ideographic = |fragment: &InlineFragment| {
+        !fragment.text.is_empty() && fragment.text.chars().all(is_spaced_ideograph)
     };
-    let trails = |index: usize, fragment: &InlineFragment| {
-        (first..last).contains(&index) && fragment.text.len() > 1 && fragment.text.ends_with(' ')
-    };
-    let spaces: usize = line
+    // the places in a fragment that widen: before its text, inside it and after it
+    let places = line
         .fragments
         .iter()
         .enumerate()
-        .map(|(index, it)| usize::from(leads(index, it)) + usize::from(trails(index, it)))
-        .sum();
-    if spaces == 0 || room <= 0.0 {
+        .map(|(index, fragment)| {
+            if !(first..=last).contains(&index) || fragment.edge.is_some() {
+                [0, 0, 0]
+            } else if blank(fragment) {
+                [0, 0, fragment.text.len()]
+            } else if ideographic(fragment) {
+                let inside = fragment.text.chars().count() - 1;
+                [0, inside, usize::from(index < last)]
+            } else {
+                let follower = line.fragments[index + 1..]
+                    .iter()
+                    .find(|next| next.edge.is_none());
+                let spaced = fragment.text.ends_with(' ');
+                [
+                    usize::from(index > first && fragment.text.starts_with(' ')),
+                    0,
+                    usize::from(index < last && (spaced || follower.is_some_and(ideographic))),
+                ]
+            }
+        })
+        .collect::<Vec<_>>();
+    let count = places.iter().flatten().sum::<usize>();
+    if count == 0 || room <= 0.0 {
         return;
     }
-    let extra = room / spaces as f32;
-    let mut fragments = Vec::with_capacity(line.fragments.len() + spaces);
-    for (index, mut fragment) in std::mem::take(&mut line.fragments).into_iter().enumerate() {
-        if trails(index, &fragment) {
-            fragment.width += extra;
-        }
-        if leads(index, &fragment) {
+    let extra = room / count as f32;
+    let mut fragments = Vec::with_capacity(line.fragments.len() + count);
+    for (mut fragment, [before, inside, after]) in
+        std::mem::take(&mut line.fragments).into_iter().zip(places)
+    {
+        if before > 0 {
             // the space becomes a run of its own, so that a line under the text spans it
             let width = measure_text(
                 " ",
@@ -30583,10 +30574,23 @@ fn justify_spaces(line: &mut InlineLine, room: f32) {
             fragment.text = word;
             fragment.width = (fragment.width - width).max(0.0);
         }
+        if inside > 0 {
+            fragment.letter_spacing += extra;
+        }
+        fragment.width += (inside + after) as f32 * extra;
         fragments.push(fragment);
     }
     line.fragments = fragments;
     line.used += room;
+}
+
+// chinese and japanese text, whose lines widen between any two characters
+fn is_spaced_ideograph(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x2e80..=0x312f | 0x31a0..=0x9fff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xff60
+            | 0x20000..=0x3134f
+    )
 }
 
 // cuts a line that overflows its clipping block where an ellipsis still fits, and ends it
@@ -30802,7 +30806,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
         shape,
     });
     line.placed.push(laid_out);
-    let (left, right) = floats.line_insets(line.y, line.band, content_x, content_width);
+    let (left, right) = line.insets(content_x, content_width);
     if !line.has_content() {
         (line.left, line.right) = (left, right);
     } else {
@@ -34992,6 +34996,7 @@ mod tests {
             height: 0.0,
             left: 0.0,
             right: 0.0,
+            first_indent: 0.0,
             band: 1.0,
             strut: LineStrut::Resolved(0.0, 0.0),
             floats: None,

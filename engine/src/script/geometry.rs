@@ -778,6 +778,7 @@ const COMPUTED: &[&str] = &[
     "column-gap",
     "text-align",
     "text-transform",
+    "text-indent",
     "letter-spacing",
 ];
 
@@ -4171,6 +4172,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         .to_string(),
         "flex-grow" => css_number(f64::from(style.flex_grow)),
         "justify-content" => match style.justify_content {
+            JustifyContent::Normal => "normal".to_string(),
             JustifyContent::FlexStart => own
                 .get("justify-content")
                 .cloned()
@@ -4210,6 +4212,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             TextAlign::WebkitCenter => "-webkit-center".to_string(),
             TextAlign::WebkitRight => "-webkit-right".to_string(),
         },
+        "text-indent" => computed_length(style.text_indent, font_size),
         "text-transform" => match style.text_transform {
             TextTransform::None => "none",
             TextTransform::Uppercase => "uppercase",
