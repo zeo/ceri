@@ -1366,6 +1366,30 @@ mod tests {
         assert!(bold.ends_with("segoeuib.ttf"), "{bold:?}");
         assert!(semibold.ends_with("seguisb.ttf"), "{semibold:?}");
         assert!(italic.ends_with("segoeuii.ttf"), "{italic:?}");
+        // the faces edge draws the weights between those with
+        for (family, weight, file) in [
+            ("segoe ui", 100, "segoeuil.ttf"),
+            ("segoe ui", 350, "segoeuisl.ttf"),
+            ("segoe ui", 500, "seguisb.ttf"),
+            ("segoe ui", 800, "seguibl.ttf"),
+            ("system-ui", 500, "seguisb.ttf"),
+            ("arial", 500, "arial.ttf"),
+            ("arial", 550, "arialbd.ttf"),
+            ("arial", 800, "ariblk.ttf"),
+            ("calibri", 350, "calibril.ttf"),
+            ("verdana", 550, "verdanab.ttf"),
+        ] {
+            let path = fonts
+                .lookup_path(
+                    family,
+                    FontStyle {
+                        weight,
+                        ..FontStyle::NORMAL
+                    },
+                )
+                .expect("a standard face");
+            assert!(path.ends_with(file), "{family} {weight}: {path:?}");
+        }
 
         assert_eq!(
             scans.load(Ordering::SeqCst),
