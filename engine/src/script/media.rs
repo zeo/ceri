@@ -1433,7 +1433,7 @@ impl ScriptRuntime {
                 element
                     .frame_callbacks
                     .retain(|(waiting, _)| *waiting != id);
-                self.tasks.retain(|task| task.id != id);
+                self.cancel_task(id);
                 Value::Undefined
             }
             ("getVideoPlaybackQuality", Call) => {
