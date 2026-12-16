@@ -598,6 +598,25 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_root_fades_what_it_draws_and_fills_the_canvas() {
+        let drawn = |root: &str| {
+            let image = parse_svg(&format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" {root}><rect width="2" height="2"/></svg>"#
+            ))
+            .expect("the svg should parse");
+            [image.pixel(0, 0), image.pixel(3, 0)]
+        };
+        let alphas = drawn(r#"opacity=".5""#).map(|pixel| pixel.alpha);
+        assert!(alphas[0].abs_diff(128) <= 1 && alphas[1] == 0, "{alphas:?}");
+        let [faded, filled] = drawn(r#"opacity=".5" style="background: #00f""#);
+        assert!(
+            faded.blue.abs_diff(128) <= 1 && faded.alpha == 255,
+            "{faded:?}"
+        );
+        assert_eq!((filled.blue, filled.alpha), (255, 255));
+    }
+
+    #[test]
     fn strokes_svg_paths_with_round_caps_in_the_current_color() {
         let image = parse_svg(
             r##"<svg width="20" height="10" color="#ff0000">

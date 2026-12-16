@@ -2293,14 +2293,32 @@ pub(crate) fn build(
         let (style, size) = style_of(node, parent, font_size);
         (Rc::new(style), size)
     };
-    build_with_foreign(
+    let style = root_style.0;
+    let mut scene = build_with_foreign(
         document,
         root,
-        (root_style.0, &root_text, root_style.1),
+        (style, &root_text, root_style.1),
         viewport,
         &adapter,
         None,
-    )
+    );
+    // an image has no box of its own to fade or fill: its root fades what it draws, and gives
+    // its background to the whole canvas
+    if style.opacity < 1.0 {
+        let drawn = std::mem::take(&mut scene.items);
+        scene.items.push(Item::Group(style.opacity.max(0.0), drawn));
+    }
+    if style.background.alpha > 0 {
+        let (x, y, width, height) = viewport;
+        let canvas = Shape {
+            path: rounded_rect(x, y, width, height, 0.0, 0.0).into(),
+            transform: IDENTITY,
+            fill: Some((FillPaint::Solid(style.background), false)),
+            stroke: None,
+        };
+        scene.items.insert(0, Item::Shape(canvas));
+    }
+    scene
 }
 
 pub(crate) fn build_with_foreign(
