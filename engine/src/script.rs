@@ -2623,7 +2623,9 @@ struct AbortControllerData {
 }
 
 const MAX_WORKER_MESSAGES: usize = 256;
-const MAX_WORKER_SOURCE_BYTES: usize = 1024 * 1024;
+// typescript's language worker alone runs to 7 MB
+const MAX_WORKER_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+const WORKER_SOURCE_LIMIT: &str = "the 32 MiB limit";
 const MAX_CLONE_DEPTH: usize = 64;
 const MAX_CLONE_NODES: usize = 16_384;
 const MAX_CLONE_BYTES: usize = 16 * 1024 * 1024;
@@ -2659,6 +2661,10 @@ struct WorkerData {
     listeners: Vec<WorkerListener>,
     terminated: bool,
     termination_flag: Arc<AtomicBool>,
+    // what a page stores on the worker object, which hides a member of the same name as an own
+    // property hides one of its prototype; onmessageerror is kept here and never fires, as
+    // every message is cloned before it is sent
+    overrides: HashMap<String, Value>,
 }
 
 struct WasmFunctionData {
@@ -6710,6 +6716,9 @@ impl ScriptRuntime {
             Value::Worker(worker) => {
                 let handle = worker.clone();
                 let worker = worker.borrow();
+                if let Some(value) = worker.overrides.get(property) {
+                    return Ok(value.clone());
+                }
                 match property {
                     "postMessage" => Ok(Value::builtin(Builtin::WorkerPostMessage(handle.clone()))),
                     "terminate" => Ok(Value::builtin(Builtin::WorkerTerminate(handle))),
@@ -6723,6 +6732,7 @@ impl ScriptRuntime {
                     "onerror" => Ok(worker.onerror.clone().unwrap_or(Value::Null)),
                     "url" => Ok(Value::String(worker.url.to_string().into())),
                     "name" => Ok(Value::String(worker.name.clone().into())),
+                    "onmessageerror" => Ok(Value::Null),
                     _ => Err(runtime_error(format!("Worker has no property {property}"))),
                 }
             }
@@ -7293,6 +7303,13 @@ impl ScriptRuntime {
                 self.assign_worker_callback(&worker, property, value)?;
                 true
             }
+            Value::Worker(worker) => {
+                worker
+                    .borrow_mut()
+                    .overrides
+                    .insert(property.to_string(), value);
+                true
+            }
             Value::IndexedDbRequest(request)
                 if matches!(
                     property,
@@ -7492,7 +7509,9 @@ impl ScriptRuntime {
             resource.body().to_vec()
         };
         if body.len() > MAX_WORKER_SOURCE_BYTES {
-            return Err(runtime_error("worker script exceeds the 1 MiB limit"));
+            return Err(runtime_error(format!(
+                "worker script exceeds {WORKER_SOURCE_LIMIT}"
+            )));
         }
         let source = String::from_utf8(body)
             .map_err(|_| runtime_error(format!("worker script {address} is not UTF-8")))?;
@@ -7641,6 +7660,7 @@ impl ScriptRuntime {
             listeners: Vec::new(),
             terminated: false,
             termination_flag,
+            overrides: HashMap::default(),
         }));
         self.workers.push(worker.clone());
         Ok(Value::Worker(worker))
@@ -10802,9 +10822,9 @@ impl ScriptRuntime {
                         )));
                     }
                     if resource.body().len() > MAX_WORKER_SOURCE_BYTES {
-                        return Err(runtime_error(
-                            "imported worker script exceeds the 1 MiB limit",
-                        ));
+                        return Err(runtime_error(format!(
+                            "imported worker script exceeds {WORKER_SOURCE_LIMIT}"
+                        )));
                     }
                     let source = String::from_utf8(resource.body().to_vec()).map_err(|_| {
                         runtime_error(format!(
@@ -31018,7 +31038,7 @@ mod tests {
 
     #[test]
     fn a_worker_starts_from_a_blob_the_page_made() {
-        let document = document("<p id='status'>idle</p><p id='gone'></p>");
+        let document = document("<p id='status'>idle</p><p id='gone'></p><p id='kept'></p>");
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime
             .execute(
@@ -31032,6 +31052,13 @@ mod tests {
                 let gone = "";
                 try { new Worker(url); } catch (error) { gone = String(error.message).includes("was not found"); }
                 document.getElementById("gone").textContent = gone;
+                const unset = worker.onmessageerror;
+                worker.onmessageerror = () => {};
+                worker.tag = 1;
+                const post = worker.postMessage;
+                worker.postMessage = (message) => post.call(worker, message);
+                document.getElementById("kept").textContent =
+                    [unset, typeof worker.onmessageerror, worker.tag, post !== worker.postMessage].join(" ");
                 "#,
             )
             .expect("a worker from a blob should start");
@@ -31050,6 +31077,40 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(gone).as_deref(),
             Some("true")
+        );
+        let kept = document.borrow().find_element_by_id("kept").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(kept).as_deref(),
+            Some(" function 1 true")
+        );
+    }
+
+    #[test]
+    fn a_worker_runs_a_script_past_a_megabyte() {
+        let document = document("<p id='status'>idle</p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const source = "/*" + "x".repeat(3 * 1024 * 1024) + "*/ postMessage('ran')";
+                const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+                const worker = new Worker(url);
+                worker.onmessage = (event) => {
+                    document.getElementById("status").textContent = event.data;
+                };
+                "#,
+            )
+            .expect("a large worker should start");
+        for _ in 0..5000 {
+            if runtime.pump().expect("worker pump should execute") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("ran")
         );
     }
 
