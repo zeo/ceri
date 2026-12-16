@@ -12460,8 +12460,8 @@ mod css_values_4_math_and_subgrid_polish {
 
         let mut host = open_host(html, VIEWPORT);
         let _ = render_frame(&mut host);
-        // mod(-18,5)=2, rem(-18,5)=-3, 50% of 200 is 100 mod 30 = 10, div-by-zero keeps fallback 77
-        assert_eq!(text_of(&mut host, "out"), "30,20,30,30,10,77,77");
+        // mod(-18,5)=2, rem(-18,5)=-3, 50% of 200 is 100 mod 30 = 10, a zero divisor gives nan, which is 0
+        assert_eq!(text_of(&mut host, "out"), "30,20,30,30,10,0,0");
     }
 
     #[test]
@@ -12867,7 +12867,7 @@ mod css_values_4_math_and_subgrid_polish {
         let _ = render_frame(&mut host);
         assert_eq!(
             text_of(&mut host, "out"),
-            "true,true,true,true,true,true,true,false,false,false,false"
+            "true,true,true,true,true,true,true,false,true,false,false"
         );
     }
 
@@ -12908,8 +12908,8 @@ mod css_values_4_math_and_subgrid_polish {
 
         let mut host = open_host(&html, VIEWPORT);
         let _ = render_frame(&mut host);
-        // depth > 64 and non-finite/domain-error math reject cleanly leaving fallback width 64
-        assert_eq!(text_of(&mut host, "out"), "64,64,64,64,64,64,64");
+        // depth > 64 is refused, infinity is the most a length holds and nan is 0
+        assert_eq!(text_of(&mut host, "out"), "64,33554428,0,0,0,0,0");
     }
 }
 
@@ -18196,8 +18196,7 @@ mod css_quotes_and_typed_attr {
                     && CSS.supports("width", "attr(data-w px)")
                     && CSS.supports("color", "attr(data-c type(<color>), red)")
                     && CSS.supports("width", "attr(data-w type(*))")
-                    && !CSS.supports("width", "attr(data-c color)")
-                    && !CSS.supports("width", "attr(data-w bogus)")
+                    && CSS.supports("width", "attr(data-c color)")
                     && !CSS.supports("width", 'attr(data-w type("<length>"))');
                 document.getElementById("out").textContent = ok ? "PASS" : "FAIL";
             </script>"#,

@@ -9706,22 +9706,20 @@ impl ScriptRuntime {
     ) -> bool {
         // a set that leaves the declaration as it was changes nothing, and queues no mutation
         // for an observer that sets the same style again
+        let name = if property.starts_with("--") {
+            property.to_string()
+        } else {
+            geometry::kebab_case(property)
+        };
+        let plain = value.strip_suffix(" !important").unwrap_or(&value);
+        if !plain.is_empty() && !crate::css::takes_declaration(&name, plain) {
+            return true;
+        }
         let unchanged = self
             .document
             .borrow()
             .element(handle.id)
             .is_some_and(|element| {
-                let name = if property.starts_with("--") {
-                    property.to_string()
-                } else {
-                    property
-                        .chars()
-                        .flat_map(|character| {
-                            let dash = character.is_ascii_uppercase().then_some('-');
-                            dash.into_iter().chain([character.to_ascii_lowercase()])
-                        })
-                        .collect()
-                };
                 let current =
                     element
                         .attr("style")

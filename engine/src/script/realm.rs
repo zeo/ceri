@@ -6616,7 +6616,7 @@ impl ScriptRuntime {
                 let supported = match arguments.get(1) {
                     Some(value) => {
                         let value = self.coerce_string(value.clone())?;
-                        crate::media::supports(&format!("({first_text}: {value})"))
+                        crate::css::supports_declaration(&first_text, &value)
                     }
                     None => {
                         crate::media::supports(&first_text)

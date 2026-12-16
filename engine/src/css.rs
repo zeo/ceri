@@ -47,6 +47,60 @@ pub enum Display {
 }
 
 impl Display {
+    // a box named by its outside and its inside is the same box as its one-word name
+    fn parse(value: &str) -> Option<Self> {
+        let words: Vec<&str> = value.split_ascii_whitespace().collect();
+        if words.len() > 1 && words.contains(&"list-item") {
+            let rest = ["block", "inline", "flow", "flow-root", "list-item"];
+            return words
+                .iter()
+                .all(|word| rest.contains(word))
+                .then_some(Self::ListItem);
+        }
+        if let [outside @ ("block" | "inline"), inside] | [inside, outside @ ("block" | "inline")] =
+            words[..]
+        {
+            return match (outside, inside) {
+                ("inline", "flow") => Some(Self::Inline),
+                ("inline", "flow-root") => Some(Self::InlineBlock),
+                ("inline", "flex" | "grid" | "table") => Self::parse(&format!("inline-{inside}")),
+                (_, "flow" | "flow-root" | "flex" | "grid" | "table" | "ruby" | "math") => {
+                    Self::parse(inside)
+                }
+                _ => None,
+            };
+        }
+        Some(match value {
+            "block" | "flow" | "-webkit-box" => Self::Block,
+            "none" => Self::None,
+            "flex" | "-webkit-flex" => Self::Flex,
+            "grid" => Self::Grid,
+            "inline" | "math" => Self::Inline,
+            "contents" => Self::Contents,
+            "inline-block" | "-webkit-inline-box" => Self::InlineBlock,
+            "inline-flex" | "-webkit-inline-flex" => Self::InlineFlex,
+            "inline-grid" => Self::InlineGrid,
+            "flow-root" => Self::FlowRoot,
+            "list-item" => Self::ListItem,
+            "table" => Self::Table,
+            "inline-table" => Self::InlineTable,
+            "table-row-group" => Self::TableRowGroup,
+            "table-header-group" => Self::TableHeaderGroup,
+            "table-footer-group" => Self::TableFooterGroup,
+            "table-row" => Self::TableRow,
+            "table-cell" => Self::TableCell,
+            "table-caption" => Self::TableCaption,
+            "table-column" => Self::TableColumn,
+            "table-column-group" => Self::TableColumnGroup,
+            "ruby" => Self::Ruby,
+            "ruby-base" => Self::RubyBase,
+            "ruby-text" => Self::RubyText,
+            "ruby-base-container" => Self::RubyBaseContainer,
+            "ruby-text-container" => Self::RubyTextContainer,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Block => "block",
@@ -1240,7 +1294,7 @@ impl UnicodeBidi {
         match value.trim().to_ascii_lowercase().as_str() {
             "normal" => Some(Self::Normal),
             "embed" => Some(Self::Embed),
-            "isolate" => Some(Self::Isolate),
+            "isolate" | "-webkit-isolate" => Some(Self::Isolate),
             "bidi-override" => Some(Self::BidiOverride),
             "isolate-override" => Some(Self::IsolateOverride),
             "plaintext" => Some(Self::Plaintext),
@@ -20732,7 +20786,8 @@ pub(crate) struct FontFaceRule {
 }
 
 fn parse_font_face(body: &str) -> Option<FontFaceRule> {
-    let declarations = parse_declarations(body, Some(&mut Vec::new())).ok()?;
+    // a descriptor may hold what the property of its name does not, such as a range of weights
+    let declarations = parse_block(body, Some(&mut Vec::new()), split_declaration).ok()?;
     let value = |name: &str| {
         declarations
             .iter()
@@ -24708,13 +24763,11 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "
 // a length, a percentage where allowed, or a math function of them; a unitless number is a
 // length only when it is zero
 fn length_token(token: &str, percent: bool) -> bool {
-    if token == "0" {
-        return true;
+    if let Ok(number) = token.parse::<f64>() {
+        return number == 0.0;
     }
-    if token.parse::<f64>().is_ok() || (!percent && token.ends_with('%')) {
-        return false;
-    }
-    matches!(parse_length(token), Some(len) if len != Length::Auto)
+    (percent || !token.ends_with('%'))
+        && matches!(parse_length(token), Some(length) if length != Length::Auto)
 }
 
 fn number_token(token: &str) -> Option<f64> {
@@ -24818,17 +24871,13 @@ fn is_numeric_grammar_property(property: &str) -> bool {
 
 // whether a value fits the numeric grammar of a box, spacing, number or timing property;
 // none for properties whose values are checked elsewhere or not at all
-fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
+fn numeric_grammar_accepts(property: &str, lower: &str, unitless: bool) -> Option<bool> {
     if !is_numeric_grammar_property(property) {
         return None;
     }
-    let lower = value.trim().to_ascii_lowercase();
-    if CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-        || lower.contains("var(")
-        || lower.contains("env(")
-    {
-        return Some(true);
-    }
+    let length = |token: &str, percent: bool| {
+        length_token(token, percent) || (unitless && token.parse::<f64>().is_ok())
+    };
     // whitespace inside a function such as calc() does not separate values
     let mut tokens: Vec<&str> = Vec::new();
     let (mut depth, mut start) = (0_i32, None);
@@ -24853,13 +24902,13 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         (1..=most).contains(&tokens.len())
             && tokens
                 .iter()
-                .all(|token| keywords.contains(token) || length_token(token, percent))
+                .all(|token| keywords.contains(token) || length(token, percent))
     };
     let anchor_sides = |most: usize, keywords: &[&str], percent: bool, allow_anchor: bool| {
         (1..=most).contains(&tokens.len())
             && tokens.iter().all(|token| {
                 keywords.contains(token)
-                    || length_token(token, percent)
+                    || length(token, percent)
                     || is_valid_anchor_expr(token, allow_anchor)
             })
     };
@@ -24892,6 +24941,10 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
                 "max-content",
                 "fit-content",
                 "stretch",
+                "-webkit-min-content",
+                "-webkit-max-content",
+                "-webkit-fit-content",
+                "-webkit-fill-available",
             ],
             true,
             false,
@@ -25015,6 +25068,7 @@ fn refuses_negative_length<'a>(property: &str, mut tokens: impl Iterator<Item = 
             token
                 .strip_prefix('-')
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                && token.parse::<f64>() != Ok(0.0)
                 && length_token(token, true)
         })
 }
@@ -25115,453 +25169,318 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
         return true;
     }
     let property = property.to_ascii_lowercase();
-    if !SUPPORTED_PROPERTIES.contains(&property.as_str()) {
-        return false;
-    }
-    if let Some(accepted) = validate_scroll_snap_declaration(&property, value) {
-        return accepted;
-    }
-    if let Some(accepted) = supports_attr_declaration(&property, value) {
-        return accepted;
-    }
-    if let Some(accepted) = numeric_grammar_accepts(&property, value) {
-        return accepted;
-    }
-    match property.as_str() {
-        "display" => {
-            let keyword = value.trim().to_ascii_lowercase();
-            keyword == "block" || {
-                let mut style = Style::default_for(
-                    "div",
-                    16.0,
-                    Color::BLACK,
-                    FontWeight::NORMAL,
-                    InheritedText::default(),
-                );
-                apply_declaration(&mut style, "display", &keyword);
-                style.display != Display::Block
-            }
+    SUPPORTED_PROPERTIES.contains(&property.as_str()) && takes_value(&property, value, false)
+}
+
+// whether a page's declaration stands, or is dropped for a value its property does not take
+pub(crate) fn takes_declaration(property: &str, value: &str) -> bool {
+    property.starts_with("--") || takes_value(property, value, true)
+}
+
+fn is_color(value: &str) -> bool {
+    value.eq_ignore_ascii_case("currentcolor")
+        || crate::colors::names_system_color(value)
+        || parse_color(value).is_some()
+}
+
+// the keywords of a property that takes nothing else, and how many of them one value may hold
+fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
+    Some(match property {
+        "-webkit-app-region" | "app-region" => (1, "drag no-drag none"),
+        "fill-rule" | "clip-rule" => (1, "evenodd nonzero"),
+        "stroke-linecap" => (1, "butt round square"),
+        "stroke-linejoin" => (1, "bevel miter round"),
+        "mask-type" => (1, "alpha luminance"),
+        "text-decoration-style" => (1, "dashed dotted double solid wavy"),
+        "text-decoration-skip-ink" => (1, "all auto none"),
+        "font-optical-sizing" => (1, "auto none"),
+        "text-anchor" => (1, "end middle start"),
+        "dominant-baseline" => (
+            1,
+            "alphabetic auto central hanging ideographic mathematical middle no-change reset-size text-after-edge text-before-edge use-script",
+        ),
+        "direction" => (1, "ltr rtl"),
+        "word-break" => (1, "auto-phrase break-all break-word keep-all normal"),
+        "white-space-collapse" => (1, "break-spaces collapse preserve preserve-breaks"),
+        "appearance" => (
+            1,
+            "auto button checkbox listbox menulist menulist-button meter none progress-bar radio searchfield textarea textfield",
+        ),
+        "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style"
+        | "border-inline-start-style"
+        | "border-inline-end-style"
+        | "border-block-start-style"
+        | "border-block-end-style" => (
+            1,
+            "dashed dotted double groove hidden inset none outset ridge solid",
+        ),
+        "border-collapse" => (1, "collapse separate"),
+        "box-sizing" => (1, "border-box content-box"),
+        "caption-side" => (1, "bottom top"),
+        "clear" => (1, "both inline-end inline-start left none right"),
+        "flex-direction" => (1, "column column-reverse row row-reverse"),
+        "flex-wrap" => (1, "balance nowrap wrap wrap-reverse"),
+        "float" => (1, "inline-end inline-start left none right"),
+        "forced-color-adjust" => (1, "auto none preserve-parent-color"),
+        "list-style-position" => (1, "inside outside"),
+        "outline-style" => (
+            1,
+            "auto dashed dotted double groove inset none outset ridge solid",
+        ),
+        "overflow-x" | "overflow-y" | "overflow-inline" | "overflow-block" => {
+            (1, "auto clip hidden overlay scroll visible")
         }
+        "pointer-events" => (
+            1,
+            "all auto bounding-box fill none painted stroke visible visiblefill visiblepainted visiblestroke",
+        ),
+        "table-layout" => (1, "auto fixed"),
+        "text-align" => (
+            1,
+            "-webkit-auto -webkit-center -webkit-left -webkit-match-parent -webkit-right center end justify left right start",
+        ),
+        "text-transform" => (1, "capitalize lowercase none uppercase"),
+        "user-select" => (1, "all auto none text"),
+        "vector-effect" => (1, "non-scaling-stroke none"),
+        "visibility" => (1, "collapse hidden visible"),
+        "scrollbar-width" => (1, "auto none thin"),
+        "cursor" => (
+            1,
+            "-webkit-grab -webkit-grabbing -webkit-zoom-in -webkit-zoom-out alias all-scroll auto cell col-resize context-menu copy crosshair default e-resize ew-resize grab grabbing help move n-resize ne-resize nesw-resize no-drop none not-allowed ns-resize nw-resize nwse-resize pointer progress row-resize s-resize se-resize sw-resize text vertical-text w-resize wait zoom-in zoom-out",
+        ),
+        "animation-composition" => (usize::MAX, "accumulate add replace"),
+        "animation-direction" => (usize::MAX, "alternate alternate-reverse normal reverse"),
+        "animation-fill-mode" => (usize::MAX, "backwards both forwards none"),
+        "animation-play-state" => (usize::MAX, "paused running"),
+        "background-clip" | "-webkit-background-clip" => {
+            (usize::MAX, "border-box content-box padding-box text")
+        }
+        "mask-clip" => (
+            usize::MAX,
+            "border-box content-box fill-box no-clip padding-box stroke-box view-box",
+        ),
+        "-webkit-mask-clip" => (
+            usize::MAX,
+            "border border-box content content-box padding padding-box text",
+        ),
+        "mask-composite" => (usize::MAX, "add exclude intersect subtract"),
+        "-webkit-mask-composite" => (usize::MAX, "copy plus-lighter source-in source-over xor"),
+        "mask-mode" => (usize::MAX, "alpha luminance match-source"),
+        "mask-origin" => (
+            usize::MAX,
+            "border-box content-box fill-box padding-box stroke-box view-box",
+        ),
+        "-webkit-mask-origin" => (
+            usize::MAX,
+            "border border-box content content-box padding padding-box",
+        ),
+        "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => {
+            (usize::MAX, "no-repeat repeat repeat-x repeat-y round space")
+        }
+        "touch-action" => (
+            usize::MAX,
+            "auto manipulation none pan-down pan-left pan-right pan-up pan-x pan-y pinch-zoom",
+        ),
+        "text-decoration-line" => (
+            usize::MAX,
+            "blink grammar-error line-through none overline spelling-error underline",
+        ),
+        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
+            (usize::MAX, "auto left over right under")
+        }
+        "border-style" => (
+            4,
+            "dashed dotted double groove hidden inset none outset ridge solid",
+        ),
+        "border-inline-style" | "border-block-style" => (
+            2,
+            "dashed dotted double groove hidden inset none outset ridge solid",
+        ),
+        "overflow" => (2, "auto clip hidden overlay scroll visible"),
+        "flex-flow" => (
+            2,
+            "balance column column-reverse nowrap row row-reverse wrap wrap-reverse",
+        ),
+        "white-space" => (
+            3,
+            "break-spaces collapse normal nowrap pre pre-line pre-wrap preserve preserve-breaks wrap",
+        ),
+        "grid-auto-flow" => (2, "column dense row"),
+        "object-fit" => (2, "contain cover fill none scale-down"),
+        "align-content" => (
+            2,
+            "baseline center end first flex-end flex-start last normal safe space-around space-between space-evenly start stretch unsafe",
+        ),
+        "align-items" => (
+            2,
+            "baseline center end first flex-end flex-start last normal safe self-end self-start start stretch unsafe",
+        ),
+        "align-self" => (
+            2,
+            "anchor-center auto baseline center end first flex-end flex-start last normal safe self-end self-start start stretch unsafe",
+        ),
+        "justify-content" => (
+            2,
+            "center end flex-end flex-start left normal right safe space-around space-between space-evenly start stretch unsafe",
+        ),
+        "justify-items" => (
+            2,
+            "baseline center end first flex-end flex-start last left legacy normal right safe self-end self-start start stretch unsafe",
+        ),
+        "justify-self" => (
+            2,
+            "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
+        ),
+        "place-items" => (
+            4,
+            "baseline center end first flex-end flex-start last left legacy normal right safe self-end self-start start stretch unsafe",
+        ),
+        "place-self" => (
+            4,
+            "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
+        ),
+        "scrollbar-gutter" => (2, "auto both-edges stable"),
+        _ => return None,
+    })
+}
+
+// whether a property's grammar holds a value; one whose grammar is not written down here takes
+// any. a page's own sheets are read leniently: a bare number stands for pixels, since the page may
+// be in quirks mode, and a filter may point at an svg one, which draws as none
+fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+        || lower.contains("var(")
+        || lower.contains("env(")
+    {
+        return true;
+    }
+    if let Some(accepted) = validate_scroll_snap_declaration(property, value) {
+        return accepted;
+    }
+    if find_attr_function(value).is_some() {
+        return attr_functions_parse(value);
+    }
+    if let Some(accepted) = numeric_grammar_accepts(property, &lower, lenient) {
+        return accepted;
+    }
+    match property {
+        "display" => Display::parse(&lower).is_some(),
         "position" => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
+            lower.as_str(),
             "static" | "relative" | "absolute" | "fixed" | "sticky"
         ),
         "font-variant" => parse_font_variant_shorthand(value).is_some(),
         "font-variant-ligatures" => crate::font::parse_variant_ligatures(value).is_some(),
         "font-variant-numeric" => crate::font::parse_variant_numeric(value).is_some(),
-        "font-kerning" => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "auto" | "normal" | "none"
-        ),
+        "font-kerning" => matches!(lower.as_str(), "auto" | "normal" | "none"),
         "font-feature-settings" => crate::font::parse_feature_settings(value).is_some(),
-        "text-shadow" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_text_shadows(value).is_some()
-        }
+        "text-shadow" => parse_text_shadows(value).is_some(),
         "clip-path" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
+            lower == "none"
                 || crate::svg::parse_url_ref(value).is_some()
                 || crate::clip_path::ClipPath::parse(value).is_some()
         }
         "shape-outside" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
-                || crate::clip_path::ClipPath::parse_shape_outside(value).is_some()
+            lower == "none" || crate::clip_path::ClipPath::parse_shape_outside(value).is_some()
         }
-        "shape-margin" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_shape_margin(value).is_some()
+        "shape-margin" => parse_shape_margin(value).is_some(),
+        "clip" => crate::clip_path::ClipPath::parse_legacy_clip(value).is_some(),
+        "filter" | "backdrop-filter" => {
+            parse_filter_list(value).is_some() || (lenient && lower.contains("url("))
         }
-        "clip" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::clip_path::ClipPath::parse_legacy_clip(value).is_some()
-        }
-        "filter" | "backdrop-filter" => parse_filter_list(value).is_some(),
-        "content-visibility" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || ContentVisibility::parse(value).is_some()
-        }
-        "contain" | "will-change" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || if property == "contain" {
-                    Containment::parse(value).is_some()
-                } else {
-                    Containment::changing(value).is_some()
-                }
-        }
-        "contain-intrinsic-size" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_contain_intrinsic_size(value).is_some()
-        }
+        "content-visibility" => ContentVisibility::parse(value).is_some(),
+        "contain" => Containment::parse(value).is_some(),
+        "will-change" => Containment::changing(value).is_some(),
+        "contain-intrinsic-size" => parse_contain_intrinsic_size(value).is_some(),
         "contain-intrinsic-width"
         | "contain-intrinsic-height"
         | "contain-intrinsic-inline-size"
-        | "contain-intrinsic-block-size" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_contain_intrinsic_one(value).is_some()
-        }
-        "grid-template-columns" | "grid-template-rows" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || Tracks::parse(value).is_some()
-        }
-        "grid-auto-columns" | "grid-auto-rows" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || Tracks::parse_auto(value).is_some()
-        }
+        | "contain-intrinsic-block-size" => parse_contain_intrinsic_one(value).is_some(),
+        "grid-template-columns" | "grid-template-rows" => Tracks::parse(value).is_some(),
+        "grid-auto-columns" | "grid-auto-rows" => Tracks::parse_auto(value).is_some(),
         "transform-style" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "flat" | "preserve-3d")
+            matches!(lower.as_str(), "flat" | "preserve-3d")
         }
         "backface-visibility" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "visible" | "hidden")
+            matches!(lower.as_str(), "visible" | "hidden")
         }
-        "perspective" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
-                || parse_perspective_px(&lower).is_some()
-        }
-        "writing-mode" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || WritingMode::parse(&lower).is_some()
-        }
-        "color-scheme" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || ColorSchemePref::parse(value).is_some()
-        }
-        "quotes" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || Quotes::parse(value).is_some()
-        }
-        "text-orientation" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || TextOrientation::parse(&lower).is_some()
-        }
-        "ruby-position" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || RubyPosition::parse(&lower).is_some()
-        }
-        "ruby-align" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || RubyAlign::parse(&lower).is_some()
-        }
-        "unicode-bidi" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || UnicodeBidi::parse(&lower).is_some()
-        }
-        "text-wrap" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_text_wrap_shorthand(&lower).is_some()
-        }
+        "perspective" => lower == "none" || parse_perspective_px(&lower).is_some(),
+        "writing-mode" => WritingMode::parse(&lower).is_some(),
+        "color-scheme" => ColorSchemePref::parse(value).is_some(),
+        "quotes" => Quotes::parse(value).is_some(),
+        "text-orientation" => TextOrientation::parse(&lower).is_some(),
+        "ruby-position" => RubyPosition::parse(&lower).is_some(),
+        "ruby-align" => RubyAlign::parse(&lower).is_some(),
+        "unicode-bidi" => UnicodeBidi::parse(&lower).is_some(),
+        "text-wrap" => parse_text_wrap_shorthand(&lower).is_some(),
         "text-wrap-mode" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "wrap" | "nowrap")
+            matches!(lower.as_str(), "wrap" | "nowrap")
         }
-        "text-wrap-style" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || TextWrapStyle::parse(&lower).is_some()
-        }
-        "hyphens" | "-webkit-hyphens" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || Hyphens::parse(&lower).is_some()
-        }
+        "text-wrap-style" => TextWrapStyle::parse(&lower).is_some(),
+        "hyphens" | "-webkit-hyphens" => Hyphens::parse(&lower).is_some(),
         "overflow-wrap" | "word-wrap" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "normal" | "break-word" | "anywhere")
+            matches!(lower.as_str(), "normal" | "break-word" | "anywhere")
         }
-        "mix-blend-mode" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || BlendMode::parse(&lower).is_some()
-        }
+        "mix-blend-mode" => BlendMode::parse(&lower).is_some(),
         "isolation" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "auto" | "isolate")
+            matches!(lower.as_str(), "auto" | "isolate")
         }
         "overlay" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "none" | "auto")
+            matches!(lower.as_str(), "none" | "auto")
         }
-        "view-transition-name" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_view_transition_name(value).is_some()
-        }
-        "transition-behavior" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || (!lower.is_empty()
-                    && split_top_level(&lower)
-                        .into_iter()
-                        .all(|part| matches!(part.trim(), "normal" | "allow-discrete")))
-        }
-        "anchor-name" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_anchor_names(value).is_some()
-        }
-        "anchor-scope" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_anchor_scope(value).is_some()
-        }
-        "position-anchor" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_position_anchor(value).is_some()
-        }
-        "position-area" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
-                || PositionArea::parse(value).is_some()
-        }
-        "position-try-fallbacks" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_position_try_fallbacks(value).is_some()
-        }
-        "position-try-order" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || PositionTryOrder::parse(value).is_some()
-        }
-        "position-try" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_position_try_shorthand(value).is_some()
-        }
-        "position-visibility" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || PositionVisibility::parse(value).is_some()
-        }
-        "column-count" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_column_count(value).is_some()
-        }
-        "column-width" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_column_width(value).is_some()
-        }
-        "columns" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_columns_shorthand(value).is_some()
-        }
-        "column-rule" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_column_rule_shorthand(value).is_some()
-        }
-        "column-rule-width" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_line_width(value).is_some()
-        }
-        "column-rule-style" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || BorderStyle::parse(&lower).is_some()
-        }
-        "column-rule-color" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "currentcolor"
-                || parse_color(value).is_some()
-        }
+        "view-transition-name" => parse_view_transition_name(value).is_some(),
+        "transition-behavior" => split_top_level(&lower)
+            .into_iter()
+            .all(|part| matches!(part.trim(), "normal" | "allow-discrete")),
+        "anchor-name" => parse_anchor_names(value).is_some(),
+        "anchor-scope" => parse_anchor_scope(value).is_some(),
+        "position-anchor" => parse_position_anchor(value).is_some(),
+        "position-area" => lower == "none" || PositionArea::parse(value).is_some(),
+        "position-try-fallbacks" => parse_position_try_fallbacks(value).is_some(),
+        "position-try-order" => PositionTryOrder::parse(value).is_some(),
+        "position-try" => parse_position_try_shorthand(value).is_some(),
+        "position-visibility" => PositionVisibility::parse(value).is_some(),
+        "column-count" => parse_column_count(value).is_some(),
+        "column-width" => parse_column_width(value).is_some(),
+        "columns" => parse_columns_shorthand(value).is_some(),
+        "column-rule" => parse_column_rule_shorthand(value).is_some(),
+        "column-rule-width" => parse_line_width(value).is_some(),
+        "column-rule-style" => BorderStyle::parse(&lower).is_some(),
         "column-span" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "none" | "all")
+            matches!(lower.as_str(), "none" | "all")
         }
         "column-fill" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "balance" | "auto")
+            matches!(lower.as_str(), "balance" | "auto")
         }
-        "break-before" | "break-after" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || BreakEdge::parse(&lower).is_some()
-        }
-        "orphans" | "widows" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_positive_u16(value).is_some()
-        }
-        "break-inside" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || BreakInside::parse(&lower).is_some()
-        }
+        "break-before" | "break-after" => BreakEdge::parse(&lower).is_some(),
+        "orphans" | "widows" => parse_positive_u16(value).is_some(),
+        "break-inside" => BreakInside::parse(&lower).is_some(),
         "page-break-before" | "page-break-after" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || BreakEdge::parse_legacy_page_break(&lower).is_some()
+            BreakEdge::parse_legacy_page_break(&lower).is_some()
         }
-        "page-break-inside" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || BreakInside::parse_legacy_page_break(&lower).is_some()
-        }
-        "page" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "auto"
-                || is_valid_custom_ident(value.trim())
-        }
-        "counter-reset" | "counter-set" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_counter_ops(value, 0).is_some()
-        }
-        "counter-increment" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_counter_ops(value, 1).is_some()
-        }
-        "scroll-timeline" | "view-timeline" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_named_timeline_shorthand(value).is_some()
-        }
+        "page-break-inside" => BreakInside::parse_legacy_page_break(&lower).is_some(),
+        "page" => lower == "auto" || is_valid_custom_ident(value.trim()),
+        "counter-reset" | "counter-set" => parse_counter_ops(value, 0).is_some(),
+        "counter-increment" => parse_counter_ops(value, 1).is_some(),
+        "scroll-timeline" | "view-timeline" => parse_named_timeline_shorthand(value).is_some(),
         "scroll-timeline-name" | "view-timeline-name" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
-                || parse_dashed_ident(first_top_level_item(value)).is_some()
+            lower == "none" || parse_dashed_ident(first_top_level_item(value)).is_some()
         }
         "scroll-timeline-axis" | "view-timeline-axis" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || TimelineAxis::parse(first_top_level_item(value)).is_some()
+            TimelineAxis::parse(first_top_level_item(value)).is_some()
         }
-        "view-timeline-inset" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || ViewInset::parse_pair(first_top_level_item(value)).is_some()
-        }
-        "timeline-scope" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_timeline_scope(value).is_some()
-        }
-        "animation-timeline" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_animation_timeline(value).is_some()
-        }
-        "animation-range" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_animation_range(value).is_some()
-        }
-        "animation-range-start" | "animation-range-end" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_range_point(value).is_some()
-        }
+        "view-timeline-inset" => ViewInset::parse_pair(first_top_level_item(value)).is_some(),
+        "timeline-scope" => parse_timeline_scope(value).is_some(),
+        "animation-timeline" => parse_animation_timeline(value).is_some(),
+        "animation-range" => parse_animation_range(value).is_some(),
+        "animation-range-start" | "animation-range-end" => parse_range_point(value).is_some(),
         "color-interpolation-filters" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || matches!(lower.as_str(), "auto" | "srgb" | "linearrgb")
+            matches!(lower.as_str(), "auto" | "srgb" | "linearrgb")
         }
         "color"
         | "background-color"
@@ -25569,95 +25488,84 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
         | "border-right-color"
         | "border-bottom-color"
         | "border-left-color"
+        | "border-inline-start-color"
+        | "border-inline-end-color"
+        | "border-block-start-color"
+        | "border-block-end-color"
         | "outline-color"
-        | "text-decoration-color" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "currentcolor"
-                || crate::colors::names_system_color(&lower)
-                || parse_color(value).is_some()
+        | "text-decoration-color"
+        | "text-emphasis-color"
+        | "-webkit-text-emphasis-color"
+        | "-webkit-text-fill-color"
+        | "-webkit-text-stroke-color"
+        | "column-rule-color"
+        | "flood-color"
+        | "stop-color" => is_color(value),
+        "accent-color" | "caret-color" => lower == "auto" || is_color(value),
+        "border-color" | "border-inline-color" | "border-block-color" => {
+            let colors = split_words(value);
+            colors.len() <= if property == "border-color" { 4 } else { 2 }
+                && colors.into_iter().all(is_color)
         }
         "transform" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
+            lower == "none"
                 || parse_translate(value).is_some()
                 || crate::transform::parse_transform_list(value).is_some()
         }
         "translate" | "rotate" | "scale" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || lower == "none"
-                || parse_individual_transform(&property, value).is_some()
+            lower == "none" || parse_individual_transform(property, value).is_some()
         }
-        "offset" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::transform::parse_offset_shorthand(value).is_some()
-        }
-        "offset-path" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::transform::parse_offset_path(value).is_some()
-        }
-        "offset-distance" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::transform::parse_offset_distance(value).is_some()
-        }
-        "offset-rotate" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::transform::parse_offset_rotate(value).is_some()
-        }
-        "offset-anchor" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::transform::parse_offset_anchor(value).is_some()
-        }
-        "offset-position" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || crate::transform::parse_offset_position(value).is_some()
-        }
-        "aspect-ratio" => {
-            let lower = value.trim().to_ascii_lowercase();
-            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-                || lower.contains("var(")
-                || parse_aspect_ratio(value).is_some()
-        }
+        "offset" => crate::transform::parse_offset_shorthand(value).is_some(),
+        "offset-path" => crate::transform::parse_offset_path(value).is_some(),
+        "offset-distance" => crate::transform::parse_offset_distance(value).is_some(),
+        "offset-rotate" => crate::transform::parse_offset_rotate(value).is_some(),
+        "offset-anchor" => crate::transform::parse_offset_anchor(value).is_some(),
+        "offset-position" => crate::transform::parse_offset_position(value).is_some(),
+        "aspect-ratio" => parse_aspect_ratio(value).is_some(),
         "background-image" | "mask-image" | "-webkit-mask-image" => {
-            let lower = value.trim().to_ascii_lowercase();
-            if CSS_WIDE_KEYWORDS.contains(&lower.as_str()) || lower.contains("var(") {
-                true
-            } else {
-                split_top_level(value).into_iter().all(|part| {
-                    let trimmed = part.trim();
-                    let p = trimmed.to_ascii_lowercase();
-                    if p.starts_with("image-set(") || p.starts_with("-webkit-image-set(") {
-                        parse_image_set(trimmed).is_some()
-                    } else if p.starts_with("linear-gradient(")
-                        || p.starts_with("repeating-linear-gradient(")
-                        || p.starts_with("radial-gradient(")
-                        || p.starts_with("repeating-radial-gradient(")
-                    {
-                        parse_gradient(trimmed).is_some()
-                    } else {
-                        true
-                    }
-                })
-            }
+            split_top_level(value).into_iter().all(|part| {
+                let trimmed = part.trim();
+                let p = trimmed.to_ascii_lowercase();
+                if p.starts_with("image-set(") || p.starts_with("-webkit-image-set(") {
+                    parse_image_set(trimmed).is_some()
+                } else if p.starts_with("linear-gradient(")
+                    || p.starts_with("repeating-linear-gradient(")
+                    || p.starts_with("radial-gradient(")
+                    || p.starts_with("repeating-radial-gradient(")
+                {
+                    parse_gradient(trimmed).is_some()
+                } else {
+                    true
+                }
+            })
         }
-        _ => true,
+        "font-weight" => {
+            matches!(lower.as_str(), "normal" | "bold" | "bolder" | "lighter")
+                || number_token(&lower).is_some_and(|weight| (1.0..=1000.0).contains(&weight))
+        }
+        "vertical-align" => {
+            matches!(
+                lower.as_str(),
+                "baseline"
+                    | "sub"
+                    | "super"
+                    | "top"
+                    | "middle"
+                    | "bottom"
+                    | "text-top"
+                    | "text-bottom"
+                    | "-webkit-baseline-middle"
+            ) || length_token(&lower, true)
+                || (lenient && lower.parse::<f64>().is_ok())
+        }
+        _ => keyword_grammar(property).is_none_or(|(most, keywords)| {
+            let mut words = lower
+                .split([',', ' ', '\t', '\n', '\r'])
+                .filter(|word| !word.is_empty());
+            (property == "cursor" && lower.contains("url("))
+                || (words.clone().count() <= most
+                    && words.all(|word| keywords.split(' ').any(|keyword| keyword == word)))
+        }),
     }
 }
 
@@ -25767,6 +25675,19 @@ pub(crate) fn media_query_matches(query: &str, state: &StyleState) -> bool {
 }
 
 fn parse_declaration(text: &str) -> Result<Declaration, String> {
+    split_declaration(text).and_then(|declaration| {
+        if takes_declaration(&declaration.property, &declaration.value) {
+            Ok(declaration)
+        } else {
+            Err(format!(
+                "invalid {} declaration: {text}",
+                declaration.property
+            ))
+        }
+    })
+}
+
+fn split_declaration(text: &str) -> Result<Declaration, String> {
     let Some(colon) = text.find(':') else {
         return Err(format!("declaration has no colon: {text}"));
     };
@@ -25788,140 +25709,6 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
     if property.is_empty() || (value.is_empty() && !property.starts_with("--")) {
         return Err(format!("invalid declaration: {text}"));
     }
-    if property == "text-shadow" {
-        let lower = value.to_ascii_lowercase();
-        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-            && !lower.contains("var(")
-            && !lower.contains("env(")
-            && parse_text_shadows(value).is_none()
-        {
-            return Err(format!("invalid text-shadow declaration: {text}"));
-        }
-    } else if property == "clip-path" {
-        let lower = value.to_ascii_lowercase();
-        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-            && lower != "none"
-            && !lower.contains("var(")
-            && !lower.contains("env(")
-            && crate::svg::parse_url_ref(value).is_none()
-            && crate::clip_path::ClipPath::parse(value).is_none()
-        {
-            return Err(format!("invalid clip-path declaration: {text}"));
-        }
-    } else if property == "shape-outside" {
-        let lower = value.to_ascii_lowercase();
-        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-            && lower != "none"
-            && !lower.contains("var(")
-            && !lower.contains("env(")
-            && crate::clip_path::ClipPath::parse_shape_outside(value).is_none()
-        {
-            return Err(format!("invalid shape-outside declaration: {text}"));
-        }
-    } else if property == "shape-margin" {
-        let lower = value.to_ascii_lowercase();
-        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-            && !lower.contains("var(")
-            && !lower.contains("env(")
-            && parse_shape_margin(value).is_none()
-        {
-            return Err(format!("invalid shape-margin declaration: {text}"));
-        }
-    } else if validate_scroll_snap_declaration(&property, value) == Some(false) {
-        return Err(format!("invalid {property} declaration: {text}"));
-    } else if property == "color-scheme" {
-        if !CSS_WIDE_KEYWORDS
-            .iter()
-            .any(|kw| value.eq_ignore_ascii_case(kw))
-            && !contains_ascii_ci(value, b"var(")
-            && !contains_ascii_ci(value, b"env(")
-            && !contains_ascii_ci(value, b"attr(")
-            && ColorSchemePref::parse(value).is_none()
-        {
-            return Err(format!("invalid color-scheme declaration: {text}"));
-        }
-    } else if property == "quotes" {
-        if !CSS_WIDE_KEYWORDS
-            .iter()
-            .any(|kw| value.eq_ignore_ascii_case(kw))
-            && !contains_ascii_ci(value, b"var(")
-            && !contains_ascii_ci(value, b"env(")
-            && !contains_ascii_ci(value, b"attr(")
-            && Quotes::parse(value).is_none()
-        {
-            return Err(format!("invalid quotes declaration: {text}"));
-        }
-    } else if !property.starts_with("--") && value.as_bytes().contains(&b'(') {
-        if matches!(
-            property.as_str(),
-            "color"
-                | "background-color"
-                | "border-top-color"
-                | "border-right-color"
-                | "border-bottom-color"
-                | "border-left-color"
-                | "outline-color"
-                | "text-decoration-color"
-                | "column-rule-color"
-                | "accent-color"
-                | "caret-color"
-                | "flood-color"
-                | "-webkit-text-fill-color"
-        ) && contains_ascii_ci(value, b"light-dark(")
-            && !contains_ascii_ci(value, b"var(")
-            && !contains_ascii_ci(value, b"env(")
-            && !contains_ascii_ci(value, b"attr(")
-            && parse_color(value).is_none()
-        {
-            return Err(format!("invalid {property} declaration: {text}"));
-        }
-        if matches!(
-            property.as_str(),
-            "background-image" | "mask-image" | "-webkit-mask-image"
-        ) && contains_ascii_ci(value, b"image-set(")
-            && !contains_ascii_ci(value, b"var(")
-            && !contains_ascii_ci(value, b"env(")
-            && !contains_ascii_ci(value, b"attr(")
-            && split_top_level(value).into_iter().any(|part| {
-                let p = part.trim();
-                let b = p.as_bytes();
-                let is_set = (b.len() >= 10 && b[..10].eq_ignore_ascii_case(b"image-set("))
-                    || (b.len() >= 18 && b[..18].eq_ignore_ascii_case(b"-webkit-image-set("));
-                is_set && parse_image_set(p).is_none()
-            })
-        {
-            return Err(format!("invalid {property} declaration: {text}"));
-        }
-        if matches!(property.as_str(), "background" | "mask" | "-webkit-mask")
-            && contains_ascii_ci(value, b"image-set(")
-            && !contains_ascii_ci(value, b"var(")
-            && !contains_ascii_ci(value, b"env(")
-            && !contains_ascii_ci(value, b"attr(")
-            && parse_layer_shorthand(value, property != "background").is_none()
-        {
-            return Err(format!("invalid {property} declaration: {text}"));
-        }
-        if is_numeric_grammar_property(&property)
-            && !contains_ascii_ci(value, b"var(")
-            && !contains_ascii_ci(value, b"env(")
-            && !contains_ascii_ci(value, b"attr(")
-            && !contains_ascii_ci(value, b"fit-content(")
-            && numeric_grammar_accepts(&property, value) == Some(false)
-        {
-            return Err(format!("invalid {property} declaration: {text}"));
-        }
-    } else if refuses_negative_length(&property, value.split_ascii_whitespace()) {
-        return Err(format!("invalid {property} declaration: {text}"));
-    } else if property == "clip" {
-        let lower = value.to_ascii_lowercase();
-        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
-            && !lower.contains("var(")
-            && !lower.contains("env(")
-            && crate::clip_path::ClipPath::parse_legacy_clip(value).is_none()
-        {
-            return Err(format!("invalid clip declaration: {text}"));
-        }
-    }
     Ok(Declaration {
         property,
         value: value.to_string(),
@@ -25931,13 +25718,21 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
 
 fn parse_declarations(
     source: &str,
+    dropped: Option<&mut Vec<String>>,
+) -> Result<Vec<Declaration>, String> {
+    parse_block(source, dropped, parse_declaration)
+}
+
+fn parse_block(
+    source: &str,
     mut dropped: Option<&mut Vec<String>>,
+    parse: fn(&str) -> Result<Declaration, String>,
 ) -> Result<Vec<Declaration>, String> {
     let mut declarations = Vec::new();
     let mut cursor = 0;
     while let Some(item) = next_css_item(source, &mut cursor) {
         match item {
-            Ok(CssItem::Statement(text)) => match parse_declaration(text) {
+            Ok(CssItem::Statement(text)) => match parse(text) {
                 Ok(declaration) => declarations.push(declaration),
                 Err(error) => drop_or_fail(dropped.as_deref_mut(), error)?,
             },
@@ -26192,34 +25987,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
     }
     match property {
         "display" => {
-            style.display = match ascii_lower(value).as_ref() {
-                "none" => Display::None,
-                "flex" => Display::Flex,
-                "grid" => Display::Grid,
-                "inline" => Display::Inline,
-                "contents" => Display::Contents,
-                "inline-block" => Display::InlineBlock,
-                "inline-flex" => Display::InlineFlex,
-                "inline-grid" => Display::InlineGrid,
-                "flow-root" => Display::FlowRoot,
-                "list-item" => Display::ListItem,
-                "table" => Display::Table,
-                "inline-table" => Display::InlineTable,
-                "table-row-group" => Display::TableRowGroup,
-                "table-header-group" => Display::TableHeaderGroup,
-                "table-footer-group" => Display::TableFooterGroup,
-                "table-row" => Display::TableRow,
-                "table-cell" => Display::TableCell,
-                "table-caption" => Display::TableCaption,
-                "table-column" => Display::TableColumn,
-                "table-column-group" => Display::TableColumnGroup,
-                "ruby" => Display::Ruby,
-                "ruby-base" => Display::RubyBase,
-                "ruby-text" => Display::RubyText,
-                "ruby-base-container" => Display::RubyBaseContainer,
-                "ruby-text-container" => Display::RubyTextContainer,
-                _ => Display::Block,
-            };
+            style.display = Display::parse(&ascii_lower(value)).unwrap_or(Display::Block);
         }
         "float" => {
             style.float = match ascii_lower(value).as_ref() {
@@ -27026,7 +26794,15 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 set_anchor_size(style, 3, value);
             } else if matches!(
                 ascii_lower(value).as_ref(),
-                "none" | "min-content" | "max-content" | "fit-content"
+                "none"
+                    | "min-content"
+                    | "max-content"
+                    | "fit-content"
+                    | "stretch"
+                    | "-webkit-min-content"
+                    | "-webkit-max-content"
+                    | "-webkit-fit-content"
+                    | "-webkit-fill-available"
             ) {
                 style.max_width = Length::Auto;
                 if style.anchor.is_some() {
@@ -27070,7 +26846,15 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 set_anchor_size(style, 5, value);
             } else if matches!(
                 ascii_lower(value).as_ref(),
-                "none" | "min-content" | "max-content" | "fit-content"
+                "none"
+                    | "min-content"
+                    | "max-content"
+                    | "fit-content"
+                    | "stretch"
+                    | "-webkit-min-content"
+                    | "-webkit-max-content"
+                    | "-webkit-fit-content"
+                    | "-webkit-fill-available"
             ) {
                 style.max_height = Length::Auto;
                 if style.anchor.is_some() {
@@ -28351,6 +28135,9 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
                 position: Some(parse_length(position)?),
             });
         }
+    }
+    if let [only] = parsed[..] {
+        parsed.push(only);
     }
     (parsed.len() >= 2).then_some(Gradient {
         kind,
@@ -31886,63 +31673,19 @@ fn resolve_attr_cold<'a>(
     resolve_attr_inner(&val, element, font_size, false, 0).map(Cow::Owned)
 }
 
-fn attr_type_sample(kind: &AttrType, property: &str) -> Option<&'static str> {
-    Some(match kind {
-        AttrType::RawString => "\"x\"",
-        AttrType::Number => "1",
-        AttrType::Integer => "1",
-        AttrType::Color => "black",
-        AttrType::Url => "url(x)",
-        AttrType::Universal => return None,
-        AttrType::Unit(u) => match *u {
-            "%" => "50%",
-            "deg" | "rad" | "grad" | "turn" => "45deg",
-            "s" | "ms" => "1s",
-            "fr" => "1fr",
-            _ => "1px",
-        },
-        AttrType::Syntax(syn) => match syn {
-            PropertySyntax::Universal => return None,
-            PropertySyntax::Component(comp) => match comp {
-                SyntaxComponent::Length | SyntaxComponent::LengthPercentage => "1px",
-                SyntaxComponent::Number | SyntaxComponent::Integer => "1",
-                SyntaxComponent::Percentage => "50%",
-                SyntaxComponent::Color => "black",
-                SyntaxComponent::Angle => "45deg",
-                SyntaxComponent::Time => "1s",
-                SyntaxComponent::TransformFunction => "translateX(1px)",
-                SyntaxComponent::CustomIdent | SyntaxComponent::Ident(_) => "auto",
-            },
-            PropertySyntax::Alternation(comps) => {
-                if comps.iter().any(|c| matches!(c, SyntaxComponent::Color))
-                    && property.contains("color")
-                {
-                    "black"
-                } else {
-                    "1px"
-                }
-            }
-            PropertySyntax::List(_, _) => return None,
-        },
-    })
-}
-
-fn supports_attr_declaration(property: &str, value: &str) -> Option<bool> {
-    let trimmed = value.trim();
-    if find_attr_function(trimmed) != Some(0) {
-        return None;
+// what an attribute holds is known only once the value is computed, so only the functions
+// themselves can be wrong in a declaration
+fn attr_functions_parse(mut value: &str) -> bool {
+    while let Some(start) = find_attr_function(value) {
+        let Some(close) = find_matching_paren_quote_aware(value.as_bytes(), start + 4) else {
+            return false;
+        };
+        if parse_attr_invocation(&value[start + 5..close]).is_none() {
+            return false;
+        }
+        value = &value[close + 1..];
     }
-    let close = find_matching_paren_quote_aware(trimmed.as_bytes(), 4)?;
-    if close + 1 != trimmed.len() {
-        return None;
-    }
-    let Some((_, kind, _)) = parse_attr_invocation(&trimmed[5..close]) else {
-        return Some(false);
-    };
-    let Some(sample) = attr_type_sample(&kind, property) else {
-        return Some(true);
-    };
-    Some(supports_declaration(property, sample))
+    true
 }
 
 fn needs_var_separator(before: Option<u8>, after: &[u8]) -> bool {
@@ -32579,7 +32322,11 @@ fn parse_background_repeat(value: &str) -> Option<BackgroundRepeat> {
 // "16 / 9", "1.5" or "auto 4 / 3"; Some(None) clears a declared ratio
 fn parse_aspect_ratio(value: &str) -> Option<Option<f32>> {
     let value = value.trim().to_ascii_lowercase();
-    let ratio = value.trim_start_matches("auto").trim();
+    let ratio = value
+        .strip_prefix("auto")
+        .or_else(|| value.strip_suffix("auto"))
+        .unwrap_or(&value)
+        .trim();
     if ratio.is_empty() {
         return (value == "auto").then_some(None);
     }
@@ -32603,8 +32350,9 @@ fn parse_aspect_ratio(value: &str) -> Option<Option<f32>> {
         ),
         None => (math::eval_number(ratio)?, 1.0),
     };
-    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
-        .then_some(Some(width / height))
+    // a ratio with a zero in it constrains nothing
+    (width.is_finite() && height.is_finite() && width >= 0.0 && height >= 0.0)
+        .then_some((width > 0.0 && height > 0.0).then_some(width / height))
 }
 
 // flex-direction keywords
@@ -33837,27 +33585,35 @@ pub(crate) mod math {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    // a page may divide by zero or ask for infinity, as a fully round corner does
+    fn finite(value: f64) -> f32 {
+        const MOST: f64 = 33_554_428.0;
+        if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(-MOST, MOST) as f32
+        }
+    }
+
     pub(crate) fn eval_length(value: &str) -> Option<Length> {
         let typed = parse_top_math_fn(value, false)?;
         if !matches!(typed.kind, ValueKind::Length | ValueKind::Percent) {
             return None;
         }
         match typed.node {
-            MathNode::Leaf(UnitVal::Const(px)) => px.is_finite().then_some(Length::Px(px as f32)),
-            MathNode::Leaf(UnitVal::Percent(p)) => {
-                p.is_finite().then_some(Length::percent(p as f32))
-            }
-            MathNode::Leaf(UnitVal::Em(e)) => e.is_finite().then_some(Length::em(e as f32)),
-            MathNode::Leaf(UnitVal::Rem(r)) => r.is_finite().then_some(Length::Rem(r as f32)),
-            MathNode::Leaf(UnitVal::Vw(v)) => v.is_finite().then_some(Length::Vw(v as f32)),
-            MathNode::Leaf(UnitVal::Vh(v)) => v.is_finite().then_some(Length::Vh(v as f32)),
-            MathNode::Leaf(UnitVal::Ch(v)) => v.is_finite().then_some(Length::Ch(v as f32)),
-            MathNode::Leaf(UnitVal::Cqw(v)) => v.is_finite().then_some(Length::Cqw(v as f32)),
-            MathNode::Leaf(UnitVal::Cqh(v)) => v.is_finite().then_some(Length::Cqh(v as f32)),
-            MathNode::Leaf(UnitVal::Cqi(v)) => v.is_finite().then_some(Length::Cqi(v as f32)),
-            MathNode::Leaf(UnitVal::Cqb(v)) => v.is_finite().then_some(Length::Cqb(v as f32)),
-            MathNode::Leaf(UnitVal::Cqmin(v)) => v.is_finite().then_some(Length::Cqmin(v as f32)),
-            MathNode::Leaf(UnitVal::Cqmax(v)) => v.is_finite().then_some(Length::Cqmax(v as f32)),
+            MathNode::Leaf(UnitVal::Const(px)) => Some(Length::Px(finite(px))),
+            MathNode::Leaf(UnitVal::Percent(p)) => Some(Length::percent(finite(p))),
+            MathNode::Leaf(UnitVal::Em(e)) => Some(Length::em(finite(e))),
+            MathNode::Leaf(UnitVal::Rem(r)) => Some(Length::Rem(finite(r))),
+            MathNode::Leaf(UnitVal::Vw(v)) => Some(Length::Vw(finite(v))),
+            MathNode::Leaf(UnitVal::Vh(v)) => Some(Length::Vh(finite(v))),
+            MathNode::Leaf(UnitVal::Ch(v)) => Some(Length::Ch(finite(v))),
+            MathNode::Leaf(UnitVal::Cqw(v)) => Some(Length::Cqw(finite(v))),
+            MathNode::Leaf(UnitVal::Cqh(v)) => Some(Length::Cqh(finite(v))),
+            MathNode::Leaf(UnitVal::Cqi(v)) => Some(Length::Cqi(finite(v))),
+            MathNode::Leaf(UnitVal::Cqb(v)) => Some(Length::Cqb(finite(v))),
+            MathNode::Leaf(UnitVal::Cqmin(v)) => Some(Length::Cqmin(finite(v))),
+            MathNode::Leaf(UnitVal::Cqmax(v)) => Some(Length::Cqmax(finite(v))),
             other => Some(Length::Math(MathId::intern(other))),
         }
     }
@@ -36053,14 +35809,14 @@ mod tests {
 
     #[test]
     fn font_feature_properties_inherit_one_by_one_and_the_font_shorthand_resets_them() {
-        let stylesheet = Stylesheet::parse(
+        let stylesheet = Stylesheet::parse_recovering(
             "p { font-variant-numeric: tabular-nums; font-variant-ligatures: none;
                  font-kerning: none; font-feature-settings: 'ss01' }
              em { font-variant-numeric: initial; font-feature-settings: 'tnum' 0, 'zero' }
              b { font: 12px mono; font-variant-numeric: oldstyle-nums }
              i { font-variant-numeric: tabular-nums tabular-nums; font-kerning: sideways }",
         )
-        .expect("stylesheet should parse");
+        .0;
         let style = |tag: &str, parent: Option<&Style>| {
             let element = Element::new(tag);
             let placed = placed(&element, &[]);
@@ -36618,8 +36374,8 @@ mod tests {
         assert_eq!(cleared.background, Color::transparent());
         assert!(cleared.layers().is_empty());
         assert!(
-            style("single").layers().is_empty(),
-            "a gradient with one stop is invalid"
+            matches!(&style("single").layers()[..], [BackgroundLayer { image: LayerImage::Gradient(only), .. }] if only.stops.len() == 2),
+            "a gradient with one stop is that colour throughout"
         );
 
         let masked = style("masked");
@@ -37164,8 +36920,67 @@ mod tests {
     }
 
     #[test]
+    fn a_value_its_property_does_not_take_is_dropped() {
+        for (property, stands) in [
+            ("width", "calc(infinity * 1px)"),
+            ("width", "-0"),
+            ("width", "attr(data-w)"),
+            ("width", "var(--w)"),
+            ("width", "100"),
+            ("max-width", "-webkit-fill-available"),
+            ("display", "inline flex"),
+            ("display", "block flow-root list-item"),
+            ("display", "-webkit-box"),
+            ("z-index", "-1"),
+            ("cursor", "url(a.png) 2 2, pointer"),
+            ("justify-content", "safe center"),
+            ("align-items", "last baseline"),
+            ("white-space", "pre wrap"),
+            ("filter", "url(#shade)"),
+            ("aspect-ratio", "3 / 2 auto"),
+            ("vertical-align", "-0.125em"),
+            ("border-color", "red currentColor"),
+            ("an-unknown-property", "anything"),
+        ] {
+            assert!(takes_declaration(property, stands), "{property}: {stands}");
+        }
+        for (property, dropped) in [
+            ("width", "bogus"),
+            ("width", "10px 20px"),
+            ("display", "inline block"),
+            ("cursor", "hand"),
+            ("white-space", "-moz-pre-wrap"),
+            ("overflow", "-moz-scrollbars-none"),
+            ("font-weight", "100 900"),
+            ("border-color", "none"),
+            ("visibility", "none"),
+            ("color", "notacolor"),
+            ("transition-duration", "0"),
+        ] {
+            assert!(
+                !takes_declaration(property, dropped),
+                "{property}: {dropped}"
+            );
+        }
+        let (sheet, dropped) = Stylesheet::parse_recovering(
+            "@font-face { font-family: wide; src: url(a.woff2); font-weight: 100 900 }
+             p { width: 10px; width: bogus; color: red; color: }",
+        );
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert_eq!(sheet.font_faces[0].weights, Some((100, 900)));
+        let element = Element::new("p");
+        let placed = placed(&element, &[]);
+        assert_eq!(
+            sheet
+                .style_for(context(&placed, &StyleState::default()))
+                .width,
+            Length::Px(10.0)
+        );
+    }
+
+    #[test]
     fn parses_content_visibility_and_contain_intrinsic_size() {
-        let sheet = Stylesheet::parse(
+        let sheet = Stylesheet::parse_recovering(
             r#"
             #vis { content-visibility: visible; contain-intrinsic-size: none; }
             #hid { content-visibility: hidden; contain-intrinsic-size: 320px 180px; }
@@ -37175,7 +36990,7 @@ mod tests {
             #bad { content-visibility: bogus; contain-intrinsic-size: auto; contain-intrinsic-width: -5px; contain-intrinsic-height: 50%; }
             "#,
         )
-        .expect("stylesheet should parse");
+        .0;
         let doc = Document::parse_markup(
             "<div id='vis'></div><div id='hid'></div><div id='auto'></div><div id='both'></div><div id='logical'></div><div id='bad'></div>",
         )
