@@ -20932,6 +20932,78 @@ c</pre>
     }
 
     #[test]
+    fn a_style_attribute_the_policy_refused_reads_empty_and_stays_out_of_later_edits() {
+        let mut browser = scrolling_page(
+            r#"<meta http-equiv="Content-Security-Policy" content="style-src 'none'">
+            <p id="a" style="color: red; margin-left: 7px">a</p>"#,
+        );
+        let answer = browser.evaluate_script(
+            "const a = document.getElementById('a'), seen = [];
+            const note = () => seen.push([a.style.length, a.style.cssText, getComputedStyle(a).marginLeft].join());
+            note(); a.style.paddingTop = '3px'; note();
+            seen.join(' / ') + ' / ' + a.getAttribute('style')",
+        );
+        assert_eq!(
+            answer.as_deref(),
+            Ok("0,,0px / 1,padding-top: 3px;,0px / padding-top: 3px;")
+        );
+    }
+
+    #[test]
+    fn a_clamped_box_shows_so_many_lines_and_cuts_the_last_one_where_more_follows() {
+        let mut browser = scrolling_page(
+            "<style>.c { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+                font: 16px/20px sans-serif; overflow: hidden } .c * { margin: 0 }</style>
+            <div class=c>a<br>b<br>c<br>d</div>
+            <div class=c>a<br>b</div>
+            <div class=c style='padding: 5px 0 7px'>a<br>b<br>c</div>
+            <div class=c><p style='padding: 3px 0 9px'>a<br>b<br>c</p></div>
+            <div class=c><p>a</p><p>b</p><p></p></div>
+            <div class=c><p>a</p><p style='margin-bottom: 8px'>b</p></div>
+            <div class=c><p>a</p><p style='margin-bottom: 8px'>b</p><p>c</p></div>
+            <div class=c><i style='float: left; height: 70px'></i>a</div>
+            <div class=c><div style='overflow: hidden'>a<br>b<br>c</div></div>
+            <div class=c style='min-height: 90px'>a<br>b<br>c</div>
+            <div class=c style='-webkit-box-orient: horizontal'>a<br>b<br>c</div>
+            <div class=c style='display: block'>a<br>b<br>c</div>
+            <div class=c style='-webkit-line-clamp: none'>a<br>b<br>c</div>
+            <div class=c style='-webkit-line-clamp: 0'>a<br><br>c</div>",
+        );
+        let boxes = browser.evaluate_script(
+            "[...document.querySelectorAll('.c')].map(box => box.offsetHeight + ' ' + box.scrollHeight).join()",
+        );
+        assert_eq!(
+            boxes.as_deref(),
+            Ok(
+                "40 80,40 40,52 72,52 63,40 40,48 48,40 68,20 70,60 60,90 90,60 60,60 60,60 60,40 60"
+            )
+        );
+        let display = browser.evaluate_script(
+            "const style = getComputedStyle(document.querySelector('.c')); style.display + style.webkitLineClamp",
+        );
+        assert_eq!(display.as_deref(), Ok("flow-root2"));
+        let layout = browser
+            .layout(Size {
+                width: 300.0,
+                height: 200.0,
+            })
+            .expect("the page lays out");
+        let mut cut = Vec::new();
+        let mut waiting = vec![&layout.root];
+        while let Some(layout) = waiting.pop() {
+            cut.extend(
+                layout
+                    .text
+                    .windows(2)
+                    .filter(|runs| runs[1].text == "\u{2026}")
+                    .map(|runs| runs[0].text.trim().to_string()),
+            );
+            waiting.extend(layout.children.iter().map(|child| &**child));
+        }
+        assert_eq!(cut, ["b"; 6]);
+    }
+
+    #[test]
     fn wave6_dynamic_link_stylesheet_fires_load_error_and_applies_styles() {
         struct LinkProvider;
         impl ResourceProvider for LinkProvider {

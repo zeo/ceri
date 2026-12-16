@@ -813,6 +813,10 @@ struct InlineDecoration {
 }
 
 impl InlineLine {
+    fn clamp(&self) -> Option<Rc<LineClamp>> {
+        self.floats.as_ref()?.line_clamp()
+    }
+
     fn base_level(&self) -> u8 {
         u8::from(self.rtl)
     }
@@ -1015,6 +1019,49 @@ struct PlacedFloat {
 #[derive(Default)]
 struct FloatArea {
     placed: std::cell::RefCell<Vec<PlacedFloat>>,
+    clamp: std::cell::RefCell<Option<Rc<LineClamp>>>,
+}
+
+// the count that -webkit-line-clamp holds the lines of a formatting context to, those of the
+// blocks in it included
+struct LineClamp {
+    lines: u32,
+    // whether the last line shown ends in an ellipsis
+    cut: bool,
+    ended: Cell<u32>,
+    // where the last line shown ends, then the blocks around it as they end
+    bottom: Cell<Option<f32>>,
+    followed: Cell<bool>,
+}
+
+impl LineClamp {
+    fn new(lines: u32, cut: bool) -> Rc<Self> {
+        Rc::new(Self {
+            lines,
+            cut,
+            ended: Cell::new(0),
+            bottom: Cell::new(None),
+            followed: Cell::new(false),
+        })
+    }
+
+    fn cuts_this_line(&self) -> bool {
+        self.cut && self.ended.get() + 1 == self.lines
+    }
+
+    fn line_ended(&self, bottom: f32) {
+        self.note_content();
+        self.ended.set(self.ended.get() + 1);
+        if self.ended.get() == self.lines {
+            self.bottom.set(Some(bottom));
+        }
+    }
+
+    fn note_content(&self) {
+        if self.bottom.get().is_some() {
+            self.followed.set(true);
+        }
+    }
 }
 
 thread_local! {
@@ -1033,6 +1080,7 @@ fn acquire_float_area() -> Rc<FloatArea> {
 fn release_float_area(area: Rc<FloatArea>) {
     if Rc::strong_count(&area) == 1 {
         area.placed.borrow_mut().clear();
+        area.clamp.take();
         FLOAT_AREA_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < 64 {
@@ -1043,6 +1091,10 @@ fn release_float_area(area: Rc<FloatArea>) {
 }
 
 impl FloatArea {
+    fn line_clamp(&self) -> Option<Rc<LineClamp>> {
+        self.clamp.borrow().clone()
+    }
+
     // how far float margin boxes reach into a band of a content box from its left and right
     fn insets(&self, top: f32, height: f32, content_x: f32, content_width: f32) -> (f32, f32) {
         let placed = self.placed.borrow();
@@ -9292,7 +9344,12 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             .as_ref()
             .map_or(0, |floats| floats.placed.borrow().len())
     };
-    if placed() > 0 {
+    // the same goes for a box whose lines count toward a clamp around it
+    if placed() > 0
+        || floats
+            .as_ref()
+            .is_some_and(|floats| floats.clamp.borrow().is_some())
+    {
         return layout_element_fresh(input).map(Rc::new);
     }
     let block = input.context.containing_block;
@@ -9688,6 +9745,27 @@ fn layout_element_with_gutter(
     style: &Style,
     gutter: f32,
     scroll_override: Option<(f32, f32)>,
+) -> Option<LayoutBox> {
+    let Some(lines) = style.clamped_lines() else {
+        return layout_element_with_clamp(input, style, gutter, scroll_override, None);
+    };
+    // the last line shown ends in an ellipsis only where something comes after it
+    let clamp = LineClamp::new(lines, false);
+    let whole = Some(clamp.clone());
+    let layout = layout_element_with_clamp(input.clone(), style, gutter, scroll_override, whole)?;
+    if !clamp.followed.get() {
+        return Some(layout);
+    }
+    let cut = Some(LineClamp::new(lines, true));
+    layout_element_with_clamp(input, style, gutter, scroll_override, cut)
+}
+
+fn layout_element_with_clamp(
+    input: ElementLayoutInput<'_, '_>,
+    style: &Style,
+    gutter: f32,
+    scroll_override: Option<(f32, f32)>,
+    own_clamp: Option<Rc<LineClamp>>,
 ) -> Option<LayoutBox> {
     let ElementLayoutInput {
         node,
@@ -10211,12 +10289,20 @@ fn layout_element_with_gutter(
         Some(area) if !establishes_formatting_context(style) => (area, false),
         _ => (acquire_float_area(), true),
     };
+    let holds_lines = own_clamp.is_some();
+    if holds_lines {
+        *float_area.clamp.borrow_mut() = own_clamp;
+    }
+    let clamp = float_area
+        .line_clamp()
+        .filter(|clamp| clamp.bottom.get().is_none());
     let ellipsis = style.text_overflow_ellipsis && style.overflow_axes()[0].clips();
     let balance = (matches!(
         style.text_wrap_style,
         TextWrapStyle::Balance | TextWrapStyle::Pretty
     ) && style.wrap
         && !ellipsis
+        && clamp.is_none()
         && matches!(
             style.space_collapse,
             SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
@@ -10752,13 +10838,19 @@ fn layout_element_with_gutter(
         bottom_collapse = bottom_collapse.join(top_collapse);
         margin.bottom = bottom_collapse.total();
     }
-    // a formatting context grows to hold its floats
+    // a formatting context grows to hold its floats, save one that clamps its lines
     if owns_floats {
-        if let Some(bottom) = float_area.bottom() {
+        if let Some(bottom) = float_area.bottom().filter(|_| !holds_lines) {
             line.y = line.y.max(bottom);
         }
         line.floats = None;
         release_float_area(float_area);
+    }
+    // the lines a clamp leaves out are still there to scroll to
+    let flow_height = line.y - content_y;
+    let clamp = clamp.filter(|clamp| clamp.bottom.get().is_some());
+    if let Some(clamp) = clamp.as_ref().filter(|clamp| clamp.followed.get()) {
+        line.y = clamp.bottom.get().unwrap_or(line.y);
     }
     let content_height = explicit_height
         .unwrap_or_else(|| {
@@ -10806,6 +10898,9 @@ fn layout_element_with_gutter(
         height: border_box_height,
         ..rect
     };
+    if let Some(clamp) = clamp {
+        clamp.bottom.set(Some(rect.bottom()));
+    }
     let layout = finish_block_layout_box(BlockBoxFinish {
         node,
         name,
@@ -10817,7 +10912,7 @@ fn layout_element_with_gutter(
         content_y,
         content_width,
         content_height,
-        flow_height: line.y - content_y,
+        flow_height,
         border,
         padding,
         margin,
@@ -27767,6 +27862,9 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         } else {
             clear_empty_line_edges(line);
         }
+        if let Some(clamp) = line.clamp() {
+            clamp.note_content();
+        }
         line.bidi = None;
         line.rtl = self.block_style.rtl;
         *self.has_in_flow_block = true;
@@ -28035,6 +28133,9 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
         );
     } else {
         line.y += context.line_height;
+        if let Some(clamp) = line.clamp() {
+            clamp.line_ended(line.y);
+        }
         line.height = 0.0;
         line.spots.clear();
         line.fit_to_floats(context.content_x, context.content_width);
@@ -30014,11 +30115,13 @@ fn flush_line_inner(
         return 0.0;
     }
     let available = line.available(content_width);
+    let clamp = line.clamp();
     let truncated = line.ellipsis && line.used > available + 0.5;
-    if truncated {
+    // a line that a clamp cuts keeps the place it had without the ellipsis, as in chromium
+    let end = (available - line.used).max(0.0);
+    if truncated || clamp.as_ref().is_some_and(|clamp| clamp.cuts_this_line()) {
         truncate_with_ellipsis(line, available);
     }
-    let end = (available - line.used).max(0.0);
     // overflowing lines start-align even after text-overflow: ellipsis shortens them
     let start = if truncated {
         0.0
@@ -30151,6 +30254,9 @@ fn flush_line_inner(
         .filter(|decoration| !close_edges.contains_key(decoration))
         .collect();
     line.y += height.max(0.0);
+    if let Some(clamp) = clamp {
+        clamp.line_ended(line.y);
+    }
     line.used = 0.0;
     line.height = 0.0;
     line.last_break = None;

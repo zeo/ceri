@@ -7187,6 +7187,10 @@ pub(crate) struct Style {
     // the gap between columns, and between flex items in a row
     pub gap: Length,
     pub row_gap: Length,
+    // display: -webkit-box, which lays out as a block save that it can hold its lines to a count
+    pub(crate) old_box: bool,
+    pub(crate) old_box_vertical: bool,
+    pub(crate) line_clamp: Option<std::num::NonZeroU32>,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Length,
@@ -7271,6 +7275,13 @@ impl Style {
         }
         let data = mc.data();
         data.count.is_some() || data.width != Length::Auto
+    }
+
+    // how many lines the box shows of those in it
+    pub(crate) fn clamped_lines(&self) -> Option<u32> {
+        self.line_clamp
+            .filter(|_| self.old_box && self.old_box_vertical)
+            .map(std::num::NonZeroU32::get)
     }
 
     pub(crate) fn is_column_span_all(&self) -> bool {
@@ -7508,6 +7519,9 @@ impl Style {
             flex_wrap: FlexWrap::NoWrap,
             gap: Length::Auto,
             row_gap: Length::Auto,
+            old_box: false,
+            old_box_vertical: false,
+            line_clamp: None,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
@@ -12719,6 +12733,9 @@ impl Stylesheet {
                     style.height = Length::px(150.0);
                 }
             }
+        }
+        if style.clamped_lines().is_some() && style.display == Display::Block {
+            style.display = Display::FlowRoot;
         }
         for axis in 0..2 {
             style.stretched[axis] = style.content_size[axis] == ContentSize::Stretch;
@@ -23807,7 +23824,12 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         }
     };
     match property {
-        "display" => style.display = from.display,
+        "display" => {
+            style.display = from.display;
+            style.old_box = from.old_box;
+        }
+        "-webkit-line-clamp" => style.line_clamp = from.line_clamp,
+        "-webkit-box-orient" => style.old_box_vertical = from.old_box_vertical,
         "float" => style.float = from.float,
         "clear" => style.clear = from.clear,
         "position" => style.position = from.position,
@@ -24288,6 +24310,15 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     true
 }
 
+// a count of lines, or nothing for `none`
+fn parse_line_clamp(value: &str) -> Option<Option<std::num::NonZeroU32>> {
+    if value.trim().eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    let lines = u32::try_from(math::eval_integer(value.trim())?).ok()?;
+    std::num::NonZeroU32::new(lines).map(Some)
+}
+
 // a stretched size fills the containing block's whole extent less the margins, and less the
 // borders and padding too where the size is the content box's; a block box's block margins
 // may collapse with its parent's, and then count for nothing
@@ -24372,6 +24403,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-emphasis-color",
     "text-emphasis-position",
     "text-shadow",
+    "-webkit-box-orient",
+    "-webkit-line-clamp",
     "-webkit-text-stroke",
     "-webkit-text-stroke-width",
     "-webkit-text-stroke-color",
@@ -25194,6 +25227,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             1,
             "dashed dotted double groove hidden inset none outset ridge solid",
         ),
+        "-webkit-box-orient" => (1, "block-axis horizontal inline-axis vertical"),
         "border-collapse" => (1, "collapse separate"),
         "box-sizing" => (1, "border-box content-box"),
         "caption-side" => (1, "bottom top"),
@@ -25388,6 +25422,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
     }
     match property {
         "display" => Display::parse(&lower).is_some(),
+        "-webkit-line-clamp" => parse_line_clamp(value).is_some(),
         "position" => matches!(
             lower.as_str(),
             "static" | "relative" | "absolute" | "fixed" | "sticky"
@@ -26043,7 +26078,13 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
     }
     match property {
         "display" => {
-            style.display = Display::parse(&ascii_lower(value)).unwrap_or(Display::Block);
+            let value = ascii_lower(value);
+            style.display = Display::parse(&value).unwrap_or(Display::Block);
+            style.old_box = matches!(value.trim(), "-webkit-box" | "-webkit-inline-box");
+        }
+        "-webkit-line-clamp" => style.line_clamp = parse_line_clamp(value).flatten(),
+        "-webkit-box-orient" => {
+            style.old_box_vertical = matches!(ascii_lower(value).trim(), "vertical" | "block-axis");
         }
         "float" => {
             style.float = match ascii_lower(value).as_ref() {

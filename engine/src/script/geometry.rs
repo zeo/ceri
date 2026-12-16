@@ -255,6 +255,8 @@ const PLAIN: &[(&str, &str)] = &[
     ("align-self", "auto"),
     ("align-content", "normal"),
     ("order", "0"),
+    ("-webkit-line-clamp", "none"),
+    ("-webkit-box-orient", "horizontal"),
     ("min-width", "auto"),
     ("min-height", "auto"),
     ("max-width", "none"),
