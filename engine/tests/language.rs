@@ -99,6 +99,11 @@ fn operators_follow_the_specification() {
             "1 7 6 -6 -2147483648 -4 15",
         ),
         (
+            "bitwise on sums past 32 bits in a hot loop",
+            "(() => { let h = 0; for (let i = 0; i < 20000; i++) h = (h * 31 + i) | 0; let f = 2166136261; for (let i = 0; i < 20000; i++) { f ^= i & 255; f = (f * 16777619) >>> 0; } const big = [2 ** 31, 2 ** 32 + 5, -(2 ** 31) - 1, 2 ** 53, 2 ** 63, NaN, 1e300, -1.5, 4294967295.7, 2 ** 62 + 2 ** 40]; const out = []; for (let n = 0; n < 40; n++) for (const v of big) if (n == 39) out.push(v | 0, v >>> 0, v ^ 1); console.log(h, f, out.join()) })()",
+            "-1237055728 2705876372 -2147483648,2147483648,-2147483647,5,5,4,2147483647,2147483647,2147483646,0,0,1,0,0,1,0,0,1,0,0,1,-1,4294967295,-2,-1,4294967295,-2,0,0,1",
+        ),
+        (
             "increment",
             "let a = 1; const b = a++; const c = ++a; console.log(a, b, c)",
             "3 1 3",

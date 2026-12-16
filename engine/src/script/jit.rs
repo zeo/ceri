@@ -1291,6 +1291,14 @@ impl Asm {
         self.modrm(3, dst, xmm);
     }
 
+    fn cvttsd2si_r64(&mut self, dst: u8, xmm: u8) {
+        self.emit(0xF2);
+        self.rex(1, dst, 0, xmm);
+        self.emit(0x0F);
+        self.emit(0x2C);
+        self.modrm(3, dst, xmm);
+    }
+
     fn cvtsi2sd_r32(&mut self, xmm: u8, src: u8) {
         self.emit(0xF2);
         self.rex_if(0, xmm, 0, src);
@@ -10909,13 +10917,16 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow);
                 self.asm.cmp_m8_imm(rbase, rdisp, VALUE_TAG_NUMBER);
                 self.asm.jcc(CC_NE, slow);
+                // a 64-bit truncation keeps the low 32 bits ToInt32 wants for any number under
+                // 2^63, so sums that wrap past 2^31 stay here; the rest read as 1 << 63
+                self.asm.mov_ri64(R11, 1 << 63);
                 self.asm.movsd_load(XMM0, lbase, ldisp + 8);
-                self.asm.cvttsd2si_r32(RAX, XMM0);
-                self.asm.cmp_r32_imm(RAX, i32::MIN);
+                self.asm.cvttsd2si_r64(RAX, XMM0);
+                self.asm.cmp_r_r(RAX, R11);
                 self.asm.jcc(CC_E, slow);
                 self.asm.movsd_load(XMM1, rbase, rdisp + 8);
-                self.asm.cvttsd2si_r32(RCX, XMM1);
-                self.asm.cmp_r32_imm(RCX, i32::MIN);
+                self.asm.cvttsd2si_r64(RCX, XMM1);
+                self.asm.cmp_r_r(RCX, R11);
                 self.asm.jcc(CC_E, slow);
                 match op {
                     BinaryOperator::BitAnd => {
