@@ -4196,6 +4196,10 @@ impl ScriptRuntime {
         Ok(formatted)
     }
 
+    pub(crate) fn follow_real_time(&mut self) {
+        self.page_time.live = true;
+    }
+
     pub(crate) fn set_time_zone(&mut self, time_zone: Rc<dyn dates::TimeZone>) {
         self.time_zone = time_zone;
     }

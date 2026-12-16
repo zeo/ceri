@@ -1310,6 +1310,8 @@ pub struct Browser {
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
     time_zone: Option<Rc<dyn crate::TimeZone>>,
+    // whether pages run by the real clock, as in a window, or by the steps a host takes
+    real_time: bool,
     locale: Option<String>,
     // the policy the app sets on its own documents, over whatever they declare themselves
     content_security_policy: Option<String>,
@@ -1603,6 +1605,9 @@ impl Browser {
         if let Some(time_zone) = &self.time_zone {
             runtime.set_time_zone(time_zone.clone());
         }
+        if self.real_time {
+            runtime.follow_real_time();
+        }
         if let Some(locale) = &self.locale {
             runtime.set_locale(locale.clone());
         }
@@ -1667,6 +1672,7 @@ impl Browser {
             audio_device: None,
             media_decoder: None,
             time_zone: None,
+            real_time: false,
             locale: None,
             content_security_policy: None,
             display: None,
@@ -1790,6 +1796,10 @@ impl Browser {
     }
 
     // the local time zone scripts see through Date; without one, local time is UTC
+    pub(crate) fn follow_real_time(&mut self) {
+        self.real_time = true;
+    }
+
     pub fn with_time_zone(mut self, time_zone: Rc<dyn crate::TimeZone>) -> Self {
         self.time_zone = Some(time_zone);
         self

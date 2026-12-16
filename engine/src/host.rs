@@ -1322,6 +1322,7 @@ fn run_live_engine_worker(
     if background_mode() {
         disable_background_throttling();
     }
+    host.browser.follow_real_time();
     host.browser.set_pause_source(Rc::new(PausedQueue {
         commands: commands.clone(),
         queued: queued.clone(),

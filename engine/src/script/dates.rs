@@ -556,7 +556,9 @@ pub(super) struct PageTime {
     since: std::time::Instant,
     // a window moves the clock by the time that has gone, where a host that steps it decides
     // what time it is
-    live: bool,
+    pub(super) live: bool,
+    // how far ahead of a stepped clock the running of scripts has taken the time they read
+    ahead: f64,
     // the latest time read, which no later read comes before
     read: std::cell::Cell<f64>,
 }
@@ -567,6 +569,7 @@ impl PageTime {
             reached: 0,
             since: std::time::Instant::now(),
             live: false,
+            ahead: 0.0,
             read: std::cell::Cell::new(0.0),
         }
     }
@@ -579,6 +582,8 @@ impl PageTime {
             // a window leaves out what loading took, which script may have seen go by
             target = target.max(self.read.get() as u64);
             self.reached = target;
+        } else {
+            self.ahead = self.ahead.max(self.read.get() - clock as f64);
         }
         self.live = live;
         self.since = std::time::Instant::now();
@@ -590,7 +595,7 @@ impl PageTime {
     }
 
     pub(super) fn now(&self) -> f64 {
-        let now = (self.reached as f64 + self.gone()).max(self.read.get());
+        let now = (self.reached as f64 + self.ahead + self.gone()).max(self.read.get());
         self.read.set(now);
         now
     }
