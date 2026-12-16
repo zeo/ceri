@@ -393,6 +393,8 @@ pub(crate) enum BoxFlowMeta {
     RowBaseline(f32),
     BottomMarginNeg(f32),
     SelfCollapsing(f32),
+    // the height of a table cell's content, which its row may stretch the cell past
+    CellContent(f32),
 }
 
 // how a box stands toward the absolute boxes about it, in a byte as boxes are copied often: the
@@ -711,10 +713,17 @@ struct StaticSpot {
     from_right: bool,
 }
 
+impl StaticSpot {
+    fn shift(&self, (dx, dy): (f32, f32)) {
+        let (x, y) = self.at.get();
+        self.at.set((x + dx, y + dy));
+    }
+}
+
 struct LineSpot {
     spot: StaticSpot,
-    // its x on a line that starts at the edge, or none for a block
-    inline_x: Option<f32>,
+    // how much of the line came before it, or none for a block
+    used: Option<f32>,
 }
 
 struct BalanceItem {
@@ -824,44 +833,51 @@ impl InlineLine {
         (content_x, content_width): (f32, f32),
         align: TextAlign,
     ) -> StaticSpot {
-        let from_right = self.rtl;
-        let from_edge = |inward: f32| {
-            if from_right {
-                content_x + content_width - inward
-            } else {
-                content_x + inward
-            }
-        };
-        let (inline_x, x) = if inline {
-            let start = if from_right { self.right } else { self.left } + self.used;
+        let inward = if inline {
             let free = if self.has_content() {
                 0.0
             } else {
                 self.aligned_offset(align, self.available(content_width))
             };
-            (Some(from_edge(start)), from_edge(start + free))
+            self.indent() + free + self.used
         } else {
-            (None, from_edge(0.0))
+            0.0
         };
         let spot = StaticSpot {
-            at: Rc::new(Cell::new((x, y))),
-            from_right,
+            at: Rc::new(Cell::new((
+                self.x_from_start(inward, (content_x, content_width)),
+                y,
+            ))),
+            from_right: self.rtl,
         };
         if inline || self.has_content() {
             self.spots.push(LineSpot {
                 spot: spot.clone(),
-                inline_x,
+                used: inline.then_some(self.used),
             });
         }
         spot
     }
 
-    fn settle_spots(&mut self, start: f32) {
-        for LineSpot { spot, inline_x } in self.spots.drain(..) {
+    // the room floats take at the edge the line starts from
+    fn indent(&self) -> f32 {
+        if self.rtl { self.right } else { self.left }
+    }
+
+    fn x_from_start(&self, inward: f32, (content_x, content_width): (f32, f32)) -> f32 {
+        if self.rtl {
+            content_x + content_width - inward
+        } else {
+            content_x + inward
+        }
+    }
+
+    // places what waited for the line, which began so far in from its start edge
+    fn settle_spots(&mut self, start: f32, content: (f32, f32)) {
+        for LineSpot { spot, used } in std::mem::take(&mut self.spots) {
             let (x, y) = spot.at.get();
-            spot.at.set(match inline_x {
-                Some(x) if spot.from_right => (x - start, y),
-                Some(x) => (x + start, y),
+            spot.at.set(match used {
+                Some(used) => (self.x_from_start(start + used, content), y),
                 None => (x, self.y),
             });
         }
@@ -10777,10 +10793,8 @@ fn layout_element_with_gutter(
             for child in &mut children {
                 translate_layout_box(Rc::make_mut(child), 0.0, offset);
             }
-            for (_, spot) in &positioned {
-                if let Some(StaticSpot { at, .. }) = spot {
-                    at.set((at.get().0, at.get().1 + offset));
-                }
+            for spot in positioned.iter().filter_map(|(_, spot)| spot.as_ref()) {
+                spot.shift((0.0, offset));
             }
             if let Some(origin) = &mut control_text_origin {
                 origin.1 += offset;
@@ -11413,7 +11427,9 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg,
         stable_gutter: style.scrollbar_gutter,
-        flow_meta: if self_collapsing {
+        flow_meta: if style.display == Display::TableCell {
+            BoxFlowMeta::CellContent(flow_height)
+        } else if self_collapsing {
             BoxFlowMeta::SelfCollapsing(bottom_collapse_neg)
         } else if bottom_collapse_neg < 0.0 {
             BoxFlowMeta::BottomMarginNeg(bottom_collapse_neg)
@@ -11461,7 +11477,12 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         _ => {}
     }
     if mode != LayoutMode::Flow {
+        let from = (layout.rect.x, layout.rect.y);
         position_layout_box(&mut layout, style, mode, position_block, font_size);
+        let moved = (layout.rect.x - from.0, layout.rect.y - from.1);
+        for spot in positioned.iter().filter_map(|(_, spot)| spot.as_ref()) {
+            spot.shift(moved);
+        }
     }
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
@@ -21431,6 +21452,37 @@ struct TableCellSlot<'a> {
     layout: Option<Rc<LayoutBox>>,
 }
 
+// how far down its row a cell's vertical-align takes its content
+fn cell_content_shift(
+    cell: &LayoutBox,
+    style: &Style,
+    padding: ResolvedEdges,
+    row_height: f32,
+) -> f32 {
+    if style.display != Display::TableCell {
+        return 0.0;
+    }
+    let top = cell.rect.y + cell.border.widths.top + padding.top;
+    let content = if let BoxFlowMeta::CellContent(height) = cell.flow_meta {
+        height
+    } else {
+        cell.children
+            .iter()
+            .map(|child| child.rect.bottom() + cell.child_shift.1 + child.margin.bottom)
+            .chain(cell.text.iter().map(|run| run.y + run.font_size * 1.25))
+            .fold(top, f32::max)
+            - top
+    };
+    let bottom =
+        cell.rect.y + row_height.max(cell.rect.height) - cell.border.widths.bottom - padding.bottom;
+    let free = (bottom - top - content).max(0.0);
+    match style.vertical_align {
+        VerticalAlign::Middle => free / 2.0,
+        VerticalAlign::Bottom => free,
+        _ => 0.0,
+    }
+}
+
 fn table_span(cell: Subject<'_>, attribute: &str, limit: usize) -> usize {
     cell.element()
         .and_then(|element| element.attr(attribute))
@@ -23275,29 +23327,9 @@ fn layout_cached_table_row<'a>(
             };
             let cell_padding =
                 resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
-            let content_top = laid_out.rect.y + laid_out.border.widths.top + cell_padding.top;
-            let child_shift_y = laid_out.child_shift.1;
-            let content_bottom = laid_out
-                .children
-                .iter()
-                .map(|child| child.rect.bottom() + child_shift_y + child.margin.bottom)
-                .chain(laid_out.text.iter().map(|run| run.y + run.font_size * 1.25))
-                .fold(content_top, f32::max);
-            let inner_bottom = laid_out.rect.y + height.max(laid_out.rect.height)
-                - laid_out.border.widths.bottom
-                - cell_padding.bottom;
-            let free = inner_bottom - content_bottom;
             let own_cell = cell.style.display == Display::TableCell;
             let grow_height = own_cell && height > laid_out.rect.height;
-            let vertical_shift = if own_cell && free > 0.01 {
-                match cell.style.vertical_align {
-                    VerticalAlign::Middle => free / 2.0,
-                    VerticalAlign::Bottom => free,
-                    _ => 0.0,
-                }
-            } else {
-                0.0
-            };
+            let vertical_shift = cell_content_shift(&laid_out, &cell.style, cell_padding, height);
             if grow_height || vertical_shift != 0.0 {
                 let laid = Rc::make_mut(&mut laid_out);
                 if grow_height {
@@ -23579,29 +23611,9 @@ fn layout_table_rows_and_sections<'a>(
             .sum::<f32>()
             + gaps(cell.row..cell.row + cell.rows);
         let cell_padding = resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
-        let content_top = laid_out.rect.y + laid_out.border.widths.top + cell_padding.top;
-        let child_shift_y = laid_out.child_shift.1;
-        let content_bottom = laid_out
-            .children
-            .iter()
-            .map(|child| child.rect.bottom() + child_shift_y + child.margin.bottom)
-            .chain(laid_out.text.iter().map(|run| run.y + run.font_size * 1.25))
-            .fold(content_top, f32::max);
-        let inner_bottom = laid_out.rect.y + height.max(laid_out.rect.height)
-            - laid_out.border.widths.bottom
-            - cell_padding.bottom;
-        let free = inner_bottom - content_bottom;
         let own_cell = cell.style.display == Display::TableCell;
         let grow_height = own_cell && height > laid_out.rect.height;
-        let vertical_shift = if own_cell && free > 0.01 {
-            match cell.style.vertical_align {
-                VerticalAlign::Middle => free / 2.0,
-                VerticalAlign::Bottom => free,
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
+        let vertical_shift = cell_content_shift(&laid_out, &cell.style, cell_padding, height);
         let target = (ctx.table_x + ctx.column_x[cell.column], row_y[cell.row]);
         let offset = (target.0 - laid_out.rect.x, target.1 - laid_out.rect.y);
         if grow_height || vertical_shift != 0.0 || offset != (0.0, 0.0) {
@@ -26666,6 +26678,25 @@ fn apply_relative_offset(
     );
 }
 
+// painting leaves a fixed box out of its ancestors' offsets, so one standing at its static place
+// takes them into that place
+fn offset_static_fixed(layout: &mut LayoutBox, (dx, dy): (f32, f32)) {
+    if !layout.has_stacking_descendant {
+        return;
+    }
+    for child in &mut layout.children {
+        if child.position == Position::Fixed {
+            let [x, y] = child.anchoring.pinned_axes();
+            if !(x && y) {
+                let shift = (if x { 0.0 } else { dx }, if y { 0.0 } else { dy });
+                translate_layout_box(Rc::make_mut(child), shift.0, shift.1);
+            }
+        } else if child.has_stacking_descendant {
+            offset_static_fixed(Rc::make_mut(child), (dx, dy));
+        }
+    }
+}
+
 fn finalize_scroll(
     layout: &mut LayoutBox,
     padding: ResolvedEdges,
@@ -26680,6 +26711,9 @@ fn finalize_scroll(
         {
             *around = padding;
         }
+    }
+    if layout.visual_offset != (0.0, 0.0) {
+        offset_static_fixed(layout, layout.visual_offset);
     }
     let size = Size {
         width: layout.rect.width,
@@ -27984,6 +28018,7 @@ impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
 fn clear_empty_line_edges(line: &mut InlineLine) {
     line.used = 0.0;
     line.fragments.clear();
+    line.spots.clear();
     if let Some(ref mut buf) = line.balance {
         buf.pending_opening_edges.clear();
     }
@@ -28001,6 +28036,7 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
     } else {
         line.y += context.line_height;
         line.height = 0.0;
+        line.spots.clear();
         line.fit_to_floats(context.content_x, context.content_width);
     }
     line.advance_bidi_paragraph();
@@ -29957,10 +29993,11 @@ fn flush_line(
 ) {
     if line.balance.as_ref().is_some_and(|buf| !buf.is_empty()) {
         flush_balanced_paragraph(line, text, content_x, content_width, align);
-        line.settle_spots(0.0);
+        line.settle_spots(line.indent(), (content_x, content_width));
     } else if line.has_content() {
+        let indent = line.indent();
         let start = flush_line_inner(line, text, content_x, content_width, align);
-        line.settle_spots(start);
+        line.settle_spots(indent + start, (content_x, content_width));
     }
 }
 

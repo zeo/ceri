@@ -16355,7 +16355,7 @@ rustup</i></span></p>
             <table id="table">
               <tr id="first"><td id="a" class="wide"></td><td id="b" style="width: 50px"></td></tr>
               <tr><td id="span" colspan="2"></td></tr>
-              <tr><td id="down" rowspan="2"></td><td id="tall"><span id="bottom" style="display: inline-block; height: 20px; width: 10px"></span></td></tr>
+              <tr><td id="down" rowspan="2"></td><td id="tall"><span id="bottom" style="display: inline-block; height: 20px; width: 10px; vertical-align: top"></span></td></tr>
               <tr><td id="under"></td></tr>
             </table>
             <table id="fixed"><tr><td id="f1" style="width: 10px"></td><td id="f2"></td><td id="f3"></td></tr></table>
@@ -17125,7 +17125,11 @@ rustup</i></span></p>
             <section style='direction: rtl'><i></i><b style='display: block'></b></section>
             <section><i></i><b style='display: block; position: fixed'></b></section>
             <section><i></i><b style='display: block; left: 3px'></b></section>
-            <section style='display: flex; justify-content: center'><b style='position: fixed'></b></section>",
+            <section style='display: flex; justify-content: center'><b style='position: fixed'></b></section>
+            <section style='text-align: right'><b></b><div>a</div>b</section>
+            <section><b></b><i style='float: left'></i>a</section>
+            <section><div style='position: relative; left: 5px; top: 6px'><p style='margin: 0'><i></i><b style='position: fixed'></b></p></div></section>
+            <section><div style='position: absolute; left: 7px; top: 8px'><i></i><b style='position: fixed'></b></div></section>",
         );
         assert_eq!(
             browser.evaluate_script(
@@ -17135,7 +17139,10 @@ rustup</i></span></p>
                     return `${box.left - outer.left} ${box.top - outer.top}`;
                 }).join()"
             ),
-            Ok("0 20,30 0,0 20,100 0,100 0,160 0,190 20,0 20,3 20,95 0".to_string())
+            Ok(
+                "0 20,30 0,0 20,100 0,100 0,160 0,190 20,0 20,3 20,95 0,200 0,30 0,35 6,37 8"
+                    .to_string()
+            )
         );
     }
 
@@ -17168,6 +17175,33 @@ rustup</i></span></p>
                 }).join()"
             ),
             Ok("95 25 10,187 47 10,95 25 10,0 0 10,90 20 20,95 25 10,187 47 10,57 27 10,3 0 50,133 0 10".to_string())
+        );
+    }
+
+    #[test]
+    fn a_table_cell_aligns_its_content_by_the_height_of_its_lines() {
+        let mut browser = scrolling_page(
+            "<style>
+                table { border-spacing: 0; line-height: 30px }
+                td { padding: 0 }
+                i { display: block; height: 60px; width: 20px }
+                b { position: absolute; display: block; width: 8px; height: 50px }
+                u { display: inline-block; height: 1px; width: 1px; vertical-align: top }
+            </style>
+            <table><tr><td><u></u></td><td><i></i></td></tr></table>
+            <table><tr><td style='line-height: 10px; font-size: 10px'><u></u></td><td><i></i></td></tr></table>
+            <table><tr><td style='vertical-align: bottom'><u></u></td><td><i></i></td></tr></table>
+            <table><tr><td><u></u><b></b></td><td><i></i></td></tr></table>
+            <table><tr><td style='height: 40px; padding: 4px 0 6px'><u></u></td></tr></table>
+            <table><tr><td rowspan=2><u></u></td><td><i></i></td></tr></table>",
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "Array.from(document.querySelectorAll('table'), (table) =>
+                    table.querySelector('u').getBoundingClientRect().top - table.getBoundingClientRect().top
+                ).join()"
+            ),
+            Ok("15,25,30,15,9,15".to_string())
         );
     }
 

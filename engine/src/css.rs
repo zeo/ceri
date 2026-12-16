@@ -1296,8 +1296,8 @@ impl UnicodeBidi {
             "embed" => Some(Self::Embed),
             "isolate" | "-webkit-isolate" => Some(Self::Isolate),
             "bidi-override" => Some(Self::BidiOverride),
-            "isolate-override" => Some(Self::IsolateOverride),
-            "plaintext" => Some(Self::Plaintext),
+            "isolate-override" | "-webkit-isolate-override" => Some(Self::IsolateOverride),
+            "plaintext" | "-webkit-plaintext" => Some(Self::Plaintext),
             _ => None,
         }
     }
@@ -25189,6 +25189,8 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "-webkit-app-region" | "app-region" => (1, "drag no-drag none"),
         "fill-rule" | "clip-rule" => (1, "evenodd nonzero"),
         "stroke-linecap" => (1, "butt round square"),
+        "resize" => (1, "auto block both horizontal inline none vertical"),
+        "scroll-behavior" => (1, "auto smooth"),
         "stroke-linejoin" => (1, "bevel miter round"),
         "mask-type" => (1, "alpha luminance"),
         "text-decoration-style" => (1, "dashed dotted double solid wavy"),
@@ -25204,7 +25206,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "white-space-collapse" => (1, "break-spaces collapse preserve preserve-breaks"),
         "appearance" => (
             1,
-            "auto button checkbox listbox menulist menulist-button meter none progress-bar radio searchfield textarea textfield",
+            "auto button checkbox listbox menulist menulist-button meter none progress-bar radio searchfield slider-vertical textarea textfield",
         ),
         "border-top-style"
         | "border-right-style"
@@ -25267,7 +25269,10 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             "border border-box content content-box padding padding-box text",
         ),
         "mask-composite" => (usize::MAX, "add exclude intersect subtract"),
-        "-webkit-mask-composite" => (usize::MAX, "copy plus-lighter source-in source-over xor"),
+        "-webkit-mask-composite" => (
+            usize::MAX,
+            "clear copy destination-atop destination-in destination-out destination-over plus-lighter source-atop source-in source-out source-over xor",
+        ),
         "mask-mode" => (usize::MAX, "alpha luminance match-source"),
         "mask-origin" => (
             usize::MAX,
@@ -25535,10 +25540,26 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
                 {
                     parse_gradient(trimmed).is_some()
                 } else {
-                    true
+                    p == "none"
+                        || [
+                            "url(",
+                            "conic-gradient(",
+                            "repeating-conic-gradient(",
+                            "cross-fade(",
+                            "-webkit-cross-fade(",
+                            "-webkit-gradient(",
+                            "-webkit-linear-gradient(",
+                            "-webkit-repeating-linear-gradient(",
+                            "-webkit-radial-gradient(",
+                            "-webkit-repeating-radial-gradient(",
+                            "paint(",
+                        ]
+                        .iter()
+                        .any(|function| p.starts_with(function))
                 }
             })
         }
+        "list-style-type" => !lower.starts_with(|first: char| first.is_ascii_digit()),
         "font-weight" => {
             matches!(lower.as_str(), "normal" | "bold" | "bolder" | "lighter")
                 || number_token(&lower).is_some_and(|weight| (1.0..=1000.0).contains(&weight))

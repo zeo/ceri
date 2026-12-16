@@ -878,9 +878,10 @@ fn system(name: &str) -> Option<Color> {
         "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption"
         | "infobackground" | "menu" | "scrollbar" | "window" => colors.canvas,
         "canvastext" | "captiontext" | "infotext" | "menutext" | "windowtext" => colors.canvas_text,
-        "linktext" => colors.link_text,
+        "linktext" | "-webkit-link" => colors.link_text,
         "visitedtext" => colors.visited_text,
-        "activetext" => colors.active_text,
+        "activetext" | "-webkit-activelink" => colors.active_text,
+        "-webkit-focus-ring-color" => colors.canvas_text,
         "graytext" | "inactivecaptiontext" => colors.gray_text,
         "highlight" | "selecteditem" | "accentcolor" => colors.highlight,
         "highlighttext" | "selecteditemtext" | "accentcolortext" => colors.highlight_text,
