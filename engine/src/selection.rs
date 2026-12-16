@@ -14,6 +14,8 @@ struct Segment {
     node_start: usize,
     box_node: NodeId,
     run: TextRun,
+    // what a reader sees between it and the segment before: a space where a line wrapped
+    gap: String,
 }
 
 pub(crate) struct ProseText {
@@ -26,23 +28,64 @@ pub(crate) struct ProseText {
 impl ProseText {
     pub(crate) fn new(layout: &LayoutDocument, document: &Document) -> Self {
         let node_starts = document.text_node_offsets();
+        let text = document.document_text().encode_utf16().collect::<Vec<_>>();
         let mut segments = layout
             .prose_runs()
             .into_iter()
             .filter_map(|prose| {
                 let node_start = *node_starts.get(&prose.node)?;
                 let start = node_start + prose.run.node_offset;
-                Some(Segment {
+                let mut run = prose.run;
+                let end = start + run.source_len;
+                if let Some(kept) = text.get(start..end)
+                    && run.source_len > 0
+                    && run.text.trim_matches(' ').is_empty()
+                {
+                    run.text = String::from_utf16_lossy(kept);
+                }
+                let segment = Segment {
                     start,
-                    end: start + prose.run.source_len,
+                    end,
                     node_start,
                     box_node: prose.box_node,
-                    run: prose.run,
-                })
+                    run,
+                    gap: String::new(),
+                };
+                Some((segment, prose.keeps_breaks))
             })
             .collect::<Vec<_>>();
-        segments.sort_by_key(|segment| segment.start);
-        let text = document.document_text().encode_utf16().collect::<Vec<_>>();
+        segments.sort_by_key(|(segment, _)| segment.start);
+        let breaks = break_offsets(document);
+        for index in 1..segments.len() {
+            let [(previous, _), (segment, keeps_breaks)] = &segments[index - 1..=index] else {
+                continue;
+            };
+            let (from, to) = (previous.end, segment.start);
+            let gap = if previous.box_node != segment.box_node {
+                "\n".to_string()
+            } else {
+                let first = breaks.partition_point(|at| *at < from);
+                let mut lines = breaks[first..].iter().take_while(|at| **at <= to).count();
+                if *keeps_breaks && let Some(source) = text.get(from..to) {
+                    lines += source
+                        .iter()
+                        .filter(|unit| **unit == u16::from(b'\n'))
+                        .count();
+                }
+                if lines > 0 {
+                    "\n".repeat(lines)
+                } else if previous.run.y != segment.run.y && !segment.run.text.starts_with(' ') {
+                    " ".to_string()
+                } else {
+                    String::new()
+                }
+            };
+            segments[index].0.gap = gap;
+        }
+        let segments = segments
+            .into_iter()
+            .map(|(segment, _)| segment)
+            .collect::<Vec<_>>();
         let mut units = Vec::new();
         let mut positions = Vec::new();
         let mut previous: Option<&Segment> = None;
@@ -156,7 +199,6 @@ impl ProseText {
     // and a space where a line wrapped
     pub(crate) fn text_between(&self, start: usize, end: usize) -> String {
         let mut output = String::new();
-        let mut previous: Option<&Segment> = None;
         for segment in &self.segments {
             if segment.end < start || segment.start > end {
                 continue;
@@ -171,19 +213,30 @@ impl ProseText {
                 continue;
             };
             let units = segment.run.text.encode_utf16().collect::<Vec<_>>();
-            let piece = String::from_utf16_lossy(&units[from..to]);
-            if let Some(previous) = previous {
-                if previous.box_node != segment.box_node {
-                    output.push('\n');
-                } else if previous.run.y != segment.run.y && !piece.starts_with(' ') {
-                    output.push(' ');
-                }
+            if !output.is_empty() {
+                output.push_str(&segment.gap);
             }
-            output.push_str(&piece);
-            previous = Some(segment);
+            output.push_str(&String::from_utf16_lossy(&units[from..to]));
         }
         output
     }
+}
+
+// where each br falls in the document's text
+fn break_offsets(document: &Document) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut position = 0;
+    for node in document.descendants(document.root()) {
+        if let Some(text) = document.text(node) {
+            position += text.encode_utf16().count();
+        } else if document
+            .element(node)
+            .is_some_and(|element| element.name == "br")
+        {
+            offsets.push(position);
+        }
+    }
+    offsets
 }
 
 // the word around a node offset, as flat positions

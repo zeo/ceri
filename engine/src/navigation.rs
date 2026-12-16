@@ -21003,6 +21003,45 @@ c</pre>
     }
 
     #[test]
+    fn a_br_has_a_box_without_width_where_its_line_ends() {
+        let mut browser = scrolling_page(
+            "<style>div { width: 100px; font: 16px/30px sans-serif } i { display: inline-block; width: 40px; height: 5px }</style>
+            <div><br></div><div style='text-align: center'><br></div><div style='direction: rtl'><br></div>
+            <div><i></i><br><br><i></i></div><div style='text-align: right'><i></i><br></div><div style='direction: rtl'><i></i><br></div>
+            <div><i></i><br style='display: none'><i></i></div>",
+        );
+        let boxes = browser.evaluate_script(
+            "[...document.querySelectorAll('br:not([style])')].map(br => {
+                const box = br.getBoundingClientRect(), outer = br.parentNode.getBoundingClientRect();
+                return [Math.round(box.left - outer.left), Math.floor((box.top - outer.top) / 30), box.width, box.height > 10].join(' ');
+            }).join() + ' ' + document.querySelector('div:last-of-type').offsetHeight",
+        );
+        assert_eq!(
+            boxes.as_deref(),
+            Ok(
+                "0 0 0 true,50 0 0 true,100 0 0 true,40 0 0 true,0 1 0 true,100 0 0 true,60 0 0 true 30"
+            )
+        );
+    }
+
+    #[test]
+    fn a_tab_reaches_the_next_stop_its_tab_size_sets() {
+        let mut browser = scrolling_page(
+            "<style>pre { margin: 0; width: max-content; font: 16px/20px sans-serif }</style>
+            <pre style='tab-size: 50px'>\t<b></b></pre><pre style='tab-size: 50px'>a\t\t<b></b></pre><pre style='tab-size: 4'>\t<b></b></pre>
+            <pre>\t<b></b></pre><pre style='tab-size: 0'>\t<b></b></pre><p style='tab-size: 3em; font-size: 20px'><u></u></p>",
+        );
+        let ends = browser.evaluate_script(
+            "const ends = [...document.querySelectorAll('b')].map(b => b.getBoundingClientRect().left - 8);
+            const widths = [...document.querySelectorAll('pre')].map(pre => pre.offsetWidth);
+            const tab = document.createRange(); tab.selectNodeContents(document.querySelector('pre').firstChild);
+            [ends[0], ends[1], ends[3] / ends[2], ends[4], widths[0], widths[1], tab.getBoundingClientRect().width,
+                getComputedStyle(document.querySelector('u')).tabSize, getComputedStyle(document.body).tabSize].join()",
+        );
+        assert_eq!(ends.as_deref(), Ok("50,100,2,0,50,100,50,60px,8"));
+    }
+
+    #[test]
     fn a_text_indent_moves_the_first_line_of_a_block() {
         let mut browser = scrolling_page(
             "<style>div { width: 100px; text-indent: 20px } i { display: inline-block; width: 40px; height: 5px; text-indent: 0 } p { margin: 0 }</style>

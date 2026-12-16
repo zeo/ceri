@@ -5376,6 +5376,27 @@ mod tests {
     }
 
     #[test]
+    fn copied_text_keeps_the_line_breaks_and_tabs_a_reader_sees() {
+        let (mut host, clipboard) = prose_host(
+            "<p style='width: 60px'>one two three four</p><pre>fn a() {\n\tlet  b;\n\n}</pre><p style='width: 400px'>five<br><br>six\nseven</p>",
+            500.0,
+            400.0,
+        );
+        chord(
+            &mut host,
+            "a",
+            KeyModifiers {
+                control: true,
+                ..KeyModifiers::default()
+            },
+        );
+        assert_eq!(
+            copied(&mut host, &clipboard),
+            "one two three four\nfn a() {\n\tlet  b;\n\n}\nfive\n\nsix seven"
+        );
+    }
+
+    #[test]
     fn select_all_without_focus_takes_every_rendered_line() {
         let (mut host, clipboard) = prose_host(TWO_PARAGRAPHS, 320.0, 120.0);
         chord(

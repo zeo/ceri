@@ -779,6 +779,7 @@ const COMPUTED: &[&str] = &[
     "text-align",
     "text-transform",
     "text-indent",
+    "tab-size",
     "letter-spacing",
 ];
 
@@ -1687,7 +1688,7 @@ impl ScriptRuntime {
             };
             let run = &prose.run;
             let length = run.text.encode_utf16().count();
-            let prefix = usize::from(run.text.starts_with(' '));
+            let prefix = run.prefix_units();
             // the run's own text indices for node offsets, a collapsed range keeping its caret
             let units = if from == to {
                 (run.node_offset..=run.node_offset + run.source_len)
@@ -4213,6 +4214,10 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             TextAlign::WebkitRight => "-webkit-right".to_string(),
         },
         "text-indent" => computed_length(style.text_indent, font_size),
+        "tab-size" => match style.tab_size {
+            crate::css::TabSize::Spaces(spaces) => css_number(f64::from(spaces)),
+            crate::css::TabSize::Length(length) => computed_length(length, font_size),
+        },
         "text-transform" => match style.text_transform {
             TextTransform::None => "none",
             TextTransform::Uppercase => "uppercase",

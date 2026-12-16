@@ -78,8 +78,10 @@ pub struct TextRun {
 }
 
 impl TextRun {
-    fn prefix_units(&self) -> usize {
-        usize::from(self.text.starts_with(' '))
+    // a collapsed space drawn before the word, which spaces kept as written are not
+    pub(crate) fn prefix_units(&self) -> usize {
+        let kept = self.source_len > 0 && self.text.trim_matches(' ').is_empty();
+        usize::from(self.text.starts_with(' ') && !kept)
     }
 
     // the node offset that a UTF-16 index inside this run's text stands for
@@ -233,6 +235,8 @@ pub struct LayoutBox {
     // pointer-events and user-select, both inherited, so a descendant can opt back in
     pub(crate) pointer_events: bool,
     pub(crate) selectable: bool,
+    // whether a line feed in its text ends a line
+    pub(crate) keeps_breaks: bool,
     pub(crate) cursor: Cursor,
     // floats paint after their in-flow siblings
     pub(crate) floated: bool,
@@ -357,6 +361,7 @@ impl Clone for LayoutBox {
             visible: self.visible,
             pointer_events: self.pointer_events,
             selectable: self.selectable,
+            keeps_breaks: self.keeps_breaks,
             cursor: self.cursor,
             floated: self.floated,
             inline: self.inline,
@@ -2333,6 +2338,7 @@ pub fn layout_with_state(
         visible: true,
         pointer_events: true,
         selectable: true,
+        keeps_breaks: false,
         cursor: Cursor::Auto,
         floated: false,
         inline: false,
@@ -5532,6 +5538,7 @@ pub(crate) struct ProseSpan {
 #[derive(Clone, Debug)]
 pub(crate) struct ProseRun {
     pub(crate) node: NodeId,
+    pub(crate) keeps_breaks: bool,
     pub(crate) box_node: NodeId,
     pub(crate) box_rect: Rect,
     pub(crate) run: TextRun,
@@ -5994,7 +6001,8 @@ fn collect_prose_runs(
         let Some(node) = run.node else {
             continue;
         };
-        if run.text.trim().is_empty() {
+        // a blank run stands for nothing in the source unless its spaces are kept ones
+        if run.source_len == 0 && run.text.trim().is_empty() {
             continue;
         }
         let mut run = run.clone();
@@ -6002,6 +6010,7 @@ fn collect_prose_runs(
         run.y += offset.1;
         found.push(ProseRun {
             node,
+            keeps_breaks: layout_box.keeps_breaks,
             box_node: layout_box.node,
             box_rect,
             run,
@@ -11168,6 +11177,7 @@ fn layout_skipped_element_box(
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -11537,6 +11547,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -11773,6 +11784,7 @@ fn anonymous_box(
         visible: true,
         pointer_events: true,
         selectable: true,
+        keeps_breaks: false,
         cursor,
         floated: false,
         inline: false,
@@ -12034,6 +12046,7 @@ fn layout_text_item(
         .iter()
         .fold(width, |reach, run| reach.max(run.x + run.width));
     LayoutBox {
+        keeps_breaks: context.text.space_collapse.keeps_breaks(),
         scroll_content: Size {
             width: reach,
             height: rect.height,
@@ -12071,7 +12084,8 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
         .map(|line| {
             let joined = line.iter().map(|(_, value)| *value).collect::<String>();
             let joined = context.text.transform.apply(&joined);
-            let (narrowest, widest) = text_extents(&joined, &context.text, &measure);
+            let (narrowest, widest) =
+                text_extents(&joined, &context.text, context.font_size, &measure);
             match std::mem::take(&mut indent) {
                 0.0 => (narrowest, widest),
                 indent => {
@@ -12087,7 +12101,12 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
 
 // a text's min-content width, its widest unbreakable piece, and its max-content width, its
 // widest line, as its white-space and word breaking settings shape them
-fn text_extents(value: &str, text: &InheritedText, measure: &dyn Fn(&str) -> f32) -> (f32, f32) {
+fn text_extents(
+    value: &str,
+    text: &InheritedText,
+    font_size: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> (f32, f32) {
     let preserve = matches!(
         text.space_collapse,
         SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
@@ -12101,7 +12120,12 @@ fn text_extents(value: &str, text: &InheritedText, measure: &dyn Fn(&str) -> f32
         let stripped = strip_soft_hyphens(line);
         let line = stripped.as_ref();
         if preserve {
-            return measure(line);
+            let mut parts = line.split('\t');
+            let mut used = parts.next().map_or(0.0, measure);
+            for part in parts {
+                used += text.tab_size.advance(used, measure(" "), font_size) + measure(part);
+            }
+            return used;
         }
         let bytes = line.as_bytes();
         let needs_collapse = bytes.first().is_some_and(u8::is_ascii_whitespace)
@@ -13374,6 +13398,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -14528,6 +14553,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -15780,6 +15806,7 @@ fn layout_vertical_block_element(
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -16862,6 +16889,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -18756,6 +18784,7 @@ fn layout_multicol_element(
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -19654,6 +19683,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -21498,6 +21528,7 @@ fn finalize_subgrid(
         visible: sub.style.visibility == Visibility::Visible,
         pointer_events: sub.style.pointer_events,
         selectable: sub.style.selectable,
+        keeps_breaks: sub.style.space_collapse.keeps_breaks(),
         cursor: sub.style.cursor,
         floated: false,
         inline: false,
@@ -24183,6 +24214,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,
+        keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
         floated: false,
         inline: false,
@@ -24954,7 +24986,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 let measure = |text: &str| {
                     measure_text(text, style.font_family, font_size, font, letter_spacing)
                 };
-                let (narrowest, widest) = text_extents(&value, &text, &measure);
+                let (narrowest, widest) = text_extents(&value, &text, font_size, &measure);
                 let (mut narrowest, mut widest) = (narrowest, widest);
                 if indent != 0.0 && !value.trim().is_empty() {
                     let first = value.split_whitespace().next().unwrap_or_default();
@@ -24993,7 +25025,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     ) && value.contains('\n');
                     if breaks {
                         // a kept line break ends the line the text began on and starts another
-                        let line = |line: &str| text_extents(line, &text, &measure).1;
+                        let line = |line: &str| text_extents(line, &text, font_size, &measure).1;
                         let first = value.split('\n').next().unwrap_or_default();
                         let last = value.rsplit('\n').next().unwrap_or_default();
                         widest_block = widest_block.max(widest).max(inline + line(first));
@@ -27577,12 +27609,19 @@ impl BidiBuilder {
         style_state: &StyleState,
         depth: usize,
     ) {
-        if node.name() == "br" {
-            self.paragraph_break();
-            return;
-        }
         let style = stylesheet.style_for_rc(node.style_context(parent, style_state));
         if style.display == Display::None {
+            return;
+        }
+        if node.name() == "br" {
+            let here = self.chars.len();
+            for _ in 0..2 {
+                let slot = self.edge_levels.len();
+                self.edge_entries
+                    .push((slot, EdgeLevelRef::FirstContent(here, here)));
+                self.edge_levels.push(0);
+            }
+            self.paragraph_break();
             return;
         }
         if style.float != Float::None && !style.position.is_out_of_flow() {
@@ -28127,20 +28166,53 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
     line.advance_bidi_paragraph();
 }
 
+// a br has a box without width where its line ends
+fn place_break(node: NodeId, style: Rc<Style>, context: &InlineContext, line: &mut InlineLine) {
+    let line_height = used_line_height(&style, context.font_size);
+    let leading = half_leading(line_height, style.font_family, context.font_size);
+    let mark = InlineDecoration {
+        node,
+        tag: "br".to_string(),
+        style,
+        font_size: context.font_size,
+        raise: context.raise,
+        padding: ResolvedEdges::default(),
+        border: ResolvedEdges::default(),
+        margin: ResolvedEdges::default(),
+        opacity: context.opacity,
+    };
+    if line.has_content() {
+        let decoration = line.decorations.len();
+        line.decorations.push(mark);
+        line.push_edge(decoration, true, 0.0);
+        line.push_edge(decoration, false, 0.0);
+    } else {
+        let width = context.content_width;
+        let inward = line.indent() + line.aligned_offset(context.align, line.available(width));
+        let x = line.x_from_start(inward, (context.content_x, width));
+        let top = line.y + leading;
+        line.placed
+            .push(inline_fragment_box(&mark, (x, x), (true, true), top));
+        let _ = line.take_edge_level();
+        let _ = line.take_edge_level();
+    }
+}
+
 fn append_inline_element<'node, 'b, 'r, 'doc>(
     input: InlineElementInput<'node>,
     text: &mut Vec<TextRun>,
     line: &mut InlineLine,
     mut split: Option<&mut BlockInlineTarget<'b, 'r, 'doc>>,
 ) {
-    if input.node.name() == "br" {
-        break_line(line, text, &input.context);
-        return;
-    }
     let style = input
         .stylesheet
         .style_for_rc(input.node.style_context(&input.parent, input.style_state));
     if style.display == Display::None {
+        return;
+    }
+    if input.node.name() == "br" {
+        place_break(input.node.node, style, &input.context, line);
+        break_line(line, text, &input.context);
         return;
     }
     if style.position.is_out_of_flow() {
@@ -28524,23 +28596,28 @@ impl TextPlacer {
                     if std::mem::take(&mut pending_space) {
                         self.push(" ".to_string(), self.measure(" "), units, 0, line);
                     }
-                    // a tab advances to the next stop eight spaces apart
-                    let space = self.space.max(0.1);
-                    let mut shown = String::new();
-                    let mut used = line.used;
-                    for character in rest[..space_end].chars() {
-                        let count = if character == '\t' {
-                            let stop = space * 8.0;
-                            (((used / stop).floor() + 1.0) * stop - used) / space
+                    let mut kept = &rest[..space_end];
+                    while !kept.is_empty() {
+                        let spaces = kept.find('\t').unwrap_or(kept.len());
+                        let (shown, taken, width) = if spaces > 0 {
+                            let shown = &kept[..spaces];
+                            (shown, spaces, self.measure(shown))
                         } else {
-                            1.0
+                            let tabs = self.context.text.tab_size;
+                            let advance =
+                                tabs.advance(line.used, self.space, self.context.font_size);
+                            (" ", 1, advance)
                         };
-                        let count = count.round().max(1.0) as usize;
-                        shown.push_str(&" ".repeat(count));
-                        used += space * count as f32;
+                        self.place_preserved(
+                            shown,
+                            (units, width),
+                            spaces_break && wrap,
+                            text,
+                            line,
+                        );
+                        units += taken;
+                        kept = &kept[taken..];
                     }
-                    self.place_preserved(&shown, units, spaces_break && wrap, text, line);
-                    units += rest[..space_end].encode_utf16().count();
                     rest = &rest[space_end..];
                     after_space = true;
                     continue;
@@ -28575,12 +28652,11 @@ impl TextPlacer {
     fn place_preserved(
         &mut self,
         spaces: &str,
-        offset: usize,
+        (offset, width): (usize, f32),
         breakable: bool,
         text: &mut Vec<TextRun>,
         line: &mut InlineLine,
     ) {
-        let width = self.measure(spaces);
         if breakable
             && line.has_content()
             && line.overflows(line.used + width, self.context.content_width)
@@ -31680,6 +31756,7 @@ impl LayoutBox {
             visible,
             pointer_events: _,
             selectable: _,
+            keeps_breaks: _,
             cursor: _,
             floated,
             inline,

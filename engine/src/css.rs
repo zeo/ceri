@@ -800,6 +800,12 @@ pub(crate) enum SpaceCollapse {
     BreakSpaces,
 }
 
+impl SpaceCollapse {
+    pub(crate) fn keeps_breaks(self) -> bool {
+        self != Self::Collapse
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverflowWrap {
     Normal,
@@ -3606,11 +3612,51 @@ impl RubyAlign {
     }
 }
 
+// how far apart tab stops are, in spaces or as a length
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TabSize {
+    Spaces(f32),
+    Length(Length),
+}
+
+impl TabSize {
+    const INITIAL: Self = Self::Spaces(8.0);
+
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if let Ok(spaces) = value.parse::<f32>() {
+            return (spaces.is_finite() && spaces >= 0.0).then_some(Self::Spaces(spaces));
+        }
+        parse_length(value)
+            .filter(|length| *length != Length::Auto && !length.has_percent())
+            .map(Self::Length)
+    }
+
+    // how wide a tab is that starts so far into its line; one that would be narrower than
+    // half a space goes on to the stop after
+    pub(crate) fn advance(self, used: f32, space: f32, font_size: f32) -> f32 {
+        let apart = match self {
+            Self::Spaces(spaces) => spaces * space,
+            Self::Length(length) => length.resolve(0.0, font_size).unwrap_or(0.0),
+        };
+        if apart <= 0.0 {
+            return 0.0;
+        }
+        let left = apart - used.max(0.0) % apart;
+        if left < space / 2.0 {
+            left + apart
+        } else {
+            left
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InheritedText {
     pub(crate) transform: TextTransform,
     pub(crate) letter_spacing: Length,
     pub(crate) text_indent: Length,
+    pub(crate) tab_size: TabSize,
     pub(crate) family: crate::font::FontStack,
     pub(crate) visibility: Visibility,
     pub(crate) cursor: Cursor,
@@ -3662,6 +3708,7 @@ impl Default for InheritedText {
             transform: TextTransform::None,
             letter_spacing: Length::px(0.0),
             text_indent: Length::px(0.0),
+            tab_size: TabSize::INITIAL,
             family: crate::font::FontStack::default(),
             visibility: Visibility::Visible,
             cursor: Cursor::Auto,
@@ -3758,6 +3805,7 @@ impl InheritedText {
             transform,
             letter_spacing,
             text_indent,
+            tab_size,
             family,
             visibility,
             cursor,
@@ -3803,6 +3851,7 @@ impl InheritedText {
             && *cursor == style.cursor
             && *letter_spacing == style.letter_spacing
             && *text_indent == style.text_indent
+            && *tab_size == style.tab_size
             && *family == style.font_family
             && *svg == style.svg
             && *transform == style.text_transform
@@ -3903,6 +3952,12 @@ impl InheritedText {
         self.letter_spacing.hash_key().hash(&mut h);
         if self.text_indent != Length::px(0.0) {
             self.text_indent.hash_key().hash(&mut h);
+        }
+        if self.tab_size != TabSize::INITIAL {
+            match self.tab_size {
+                TabSize::Spaces(spaces) => spaces.to_bits().hash(&mut h),
+                TabSize::Length(length) => length.hash_key().hash(&mut h),
+            }
         }
         if let Some(c) = self.text_fill {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
@@ -4019,6 +4074,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         transform: style.text_transform,
         letter_spacing: style.letter_spacing,
         text_indent: style.text_indent,
+        tab_size: style.tab_size,
         family: style.font_family,
         visibility: style.visibility,
         cursor: style.cursor,
@@ -7224,6 +7280,7 @@ pub(crate) struct Style {
     pub text_transform: TextTransform,
     pub letter_spacing: Length,
     pub(crate) text_indent: Length,
+    pub(crate) tab_size: TabSize,
     pub font_family: crate::font::FontStack,
     pub font_weight: FontWeight,
     pub flex_direction: FlexDirection,
@@ -7559,6 +7616,7 @@ impl Style {
             text_transform: parent_text.transform,
             letter_spacing: parent_text.letter_spacing,
             text_indent: parent_text.text_indent,
+            tab_size: parent_text.tab_size,
             font_family: parent_text.family,
             font_weight: parent_weight,
             flex_direction: FlexDirection::Row,
@@ -23673,6 +23731,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "quotes" => style.quotes = from.quotes,
         "letter-spacing" => style.letter_spacing = from.letter_spacing,
         "text-indent" => style.text_indent = from.text_indent,
+        "tab-size" => style.tab_size = from.tab_size,
         "text-align" => style.text_align = from.text_align,
         "text-transform" => style.text_transform = from.text_transform,
         "text-decoration" | "text-decoration-line" => {
@@ -24704,6 +24763,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "row-gap",
     "scale",
     "table-layout",
+    "tab-size",
     "text-align",
     "text-indent",
     "text-transform",
@@ -27582,6 +27642,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.letter_spacing = length;
             }
         }
+        "tab-size" => style.tab_size = TabSize::parse(value).unwrap_or(style.tab_size),
         "text-indent" => {
             if let Some(length) = parse_length(value).filter(|length| *length != Length::Auto) {
                 style.text_indent = length;

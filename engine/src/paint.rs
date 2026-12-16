@@ -12696,6 +12696,10 @@ fn paint_prose_selection(
 const SELECTION_BACKGROUND: Color = Color::opaque(170, 205, 238);
 
 fn width_within_run(run: &TextRun, units: usize, fonts: &crate::font::FontSet) -> f32 {
+    // a tab, or a space that justifies its line, is wider than its character
+    if run.text == " " && units > 0 {
+        return run.width;
+    }
     let mut consumed = 0;
     let mut prefix = String::new();
     for character in run.text.chars() {
@@ -12908,7 +12912,7 @@ fn control_text_position(layout_box: &LayoutBox, value: &str, offset: usize) -> 
 // the width of a run's first characters as the font draws them
 pub(crate) fn width_of_characters(run: &TextRun, characters: usize) -> f32 {
     let fonts = crate::font::active_fonts();
-    if fonts.is_builtin() {
+    if fonts.is_builtin() && run.text != " " {
         return characters as f32 * text_advance(run.font_size);
     }
     let units = run.text.chars().take(characters).map(char::len_utf16).sum();
@@ -16629,6 +16633,7 @@ mod tests {
                 visible: true,
                 pointer_events: true,
                 selectable: true,
+                keeps_breaks: false,
                 cursor: crate::css::Cursor::Auto,
                 floated: false,
                 inline: false,
@@ -17343,6 +17348,7 @@ mod tests {
                 visible: true,
                 pointer_events: true,
                 selectable: true,
+                keeps_breaks: false,
                 cursor: crate::css::Cursor::Auto,
                 floated: false,
                 inline: false,
@@ -17530,6 +17536,7 @@ mod tests {
                 visible: true,
                 pointer_events: true,
                 selectable: true,
+                keeps_breaks: false,
                 cursor: crate::css::Cursor::Auto,
                 floated: false,
                 inline: false,
