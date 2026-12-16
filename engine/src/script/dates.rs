@@ -647,11 +647,7 @@ impl ScriptRuntime {
         parse_iso(text, &offset).unwrap_or_else(|| parse_legacy(text, &offset))
     }
 
-    pub(super) fn date_value(
-        &mut self,
-        time: f64,
-        prototype: Option<object::ObjectHandle>,
-    ) -> Value {
+    pub(super) fn date_value(&self, time: f64, prototype: Option<object::ObjectHandle>) -> Value {
         let prototype = prototype.unwrap_or_else(|| self.intrinsics.date_prototype.clone());
         Value::Object(new_object(JsObject::with_prototype(
             Some(prototype),

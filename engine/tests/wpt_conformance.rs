@@ -12065,6 +12065,56 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn date_and_time_inputs_read_write_and_step_their_values() {
+        let html = r##"<!doctype html><html><body>
+            <input id="d" type="date" min="2026-01-01"><input id="m" type="month"><input id="w" type="week">
+            <input id="t" type="time"><input id="l" type="datetime-local"><input id="x">
+            <div id="out"></div>
+            <script>
+                const seen = [];
+                const field = (id) => document.getElementById(id);
+                const d = field("d"), m = field("m"), w = field("w"), t = field("t"), l = field("l");
+                d.value = "2026-02-29";
+                seen.push(JSON.stringify(d.value));
+                d.value = "2025-12-31";
+                seen.push(d.valueAsNumber, d.validity.rangeUnderflow, d.validationMessage !== "");
+                d.valueAsDate = new Date(Date.UTC(2026, 6, 4, 23, 59));
+                d.stepUp(3);
+                seen.push(d.value);
+                m.value = "2026-12";
+                m.stepUp();
+                seen.push(m.value, m.valueAsNumber, m.valueAsDate.toISOString());
+                w.valueAsDate = new Date(Date.UTC(2026, 0, 1));
+                seen.push(w.value);
+                w.value = "2026-W53";
+                w.stepUp();
+                seen.push(w.value);
+                t.value = "23:59";
+                t.stepUp();
+                seen.push(t.value);
+                t.valueAsNumber = 3723250;
+                seen.push(t.value);
+                l.value = "2026-05-05 10:00:00";
+                seen.push(l.value, String(l.valueAsDate));
+                try {
+                    field("x").valueAsDate = new Date(0);
+                } catch (error) {
+                    seen.push(error.name);
+                }
+                field("out").textContent = seen.join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "\"\" 1767139200000 true true 2026-07-07 2027-01 684 2027-01-01T00:00:00.000Z \
+             2026-W01 2027-W01 23:59 01:02:03.250 2026-05-05T10:00 null InvalidStateError"
+        );
+    }
+
+    #[test]
     fn a_selection_reads_as_its_rendered_text() {
         let html = r##"<!doctype html><html><body>
             <div id="a">alpha <b>bravo</b>   charlie<br>delta<span style="display: none">hidden</span></div>

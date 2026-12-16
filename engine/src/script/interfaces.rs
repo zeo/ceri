@@ -895,6 +895,7 @@ static INTERFACES: &[Interface] = &[
         members: &[
             ("value", ReadWrite),
             ("valueAsNumber", ReadWrite),
+            ("valueAsDate", ReadWrite),
             ("defaultValue", ReadWrite),
             ("checked", ReadWrite),
             ("defaultChecked", ReadWrite),

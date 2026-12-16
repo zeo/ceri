@@ -35,6 +35,7 @@ mod geometry;
 mod geometry_values;
 mod images;
 mod import_map;
+mod input_time;
 mod inspector;
 mod interfaces;
 mod intl;
@@ -6188,6 +6189,17 @@ impl ScriptRuntime {
             "files" => self.element_files(&handle),
             "value" => Value::String(self.submitted_value(node).unwrap_or_default().into()),
             "valueAsNumber" => Value::Number(self.element_value_as_number(node)),
+            "valueAsDate" => match self.time_kind(node) {
+                Some(kind) if kind != input_time::TimeKind::Local => {
+                    let number = self.element_value_as_number(node);
+                    if number.is_nan() {
+                        Value::Null
+                    } else {
+                        self.date_value(kind.to_time(number), None)
+                    }
+                }
+                _ => Value::Null,
+            },
             "form" => self.element_form(&handle),
             "elements" => self.element_form_elements(&handle),
             "defaultValue" => self.element_default_value(&handle),
@@ -7178,6 +7190,30 @@ impl ScriptRuntime {
                 "outerHTML" => self.set_element_outer_html(&handle, value_string)?,
                 "value" => self.set_element_value(&handle, value_string),
                 "valueAsNumber" => self.set_element_value_as_number(&handle, value.number()?),
+                "valueAsDate" => {
+                    let Some(kind) = self
+                        .time_kind(handle.id)
+                        .filter(|kind| *kind != input_time::TimeKind::Local)
+                    else {
+                        return Err(self.throw_value(dom_exception(
+                            "InvalidStateError",
+                            "This input element does not support Date values.",
+                        )));
+                    };
+                    let time = match &value {
+                        Value::Null => Some(f64::NAN),
+                        Value::Object(object) => match object.borrow().class {
+                            ObjectClass::Date(time) => Some(time),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(time) = time else {
+                        return Err(self.type_error("The value is not a Date."));
+                    };
+                    let number = kind.number_at(time);
+                    self.set_element_value_as_number(&handle, number)
+                }
                 "defaultValue" => self.set_element_default_value(&handle, value_string)?,
                 "selected" => self.set_element_selected(&handle, truthy),
                 "defaultSelected" => self.set_element_default_selected(&handle, truthy),
@@ -8372,10 +8408,13 @@ impl ScriptRuntime {
                 .and_then(|pattern| pattern_matches(pattern, &value))
                 .is_some_and(|matches| !matches);
         drop(document);
-        let number = (kind == "number")
-            .then(|| value.parse::<f64>().ok())
-            .flatten()
-            .filter(|number| number.is_finite());
+        let number = match input_time::TimeKind::of(&kind) {
+            Some(kind) => kind.parse(&value),
+            None => (kind == "number")
+                .then(|| value.parse::<f64>().ok())
+                .flatten()
+                .filter(|number| number.is_finite()),
+        };
         let (step, min, max, base) = self.step_rules(node);
         let range_underflow = number.zip(min).is_some_and(|(number, min)| number < min);
         let range_overflow = number.zip(max).is_some_and(|(number, max)| number > max);
@@ -8432,6 +8471,18 @@ impl ScriptRuntime {
         }
         if flags.too_short {
             return "value too short".to_string();
+        }
+        if flags.bad_input {
+            return "bad input".to_string();
+        }
+        if flags.range_underflow {
+            return "range underflow".to_string();
+        }
+        if flags.range_overflow {
+            return "range overflow".to_string();
+        }
+        if flags.step_mismatch {
+            return "step mismatch".to_string();
         }
         String::new()
     }
@@ -8865,6 +8916,16 @@ impl ScriptRuntime {
     // makes a number
     fn submitted_value(&self, node: NodeId) -> Option<String> {
         let value = self.control_value(node)?;
+        if let Some(kind) = self.time_kind(node) {
+            let number = kind.parse(&value);
+            return Some(
+                match kind {
+                    input_time::TimeKind::Local => number.and_then(|number| kind.serialize(number)),
+                    _ => number.map(|_| value),
+                }
+                .unwrap_or_default(),
+            );
+        }
         if !self.is_number_input(node) {
             return Some(value);
         }
@@ -8887,8 +8948,23 @@ impl ScriptRuntime {
         .unwrap_or(false)
     }
 
-    // a range or number input's value as a number, NaN for other inputs and empty values
+    fn time_kind(&self, node: NodeId) -> Option<input_time::TimeKind> {
+        self.with_element(node, |element| {
+            (element.name == "input")
+                .then(|| element.attr("type").and_then(input_time::TimeKind::of))
+                .flatten()
+        })
+        .flatten()
+    }
+
+    // a range, number, date or time input's value as a number, NaN for other inputs and empty values
     fn element_value_as_number(&self, node: NodeId) -> f64 {
+        if let Some(kind) = self.time_kind(node) {
+            return self
+                .submitted_value(node)
+                .and_then(|value| kind.parse(&value))
+                .unwrap_or(f64::NAN);
+        }
         if !self.is_numeric_input(node) {
             return f64::NAN;
         }
@@ -8902,7 +8978,9 @@ impl ScriptRuntime {
     // the number an input would hold some steps away from the one it has
     fn stepped_number(&mut self, node: NodeId, steps: f64) -> Result<f64, ScriptError> {
         let (step, min, max, base) = self.step_rules(node);
-        let Some(step) = step.filter(|_| self.is_numeric_input(node)) else {
+        let Some(step) =
+            step.filter(|_| self.is_numeric_input(node) || self.time_kind(node).is_some())
+        else {
             return Err(self.throw_value(dom_exception(
                 "InvalidStateError",
                 "This form element does not have an allowed value step.",
@@ -8937,14 +9015,18 @@ impl ScriptRuntime {
 
     // a number or range input's allowed step, none for any, its limits and the step base
     fn step_rules(&self, node: NodeId) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        let kind = self.time_kind(node);
         {
             let document = self.document.borrow();
             let number = |name: &str| {
-                document
-                    .attribute(node, name)
-                    .and_then(|value| value.trim().parse::<f64>().ok())
-                    .filter(|value| value.is_finite())
+                let value = document.attribute(node, name)?;
+                match kind {
+                    Some(kind) if name != "step" => kind.parse(value),
+                    _ => value.trim().parse::<f64>().ok(),
+                }
+                .filter(|value| value.is_finite())
             };
+            let (default_step, scale) = kind.map_or((1.0, 1.0), input_time::TimeKind::step);
             let step = document.attribute(node, "step").map(str::trim);
             let is_range = document
                 .attribute(node, "type")
@@ -8952,18 +9034,32 @@ impl ScriptRuntime {
             let (min, max) = if is_range {
                 (number("min").or(Some(0.0)), number("max").or(Some(100.0)))
             } else {
-                (number("min"), number("max"))
+                (
+                    number("min"),
+                    number("max").or_else(|| kind.and_then(input_time::TimeKind::default_max)),
+                )
             };
             let step = match step {
                 Some(any) if any.eq_ignore_ascii_case("any") => None,
-                _ => Some(number("step").filter(|step| *step > 0.0).unwrap_or(1.0)),
+                _ => Some(
+                    number("step")
+                        .filter(|step| *step > 0.0)
+                        .unwrap_or(default_step)
+                        * scale,
+                ),
             };
-            let base = min.or_else(|| number("value")).unwrap_or(0.0);
+            let base = min
+                .or_else(|| number("value"))
+                .unwrap_or_else(|| kind.map_or(0.0, input_time::TimeKind::step_base));
             (step, min, max, base)
         }
     }
 
     fn set_element_value_as_number(&mut self, handle: &ElementHandle, number: f64) -> bool {
+        if let Some(kind) = self.time_kind(handle.id) {
+            let value = kind.serialize(number).unwrap_or_default();
+            return self.set_element_value(handle, value);
+        }
         if !self.is_numeric_input(handle.id) {
             return false;
         }
