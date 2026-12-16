@@ -11920,6 +11920,37 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_fieldset_holds_its_legend_in_its_top_border() {
+        let html = r#"<!doctype html><html><body>
+            <style>fieldset { width: 200px } legend div, .c { width: 40px; height: 20px } .c { height: 10px }</style>
+            <fieldset id="a"><legend><div></div></legend><div class="c"></div></fieldset>
+            <fieldset id="b" style="border-top: 30px solid"><legend><div></div></legend><div class="c"></div></fieldset>
+            <fieldset id="c" style="height: 100px"><legend><div></div></legend><div class="c"></div></fieldset>
+            <fieldset id="d" style="display: flex"><legend><div></div></legend><div class="c"></div></fieldset>
+            <fieldset id="e"><legend style="margin-left: auto"><div></div></legend><div class="c"></div></fieldset>
+            <div id="out"></div>
+            <script>
+                const round = (n) => Math.round(n * 10) / 10;
+                document.getElementById("out").textContent = [..."abcde"]
+                    .map((id) => {
+                        const set = document.getElementById(id).getBoundingClientRect();
+                        const legend = document.querySelector(`#${id} legend`).getBoundingClientRect();
+                        const content = document.querySelector(`#${id} .c`).getBoundingClientRect();
+                        return [set.height, legend.y - set.y, legend.x - set.x, legend.width, content.y - set.y].map(round).join(" ");
+                    })
+                    .join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "47.6 0 14 44 25.6,57.6 5 14 44 35.6,119.6 0 14 44 25.6,47.6 0 14 44 25.6,47.6 0 170 44 25.6"
+        );
+    }
+
+    #[test]
     fn an_inline_box_reports_its_computed_width_and_height() {
         let html = r#"<!doctype html><html><body>
             <b id="a" style="width: 5px; height: 7px">bold</b><span id="b">text</span>

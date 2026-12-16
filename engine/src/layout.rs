@@ -292,6 +292,10 @@ pub(crate) struct Placement {
     sticky: Option<(Edges, ResolvedEdges)>,
     // the part of the visual offset a translate makes, which offsetLeft and offsetTop leave out
     translated: (f32, f32),
+    // a fieldset's legend: how far down the border and background start, so the top border
+    // runs through the legend's middle, and the left and right of the gap left in it there,
+    // all from the border box corner
+    legend: Option<(f32, f32, f32)>,
 }
 
 impl Placement {
@@ -314,6 +318,10 @@ impl LayoutBox {
 
     fn paints_before(&self) -> Option<usize> {
         self.placement.as_ref()?.paints_before
+    }
+
+    pub(crate) fn legend_gap(&self) -> Option<(f32, f32, f32)> {
+        self.placement.as_ref()?.legend
     }
 
     fn set_translated(&mut self, translated: (f32, f32)) {
@@ -2171,6 +2179,8 @@ struct FlexLayoutInput<'a> {
     relative_basis: RelativeBasis,
     mode: LayoutMode,
     track_viewport: bool,
+    // a fieldset's legend, which it lays out over its border rather than among its items
+    legend: Option<NodeId>,
 }
 
 struct GridItem<'a> {
@@ -2219,6 +2229,8 @@ struct GridLayoutInput<'a> {
     relative_basis: RelativeBasis,
     mode: LayoutMode,
     track_viewport: bool,
+    // a fieldset's legend, which it lays out over its border rather than among its items
+    legend: Option<NodeId>,
 }
 
 #[derive(Clone)]
@@ -10436,6 +10448,66 @@ fn layout_element_with_clamp(
         }
         Some(layout)
     };
+    // a fieldset's legend sits over its top border, which grows to hold it, and the content
+    // starts below it
+    let legend = (name == "fieldset")
+        .then(|| {
+            let parent = ParentStyle {
+                font_size,
+                color: style.color,
+                weight: style.font_weight,
+                text: parent.text.child(style),
+                opacity: 1.0,
+            };
+            rendered_legend(
+                node,
+                &parent,
+                content_width,
+                (stylesheet, style_state),
+                (viewport, descendant_block, track_viewport),
+            )
+        })
+        .flatten()
+        .map(|(mut legend, legend_style)| {
+            let margin = legend.margin;
+            let free = (content_width - legend.rect.width - margin.left - margin.right).max(0.0);
+            let lead = match (
+                legend_style.margin.left == Length::Auto,
+                legend_style.margin.right == Length::Auto,
+            ) {
+                (true, true) => free / 2.0,
+                (true, false) => free,
+                _ => 0.0,
+            };
+            // the top margin is left out, as browsers do
+            let outer_height = legend.rect.height + margin.bottom;
+            let x = content_x + lead + margin.left;
+            let y = rect.y + ((border.top - outer_height) / 2.0).max(0.0);
+            let shift = (x - legend.rect.x, y - legend.rect.y);
+            translate_layout_box(&mut legend, shift.0, shift.1);
+            (legend, outer_height)
+        });
+    let legend_extra = legend.as_ref().map_or(0.0, |(_, outer_height)| {
+        (outer_height - border.top).max(0.0)
+    });
+    let legend_cut = legend.as_ref().map(|(legend, _)| {
+        (
+            legend_extra / 2.0,
+            legend.rect.x - rect.x,
+            legend.rect.x + legend.rect.width - rect.x,
+        )
+    });
+    let legend_node = legend.as_ref().map(|(legend, _)| legend.node);
+    let border = ResolvedEdges {
+        top: border.top + legend_extra,
+        ..border
+    };
+    let vertical_inner = vertical_inner + legend_extra;
+    let content_y = content_y + legend_extra;
+    // a given height holds the legend, which takes its room from the content
+    let explicit_height = explicit_height.map(|height| (height - legend_extra).max(0.0));
+    let min_height = (min_height - legend_extra).max(0.0);
+    let max_height = (max_height - legend_extra).max(0.0);
     if !node.replaced()
         && (matches!(
             style.display,
@@ -10449,7 +10521,7 @@ fn layout_element_with_clamp(
         ) || style.writing_mode.is_vertical()
             || style.is_multicol())
     {
-        return finish_rendered(layout_special_display_element(
+        let mut layout = layout_special_display_element(
             node,
             style,
             stylesheet,
@@ -10467,7 +10539,15 @@ fn layout_element_with_clamp(
                 mode,
                 track_viewport,
             ),
-        ));
+            legend_node,
+        );
+        if let Some((legend, _)) = legend {
+            layout.children.insert(0, Rc::new(legend));
+        }
+        if let Some(cut) = legend_cut {
+            layout.placement.get_or_insert_default().legend = Some(cut);
+        }
+        return finish_rendered(layout);
     }
     let line_height = control_line_height(node, style, font_size);
     // a box that starts a formatting context keeps a float area of its own
@@ -10559,6 +10639,9 @@ fn layout_element_with_clamp(
         line_height
     };
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
+    if let Some((legend, _)) = legend {
+        children.push(Rc::new(legend));
+    }
     let mut positioned = Vec::new();
     // the bottom margin of the last block child, which collapses with the next block's top
     let mut pending_margin: Option<MarginCollapse> = None;
@@ -10908,6 +10991,7 @@ fn layout_element_with_clamp(
             }
             Child::Text(..) => {}
             Child::Element(_) if !own_children => {}
+            Child::Element(child) if legend_node == Some(child.node) => {}
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.unwrap_or_else(|| {
                     let before_style = crate::css::moment_reports();
@@ -11137,7 +11221,7 @@ fn layout_element_with_clamp(
     if let Some(clamp) = clamp {
         clamp.bottom.set(Some(rect.bottom()));
     }
-    let layout = finish_block_layout_box(BlockBoxFinish {
+    let mut layout = finish_block_layout_box(BlockBoxFinish {
         node,
         name,
         style,
@@ -11175,6 +11259,9 @@ fn layout_element_with_clamp(
         viewport,
         track_viewport,
     });
+    if let Some(cut) = legend_cut {
+        layout.placement.get_or_insert_default().legend = Some(cut);
+    }
     finish_rendered(layout)
 }
 
@@ -11399,6 +11486,7 @@ fn layout_special_display_element(
         LayoutMode,
         bool,
     ),
+    legend: Option<NodeId>,
 ) -> LayoutBox {
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         return layout_flex_element(FlexLayoutInput {
@@ -11426,6 +11514,7 @@ fn layout_special_display_element(
             relative_basis,
             mode,
             track_viewport,
+            legend,
         });
     }
     let grid_input = GridLayoutInput {
@@ -11453,6 +11542,7 @@ fn layout_special_display_element(
         relative_basis,
         mode,
         track_viewport,
+        legend,
     };
     if matches!(style.display, Display::Table | Display::InlineTable) {
         layout_table_element(grid_input)
@@ -12614,6 +12704,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         relative_basis,
         mode,
         track_viewport,
+        legend,
     } = input;
     let logical_row = style.flex_direction.is_row();
     let vertical = style.writing_mode.is_vertical();
@@ -12807,6 +12898,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     run.push((text_node, value));
                 }
             }
+            Child::Element(child) if legend == Some(child.node) => {}
             Child::Element(child)
                 if child.name() == "br" && (!run.is_empty() || pending_text.is_some()) =>
             {
@@ -13792,6 +13884,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         relative_basis,
         mode,
         track_viewport,
+        legend,
     } = input;
     let child_text = parent_text.child(style);
     let child_parent = ParentStyle {
@@ -13897,6 +13990,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     run.push((text_node, value));
                 }
             }
+            Child::Element(child) if legend == Some(child.node) => {}
             Child::Element(child)
                 if child.name() == "br" && (!run.is_empty() || pending_text.is_some()) =>
             {
@@ -15212,6 +15306,7 @@ fn layout_vertical_block_element(
         relative_basis,
         mode,
         track_viewport,
+        legend: _,
     } = input;
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
     let vertical_extras = margin.top + margin.bottom + vertical_inner;
@@ -16988,6 +17083,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         relative_basis,
         mode,
         track_viewport: _,
+        legend: _,
     } = input;
     let vertical = style.writing_mode.is_vertical();
     let horizontal_inner = padding.left + padding.right + border.left + border.right;
@@ -19341,6 +19437,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         relative_basis,
         mode,
         track_viewport,
+        legend: _,
     } = input;
     let is_rl = style.writing_mode.is_vertical_rl();
     let child_text = parent_text.child(style);
@@ -24154,6 +24251,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         relative_basis,
         mode,
         track_viewport,
+        legend: _,
     } = input;
     let child_parent = ParentStyle {
         font_size,
@@ -31114,6 +31212,71 @@ fn clone_text_fragment(fragment: &InlineFragment) -> InlineFragment {
 
 // takes a float out of the line and puts it as high and as far to its side as the floats
 // already there allow, beside the current line when it fits
+// the legend a fieldset draws in its top border: its first legend child that neither floats
+// nor leaves the flow, as wide as its content and laid out at the origin
+fn rendered_legend(
+    fieldset: Subject<'_>,
+    parent: &ParentStyle,
+    content_width: f32,
+    (stylesheet, style_state): (&Stylesheet, &StyleState),
+    (viewport, containing_block, track_viewport): (Size, ContainingBlock, bool),
+) -> Option<(LayoutBox, Rc<Style>)> {
+    let document = fieldset.document;
+    let (legend, style) = document.element_children(fieldset.node).find_map(|child| {
+        let child = Subject::new(document, child);
+        if child.name() != "legend" {
+            return None;
+        }
+        let style = stylesheet.style_for_rc(child.style_context(parent, style_state));
+        (style.display != Display::None
+            && style.float == Float::None
+            && !style.position.is_out_of_flow())
+        .then_some((child, style))
+    })?;
+    let width = if style.width == Length::Auto {
+        let measure = |minimum: bool| {
+            intrinsic_width(
+                MaxContentInput {
+                    node: legend,
+                    stylesheet,
+                    style_state,
+                    parent: parent.clone(),
+                    containing_width: content_width,
+                    containing_height: None,
+                    own_width: true,
+                    definite: true,
+                    pre_style: None,
+                },
+                minimum,
+            )
+        };
+        measure(false).min(content_width.max(measure(true)))
+    } else {
+        content_width
+    };
+    let laid_out = layout_element(ElementLayoutInput {
+        node: legend,
+        containing_x: 0.0,
+        containing_y: 0.0,
+        containing_width: width,
+        containing_height: None,
+        size_override: (None, None),
+        floats: None,
+        list_ordinal: 1,
+        parent: parent.clone(),
+        context: LayoutContext {
+            viewport,
+            containing_block,
+            mode: LayoutMode::Flow,
+            stylesheet,
+            style_state,
+            track_viewport,
+        },
+        pre_style: None,
+    })?;
+    Some((laid_out, style))
+}
+
 fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLine) {
     let InlineElementInput {
         node,

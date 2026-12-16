@@ -7413,6 +7413,40 @@ fn snap_span(start: f32, length: f32, limit: u32) -> (u32, u32) {
     )
 }
 
+// a fieldset paints its border and background from the middle of its legend down: the rect
+// that starts there, and the parts of it the border paints in, which leave out the top
+// border behind the legend
+fn legend_cut(layout_box: &LayoutBox, rect: Rect) -> (Rect, Option<[Rect; 3]>) {
+    let Some((shift, left, right)) = layout_box.legend_gap() else {
+        return (rect, None);
+    };
+    let rect = Rect {
+        y: rect.y + shift,
+        height: (rect.height - shift).max(0.0),
+        ..rect
+    };
+    let top = layout_box.border.widths.top;
+    let band = |x: f32, width: f32| Rect {
+        x,
+        y: rect.y,
+        width: width.max(0.0),
+        height: top,
+    };
+    let below = Rect {
+        y: rect.y + top,
+        height: (rect.height - top).max(0.0),
+        ..rect
+    };
+    (
+        rect,
+        Some([
+            below,
+            band(rect.x, left),
+            band(rect.x + right, rect.width - right),
+        ]),
+    )
+}
+
 fn paint_border(
     canvas: &mut Canvas,
     outer: Shape,
@@ -11449,6 +11483,7 @@ fn paint_box_surface_with_runs(
     if !layout_box.visible {
         return content_clip;
     }
+    let (rect, border_parts) = legend_cut(layout_box, rect);
     let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
     let surface = outer.inset(layout_box.border.widths);
     for shadow in layout_box
@@ -11473,7 +11508,23 @@ fn paint_box_surface_with_runs(
     } else {
         paint_backgrounds(canvas, layout_box, images, outer, surface, opacity, clip);
     }
-    paint_border(canvas, outer, surface, &layout_box.border, opacity, clip);
+    match border_parts {
+        Some(parts) => {
+            for part in parts {
+                if let Some(clip) = intersect_clip(clip, part) {
+                    paint_border(
+                        canvas,
+                        outer,
+                        surface,
+                        &layout_box.border,
+                        opacity,
+                        Some(clip),
+                    );
+                }
+            }
+        }
+        None => paint_border(canvas, outer, surface, &layout_box.border, opacity, clip),
+    }
     if let Some(control) = layout_box.control {
         let inner = Rect {
             x: surface.x,
@@ -12035,6 +12086,7 @@ fn paint_box_surface_multi(
         }
         return;
     }
+    let (rect, border_parts) = legend_cut(layout_box, rect);
     let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
     let surface = outer.inset(layout_box.border.widths);
     for shadow in layout_box
@@ -12049,7 +12101,13 @@ fn paint_box_surface_multi(
     }
     paint_backgrounds_multi(canvas, layout_box, images, outer, surface, opacity, clips);
     if !layout_box.border.is_none() {
-        for &clip in clips {
+        for clip in clips.iter().flat_map(|&clip| match border_parts {
+            Some(parts) => parts.map(|part| intersect_clip(Some(clip), part)),
+            None => [Some(clip), None, None],
+        }) {
+            let Some(clip) = clip else {
+                continue;
+            };
             paint_border(
                 canvas,
                 outer,
