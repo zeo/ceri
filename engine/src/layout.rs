@@ -25,6 +25,7 @@ use crate::linebreak::{
 };
 use crate::media::ContainerSize;
 use crate::range::RangeBounds;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -697,6 +698,23 @@ struct InlineLine {
     fragments: Vec<InlineFragment>,
     // inline-block and replaced boxes already placed by a flushed line
     placed: Vec<LayoutBox>,
+    // absolutely positioned boxes met on this line, which wait for it to end
+    spots: Vec<LineSpot>,
+}
+
+// where an out-of-flow box would stand if it were in flow, which is its place when its insets
+// are auto: one that would be a block stands below the line it interrupts, at the block's edge
+#[derive(Clone)]
+struct StaticSpot {
+    at: Rc<Cell<(f32, f32)>>,
+    // x is the box's right edge, in a block that runs right to left
+    from_right: bool,
+}
+
+struct LineSpot {
+    spot: StaticSpot,
+    // its x on a line that starts at the edge, or none for a block
+    inline_x: Option<f32>,
 }
 
 struct BalanceItem {
@@ -788,6 +806,65 @@ struct InlineDecoration {
 impl InlineLine {
     fn base_level(&self) -> u8 {
         u8::from(self.rtl)
+    }
+
+    // how far a line with so much room left over starts from its start edge
+    fn aligned_offset(&self, align: TextAlign, free: f32) -> f32 {
+        match (align.inline(), self.rtl) {
+            (TextAlign::Center, _) => free / 2.0,
+            (TextAlign::Left, true) | (TextAlign::Right, false) | (TextAlign::End, _) => free,
+            _ => 0.0,
+        }
+    }
+
+    fn static_spot(
+        &mut self,
+        inline: bool,
+        y: f32,
+        (content_x, content_width): (f32, f32),
+        align: TextAlign,
+    ) -> StaticSpot {
+        let from_right = self.rtl;
+        let from_edge = |inward: f32| {
+            if from_right {
+                content_x + content_width - inward
+            } else {
+                content_x + inward
+            }
+        };
+        let (inline_x, x) = if inline {
+            let start = if from_right { self.right } else { self.left } + self.used;
+            let free = if self.has_content() {
+                0.0
+            } else {
+                self.aligned_offset(align, self.available(content_width))
+            };
+            (Some(from_edge(start)), from_edge(start + free))
+        } else {
+            (None, from_edge(0.0))
+        };
+        let spot = StaticSpot {
+            at: Rc::new(Cell::new((x, y))),
+            from_right,
+        };
+        if inline || self.has_content() {
+            self.spots.push(LineSpot {
+                spot: spot.clone(),
+                inline_x,
+            });
+        }
+        spot
+    }
+
+    fn settle_spots(&mut self, start: f32) {
+        for LineSpot { spot, inline_x } in self.spots.drain(..) {
+            let (x, y) = spot.at.get();
+            spot.at.set(match inline_x {
+                Some(x) if spot.from_right => (x - start, y),
+                Some(x) => (x + start, y),
+                None => (x, self.y),
+            });
+        }
     }
 
     fn has_content(&self) -> bool {
@@ -4502,6 +4579,7 @@ fn layout_document_children(
                 last_break: None,
                 fragments: Vec::new(),
                 placed: Vec::new(),
+                spots: Vec::new(),
             };
             place_float(
                 InlineElementInput {
@@ -6894,7 +6972,7 @@ fn append_positioned_to(
 
 fn append_positioned_with_static_to(
     layout: &mut LayoutBox,
-    nodes: Vec<(Subject<'_>, Option<(f32, f32)>)>,
+    nodes: Vec<(Subject<'_>, Option<StaticSpot>)>,
     context: PositionedLayoutContext<'_>,
 ) {
     if nodes.is_empty() {
@@ -7137,7 +7215,7 @@ fn resolve_deferred_abspos(
 
 fn append_positioned_nodes_with_static(
     children: &mut Vec<Rc<LayoutBox>>,
-    nodes: Vec<(Subject<'_>, Option<(f32, f32)>)>,
+    nodes: Vec<(Subject<'_>, Option<StaticSpot>)>,
     context: PositionedLayoutContext<'_>,
 ) {
     let PositionedLayoutContext {
@@ -7149,7 +7227,7 @@ fn append_positioned_nodes_with_static(
         style_state,
         track_viewport,
     } = context;
-    for (node, static_pos) in nodes {
+    for (node, static_spot) in nodes {
         let before_style = crate::css::moment_reports();
         let style = stylesheet.style_for_rc(node.style_context(&parent, style_state));
         let style_momentary = crate::css::moment_reports() != before_style;
@@ -7199,11 +7277,15 @@ fn append_positioned_nodes_with_static(
             if layout.anchoring != anchoring {
                 Rc::make_mut(&mut layout).anchoring = anchoring;
             }
-            if mode == LayoutMode::Absolute
-                && let Some((sx, sy)) = static_pos
-            {
+            if let Some(spot) = static_spot {
+                let (sx, sy) = spot.at.get();
                 let dx = if style.inset.left == Length::Auto && style.inset.right == Length::Auto {
-                    sx - block.x
+                    let width = if spot.from_right {
+                        layout.margin.left + layout.rect.width + layout.margin.right
+                    } else {
+                        0.0
+                    };
+                    sx - width - block.x
                 } else {
                     0.0
                 };
@@ -10125,6 +10207,7 @@ fn layout_element_with_gutter(
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
+        spots: Vec::new(),
     };
     line.fit_to_floats(content_x, content_width);
     let mut text = Vec::new();
@@ -10476,19 +10559,7 @@ fn layout_element_with_gutter(
                     return;
                 }
                 if child_style.position.is_out_of_flow() {
-                    let static_y = if let Some(pending) = flow_host.pending_margin.as_ref() {
-                        line.y + pending.total()
-                    } else {
-                        line.y
-                    };
-                    let static_x = if line.used > 0.0 {
-                        content_x + line.used
-                    } else {
-                        content_x
-                    };
-                    flow_host
-                        .positioned
-                        .push((child, Some((static_x, static_y))));
+                    flow_host.defer_positioned(child, &child_style, &mut line);
                     return;
                 }
                 if child_style.float != Float::None {
@@ -11101,7 +11172,7 @@ struct BlockBoxFinish<'a> {
     child_parent: ParentStyle,
     text: Vec<TextRun>,
     children: Vec<Rc<LayoutBox>>,
-    positioned: Vec<(Subject<'a>, Option<(f32, f32)>)>,
+    positioned: Vec<(Subject<'a>, Option<StaticSpot>)>,
     marker_render: Option<MarkerRender>,
     marker_style: &'a Style,
     marker_font_size: f32,
@@ -11743,6 +11814,7 @@ fn layout_text_item(
         last_break: None,
         fragments: Vec::new(),
         placed: Vec::new(),
+        spots: Vec::new(),
     };
     if pieces.len() > 1
         && (context.text.rtl
@@ -13214,9 +13286,6 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // container's only item, aligned by justify-content and align-self
         let child_style =
             stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
-        if child_style.position != Position::Absolute {
-            continue;
-        }
         let child = Rc::make_mut(&mut layout.children[before]);
         let main_offset = |free: f32| match style.justify_content {
             JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
@@ -17975,6 +18044,7 @@ fn layout_multicol_element(
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
+        spots: Vec::new(),
     };
 
     let direct_orphans = style.orphans.max(1) as usize;
@@ -27506,7 +27576,7 @@ struct FlowBlockHost<'r, 'doc> {
     reversed_list: bool,
     float_area: &'r Rc<FloatArea>,
     children: &'r mut Vec<Rc<LayoutBox>>,
-    positioned: &'r mut Vec<(Subject<'doc>, Option<(f32, f32)>)>,
+    positioned: &'r mut Vec<(Subject<'doc>, Option<StaticSpot>)>,
     pending_margin: &'r mut Option<MarginCollapse>,
     at_top_edge: &'r mut bool,
     has_in_flow_content: &'r mut bool,
@@ -27515,6 +27585,17 @@ struct FlowBlockHost<'r, 'doc> {
 }
 
 impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
+    fn defer_positioned(&mut self, child: Subject<'doc>, style: &Style, line: &mut InlineLine) {
+        let margin = self.pending_margin.as_ref().map_or(0.0, |it| it.total());
+        let spot = line.static_spot(
+            style.display.is_inline_level(),
+            line.y + margin,
+            (self.content_x, self.content_width),
+            self.block_style.text_align,
+        );
+        self.positioned.push((child, Some(spot)));
+    }
+
     fn place_block(
         &mut self,
         child: Subject<'_>,
@@ -27766,26 +27847,13 @@ enum BlockInlineTarget<'b, 'r, 'doc> {
 }
 
 impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
-    fn push_positioned(&mut self, child: Subject<'_>, line: &InlineLine) {
+    fn push_positioned(&mut self, child: Subject<'_>, style: &Style, line: &mut InlineLine) {
         if child.generated.is_some() {
             return;
         }
         match self {
             Self::Flow(host) => {
-                let static_y = if let Some(pending) = host.pending_margin.as_ref() {
-                    line.y + pending.total()
-                } else {
-                    line.y
-                };
-                let static_x = if line.used > 0.0 {
-                    host.content_x + line.used
-                } else {
-                    host.content_x
-                };
-                host.positioned.push((
-                    Subject::new(host.document, child.node),
-                    Some((static_x, static_y)),
-                ));
+                host.defer_positioned(Subject::new(host.document, child.node), style, line);
             }
             Self::Columns(host) => host
                 .positioned
@@ -27855,7 +27923,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     }
     if style.position.is_out_of_flow() {
         if let Some(target) = split.as_deref_mut() {
-            target.push_positioned(input.node, line);
+            target.push_positioned(input.node, &style, line);
         }
         return;
     }
@@ -29788,20 +29856,24 @@ fn flush_line(
 ) {
     if line.balance.as_ref().is_some_and(|buf| !buf.is_empty()) {
         flush_balanced_paragraph(line, text, content_x, content_width, align);
-        return;
+        line.settle_spots(0.0);
+    } else if line.has_content() {
+        let start = flush_line_inner(line, text, content_x, content_width, align);
+        line.settle_spots(start);
     }
-    flush_line_inner(line, text, content_x, content_width, align);
 }
 
+// places what the line holds and starts the next one, answering how far from its start edge the
+// line began
 fn flush_line_inner(
     line: &mut InlineLine,
     text: &mut Vec<TextRun>,
     content_x: f32,
     content_width: f32,
     align: TextAlign,
-) {
+) -> f32 {
     if !line.has_content() {
-        return;
+        return 0.0;
     }
     let available = line.available(content_width);
     let truncated = line.ellipsis && line.used > available + 0.5;
@@ -29810,15 +29882,12 @@ fn flush_line_inner(
     }
     let end = (available - line.used).max(0.0);
     // overflowing lines start-align even after text-overflow: ellipsis shortens them
-    let offset = if truncated {
-        if line.rtl { end } else { 0.0 }
+    let start = if truncated {
+        0.0
     } else {
-        match (align.inline(), line.rtl) {
-            (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
-            (TextAlign::Center, _) => end / 2.0,
-            _ => end,
-        }
+        line.aligned_offset(align, end)
     };
+    let offset = if line.rtl { end - start } else { start };
     let mut x = content_x + line.left + offset;
     let line_start = x;
     let (mut above, mut below) = match line.strut {
@@ -29948,6 +30017,7 @@ fn flush_line_inner(
     line.height = 0.0;
     line.last_break = None;
     line.fit_to_floats(content_x, content_width);
+    start
 }
 
 // one line's part of an inline element: its content area with padding and border around it,
@@ -34619,6 +34689,7 @@ mod tests {
             last_break: None,
             fragments: Vec::new(),
             placed: Vec::new(),
+            spots: Vec::new(),
         };
         // three pieces of a line that measured 68.49325 whole
         assert!(!line.overflows(22.831085 + 7.610362 + 38.05181, 68.49325));

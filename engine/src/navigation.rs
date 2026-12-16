@@ -17109,6 +17109,37 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn an_absolute_box_without_insets_stands_where_it_would_in_flow() {
+        let mut browser = scrolling_page(
+            "<style>
+                section { position: relative; width: 200px; font-size: 16px; line-height: 20px }
+                i { display: inline-block; width: 30px; height: 20px; vertical-align: top }
+                b { position: absolute; width: 10px; height: 10px }
+            </style>
+            <section><i></i><b style='display: block'></b></section>
+            <section><i></i><b></b></section>
+            <section><u><i></i><b style='display: block'></b><i></i></u></section>
+            <section style='text-align: center'><i></i><b></b><i></i></section>
+            <section style='text-align: center'><b></b></section>
+            <section style='direction: rtl'><i></i><b></b></section>
+            <section style='direction: rtl'><i></i><b style='display: block'></b></section>
+            <section><i></i><b style='display: block; position: fixed'></b></section>
+            <section><i></i><b style='display: block; left: 3px'></b></section>
+            <section style='display: flex; justify-content: center'><b style='position: fixed'></b></section>",
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "Array.from(document.querySelectorAll('section'), (section) => {
+                    const [outer, box] = [section, section.querySelector('b')]
+                        .map((item) => item.getBoundingClientRect());
+                    return `${box.left - outer.left} ${box.top - outer.top}`;
+                }).join()"
+            ),
+            Ok("0 20,30 0,0 20,100 0,100 0,160 0,190 20,0 20,3 20,95 0".to_string())
+        );
+    }
+
+    #[test]
     fn browser_scrolls_the_document_and_preserves_fixed_viewport_chrome() {
         let mut browser = Browser::new(bundle(
             r##"<style>
