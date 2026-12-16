@@ -2195,6 +2195,8 @@ struct InlineElementInput<'a> {
 struct FlexLayoutInput<'a> {
     // the container's own content height when it is definite
     content_height: Option<f32>,
+    // a flexed height of its own that is no base for percentages inside
+    open_height: bool,
     // min-height and max-height of the content box, which bound an auto height
     height_bounds: (f32, f32),
     explicit_width: Option<f32>,
@@ -10645,7 +10647,13 @@ fn layout_element_with_clamp(
             style,
             stylesheet,
             style_state,
-            (explicit_height, min_height, max_height, containing_height),
+            (
+                explicit_height,
+                min_height,
+                max_height,
+                containing_height,
+                open_height,
+            ),
             (explicit_width, min_width, max_width),
             (parent.opacity, &parent.text),
             (margin, padding, border),
@@ -11591,11 +11599,12 @@ fn layout_special_display_element(
     style: &Style,
     stylesheet: &Stylesheet,
     style_state: &StyleState,
-    (explicit_height, min_height, max_height, containing_height): (
+    (explicit_height, min_height, max_height, containing_height, open_height): (
         Option<f32>,
         f32,
         f32,
         Option<f32>,
+        bool,
     ),
     (explicit_width, min_width, max_width): (Option<f32>, f32, f32),
     (parent_opacity, parent_text): (f32, &SharedText),
@@ -11614,6 +11623,7 @@ fn layout_special_display_element(
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         return layout_flex_element(FlexLayoutInput {
             content_height: explicit_height,
+            open_height,
             height_bounds: (min_height, max_height),
             explicit_width,
             width_bounds: (min_width, max_width),
@@ -12813,6 +12823,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let _profile = crate::profile::scope("layout: flex");
     let FlexLayoutInput {
         content_height,
+        open_height,
         height_bounds,
         explicit_width,
         width_bounds,
@@ -13100,7 +13111,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             containing_y: 0.0,
             // item percentages resolve against the flex container, never its own solved box
             containing_width: available_width.unwrap_or(content_width),
-            containing_height: if row { available_cross } else { available_main },
+            containing_height: if row {
+                available_cross
+            } else {
+                available_main.filter(|_| !open_height)
+            },
             size_override,
             open_height: item.open_main,
             floats: None,
@@ -13246,7 +13261,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         };
         let resolve_main = |length: Length| {
             if length.has_percent() {
-                available_main.and_then(|basis| length.resolve(basis, item.font_size))
+                available_main
+                    .filter(|_| row || !open_height)
+                    .and_then(|basis| length.resolve(basis, item.font_size))
             } else {
                 length.resolve(0.0, item.font_size)
             }
@@ -13308,7 +13325,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         } else {
             resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property))
         };
-        item.open_main = !row && available_main.is_none() && basis.is_none();
+        item.open_main = !row && (available_main.is_none() || open_height) && basis.is_none();
         item.base = match basis {
             Some(size) => to_content(size),
             None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),

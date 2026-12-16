@@ -5846,9 +5846,11 @@ impl ScriptRuntime {
                 // an interval a busy script kept waiting runs once, as a browser runs it, and
                 // a machine that slept for hours does not run it for each of them
                 if one_frame {
-                    due = due
-                        .max(idle_from.saturating_add(period))
-                        .max(target.saturating_sub(INTERVAL_CATCH_UP));
+                    // it goes on from its own beat, the first one after the busy time
+                    if due <= idle_from {
+                        due = task.due + ((idle_from - task.due) / period + 1) * period;
+                    }
+                    due = due.max(target.saturating_sub(INTERVAL_CATCH_UP));
                 }
                 self.tasks.push(ScheduledTask { due, ..task });
             }
