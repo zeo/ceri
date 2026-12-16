@@ -2077,7 +2077,6 @@ pub fn layout_with_state(
     let style_state = &computed_state;
     let _color_scheme_pass = crate::css::enter_color_scheme_pass(style_state);
     let _styles = crate::css::memoize_styles();
-    stylesheet.sync_starting_styles(document, style_state);
     let (root_font, root_line_height) = root_metrics(document, stylesheet, viewport, style_state);
     let _root_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
@@ -30509,9 +30508,8 @@ pub(crate) fn repaint_motion(
     [last_state, next_state]: [&StyleState; 2],
     (nodes, last): (&std::collections::BTreeSet<NodeId>, &LayoutDocument),
 ) -> Option<LayoutDocument> {
-    if stylesheet.has_starting_style()
-        || (stylesheet.has_style_container_queries()
-            && last_state.custom_properties != next_state.custom_properties)
+    if (stylesheet.has_style_container_queries()
+        && last_state.custom_properties != next_state.custom_properties)
         || !crate::css::Stylesheet::active_overlay_transitions(last_state).is_empty()
         || !crate::css::Stylesheet::active_overlay_transitions(next_state).is_empty()
     {

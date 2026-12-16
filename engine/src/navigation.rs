@@ -1,12 +1,8 @@
 use crate::csp::{Directive, Initiator, Policies};
-use crate::css::{
-    AnimatableProperty, ColorScheme, Shared, StyleContext, StyleState, Stylesheet, TransitionState,
-};
+use crate::css::{ColorScheme, Shared, StyleState, Stylesheet};
 use crate::dom::{AccessibilityNode, Document, NodeId, ScriptSource, StylesheetSource};
 use crate::font::FontSet;
-use crate::hashing::HashMap;
 use crate::image::Image;
-use crate::keyframes::{EffectClock, Phase};
 use crate::layout::{
     ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
 };
@@ -1356,23 +1352,6 @@ pub struct Browser {
         std::cell::RefCell<Shared<std::collections::BTreeMap<NodeId, crate::media::ContainerSize>>>,
     // the pointer shape for the last pointer position
     cursor: crate::css::Cursor,
-    transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
-    declared: BTreeMap<(NodeId, AnimatableProperty), String>,
-    // each element's css animations in the order it lists them, so they play from when they
-    // were applied
-    animations: BTreeMap<NodeId, Vec<AnimationRun>>,
-    animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
-    motion_clock: Option<u64>,
-    // what the last motion sample read: the document identity, its rules version, the sum of
-    // its selector and inline style versions, the sheet, the state without the clock and the
-    // viewport, so a frame that changed none of them and has nothing moving skips
-    motion_read: Option<(u64, u64, u64, SheetIdentity, StyleState, Size)>,
-    // the document change stamp of the last full or incremental motion scan
-    motion_since: u64,
-    // each motion candidate's kept cascade at the last scan and the transitions it declared,
-    // with the custom properties that scan read, so an element neither changed is not read again
-    motion_nodes: HashMap<NodeId, MotionNode>,
-    motion_custom: Shared<HashMap<NodeId, crate::css::CustomMap>>,
     host_runtime_info: Option<HostRuntimeInfo>,
     host_bridge: Option<crate::script::HostBridge>,
     waker: Option<crate::bridge::Waker>,
@@ -1415,6 +1394,10 @@ pub(crate) struct SheetIdentity(Rc<Stylesheet>);
 impl SheetIdentity {
     pub(crate) fn of(stylesheet: &Rc<Stylesheet>) -> Self {
         Self(stylesheet.clone())
+    }
+
+    pub(crate) fn sheet(&self) -> &Rc<Stylesheet> {
+        &self.0
     }
 }
 
@@ -1524,169 +1507,6 @@ pub struct UserPreferences {
     pub reduced_motion: bool,
     // the palette the system forces on pages, as windows high contrast does
     pub forced_colors: Option<crate::css::SystemColors>,
-}
-
-// a motion candidate as the last scan read it
-struct MotionNode {
-    cascade: crate::css::CascadeIdentity,
-    keys: Vec<(NodeId, AnimatableProperty)>,
-}
-
-struct AnimationRun {
-    animation: crate::css::Animation,
-    clock: EffectClock,
-    // where the last look found it, none before the first
-    phase: Option<Phase>,
-    iteration: f64,
-}
-
-impl AnimationRun {
-    fn new(animation: crate::css::Animation, now: f64) -> Self {
-        let mut clock = EffectClock::from(now);
-        if animation.paused {
-            clock.pause(now);
-        }
-        Self {
-            animation,
-            clock,
-            phase: None,
-            iteration: 0.0,
-        }
-    }
-
-    // the same entry of the element's list as it is declared now
-    fn update(&mut self, animation: crate::css::Animation, now: f64) {
-        match (self.animation.paused, animation.paused) {
-            (false, true) => self.clock.pause(now),
-            (true, false) => self.clock.resume(now),
-            _ => {}
-        }
-        self.animation = animation;
-    }
-
-    // whether time alone changes nothing about it
-    fn settled(&self) -> bool {
-        self.phase == Some(Phase::After) || (self.phase.is_some() && self.clock.held.is_some())
-    }
-
-    // the starts, iterations and ends it has passed by the clock time
-    fn advance(&mut self, node: NodeId, clock: u64, events: &mut Vec<MotionEvent>) {
-        let timing = &self.animation.timing;
-        let local = self.clock.local(clock as f64);
-        let phase = timing.phase(local, self.clock.rate);
-        let active = timing.active_duration();
-        let iteration = if phase == Phase::Active && timing.duration > 0.0 {
-            ((local - timing.delay) / timing.duration).floor()
-        } else {
-            self.iteration
-        };
-        let first = (-timing.delay).clamp(0.0, active);
-        let mut event = |kind, elapsed| {
-            events.push(MotionEvent::animation(node, &self.animation, kind, elapsed));
-        };
-        match (self.phase.unwrap_or(Phase::Before), phase) {
-            (Phase::Before, Phase::Active) => event("animationstart", first),
-            (Phase::Before, Phase::After) => {
-                event("animationstart", first);
-                event("animationend", active);
-            }
-            (Phase::Active, Phase::Active) if iteration != self.iteration => {
-                event("animationiteration", iteration * timing.duration);
-            }
-            (Phase::Active, Phase::After) => event("animationend", active),
-            (Phase::Active, Phase::Before) => event("animationend", 0.0),
-            (Phase::After, Phase::Active) => event("animationstart", active),
-            (Phase::After, Phase::Before) => {
-                event("animationstart", active);
-                event("animationend", 0.0);
-            }
-            _ => {}
-        }
-        self.phase = Some(phase);
-        self.iteration = iteration;
-    }
-
-    fn cancel(&self, node: NodeId, clock: u64, events: &mut Vec<MotionEvent>) {
-        if self.phase != Some(Phase::After) {
-            let timing = &self.animation.timing;
-            let elapsed = (self.clock.local(clock as f64) - timing.delay).max(0.0);
-            events.push(MotionEvent::animation(
-                node,
-                &self.animation,
-                "animationcancel",
-                elapsed,
-            ));
-        }
-    }
-}
-
-// an element's animations as it lists them now: one keeps running under its name, matched
-// from the end of the list as css has it, and the rest are cancelled or begun
-fn update_runs(
-    runs: &mut Vec<AnimationRun>,
-    animations: Vec<crate::css::Animation>,
-    node: NodeId,
-    clock: u64,
-    events: &mut Vec<MotionEvent>,
-) {
-    let mut earlier = std::mem::take(runs);
-    for animation in animations.into_iter().rev() {
-        let kept = earlier
-            .iter()
-            .rposition(|run| run.animation.name == animation.name)
-            .map(|at| earlier.remove(at));
-        runs.push(match kept {
-            Some(mut run) => {
-                run.update(animation, clock as f64);
-                run
-            }
-            None => AnimationRun::new(animation, clock as f64),
-        });
-    }
-    runs.reverse();
-    for run in earlier {
-        run.cancel(node, clock, events);
-    }
-    for run in runs {
-        run.advance(node, clock, events);
-    }
-}
-
-// a transition or animation event waiting for dispatch once sampling releases the document
-struct MotionEvent {
-    node: NodeId,
-    kind: &'static str,
-    name: String,
-    elapsed: f64,
-}
-
-impl MotionEvent {
-    fn transition(
-        (node, property): &(NodeId, AnimatableProperty),
-        kind: &'static str,
-        elapsed: u64,
-    ) -> Self {
-        Self {
-            node: *node,
-            kind,
-            name: property.name().to_string(),
-            elapsed: elapsed as f64 / 1000.0,
-        }
-    }
-
-    fn animation(
-        node: NodeId,
-        animation: &crate::css::Animation,
-        kind: &'static str,
-        elapsed: f64,
-    ) -> Self {
-        Self {
-            node,
-            kind,
-            name: animation.name.clone(),
-            elapsed: elapsed / 1000.0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1825,10 +1645,6 @@ impl Browser {
     #[cfg_attr(debug_assertions, inline(never))]
     fn drop_page(&mut self) {
         self.flush_console_logs();
-        self.motion_read = None;
-        self.motion_since = 0;
-        self.motion_nodes.clear();
-        self.motion_custom = Shared::default();
         self.rest_layout_caches();
         crate::paint::forget_backdrop();
         crate::paint::forget_layers();
@@ -1885,15 +1701,6 @@ impl Browser {
             hovered_thumb: None,
             container_sizes: std::cell::RefCell::default(),
             cursor: crate::css::Cursor::Default,
-            transitions: Shared::default(),
-            declared: BTreeMap::new(),
-            animations: BTreeMap::new(),
-            animation_clocks: Shared::default(),
-            motion_clock: None,
-            motion_read: None,
-            motion_since: 0,
-            motion_nodes: HashMap::default(),
-            motion_custom: Shared::default(),
             host_runtime_info: None,
             host_bridge: None,
             waker: None,
@@ -2033,7 +1840,7 @@ impl Browser {
     pub fn next_wake(&self) -> Option<u64> {
         let page = self.page.as_ref()?;
         // a hidden page shows no transition or animation, but its workers and media go on
-        let motion = ((self.visible && !self.transitions.is_empty())
+        let motion = ((self.visible && self.in_transition())
             || page.runtime.has_live_workers()
             || page.runtime.media_playing())
         .then_some(self.frame_interval);
@@ -2107,7 +1914,9 @@ impl Browser {
         self.zoom = zoom;
         self.layout_cache.borrow_mut().take();
         self.painted.borrow_mut().take();
-        self.motion_read = None;
+        if let Some(page) = &self.page {
+            page.layout_inputs.borrow_mut().motion.forget_read();
+        }
         let metrics = self.effective_viewport_metrics();
         if let Some(page) = self.page.as_mut() {
             page.runtime.set_viewport_metrics(metrics);
@@ -2341,6 +2150,7 @@ impl Browser {
                 forced_colors: self.preferences.forced_colors,
                 ..StyleState::default()
             },
+            motion: crate::motion::Motion::default(),
         }))
     }
 
@@ -2753,7 +2563,9 @@ impl Browser {
         self.user_stylesheet = css;
         self.layout_cache.borrow_mut().take();
         self.painted.borrow_mut().take();
-        self.motion_read = None;
+        if let Some(page) = &self.page {
+            page.layout_inputs.borrow_mut().motion.forget_read();
+        }
         if let Some(page) = &self.page {
             let mut inputs = page.layout_inputs.borrow_mut();
             let text = join_with_user_css(
@@ -2842,7 +2654,7 @@ impl Browser {
             .page
             .as_ref()
             .is_some_and(|page| page.animation_wake.get().is_some());
-        images || animating || !self.transitions.is_empty()
+        images || animating || self.in_transition()
     }
 
     // whether what moves on the page shows something new by now: a transition runs, an
@@ -2862,421 +2674,32 @@ impl Browser {
             return images;
         }
         let stepped = page.animation_wake.get().is_some_and(|at| at <= now);
-        images || stepped || !self.transitions.is_empty()
+        images || stepped || self.in_transition()
     }
-    // records which animatable values changed, so layout can blend from the old ones
+
+    fn in_transition(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| !page.layout_inputs.borrow().extras.transitions.is_empty())
+    }
+
+    // settles what the styles of this frame set in motion and tells the page's script of it,
+    // with whatever its own reads of styles and boxes have set in motion since the last one
     pub fn sample_transitions(&mut self, viewport: Size) -> Result<bool, NavigationError> {
         let _profile = crate::profile::scope("frame: motion");
         let viewport = self.effective_viewport(viewport);
         let Some(page) = self.page.as_ref() else {
             return Ok(false);
         };
-        let stylesheet = self.stylesheet(page);
-        if self.preferences.reduced_motion {
-            self.transitions = Shared::default();
-            self.declared.clear();
-            self.animations.clear();
-            self.animation_clocks = Shared::default();
-            self.motion_read = None;
-            self.motion_since = 0;
-            self.motion_nodes.clear();
-            self.motion_custom = Shared::default();
-            let mut inputs = page.layout_inputs.borrow_mut();
-            inputs.extras.transitions = Shared::default();
-            inputs.extras.animation_clocks = Shared::default();
-            return Ok(false);
-        }
-        let clock = page.runtime.now();
-        let previous_clock = self.motion_clock.replace(clock);
-        let document = page.document.clone();
-        let document = document.borrow();
-        let mut state = page.runtime.style_state(self.hovered_node);
-        state.viewport_width = viewport.width;
-        state.viewport_height = viewport.height;
-        state.color_scheme = self.preferences.color_scheme;
-        state.reduced_motion = self.preferences.reduced_motion;
-        state.forced_colors = self.preferences.forced_colors;
-        // what selectors read matches a frame's layout, so the two share kept cascades
-        state.hovered_part = self
-            .hovered_thumb
-            .map(|node| (node, crate::css::PseudoElement::ScrollbarThumb));
-        state.container_sizes = self.container_sizes.borrow().clone();
-        let read = (
-            document.identity(),
-            document.rules_version(),
-            // both only grow, so their sum moves when either does
-            document.selector_version() + document.inline_style_version(),
-            SheetIdentity::of(&stylesheet),
-            state.clone(),
-            viewport,
-        );
-        state.clock = clock;
-        // the declared values can only differ when something they read did, and a frame with
-        // nothing in motion has no event to fire either
-        let unchanged = self.motion_read.as_ref() == Some(&read);
-        let settled = self.transitions.is_empty()
-            && self
-                .animations
-                .values()
-                .flatten()
-                .all(AnimationRun::settled);
-        if settled && unchanged {
-            return Ok(false);
-        }
-        if unchanged {
-            let mut events = Vec::new();
-            for (node, runs) in &mut self.animations {
-                for run in runs {
-                    run.advance(*node, clock, &mut events);
-                }
-            }
-            if !self.transitions.is_empty() {
-                let mut expired = false;
-                for (key, active) in &self.transitions {
-                    let start = active.started + active.delay;
-                    if active.delay > 0
-                        && previous_clock.is_some_and(|previous| previous < start)
-                        && start <= clock
-                    {
-                        events.push(MotionEvent::transition(key, "transitionstart", 0));
-                    }
-                    if clock > active.finishes {
-                        expired = true;
-                        events.push(MotionEvent::transition(
-                            key,
-                            "transitionend",
-                            active.duration,
-                        ));
-                    }
-                }
-                if expired {
-                    self.transitions
-                        .make_mut()
-                        .retain(|_, active| clock <= active.finishes);
-                    if self.transitions.is_empty() {
-                        self.transitions = Shared::default();
-                    }
-                    page.layout_inputs.borrow_mut().extras.transitions = self.transitions.clone();
-                }
-            }
-            drop(document);
-            if events.is_empty() {
-                return Ok(false);
-            }
-            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            for event in events {
-                page.runtime
-                    .dispatch_motion_event(event.node, event.kind, &event.name, event.elapsed)
-                    .map_err(script_error)?;
-            }
-            self.process_pending_navigation()?;
-            return Ok(true);
-        }
-        let incremental_eligible = self.motion_since != 0
-            && stylesheet.follows_versions()
-            && !document.has_shadow_roots()
-            && self.motion_read.as_ref().is_some_and(
-                |(prev_doc, prev_rules, _, prev_sheet, prev_state, prev_viewport)| {
-                    *prev_doc == read.0
-                        && *prev_rules == read.1
-                        && *prev_sheet == read.3
-                        && *prev_state == read.4
-                        && *prev_viewport == read.5
-                },
-            );
-        let previous_since = self.motion_since;
-        self.motion_read = Some(read);
-
-        let mut seen = BTreeSet::new();
-        let mut seen_animations = BTreeSet::new();
-        let mut events = Vec::new();
-        let mut changed = false;
-        // the scan reads cascades through the ones kept from layout to layout
-        let styles = crate::css::memoize_styles();
-        let mut scanned = HashMap::default();
-        let mut used_incremental = false;
-        self.motion_since = document.change_stamp();
-        let dirty = incremental_eligible
-            .then(|| dirty_motion_nodes(&document, &stylesheet, previous_since))
-            .flatten();
-        let (candidates, mut prior_nodes, custom_unchanged) =
-            if let Some((dirty_set, dirty_elements)) = dirty {
-                if !self.motion_nodes.is_empty() || !dirty_elements.is_empty() {
-                    page.populate_custom_properties(&document, &mut state);
-                }
-                let custom_unchanged = self.motion_custom == state.custom_properties;
-                if custom_unchanged {
-                    used_incremental = true;
-                    let mut prior = HashMap::default();
-                    for (node, last) in self.motion_nodes.drain() {
-                        if !document.is_connected(node) {
-                            continue;
-                        }
-                        if dirty_set.contains(&node) {
-                            prior.insert(node, last);
-                            continue;
-                        }
-                        seen.extend(last.keys.iter().copied());
-                        if let Some(runs) = self.animations.get_mut(&node) {
-                            seen_animations.insert(node);
-                            for run in runs {
-                                run.advance(node, clock, &mut events);
-                            }
-                        }
-                        scanned.insert(node, last);
-                    }
-                    let candidates = dirty_elements
-                        .into_iter()
-                        .filter(|&node| {
-                            document.element(node).is_some_and(|element| {
-                                stylesheet.may_animate_element(&document, node, element, &state)
-                            })
-                        })
-                        .collect();
-                    (candidates, prior, true)
-                } else {
-                    let candidates = collect_motion_candidates(&stylesheet, &state, &document);
-                    (candidates, std::mem::take(&mut self.motion_nodes), false)
-                }
-            } else {
-                let candidates = collect_motion_candidates(&stylesheet, &state, &document);
-                // custom properties cost a document-wide pass, so only pages with moving elements pay it
-                if !candidates.is_empty() {
-                    page.populate_custom_properties(&document, &mut state);
-                }
-                let custom_unchanged = self.motion_custom == state.custom_properties;
-                (
-                    candidates,
-                    std::mem::take(&mut self.motion_nodes),
-                    custom_unchanged,
-                )
-            };
-        let default_text = crate::css::SharedText::default();
-        let mut parsed_transitions: HashMap<
-            (usize, usize),
-            [Option<crate::css::Transition>; crate::css::MAX_TRANSITIONS],
-        > = HashMap::default();
-        let mut parsed_animations: HashMap<(usize, usize), Vec<crate::css::Animation>> =
-            HashMap::default();
-        for node in candidates {
-            let context = StyleContext {
-                document: &document,
-                node,
-                pseudo: None,
-                parent_font_size: 16.0,
-                parent_color: crate::css::Color::BLACK,
-                parent_weight: crate::css::FontWeight::NORMAL,
-                parent_text: default_text.clone(),
-                state: &state,
-            };
-            let identity = stylesheet.cascade_identity(context);
-            // the same kept cascade under the same custom properties declares the same values
-            if custom_unchanged
-                && let Some(last) = prior_nodes.remove(&node)
-                && last.cascade == identity
-            {
-                seen.extend(last.keys.iter().copied());
-                if let Some(runs) = self.animations.get_mut(&node) {
-                    seen_animations.insert(node);
-                    for run in runs {
-                        run.advance(node, clock, &mut events);
-                    }
-                }
-                scanned.insert(node, last);
-                continue;
-            }
-            let mut keys = Vec::new();
-            let custom_properties =
-                crate::css::inherited_custom_properties(&state, &document, node);
-            let parse_key = (
-                identity.ptr(),
-                custom_properties.map_or(0, |props| std::ptr::from_ref(props) as usize),
-            );
-            let transitions = parsed_transitions
-                .entry(parse_key)
-                .or_insert_with(|| identity.transitions(custom_properties))
-                .clone();
-            for transition in transitions.into_iter().flatten() {
-                for property in transition.property.expand() {
-                    let Some(value) = identity.value(property.name(), custom_properties) else {
-                        continue;
-                    };
-                    let key = (node, property);
-                    seen.insert(key);
-                    keys.push(key);
-                    match self.declared.get(&key) {
-                        Some(previous) if previous.as_str() == value.as_ref() => {}
-                        Some(previous) => {
-                            // a change while a transition runs replaces it
-                            if let Some(running) = self.transitions.get(&key)
-                                && clock <= running.finishes
-                            {
-                                events.push(MotionEvent::transition(
-                                    &key,
-                                    "transitioncancel",
-                                    clock.saturating_sub(running.started + running.delay),
-                                ));
-                            }
-                            if transition.duration > 0 {
-                                self.transitions.make_mut().insert(
-                                    key,
-                                    TransitionState {
-                                        from: previous.clone(),
-                                        to: value.to_string(),
-                                        started: clock,
-                                        finishes: clock
-                                            .saturating_add(transition.delay)
-                                            .saturating_add(transition.duration),
-                                        delay: transition.delay,
-                                        duration: transition.duration,
-                                        timing: transition.timing.clone(),
-                                    },
-                                );
-                                events.push(MotionEvent::transition(&key, "transitionrun", 0));
-                                if transition.delay == 0 {
-                                    events.push(MotionEvent::transition(
-                                        &key,
-                                        "transitionstart",
-                                        0,
-                                    ));
-                                }
-                                changed = true;
-                            } else if self.transitions.contains_key(&key) {
-                                self.transitions.make_mut().remove(&key);
-                            }
-                        }
-                        None => {}
-                    }
-                    self.declared.insert(key, value.into_owned());
-                }
-            }
-            let animations = parsed_animations
-                .entry(parse_key)
-                .or_insert_with(|| {
-                    let mut animations = identity.animations(custom_properties);
-                    animations.retain(|animation| stylesheet.has_keyframes(&animation.name));
-                    animations
-                })
-                .clone();
-            if !animations.is_empty() {
-                seen_animations.insert(node);
-                update_runs(
-                    self.animations.entry(node).or_default(),
-                    animations,
-                    node,
-                    clock,
-                    &mut events,
-                );
-            }
-            scanned.insert(
-                node,
-                MotionNode {
-                    cascade: identity,
-                    keys,
-                },
-            );
-        }
-        if cfg!(feature = "recheck") && used_incremental {
-            let full = collect_motion_candidates(&stylesheet, &state, &document);
-            assert_eq!(
-                scanned.len(),
-                full.len(),
-                "incremental motion scan candidate count drifted"
-            );
-            for node in full {
-                assert!(
-                    scanned.contains_key(&node),
-                    "incremental motion scan missed candidate {node:?}"
-                );
-            }
-        }
-        self.motion_nodes = scanned;
-        self.motion_custom = state.custom_properties.clone();
-        // starts after a delay and ends are noticed as the clock passes them
-        for (key, active) in &self.transitions {
-            let start = active.started + active.delay;
-            if active.delay > 0
-                && previous_clock.is_some_and(|previous| previous < start)
-                && start <= clock
-            {
-                events.push(MotionEvent::transition(key, "transitionstart", 0));
-            }
-            if clock > active.finishes {
-                let name = if seen.contains(key) {
-                    "transitionend"
-                } else {
-                    "transitioncancel"
-                };
-                events.push(MotionEvent::transition(key, name, active.duration));
-            } else if !seen.contains(key) {
-                events.push(MotionEvent::transition(
-                    key,
-                    "transitioncancel",
-                    clock.saturating_sub(start),
-                ));
-            }
-        }
-        // a finished transition is dropped, so the page stops asking for frames
-        if !self.transitions.is_empty() {
-            if self
-                .transitions
-                .iter()
-                .any(|(key, active)| !seen.contains(key) || clock > active.finishes)
-            {
-                self.transitions
-                    .make_mut()
-                    .retain(|key, active| seen.contains(key) && clock <= active.finishes);
-            }
-            if self.transitions.is_empty() {
-                self.transitions = Shared::default();
-            }
-        }
-        self.declared.retain(|key, _| seen.contains(key));
-        for (node, runs) in &self.animations {
-            if !seen_animations.contains(node) {
-                for run in runs {
-                    run.cancel(*node, clock, &mut events);
-                }
-            }
-        }
-        self.animations
-            .retain(|node, _| seen_animations.contains(node));
-        let clocks_changed = self.animation_clocks.len() != self.animations.len()
-            || self.animations.iter().any(|(node, runs)| {
-                self.animation_clocks.get(node).is_none_or(|clocks| {
-                    !clocks
-                        .iter()
-                        .map(|(name, clock)| (name, clock))
-                        .eq(runs.iter().map(|run| (&run.animation.name, &run.clock)))
-                })
-            });
-        if clocks_changed {
-            self.animation_clocks = if self.animations.is_empty() {
-                Shared::default()
-            } else {
-                Shared::new(
-                    self.animations
-                        .iter()
-                        .map(|(node, runs)| {
-                            let clocks = runs
-                                .iter()
-                                .map(|run| (run.animation.name.clone(), run.clock))
-                                .collect();
-                            (*node, clocks)
-                        })
-                        .collect(),
-                )
-            };
-        }
-        // keep script's layout inputs in sync so geometry reads and frame layout share state
+        self.stylesheet(page);
         {
-            let mut inputs = page.layout_inputs.borrow_mut();
-            inputs.extras.transitions = self.transitions.clone();
-            inputs.extras.animation_clocks = self.animation_clocks.clone();
+            let extras = &mut page.layout_inputs.borrow_mut().extras;
+            extras.hovered = self.hovered_node;
+            extras.hovered_part = self.hovered_part();
+            extras.container_sizes = self.container_sizes.borrow().clone();
         }
-        // events run script, which may write what the memo assumed fixed
-        drop(styles);
-        drop(document);
+        let changed = page.runtime.settle_motion(viewport);
+        let events = page.layout_inputs.borrow_mut().motion.take_events();
         if events.is_empty() {
             return Ok(changed);
         }
@@ -3288,6 +2711,11 @@ impl Browser {
         }
         self.process_pending_navigation()?;
         Ok(true)
+    }
+
+    fn hovered_part(&self) -> Option<(NodeId, crate::css::PseudoElement)> {
+        self.hovered_thumb
+            .map(|node| (node, crate::css::PseudoElement::ScrollbarThumb))
     }
 
     // shows the engine's own recovery document, which a host uses after a failed restart
@@ -4586,17 +4014,18 @@ impl Browser {
         let document = page.document.clone();
         let document = document.borrow();
         let mut style_state = page.runtime.style_state(self.hovered_node);
-        style_state.hovered_part = self
-            .hovered_thumb
-            .map(|node| (node, crate::css::PseudoElement::ScrollbarThumb));
+        style_state.hovered_part = self.hovered_part();
         style_state.viewport_width = viewport.width;
         style_state.viewport_height = viewport.height;
         style_state.color_scheme = self.preferences.color_scheme;
         style_state.reduced_motion = self.preferences.reduced_motion;
         style_state.forced_colors = self.preferences.forced_colors;
         style_state.clock = page.runtime.now();
-        style_state.transitions = self.transitions.clone();
-        style_state.animation_clocks = self.animation_clocks.clone();
+        {
+            let extras = &page.layout_inputs.borrow().extras;
+            style_state.transitions = extras.transitions.clone();
+            style_state.animation_clocks = extras.animation_clocks.clone();
+        }
         let _fonts = crate::font::use_fonts(self.fonts.clone(), eff_dpr);
         // found once per change to the document's elements, not walked for on every frame
         // found once per change to the document's elements, not walked for on every frame
@@ -4785,6 +4214,7 @@ impl Browser {
         key.state.container_sizes = style_state.container_sizes.clone();
         page.layout_inputs.borrow_mut().extras = StyleState {
             hovered: self.hovered_node,
+            hovered_part: style_state.hovered_part,
             color_scheme: style_state.color_scheme,
             reduced_motion: style_state.reduced_motion,
             forced_colors: style_state.forced_colors,
@@ -4865,10 +4295,6 @@ impl Browser {
     pub(crate) fn trim_runtime(&mut self) {
         self.rest();
         self.fonts.trim_caches();
-        self.motion_nodes.clear();
-        self.motion_nodes.shrink_to_fit();
-        self.motion_read = None;
-        self.motion_since = 0;
         if let Some(page) = self.page.as_mut() {
             page.runtime.rest();
         }
@@ -6215,101 +5641,6 @@ pub(crate) fn is_json(resource: &Resource) -> bool {
         .split(';')
         .next()
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-}
-
-// elements are candidates in document order, which keeps sampling deterministic
-// elements that a transition or animation rule matches, found in one walk that carries
-// the ancestor chain instead of rebuilding it per element
-fn collect_motion_candidates(
-    stylesheet: &Stylesheet,
-    state: &crate::css::StyleState,
-    document: &Document,
-) -> Vec<NodeId> {
-    let mut found: Vec<NodeId> = document
-        .connected_elements()
-        .filter(|&(node, element)| stylesheet.may_animate_element(document, node, element, state))
-        .map(|(node, _)| node)
-        .collect();
-    if document.has_shadow_roots() {
-        let mut trees = vec![document.root()];
-        while let Some(tree) = trees.pop() {
-            for root in document
-                .descendants(tree)
-                .filter_map(|node| document.shadow_root(node))
-            {
-                found.extend(stylesheet.shadow_motion_candidates(document, root, state));
-                trees.push(root);
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-    }
-    found
-}
-
-// connected elements whose motion rules or cascade could have changed since `since`, or none
-// when selector reach requires a full document walk
-fn dirty_motion_nodes(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    since: u64,
-) -> Option<(crate::hashing::HashSet<NodeId>, Vec<NodeId>)> {
-    use crate::css::SelectorReach;
-    let written = document.written_since(since);
-    if written.is_empty() {
-        return Some((crate::hashing::HashSet::default(), Vec::new()));
-    }
-    let mut roots = Vec::with_capacity(written.len());
-    let mut reach = stylesheet.selector_reach();
-    let has_written_element = written.iter().any(|&node| document.element(node).is_some());
-    if reach == SelectorReach::Anywhere && has_written_element {
-        let has_roots = stylesheet.has_reach(
-            document,
-            written
-                .iter()
-                .copied()
-                .filter(|&node| document.element(node).is_some()),
-        )?;
-        roots.extend(has_roots);
-        reach = SelectorReach::Siblings;
-    }
-    if reach == SelectorReach::Siblings {
-        let changes = document.selector_changes_since(since)?;
-        for (node, _) in changes.filter(|(_, changed)| stylesheet.reaches_siblings(changed)) {
-            let Some(parent) = document.parent(node) else {
-                continue;
-            };
-            if !document.is_connected(parent) {
-                continue;
-            }
-            for &sibling in document.children(parent) {
-                if sibling != node {
-                    roots.push(sibling);
-                }
-            }
-        }
-    }
-    roots.extend(written);
-    let mut dirty = crate::hashing::HashSet::default();
-    let mut elements = Vec::new();
-    let mut stack = Vec::new();
-    for root in roots {
-        if !dirty.insert(root) {
-            continue;
-        }
-        stack.push(root);
-        while let Some(node) = stack.pop() {
-            if document.element(node).is_some() {
-                elements.push(node);
-            }
-            for &child in document.children(node).iter().rev() {
-                if dirty.insert(child) {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    Some((dirty, elements))
 }
 
 // image elements and boxes with background or mask images, in tree order
@@ -10399,6 +9730,165 @@ r.join('|')"#
                 .evaluate_script("document.getElementById('box').offsetWidth")
                 .expect("width");
             assert_eq!(shown, width);
+        }
+    }
+
+    #[test]
+    fn a_change_after_a_read_of_a_style_or_a_box_starts_a_transition() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>.t { width: 100px; transition: width 100ms linear } .late { transition: opacity 100ms linear; opacity: 0 } .shown { transition: opacity 100ms linear; opacity: 1 } @starting-style { .shown { opacity: 0 } } .back { width: 100px; transition: width 100ms linear -50ms }</style><div id="kept" style="opacity: 1"></div><script>
+            const seen = [], make = (name) => {
+                const box = document.createElement("div");
+                box.className = name;
+                for (const kind of ["transitionrun", "transitionstart", "transitionend", "transitioncancel"]) box.addEventListener(kind, (event) => seen.push(name + kind.slice(10) + event.elapsedTime));
+                document.body.append(box);
+                return box;
+            };
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut sample = |script: &str, time: u64| {
+            let value = browser.evaluate_script(script).expect("script");
+            browser.sample_transitions(viewport).expect("motion");
+            browser.advance_time(time).expect("time");
+            browser.sample_transitions(viewport).expect("motion");
+            value
+        };
+        // a box made, read and changed in one task moves from what was read, and its events wait
+        // for the frame
+        assert_eq!(
+            sample(
+                "const box = make('t'); box.offsetWidth; box.style.width = '200px'; box.offsetWidth + ' ' + seen",
+                50
+            ),
+            "100 "
+        );
+        assert_eq!(
+            sample("box.offsetWidth + ' ' + seen.splice(0)", 0),
+            "150 trun0,tstart0"
+        );
+        // going back takes the half it had come
+        assert_eq!(
+            sample("box.style.width = ''; getComputedStyle(box).width", 25),
+            "150px"
+        );
+        assert_eq!(sample("getComputedStyle(box).width", 25), "125px");
+        assert_eq!(
+            sample("box.offsetWidth + ' ' + seen.splice(0)", 0),
+            "100 tcancel0.05,trun0,tstart0,tend0.05"
+        );
+        // the transition can come with the value it moves to
+        assert_eq!(
+            sample(
+                "kept.className = 'late'; kept.style.opacity = ''; getComputedStyle(kept).opacity",
+                50
+            ),
+            "1"
+        );
+        assert_eq!(sample("getComputedStyle(kept).opacity", 50), "0.5");
+        // a delay below zero starts it part way, and one longer than the duration not at all
+        assert_eq!(
+            sample(
+                "const back = make('back'); back.offsetWidth; back.style.width = '200px'; back.offsetWidth",
+                0
+            ),
+            "150"
+        );
+        assert_eq!(
+            sample("seen.splice(0).join()", 100),
+            "backrun0.05,backstart0.05"
+        );
+        assert_eq!(
+            sample(
+                "back.style.transitionDelay = '-1s'; back.style.width = '300px'; back.offsetWidth + ' ' + seen.splice(0)",
+                0
+            ),
+            "300 backend0.1"
+        );
+        // one with no box before moves only from its @starting-style
+        assert_eq!(
+            sample(
+                "const shown = make('shown'), hidden = make('t'); hidden.style.display = 'none'; getComputedStyle(shown).opacity",
+                50
+            ),
+            "0"
+        );
+        assert_eq!(
+            sample(
+                "hidden.style.display = ''; hidden.style.width = '200px'; getComputedStyle(shown).opacity + ' ' + hidden.offsetWidth",
+                0
+            ),
+            "0.5 200"
+        );
+    }
+
+    #[test]
+    fn a_transition_set_with_the_value_it_moves_to_runs_after_the_page_has_rested() {
+        let mut browser = Browser::new(bundle(r#"<div id="box" style="opacity: 1">text</div>"#));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        browser.sample_transitions(viewport).expect("motion");
+        browser.layout(viewport).expect("layout");
+        browser.rest();
+        browser
+            .evaluate_script("box.style.transition = 'opacity 100ms linear'; box.style.opacity = 0")
+            .expect("script");
+        browser.sample_transitions(viewport).expect("motion");
+        browser.advance_time(50).expect("time");
+        browser.sample_transitions(viewport).expect("motion");
+        let shown = browser
+            .evaluate_script("getComputedStyle(box).opacity")
+            .expect("opacity");
+        assert_eq!(shown, "0.5");
+    }
+
+    #[test]
+    fn an_animation_stops_with_its_box_and_plays_again_with_the_next() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>@keyframes grow { from { width: 0 } } #box { width: 100px; opacity: .2; animation: grow 100ms linear }</style><div id="holder"><div id="box"></div></div><script>
+            const seen = [];
+            for (const kind of ["start", "end", "cancel"]) box.addEventListener("animation" + kind, () => seen.push(kind));
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        for (script, time, expected) in [
+            ("getComputedStyle(box).opacity", 50, "0.2"),
+            ("getComputedStyle(box).width", 0, "50px"),
+            (
+                "holder.style.display = 'none'; getComputedStyle(box).width",
+                50,
+                "100px",
+            ),
+            (
+                "holder.style.display = ''; getComputedStyle(box).width",
+                50,
+                "0px",
+            ),
+            ("getComputedStyle(box).width", 50, "50px"),
+            ("seen.join()", 0, "start,cancel,start,end"),
+        ] {
+            let shown = browser.evaluate_script(script).expect("script");
+            assert_eq!(shown, expected, "{script}");
+            browser.sample_transitions(viewport).expect("motion");
+            browser.advance_time(time).expect("time");
+            browser.sample_transitions(viewport).expect("motion");
         }
     }
 
@@ -20056,7 +19546,7 @@ c</pre>
 
         struct LiveProvider {
             agent: Agent,
-            cache: RefCell<HashMap<String, ResourceResponse>>,
+            cache: RefCell<BTreeMap<String, ResourceResponse>>,
         }
         impl ResourceProvider for LiveProvider {
             fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
@@ -20212,7 +19702,7 @@ c</pre>
                 .spawn(move || {
                     let provider = Rc::new(LiveProvider {
                         agent: target_agent,
-                        cache: RefCell::new(HashMap::default()),
+                        cache: RefCell::default(),
                     });
                     let mut browser =
                         Browser::with_resource_provider(ResourceBundle::default(), provider)

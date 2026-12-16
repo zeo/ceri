@@ -3,7 +3,7 @@ use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::grid::{Areas, GridLine, GridPlacement, Tracks, parse_line, parse_placement};
 use crate::hashing::HashMap;
 use crate::keyframes::{
-    Composite, Direction, Effect, EffectClock, EffectTiming, Stop, Track, Underlying,
+    Composite, Direction, Effect, EffectClock, EffectTiming, Phase, Stop, Track, Underlying,
 };
 use crate::media::{ContainerQuery, MediaQueryList};
 use std::borrow::Cow;
@@ -2600,7 +2600,7 @@ impl StyleMemo {
 type ContentMemo = HashMap<(NodeId, u32), Option<String>>;
 
 // the declaration that won each property of an element, with its rank and place in the order
-type Cascade = HashMap<String, (Specificity, usize, String)>;
+pub(crate) type Cascade = HashMap<String, (Specificity, usize, String)>;
 
 // what selectors and rule conditions read besides the sheet: the tree and its attributes, by
 // the document's selector version, and these parts of the state; the hovered element is
@@ -3099,6 +3099,21 @@ struct CustomPropertyPass {
     // what each :has() answered when a write last reached it, so a write that leaves the
     // answer alone does not send the pass back to the root
     has_answers: HasAnswers,
+}
+
+impl CustomPropertyPass {
+    // the part of the state the declared custom properties can differ by
+    fn key(state: &StyleState) -> StyleState {
+        StyleState {
+            clock: 0,
+            transitions: Shared::default(),
+            animation_clocks: Shared::default(),
+            custom_properties: Shared::default(),
+            image_sizes: Shared::default(),
+            root: None,
+            ..state.clone()
+        }
+    }
 }
 
 pub(crate) struct MemoizedStyles {
@@ -4054,11 +4069,105 @@ pub(crate) enum AlignItems {
 pub(crate) struct TransitionState {
     pub(crate) from: String,
     pub(crate) to: String,
-    pub(crate) started: u64,
-    pub(crate) finishes: u64,
-    pub(crate) delay: u64,
-    pub(crate) duration: u64,
-    pub(crate) timing: Timing,
+    pub(crate) timing: EffectTiming,
+    pub(crate) easing: Timing,
+    pub(crate) clock: EffectClock,
+    // the value a change back to reverses it, and the part of the declared duration it has
+    pub(crate) reversal: (String, f64),
+}
+
+impl TransitionState {
+    // the transition of a changed value, none where the change shows at once
+    pub(crate) fn begin(
+        transition: &Transition,
+        property: AnimatableProperty,
+        (from, to): (String, String),
+        running: Option<&Self>,
+        clock: u64,
+    ) -> Option<Self> {
+        let (mut duration, mut delay) = (transition.duration, transition.delay);
+        let mut reversal = (from.clone(), 1.0);
+        // going back takes as long as it had come
+        if let Some(running) = running.filter(|running| running.reversal.0 == to) {
+            let part = running.reversal.1;
+            let part = (running.progress(clock)? * part + (1.0 - part))
+                .abs()
+                .min(1.0);
+            duration *= part;
+            if delay < 0.0 {
+                delay *= part;
+            }
+            reversal = (running.to.clone(), part);
+        }
+        let at =
+            |progress| crate::interpolate::interpolate_value(property.name(), &from, &to, progress);
+        let steps_over = || {
+            !property.is_custom()
+                && !property.is_discrete()
+                && at(0.25).as_deref() == Some(from.trim())
+                && at(0.75).as_deref() == Some(to.trim())
+        };
+        if duration + delay <= 0.0 || from == to || steps_over() {
+            return None;
+        }
+        Some(Self {
+            from,
+            to,
+            timing: EffectTiming {
+                delay,
+                duration,
+                ..EffectTiming::default()
+            },
+            easing: transition.timing.clone(),
+            clock: EffectClock::from(clock as f64),
+            reversal,
+        })
+    }
+
+    pub(crate) fn phase(&self, clock: u64) -> Phase {
+        self.timing
+            .phase(self.clock.local(clock as f64), self.clock.rate)
+    }
+
+    // how far into its duration it starts, which a negative delay skips to
+    pub(crate) fn first_elapsed(&self) -> f64 {
+        (-self.timing.delay).clamp(0.0, self.timing.duration)
+    }
+
+    // how far it is from its first value to its last, none once it is over
+    pub(crate) fn progress(&self, clock: u64) -> Option<f64> {
+        match self.phase(clock) {
+            Phase::Before => Some(0.0),
+            Phase::Active => {
+                let elapsed = self.clock.local(clock as f64) - self.timing.delay;
+                Some(self.easing.ease(elapsed / self.timing.duration))
+            }
+            Phase::After => None,
+        }
+    }
+
+    pub(crate) fn value(
+        &self,
+        stylesheet: &Stylesheet,
+        document: &Document,
+        property: AnimatableProperty,
+        clock: u64,
+    ) -> Option<String> {
+        let progress = self.progress(clock)? as f32;
+        let name = property.name();
+        if self.phase(clock) == Phase::Before {
+            Some(self.from.clone())
+        } else if property.is_custom() {
+            let syntax = stylesheet
+                .registered_property(document, name)
+                .map(|registered| &registered.syntax);
+            Some(crate::interpolate::interpolate_custom_property(
+                syntax, &self.from, &self.to, progress,
+            ))
+        } else {
+            crate::interpolate::interpolate_value(name, &self.from, &self.to, progress)
+        }
+    }
 }
 
 static NEXT_SHARED_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7364,8 +7473,6 @@ pub struct Stylesheet {
     has_subgrid: bool,
     has_registered_properties: bool,
     has_scroll_timelines: bool,
-    has_starting_style: bool,
-    starting_transitions: RefCell<StartingTransitionStore>,
     registered_properties: BTreeMap<String, PropertyRegistration>,
     // a number no differently parsed sheet has
     identity: u64,
@@ -7564,14 +7671,6 @@ impl HasAnchor {
                 .iter()
                 .any(|key| key == "*" || self.keys.contains(key))
     }
-}
-
-#[derive(Clone, Debug, Default)]
-struct StartingTransitionStore {
-    document: u64,
-    last_sync: Option<(u64, u64, u64, Box<StyleState>)>,
-    rendered: HashMap<NodeId, bool>,
-    active: HashMap<NodeId, BTreeMap<AnimatableProperty, TransitionState>>,
 }
 
 fn relative_has_relation(relative: &RelativeSelector) -> HasRelation {
@@ -7822,7 +7921,7 @@ fn is_zero_duration_list(value: &str) -> bool {
     !parts.is_empty()
         && parts.into_iter().all(|part| {
             let trimmed = part.trim();
-            trimmed == "0" || parse_duration(&trimmed.to_ascii_lowercase()) == Some(0)
+            trimmed == "0" || parse_time(&trimmed.to_ascii_lowercase()) == Some(0.0)
         })
 }
 
@@ -9739,9 +9838,17 @@ impl AnimatableProperty {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Transition {
     pub(crate) property: AnimatableProperty,
-    pub(crate) duration: u64,
-    pub(crate) delay: u64,
+    // in milliseconds
+    pub(crate) duration: f64,
+    pub(crate) delay: f64,
     pub(crate) timing: Timing,
+}
+
+impl Transition {
+    // whether a change takes any time, its delay included
+    pub(crate) fn lasts(&self) -> bool {
+        self.duration + self.delay > 0.0
+    }
 }
 
 pub(crate) const MAX_TRANSITIONS: usize = 12;
@@ -9928,7 +10035,6 @@ impl Stylesheet {
             &writing_rules,
             container_name_rules.as_deref(),
         );
-        let has_starting_style = indexes.starting_index.is_some();
         let has_logical_properties = rules.iter().any(|rule| {
             rule.declarations.iter().any(|declaration| {
                 let p = declaration.property.as_str();
@@ -9984,8 +10090,6 @@ impl Stylesheet {
             has_subgrid,
             has_registered_properties,
             has_scroll_timelines,
-            has_starting_style,
-            starting_transitions: RefCell::default(),
             registered_properties,
             shadow_sheets: RefCell::default(),
             tree_links: Vec::new(),
@@ -10694,11 +10798,12 @@ impl Stylesheet {
     }
 
     // an element's css animations as effects to sample: each on the clock it runs by, on its
-    // scroll timeline, or counting from `start` when it has only just been given
+    // scroll timeline, or counting from `start` where nothing keeps clocks for it. One without
+    // a box has no clock to run by
     fn css_effects(
         &self,
         animations: &[Animation],
-        clocks: &[(String, EffectClock)],
+        clocks: Option<&Vec<(String, EffectClock)>>,
         timeline: Option<f32>,
         start: f64,
         now: u64,
@@ -10714,11 +10819,15 @@ impl Stylesheet {
                     .iter()
                     .filter(|other| named(&other.name))
                     .count();
-                let mut clock = clocks
-                    .iter()
-                    .filter(|(name, _)| named(name))
-                    .nth(earlier)
-                    .map_or_else(|| EffectClock::from(start), |(_, clock)| *clock);
+                let mut clock = match clocks {
+                    Some(clocks) if clocks.is_empty() => return None,
+                    clocks => clocks
+                        .into_iter()
+                        .flatten()
+                        .filter(|(name, _)| named(name))
+                        .nth(earlier)
+                        .map_or_else(|| EffectClock::from(start), |(_, clock)| *clock),
+                };
                 if animation.paused && clock.held.is_none() {
                     clock.pause(now as f64);
                 }
@@ -10748,14 +10857,7 @@ impl Stylesheet {
         let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
-        let state_key = StyleState {
-            clock: 0,
-            transitions: Shared::default(),
-            animation_clocks: Shared::default(),
-            custom_properties: Shared::default(),
-            root: None,
-            ..state.clone()
-        };
+        let state_key = CustomPropertyPass::key(state);
         let known = CUSTOM_PROPERTY_PASSES.with(|passes| {
             passes
                 .borrow()
@@ -11079,14 +11181,7 @@ impl Stylesheet {
         let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
-        let state_key = StyleState {
-            clock: 0,
-            transitions: Shared::default(),
-            animation_clocks: Shared::default(),
-            custom_properties: Shared::default(),
-            root: None,
-            ..state.clone()
-        };
+        let state_key = CustomPropertyPass::key(state);
         let cached = CUSTOM_PROPERTY_PASSES.with(|passes| {
             passes
                 .borrow()
@@ -11177,86 +11272,14 @@ impl Stylesheet {
         let mut out: Option<BTreeMap<String, String>> = None;
         let empty = BTreeMap::new();
         let custom_props = inherited_custom_properties(state, document, node).unwrap_or(&empty);
-        if self.has_starting_style {
-            let entries: Vec<(AnimatableProperty, TransitionState)> = {
-                let store = self.starting_transitions.borrow();
-                if store.document == document.identity() {
-                    store
-                        .active
-                        .get(&node)
-                        .map(|map| {
-                            map.iter()
-                                .filter(|(p, _)| p.is_custom())
-                                .map(|(&p, t)| (p, t.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
-            };
-            for (property, active) in entries {
-                if let Some(explicit) = state.transitions.get(&(node, property))
-                    && explicit.started >= active.started
-                {
-                    continue;
-                }
-                let name = property.name();
-                let elapsed = state.clock.saturating_sub(active.started);
-                let val = if elapsed < active.delay {
-                    active.from.clone()
-                } else {
-                    let progress = if active.duration == 0 {
-                        1.0
-                    } else {
-                        ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
-                    };
-                    if progress >= 1.0 {
-                        continue;
-                    }
-                    let syntax = self
-                        .registered_property(document, name)
-                        .map(|reg| &reg.syntax);
-                    crate::interpolate::interpolate_custom_property(
-                        syntax,
-                        &active.from,
-                        &active.to,
-                        active.timing.apply(progress),
-                    )
-                };
-                out.get_or_insert_with(BTreeMap::new)
-                    .insert(name.to_string(), val);
-            }
-        }
         if !state.transitions.is_empty() && has_node_transition(state, node) {
             let range =
                 (node, AnimatableProperty::CUSTOM_FIRST)..=(node, AnimatableProperty::CUSTOM_LAST);
             for ((_, property), active) in state.transitions.range(range) {
-                let name = property.name();
-                let elapsed = state.clock.saturating_sub(active.started);
-                let val = if elapsed < active.delay {
-                    active.from.clone()
-                } else {
-                    let progress = if active.duration == 0 {
-                        1.0
-                    } else {
-                        ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
-                    };
-                    if progress >= 1.0 {
-                        continue;
-                    }
-                    let syntax = self
-                        .registered_property(document, name)
-                        .map(|reg| &reg.syntax);
-                    crate::interpolate::interpolate_custom_property(
-                        syntax,
-                        &active.from,
-                        &active.to,
-                        active.timing.apply(progress),
-                    )
-                };
-                out.get_or_insert_with(BTreeMap::new)
-                    .insert(name.to_string(), val);
+                if let Some(value) = active.value(self, document, *property, state.clock) {
+                    out.get_or_insert_with(BTreeMap::new)
+                        .insert(property.name().to_string(), value);
+                }
             }
         }
         let mut effects = Vec::new();
@@ -11284,10 +11307,9 @@ impl Stylesheet {
                 );
                 let timeline = scroll_timeline_progress_for(node);
                 if timeline.is_some() || !non_auto_timeline {
-                    let clocks = state.animation_clocks.get(&node);
                     effects = self.css_effects(
                         &identity.animations(Some(custom_props)),
-                        clocks.map_or(&[], Vec::as_slice),
+                        state.animation_clocks.get(&node),
                         timeline,
                         state.clock as f64,
                         state.clock,
@@ -11949,7 +11971,6 @@ impl Stylesheet {
                     && (context.state.script_animations.is_empty()
                         || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
-                    && !self.has_starting_transition(context.document, node)
             });
         let cascade_key = eligible.then(|| {
             let key = CascadeStyleKey {
@@ -12394,7 +12415,6 @@ impl Stylesheet {
         if !state.reduced_motion
             && (self.has_registered_properties || document.has_registered_properties())
             && (!state.transitions.is_empty()
-                || self.has_starting_style
                 || self.has_custom_animations
                 || !state.script_animations.is_empty()
                 || has_active_scroll_timelines())
@@ -12408,63 +12428,19 @@ impl Stylesheet {
         }
         // a running transition replaces the declared value while it is in flight
         if let Some(node) = own
-            && self.has_starting_style
-            && !state.reduced_motion
-        {
-            self.apply_starting_transitions(
-                document,
-                node,
-                state,
-                &mut style,
-                &mut custom_overrides,
-                shareable,
-            );
-        }
-        if let Some(node) = own
             && has_node_transition(state, node)
         {
             let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
             for ((_, property), active) in state.transitions.range(range) {
                 note_motion(own, std::iter::once(property.name()));
-                let elapsed = state.clock.saturating_sub(active.started);
-                if elapsed < active.delay {
-                    if property.is_custom() {
-                        custom_overrides
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(property.name().to_string(), active.from.clone());
-                    } else {
-                        apply_declaration(&mut style, property.name(), &active.from);
-                        note_moving_value(own, property.name(), &active.from);
-                    }
+                let Some(value) = active.value(self, document, *property, state.clock) else {
                     continue;
-                }
-                let progress = if active.duration == 0 {
-                    1.0
-                } else {
-                    ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
                 };
-                if progress >= 1.0 {
-                    continue;
-                }
                 if property.is_custom() {
-                    let syntax = self
-                        .registered_property(document, property.name())
-                        .map(|reg| &reg.syntax);
-                    let value = crate::interpolate::interpolate_custom_property(
-                        syntax,
-                        &active.from,
-                        &active.to,
-                        active.timing.apply(progress),
-                    );
                     custom_overrides
                         .get_or_insert_with(BTreeMap::new)
                         .insert(property.name().to_string(), value);
-                } else if let Some(value) = crate::interpolate::interpolate_value(
-                    property.name(),
-                    &active.from,
-                    &active.to,
-                    active.timing.apply(progress),
-                ) {
+                } else {
                     apply_declaration(&mut style, property.name(), &value);
                     note_moving_value(own, property.name(), &value);
                 }
@@ -12490,8 +12466,7 @@ impl Stylesheet {
             if timeline.is_some() || !scrolled {
                 css_effects = self.css_effects(
                     &animations,
-                    own.and_then(|node| state.animation_clocks.get(&node))
-                        .map_or(&[], Vec::as_slice),
+                    own.and_then(|node| state.animation_clocks.get(&node)),
                     timeline.filter(|_| scrolled),
                     // a generated box has no start of its own, so it runs on the page's
                     own.map_or(0.0, |_| state.clock as f64),
@@ -12866,18 +12841,28 @@ impl Stylesheet {
         CascadeIdentity(cascade, mode, rtl, has_logical, default_disp)
     }
 
-    #[inline]
-    pub(crate) fn has_starting_style(&self) -> bool {
-        self.has_starting_style
+    // what an element shown for the first time moves from, none without a @starting-style
+    pub(crate) fn starting_identity(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+        normal: &CascadeIdentity,
+    ) -> Option<CascadeIdentity> {
+        let cascade = self.starting_cascade_for(document, node, state)?;
+        Some(normal.with_cascade(cascade))
     }
 
-    pub(crate) fn has_starting_transition(&self, document: &Document, node: NodeId) -> bool {
-        if !self.has_starting_style {
-            return false;
-        }
-        let store = self.starting_transitions.borrow();
-        store.document == document.identity()
-            && store.active.get(&node).is_some_and(|map| !map.is_empty())
+    // the cascade an element was last styled with, as a write since has not dropped it yet
+    pub(crate) fn kept_cascade(&self, node: NodeId) -> Option<Rc<Cascade>> {
+        let cascades = self.cascades.borrow();
+        let (_, cascade) = cascades.entries.get(&(node, pseudo_cache_key(None)))?;
+        Some(cascade.clone())
+    }
+
+    pub(crate) fn keyframes_set(&self, name: &str, property: &str) -> bool {
+        self.keyframes_named(name)
+            .is_some_and(|frames| frames.tracks.iter().any(|track| track.property == property))
     }
 
     // collects nodes whose discrete overlay transition keeps them in the top layer while exiting
@@ -12890,107 +12875,22 @@ impl Stylesheet {
             if property != AnimatableProperty::Overlay || state.top_layer.contains(&node) {
                 continue;
             }
-            let elapsed = state.clock.saturating_sub(active.started);
-            let value = if elapsed < active.delay {
-                active.from.as_str()
-            } else if active.duration == 0 {
-                continue;
-            } else {
-                let progress = ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0);
-                if progress >= 1.0 {
-                    continue;
-                }
-                if active.from.eq_ignore_ascii_case("auto")
-                    || active.to.eq_ignore_ascii_case("auto")
+            let value = match active.phase(state.clock) {
+                Phase::Before => active.from.as_str(),
+                Phase::After => continue,
+                Phase::Active
+                    if active.from.eq_ignore_ascii_case("auto")
+                        || active.to.eq_ignore_ascii_case("auto") =>
                 {
                     "auto"
-                } else {
-                    "none"
                 }
+                Phase::Active => "none",
             };
             if value.eq_ignore_ascii_case("auto") {
                 extra.push(node);
             }
         }
         extra
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn apply_starting_transitions(
-        &self,
-        document: &Document,
-        node: NodeId,
-        state: &StyleState,
-        style: &mut Style,
-        custom_overrides: &mut Option<BTreeMap<String, String>>,
-        shareable: &mut bool,
-    ) {
-        let entries: Vec<(AnimatableProperty, TransitionState)> = {
-            let store = self.starting_transitions.borrow();
-            if store.document != document.identity() {
-                return;
-            }
-            let Some(map) = store.active.get(&node) else {
-                return;
-            };
-            map.iter().map(|(&p, t)| (p, t.clone())).collect()
-        };
-        if entries.is_empty() {
-            return;
-        }
-        *shareable = false;
-        for (property, active) in entries {
-            // an explicit later transition on the same property supersedes the starting transition
-            if let Some(explicit) = state.transitions.get(&(node, property))
-                && explicit.started >= active.started
-            {
-                continue;
-            }
-            let elapsed = state.clock.saturating_sub(active.started);
-            if elapsed < active.delay {
-                note_motion(Some(node), std::iter::once(property.name()));
-                note_animation_wake(active.delay - elapsed);
-                if property.is_custom() {
-                    custom_overrides
-                        .get_or_insert_with(BTreeMap::new)
-                        .insert(property.name().to_string(), active.from.clone());
-                } else {
-                    apply_declaration(style, property.name(), &active.from);
-                }
-                continue;
-            }
-            let progress = if active.duration == 0 {
-                1.0
-            } else {
-                ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
-            };
-            if progress >= 1.0 {
-                continue;
-            }
-            note_motion(Some(node), std::iter::once(property.name()));
-            note_animation_wake(0);
-            if property.is_custom() {
-                let syntax = self
-                    .registered_property(document, property.name())
-                    .map(|reg| &reg.syntax);
-                let value = crate::interpolate::interpolate_custom_property(
-                    syntax,
-                    &active.from,
-                    &active.to,
-                    active.timing.apply(progress),
-                );
-                custom_overrides
-                    .get_or_insert_with(BTreeMap::new)
-                    .insert(property.name().to_string(), value);
-            } else if let Some(value) = crate::interpolate::interpolate_value(
-                property.name(),
-                &active.from,
-                &active.to,
-                active.timing.apply(progress),
-            ) {
-                apply_declaration(style, property.name(), &value);
-            }
-        }
     }
 
     // builds the before-change starting-style cascade by overlaying matching @starting-style
@@ -13070,220 +12970,6 @@ impl Stylesheet {
             }
         }
         Some(Rc::new(merged))
-    }
-
-    // advances @starting-style entry transitions once per (document, version, clock) pass so
-    // layout caching and recheck stay deterministic within a pass
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn sync_starting_styles(&self, document: &Document, state: &StyleState) {
-        if !self.has_starting_style || state.reduced_motion {
-            return;
-        }
-        let sync_state = StyleState {
-            custom_properties: Shared::default(),
-            root: None,
-            ..state.clone()
-        };
-        let sync_head = (
-            document.identity(),
-            document.version(),
-            document.selector_version(),
-        );
-        {
-            let store = self.starting_transitions.borrow();
-            if store.document == document.identity()
-                && store.last_sync.as_ref().is_some_and(|(d, v, sv, s)| {
-                    (*d, *v, *sv) == sync_head && s.eq_ignoring_scroll(&sync_state)
-                })
-            {
-                return;
-            }
-        }
-        let clock = state.clock;
-        let doc_id = document.identity();
-        let mut store = self.starting_transitions.borrow_mut();
-        if store.document != doc_id {
-            store.document = doc_id;
-            store.rendered.clear();
-            store.active.clear();
-        }
-        store.last_sync = Some((sync_head.0, sync_head.1, sync_head.2, Box::new(sync_state)));
-        // drop finished transitions and disconnected nodes
-        store.active.retain(|&node, map| {
-            if !document.is_connected(node) {
-                return false;
-            }
-            map.retain(|_, active| active.started <= clock && clock < active.finishes);
-            !map.is_empty()
-        });
-        store
-            .rendered
-            .retain(|&node, _| document.is_connected(node));
-        let Some(starting_index) = self.indexes.starting_index.as_ref() else {
-            return;
-        };
-        let default_text = SharedText::default();
-        let elements: Vec<NodeId> = document
-            .connected_elements()
-            .filter_map(|(node, el)| {
-                let is_root = is_root_element(document, node, state);
-                starting_index
-                    .has_candidates(el, None, is_root)
-                    .then_some(node)
-            })
-            .collect();
-        drop(store);
-        type StartingUpdate = (NodeId, bool, Vec<(AnimatableProperty, TransitionState)>);
-        let mut updates: Vec<StartingUpdate> = Vec::new();
-        for node in elements {
-            let Some(el) = document.element(node) else {
-                continue;
-            };
-            let hidden = el
-                .attr("hidden")
-                .is_some_and(|h| !h.eq_ignore_ascii_case("until-found"));
-            let context = StyleContext {
-                document,
-                node,
-                pseudo: None,
-                parent_font_size: 16.0,
-                parent_color: Color::BLACK,
-                parent_weight: FontWeight::NORMAL,
-                parent_text: default_text.clone(),
-                state,
-            };
-            let identity = self.cascade_identity(context);
-            let custom_props = inherited_custom_properties(state, document, node);
-            let disp_val = identity
-                .value("display", custom_props)
-                .map(|v| v.to_ascii_lowercase());
-            let mut now_rendered = !hidden && disp_val.as_deref() != Some("none");
-            // an active discrete display exit transition keeps the box rendered until it finishes
-            if !now_rendered
-                && let Some(active_disp) =
-                    state.transitions.get(&(node, AnimatableProperty::Display))
-                && clock < active_disp.finishes
-                && !active_disp.from.eq_ignore_ascii_case("none")
-            {
-                now_rendered = true;
-            }
-            // an element inside a display: none ancestor generates no box either
-            if now_rendered {
-                for ancestor in document.ancestors(node) {
-                    let Some(anc_el) = document.element(ancestor) else {
-                        continue;
-                    };
-                    let anc_hidden = anc_el
-                        .attr("hidden")
-                        .is_some_and(|h| !h.eq_ignore_ascii_case("until-found"));
-                    let anc_ctx = StyleContext {
-                        document,
-                        node: ancestor,
-                        pseudo: None,
-                        parent_font_size: 16.0,
-                        parent_color: Color::BLACK,
-                        parent_weight: FontWeight::NORMAL,
-                        parent_text: default_text.clone(),
-                        state,
-                    };
-                    let anc_id = self.cascade_identity(anc_ctx);
-                    let anc_props = inherited_custom_properties(state, document, ancestor);
-                    let anc_disp = anc_id
-                        .value("display", anc_props)
-                        .map(|v| v.to_ascii_lowercase());
-                    let mut anc_rendered = !anc_hidden && anc_disp.as_deref() != Some("none");
-                    if !anc_rendered
-                        && let Some(active_disp) = state
-                            .transitions
-                            .get(&(ancestor, AnimatableProperty::Display))
-                        && clock < active_disp.finishes
-                        && !active_disp.from.eq_ignore_ascii_case("none")
-                    {
-                        anc_rendered = true;
-                    }
-                    if !anc_rendered {
-                        now_rendered = false;
-                        break;
-                    }
-                }
-            }
-            let was_rendered = self
-                .starting_transitions
-                .borrow()
-                .rendered
-                .get(&node)
-                .copied()
-                .unwrap_or(false);
-            if !now_rendered {
-                updates.push((node, false, Vec::new()));
-                continue;
-            }
-            if was_rendered {
-                updates.push((node, true, Vec::new()));
-                continue;
-            }
-            let transitions = identity.transitions(custom_props);
-            if transitions.iter().all(Option::is_none) {
-                updates.push((node, true, Vec::new()));
-                continue;
-            }
-            let Some(starting_cascade) = self.starting_cascade_for(document, node, state) else {
-                updates.push((node, true, Vec::new()));
-                continue;
-            };
-            let starting_identity = CascadeIdentity(
-                starting_cascade,
-                identity.1,
-                identity.2,
-                identity.3,
-                identity.4,
-            );
-            let mut started = Vec::new();
-            for transition in transitions.into_iter().flatten() {
-                if transition.duration == 0 {
-                    continue;
-                }
-                for property in transition.property.expand() {
-                    let Some(to_val) = identity.value(property.name(), custom_props) else {
-                        continue;
-                    };
-                    let Some(from_val) = starting_identity.value(property.name(), custom_props)
-                    else {
-                        continue;
-                    };
-                    if from_val.as_ref() == to_val.as_ref() {
-                        continue;
-                    }
-                    started.push((
-                        property,
-                        TransitionState {
-                            from: from_val.into_owned(),
-                            to: to_val.into_owned(),
-                            started: clock,
-                            finishes: clock
-                                .saturating_add(transition.delay)
-                                .saturating_add(transition.duration),
-                            delay: transition.delay,
-                            duration: transition.duration,
-                            timing: transition.timing.clone(),
-                        },
-                    ));
-                }
-            }
-            updates.push((node, true, started));
-        }
-        let mut store = self.starting_transitions.borrow_mut();
-        for (node, rendered, started) in updates {
-            store.rendered.insert(node, rendered);
-            if !rendered {
-                store.active.remove(&node);
-            } else if !started.is_empty() {
-                let entry = store.active.entry(node).or_default();
-                for (prop, state) in started {
-                    entry.insert(prop, state);
-                }
-            }
-        }
     }
 
     fn resolve_writing_context(
@@ -14907,11 +14593,17 @@ impl Stylesheet {
         self.keyframes_named(name).is_some()
     }
 
+    // all but what each element was last styled with, which a change that brings its own
+    // transition moves from
     pub(crate) fn forget_cascades(&self) {
-        *self.cascades.borrow_mut() = Cascades::default();
-        if self.has_starting_style {
-            self.starting_transitions.borrow_mut().last_sync = None;
-        }
+        let mut cascades = self.cascades.borrow_mut();
+        let mut entries = std::mem::take(&mut cascades.entries);
+        entries.retain(|&(_, pseudo), _| pseudo == pseudo_cache_key(None));
+        entries.shrink_to_fit();
+        *cascades = Cascades {
+            entries,
+            ..Cascades::default()
+        };
         for sheet in self.shadow_sheets.borrow().values() {
             sheet.forget_cascades();
         }
@@ -17210,7 +16902,7 @@ impl NthPattern {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Specificity(u32, u32, u32);
+pub(crate) struct Specificity(u32, u32, u32);
 
 // importance and inline style sit above every selector's specificity: normal rules, then
 // inline style, then !important rules, then !important inline style; cascade layers sit
@@ -19711,8 +19403,8 @@ fn add_lengths(left: Length, right: Length) -> Option<Length> {
 #[derive(Clone, Debug)]
 struct ParsedTransitionItem {
     properties: [Option<AnimatableProperty>; 2],
-    duration: u64,
-    delay: u64,
+    duration: f64,
+    delay: f64,
     timing: Timing,
     behavior: TransitionBehavior,
 }
@@ -19728,7 +19420,7 @@ fn parse_transition_shorthand_items(
     let mut items = Vec::new();
     for entry in split_top_level(value) {
         let mut properties: Option<[Option<AnimatableProperty>; 2]> = None;
-        let mut durations = Vec::new();
+        let mut times = Vec::new();
         let mut timing = Timing::EASE;
         let mut behavior = TransitionBehavior::Normal;
         for token in split_words(entry) {
@@ -19741,8 +19433,8 @@ fn parse_transition_shorthand_items(
                 continue;
             }
             let lowered = token.to_ascii_lowercase();
-            if let Some(duration) = parse_duration(&lowered) {
-                durations.push(duration);
+            if let Some(time) = parse_time(&lowered) {
+                times.push(time);
             } else if let Some(parsed) = parse_timing(&lowered) {
                 timing = parsed;
             } else if lowered == "allow-discrete" {
@@ -19761,8 +19453,8 @@ fn parse_transition_shorthand_items(
         let properties = properties.unwrap_or([Some(AnimatableProperty::All), None]);
         items.push(ParsedTransitionItem {
             properties,
-            duration: durations.first().copied().unwrap_or(0),
-            delay: durations.get(1).copied().unwrap_or(0),
+            duration: times.first().map_or(0.0, |time| time.max(0.0)),
+            delay: times.get(1).copied().unwrap_or(0.0),
             timing,
             behavior,
         });
@@ -19775,7 +19467,7 @@ fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
     let mut transitions = [const { None }; MAX_TRANSITIONS];
     let mut next = 0;
     for item in parse_transition_shorthand_items(value, WritingMode::HorizontalTb, false) {
-        if item.duration == 0 && item.delay == 0 {
+        if item.duration == 0.0 && item.delay == 0.0 {
             continue;
         }
         let allow_discrete = item.behavior == TransitionBehavior::AllowDiscrete;
@@ -19903,26 +19595,6 @@ fn parse_time(value: &str) -> Option<f64> {
         .ok()
         .filter(|number| number.is_finite())
         .map(|number| number * scale)
-}
-
-fn parse_duration(value: &str) -> Option<u64> {
-    if let Some(milliseconds) = value.strip_suffix("ms") {
-        return milliseconds
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| value as u64);
-    }
-    if let Some(seconds) = value.strip_suffix('s') {
-        return seconds
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| (value * 1000.0) as u64);
-    }
-    None
 }
 
 // the next statement or block of a stylesheet or rule body, skipping strings, escapes and
@@ -29638,7 +29310,7 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                 let mut behavior = "normal".to_string();
                 for word in split_words(entry) {
                     let lower = word.to_ascii_lowercase();
-                    if parse_duration(&lower).is_some() {
+                    if parse_time(&lower).is_some() {
                         times.push(lower);
                     } else if let Some(parsed) = parse_timing(&lower) {
                         timing = timing_text(&lower, parsed);
@@ -30666,13 +30338,10 @@ fn parse_transition_property_list(
         .collect()
 }
 
-fn parse_duration_list(value: &str) -> Vec<u64> {
+fn parse_time_list(value: &str) -> Vec<f64> {
     split_top_level(value)
         .into_iter()
-        .map(|part| {
-            let lowered = part.trim().to_ascii_lowercase();
-            parse_duration(&lowered).unwrap_or(0)
-        })
+        .map(|part| parse_time(&part.trim().to_ascii_lowercase()).unwrap_or(0.0))
         .collect()
 }
 
@@ -30698,6 +30367,11 @@ fn parse_transition_behavior_list(value: &str) -> Vec<TransitionBehavior> {
 
 // an element without its own entry reads its nearest ancestor's properties
 impl CascadeIdentity {
+    // another cascade of the same element
+    pub(crate) fn with_cascade(&self, cascade: Rc<Cascade>) -> Self {
+        Self(cascade, self.1, self.2, self.3, self.4)
+    }
+
     pub(crate) fn ptr(&self) -> usize {
         // cascade pointers are at least 8-byte aligned, so the low 3 bits hold writing-mode and rtl
         let raw = Rc::as_ptr(&self.0) as usize;
@@ -30848,9 +30522,9 @@ impl CascadeIdentity {
             }
             None => (
                 vec![[Some(AnimatableProperty::All), None]],
-                vec![0],
+                vec![0.0],
                 vec![Timing::EASE],
-                vec![0],
+                vec![0.0],
                 vec![TransitionBehavior::Normal],
             ),
         };
@@ -30858,13 +30532,13 @@ impl CascadeIdentity {
             props = parse_transition_property_list(&value, self.1, self.2);
         }
         if let Some((_, _, value)) = dur_entry {
-            durations = parse_duration_list(&value);
+            durations = parse_time_list(&value);
         }
         if let Some((_, _, value)) = timing_entry {
             timings = parse_timing_list(&value);
         }
         if let Some((_, _, value)) = delay_entry {
-            delays = parse_duration_list(&value);
+            delays = parse_time_list(&value);
         }
         if let Some((_, _, value)) = behavior_entry {
             behaviors = parse_transition_behavior_list(&value);
@@ -30876,14 +30550,14 @@ impl CascadeIdentity {
             timings.push(Timing::EASE);
         }
         if delays.is_empty() {
-            delays.push(0);
+            delays.push(0.0);
         }
         if behaviors.is_empty() {
             behaviors.push(TransitionBehavior::Normal);
         }
         let mut collected = Vec::with_capacity(props.len());
         for (index, targets) in props.into_iter().enumerate() {
-            let duration = durations[index % durations.len()];
+            let duration = durations[index % durations.len()].max(0.0);
             let timing = &timings[index % timings.len()];
             let delay = delays[index % delays.len()];
             let behavior = behaviors[index % behaviors.len()];
@@ -36598,11 +36272,13 @@ mod tests {
                             TransitionState {
                                 from: "translate(0px, 0px)".to_string(),
                                 to: "translateY(-24px)".to_string(),
-                                started: 0,
-                                finishes: 400,
-                                delay: 0,
-                                duration: 400,
-                                timing: Timing::Linear,
+                                timing: EffectTiming {
+                                    duration: 400.0,
+                                    ..EffectTiming::default()
+                                },
+                                easing: Timing::Linear,
+                                clock: EffectClock::from(0.0),
+                                reversal: ("translate(0px, 0px)".to_string(), 1.0),
                             },
                         )])),
                         ..StyleState::default()
@@ -36668,7 +36344,7 @@ mod tests {
         let second = transitions[1].as_ref().expect("opacity");
         assert_eq!(
             (second.property, second.duration, second.delay),
-            (AnimatableProperty::Opacity, 1000, 50)
+            (AnimatableProperty::Opacity, 1000.0, 50.0)
         );
         assert_eq!(second.timing, Timing::Steps(2, StepPosition::End));
         // a shorthand entry without a property name applies to all of them
@@ -38067,15 +37743,15 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(
             (list[0].property, list[0].duration, list[0].delay),
-            (AnimatableProperty::BoxShadow, 100, 10)
+            (AnimatableProperty::BoxShadow, 100.0, 10.0)
         );
         assert_eq!(
             (list[1].property, list[1].duration, list[1].delay),
-            (AnimatableProperty::Opacity, 300, 10)
+            (AnimatableProperty::Opacity, 300.0, 10.0)
         );
         assert_eq!(
             (list[2].property, list[2].duration, list[2].delay),
-            (AnimatableProperty::Margin, 100, 10)
+            (AnimatableProperty::Margin, 100.0, 10.0)
         );
     }
 

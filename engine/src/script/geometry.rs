@@ -30,6 +30,7 @@ pub(crate) struct LayoutInputs {
     pub(crate) fonts_stamp: u64,
     // hover, preferences, running transitions and animations, and decoded image sizes
     pub(crate) extras: StyleState,
+    pub(crate) motion: crate::motion::Motion,
 }
 
 // caches a few single-node lookups before building the full box index map
@@ -1044,15 +1045,56 @@ impl ScriptRuntime {
         Some(self.layout_state(&inputs))
     }
 
-    fn layout_state(&self, inputs: &LayoutInputs) -> StyleState {
+    // starts, replaces and cancels what the styles call for as they stand now, as a frame and
+    // a script that reads a style or a box both do first
+    pub(crate) fn settle_motion(&self, viewport: Size) -> bool {
+        let Some(inputs) = &self.layout_inputs else {
+            return false;
+        };
+        let state = StyleState {
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            ..self.selected_state(&inputs.borrow())
+        };
+        let inputs = &mut *inputs.borrow_mut();
+        let changed = inputs
+            .motion
+            .settle(&self.document.borrow(), &inputs.stylesheet, state);
+        inputs.extras.transitions = inputs.motion.transitions().clone();
+        inputs.extras.animation_clocks = inputs.motion.clocks().clone();
+        changed
+    }
+
+    fn settle_motion_for_read(&self) -> bool {
+        let _profile = crate::profile::scope("script: motion settled for a read");
+        self.settle_motion(Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        })
+    }
+
+    // what selectors and conditions match against, with nothing in motion
+    fn selected_state(&self, inputs: &LayoutInputs) -> StyleState {
         let extras = &inputs.extras;
         let mut state = self.style_state(extras.hovered);
+        state.hovered_part = extras.hovered_part;
         state.viewport_width = self.viewport.width;
         state.viewport_height = self.viewport.height;
         state.color_scheme = extras.color_scheme;
         state.reduced_motion = extras.reduced_motion;
         state.forced_colors = extras.forced_colors;
         state.clock = self.clock;
+        // the last measurement knows container sizes the page's own layout may not yet
+        state.container_sizes = self.measured.borrow().as_ref().map_or_else(
+            || extras.container_sizes.clone(),
+            |measured| measured.state.container_sizes.clone(),
+        );
+        state
+    }
+
+    fn layout_state(&self, inputs: &LayoutInputs) -> StyleState {
+        let extras = &inputs.extras;
+        let mut state = self.selected_state(inputs);
         state.transitions = extras.transitions.clone();
         state.animation_clocks = extras.animation_clocks.clone();
         state.image_sizes = extras.image_sizes.clone();
@@ -1070,11 +1112,6 @@ impl ScriptRuntime {
                 image_sizes.insert(node, self.video_size(node));
             }
         }
-        // the last measurement knows container sizes the page's own layout may not yet
-        state.container_sizes = self.measured.borrow().as_ref().map_or_else(
-            || extras.container_sizes.clone(),
-            |measured| measured.state.container_sizes.clone(),
-        );
         state
     }
 
@@ -1103,7 +1140,8 @@ impl ScriptRuntime {
             return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
         }
         self.refresh_stylesheet();
-        let inputs = self.layout_inputs.as_ref()?.borrow();
+        let inputs_cell = self.layout_inputs.as_ref()?;
+        let inputs = inputs_cell.borrow();
         let state = self.layout_state(&inputs);
         let version = self.document.borrow().version();
         let stylesheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
@@ -1132,7 +1170,10 @@ impl ScriptRuntime {
             });
         }
         if stale {
-            let mut state = state;
+            drop(inputs);
+            self.settle_motion_for_read();
+            let inputs = inputs_cell.borrow();
+            let mut state = self.layout_state(&inputs);
             let reported = crate::css::clock_reads();
             let outer_wake = crate::css::take_animation_wake();
             let outer_motion = crate::css::push_motion();
@@ -1967,28 +2008,35 @@ impl ScriptRuntime {
         &mut self,
         work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,
     ) -> Option<R> {
-        let inputs = self.layout_inputs.clone()?;
-        let inputs = inputs.borrow();
-        let mut state = self.layout_state(&inputs);
-        let document = self.document.borrow();
+        let inputs_cell = self.layout_inputs.clone()?;
+        let mut state = self.layout_state(&inputs_cell.borrow());
+        let sheet = crate::navigation::SheetIdentity::of(&inputs_cell.borrow().stylesheet);
+        let version = computed_style_version(sheet.sheet(), &self.document.borrow());
         let _environment = self.use_viewport_environment(INITIAL_ROOT);
-        inputs
-            .stylesheet
-            .populate_custom_properties(&document, &mut state);
-        let version = computed_style_version(&inputs.stylesheet, &document);
-        let sheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
-        let mut kept = self
-            .computed_styles
-            .take()
-            .filter(|kept| kept.version == version && kept.sheet == sheet && *kept.state == state)
-            .unwrap_or_else(|| KeptComputed {
+        let kept = self.computed_styles.take().filter(|kept| {
+            // custom properties follow from the rest of what is compared
+            state.custom_properties = kept.state.custom_properties.clone();
+            state.root = kept.state.root;
+            kept.version == version && kept.sheet == sheet && *kept.state == state
+        });
+        if kept.is_none() && self.settle_motion_for_read() {
+            state = self.layout_state(&inputs_cell.borrow());
+        }
+        let inputs = inputs_cell.borrow();
+        let document = self.document.borrow();
+        let mut kept = kept.unwrap_or_else(|| {
+            inputs
+                .stylesheet
+                .populate_custom_properties(&document, &mut state);
+            KeptComputed {
                 version,
                 sheet,
                 state: Box::new(state),
                 styles: crate::css::KeptStyles::default(),
                 pseudo_values: HashMap::default(),
                 root: None,
-            });
+            }
+        });
         let KeptComputed {
             state,
             styles,
@@ -3769,7 +3817,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         .to_string(),
         "color" => color_text(style.color),
         "background-color" => color_text(style.background),
-        "opacity" => number_to_string(f64::from(style.opacity)),
+        "opacity" => css_number(f64::from(style.opacity)),
         "font-size" => px(font_size),
         "font-weight" => style.font_weight.0.to_string(),
         "font-style" => if style.italic { "italic" } else { "normal" }.to_string(),
@@ -4060,7 +4108,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             FlexDirection::ColumnReverse => "column-reverse",
         }
         .to_string(),
-        "flex-grow" => number_to_string(f64::from(style.flex_grow)),
+        "flex-grow" => css_number(f64::from(style.flex_grow)),
         "justify-content" => match style.justify_content {
             JustifyContent::FlexStart => own
                 .get("justify-content")
@@ -4501,6 +4549,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         }));
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime.layout_inputs = Some(inputs);
@@ -4574,6 +4623,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4600,6 +4650,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4634,6 +4685,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4682,6 +4734,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4712,6 +4765,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let charged = crate::script::heap::allocs_since_gc(runtime.heap_id);
         let listed = runtime
@@ -4761,6 +4815,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4802,6 +4857,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4838,6 +4894,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         runtime
             .evaluate_script(
@@ -4869,6 +4926,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
@@ -4906,6 +4964,7 @@ mod tests {
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
             extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
         })));
         let read = runtime
             .evaluate_script(
