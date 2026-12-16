@@ -2264,7 +2264,6 @@ impl ScriptRuntime {
             geometry,
             padding,
             margin,
-            inherited: &inherited,
             own: &own,
             blockified,
             grid_item,
@@ -2500,13 +2499,8 @@ impl ScriptRuntime {
         let needs_own = !is_computed
             || matches!(
                 property,
-                "justify-content"
-                    | "align-items"
-                    | "text-align"
-                    | "transform-origin"
-                    | "perspective-origin"
+                "justify-content" | "align-items" | "transform-origin" | "perspective-origin"
             );
-        let needs_ancestors = inherited_initial.is_some() || property == "text-align";
         let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             document.element(node)?;
             let declared = |target: NodeId| {
@@ -2529,7 +2523,7 @@ impl ScriptRuntime {
             let keyworded = own
                 .get(property)
                 .is_some_and(|value| crate::css::css_wide_keyword(value).is_some());
-            let ancestors = if needs_ancestors || keyworded {
+            let ancestors = if inherited_initial.is_some() || keyworded {
                 document
                     .ancestors(node)
                     .filter(|&ancestor| document.element(ancestor).is_some())
@@ -2573,11 +2567,6 @@ impl ScriptRuntime {
             item || style.float != crate::css::Float::None || style.position.is_out_of_flow()
         } else {
             false
-        };
-        let inherited = |name: &str| {
-            std::iter::once(&own)
-                .chain(&ancestors)
-                .find_map(|values| values.get(name).cloned())
         };
         let mut value = if let Some(boxed) = computed_style {
             let (style, font_size) = *boxed;
@@ -2624,7 +2613,6 @@ impl ScriptRuntime {
                 geometry,
                 padding,
                 margin,
-                inherited: &inherited,
                 own: &own,
                 blockified,
                 grid_item,
@@ -3779,7 +3767,6 @@ struct ComputedInputs<'a> {
     geometry: Option<BoxGeometry>,
     padding: crate::layout::ResolvedEdges,
     margin: crate::layout::ResolvedEdges,
-    inherited: &'a dyn Fn(&str) -> Option<String>,
     own: &'a BTreeMap<String, String>,
     // a flex or grid item, a float, an out of flow box and the root compute to a block-level
     // display whatever they declare
@@ -3850,7 +3837,6 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         geometry,
         padding,
         margin,
-        inherited,
         own,
         blockified,
         grid_item,
@@ -4214,9 +4200,8 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .resolve(0.0, font_size)
             .map_or_else(|| "normal".to_string(), px),
         "text-align" => match style.text_align {
-            TextAlign::Start => inherited("text-align")
-                .filter(|value| value.trim().eq_ignore_ascii_case("justify"))
-                .unwrap_or_else(|| "start".to_string()),
+            TextAlign::Start => "start".to_string(),
+            TextAlign::Justify => "justify".to_string(),
             TextAlign::End => "end".to_string(),
             TextAlign::Left => "left".to_string(),
             TextAlign::Center => "center".to_string(),

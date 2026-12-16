@@ -10805,7 +10805,7 @@ fn layout_element_with_clamp(
         &mut text,
         content_x,
         content_width,
-        style.text_align,
+        style.text_align.last_line(),
     );
     children.extend(line.placed.drain(..).map(Rc::new));
     let self_collapsing = in_block_flow
@@ -18263,7 +18263,7 @@ fn layout_multicol_element(
          runs: &mut Vec<TextRun>,
          next_group: &mut usize,
          atoms: &mut Vec<FragmentAtom>| {
-            flush_line(line, runs, 0.0, col_width, style.text_align);
+            flush_line(line, runs, 0.0, col_width, style.text_align.last_line());
             let placed: Vec<Rc<LayoutBox>> = line.placed.drain(..).map(Rc::new).collect();
             if !runs.is_empty() || !placed.is_empty() {
                 let bands = collect_line_bands(runs, &placed, 0.0, line.y, line_height);
@@ -27867,7 +27867,7 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
                 text,
                 self.content_x,
                 self.content_width,
-                self.block_style.text_align,
+                self.block_style.text_align.last_line(),
             );
             line.open_inlines.clear();
             self.children.extend(line.placed.drain(..).map(Rc::new));
@@ -28011,7 +28011,7 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
                 inline_text,
                 0.0,
                 self.col_width,
-                self.block_style.text_align,
+                self.block_style.text_align.last_line(),
             );
             inline_line.open_inlines.clear();
             let placed: Vec<Rc<LayoutBox>> = inline_line.placed.drain(..).map(Rc::new).collect();
@@ -28152,7 +28152,7 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
             text,
             context.content_x,
             context.content_width,
-            context.align,
+            context.align.last_line(),
         );
     } else {
         line.y += context.line_height;
@@ -30148,6 +30148,8 @@ fn flush_line_inner(
     let end = (available - line.used).max(0.0);
     if truncated || clamp.as_ref().is_some_and(|clamp| clamp.cuts_this_line()) {
         truncate_with_ellipsis(line, available);
+    } else if align == TextAlign::Justify {
+        justify_spaces(line, end);
     }
     // overflowing lines start-align even after text-overflow: ellipsis shortens them
     let start = if truncated {
@@ -30526,6 +30528,65 @@ fn reversed_for_display(text: &str) -> String {
         }
     }
     lead.to_string() + &clusters.into_iter().rev().collect::<String>()
+}
+
+// shares the room a line leaves among the spaces between its words, where its text runs left to
+// right
+fn justify_spaces(line: &mut InlineLine, room: f32) {
+    let holds_text =
+        |fragment: &InlineFragment| fragment.atomic.is_some() || !fragment.text.trim().is_empty();
+    if line.rtl || line.fragments.iter().any(|fragment| fragment.level > 0) {
+        return;
+    }
+    let shown = line.fragments.iter().position(holds_text);
+    let last = line.fragments.iter().rposition(holds_text);
+    let (Some(first), Some(last)) = (shown, last) else {
+        return;
+    };
+    let leads = |index: usize, fragment: &InlineFragment| {
+        (first + 1..=last).contains(&index) && fragment.text.starts_with(' ')
+    };
+    let trails = |index: usize, fragment: &InlineFragment| {
+        (first..last).contains(&index) && fragment.text.len() > 1 && fragment.text.ends_with(' ')
+    };
+    let spaces: usize = line
+        .fragments
+        .iter()
+        .enumerate()
+        .map(|(index, it)| usize::from(leads(index, it)) + usize::from(trails(index, it)))
+        .sum();
+    if spaces == 0 || room <= 0.0 {
+        return;
+    }
+    let extra = room / spaces as f32;
+    let mut fragments = Vec::with_capacity(line.fragments.len() + spaces);
+    for (index, mut fragment) in std::mem::take(&mut line.fragments).into_iter().enumerate() {
+        if trails(index, &fragment) {
+            fragment.width += extra;
+        }
+        if leads(index, &fragment) {
+            // the space becomes a run of its own, so that a line under the text spans it
+            let width = measure_text(
+                " ",
+                fragment.font_stack,
+                fragment.font_size,
+                fragment.font,
+                fragment.letter_spacing,
+            );
+            let word = fragment.text.split_off(1);
+            fragments.push(InlineFragment {
+                text: " ".to_string(),
+                width: width + extra,
+                source_len: 0,
+                ..clone_text_fragment(&fragment)
+            });
+            fragment.text = word;
+            fragment.width = (fragment.width - width).max(0.0);
+        }
+        fragments.push(fragment);
+    }
+    line.fragments = fragments;
+    line.used += room;
 }
 
 // cuts a line that overflows its clipping block where an ellipsis still fits, and ends it

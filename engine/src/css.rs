@@ -4098,6 +4098,7 @@ pub(crate) enum TextAlign {
     Left,
     Center,
     Right,
+    Justify,
     // the legacy values align block children too, and a table starts afresh inside them
     WebkitLeft,
     WebkitCenter,
@@ -4105,9 +4106,18 @@ pub(crate) enum TextAlign {
 }
 
 impl TextAlign {
+    // how the value aligns the last line of a paragraph, which is never justified
+    pub(crate) fn last_line(self) -> Self {
+        match self {
+            Self::Justify => Self::Start,
+            other => other,
+        }
+    }
+
     // how the value aligns the content of a line
     pub(crate) fn inline(self) -> Self {
         match self {
+            Self::Justify => Self::Start,
             Self::WebkitLeft => Self::Left,
             Self::WebkitCenter => Self::Center,
             Self::WebkitRight => Self::Right,
@@ -27524,7 +27534,8 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "-webkit-center" => TextAlign::WebkitCenter,
                 "-webkit-right" => TextAlign::WebkitRight,
                 "-webkit-left" => TextAlign::WebkitLeft,
-                "start" | "justify" => TextAlign::Start,
+                "start" => TextAlign::Start,
+                "justify" => TextAlign::Justify,
                 "end" => TextAlign::End,
                 _ => style.text_align,
             };

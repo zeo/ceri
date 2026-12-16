@@ -20950,6 +20950,31 @@ c</pre>
     }
 
     #[test]
+    fn justified_lines_fill_their_block_save_the_last_one() {
+        let mut browser = scrolling_page(
+            "<style>div { width: 100px; text-align: justify } i { display: inline-block; width: 40px; height: 5px }</style>
+            <div><i></i> <i></i> <i></i> <i></i> <i></i></div><div><i></i> <i></i><br><i></i></div>
+            <div><i></i> <i></i> <i></i><p><i></i> <i></i></p></div><div style='direction: rtl'><i></i></div>
+            <div id=text>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</div>",
+        );
+        let ends = browser.evaluate_script(
+            "const ends = [...document.querySelectorAll('i')].map(box => Math.round(box.getBoundingClientRect().right - 8));
+            [6, 12].map(index => ends.splice(index, 1, 'short')[0] < 95).join() + ' ' + ends
+                + ' ' + getComputedStyle(document.querySelector('p')).textAlign",
+        );
+        assert_eq!(
+            ends.as_deref(),
+            Ok("true,true 40,100,40,100,40,40,short,40,40,100,40,40,short,100 justify")
+        );
+        let lines = browser.evaluate_script(
+            "const range = document.createRange(); range.selectNodeContents(document.getElementById('text'));
+            const rows = new Map(); for (const box of range.getClientRects()) rows.set(box.top, Math.max(rows.get(box.top) ?? 0, box.right - 8));
+            const ends2 = [...rows.values()].map(Math.round); ends2.slice(0, -1).every(end => end === 100) + ' ' + (ends2.length > 2) + ' ' + (ends2.at(-1) < 100)",
+        );
+        assert_eq!(lines.as_deref(), Ok("true true true"));
+    }
+
+    #[test]
     fn the_columns_of_a_wrapping_flexbox_are_as_wide_as_what_is_in_them() {
         let mut browser = scrolling_page(
             "<style>.f { display: flex; flex-flow: column wrap; width: 300px; height: 50px; align-content: flex-start }
