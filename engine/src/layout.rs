@@ -3888,14 +3888,13 @@ fn resolve_single_anchor_target(
     };
     let _container_env = if !ctx.style_state.container_sizes.is_empty() {
         crate::css::push_container_env_from_map(
-            ctx.document,
-            target.node,
+            ctx.document.ancestors(target.node),
             &ctx.style_state.container_sizes,
         )
     } else {
         CONTAINERS.with(|c| {
             let map = c.borrow();
-            crate::css::push_container_env_from_map(ctx.document, target.node, &map)
+            crate::css::push_container_env_from_map(ctx.document.ancestors(target.node), &map)
         })
     };
     let custom_props =

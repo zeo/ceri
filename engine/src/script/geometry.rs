@@ -1724,7 +1724,9 @@ impl ScriptRuntime {
                     crate::css::Shared::from_value(crate::layout::take_layout_containers());
                 if measured != state.container_sizes {
                     state.container_sizes = measured;
-                    layout = self.run_layout(&inputs, &state);
+                    if inputs.stylesheet.has_container_queries() {
+                        layout = self.run_layout(&inputs, &state);
+                    }
                 }
             }
             let motion = crate::css::pop_motion(outer_motion);
@@ -2519,13 +2521,7 @@ impl ScriptRuntime {
         {
             drop(self.measure());
         }
-        // container units read the containers around the element as last laid out
-        self.with_styles_as_laid_out(|stylesheet, document, state| {
-            let _containers = scope.and_then(|node| {
-                crate::css::push_container_env_from_map(document, node, &state.container_sizes)
-            });
-            work(stylesheet, document, state)
-        })
+        self.with_styles_as_laid_out(work)
     }
 
     fn in_size_container(&mut self, node: NodeId) -> bool {
@@ -2574,7 +2570,7 @@ impl ScriptRuntime {
             },
             |measured| measured.state.container_sizes.clone(),
         );
-        crate::css::push_container_env_from_map(&self.document.borrow(), node, &containers)
+        crate::css::push_container_env_from_map(self.document.borrow().ancestors(node), &containers)
     }
 
     fn root_metrics(
@@ -2805,6 +2801,8 @@ impl ScriptRuntime {
             blockified,
             grid_item,
             undisplayed,
+            sized: pseudo.is_some()
+                || takes_size(&self.document.borrow(), node, &style, blockified),
         };
         // a box that is not laid out still snaps its border widths to device pixels
         let fonts = crate::font::use_fonts(
@@ -3074,10 +3072,12 @@ impl ScriptRuntime {
                 let computed = stylesheet
                     .computed_style(document, node, state)
                     .map(Box::new)?;
-                let parent = (property == "display" || property.starts_with("margin-"))
-                    .then(|| parent_display(stylesheet, document, node, state))
-                    .flatten();
-                let item = property == "display" && is_flex_or_grid(parent);
+                let parent = (matches!(property, "display" | "width" | "height")
+                    || property.starts_with("margin-"))
+                .then(|| parent_display(stylesheet, document, node, state))
+                .flatten();
+                let item =
+                    matches!(property, "display" | "width" | "height") && is_flex_or_grid(parent);
                 let undisplayed =
                     matches!(
                         property,
@@ -3155,6 +3155,7 @@ impl ScriptRuntime {
                 blockified,
                 grid_item,
                 undisplayed,
+                sized: takes_size(&self.document.borrow(), node, &style, blockified),
             };
             let _fonts = crate::font::use_fonts(
                 self.layout_inputs.as_ref()?.borrow().fonts.clone(),
@@ -4313,6 +4314,30 @@ struct ComputedInputs<'a> {
     grid_item: bool,
     // display: none on it or an ancestor, the one way browsers leave an element without a box
     undisplayed: bool,
+    // width and height apply to it, which they do not to an inline box that is not replaced
+    sized: bool,
+}
+
+fn takes_size(document: &Document, node: NodeId, style: &Style, blockified: bool) -> bool {
+    style.display != crate::Display::Inline
+        || blockified
+        || document.element(node).is_some_and(|element| {
+            matches!(
+                element.name.as_str(),
+                "img"
+                    | "canvas"
+                    | "video"
+                    | "audio"
+                    | "iframe"
+                    | "embed"
+                    | "object"
+                    | "svg"
+                    | "input"
+                    | "select"
+                    | "textarea"
+                    | "button"
+            )
+        })
 }
 
 fn undisplayed_ancestor(
@@ -4380,6 +4405,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         blockified,
         grid_item,
         undisplayed,
+        sized,
     } = *inputs;
     let border = geometry.map_or_else(|| used_border(style), |geometry| geometry.border);
     let border_widths = [border.top, border.right, border.bottom, border.left];
@@ -4480,7 +4506,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .line_height
             .resolve(font_size, font_size)
             .map_or_else(|| "normal".to_string(), px),
-        "width" | "height" => match geometry {
+        "width" | "height" => match geometry.filter(|_| sized) {
             Some(geometry) => {
                 let (extent, edges) = if property == "width" {
                     (
@@ -4502,7 +4528,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             }
             // a displayed element that layout left without a box reads auto rather than a size
             // it does not have
-            None if !undisplayed => "auto".to_string(),
+            None if !undisplayed && sized => "auto".to_string(),
             None if style.stretched[usize::from(property == "height")] => "stretch".to_string(),
             // with no box the resolved value is the computed one
             None => match style.content_size[usize::from(property == "height")] {

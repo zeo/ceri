@@ -2424,35 +2424,30 @@ pub(crate) fn push_container_environment(
     ActiveContainerEnvironment { previous }
 }
 
+// the query containers among the given nodes, nearest first, as a layout recorded them;
+// with none of them a container, container units fall back to the viewport
 pub(crate) fn push_container_env_from_map(
-    document: &Document,
-    node: NodeId,
+    chain: impl IntoIterator<Item = NodeId>,
     containers: &BTreeMap<NodeId, crate::media::ContainerSize>,
 ) -> Option<ActiveContainerEnvironment> {
     if containers.is_empty() {
         return None;
     }
     let mut cenv = ContainerQueryEnv::default();
-    let mut found = false;
-    for anc in document.ancestors(node) {
+    for anc in chain {
         if let Some(size) = containers.get(&anc) {
             if cenv.width.is_none() {
                 cenv.width = Some(size.width.max(0.0));
                 cenv.inline = Some(size.width.max(0.0));
-                found = true;
             }
             if size.both_axes && cenv.height.is_none() {
                 cenv.height = Some(size.height.max(0.0));
                 cenv.block = Some(size.height.max(0.0));
-                found = true;
             }
             if cenv.width.is_some() && cenv.height.is_some() {
                 break;
             }
         }
-    }
-    if !found {
-        return None;
     }
     let next = intern_container_env(cenv);
     let previous = CONTAINER_ENV.with(|current| current.replace(next));
@@ -13056,6 +13051,8 @@ impl Stylesheet {
         let mut text = SharedText::default();
         let mut computed = None;
         for current in chain {
+            let _containers =
+                push_container_env_from_map(document.ancestors(current), &state.container_sizes);
             let style = self.style_for(StyleContext {
                 document,
                 node: current,
@@ -13088,6 +13085,10 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Option<(Style, f32)> {
         let (parent, parent_font_size) = self.computed_style(document, node, state)?;
+        let _containers = push_container_env_from_map(
+            std::iter::once(node).chain(document.ancestors(node)),
+            &state.container_sizes,
+        );
         let style = self.style_for(StyleContext {
             document,
             node,

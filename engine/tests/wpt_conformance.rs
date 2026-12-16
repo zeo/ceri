@@ -11888,11 +11888,11 @@ mod container_queries_l3_style_and_cq_units {
     fn computed_styles_read_cq_units_against_the_container_without_container_rules() {
         let html = r#"<!doctype html><html><head><style>
             body { margin: 0; font: 16px sans-serif; }
-            .c { container-type: inline-size; width: 200px; }
+            .c { container-type: inline-size; width: 200px; font-size: 5cqw; }
             h1 { margin: 0; font-size: min(10cqw, 6rem); letter-spacing: -.02em; }
             #p { padding-left: 5cqw; width: 50cqw; margin-top: 2cqi; }
         </style></head><body>
-            <div class="c"><h1 id="h">Heading</h1><div id="p">x</div></div>
+            <div class="c"><h1 id="h">Heading</h1><div id="p">x</div><span id="s">s</span></div>
             <h1 id="o">Outside</h1>
             <div id="out"></div>
             <script>
@@ -11904,17 +11904,45 @@ mod container_queries_l3_style_and_cq_units {
                     read("h", ["fontSize", "letterSpacing"]),
                     read("p", ["paddingLeft", "width", "marginTop"]),
                     read("o", ["fontSize", "letterSpacing"]),
+                    read("s", ["fontSize"]),
                 ].join(",");
             </script>
         </body></html>"#;
 
         let mut host = open_host(html, VIEWPORT);
         let _ = render_frame(&mut host);
-        // the 400px viewport sizes the heading outside, a 200px container the ones inside
+        // the 400px viewport sizes the heading outside and the container's own font, a 200px
+        // container the ones inside
         assert_eq!(
             text_of(&mut host, "out"),
-            "20px -0.4px,10px 100px 4px,40px -0.8px"
+            "20px -0.4px,10px 100px 4px,40px -0.8px,20px"
         );
+    }
+
+    #[test]
+    fn an_inline_box_reports_its_computed_width_and_height() {
+        let html = r#"<!doctype html><html><body>
+            <b id="a" style="width: 5px; height: 7px">bold</b><span id="b">text</span>
+            <span id="c" style="width: 50%">t</span>
+            <div style="display: flex"><span id="d" style="width: 30px">flex</span></div>
+            <span id="e" style="float: left; width: 8px">fl</span>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent = [..."abcde"]
+                    .map((id) => {
+                        const style = getComputedStyle(document.getElementById(id));
+                        return style.width + " " + style.height;
+                    })
+                    .join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let out = text_of(&mut host, "out");
+        // width and height do not apply to an inline box, so it reads them as declared
+        assert!(out.starts_with("5px 7px,auto auto,50% auto,30px "), "{out}");
+        assert!(out.contains(",8px "), "{out}");
     }
 
     #[test]

@@ -4235,8 +4235,10 @@ impl Browser {
                     let measured = Shared::from_value(crate::layout::take_layout_containers());
                     if measured != style_state.container_sizes {
                         style_state.container_sizes = measured;
-                        page.populate_custom_properties(&document, &mut style_state);
-                        layout = build_layout(&document, stylesheet, viewport, &style_state);
+                        if stylesheet.has_container_queries() {
+                            page.populate_custom_properties(&document, &mut style_state);
+                            layout = build_layout(&document, stylesheet, viewport, &style_state);
+                        }
                     }
                 }
                 let motion = crate::css::take_motion();
@@ -17355,7 +17357,7 @@ rustup</i></span></p>
             (
                 "color: red /* ; */; width: 5px",
                 "return [...style] + computed.width",
-                "color,widthauto / color: red /* ; */; width: 5px",
+                "color,width5px / color: red /* ; */; width: 5px",
             ),
             (
                 "margin: 0px",
