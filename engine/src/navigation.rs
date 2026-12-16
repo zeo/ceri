@@ -17030,6 +17030,39 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn the_root_or_the_body_says_which_bars_the_page_has() {
+        let mut browser = scrolling_page("<div style='width: 600px; height: 900px'></div>");
+        let mut sizes = |html: &str, body: &str| {
+            browser
+                .evaluate_script(&format!(
+                    "{{ const root = document.documentElement; root.style.cssText = '{html}'; document.body.style.cssText = '{body}'; scrollTo(50, 60); [400 - root.clientWidth, 300 - root.clientHeight, scrollX, scrollY].join(' ') }}"
+                ))
+                .expect("the page should measure")
+        };
+        assert_eq!(sizes("", ""), "15 15 50 60");
+        assert_eq!(sizes("", "overflow: hidden"), "0 0 50 60");
+        assert_eq!(sizes("", "overflow-x: hidden"), "15 0 50 60");
+        assert_eq!(sizes("", "overflow-x: clip"), "15 0 50 60");
+        assert_eq!(sizes("overflow-x: hidden", ""), "15 0 50 60");
+        assert_eq!(sizes("", "overflow-y: hidden"), "0 15 50 60");
+        browser
+            .evaluate_script("document.body.style.cssText = 'overflow: hidden'; scrollTo(0, 0)")
+            .expect("the page should lock");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        assert!(
+            browser
+                .layout(viewport)
+                .expect("the page should lay out")
+                .scroll_target(50.0, 50.0, (0.0, 40.0))
+                .is_none(),
+            "a wheel moves nothing on a locked page"
+        );
+    }
+
+    #[test]
     fn a_grid_area_stretches_the_controls_and_tables_in_it() {
         let mut browser = scrolling_page(
             "<div style='display: grid; grid-template-columns: 90px 117px'>

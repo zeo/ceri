@@ -2165,7 +2165,7 @@ pub fn layout_with_state(
         placement: None,
         font_size: 16.0,
         overflow: Overflow::Visible,
-        overflow_axes: [Overflow::Visible; 2],
+        overflow_axes: viewport_overflow(document, stylesheet, style_state),
         visible: true,
         pointer_events: true,
         selectable: true,
@@ -6714,10 +6714,10 @@ pub(crate) fn thumb_placement(
 
 // the axes a user can scroll with a wheel or scrollbar; hidden ones scroll only from script
 fn user_scroll_axes(layout: &LayoutBox) -> [bool; 2] {
-    if layout.is_document() {
-        return [true, true];
-    }
-    layout.overflow_axes.map(|axis| axis == Overflow::Auto)
+    let is_document = layout.is_document();
+    layout
+        .overflow_axes
+        .map(|axis| axis == Overflow::Auto || is_document && axis == Overflow::Visible)
 }
 
 // how far a user can scroll a box on each axis, zero for boxes that are not scroll containers
@@ -9360,6 +9360,50 @@ fn layout_element_fresh(mut input: ElementLayoutInput<'_, '_>) -> Option<LayoutB
     layout_element_fresh_with_style(input, &style)
 }
 
+// the overflow an element that may give its own to the viewport was styled with
+fn offered_overflow(
+    document: &Document,
+    node: NodeId,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+) -> [Overflow; 2] {
+    let parent = ParentStyle {
+        font_size: 16.0,
+        color: Color::BLACK,
+        weight: FontWeight::NORMAL,
+        text: SharedText::default(),
+        opacity: 1.0,
+    };
+    stylesheet
+        .style_for(Subject::new(document, node).style_context(&parent, style_state))
+        .overflow_axes()
+}
+
+// what the viewport does with the page past its edges: as the root element says, or the body
+// where that one says nothing
+fn viewport_overflow(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+) -> [Overflow; 2] {
+    let named = |node: &NodeId, name: &str| document.element(*node).is_some_and(|e| e.name == name);
+    let Some(html) = document
+        .document_element()
+        .filter(|node| named(node, "html"))
+    else {
+        return [Overflow::Visible; 2];
+    };
+    let own = offered_overflow(document, html, stylesheet, style_state);
+    match document.body() {
+        Some(body)
+            if own == [Overflow::Visible; 2] && document.parent_element(body) == Some(html) =>
+        {
+            offered_overflow(document, body, stylesheet, style_state)
+        }
+        _ => own,
+    }
+}
+
 fn viewport_propagated_style(
     node: Subject<'_>,
     stylesheet: &Stylesheet,
@@ -9380,19 +9424,7 @@ fn viewport_propagated_style(
         && doc.document_element().is_some_and(|html| {
             doc.parent_element(id) == Some(html)
                 && doc.element(html).is_some_and(|e| e.name == "html")
-                && stylesheet
-                    .style_for(Subject::new(doc, html).style_context(
-                        &ParentStyle {
-                            font_size: 16.0,
-                            color: Color::BLACK,
-                            weight: FontWeight::NORMAL,
-                            text: SharedText::default(),
-                            opacity: 1.0,
-                        },
-                        style_state,
-                    ))
-                    .overflow_axes()
-                    == [Overflow::Visible; 2]
+                && offered_overflow(doc, html, stylesheet, style_state) == [Overflow::Visible; 2]
         });
     if !is_html && !is_body {
         return (style, false);
