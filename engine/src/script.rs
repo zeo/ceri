@@ -659,6 +659,29 @@ fn window_names(element: &crate::dom::Element) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
+// a form's controls, or the listed elements inside a fieldset
+fn controls_of(document: &crate::dom::Document, owner: NodeId) -> Vec<NodeId> {
+    document.form_controls(owner).unwrap_or_else(|| {
+        document
+            .descendants(owner)
+            .filter(|&node| {
+                document.element(node).is_some_and(|element| {
+                    matches!(
+                        element.name.as_str(),
+                        "button"
+                            | "fieldset"
+                            | "input"
+                            | "object"
+                            | "output"
+                            | "select"
+                            | "textarea"
+                    )
+                })
+            })
+            .collect()
+    })
+}
+
 impl LiveQuery {
     fn nodes(&self, document: &crate::dom::Document) -> Vec<NodeId> {
         let elements_under = |root: NodeId, keep: &dyn Fn(&crate::dom::Element) -> bool| {
@@ -679,10 +702,8 @@ impl LiveQuery {
             Self::Name(root, name) => elements_under(*root, &|element| {
                 element.attr("name") == Some(name.as_str())
             }),
-            Self::FormControls(form) => document.form_controls(*form).unwrap_or_default(),
-            Self::FormNamed(form, name) => document
-                .form_controls(*form)
-                .unwrap_or_default()
+            Self::FormControls(form) => controls_of(document, *form),
+            Self::FormNamed(form, name) => controls_of(document, *form)
                 .into_iter()
                 .filter(|&control| {
                     document.attribute(control, "id") == Some(name)
@@ -7920,7 +7941,14 @@ impl ScriptRuntime {
 
     // the first element of a collection whose id, or name attribute, is the name
     fn named_item(&self, list: &NodeListData, name: &str) -> Option<Value> {
-        if let Some(form) = list.controls_of() {
+        // a fieldset's elements are a plain collection, where a form's give radio groups
+        if let Some(form) = list.controls_of()
+            && self
+                .document
+                .borrow()
+                .element(form)
+                .is_some_and(|element| element.name == "form")
+        {
             return self.form_named_control(form, name);
         }
         if name.is_empty() {

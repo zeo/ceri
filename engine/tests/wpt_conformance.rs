@@ -11920,6 +11920,34 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_fieldset_lists_the_controls_inside_it() {
+        let html = r#"<!doctype html><html><body>
+            <form><fieldset id="f"><legend>l</legend><input name="a"><div><select id="s"></select></div>
+            <fieldset id="inner"><button name="b"></button></fieldset><output></output><p>text</p></fieldset></form>
+            <div id="out"></div>
+            <script>
+                const set = document.getElementById("f");
+                const before = set.elements.length;
+                set.append(document.createElement("textarea"));
+                document.getElementById("out").textContent = [
+                    before,
+                    [...set.elements].map((e) => e.localName).join(" "),
+                    set.elements.a.localName,
+                    document.getElementById("inner").elements.length,
+                    set.elements instanceof HTMLCollection,
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "5,input select fieldset button output textarea,input,1,true"
+        );
+    }
+
+    #[test]
     fn a_fieldset_holds_its_legend_in_its_top_border() {
         let html = r#"<!doctype html><html><body>
             <style>fieldset { width: 200px } legend div, .c { width: 40px; height: 20px } .c { height: 10px }</style>

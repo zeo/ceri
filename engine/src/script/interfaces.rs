@@ -996,6 +996,7 @@ static INTERFACES: &[Interface] = &[
             ("name", Attr("name")),
             ("type", ReadOnly),
             ("disabled", Flag("disabled")),
+            ("elements", ReadOnly),
         ],
     },
     Interface {
