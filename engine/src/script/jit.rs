@@ -4638,7 +4638,10 @@ unsafe fn try_fast_leaf_string(
                     }
                 }
             }
-            super::strings::StringMethod::CharCodeAt if count_usize <= 1 => {
+            method @ (super::strings::StringMethod::CharCodeAt
+            | super::strings::StringMethod::CodePointAt)
+                if count_usize <= 1 =>
+            {
                 if let Value::String(text) = &*stack_ptr.add(return_base) {
                     let idx_opt = if count_usize == 0 {
                         Some(0.0)
@@ -4650,22 +4653,43 @@ unsafe fn try_fast_leaf_string(
                         }
                     };
                     if let Some(idx) = idx_opt {
-                        let code_opt = if idx < 0.0 || idx >= text.len() as f64 {
-                            // UTF-16 length is <= UTF-8 byte length so idx >= text.len() is always out of range
-                            Some(f64::NAN)
-                        } else if idx == 0.0 && text.as_bytes()[0] < 0x80 {
-                            Some(f64::from(text.as_bytes()[0]))
-                        } else if text.is_ascii_fast() {
-                            Some(f64::from(text.as_bytes()[idx as usize]))
+                        let point = matches!(method, super::strings::StringMethod::CodePointAt);
+                        let missing = if point {
+                            Value::Undefined
                         } else {
-                            None
+                            Value::Number(f64::NAN)
                         };
-                        if let Some(code) = code_opt {
-                            std::ptr::read(stack_ptr.add(return_base)).fast_drop();
-                            std::ptr::write(stack_ptr.add(return_base), Value::Number(code));
-                            ctx.sp = stack_ptr.add(return_base + 1);
-                            return true;
-                        }
+                        let result = if idx < 0.0 || idx >= text.len() as f64 {
+                            // UTF-16 length is <= UTF-8 byte length so idx >= text.len() is always out of range
+                            missing
+                        } else if text.is_ascii_fast() {
+                            Value::Number(f64::from(text.as_bytes()[idx as usize]))
+                        } else {
+                            let units = text.utf16_shared();
+                            let index = idx as usize;
+                            match units.get(index) {
+                                None => missing,
+                                Some(&unit)
+                                    if point
+                                        && (0xd800..0xdc00).contains(&unit)
+                                        && units
+                                            .get(index + 1)
+                                            .is_some_and(|low| (0xdc00..0xe000).contains(low)) =>
+                                {
+                                    let low = units[index + 1];
+                                    Value::Number(f64::from(
+                                        0x10000
+                                            + ((u32::from(unit) - 0xd800) << 10)
+                                            + (u32::from(low) - 0xdc00),
+                                    ))
+                                }
+                                Some(&unit) => Value::Number(f64::from(unit)),
+                            }
+                        };
+                        std::ptr::read(stack_ptr.add(return_base)).fast_drop();
+                        std::ptr::write(stack_ptr.add(return_base), result);
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
                     }
                 }
             }
@@ -5302,6 +5326,7 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
             SM::Slice
             | SM::Substring
             | SM::CharCodeAt
+            | SM::CodePointAt
             | SM::CharAt
             | SM::Trim
             | SM::LocaleCompare
@@ -14461,6 +14486,29 @@ mod tests {
             })
             .sum();
         assert_eq!(out, expected.to_string());
+    }
+
+    #[test]
+    fn jit_reads_code_units_and_points_of_non_ascii_strings() {
+        let out = run_js(
+            r#"
+            function reads(s) {
+                const r = [];
+                for (let i = -1; i <= s.length; i++) r.push(s.charCodeAt(i), s.codePointAt(i));
+                return r.join();
+            }
+            const long = "a\u00e9\u{1f600}" + "x".repeat(70), short = "\u00e9\u{1f600}";
+            const first = [reads(long), reads(short)];
+            let same = true;
+            for (let i = 0; i < 200; i++) same = same && reads(long) === first[0] && reads(short) === first[1];
+            document.getElementById("out").textContent = same + " " + first[0].split(",").slice(0, 12).join() + " " + first[1];
+            "#,
+        )
+        .expect("jit script");
+        assert_eq!(
+            out,
+            "true NaN,,97,97,233,233,55357,128512,56832,56832,120,120 NaN,,233,233,55357,128512,56832,56832,NaN,"
+        );
     }
 
     #[test]
