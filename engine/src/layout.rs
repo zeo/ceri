@@ -2179,8 +2179,9 @@ struct FlexLayoutInput<'a> {
     relative_basis: RelativeBasis,
     mode: LayoutMode,
     track_viewport: bool,
-    // a fieldset's legend, which it lays out over its border rather than among its items
-    legend: Option<NodeId>,
+    // a fieldset's legend, which it lays out over its border rather than among its items, and
+    // the gap it leaves there
+    legend: Option<(NodeId, (f32, f32, f32))>,
 }
 
 struct GridItem<'a> {
@@ -2229,8 +2230,9 @@ struct GridLayoutInput<'a> {
     relative_basis: RelativeBasis,
     mode: LayoutMode,
     track_viewport: bool,
-    // a fieldset's legend, which it lays out over its border rather than among its items
-    legend: Option<NodeId>,
+    // a fieldset's legend, which it lays out over its border rather than among its items, and
+    // the gap it leaves there
+    legend: Option<(NodeId, (f32, f32, f32))>,
 }
 
 #[derive(Clone)]
@@ -2268,11 +2270,13 @@ struct ContainingBlock {
 // absolutely positioned descendants place and size themselves against the padding box
 fn padding_block(layout: &LayoutBox) -> ContainingBlock {
     let border = layout.border.widths;
+    // a fieldset's legend takes the top of it, twice the shift its border is drawn down by
+    let legend = layout.legend_gap().map_or(0.0, |(shift, ..)| shift * 2.0);
     ContainingBlock {
         x: layout.rect.x + border.left,
-        y: layout.rect.y + border.top,
+        y: layout.rect.y + border.top + legend,
         width: (layout.rect.width - border.left - border.right).max(0.0),
-        height: (layout.rect.height - border.top - border.bottom).max(0.0),
+        height: (layout.rect.height - border.top - border.bottom - legend).max(0.0),
     }
 }
 
@@ -10450,43 +10454,50 @@ fn layout_element_with_clamp(
     };
     // a fieldset's legend sits over its top border, which grows to hold it, and the content
     // starts below it
-    let legend = (name == "fieldset")
-        .then(|| {
-            let parent = ParentStyle {
-                font_size,
-                color: style.color,
-                weight: style.font_weight,
-                text: parent.text.child(style),
-                opacity: 1.0,
-            };
-            rendered_legend(
-                node,
-                &parent,
-                content_width,
-                (stylesheet, style_state),
-                (viewport, descendant_block, track_viewport),
-            )
-        })
-        .flatten()
-        .map(|(mut legend, legend_style)| {
-            let margin = legend.margin;
-            let free = (content_width - legend.rect.width - margin.left - margin.right).max(0.0);
-            let lead = match (
-                legend_style.margin.left == Length::Auto,
-                legend_style.margin.right == Length::Auto,
-            ) {
-                (true, true) => free / 2.0,
-                (true, false) => free,
-                _ => 0.0,
-            };
-            // the top margin is left out, as browsers do
-            let outer_height = legend.rect.height + margin.bottom;
-            let x = content_x + lead + margin.left;
-            let y = rect.y + ((border.top - outer_height) / 2.0).max(0.0);
-            let shift = (x - legend.rect.x, y - legend.rect.y);
-            translate_layout_box(&mut legend, shift.0, shift.1);
-            (legend, outer_height)
-        });
+    // the layouts that keep it apart are block, flex and grid in horizontal text
+    let legend = (name == "fieldset"
+        && !style.writing_mode.is_vertical()
+        && !style.is_multicol()
+        && !matches!(
+            style.display,
+            Display::Table | Display::InlineTable | Display::Ruby
+        ))
+    .then(|| {
+        let parent = ParentStyle {
+            font_size,
+            color: style.color,
+            weight: style.font_weight,
+            text: parent.text.child(style),
+            opacity: 1.0,
+        };
+        rendered_legend(
+            node,
+            &parent,
+            content_width,
+            (stylesheet, style_state),
+            (viewport, descendant_block, track_viewport),
+        )
+    })
+    .flatten()
+    .map(|(mut legend, legend_style)| {
+        let margin = legend.margin;
+        let free = (content_width - legend.rect.width - margin.left - margin.right).max(0.0);
+        let lead = match (
+            legend_style.margin.left == Length::Auto,
+            legend_style.margin.right == Length::Auto,
+        ) {
+            (true, true) => free / 2.0,
+            (true, false) => free,
+            _ => 0.0,
+        };
+        // the top margin is left out, as browsers do
+        let outer_height = legend.rect.height + margin.bottom;
+        let x = content_x + lead + margin.left;
+        let y = rect.y + ((border.top - outer_height) / 2.0).max(0.0);
+        let shift = (x - legend.rect.x, y - legend.rect.y);
+        translate_layout_box(&mut legend, shift.0, shift.1);
+        (legend, outer_height)
+    });
     let legend_extra = legend.as_ref().map_or(0.0, |(_, outer_height)| {
         (outer_height - border.top).max(0.0)
     });
@@ -10508,6 +10519,16 @@ fn layout_element_with_clamp(
     let explicit_height = explicit_height.map(|height| (height - legend_extra).max(0.0));
     let min_height = (min_height - legend_extra).max(0.0);
     let max_height = (max_height - legend_extra).max(0.0);
+    // and boxes placed against the fieldset start below it too
+    let descendant_block = if static_passthrough || legend_extra == 0.0 {
+        descendant_block
+    } else {
+        ContainingBlock {
+            y: descendant_block.y + legend_extra,
+            height: (descendant_block.height - legend_extra).max(0.0),
+            ..descendant_block
+        }
+    };
     if !node.replaced()
         && (matches!(
             style.display,
@@ -10539,13 +10560,19 @@ fn layout_element_with_clamp(
                 mode,
                 track_viewport,
             ),
-            legend_node,
+            legend_node.zip(legend_cut),
         );
         if let Some((legend, _)) = legend {
             layout.children.insert(0, Rc::new(legend));
-        }
-        if let Some(cut) = legend_cut {
-            layout.placement.get_or_insert_default().legend = Some(cut);
+            // the indices out-of-flow boxes keep of the siblings they paint before move up one
+            for child in &mut layout.children {
+                if let Some(index) = child.paints_before() {
+                    Rc::make_mut(child)
+                        .placement
+                        .get_or_insert_default()
+                        .paints_before = Some(index + 1);
+                }
+            }
         }
         return finish_rendered(layout);
     }
@@ -11221,8 +11248,9 @@ fn layout_element_with_clamp(
     if let Some(clamp) = clamp {
         clamp.bottom.set(Some(rect.bottom()));
     }
-    let mut layout = finish_block_layout_box(BlockBoxFinish {
+    let layout = finish_block_layout_box(BlockBoxFinish {
         node,
+        legend_cut,
         name,
         style,
         stylesheet,
@@ -11259,9 +11287,6 @@ fn layout_element_with_clamp(
         viewport,
         track_viewport,
     });
-    if let Some(cut) = legend_cut {
-        layout.placement.get_or_insert_default().legend = Some(cut);
-    }
     finish_rendered(layout)
 }
 
@@ -11486,7 +11511,7 @@ fn layout_special_display_element(
         LayoutMode,
         bool,
     ),
-    legend: Option<NodeId>,
+    legend: Option<(NodeId, (f32, f32, f32))>,
 ) -> LayoutBox {
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         return layout_flex_element(FlexLayoutInput {
@@ -11559,6 +11584,8 @@ fn layout_special_display_element(
 
 struct BlockBoxFinish<'a> {
     node: Subject<'a>,
+    // a fieldset's legend gap, which its absolute children are placed below
+    legend_cut: Option<(f32, f32, f32)>,
     name: &'a str,
     style: &'a Style,
     stylesheet: &'a Stylesheet,
@@ -11636,6 +11663,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         relative_basis,
         viewport,
         track_viewport,
+        legend_cut,
     } = input;
     let part_style = |pseudo: PseudoElement| {
         stylesheet.style_for(StyleContext {
@@ -11848,6 +11876,9 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
     }
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
+    if let Some(cut) = legend_cut {
+        layout.placement.get_or_insert_default().legend = Some(cut);
+    }
     let positioned_block = positioned_block_of(&layout, style, padding, content_width);
     append_positioned_with_static_to(
         &mut layout,
@@ -12898,7 +12929,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     run.push((text_node, value));
                 }
             }
-            Child::Element(child) if legend == Some(child.node) => {}
+            Child::Element(child) if legend.is_some_and(|(node, _)| node == child.node) => {}
             Child::Element(child)
                 if child.name() == "br" && (!run.is_empty() || pending_text.is_some()) =>
             {
@@ -13770,6 +13801,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     }
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
+    if let Some((_, cut)) = legend {
+        layout.placement.get_or_insert_default().legend = Some(cut);
+    }
     let positioned_block = positioned_block_of(&layout, style, padding, content_width);
     let content_box = Rect {
         x: layout.rect.x + border.left + padding.left,
@@ -13990,7 +14024,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     run.push((text_node, value));
                 }
             }
-            Child::Element(child) if legend == Some(child.node) => {}
+            Child::Element(child) if legend.is_some_and(|(node, _)| node == child.node) => {}
             Child::Element(child)
                 if child.name() == "br" && (!run.is_empty() || pending_text.is_some()) =>
             {
@@ -14922,6 +14956,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     }
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
+    if let Some((_, cut)) = legend {
+        layout.placement.get_or_insert_default().legend = Some(cut);
+    }
     let positioned_block = positioned_block_of(&layout, style, padding, content_width);
     let content_box = ContainingBlock {
         x: layout.rect.x + border.left + padding.left,

@@ -9407,6 +9407,7 @@ fn find_occluder_walk(
         && !layout_box.is_document()
         && !matches!(layout_box.tag.as_str(), "html" | "body")
     {
+        let (rect, _) = legend_cut(layout_box, rect);
         let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
         let surface = outer.inset(layout_box.border.widths);
         if box_has_opaque_background(layout_box, surface) {
@@ -9608,6 +9609,7 @@ fn find_occluders_multi_walk(
         && !layout_box.is_document()
         && !matches!(layout_box.tag.as_str(), "html" | "body")
     {
+        let (rect, _) = legend_cut(layout_box, rect);
         let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
         let surface = outer.inset(layout_box.border.widths);
         if box_has_opaque_background(layout_box, surface) {
