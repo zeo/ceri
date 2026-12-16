@@ -1719,7 +1719,7 @@ impl ScriptRuntime {
             let outer_motion = crate::css::push_motion();
             let mut layout = self.run_layout(&inputs, &state);
             // container queries read sizes from a layout, so a change in them lays out again
-            if inputs.stylesheet.has_container_queries() {
+            if inputs.stylesheet.reads_container_sizes() {
                 let measured =
                     crate::css::Shared::from_value(crate::layout::take_layout_containers());
                 if measured != state.container_sizes {
@@ -2514,12 +2514,18 @@ impl ScriptRuntime {
     ) -> Option<R> {
         let inputs = self.layout_inputs.clone()?;
         self.refresh_stylesheet();
-        if inputs.borrow().stylesheet.has_container_queries()
+        if inputs.borrow().stylesheet.reads_container_sizes()
             && scope.is_none_or(|node| self.in_size_container(node))
         {
             drop(self.measure());
         }
-        self.with_styles_as_laid_out(work)
+        // container units read the containers around the element as last laid out
+        self.with_styles_as_laid_out(|stylesheet, document, state| {
+            let _containers = scope.and_then(|node| {
+                crate::css::push_container_env_from_map(document, node, &state.container_sizes)
+            });
+            work(stylesheet, document, state)
+        })
     }
 
     fn in_size_container(&mut self, node: NodeId) -> bool {
@@ -2552,6 +2558,23 @@ impl ScriptRuntime {
             root_font_size,
             root_line_height,
         })
+    }
+
+    // container units resolve against the query containers around the node as last laid out
+    fn use_container_environment(
+        &self,
+        node: NodeId,
+    ) -> Option<crate::css::ActiveContainerEnvironment> {
+        let containers = self.measured.borrow().as_ref().map_or_else(
+            || {
+                self.layout_inputs
+                    .as_ref()
+                    .map(|inputs| inputs.borrow().extras.container_sizes.clone())
+                    .unwrap_or_default()
+            },
+            |measured| measured.state.container_sizes.clone(),
+        );
+        crate::css::push_container_env_from_map(&self.document.borrow(), node, &containers)
     }
 
     fn root_metrics(
@@ -2768,6 +2791,7 @@ impl ScriptRuntime {
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
         let _environment = self.use_viewport_environment(self.kept_root());
+        let _containers = self.use_container_environment(node);
         let _unit_font = use_unit_font(&style, font_size);
         let padding = resolve_edges(style.padding, parent_width, font_size);
         let margin = resolve_margins(style.margin, parent_width, font_size);
@@ -3106,6 +3130,7 @@ impl ScriptRuntime {
                 .flatten();
             let (padding, margin) = if needs_edges {
                 let _environment = self.use_viewport_environment(self.kept_root());
+                let _containers = self.use_container_environment(node);
                 let _unit_font = use_unit_font(&style, font_size);
                 let parent_width = self
                     .document
@@ -3183,6 +3208,7 @@ impl ScriptRuntime {
                     .and_then(|size| size.strip_suffix("px")?.parse::<f32>().ok())
                     .unwrap_or(16.0);
                 let _environment = self.use_viewport_environment(self.kept_root());
+                let _containers = self.use_container_environment(node);
                 if let Some(size) = bound_size(&value, font_size) {
                     value = size;
                 }

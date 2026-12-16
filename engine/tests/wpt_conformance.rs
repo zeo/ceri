@@ -11885,6 +11885,39 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn computed_styles_read_cq_units_against_the_container_without_container_rules() {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; font: 16px sans-serif; }
+            .c { container-type: inline-size; width: 200px; }
+            h1 { margin: 0; font-size: min(10cqw, 6rem); letter-spacing: -.02em; }
+            #p { padding-left: 5cqw; width: 50cqw; margin-top: 2cqi; }
+        </style></head><body>
+            <div class="c"><h1 id="h">Heading</h1><div id="p">x</div></div>
+            <h1 id="o">Outside</h1>
+            <div id="out"></div>
+            <script>
+                const read = (id, props) => {
+                    const style = getComputedStyle(document.getElementById(id));
+                    return props.map((prop) => style[prop]).join(" ");
+                };
+                document.getElementById("out").textContent = [
+                    read("h", ["fontSize", "letterSpacing"]),
+                    read("p", ["paddingLeft", "width", "marginTop"]),
+                    read("o", ["fontSize", "letterSpacing"]),
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // the 400px viewport sizes the heading outside, a 200px container the ones inside
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "20px -0.4px,10px 100px 4px,40px -0.8px"
+        );
+    }
+
+    #[test]
     fn cq_units_in_anchored_target_inside_query_container() {
         let html = r#"<!doctype html><html><head><style>
             * { margin: 0; padding: 0; box-sizing: border-box; }

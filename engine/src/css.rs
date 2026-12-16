@@ -2502,6 +2502,8 @@ struct StyleInputs {
     parent: (f32, Color, FontWeight, SharedText),
     environment: LayoutEnvironment,
     zero_font: UnitFont,
+    // the query container whose size container units read
+    container: u32,
 }
 
 // inputs that uniquely determine a pure style computed from a shared cascade
@@ -2519,6 +2521,8 @@ struct CascadeStyleKey {
     parent: (f32, Color, FontWeight, SharedText),
     environment: LayoutEnvironment,
     zero_font: UnitFont,
+    // the query container whose size container units read
+    container: u32,
 }
 
 impl CascadeStyleKey {
@@ -7782,6 +7786,8 @@ pub struct Stylesheet {
     has_animations: bool,
     has_custom_animations: bool,
     has_container_queries: bool,
+    // whether a rule sizes something by its query container, which script reads back
+    has_container_units: bool,
     has_style_container_queries: bool,
     has_auto_content_visibility: bool,
     has_logical_properties: bool,
@@ -10300,6 +10306,11 @@ impl Stylesheet {
                 .iter()
                 .any(|condition| matches!(condition, RuleCondition::Container(_)))
         });
+        let has_container_units = rules.iter().any(|rule| {
+            rule.declarations
+                .iter()
+                .any(|declaration| uses_container_units(&declaration.value))
+        });
         let has_style_container_queries = rules.iter().any(|rule| {
             rule.conditions.iter().any(
                 |condition| matches!(condition, RuleCondition::Container(query) if query.has_style),
@@ -10393,6 +10404,7 @@ impl Stylesheet {
             has_animations,
             has_custom_animations,
             has_container_queries,
+            has_container_units,
             has_style_container_queries,
             has_auto_content_visibility,
             has_logical_properties,
@@ -12203,6 +12215,7 @@ impl Stylesheet {
                             && seen.parent.3 == context.parent_text
                             && seen.environment == environment
                             && seen.zero_font == zero_font
+                            && seen.container == container_environment_id()
                     })
                     .map(|(_, style, wake, moving)| (style.clone(), *wake, *moving))
             }))
@@ -12232,6 +12245,7 @@ impl Stylesheet {
             ),
             environment,
             zero_font,
+            container: container_environment_id(),
         };
         let own = context.pseudo.is_none().then_some(context.node);
         let element = own.and_then(|node| context.document.element(node));
@@ -12299,6 +12313,7 @@ impl Stylesheet {
                 ),
                 environment,
                 zero_font,
+                container: container_environment_id(),
             };
             let hash = key.hash_key();
             (hash, key)
@@ -14844,6 +14859,11 @@ impl Stylesheet {
 
     pub(crate) fn has_container_queries(&self) -> bool {
         self.has_container_queries
+    }
+
+    // whether a layout writes down the size of each query container for what reads it after
+    pub(crate) fn reads_container_sizes(&self) -> bool {
+        self.has_container_queries || self.has_container_units
     }
 
     pub(crate) fn has_style_container_queries(&self) -> bool {
@@ -27990,6 +28010,24 @@ fn parse_length_unit(value: &str) -> Option<LengthTerms> {
     terms.is_finite().then_some(terms)
 }
 
+// whether a value holds a length in a container unit, as 5cqw or 2.5cqmin
+fn uses_container_units(value: &str) -> bool {
+    value.match_indices("cq").any(|(at, _)| {
+        let before = value[..at].bytes().next_back();
+        let after = &value[at + 2..];
+        let unit = ["min", "max", "w", "h", "i", "b"]
+            .into_iter()
+            .find(|unit| after.starts_with(unit));
+        before.is_some_and(|byte| byte.is_ascii_digit() || byte == b'.')
+            && unit.is_some_and(|unit| {
+                !after[unit.len()..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+    })
+}
+
 // the longest length chromium lays out, which keeps sums of lengths finite
 const MOST_LENGTH: f32 = 33_554_428.0;
 
@@ -36111,6 +36149,21 @@ mod tests {
             parent_weight,
             ..context(&placed, &StyleState::default())
         })
+    }
+
+    #[test]
+    fn container_units_are_told_from_words_that_hold_cq() {
+        for value in [
+            "5cqw",
+            "calc(100% - 2.5cqmin)",
+            "min(14.2cqw, 6rem)",
+            "1cqi 0",
+        ] {
+            assert!(uses_container_units(value), "{value}");
+        }
+        for value in ["cqw", "--cqw", "12px", "5cqwx", "5cq"] {
+            assert!(!uses_container_units(value), "{value}");
+        }
     }
 
     #[test]

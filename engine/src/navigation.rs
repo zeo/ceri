@@ -4231,7 +4231,7 @@ impl Browser {
                 crate::css::record_motion();
                 let mut layout = build_layout(&document, stylesheet, viewport, &style_state);
                 // container queries read sizes from a layout, so a change in them lays out once more
-                if stylesheet.has_container_queries() {
+                if stylesheet.reads_container_sizes() {
                     let measured = Shared::from_value(crate::layout::take_layout_containers());
                     if measured != style_state.container_sizes {
                         style_state.container_sizes = measured;
@@ -4247,7 +4247,7 @@ impl Browser {
                 (Rc::new(layout), motion, wake_at, timeless)
             }
         };
-        if stylesheet.has_container_queries() {
+        if stylesheet.reads_container_sizes() {
             *self.container_sizes.borrow_mut() = style_state.container_sizes.clone();
         }
         page.animation_wake.set(wake_at);
