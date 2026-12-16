@@ -12115,6 +12115,24 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_column_item_takes_its_flex_basis_over_its_content_height() {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <div id="c" style="display:flex;flex-direction:column;min-height:100px;width:100px">
+                <div style="flex:0 0 50px"></div><div style="flex-basis:20px">x</div><div style="flex-shrink:0;flex-basis:30px"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent = [...document.getElementById("c").children]
+                    .map((item) => item.getBoundingClientRect().height).join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "50 20 30");
+    }
+
+    #[test]
     fn a_selection_reads_as_its_rendered_text() {
         let html = r##"<!doctype html><html><body>
             <div id="a">alpha <b>bravo</b>   charlie<br>delta<span style="display: none">hidden</span></div>

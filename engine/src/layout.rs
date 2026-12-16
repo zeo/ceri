@@ -13458,9 +13458,13 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             }
             None => None,
         };
+        // the content layout serves only an item that ends as tall as its content, which a
+        // flex-basis need not leave it
         let reuse = !row
             && available_cross.is_some()
-            && item.layout.is_some()
+            && item.layout.as_ref().is_some_and(|layout| {
+                (layout.rect.height - item.main_inner(row) - item.target).abs() <= 0.01
+            })
             && explicit_cross.is_none()
             && item.style.width == Length::Auto
             && !(!vertical
@@ -13472,8 +13476,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         - item.cross_margins(row)
                         - item.cross_inner(row))
                     .max(0.0),
-                )
-            && (item.target - item.base).abs() <= 0.01;
+                );
         if !reuse {
             item.layout = lay_out(item, Some(item.target), cross);
         }
