@@ -2345,7 +2345,6 @@ impl Tracer {
             | ObjectClass::Promise
             | ObjectClass::Path(_)
             | ObjectClass::Matrix(_)
-            | ObjectClass::Sheet(_)
             | ObjectClass::Segmenter(_)
             | ObjectClass::TypedArray(_)
             | ObjectClass::ImageBitmap(_) => {}
@@ -2434,6 +2433,7 @@ impl Tracer {
                 }
             }
             ObjectClass::FontFace(face) => face.trace(self),
+            ObjectClass::Sheet(sheet) => sheet.trace(self),
             ObjectClass::CssRule(rule) => rule.trace(self),
             ObjectClass::DisposableStack(stack) => stack.trace(self),
             ObjectClass::Stream(stream) => stream.trace(self),

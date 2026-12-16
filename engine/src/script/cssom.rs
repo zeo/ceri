@@ -6,7 +6,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::{is_primitive, plain_object};
 use super::realm::{Builder, Native};
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CssomMember {
@@ -46,16 +46,38 @@ pub(super) struct SheetState {
     rules: RefCell<Vec<String>>,
     disabled: Cell<bool>,
     media: RefCell<String>,
+    // the list cssRules answers with, once read, and the rules it was last made to hold
+    list: RefCell<Option<(ArrayHandle, Vec<(Rc<RuleState>, Value)>)>>,
+}
+
+impl SheetState {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let Some((list, rules)) = &*self.list.borrow() {
+            tracer.trace_value(&Value::Array(list.clone()));
+            for (_, rule) in rules {
+                tracer.trace_value(rule);
+            }
+        }
+    }
 }
 
 pub(super) struct RuleState {
-    text: String,
+    source: String,
+    text: OnceCell<String>,
     sheet: Value,
+    nested: OnceCell<Value>,
 }
 
 impl RuleState {
+    fn text(&self) -> &str {
+        self.text.get_or_init(|| serialize_rule(&self.source))
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         tracer.trace_value(&self.sheet);
+        if let Some(nested) = self.nested.get() {
+            tracer.trace_value(nested);
+        }
     }
 }
 
@@ -399,6 +421,7 @@ impl ScriptRuntime {
                 rules: RefCell::new(Vec::new()),
                 disabled: Cell::new(false),
                 media: RefCell::new(String::new()),
+                list: RefCell::new(None),
             })),
         ))
     }
@@ -480,16 +503,20 @@ impl ScriptRuntime {
     }
 
     fn sheet_rule_list(&self, state: &SheetState) -> Vec<String> {
+        self.with_sheet_rules(state, <[String]>::to_vec)
+    }
+
+    fn with_sheet_rules<T>(&self, state: &SheetState, read: impl FnOnce(&[String]) -> T) -> T {
         match state.owner {
             Some(node) => {
                 if let Some(rules) = self.document.borrow().cssom_rules(node) {
-                    return rules.clone();
+                    return read(rules);
                 }
                 let href = {
                     let document = self.document.borrow();
                     match document.element(node) {
                         Some(element) if element.name == "link" => element.attr("href"),
-                        _ => return split_rules(&document.text_content(node)),
+                        _ => return read(&split_rules(&document.text_content(node))),
                     }
                     .map(str::to_string)
                 };
@@ -502,13 +529,13 @@ impl ScriptRuntime {
                             if Some(reference) == href.as_ref())
                     },
                 );
-                loaded.map_or_else(Vec::new, |(_, text)| split_rules(text))
+                read(&loaded.map_or_else(Vec::new, |(_, text)| split_rules(text)))
             }
-            None => state.rules.borrow().clone(),
+            None => read(&state.rules.borrow()),
         }
     }
 
-    fn store_rules(&mut self, state: &SheetState, rules: Vec<String>) {
+    fn store_rules(&mut self, state: &SheetState, sheet: &Value, rules: Vec<String>) {
         match state.owner {
             Some(node) => self.document.borrow_mut().set_cssom_rules(node, rules),
             None => {
@@ -518,6 +545,11 @@ impl ScriptRuntime {
                     self.refresh_adopted(root);
                 }
             }
+        }
+        // a list script holds shows the rules as they are now
+        let read = state.list.borrow().is_some();
+        if read {
+            self.rule_list(state, sheet);
         }
     }
 
@@ -572,7 +604,42 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn rule_value(&self, text: &str, sheet: &Value) -> Value {
+    // the sheet's list of rules, the same list and the same rules however often it is read
+    fn rule_list(&self, state: &SheetState, sheet: &Value) -> Value {
+        let mut kept = state.list.borrow_mut();
+        let (list, rules) = kept.get_or_insert_with(|| {
+            let Value::Array(list) = Self::new_array(Vec::new()) else {
+                unreachable!("new_array makes arrays")
+            };
+            (list, Vec::new())
+        });
+        let changed = self.with_sheet_rules(state, |sources| {
+            let same =
+                |(rule, source): &(&(Rc<RuleState>, Value), &String)| rule.0.source == **source;
+            let before = rules.iter().zip(sources).take_while(same).count();
+            if before == rules.len() && before == sources.len() {
+                return false;
+            }
+            let after = (rules[before..].iter().rev())
+                .zip(sources[before..].iter().rev())
+                .take_while(same)
+                .count();
+            let added: Vec<_> = sources[before..sources.len() - after]
+                .iter()
+                .map(|source| self.rule_value(source, sheet))
+                .collect();
+            let end = rules.len() - after;
+            rules.splice(before..end, added);
+            true
+        });
+        if changed {
+            let values: Vec<Value> = rules.iter().map(|(_, rule)| rule.clone()).collect();
+            list.borrow_mut().values = values.into();
+        }
+        Value::Array(list.clone())
+    }
+
+    fn rule_value(&self, text: &str, sheet: &Value) -> (Rc<RuleState>, Value) {
         let (_, interface) = rule_kind(text);
         let prototype = self
             .intrinsics
@@ -584,18 +651,23 @@ impl ScriptRuntime {
                 || self.intrinsics.cssom.rule.clone(),
                 |(_, prototype)| prototype.clone(),
             );
-        Value::Object(new_object(JsObject::with_prototype(
+        let rule = Rc::new(RuleState {
+            source: text.to_string(),
+            text: OnceCell::new(),
+            sheet: sheet.clone(),
+            nested: OnceCell::new(),
+        });
+        let object = new_object(JsObject::with_prototype(
             Some(prototype),
-            ObjectClass::CssRule(Rc::new(RuleState {
-                text: serialize_rule(text),
-                sheet: sheet.clone(),
-            })),
-        )))
+            ObjectClass::CssRule(rule.clone()),
+        ));
+        (rule, Value::Object(object))
     }
 
     fn insert_rule(
         &mut self,
         state: &SheetState,
+        sheet: &Value,
         rule: &str,
         index: usize,
     ) -> Result<usize, ScriptError> {
@@ -623,7 +695,7 @@ impl ScriptRuntime {
             )));
         }
         rules.insert(index, single.clone());
-        self.store_rules(state, rules);
+        self.store_rules(state, sheet, rules);
         Ok(index)
     }
 
@@ -687,25 +759,28 @@ impl ScriptRuntime {
                 return Err(self.type_error("Illegal invocation"));
             };
             return Ok(match member {
-                M::RuleText => Value::String(rule.text.clone().into()),
-                M::RuleType => Value::Number(f64::from(rule_kind(&rule.text).0)),
+                M::RuleText => Value::String(rule.text().into()),
+                M::RuleType => Value::Number(f64::from(rule_kind(rule.text()).0)),
                 M::RuleSheet => rule.sheet.clone(),
-                M::GroupRules => {
-                    let body = rule
-                        .text
-                        .split_once('{')
-                        .map_or("", |(_, rest)| rest)
-                        .trim_end()
-                        .trim_end_matches('}');
-                    let values = split_rules(body)
-                        .iter()
-                        .map(|text| self.rule_value(text, &rule.sheet))
-                        .collect();
-                    Self::new_array(values)
-                }
-                M::ConditionText | M::RuleName => Value::String(rule_prelude(&rule.text).into()),
+                M::GroupRules => rule
+                    .nested
+                    .get_or_init(|| {
+                        let body = rule
+                            .text()
+                            .split_once('{')
+                            .map_or("", |(_, rest)| rest)
+                            .trim_end()
+                            .trim_end_matches('}');
+                        let values = split_rules(body)
+                            .iter()
+                            .map(|text| self.rule_value(text, &rule.sheet).1)
+                            .collect();
+                        Self::new_array(values)
+                    })
+                    .clone(),
+                M::ConditionText | M::RuleName => Value::String(rule_prelude(rule.text()).into()),
                 M::RuleMedia => {
-                    let text = rule_prelude(&rule.text);
+                    let text = rule_prelude(rule.text());
                     let length = text
                         .split(',')
                         .filter(|query| !query.trim().is_empty())
@@ -716,13 +791,13 @@ impl ScriptRuntime {
                     ])
                 }
                 M::LayerNames => Self::new_array(
-                    rule_prelude(&rule.text)
+                    rule_prelude(rule.text())
                         .split(',')
                         .map(|name| Value::String(name.trim().to_string().into()))
                         .collect(),
                 ),
                 M::RuleSelector => Value::String(
-                    rule.text
+                    rule.text()
                         .split_once('{')
                         .map_or("", |(selector, _)| selector)
                         .trim()
@@ -731,7 +806,7 @@ impl ScriptRuntime {
                 ),
                 _ => {
                     let body = rule
-                        .text
+                        .text()
                         .split_once('{')
                         .map_or("", |(_, rest)| rest)
                         .trim()
@@ -761,21 +836,16 @@ impl ScriptRuntime {
             )));
         }
         match member {
-            M::CssRules => {
-                let rules = self.sheet_rule_list(&state);
-                let values = rules
-                    .iter()
-                    .map(|rule| self.rule_value(rule, &this))
-                    .collect();
-                Ok(Self::new_array(values))
-            }
+            M::CssRules => Ok(self.rule_list(&state, &this)),
             M::InsertRule => {
                 let rule = self.coerce_string(first)?;
                 let index = match arguments.get(1) {
                     None | Some(Value::Undefined) => 0,
                     Some(index) => self.coerce_number(index.clone())?.max(0.0) as usize,
                 };
-                Ok(Value::Number(self.insert_rule(&state, &rule, index)? as f64))
+                Ok(Value::Number(
+                    self.insert_rule(&state, &this, &rule, index)? as f64,
+                ))
             }
             M::AddRule => {
                 let selector = self.coerce_string(first)?;
@@ -783,12 +853,12 @@ impl ScriptRuntime {
                     None | Some(Value::Undefined) => String::new(),
                     Some(block) => self.coerce_string(block.clone())?,
                 };
-                let length = self.sheet_rule_list(&state).len();
+                let length = self.with_sheet_rules(&state, <[String]>::len);
                 let index = match arguments.get(2) {
                     None | Some(Value::Undefined) => length,
                     Some(index) => self.coerce_number(index.clone())?.max(0.0) as usize,
                 };
-                self.insert_rule(&state, &format!("{selector} {{ {block} }}"), index)?;
+                self.insert_rule(&state, &this, &format!("{selector} {{ {block} }}"), index)?;
                 Ok(Value::Number(-1.0))
             }
             M::DeleteRule | M::RemoveRule => {
@@ -804,7 +874,7 @@ impl ScriptRuntime {
                     )));
                 }
                 rules.remove(index);
-                self.store_rules(&state, rules);
+                self.store_rules(&state, &this, rules);
                 Ok(Value::Undefined)
             }
             M::Replace | M::ReplaceSync => {
@@ -824,7 +894,7 @@ impl ScriptRuntime {
                     .into_iter()
                     .filter(|rule| !rule.starts_with("@import"))
                     .collect();
-                self.store_rules(&state, rules);
+                self.store_rules(&state, &this, rules);
                 if member == M::Replace {
                     return Ok(Value::Promise(self.fulfilled_promise(this)));
                 }
@@ -971,6 +1041,38 @@ mod tests {
         );
         assert!(
             matches!(&sheets[1], crate::dom::StylesheetSource::Cssom(text) if text == ".a { color: blue }")
+        );
+    }
+
+    #[test]
+    fn a_sheet_keeps_one_list_of_rules_and_each_rule_in_it() {
+        let document = crate::dom::Document::parse(
+            r#"<html><head><style id="s">.a { top: 0 } .b { top: 1px } @media print { .c { top: 0 } }</style></head><body></body></html>"#,
+        )
+        .expect("document should parse");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+                const sheet = document.getElementById("s").sheet;
+                const list = sheet.cssRules, [a, b, print] = list;
+                b.mark = "kept";
+                const seen = [list === sheet.cssRules, print.cssRules === print.cssRules];
+                sheet.insertRule(".d { left: 0 }", 1);
+                seen.push(list.length, list[0] === a, list[1].selectorText, list[2] === b);
+                sheet.deleteRule(0);
+                seen.push(list.length, list[0].selectorText, list[2] === print);
+                "#,
+            )
+            .expect("script should run");
+        runtime.collect_garbage();
+        assert_eq!(
+            runtime
+                .evaluate_script(
+                    "seen.push(sheet.cssRules === list, list[1].mark, list[1].cssText); seen.join('|')"
+                )
+                .unwrap(),
+            "true|true|4|true|.d|true|3|.d|true|true|kept|.b { top: 1px; }"
         );
     }
 
