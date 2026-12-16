@@ -12027,6 +12027,43 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn inert_content_takes_no_focus_and_no_pointer() {
+        let html = r##"<!doctype html><html><body style="margin: 0">
+            <div inert><button id="b" style="display: block; width: 60px; height: 30px">b</button></div>
+            <button id="c" style="display: block; width: 60px; height: 30px">c</button>
+            <dialog id="d"><button id="e">e</button></dialog>
+            <div id="out"></div>
+            <script>
+                const seen = [];
+                const b = document.getElementById("b"), c = document.getElementById("c");
+                b.addEventListener("click", () => seen.push("clicked b"));
+                document.body.addEventListener("click", (event) => seen.push("clicked " + event.target.localName));
+                b.focus();
+                seen.push(document.activeElement.localName, document.elementFromPoint(10, 10).localName);
+                seen.push(document.elementsFromPoint(10, 10).map((node) => node.localName).join("/"));
+                document.getElementById("d").showModal();
+                c.focus();
+                seen.push(document.activeElement.id);
+                document.getElementById("d").close();
+                c.focus();
+                seen.push(document.activeElement.id);
+                globalThis.seen = seen;
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::Click { x: 10.0, y: 10.0 }).unwrap();
+        host.browser_mut()
+            .evaluate_script(r#"document.getElementById("out").textContent = seen.join(" ")"#)
+            .unwrap();
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "body body body/html e c clicked body"
+        );
+    }
+
+    #[test]
     fn a_mouse_event_measures_its_offset_from_the_target_padding_edge() {
         let html = r##"<!doctype html><html><body style="margin: 0">
             <div id="t" style="margin: 30px 0 0 50px; padding: 5px; border: 3px solid; width: 100px; height: 50px"></div>

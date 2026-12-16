@@ -2864,7 +2864,7 @@ impl Browser {
         count: u32,
     ) -> Result<bool, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
-        let hit = self.layout(viewport)?.hit_test(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let Some(node) = page.runtime.click_target(hit) else {
             return Ok(false);
@@ -2900,7 +2900,7 @@ impl Browser {
         let (x, y) = self.unzoom_point(x, y);
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
         let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
-        let hit = self.layout(viewport)?.hit_test(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
         let (handled, prevented) = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             page.runtime.set_pointer_position(x, y);
@@ -3004,11 +3004,7 @@ impl Browser {
             self.fonts.clone(),
             self.effective_dpr(self.viewport.device_pixel_ratio),
         );
-        let Some(node) = self
-            .layout(viewport)
-            .ok()
-            .and_then(|layout| layout.hit_test(x, y))
-        else {
+        let Some(node) = self.input_hit(viewport, x, y).ok().flatten() else {
             return false;
         };
         let document = page.document.borrow();
@@ -3039,7 +3035,7 @@ impl Browser {
             self.fonts.clone(),
             self.effective_dpr(self.viewport.device_pixel_ratio),
         );
-        let node = self.layout(viewport).ok()?.hit_test(x, y)?;
+        let node = self.input_hit(viewport, x, y).ok()??;
         let document = page.document.borrow();
         std::iter::once(node)
             .chain(document.ancestors(node))
@@ -3439,7 +3435,7 @@ impl Browser {
         y: f32,
     ) -> Result<Option<NodeId>, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
-        let hit = self.layout(viewport)?.hit_test(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let target = page.runtime.pointer_target(hit).map_err(script_error)?;
         Ok(target.or_else(|| page.document.borrow().document_element()))
@@ -3586,7 +3582,7 @@ impl Browser {
         let started = std::time::Instant::now();
         let (x, y) = self.unzoom_point(x, y);
         let layout = self.layout(viewport)?;
-        let node = layout.hit_test(x, y);
+        let node = self.input_hit(viewport, x, y)?;
         let moved_cursor = (event == "pointermove").then(|| layout.cursor_at(x, y));
         let thumb_changed = event == "pointermove" && {
             let thumb = layout
@@ -4042,6 +4038,18 @@ impl Browser {
             policies.add(&policy);
         }
         Rc::new(policies)
+    }
+
+    // the node a pointer at the point lands on, looking through inert content
+    fn input_hit(&self, viewport: Size, x: f32, y: f32) -> Result<Option<NodeId>, NavigationError> {
+        let layout = self.layout(viewport)?;
+        Ok(match &self.page {
+            Some(page) => {
+                let document = page.document.borrow();
+                layout.hit_test_where(x, y, |node| crate::layout::is_inert(&document, node))
+            }
+            None => layout.hit_test(x, y),
+        })
     }
 
     pub fn layout(&self, viewport: Size) -> Result<Rc<LayoutDocument>, NavigationError> {

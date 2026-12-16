@@ -6349,6 +6349,22 @@ impl LayoutDocument {
         Some(hit.layout.node)
     }
 
+    // the topmost node at the point that the test lets through, looking through those it does not
+    pub fn hit_test_where(
+        &self,
+        x: f32,
+        y: f32,
+        passed_over: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let mut hit = self.hit_test(x, y);
+        while let Some(node) = hit.filter(|&node| passed_over(node)) {
+            HIT_PASSED_OVER.with(|passed| passed.borrow_mut().push(node));
+            hit = self.hit_test(x, y);
+        }
+        HIT_PASSED_OVER.with(|passed| passed.borrow_mut().clear());
+        hit
+    }
+
     // every node with a box at the point from the top down: each pass finds the topmost box
     // not yet found, looking through the ones before it
     pub fn hit_test_all(&self, x: f32, y: f32) -> Vec<NodeId> {
@@ -8136,6 +8152,12 @@ fn inside_clip_path(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> bool {
             (x - rect.x - offset.0, y - rect.y - offset.1),
         ),
     }
+}
+
+// whether the node or one it renders inside carries inert, so nothing the user does reaches it
+pub(crate) fn is_inert(document: &Document, node: NodeId) -> bool {
+    std::iter::successors(Some(node), |&node| document.event_parent(node))
+        .any(|node| document.attribute(node, "inert").is_some())
 }
 
 thread_local! {

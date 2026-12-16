@@ -1968,8 +1968,11 @@ impl ScriptRuntime {
         if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
             return None;
         }
-        let hit = self.measure()?.layout.hit_test(x as f32, y as f32);
+        let measured = self.measure()?;
         let document = self.document.borrow();
+        let hit = measured.layout.hit_test_where(x as f32, y as f32, |node| {
+            crate::layout::is_inert(&document, node)
+        });
         hit.into_iter()
             .flat_map(|node| std::iter::once(node).chain(document.ancestors(node)))
             .find(|&node| document.element(node).is_some())
@@ -2004,6 +2007,9 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         let mut found = Vec::new();
         for hit in hits {
+            if crate::layout::is_inert(&document, hit) {
+                continue;
+            }
             if let Some(element) = std::iter::once(hit)
                 .chain(document.ancestors(hit))
                 .find(|&node| document.element(node).is_some())

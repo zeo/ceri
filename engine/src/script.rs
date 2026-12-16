@@ -8083,7 +8083,14 @@ impl ScriptRuntime {
         let Some(element) = document.element(node) else {
             return false;
         };
-        if self.is_disabled(node) {
+        if self.is_disabled(node) || crate::layout::is_inert(&document, node) {
+            return false;
+        }
+        // an open modal dialog leaves everything outside it inert
+        if let Some(&dialog) = self.modal_dialogs().last()
+            && !std::iter::successors(Some(node), |&node| document.event_parent(node))
+                .any(|node| node == dialog)
+        {
             return false;
         }
         if element.attr("tabindex").is_some() {
