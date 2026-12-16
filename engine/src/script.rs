@@ -8371,7 +8371,22 @@ impl ScriptRuntime {
                 .attr("pattern")
                 .and_then(|pattern| pattern_matches(pattern, &value))
                 .is_some_and(|matches| !matches);
+        drop(document);
+        let number = (kind == "number")
+            .then(|| value.parse::<f64>().ok())
+            .flatten()
+            .filter(|number| number.is_finite());
+        let (step, min, max, base) = self.step_rules(node);
+        let range_underflow = number.zip(min).is_some_and(|(number, min)| number < min);
+        let range_overflow = number.zip(max).is_some_and(|(number, max)| number > max);
+        let step_mismatch = number.zip(step).is_some_and(|(number, step)| {
+            let offset = (number - base) / step;
+            (offset - offset.round()).abs() > 1e-9
+        });
         ConstraintFlags {
+            range_underflow,
+            range_overflow,
+            step_mismatch,
             value_missing,
             type_mismatch,
             pattern_mismatch,
@@ -8387,7 +8402,6 @@ impl ScriptRuntime {
                 .custom_validity
                 .get(&node)
                 .is_some_and(|message| !message.is_empty()),
-            ..ConstraintFlags::default()
         }
     }
 
@@ -8887,7 +8901,43 @@ impl ScriptRuntime {
     // between min and max, without the events a person's change would fire
     // the number an input would hold some steps away from the one it has
     fn stepped_number(&mut self, node: NodeId, steps: f64) -> Result<f64, ScriptError> {
-        let (step, min, max, base) = {
+        let (step, min, max, base) = self.step_rules(node);
+        let Some(step) = step.filter(|_| self.is_numeric_input(node)) else {
+            return Err(self.throw_value(dom_exception(
+                "InvalidStateError",
+                "This form element does not have an allowed value step.",
+            )));
+        };
+        let value = self.element_value_as_number(node);
+        let value = if value.is_nan() { 0.0 } else { value };
+        let mut next = value + step * steps;
+        // a value off the step grid lands on the grid line in the direction it moved
+        let offset = (next - base) / step;
+        if (offset - offset.round()).abs() > 1e-9 {
+            next = base
+                + if steps > 0.0 {
+                    offset.floor()
+                } else {
+                    offset.ceil()
+                } * step;
+        }
+        // past a limit, the value stops on the last grid line inside it
+        if let Some(min) = min
+            && next < min
+        {
+            next = base + ((min - base) / step - 1e-9).ceil() * step;
+        }
+        if let Some(max) = max
+            && next > max
+        {
+            next = base + ((max - base) / step + 1e-9).floor() * step;
+        }
+        Ok(next)
+    }
+
+    // a number or range input's allowed step, none for any, its limits and the step base
+    fn step_rules(&self, node: NodeId) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        {
             let document = self.document.borrow();
             let number = |name: &str| {
                 document
@@ -8910,33 +8960,7 @@ impl ScriptRuntime {
             };
             let base = min.or_else(|| number("value")).unwrap_or(0.0);
             (step, min, max, base)
-        };
-        let Some(step) = step.filter(|_| self.is_numeric_input(node)) else {
-            return Err(self.throw_value(dom_exception(
-                "InvalidStateError",
-                "This form element does not have an allowed value step.",
-            )));
-        };
-        let value = self.element_value_as_number(node);
-        let value = if value.is_nan() { 0.0 } else { value };
-        let mut next = value + step * steps;
-        // a value off the step grid lands on the grid line in the direction it moved
-        let offset = (next - base) / step;
-        if (offset - offset.round()).abs() > 1e-9 {
-            next = base
-                + if steps > 0.0 {
-                    offset.floor()
-                } else {
-                    offset.ceil()
-                } * step;
         }
-        if let Some(min) = min {
-            next = next.max(min);
-        }
-        if let Some(max) = max {
-            next = next.min(max);
-        }
-        Ok(next)
     }
 
     fn set_element_value_as_number(&mut self, handle: &ElementHandle, number: f64) -> bool {
@@ -9318,7 +9342,7 @@ impl ScriptRuntime {
             if self.is_number_input(node) && crate::range::number_text(&value, false).is_none() {
                 String::new()
             } else {
-                value
+                self.sanitized_text_value(node, value)
             };
         // a new value puts the caret behind it
         if self.is_selection_control(node) && self.control_value(node).as_ref() != Some(&value) {
@@ -9336,6 +9360,34 @@ impl ScriptRuntime {
         self.dirty_controls.insert(node);
         self.last_user_edit.remove(&node);
         true
+    }
+
+    // a text-like input's value as the html value sanitization algorithm leaves it
+    fn sanitized_text_value(&self, node: NodeId, value: String) -> String {
+        let Some((kind, multiple)) = self.with_element(node, |element| {
+            let kind = (element.name == "input").then(|| {
+                element
+                    .attr("type")
+                    .unwrap_or("text")
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+            (kind, element.attr("multiple").is_some())
+        }) else {
+            return value;
+        };
+        let trim = |text: &str| {
+            text.trim_matches(|character: char| character.is_ascii_whitespace())
+                .to_string()
+        };
+        let one_line = || value.replace(['\r', '\n'], "");
+        match kind.as_deref() {
+            Some("text" | "search" | "tel" | "password") => one_line(),
+            Some("url") => trim(&one_line()),
+            Some("email") if multiple => value.split(',').map(trim).collect::<Vec<_>>().join(","),
+            Some("email") => trim(&one_line()),
+            _ => value,
+        }
     }
 
     fn element_attribute(&self, handle: &ElementHandle, name: &str) -> Option<String> {
@@ -18584,22 +18636,9 @@ fn valid_email_address(value: &str) -> bool {
     })
 }
 
+// a valid absolute url, which is what parses without a base
 fn valid_url_value(value: &str) -> bool {
-    let Some((scheme, authority)) = value.split_once("://") else {
-        return false;
-    };
-    !scheme.is_empty()
-        && scheme.chars().enumerate().all(|(index, character)| {
-            if index == 0 {
-                character.is_ascii_alphabetic()
-            } else {
-                character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-            }
-        })
-        && !authority.is_empty()
-        && !authority
-            .chars()
-            .any(|character| character.is_ascii_whitespace())
+    crate::weburl::Url::parse(value, None).is_some()
 }
 
 #[derive(Clone)]

@@ -12027,6 +12027,44 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn number_email_and_url_inputs_check_their_range_step_and_form() {
+        let html = r##"<!doctype html><html><body>
+            <input id="n" type="number" min="1" max="10" step="2"><input id="e" type="email"><input id="u" type="url">
+            <div id="out"></div>
+            <script>
+                const seen = [];
+                const flags = (input) => ["rangeUnderflow", "rangeOverflow", "stepMismatch", "typeMismatch"]
+                    .map((flag) => input.validity[flag] ? 1 : 0).join("") + ":" + input.value;
+                const n = document.getElementById("n"), e = document.getElementById("e"), u = document.getElementById("u");
+                for (const value of ["3", "4", "0", "11", ".5"]) {
+                    n.value = value;
+                    seen.push(flags(n));
+                }
+                n.value = "9";
+                n.stepUp(5);
+                seen.push(n.value);
+                n.value = "3";
+                n.stepDown(4);
+                seen.push(n.value);
+                e.value = " a@b ";
+                seen.push(flags(e));
+                for (const value of ["mailto:a", "x"]) {
+                    u.value = value;
+                    seen.push(flags(u));
+                }
+                document.getElementById("out").textContent = seen.join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "0000:3 0010:4 1010:0 0100:11 1010:.5 9 1 0000:a@b 0000:mailto:a 0001:x"
+        );
+    }
+
+    #[test]
     fn a_selection_reads_as_its_rendered_text() {
         let html = r##"<!doctype html><html><body>
             <div id="a">alpha <b>bravo</b>   charlie<br>delta<span style="display: none">hidden</span></div>
