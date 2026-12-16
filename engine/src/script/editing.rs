@@ -75,7 +75,39 @@ pub(super) struct LineGoal {
     x: f32,
 }
 
+// the focused field as it was when its caret was last brought into view
+#[derive(PartialEq)]
+pub(super) struct FollowedCaret {
+    node: NodeId,
+    caret: usize,
+    value: String,
+}
+
 impl ScriptRuntime {
+    // the caret to bring into view, if focus, the caret or the text has changed since the last call
+    pub(crate) fn take_caret_move(&mut self) -> Option<(NodeId, usize)> {
+        let now = self
+            .focused_element
+            .filter(|&node| self.is_text_control(node))
+            .map(|node| {
+                let FieldState { value, selection } = self.field_state(node);
+                let (_, caret) = selection_anchor_focus(selection);
+                FollowedCaret { node, caret, value }
+            });
+        if now == self.followed_caret {
+            return None;
+        }
+        let moved = now.as_ref().map(|field| (field.node, field.caret));
+        let left = std::mem::replace(&mut self.followed_caret, now)
+            .map(|field| field.node)
+            .filter(|&node| moved.is_none_or(|(field, _)| field != node));
+        // a one-line field shows its start again once focus has left it
+        if let Some(node) = left.filter(|&node| !self.is_text_area(node)) {
+            self.set_scroll_offset(node, (0.0, 0.0));
+        }
+        moved
+    }
+
     fn field_state(&self, node: NodeId) -> FieldState {
         let value = self.control_value(node).unwrap_or_default();
         let selection = self.selection_for(node, &value);

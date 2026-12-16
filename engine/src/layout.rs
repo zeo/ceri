@@ -5276,6 +5276,34 @@ impl LayoutDocument {
         Some(run.x + run_caret_x(run, offset, &self.active_fonts()))
     }
 
+    // how far a field has to scroll, as little as it can, for its caret to show
+    pub(crate) fn caret_scroll(&self, node: NodeId, caret: usize) -> Option<(f32, f32)> {
+        let field = find_control(&self.root, node)?;
+        let (left, right) = field.control_insets.as_deref()?;
+        let (_, run) = caret_run(&runs_with_bases(&field.text), caret)?;
+        let fonts = self.active_fonts();
+        let offset = caret.saturating_sub(run.node_offset).min(run.source_len);
+        let x = run.x + run_caret_x(run, offset, &fonts);
+        let bottom = run.y + fonts.content_height(run.font_stack, run.font_size);
+        let toward = |(from, to): (f32, f32), (start, end): (f32, f32)| {
+            if from < start {
+                from - start
+            } else {
+                (to - end).max(0.0).min(from - start)
+            }
+        };
+        let port = scrollbar_metrics(field).scrollport;
+        let border = field.border.widths;
+        let across = (field.rect.x + left, field.rect.right() - right);
+        let down = (port.y + border.top, port.bottom() - border.bottom);
+        let (max_x, max_y) = scroll_limits(field);
+        let (at_x, at_y) = field.scroll_offset;
+        Some((
+            (at_x + toward((x, x), across)).clamp(0.0, max_x),
+            (at_y + toward((run.y, bottom), down)).clamp(0.0, max_y),
+        ))
+    }
+
     // the offset a line above or below a caret in a text area, as near an x as that line gets;
     // none past the first and the last line
     pub(crate) fn line_offset(
@@ -11438,6 +11466,11 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let child_has_auto_visibility = has_auto_visibility || flags.has_auto_visibility;
     let box_border = BoxBorder::of(style);
+    // a one-line field scrolls sideways to its caret
+    let (overflow, overflow_axes) = match control_insets {
+        Some(_) if name == "input" => (Overflow::Hidden, [Overflow::Hidden, Overflow::Clip]),
+        _ => (style.overflow, style.overflow_axes()),
+    };
     let mut layout = LayoutBox {
         node: node.node,
         tag: name.to_string(),
@@ -11496,8 +11529,8 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             || style.opacity * parent_opacity < 1.0,
         placement: Placement::of(style),
         font_size,
-        overflow: style.overflow,
-        overflow_axes: style.overflow_axes(),
+        overflow,
+        overflow_axes,
         visible: style.visibility == Visibility::Visible,
         pointer_events: style.pointer_events,
         selectable: style.selectable,

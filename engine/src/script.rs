@@ -1587,6 +1587,7 @@ pub struct ScriptRuntime {
     edit_history: HashMap<NodeId, editing::EditHistory>,
     line_move: Option<editing::LineMove>,
     line_goal: Option<editing::LineGoal>,
+    followed_caret: Option<editing::FollowedCaret>,
     // whether the last key did nothing here, which leaves it to scroll with
     unclaimed_key: bool,
     // the control a held space will click once it is let go
@@ -3055,6 +3056,7 @@ impl ScriptRuntime {
             edit_history: HashMap::default(),
             line_move: None,
             line_goal: None,
+            followed_caret: None,
             unclaimed_key: false,
             space_press: None,
             resetting_forms: BTreeSet::new(),
@@ -20437,6 +20439,7 @@ impl ScriptRuntime {
             edit_history: _,
             line_move: _,
             line_goal: _,
+            followed_caret: _,
             unclaimed_key: _,
             space_press: _,
             resetting_forms: _,

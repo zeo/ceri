@@ -2537,6 +2537,7 @@ impl EngineHost {
         }
         // what has changed since the last input may start a transition, which this frame shows
         self.browser.sample_transitions(self.viewport)?;
+        self.browser.follow_caret(self.viewport)?;
         self.browser.settle_scroll(self.viewport)?;
         let (canvas, planes) = self
             .browser
@@ -5425,6 +5426,44 @@ mod tests {
             Some((7, 7, false)),
             "ahead of the space the line wrapped at"
         );
+    }
+
+    #[test]
+    fn a_field_scrolls_to_its_caret_and_back_to_its_start_without_focus() {
+        let (mut host, _) = prose_host(
+            "<style>textarea, input { display: block; border: 0; margin: 0; font-size: 16px; line-height: 20px } body { margin: 0 }</style><input style='width: 60px; padding: 0 10px' value='abcdefgh'><textarea style='width: 100px; height: 40px; padding: 0; overflow: hidden'>a\nb\nc\nd</textarea>",
+            400.0,
+            200.0,
+        );
+        fn scrolled(layout_box: &crate::layout::LayoutBox, found: &mut Vec<(f32, f32)>) {
+            if layout_box.control_insets.is_some() {
+                found.push(layout_box.scroll_offset);
+            }
+            for child in &layout_box.children {
+                scrolled(child, found);
+            }
+        }
+        let press_key = |host: &mut EngineHost, key: &str, modifiers: KeyModifiers| {
+            chord(host, key, modifiers);
+            host.render().expect("the frame should paint");
+            let layout = host.browser().layout(host.viewport()).expect("layout");
+            let mut found = Vec::new();
+            scrolled(&layout.root, &mut found);
+            found
+        };
+        let plain = KeyModifiers::default();
+        press(&mut host, (15.0, 10.0));
+        assert_eq!(press_key(&mut host, "End", plain)[0], (36.0, 0.0));
+        assert_eq!(press_key(&mut host, "ArrowLeft", plain)[0], (36.0, 0.0));
+        assert_eq!(press_key(&mut host, "Home", plain)[0], (0.0, 0.0));
+        press_key(&mut host, "End", plain);
+        press(&mut host, (5.0, 25.0));
+        let control = KeyModifiers {
+            control: true,
+            ..plain
+        };
+        let moved = press_key(&mut host, "End", control);
+        assert_eq!(moved, [(0.0, 0.0), (0.0, 38.0)]);
     }
 
     #[test]

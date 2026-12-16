@@ -2618,6 +2618,28 @@ impl Browser {
 
     // a scroller whose content shrank stays where that left it, also once the content grows
     // again; until a page has loaded, the place it is to be restored to is kept instead
+    // scrolls the focused field to its caret where that has moved since the last frame
+    pub(crate) fn follow_caret(&mut self, viewport: Size) -> Result<(), NavigationError> {
+        let moved = self
+            .page
+            .as_mut()
+            .and_then(|page| page.runtime.take_caret_move());
+        let Some((node, caret)) = moved else {
+            return Ok(());
+        };
+        let offset = {
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
+            self.layout(viewport)?.caret_scroll(node, caret)
+        };
+        if let (Some(page), Some(offset)) = (self.page.as_mut(), offset) {
+            page.runtime.set_scroll_offset(node, offset);
+        }
+        Ok(())
+    }
+
     pub(crate) fn settle_scroll(&mut self, viewport: Size) -> Result<(), NavigationError> {
         let Some(page) = self
             .page

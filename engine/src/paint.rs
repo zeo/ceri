@@ -12826,6 +12826,12 @@ fn paint_control_caret(
     let Some((x, y)) = control_text_position(layout_box, caret) else {
         return;
     };
+    // past text that fills the field, the caret stands on its edge
+    let edge = layout_box
+        .control_insets
+        .as_deref()
+        .map_or(f32::INFINITY, |(_, right)| layout_box.rect.right() - right);
+    let x = x.min(edge - 1.0);
     fill_rect_optional(
         canvas,
         x + offset.0,
