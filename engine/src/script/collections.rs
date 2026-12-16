@@ -1073,7 +1073,6 @@ impl ScriptRuntime {
                 let Some(target) = WeakTarget::new(&first) else {
                     return Err(self.type_error("WeakRef: target must be an object"));
                 };
-                self.has_weak_refs.set(true);
                 if let Value::Object(target) = &first {
                     self.kept_objects.insert(target.clone());
                 }
@@ -1096,7 +1095,6 @@ impl ScriptRuntime {
                 if !is_callable(&first) {
                     return Err(self.type_error("FinalizationRegistry: cleanup must be callable"));
                 }
-                self.has_weak_refs.set(true);
                 let registry = Rc::new(RefCell::new(Registry {
                     cleanup: first,
                     cells: Vec::new(),
@@ -1312,6 +1310,7 @@ mod tests {
             document.text_content(out)
         };
         assert!(text(&document).starts_with("true,true,true,true,true,true,T,T,T,T,T,true,false"));
+        runtime.collect_garbage();
         runtime.advance_time(1).expect("cleanup should run");
         runtime
             .execute(

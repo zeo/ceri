@@ -1634,7 +1634,6 @@ pub struct ScriptRuntime {
         HashMap<(NodeId, Option<crate::css::PseudoElement>), geometry::ComputedStyleShared>,
     // managed arena heap id for this runtime, destroyed cleanly when the runtime drops
     heap_id: u16,
-    has_weak_refs: Cell<bool>,
     gc_safepoint_allowed: bool,
     gc_inhibit: usize,
     temp_roots: Vec<Value>,
@@ -3076,7 +3075,6 @@ impl ScriptRuntime {
             computed_style_template: None,
             computed_style_handlers: HashMap::default(),
             heap_id,
-            has_weak_refs: Cell::new(false),
             gc_safepoint_allowed: false,
             gc_inhibit: 0,
             temp_roots: Vec::new(),
@@ -13350,9 +13348,7 @@ impl ScriptRuntime {
         self.sync_selection_change()?;
         self.kept_objects.clear();
         if self.gc_inhibit == 0
-            && (heap::gc_due(self.heap_id)
-                || heap::allocs_since_gc(self.heap_id) >= 3_145_728
-                || (self.has_weak_refs.get() && heap::allocs_since_gc(self.heap_id) > 0))
+            && (heap::gc_due(self.heap_id) || heap::allocs_since_gc(self.heap_id) >= 3_145_728)
         {
             let cleared = self.collect_garbage();
             if cleared >= 32_768 {
@@ -20477,7 +20473,6 @@ impl ScriptRuntime {
             computed_style_template: _,
             computed_style_handlers: _,
             heap_id: _,
-            has_weak_refs: _,
             gc_safepoint_allowed: _,
             gc_inhibit: _,
             temp_roots: _,
@@ -26197,15 +26192,16 @@ mod tests {
                 try { registry.register(kept, kept); } catch (error) { seen.push(error.name); }
                 window.addEventListener("error", (event) => { seen.push("reported " + event.error.message); event.preventDefault(); });
                 reportError(new Error("late"));
-                setTimeout(() => setTimeout(() => { document.getElementById("status").textContent = seen.join("|"); }, 0), 0);
                 "#,
             )
             .expect("script should run");
-        runtime.advance_time(1).expect("the timer should run");
-        runtime.advance_time(1).expect("the timer should run");
+        runtime.collect_garbage();
+        // one turn notices what is gone, and the next runs the cleanup
+        runtime.execute("").expect("script should run");
+        runtime.advance_time(1).expect("the cleanup should run");
         assert_eq!(
-            status_text(&document).as_deref(),
-            Some("true|false|[object FinalizationRegistry]|TypeError|reported late|cleaned gone")
+            runtime.evaluate_script("seen.join('|')").unwrap(),
+            "true|false|[object FinalizationRegistry]|TypeError|reported late|cleaned gone"
         );
     }
     #[test]
@@ -31651,24 +31647,6 @@ mod tests {
         // every one of those objects alive at once takes over six million slots
         let slots = heap::object_slots(runtime.heap_id);
         assert!(slots < 5_000_000, "{slots}");
-    }
-
-    #[test]
-    fn zzprobe_same() {
-        let doc = document("<p></p>");
-        let mut runtime = ScriptRuntime::new(doc);
-        runtime.evaluate_script(r#"var log = [];
-            var direct = new MutationObserver(list => { for (const r of list) log.push(r.attributeName + '=' + r.oldValue + '>' + r.target.getAttribute(r.attributeName)); });
-            var other = document.createElement('div');
-            other.style.color = 'red';
-            document.documentElement.appendChild(other);
-            direct.observe(other, { attributes: true, attributeOldValue: true });
-            log.push('A:' + other.getAttribute('style'));
-            other.style.color = 'red';
-            log.push('B');
-            other.style.setProperty('color', 'red');"#).unwrap();
-        runtime.advance_time(10).unwrap();
-        eprintln!("ZZ {}", runtime.evaluate_script("log.join(' | ')").unwrap());
     }
 
     #[test]
