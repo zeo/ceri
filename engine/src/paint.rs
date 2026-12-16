@@ -14898,9 +14898,9 @@ fn paint_decoration_lines_colored(
     }
     let color = decoration.color.unwrap_or(base_color);
     // a space a run picked up after its last word belongs to the text that follows, so the
-    // lines stop at the word
+    // lines stop at the word; a run of spaces alone was given its lines by layout
     let trailing = run.text.len() - run.text.trim_end_matches(' ').len();
-    let tail = if trailing > 0 {
+    let tail = if trailing > 0 && trailing < run.text.len() {
         fonts.measure(&" ".repeat(trailing), run.font_stack, size, run.font)
             + run.letter_spacing * trailing as f32
     } else {
@@ -17524,6 +17524,57 @@ mod tests {
             "an overflowing nowrap line ends in an ellipsis: {text}"
         );
         assert!(cut.text.iter().map(|run| run.width).sum::<f32>() <= 60.0);
+    }
+
+    #[test]
+    fn an_underline_runs_under_the_spaces_of_balanced_and_justified_text() {
+        for wrap in [
+            "text-wrap: balance",
+            "text-wrap: pretty",
+            "text-align: justify",
+        ] {
+            let document = Document::parse_markup(
+                "<html><body><p><u>ab cd ef gh ij kl mn</u> op</p></body></html>",
+            )
+            .expect("document should parse");
+            let stylesheet = Stylesheet::parse(&format!(
+                "html, body, p {{ margin: 0; background: #ffffff; color: #000000; font-size: 20px; line-height: 30px }} p {{ width: 130px; {wrap} }} u {{ text-decoration: underline #ff0000; text-decoration-skip-ink: none }}"
+            ))
+            .expect("stylesheet should parse");
+            let layout = crate::layout::layout(
+                &document,
+                &stylesheet,
+                Size {
+                    width: 200.0,
+                    height: 200.0,
+                },
+            );
+            let canvas = paint(&layout);
+            let mut runs = Vec::new();
+            let mut stack = vec![&layout.root];
+            while let Some(layout_box) = stack.pop() {
+                runs.extend(layout_box.text.iter());
+                stack.extend(layout_box.children.iter().map(|child| &**child));
+            }
+            let words = runs.into_iter().filter(|run| {
+                run.y < 10.0 && run.decoration.has_lines() && !run.text.trim().is_empty()
+            });
+            let (left, right) = words.fold((f32::MAX, 0.0_f32), |(left, right), run| {
+                (left.min(run.x), right.max(run.x + run.width))
+            });
+            assert!(right - left > 50.0, "{wrap}: the first line holds words");
+            let red = |x: u32| {
+                (26..=28).any(|y| {
+                    let index = (y * canvas.width() + x) as usize * 4;
+                    let pixel = &canvas.rgba_pixels()[index..index + 3];
+                    pixel[0] > 200 && pixel[1] < 80
+                })
+            };
+            let gaps: Vec<u32> = (left.ceil() as u32..right.floor() as u32)
+                .filter(|&x| !red(x))
+                .collect();
+            assert!(gaps.is_empty(), "{wrap}: no line under {gaps:?}");
+        }
     }
 
     #[test]

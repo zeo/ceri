@@ -29215,7 +29215,14 @@ impl TextPlacer {
         let content_width = self.context.content_width;
         let space_frag = if space_before && line.has_content() {
             let level = self.space_level_at(offset, line);
-            Some(self.make_fragment(" ".to_string(), self.space, offset, 0, level, true))
+            let mut space = self.make_fragment(" ".to_string(), self.space, offset, 0, level, true);
+            // a space inside the same text as the word after it is under that word's lines
+            if offset > self.source.offset {
+                let (color, mut decoration) = self.context.glyph_paint();
+                decoration.color = decoration.color.or(Some(color));
+                space.decoration = decoration;
+            }
+            Some(space)
         } else {
             None
         };
