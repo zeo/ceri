@@ -4,7 +4,7 @@
 use super::realm::Native;
 use super::*;
 use crate::dom::Namespace;
-use crate::image::Image;
+use crate::image::{Image, Natural};
 
 pub(crate) type ImageCache = RefCell<HashMap<String, Option<Arc<Image>>>>;
 
@@ -133,12 +133,15 @@ impl ScriptRuntime {
         let generation = load.generation;
         let abandoned = std::mem::take(&mut load.waiters);
         // an image this document already decoded is available at once, as in a browser
-        load.natural = cached.map(|image| natural_size(&image, density));
+        load.natural = cached.as_ref().map(|image| natural_size(image, density));
         load.pending = source.is_some() && load.natural.is_none();
         load.deferred = lazy && load.pending && url.is_some();
         load.released = false;
         load.url = url;
         load.chosen = chosen;
+        if let Some(image) = &cached {
+            self.note_natural_size(node, Some(image.natural(density)));
+        }
         for waiter in abandoned {
             self.settle_promise(&waiter, PromiseOutcome::Rejected(decode_failure()));
         }
@@ -146,6 +149,19 @@ impl ScriptRuntime {
         if source.is_some() {
             self.schedule_native_task(Native::ImageDeliver(node, generation));
         }
+    }
+
+    // script may measure a picture as soon as it has loaded, ahead of the frame that shows it
+    fn note_natural_size(&self, node: NodeId, natural: Option<Natural>) {
+        let Some(inputs) = &self.layout_inputs else {
+            return;
+        };
+        let mut inputs = inputs.borrow_mut();
+        let sizes = inputs.extras.image_sizes.make_mut();
+        match natural {
+            Some(natural) => sizes.insert(node, natural),
+            None => sizes.remove(&node),
+        };
     }
 
     pub(crate) fn image_deferred(&self, node: NodeId) -> bool {
@@ -232,10 +248,12 @@ impl ScriptRuntime {
             .is_some();
         let image = url.and_then(|url| self.decoded_image(&url, cors));
         let load = self.image_loads.get_mut(&node).expect("checked above");
-        load.natural = image.map(|image| natural_size(&image, density));
+        load.natural = image.as_ref().map(|image| natural_size(image, density));
         load.pending = false;
         let loaded = load.natural.is_some();
-        for waiter in std::mem::take(&mut load.waiters) {
+        let waiters = std::mem::take(&mut load.waiters);
+        self.note_natural_size(node, image.map(|image| image.natural(density)));
+        for waiter in waiters {
             let outcome = match loaded {
                 true => PromiseOutcome::Fulfilled(Value::Undefined),
                 false => PromiseOutcome::Rejected(decode_failure()),

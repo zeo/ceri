@@ -1626,11 +1626,11 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             for &node in &lists[2] {
                 let size = super::canvas_size(&document, node);
-                image_sizes.insert(node, size);
+                image_sizes.insert(node, crate::image::Natural::of(size));
             }
             drop(document);
             for &node in &lists[3] {
-                image_sizes.insert(node, self.video_size(node));
+                image_sizes.insert(node, crate::image::Natural::of(self.video_size(node)));
             }
         }
         state

@@ -4611,6 +4611,7 @@ impl_empty_shared!(
     BTreeMap<(NodeId, AnimatableProperty), TransitionState>,
     HashMap<NodeId, CustomMap>,
     BTreeMap<NodeId, (u32, u32)>,
+    BTreeMap<NodeId, crate::image::Natural>,
     BTreeMap<NodeId, u64>,
     BTreeMap<NodeId, Vec<Effect>>,
     BTreeMap<NodeId, Vec<(String, EffectClock)>>,
@@ -4652,8 +4653,8 @@ pub(crate) struct StyleState {
     pub(crate) transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
     pub(crate) custom_properties: Shared<HashMap<NodeId, CustomMap>>,
     pub(crate) root: Option<NodeId>,
-    // natural pixel sizes of decoded images, keyed by their element
-    pub(crate) image_sizes: Shared<BTreeMap<NodeId, (u32, u32)>>,
+    // what decoded images, canvases and videos tell layout, keyed by their element
+    pub(crate) image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
     // when each element's current animation began, on the page clock
     pub(crate) animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
     // the animations script made with Element.animate, oldest first, on each element
@@ -7370,6 +7371,8 @@ pub(crate) struct Style {
     pub shadows: Option<ShadowList>,
     // width over height, from aspect-ratio or a replaced element's natural size
     pub aspect_ratio: Option<f32>,
+    // the size an image, a canvas or a video has by itself
+    pub(crate) natural: Option<(f32, f32)>,
     pub object_fit: ObjectFit,
     // where object-fit places the picture, when not centred
     pub object_position: Option<(Length, Length)>,
@@ -7707,6 +7710,7 @@ impl Style {
             background_clip_text: false,
             shadows: None,
             aspect_ratio: None,
+            natural: None,
             object_fit: ObjectFit::Fill,
             object_position: None,
             transform: None,
@@ -12850,20 +12854,18 @@ impl Stylesheet {
                 base_values.insert(property.to_string(), value);
             }
         }
-        // an image with no declared size takes its natural size; with one side
-        // declared, the other follows the natural ratio
-        if let Some(&(width, height)) = own.and_then(|node| state.image_sizes.get(&node))
+        // a picture with a ratio alone takes its width from the room there is, one with neither a
+        // size nor a ratio is 300 by 150, and one that has not loaded is empty
+        if let Some(node) = own
             && matches!(name, "img" | "canvas" | "video")
         {
-            if width > 0 && height > 0 {
-                style
-                    .aspect_ratio
-                    .get_or_insert(width as f32 / height as f32);
+            let natural = state.image_sizes.get(&node).copied();
+            let natural = natural.unwrap_or(crate::image::Natural::of((0, 0)));
+            if let Some(ratio) = natural.ratio {
+                style.aspect_ratio.get_or_insert(ratio);
             }
-            if style.width == Length::Auto && style.height == Length::Auto {
-                style.width = Length::px(width as f32);
-                style.height = Length::px(height as f32);
-            }
+            let default = natural.ratio.is_none().then_some((300.0, 150.0));
+            style.natural = natural.size.or(default);
         }
         // an outer svg takes its natural ratio from the viewBox, and without one an auto side
         // takes the default 300 by 150

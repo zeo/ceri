@@ -502,12 +502,21 @@ pub struct LayoutDocument {
     pub(crate) topmost_modal: Option<NodeId>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ImageLayer {
     pub(crate) node: NodeId,
     pub(crate) image: std::sync::Arc<Image>,
     // the CSS background url this decodes, rather than the element's own content
     pub(crate) background: Option<crate::image::ImageSource>,
+}
+
+impl PartialEq for ImageLayer {
+    // the same picture is equal without a look at its pixels
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.background == other.background
+            && (std::sync::Arc::ptr_eq(&self.image, &other.image) || self.image == other.image)
+    }
 }
 
 // corner radii as horizontal and vertical extents, from the top-left corner clockwise
@@ -2176,6 +2185,13 @@ struct GridItem<'a> {
     // a content-box width its alignment decided
     width: Option<f32>,
     layout: Option<Rc<LayoutBox>>,
+}
+
+impl GridItem<'_> {
+    // a picture keeps its own size in an area that other boxes fill
+    fn stretches(&self, axis: usize) -> bool {
+        self.style.stretches(axis) && !self.source.subject().is_some_and(Subject::replaced)
+    }
 }
 
 struct GridLayoutInput<'a> {
@@ -7093,6 +7109,7 @@ fn own_alignment(style: &Style, axis: usize) -> AlignItems {
 // they leave, rather than fit its content and align in that room
 fn fills_insets(style: &Style, axis: usize) -> bool {
     style.content_size[axis] == ContentSize::None
+        && style.natural.is_none()
         && own_alignment(style, axis) == AlignItems::Stretch
 }
 
@@ -10130,6 +10147,11 @@ fn layout_element_with_clamp(
             )
         }
     };
+    // a limit on the height of a picture reaches its auto width through its ratio
+    let carried = |width: f32| match style.aspect_ratio {
+        Some(ratio) if node.replaced() => width.min(max_height * ratio).max(min_height * ratio),
+        _ => width,
+    };
     let specified_width = style
         .width
         .resolve(containing_width, font_size)
@@ -10148,9 +10170,14 @@ fn layout_element_with_clamp(
             style
                 .aspect_ratio
                 .zip(explicit_height)
-                .map(|(ratio, height)| height * ratio)
+                .map(|(ratio, height)| height.min(max_height).max(min_height) * ratio)
         })
-        .or_else(|| (!skip_contents).then_some(control_size.0).flatten());
+        .or_else(|| {
+            (!skip_contents)
+                .then_some(control_size.0)
+                .flatten()
+                .map(carried)
+        });
     let explicit_width = size_override
         .0
         .or(specified_width)
@@ -10206,7 +10233,7 @@ fn layout_element_with_clamp(
                 width - horizontal_extras
             })
         })
-        .unwrap_or((containing_width - horizontal_extras).max(0.0))
+        .unwrap_or_else(|| carried((containing_width - horizontal_extras).max(0.0)))
         .max(0.0);
     // a width handed down by a flex or grid container still answers to the box's own limits,
     // where a cell is as wide as its column whatever it asks for
@@ -10234,11 +10261,13 @@ fn layout_element_with_clamp(
         }
     }
     let unclamped_height = explicit_height;
-    let explicit_height = size_override.1.or_else(|| {
-        explicit_height
+    let explicit_height = match size_override.1 {
+        Some(height) if style.display == Display::TableCell => Some(height),
+        height => height
+            .or(explicit_height)
             .or_else(|| style.aspect_ratio.map(|ratio| content_width / ratio))
-            .map(|height| height.min(max_height).max(min_height))
-    });
+            .map(|height| height.min(max_height).max(min_height)),
+    };
     let content_width = (content_width - gutter).max(0.0);
     let explicit_width = explicit_width.map(|width| (width - gutter).max(0.0));
     let border_box_width = content_width + horizontal_inner + gutter;
@@ -12890,6 +12919,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 _ => lay_out_element(item, (width, height), true),
             }
         };
+    let wrap = style.flex_wrap != crate::css::FlexWrap::NoWrap;
+    // the columns of a container that wraps are as wide as what is in them, so an item there
+    // stretches only once its column has a width
+    let fills_container = |item: &FlexItem<'_>| {
+        !wrap
+            && item.align(style.align_items) == AlignItems::Stretch
+            && item.style.stretches(usize::from(row))
+            && !item.auto_margins[2]
+            && !item.auto_margins[3]
+    };
     // the content width an item takes at its narrowest or widest, measured only when asked
     let intrinsic_width_of = |item: &FlexItem<'_>, minimum: bool| -> f32 {
         match &item.source {
@@ -12905,6 +12944,27 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     + item.border.right
                     + item.margin.left
                     + item.margin.right;
+                // a line that is as tall as its container gives a picture its width through the
+                // height it is stretched to
+                if row
+                    && !vertical
+                    && (!minimum || child.replaced())
+                    && let Some(ratio) = item.style.aspect_ratio
+                    && let Some(room) = available_cross.filter(|_| fills_container(item))
+                {
+                    let inner = match item.style.box_sizing {
+                        crate::css::BoxSizing::BorderBox => item.cross_inner(row),
+                        _ => 0.0,
+                    };
+                    let limit = |length: Length| {
+                        resolve_height(length, available_cross, item.font_size)
+                            .map(|height| (height - inner).max(0.0))
+                    };
+                    let height = room - item.cross_margins(row) - item.cross_inner(row);
+                    let most = limit(item.style.max_height).unwrap_or(f32::INFINITY);
+                    let least = limit(item.style.min_height).unwrap_or(0.0);
+                    return height.min(most).max(least) * ratio;
+                }
                 let cross_height = if row
                     && !vertical
                     && (item.style.writing_mode.is_vertical()
@@ -12933,16 +12993,6 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
     };
 
-    let wrap = style.flex_wrap != crate::css::FlexWrap::NoWrap;
-    // the columns of a container that wraps are as wide as what is in them, so an item there
-    // stretches only once its column has a width
-    let fills_container = |item: &FlexItem<'_>| {
-        !wrap
-            && item.align(style.align_items) == AlignItems::Stretch
-            && item.style.stretches(usize::from(row))
-            && !item.auto_margins[2]
-            && !item.auto_margins[3]
-    };
     // the width of a column's item in the room its column has
     let cross_width = |item: &FlexItem<'_>, room: f32| {
         if fills_container(item) {
@@ -13036,6 +13086,24 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         item.base = match basis {
             Some(size) => to_content(size),
             None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
+            // a picture with a ratio alone starts from all the room there is
+            None if row
+                && item.style.natural.is_none()
+                && item.style.aspect_ratio.is_some()
+                && item.style.stretches(0)
+                && resolve_height(item.style.height, available_cross, item.font_size).is_none()
+                && !(available_cross.is_some() && fills_container(item))
+                && item.source.subject().is_some_and(Subject::replaced) =>
+            {
+                let ratio = item.style.aspect_ratio.unwrap_or(1.0);
+                let most = resolve_height(item.style.max_height, available_cross, item.font_size)
+                    .map_or(f32::INFINITY, |height| height * ratio);
+                available_main.map_or(0.0, |main| {
+                    (main - item.main_margins(row) - item.main_inner(row))
+                        .min(most)
+                        .max(0.0)
+                })
+            }
             None if row => intrinsic_width_of(item, false),
             None => content_height(item),
         };
@@ -14535,7 +14603,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 continue;
             };
             let item_align = align(item);
-            if item_align == AlignItems::Stretch && item.style.stretches(1) {
+            if item_align == AlignItems::Stretch && item.stretches(1) {
                 let inner =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -14573,7 +14641,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let item_align = align(item);
         let origin = (content_x + cell_x, content_y + cell_y);
-        if item_align == AlignItems::Stretch && item.style.stretches(1) {
+        if item_align == AlignItems::Stretch && item.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -19631,7 +19699,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     for item in &mut items {
         let cell_height = span_size(&column_offsets, &column_sizes, item.area[0]);
         let item_justify = justify(item);
-        let override_h = if item_justify == AlignItems::Stretch && item.style.stretches(1) {
+        let override_h = if item_justify == AlignItems::Stretch && item.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             Some((cell_height - item.margin.top - item.margin.bottom - inner).max(0.0))
@@ -19713,11 +19781,11 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let item_align = align(item);
         let item_justify = justify(item);
-        if item_align == AlignItems::Stretch && item.style.stretches(0) {
+        if item_align == AlignItems::Stretch && item.stretches(0) {
             let inner =
                 item.padding.left + item.padding.right + item.border.left + item.border.right;
             let target_w = (cell_width - item.margin.left - item.margin.right - inner).max(0.0);
-            let target_h = if item_justify == AlignItems::Stretch && item.style.stretches(1) {
+            let target_h = if item_justify == AlignItems::Stretch && item.stretches(1) {
                 let inner_h =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 Some((cell_height - item.margin.top - item.margin.bottom - inner_h).max(0.0))
@@ -21473,7 +21541,7 @@ fn finalize_subgrid(
             let item = &sub.items[index];
             let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
                 .unwrap_or(item.style.align_self.unwrap_or(sub.style.align_items));
-            if item_align == AlignItems::Stretch && item.style.stretches(1) {
+            if item_align == AlignItems::Stretch && item.stretches(1) {
                 let inner =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -21551,7 +21619,7 @@ fn finalize_subgrid(
                 }),
             }
         };
-        if item_align == AlignItems::Stretch && item.style.stretches(1) {
+        if item_align == AlignItems::Stretch && item.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -24573,14 +24641,18 @@ fn stretched_width(item: &GridItem<'_>, area_width: f32) -> Option<f32> {
     })
 }
 
-// the content size a control takes when its width or height is auto: text fields from their
-// size, cols and rows attributes, buttons and selects from their labels
+// the content size a picture or a control takes when its width or height is auto: text fields
+// from their size, cols and rows attributes, buttons and selects from their labels
 fn control_content_size(
     node: Subject<'_>,
     style: &Style,
     font_size: f32,
     style_state: &StyleState,
 ) -> (Option<f32>, Option<f32>) {
+    // the height of a picture with a ratio follows the width it ends up with
+    if let Some((width, height)) = style.natural {
+        return (Some(width), style.aspect_ratio.is_none().then_some(height));
+    }
     let Some(control) = control_type(node, style_state) else {
         return (None, None);
     };
@@ -25108,7 +25180,29 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         return extras + bounded(width);
     }
     if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
-        return extras + width;
+        if style.natural.is_none() {
+            return extras + width;
+        }
+        let limit = |length: Length| {
+            if length.has_percent() {
+                PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
+            }
+            let inner = match style.box_sizing {
+                crate::css::BoxSizing::BorderBox => {
+                    padding.top
+                        + padding.bottom
+                        + style.border[0].used_width()
+                        + style.border[2].used_width()
+                }
+                _ => 0.0,
+            };
+            resolve_height(length, containing_height, font_size)
+                .zip(style.aspect_ratio)
+                .map(|(height, ratio)| (height - inner).max(0.0) * ratio)
+        };
+        let most = limit(style.max_height).unwrap_or(f32::INFINITY);
+        let least = limit(style.min_height).unwrap_or(0.0);
+        return extras + bounded(width.min(most).max(least));
     }
     if style.display == Display::Ruby {
         return extras

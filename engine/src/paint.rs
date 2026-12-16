@@ -4069,6 +4069,7 @@ pub(crate) fn forget_layers() {
         rasters.entries.clear();
         rasters.entries.shrink_to_fit();
     });
+    VECTOR_SCENES.with(|scenes| scenes.take());
     TEXT_SHADOWS.with(|shadows| {
         let mut shadows = shadows.borrow_mut();
         shadows.entries.clear();
@@ -7879,7 +7880,7 @@ pub(crate) fn paint_subtree_image(
         height: h,
         pixels,
         levels: Default::default(),
-        ratio_only: false,
+        vector: None,
     }
 }
 
@@ -11583,7 +11584,7 @@ fn paint_view_transition_snapshot(
     };
     let placed = fitted_size_placement(
         area,
-        (snapshot.width, snapshot.height),
+        (snapshot.width as f32, snapshot.height as f32),
         fit,
         position,
         font_size,
@@ -11758,6 +11759,122 @@ impl SvgRasters {
             used: self.clock,
         });
     }
+}
+
+// what an svg image draws in a viewport of one size
+struct VectorScene {
+    vector: std::sync::Arc<crate::image::Vector>,
+    size: (f32, f32),
+    scene: Option<Rc<crate::svg::Scene>>,
+}
+
+thread_local! {
+    static VECTOR_SCENES: RefCell<std::collections::VecDeque<VectorScene>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+// the scenes of the svg images drawn last, which a page of icons asks for again every frame
+const MOST_VECTOR_SCENES: usize = 256;
+
+fn vector_scene(
+    vector: &std::sync::Arc<crate::image::Vector>,
+    size: (f32, f32),
+) -> Option<Rc<crate::svg::Scene>> {
+    let kept = VECTOR_SCENES.with(|scenes| {
+        scenes
+            .borrow()
+            .iter()
+            .find(|kept| kept.size == size && std::sync::Arc::ptr_eq(&kept.vector, vector))
+            .map(|kept| kept.scene.clone())
+    });
+    kept.unwrap_or_else(|| {
+        let scene = vector.scene(size).map(Rc::new);
+        VECTOR_SCENES.with(|scenes| {
+            let mut scenes = scenes.borrow_mut();
+            if scenes.len() == MOST_VECTOR_SCENES {
+                scenes.pop_front();
+            }
+            scenes.push_back(VectorScene {
+                vector: vector.clone(),
+                size,
+                scene: scene.clone(),
+            });
+        });
+        scene
+    })
+}
+
+// draws an svg image from its shapes at the size it shows at, and says whether it did: one
+// that repeats does so from a tile of whole device pixels
+fn paint_vector(canvas: &mut Canvas, draw: &ImageDraw<'_>) -> bool {
+    let Some(vector) = &draw.image.vector else {
+        return false;
+    };
+    let placement = draw.placement;
+    let size = (placement.width, placement.height);
+    let device = (size.0 * canvas.scale, size.1 * canvas.scale);
+    let whole = |offset: f32| (offset * canvas.scale).fract() == 0.0;
+    if device == (draw.image.width as f32, draw.image.height as f32)
+        && whole(placement.x - canvas.shift.0)
+        && whole(placement.y - canvas.shift.1)
+    {
+        return false;
+    }
+    let Some(scene) = vector_scene(vector, size) else {
+        return false;
+    };
+    let area = Rect {
+        x: draw.area.x,
+        y: draw.area.y,
+        width: draw.area.width,
+        height: draw.area.height,
+    };
+    let Some(shown) = intersect_clip(draw.clip, area) else {
+        return true;
+    };
+    let repeats = draw.repeat.0
+        && (shown.x < placement.x || shown.x + shown.width > placement.x + placement.width)
+        || draw.repeat.1
+            && (shown.y < placement.y || shown.y + shown.height > placement.y + placement.height);
+    if !repeats {
+        paint_svg(
+            canvas,
+            &scene,
+            placement,
+            draw.area,
+            draw.clip,
+            draw.opacity,
+        );
+        return true;
+    }
+    let (across, down) = (device.0.round().max(1.0), device.1.round().max(1.0));
+    if across * down > SvgRasters::LARGEST as f32 {
+        return false;
+    }
+    let scale = (across / size.0, down / size.1);
+    let key = [
+        0,
+        scale.0.to_bits(),
+        scale.1.to_bits(),
+        across as u32,
+        down as u32,
+    ];
+    let kept = SVG_RASTERS.with(|rasters| rasters.borrow_mut().find(&scene, key));
+    let tile = kept.unwrap_or_else(|| {
+        let mut tile = Image::new(across as u32, down as u32);
+        crate::svg::rasterize(&scene, &mut tile, [scale.0, 0.0, 0.0, scale.1, 0.0, 0.0]);
+        let tile = Rc::new(tile);
+        SVG_RASTERS.with(|rasters| rasters.borrow_mut().keep(&scene, key, tile.clone()));
+        tile
+    });
+    paint_image(
+        canvas,
+        ImageDraw {
+            image: &tile,
+            ..*draw
+        },
+    );
+    true
 }
 
 // rasterizes the scene at device resolution, then draws that pixel for pixel: a scene of a
@@ -13231,6 +13348,7 @@ fn fill_arrow(
 
 // an image mapped onto `placement` in layout space and painted only inside `area`,
 // tiled across the area along the axes that repeat; a video's frame may become a plane
+#[derive(Clone, Copy)]
 struct ImageDraw<'a> {
     image: &'a Image,
     placement: Rect,
@@ -13243,6 +13361,14 @@ struct ImageDraw<'a> {
 
 fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
     let _profile = crate::profile::scope("paint: image");
+    if draw.image.vector.is_some()
+        && draw.placement.width > 0.0
+        && draw.placement.height > 0.0
+        && draw.opacity > 0.0
+        && paint_vector(canvas, &draw)
+    {
+        return;
+    }
     let ImageDraw {
         image,
         placement,
@@ -13628,25 +13754,32 @@ fn fitted_placement(
     position: Option<(crate::css::Length, crate::css::Length)>,
     font_size: f32,
 ) -> Rect {
-    fitted_size_placement(
-        content,
-        (image.width, image.height),
-        fit,
-        position,
-        font_size,
-    )
+    let natural = image.natural(1.0);
+    // a picture without a size of its own takes the largest one its box holds
+    let (size, fit) = match (natural.size, natural.ratio) {
+        (Some(size), _) => (size, fit),
+        (None, Some(ratio)) => (
+            (ratio * 1024.0, 1024.0),
+            match fit {
+                ObjectFit::None | ObjectFit::ScaleDown => ObjectFit::Contain,
+                fit => fit,
+            },
+        ),
+        (None, None) => return content,
+    };
+    fitted_size_placement(content, size, fit, position, font_size)
 }
 
 fn fitted_size_placement(
     content: Rect,
-    natural_size: (u32, u32),
+    natural_size: (f32, f32),
     fit: ObjectFit,
     position: Option<(crate::css::Length, crate::css::Length)>,
     font_size: f32,
 ) -> Rect {
     let scale = crate::font::device_scale();
     let unit = |value: f32| (value * scale * 64.0) as i64;
-    let natural = (unit(natural_size.0 as f32), unit(natural_size.1 as f32));
+    let natural = (unit(natural_size.0), unit(natural_size.1));
     let size = (unit(content.width), unit(content.height));
     let fitted = |grow: bool| {
         let height = size.0 * natural.1 / natural.0;
@@ -13695,26 +13828,17 @@ fn background_placement(
     background: &BackgroundLayer,
     font_size: f32,
 ) -> Rect {
-    let natural = image.map(|image| (image.width as f32, image.height as f32));
-    let (natural_width, natural_height) = natural.map_or((area.width, area.height), |(w, h)| {
-        let scale = background.resolution.max(1e-3);
-        (w / scale, h / scale)
-    });
-    let fitted = |cover: bool| {
-        let horizontal = area.width / natural_width;
-        let vertical = area.height / natural_height;
-        let scale = if cover {
-            horizontal.max(vertical)
-        } else {
-            horizontal.min(vertical)
-        };
-        (natural_width * scale, natural_height * scale)
+    let natural = image
+        .map(|image| image.natural(background.resolution.max(1e-3)))
+        .unwrap_or_default();
+    let fitted = |cover: bool| match natural.ratio {
+        None => (area.width, area.height),
+        Some(ratio) if (area.height * ratio < area.width) == cover => {
+            (area.width, area.width / ratio)
+        }
+        Some(ratio) => (area.height * ratio, area.height),
     };
-    let auto = if image.is_some_and(|image| image.ratio_only) {
-        fitted(false)
-    } else {
-        (natural_width, natural_height)
-    };
+    let auto = natural.size.unwrap_or_else(|| fitted(false));
     let (width, height) = match background.size {
         BackgroundSize::Auto => auto,
         BackgroundSize::Cover | BackgroundSize::Contain => {
@@ -13723,10 +13847,10 @@ fn background_placement(
         BackgroundSize::Explicit(width, height) => {
             let width = width.resolve(area.width, font_size);
             let height = height.resolve(area.height, font_size);
-            match (width, height, natural) {
+            match (width, height, natural.ratio) {
                 (Some(width), Some(height), _) => (width, height),
-                (Some(width), None, Some(_)) => (width, width * natural_height / natural_width),
-                (None, Some(height), Some(_)) => (height * natural_width / natural_height, height),
+                (Some(width), None, Some(ratio)) => (width, width / ratio),
+                (None, Some(height), Some(ratio)) => (height * ratio, height),
                 (Some(width), None, None) => (width, area.height),
                 (None, Some(height), None) => (area.width, height),
                 (None, None, _) => auto,
@@ -15765,8 +15889,7 @@ mod tests {
             origin: crate::css::MaskBox::BorderBox,
             mask_insets: None,
         };
-        let mut ratio = Image::new(40, 20);
-        ratio.ratio_only = true;
+        let ratio = crate::image::parse_svg(r#"<svg viewBox="0 0 40 20"></svg>"#).expect("svg");
         let sized = Image::new(40, 20);
         let place = |width: f32, height: f32, image: &Image, size: BackgroundSize| {
             let area = Rect {

@@ -2,7 +2,7 @@ use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{ColorScheme, Shared, StyleState, Stylesheet};
 use crate::dom::{AccessibilityNode, Document, NodeId, ScriptSource, StylesheetSource};
 use crate::font::FontSet;
-use crate::image::Image;
+use crate::image::{Image, Natural};
 use crate::layout::{
     ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
 };
@@ -4077,7 +4077,6 @@ impl Browser {
         }
         let _fonts = crate::font::use_fonts(self.fonts.clone(), eff_dpr);
         // found once per change to the document's elements, not walked for on every frame
-        // found once per change to the document's elements, not walked for on every frame
         let lists = page.runtime.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() || !lists[4].is_empty() {
             let mut image_sizes = BTreeMap::new();
@@ -4094,17 +4093,16 @@ impl Browser {
                         .unzip();
                     let image = source.and_then(|source| self.image_for(page, base, source));
                     if let (Some(image), Some(density)) = (image, density) {
-                        let scaled = |side: u32| (side as f32 / density).round() as u32;
-                        image_sizes.insert(node, (scaled(image.width), scaled(image.height)));
+                        image_sizes.insert(node, image.natural(density));
                     }
                 }
             }
             for &node in &lists[2] {
                 let size = crate::script::canvas_size(&document, node);
-                image_sizes.insert(node, size);
+                image_sizes.insert(node, Natural::of(size));
             }
             for &node in &lists[3] {
-                image_sizes.insert(node, page.runtime.video_size(node));
+                image_sizes.insert(node, Natural::of(page.runtime.video_size(node)));
             }
             style_state.image_sizes = Shared::from_value(image_sizes);
         }
@@ -19064,6 +19062,35 @@ c</pre>
         assert!(after.x >= image.rect.x + image.rect.width);
         let (x, y) = (image.rect.x as u32, image.rect.y as u32);
         assert_eq!(pixel_at(&canvas, x + 2, y + 3), fixture_color(2, 3));
+    }
+
+    #[test]
+    fn an_svg_image_with_only_a_ratio_fills_its_room_and_draws_sharp_at_any_size() {
+        let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 2'%3E%3Crect width='2' height='2' fill='%23f00'/%3E%3C/svg%3E";
+        let (_, layout, canvas) = image_page(
+            &format!(
+                "<style>body {{ margin: 0 }} div {{ width: 200px }} img {{ display: block }}</style><div><img id=a src=\"{svg}\"></div><div style=\"display: grid; height: 300px\"><img src=\"{svg}\" style=\"max-height: 40px\"></div>"
+            ),
+            300.0,
+            400.0,
+        );
+        let mut images = Vec::new();
+        let mut stack = vec![&layout.root];
+        while let Some(layout_box) = stack.pop() {
+            if layout_box.tag == "img" {
+                images.push(layout_box.rect);
+            }
+            stack.extend(layout_box.children.iter().rev().map(|child| &**child));
+        }
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|rect| (rect.width, rect.height))
+            .collect();
+        // the first takes its block's width, the grid's keeps its ratio under its limit
+        assert_eq!(sizes, [(200.0, 100.0), (80.0, 40.0)]);
+        // the red half ends at the middle with no blur from a small picture scaled up
+        assert_eq!(pixel_at(&canvas, 98, 50), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&canvas, 101, 50)[1], 255);
     }
 
     #[test]
