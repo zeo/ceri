@@ -13259,8 +13259,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 size
             }
         };
+        // zero percent of a size still to be found is no size either
         let resolve_main = |length: Length| {
-            if length.has_percent() {
+            if length.has_percent() || matches!(length, Length::Percent(_)) {
                 available_main
                     .filter(|_| row || !open_height)
                     .and_then(|basis| length.resolve(basis, item.font_size))

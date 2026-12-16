@@ -12115,6 +12115,32 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_nested_column_inside_an_open_flexed_height_leaves_its_percentages_open() {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <div id="host"></div>
+            <div id="out"></div>
+            <script>
+                const host = document.getElementById("host");
+                const seen = [];
+                for (const inner of [
+                    '<div style="flex:1"><div id=k style="height:100%"></div></div>',
+                    '<div style="flex-grow:1"><div id=k style="height:100%"></div></div>',
+                    '<div style="flex:1 1 0px"><div id=k style="height:100%"></div></div>',
+                    '<b style="display:block"><i id=k style="display:block;height:100%"></i></b>',
+                ]) {
+                    host.innerHTML = `<div style="display:flex;flex-direction:column;width:100px;min-height:100px"><div class=i style="flex:1;display:flex;flex-direction:column">${inner}</div></div>`;
+                    const k = document.getElementById("k");
+                    seen.push(k.parentElement.getBoundingClientRect().height + "/" + k.getBoundingClientRect().height);
+                }
+                document.getElementById("out").textContent = seen.join(" ");
+            </script>
+        </body></html>"##;
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "100/0 100/0 100/100 0/0");
+    }
+
+    #[test]
     fn a_flexed_column_item_gives_percentages_a_base_only_when_its_basis_is_definite() {
         let html = r##"<!doctype html><html><body style="margin:0">
             <div id="host"></div>
