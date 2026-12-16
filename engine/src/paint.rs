@@ -12622,6 +12622,22 @@ fn paint_box_text(
     if !layout_box.visible {
         return;
     }
+    // a one-line field shows its text between its paddings
+    let clip = match layout_box.control_insets.as_deref() {
+        Some((left, right)) if layout_box.tag == "input" => {
+            let area = Rect {
+                x: layout_box.rect.x + offset.0 + left,
+                y: layout_box.rect.y + offset.1,
+                width: (layout_box.rect.width - left - right).max(0.0),
+                height: layout_box.rect.height,
+            };
+            let Some(area) = intersect_clip(clip, area) else {
+                return;
+            };
+            Some(area)
+        }
+        _ => clip,
+    };
     paint_control_selection(canvas, layout_box, clip, offset);
     let selected = paint_prose_selection(canvas, layout_box, prose_selections, clip, offset);
     for run in &layout_box.text {
@@ -12755,60 +12771,24 @@ fn paint_control_selection(
     clip: Option<Rect>,
     offset: (f32, f32),
 ) {
-    let Some(value) = &layout_box.control_value else {
-        return;
-    };
     let Some(&(start, end, _)) = layout_box.control_selection.as_deref() else {
         return;
     };
-    if layout_box.control_text_origin.is_none() || start == end {
+    if layout_box.control_insets.is_none() || start == end {
         return;
     }
     let fonts = crate::font::active_fonts();
-    let has_offsets = layout_box.text.iter().any(|r| r.source_len > 0);
-    if has_offsets {
-        for run in &layout_box.text {
-            let run_start = run.node_offset;
-            let run_end = run_start + run.source_len;
-            let selected_start = start.max(run_start);
-            let selected_end = end.min(run_end);
-            if selected_start >= selected_end {
-                continue;
-            }
-            let (from, to) = crate::layout::run_selection_span(
-                run,
-                selected_start - run_start,
-                selected_end - run_start,
-                &fonts,
-            );
-            fill_rect_optional(
-                canvas,
-                run.x + offset.0 + from,
-                run.y + offset.1,
-                (to - from).max(0.0),
-                run.font_size.max(1.0),
-                layout_box.selection.unwrap_or(SELECTION_BACKGROUND),
-                clip,
-            );
-        }
-        return;
-    }
-    for (line_index, (line_start, line_end)) in control_line_ranges(value, &layout_box.text)
-        .iter()
-        .enumerate()
-    {
-        let Some(run) = layout_box.text.get(line_index) else {
-            break;
-        };
-        let selected_start = start.max(*line_start);
-        let selected_end = end.min(*line_end);
+    for run in &layout_box.text {
+        let run_start = run.node_offset;
+        let selected_start = start.max(run_start);
+        let selected_end = end.min(run_start + run.source_len);
         if selected_start >= selected_end {
             continue;
         }
         let (from, to) = crate::layout::run_selection_span(
             run,
-            selected_start - line_start,
-            selected_end - line_start,
+            selected_start - run_start,
+            selected_end - run_start,
             &fonts,
         );
         fill_rect_optional(
@@ -12835,7 +12815,7 @@ fn paint_control_caret(
     let Some(value) = &layout_box.control_value else {
         return;
     };
-    if layout_box.control_text_origin.is_none() {
+    if layout_box.control_insets.is_none() {
         return;
     }
     let caret = layout_box
@@ -12843,7 +12823,7 @@ fn paint_control_caret(
         .as_deref()
         .map(|&(start, end, backward)| if backward { start } else { end })
         .unwrap_or_else(|| value.encode_utf16().count());
-    let Some((x, y)) = control_text_position(layout_box, value, caret) else {
+    let Some((x, y)) = control_text_position(layout_box, caret) else {
         return;
     };
     fill_rect_optional(
@@ -12857,55 +12837,22 @@ fn paint_control_caret(
     );
 }
 
-fn control_line_ranges(value: &str, lines: &[TextRun]) -> Vec<(usize, usize)> {
-    let units = value.encode_utf16().collect::<Vec<_>>();
-    let mut start = 0;
-    let mut ranges = Vec::new();
-    for line in lines {
-        let end = (start + line.text.encode_utf16().count()).min(units.len());
-        ranges.push((start, end));
-        start = end;
-        if units.get(start) == Some(&(b'\n' as u16)) {
-            start += 1;
-        }
-    }
-    ranges
-}
-
-fn control_text_position(layout_box: &LayoutBox, value: &str, offset: usize) -> Option<(f32, f32)> {
+fn control_text_position(layout_box: &LayoutBox, offset: usize) -> Option<(f32, f32)> {
+    let runs = &layout_box.text;
+    let end = |run: &TextRun| run.node_offset + run.source_len;
+    let hit = runs
+        .iter()
+        .find(|run| offset >= run.node_offset && offset < end(run))
+        .or_else(|| {
+            runs.iter()
+                .find(|run| offset >= run.node_offset && offset <= end(run))
+        })
+        .or_else(|| runs.last())?;
+    let local = offset.saturating_sub(hit.node_offset).min(hit.source_len);
     let fonts = crate::font::active_fonts();
-    if layout_box.text.iter().any(|r| r.source_len > 0) {
-        let hit = layout_box
-            .text
-            .iter()
-            .find(|r| offset >= r.node_offset && offset < r.node_offset + r.source_len)
-            .or_else(|| {
-                layout_box
-                    .text
-                    .iter()
-                    .find(|r| offset >= r.node_offset && offset <= r.node_offset + r.source_len)
-            })
-            .or_else(|| layout_box.text.last())?;
-        let local = offset.saturating_sub(hit.node_offset).min(hit.source_len);
-        return Some((
-            hit.x + crate::layout::run_caret_x(hit, local, &fonts),
-            hit.y,
-        ));
-    }
-    let ranges = control_line_ranges(value, &layout_box.text);
-    let mut line_index = ranges.len().saturating_sub(1);
-    for (index, (_, line_end)) in ranges.iter().enumerate() {
-        if offset <= *line_end || index + 1 == ranges.len() {
-            line_index = index;
-            break;
-        }
-    }
-    let (line_start, line_end) = ranges.get(line_index).copied()?;
-    let run = layout_box.text.get(line_index)?;
-    let line_offset = offset.saturating_sub(line_start).min(line_end - line_start);
     Some((
-        run.x + crate::layout::run_caret_x(run, line_offset, &fonts),
-        run.y,
+        hit.x + crate::layout::run_caret_x(hit, local, &fonts),
+        hit.y,
     ))
 }
 
@@ -16620,7 +16567,7 @@ mod tests {
                 control_value: None,
                 control_selection: None,
                 control_focused: false,
-                control_text_origin: None,
+                control_insets: None,
                 children: Vec::new(),
                 position: crate::css::Position::Static,
                 visual_offset: (0.0, 0.0),
@@ -17335,7 +17282,7 @@ mod tests {
                 control_value: None,
                 control_selection: None,
                 control_focused: false,
-                control_text_origin: None,
+                control_insets: None,
                 children: Vec::new(),
                 position: crate::css::Position::Static,
                 visual_offset: (0.0, 0.0),
@@ -17391,10 +17338,11 @@ mod tests {
         assert!(canvas.non_background_pixels() > 0);
 
         let mut focused = document.clone();
+        focused.root.text[0].source_len = 1;
         focused.root.control_value = Some("A".to_string());
         focused.root.control_selection = Some(Box::new((0, 1, false)));
         focused.root.control_focused = true;
-        focused.root.control_text_origin = Some(Box::new((4.0, 5.0)));
+        focused.root.control_insets = Some(Box::new((0.0, 0.0)));
         let focused_canvas = paint(&focused);
         assert_ne!(
             focused_canvas.rgba_pixels(),
@@ -17495,7 +17443,7 @@ mod tests {
                         font: crate::font::FontStyle::NORMAL,
                         node: None,
                         node_offset: 0,
-                        source_len: 0,
+                        source_len: 2,
                         rtl: false,
                         writing_mode: crate::css::WritingMode::HorizontalTb,
                         text_orientation: crate::css::TextOrientation::Mixed,
@@ -17512,8 +17460,8 @@ mod tests {
                         color: Color::WHITE,
                         font: crate::font::FontStyle::NORMAL,
                         node: None,
-                        node_offset: 0,
-                        source_len: 0,
+                        node_offset: 2,
+                        source_len: 2,
                         rtl: false,
                         writing_mode: crate::css::WritingMode::HorizontalTb,
                         text_orientation: crate::css::TextOrientation::Mixed,
@@ -17523,7 +17471,7 @@ mod tests {
                 control_value: Some("ABCD".to_string()),
                 control_selection: Some(Box::new((2, 3, false))),
                 control_focused: true,
-                control_text_origin: Some(Box::new((4.0, 5.0))),
+                control_insets: Some(Box::new((0.0, 0.0))),
                 children: Vec::new(),
                 position: crate::css::Position::Static,
                 visual_offset: (0.0, 0.0),

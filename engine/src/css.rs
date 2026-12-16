@@ -26002,7 +26002,7 @@ input, textarea, select, button, meter, progress { display: inline-block; cursor
 input:not([type]), input[type="text" i], input[type="search" i], input[type="email" i], input[type="url" i], input[type="tel" i], input[type="password" i], input[type="number" i], input[type="date" i], input[type="datetime-local" i], input[type="month" i], input[type="week" i], input[type="time" i], textarea {
   padding: 1px 2px; border: 1px solid #767676; border-radius: 2px; background-color: white; cursor: text
 }
-textarea { padding: 2px; overflow: auto }
+textarea { padding: 2px; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word }
 svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden }
 button, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="file" i]::file-selector-button, select {
   padding: 1px 6px; border: 1px solid #767676; border-radius: 3px; background-color: #efefef; text-align: center

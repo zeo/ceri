@@ -219,7 +219,8 @@ pub struct LayoutBox {
     pub(crate) control_value: Option<String>,
     pub(crate) control_selection: Option<Box<(usize, usize, bool)>>,
     pub(crate) control_focused: bool,
-    pub(crate) control_text_origin: Option<Box<(f32, f32)>>,
+    // how far the text area of a field is in from the left and the right of its border box
+    pub(crate) control_insets: Option<Box<(f32, f32)>>,
     pub children: Vec<Rc<LayoutBox>>,
     pub(crate) position: Position,
     pub(crate) visual_offset: (f32, f32),
@@ -348,7 +349,7 @@ impl Clone for LayoutBox {
             control_value: self.control_value.clone(),
             control_selection: self.control_selection.clone(),
             control_focused: self.control_focused,
-            control_text_origin: self.control_text_origin.clone(),
+            control_insets: self.control_insets.clone(),
             children: clone_vec_fast(&self.children),
             position: self.position,
             visual_offset: self.visual_offset,
@@ -2325,7 +2326,7 @@ pub fn layout_with_state(
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children: Vec::new(),
         position: Position::Static,
         visual_offset: (0.0, 0.0),
@@ -5261,14 +5262,17 @@ impl LayoutDocument {
         let (node, runs, origin, (x, y)) = found?;
         let (run, base) = control_run_at(&runs, origin, x, y)?;
         let fonts = self.active_fonts();
-        Some((node, base + run_offset_at_x(&run, x - origin.0, &fonts)))
+        Some((
+            node,
+            base + offset_in_line(&runs, &run, x - origin.0, &fonts),
+        ))
     }
 
     // the x of a caret in a text area, in the space of its runs
     pub(crate) fn caret_x(&self, node: NodeId, caret: usize) -> Option<f32> {
         let runs = runs_with_bases(&find_control(&self.root, node)?.text);
         let (base, run) = caret_run(&runs, caret)?;
-        let offset = (caret - base).min(utf16_length(run));
+        let offset = (caret - base).min(run.source_len);
         Some(run.x + run_caret_x(run, offset, &self.active_fonts()))
     }
 
@@ -5281,7 +5285,8 @@ impl LayoutDocument {
         down: bool,
         x: f32,
     ) -> Option<usize> {
-        let runs = runs_with_bases(&find_control(&self.root, node)?.text);
+        let text = &find_control(&self.root, node)?.text;
+        let runs = runs_with_bases(text);
         let (_, run) = caret_run(&runs, caret)?;
         let line = runs
             .iter()
@@ -5299,7 +5304,7 @@ impl LayoutDocument {
             .iter()
             .filter(|(_, other)| (other.y - line).abs() <= 0.5)
             .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
-        Some(base + run_offset_at_x(run, x, &self.active_fonts()))
+        Some(base + offset_in_line(text, run, x, &self.active_fonts()))
     }
 
     // maps a viewport point to a caret target (node, utf-16 offset, visual 1px caret rect) across
@@ -5311,7 +5316,7 @@ impl LayoutDocument {
         if let Some((node, runs, origin, (lx, ly))) = control
             && let Some((run, base)) = control_run_at(&runs, origin, lx, ly)
         {
-            let local_offset = run_offset_at_x(&run, lx - origin.0, &fonts);
+            let local_offset = offset_in_line(&runs, &run, lx - origin.0, &fonts);
             let cx = run.x + origin.0 + run_caret_x(&run, local_offset, &fonts);
             let rect = Rect {
                 x: cx,
@@ -5590,6 +5595,15 @@ pub(crate) struct RunCluster {
 pub(crate) fn run_clusters(run: &TextRun, fonts: &crate::font::FontSet) -> Vec<RunCluster> {
     if run.text.is_empty() {
         return Vec::new();
+    }
+    // a lone space is as wide as its run, which a tab stop or justified text may have set
+    if run.text == " " {
+        return vec![RunCluster {
+            utf16_start: 0,
+            utf16_end: 1,
+            visual_left: 0.0,
+            visual_right: run.width,
+        }];
     }
     let grapheme_ends = grapheme_boundaries(&run.text);
     if fonts.is_builtin() {
@@ -5882,25 +5896,26 @@ pub(crate) fn run_selection_span(
 
 // the runs of a control's text, each with the offset in the value it starts at
 fn runs_with_bases(runs: &[TextRun]) -> Vec<(usize, &TextRun)> {
-    let has_offsets = runs.iter().any(|r| r.source_len > 0);
-    let mut acc = 0usize;
-    let mut with_bases = Vec::with_capacity(runs.len());
-    for run in runs {
-        let base = if has_offsets { run.node_offset } else { acc };
-        with_bases.push((base, run));
-        acc += run.text.encode_utf16().count();
-    }
-    with_bases
+    runs.iter().map(|run| (run.node_offset, run)).collect()
 }
 
-fn utf16_length(run: &TextRun) -> usize {
-    run.text.encode_utf16().count()
+// where in a run of a field an x falls, staying ahead of the space its line wrapped at, as the
+// place after that space starts the next line
+fn offset_in_line(runs: &[TextRun], run: &TextRun, x: f32, fonts: &crate::font::FontSet) -> usize {
+    let offset = run_offset_at_x(run, x, fonts);
+    let end = run.node_offset + run.source_len;
+    let wrapped = offset == run.source_len
+        && run.text.ends_with(' ')
+        && runs
+            .iter()
+            .any(|next| next.node_offset == end && next.y > run.y + 0.5);
+    offset - usize::from(wrapped)
 }
 
 // the run a caret is in, or at the end of when it is at the end of a line
 fn caret_run<'a>(runs: &[(usize, &'a TextRun)], caret: usize) -> Option<(usize, &'a TextRun)> {
     runs.iter()
-        .find(|(base, run)| (*base..*base + utf16_length(run)).contains(&caret))
+        .find(|(base, run)| (*base..*base + run.source_len).contains(&caret))
         .or_else(|| runs.iter().rfind(|(base, _)| *base <= caret))
         .copied()
 }
@@ -6316,8 +6331,8 @@ impl LayoutDocument {
         if layout.cursor != Cursor::Auto {
             return layout.cursor;
         }
-        let editable = layout.tag == "textarea"
-            || (layout.tag == "input" && layout.control_text_origin.is_some());
+        let editable =
+            layout.tag == "textarea" || (layout.tag == "input" && layout.control_insets.is_some());
         let over_text = layout.text.iter().any(|run| {
             contains_point(
                 Rect {
@@ -10391,39 +10406,15 @@ fn layout_element_with_clamp(
             |element| text_control_display_value(element, value),
         )
     });
-    let mut control_text_origin = control_value.as_ref().map(|_| (content_x, content_y));
-    let letter_spacing = style
-        .letter_spacing
-        .resolve(font_size, font_size)
-        .unwrap_or(0.0);
+    let control_insets = control_value.as_ref().map(|_| {
+        let left = content_x - rect.x;
+        (left, rect.width - left - content_width)
+    });
     let line_height = if name == "input" && control_value.is_some() {
         editor_line_height(style, font_size, line_height)
     } else {
         line_height
     };
-    if let Some(value) = control_placeholder
-        .as_ref()
-        .or(control_display_value.as_ref())
-    {
-        let color = if control_placeholder.is_some() {
-            pseudo_style(PseudoElement::Placeholder)
-                .map_or(Color::opaque(117, 117, 117), |placeholder| {
-                    placeholder.color
-                })
-        } else {
-            style.color
-        };
-        line.y = layout_control_text_lines(
-            node,
-            name,
-            style,
-            value,
-            color,
-            (content_x, content_y, content_width),
-            (font_size, line_height, letter_spacing),
-            &mut text,
-        );
-    }
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
     let mut positioned = Vec::new();
     // the bottom margin of the last block child, which collapses with the next block's top
@@ -10444,6 +10435,26 @@ fn layout_element_with_clamp(
         align: style.text_align,
         raise: 0.0,
     };
+    if let Some(value) = control_placeholder
+        .as_ref()
+        .or(control_display_value.as_ref())
+    {
+        let mut context = inline_context;
+        if control_placeholder.is_some() {
+            context.color = pseudo_style(PseudoElement::Placeholder)
+                .map_or(Color::opaque(117, 117, 117), |placeholder| {
+                    placeholder.color
+                });
+            context.text.text_fill = None;
+        }
+        context.text.space_collapse = SpaceCollapse::Preserve;
+        context.text.wrap &= name == "textarea"
+            && node
+                .element()
+                .and_then(|element| element.attr("wrap"))
+                .is_none_or(|wrap| !wrap.eq_ignore_ascii_case("off"));
+        line.y = layout_control_text(node, value, context, content_y, &mut text);
+    }
     if ellipsis || clamp.is_some() {
         line.mark = Some(Box::new(TextPlacer::ellipsis(inline_context)));
     }
@@ -10921,9 +10932,6 @@ fn layout_element_with_clamp(
             for spot in positioned.iter().filter_map(|(_, spot)| spot.as_ref()) {
                 spot.shift((0.0, offset));
             }
-            if let Some(origin) = &mut control_text_origin {
-                origin.1 += offset;
-            }
         }
     }
     let border_box_height = content_height + vertical_inner;
@@ -10960,7 +10968,7 @@ fn layout_element_with_clamp(
         marker_render,
         marker_style,
         marker_font_size,
-        control_text_origin,
+        control_insets,
         control_value,
         self_collapsing,
         bottom_collapse_neg: bottom_collapse.neg,
@@ -10975,127 +10983,73 @@ fn layout_element_with_clamp(
     finish_rendered(layout)
 }
 
-#[cfg_attr(debug_assertions, inline(never))]
-#[allow(clippy::too_many_arguments)]
-fn layout_control_text_lines(
+// places the text of a field, each of its lines a paragraph with a run even where it is empty,
+// and answers where the text ends
+fn layout_control_text(
     node: Subject<'_>,
-    name: &str,
-    style: &Style,
     value: &str,
-    color: Color,
-    (content_x, content_y, content_width): (f32, f32, f32),
-    (font_size, line_height, letter_spacing): (f32, f32, f32),
+    mut context: InlineContext,
+    content_y: f32,
     text: &mut Vec<TextRun>,
 ) -> f32 {
-    let value_lines = control_text_lines(name, node.element(), value, content_width, font_size);
-    let control_font = font_style(style, font_size);
-    let value_u16: Vec<u16> = value.encode_utf16().collect();
-    let mut u16_cursor = 0usize;
+    let content_x = context.content_x;
     let dir_auto = element_dir_auto(node);
-    for (line_index, value_line) in value_lines.iter().enumerate() {
-        let line_start_u16 = u16_cursor;
-        let line_u16_len = value_line.encode_utf16().count();
-        u16_cursor = (u16_cursor + line_u16_len).min(value_u16.len());
-        if value_u16.get(u16_cursor) == Some(&(b'\n' as u16)) {
-            u16_cursor += 1;
-        }
-        let run_y = content_y
-            + line_index as f32 * line_height
-            + half_leading(line_height, style.font_family, font_size);
-        let base_rtl = style.rtl || (dir_auto && first_strong_direction(value_line) == Some(1));
-        let has_bidi = base_rtl || crate::dom::text_has_bidi_trigger(value_line);
-        if !has_bidi || value_line.is_empty() {
-            let width = measure_text(
-                value_line,
-                style.font_family,
-                font_size,
-                control_font,
-                letter_spacing,
-            );
-            let run_x = if base_rtl {
-                content_x + (content_width - width).max(0.0)
-            } else {
-                content_x
-            };
-            text.push(TextRun {
-                text: value_line.clone(),
-                x: run_x,
-                y: run_y,
-                width,
-                font_size,
-                letter_spacing,
-                font_stack: style.font_family,
-                color,
-                font: control_font,
-                node: None,
-                node_offset: line_start_u16,
-                source_len: line_u16_len,
-                rtl: base_rtl,
-                writing_mode: crate::css::WritingMode::HorizontalTb,
-                text_orientation: crate::css::TextOrientation::Mixed,
-                decoration: Default::default(),
-            });
-        } else {
-            // split control line into uax 9 bidi runs in visual order while preserving value offsets
-            let (_, levels) = resolve_levels(value_line, Some(u8::from(base_rtl)));
-            let chars: Vec<(usize, char)> = value_line.char_indices().collect();
-            let mut logical_runs: Vec<(String, usize, usize, u8, f32)> = Vec::new();
-            let mut idx = 0;
-            let mut sub_u16 = 0;
-            while idx < chars.len() {
-                let level = levels[idx];
-                let start_byte = chars[idx].0;
-                let start_u16 = sub_u16;
-                while idx < chars.len() && levels[idx] == level {
-                    sub_u16 += chars[idx].1.len_utf16();
-                    idx += 1;
+    let rtl = context.text.rtl;
+    let mut y = content_y;
+    let mut offset = 0;
+    for line in value.split('\n') {
+        context.text.rtl = match dir_auto {
+            true => first_strong_direction(line) == Some(1),
+            false => rtl,
+        };
+        // a character without width stands in an empty line
+        let shown = if line.is_empty() { "\u{200B}" } else { line };
+        let width = context.content_width;
+        let laid = layout_text_item(&[(None, shown)], node.node, width, context, 1.0);
+        let mut runs: Vec<TextRun> = Vec::new();
+        for run in laid.text {
+            match runs.last_mut() {
+                // the words of a line draw as one run, save where a tab set a width of its own
+                Some(last)
+                    if !line.contains('\t')
+                        && !last.rtl
+                        && !run.rtl
+                        && last.y == run.y
+                        && last.node_offset + last.source_len == run.node_offset =>
+                {
+                    last.text.push_str(&run.text);
+                    last.width += run.width;
+                    last.source_len += run.source_len;
                 }
-                let end_byte = chars.get(idx).map_or(value_line.len(), |&(b, _)| b);
-                let sub_text = value_line[start_byte..end_byte].to_string();
-                let w = measure_text(
-                    &sub_text,
-                    style.font_family,
-                    font_size,
-                    control_font,
-                    letter_spacing,
-                );
-                logical_runs.push((sub_text, start_u16, sub_u16 - start_u16, level, w));
-            }
-            let run_levels: Vec<u8> = logical_runs.iter().map(|r| r.3).collect();
-            let order = visual_order(&run_levels);
-            let total_w: f32 = logical_runs.iter().map(|r| r.4).sum();
-            let free = (content_width - total_w).max(0.0);
-            let align_x = match (style.text_align.inline(), base_rtl) {
-                (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
-                (TextAlign::Center, _) => free * 0.5,
-                _ => free,
-            };
-            let mut cursor_x = content_x + align_x;
-            for run_idx in order {
-                let (sub_text, start_u16, len_u16, level, w) = &logical_runs[run_idx];
-                text.push(TextRun {
-                    text: sub_text.clone(),
-                    x: cursor_x,
-                    y: run_y,
-                    width: *w,
-                    font_size,
-                    letter_spacing,
-                    font_stack: style.font_family,
-                    color,
-                    font: control_font,
-                    node: None,
-                    node_offset: line_start_u16 + *start_u16,
-                    source_len: *len_u16,
-                    rtl: *level % 2 == 1,
-                    writing_mode: crate::css::WritingMode::HorizontalTb,
-                    text_orientation: crate::css::TextOrientation::Mixed,
-                    decoration: Default::default(),
-                });
-                cursor_x += *w;
+                _ => runs.push(run),
             }
         }
+        for mut run in runs {
+            if line.is_empty() {
+                run.text.clear();
+                run.width = 0.0;
+                run.source_len = 0;
+            } else if context.text.wrap && run.text.ends_with(' ') {
+                // spaces hang past the end of a wrapped line
+                let solid = measure_text(
+                    run.text.trim_end_matches(' '),
+                    run.font_stack,
+                    run.font_size,
+                    run.font,
+                    run.letter_spacing,
+                );
+                run.width = run.width.min((width - run.x).max(solid));
+            }
+            run.x += content_x;
+            run.y += y;
+            run.node_offset += offset;
+            text.push(run);
+        }
+        y += laid.rect.height;
+        offset += line.encode_utf16().count() + 1;
+        context.text.text_indent = Length::px(0.0);
     }
-    content_y + value_lines.len() as f32 * line_height
+    y
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -11163,7 +11117,7 @@ fn layout_skipped_element_box(
         selection_color: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         control_value: None,
         children: Vec::new(),
         position: style.position,
@@ -11345,7 +11299,7 @@ struct BlockBoxFinish<'a> {
     marker_render: Option<MarkerRender>,
     marker_style: &'a Style,
     marker_font_size: f32,
-    control_text_origin: Option<(f32, f32)>,
+    control_insets: Option<(f32, f32)>,
     control_value: Option<String>,
     self_collapsing: bool,
     bottom_collapse_neg: f32,
@@ -11386,7 +11340,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         marker_render,
         marker_style,
         marker_font_size,
-        control_text_origin,
+        control_insets,
         control_value,
         self_collapsing,
         bottom_collapse_neg,
@@ -11532,7 +11486,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             .and_then(|own| style_state.text_selections.get(&own).copied())
             .map(Box::new),
         control_focused: node.own().is_some() && style_state.focused == node.own(),
-        control_text_origin: control_text_origin.map(Box::new),
+        control_insets: control_insets.map(Box::new),
         control_value,
         children,
         position: style.position,
@@ -11771,7 +11725,7 @@ fn anonymous_box(
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children: Vec::new(),
         position: Position::Static,
         visual_offset: (0.0, 0.0),
@@ -13385,7 +13339,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children,
         position: style.position,
         visual_offset: (0.0, 0.0),
@@ -14540,7 +14494,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children,
         position: style.position,
         visual_offset: (0.0, 0.0),
@@ -15792,7 +15746,7 @@ fn layout_vertical_block_element(
         selection_color: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         control_value: None,
         children,
         position: style.position,
@@ -16875,7 +16829,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         selection_color: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         control_value: None,
         children,
         position: style.position,
@@ -18770,7 +18724,7 @@ fn layout_multicol_element(
         selection_color: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         control_value: None,
         children,
         position: style.position,
@@ -19670,7 +19624,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children,
         position: style.position,
         visual_offset: (0.0, 0.0),
@@ -21515,7 +21469,7 @@ fn finalize_subgrid(
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children,
         position: sub.style.position,
         visual_offset: (0.0, 0.0),
@@ -23390,10 +23344,6 @@ impl TableRowLayoutCtx<'_> {
                         run.x -= orig_b.left;
                         run.y -= orig_b.top;
                     }
-                    if let Some(origin) = &mut laid.control_text_origin {
-                        origin.0 -= orig_b.left;
-                        origin.1 -= orig_b.top;
-                    }
                     if !laid.children.is_empty() {
                         laid.child_shift.0 -= orig_b.left;
                         laid.child_shift.1 -= orig_b.top;
@@ -24201,7 +24151,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
-        control_text_origin: None,
+        control_insets: None,
         children,
         position: style.position,
         visual_offset: (0.0, 0.0),
@@ -27203,10 +27153,6 @@ fn translate_text(layout: &mut LayoutBox, (x, y): (f32, f32)) {
         text.x += x;
         text.y += y;
     }
-    if let Some(origin) = &mut layout.control_text_origin {
-        origin.0 += x;
-        origin.1 += y;
-    }
 }
 
 fn translate_layout_box(layout: &mut LayoutBox, offset_x: f32, offset_y: f32) {
@@ -27236,10 +27182,6 @@ fn flush_child_shifts(layout: &mut LayoutBox, shift: (f32, f32)) {
         for text in &mut layout.text {
             text.x += shift.0;
             text.y += shift.1;
-        }
-        if let Some(origin) = &mut layout.control_text_origin {
-            origin.0 += shift.0;
-            origin.1 += shift.1;
         }
     }
     let child_shift = (
@@ -31665,42 +31607,9 @@ fn text_control_display_value(element: &Element, value: &str) -> String {
             .attr("type")
             .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
     {
-        return "*".repeat(value.encode_utf16().count());
+        return "\u{2022}".repeat(value.encode_utf16().count());
     }
     value.to_string()
-}
-
-fn control_text_lines(
-    name: &str,
-    element: Option<&Element>,
-    value: &str,
-    content_width: f32,
-    font_size: f32,
-) -> Vec<String> {
-    let max_characters = (content_width
-        / measure_text("X", FontStack::default(), font_size, FontStyle::NORMAL, 0.0).max(1.0))
-    .floor()
-    .max(1.0) as usize;
-    let mut lines = Vec::new();
-    for value_line in value.split('\n') {
-        if name != "textarea"
-            || element
-                .and_then(|element| element.attr("wrap"))
-                .is_some_and(|wrap| wrap.eq_ignore_ascii_case("off"))
-        {
-            lines.push(value_line.to_string());
-            continue;
-        }
-        let characters = value_line.chars().collect::<Vec<_>>();
-        if characters.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        for chunk in characters.chunks(max_characters) {
-            lines.push(chunk.iter().collect());
-        }
-    }
-    lines
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31744,7 +31653,7 @@ impl LayoutBox {
             control_value,
             control_selection,
             control_focused,
-            control_text_origin,
+            control_insets,
             position,
             visual_offset,
             z_index,
@@ -31810,7 +31719,7 @@ impl LayoutBox {
             && *control_value == other.control_value
             && *control_selection == other.control_selection
             && *control_focused == other.control_focused
-            && *control_text_origin == other.control_text_origin
+            && *control_insets == other.control_insets
             && *position == other.position
             && *visual_offset == other.visual_offset
             && *z_index == other.z_index
@@ -33575,7 +33484,7 @@ mod tests {
         );
         let input = &result.root.children[0];
         assert_eq!(input.control_value.as_deref(), Some("s😀cret"));
-        assert_eq!(input.text[0].text, "*******");
+        assert_eq!(input.text[0].text, "\u{2022}".repeat(7));
         assert_eq!(
             input.control_selection.as_deref().copied(),
             Some((1, 3, false))

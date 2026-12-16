@@ -5376,6 +5376,58 @@ mod tests {
     }
 
     #[test]
+    fn a_textarea_wraps_between_words_and_a_press_past_a_line_stays_on_it() {
+        let (mut host, _) = prose_host(
+            "<style>textarea, input { border: 0; padding: 0; margin: 0; font-size: 16px; line-height: 20px } body { margin: 0 }</style><textarea id='note' style='display: block; width: 100px; height: 100px'>one two three\n\nabcdefghijk</textarea><input style='display: block; width: 120px; text-align: center; padding: 0 10px' value='ab'><input type='password' value='abc'>",
+            400.0,
+            200.0,
+        );
+        fn fields(
+            layout_box: &crate::layout::LayoutBox,
+            found: &mut Vec<crate::layout::LayoutBox>,
+        ) {
+            if layout_box.control_insets.is_some() {
+                found.push(layout_box.clone());
+            }
+            for child in &layout_box.children {
+                fields(child, found);
+            }
+        }
+        let field = |host: &EngineHost, index: usize| {
+            let layout = host.browser().layout(host.viewport()).expect("layout");
+            let mut found = Vec::new();
+            fields(&layout.root, &mut found);
+            found.swap_remove(index)
+        };
+        let lines = |host: &EngineHost, index: usize| {
+            let field = field(host, index);
+            let mut lines = Vec::<(f32, f32, String)>::new();
+            for run in &field.text {
+                match lines.last_mut() {
+                    Some((y, _, line)) if *y == run.y => line.push_str(&run.text),
+                    _ => lines.push((run.y, run.x, run.text.clone())),
+                }
+            }
+            lines
+        };
+        let note = lines(&host, 0);
+        assert_eq!(
+            note.iter()
+                .map(|line| line.2.trim_end())
+                .collect::<Vec<_>>(),
+            ["one two", "three", "", "abcdefgh", "ijk"]
+        );
+        assert_eq!(lines(&host, 1)[0].1, 58.0, "centred between its paddings");
+        assert_eq!(lines(&host, 2)[0].2, "\u{2022}\u{2022}\u{2022}");
+        press(&mut host, (98.0, 10.0));
+        assert_eq!(
+            field(&host, 0).control_selection.as_deref().copied(),
+            Some((7, 7, false)),
+            "ahead of the space the line wrapped at"
+        );
+    }
+
+    #[test]
     fn copied_text_keeps_the_line_breaks_and_tabs_a_reader_sees() {
         let (mut host, clipboard) = prose_host(
             "<p style='width: 60px'>one two three four</p><pre>fn a() {\n\tlet  b;\n\n}</pre><p style='width: 400px'>five<br><br><br style='display: none'>six\nseven</p>",
