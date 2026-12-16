@@ -326,6 +326,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("column-count", "auto"),
     ("column-width", "auto"),
     ("column-rule-style", "none"),
+    ("column-rule-width", "3px"),
     ("clip", "auto"),
     ("background-attachment", "scroll"),
     ("background-origin", "padding-box"),
@@ -380,6 +381,344 @@ const DERIVED_SHORTHANDS: &[(&str, &[&str])] = &[
     ("gap", &["row-gap", "column-gap"]),
     ("inset", &["top", "right", "bottom", "left"]),
     (
+        "margin",
+        &["margin-top", "margin-right", "margin-bottom", "margin-left"],
+    ),
+    (
+        "padding",
+        &[
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ],
+    ),
+    (
+        "border-width",
+        &[
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ],
+    ),
+    (
+        "border-style",
+        &[
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ],
+    ),
+    (
+        "border-color",
+        &[
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ],
+    ),
+    (
+        "border",
+        &[
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ],
+    ),
+    (
+        "border-top",
+        &["border-top-width", "border-top-style", "border-top-color"],
+    ),
+    (
+        "border-right",
+        &[
+            "border-right-width",
+            "border-right-style",
+            "border-right-color",
+        ],
+    ),
+    (
+        "border-bottom",
+        &[
+            "border-bottom-width",
+            "border-bottom-style",
+            "border-bottom-color",
+        ],
+    ),
+    (
+        "border-left",
+        &[
+            "border-left-width",
+            "border-left-style",
+            "border-left-color",
+        ],
+    ),
+    (
+        "border-block-start",
+        &[
+            "border-block-start-width",
+            "border-block-start-style",
+            "border-block-start-color",
+        ],
+    ),
+    (
+        "border-block-end",
+        &[
+            "border-block-end-width",
+            "border-block-end-style",
+            "border-block-end-color",
+        ],
+    ),
+    (
+        "border-inline-start",
+        &[
+            "border-inline-start-width",
+            "border-inline-start-style",
+            "border-inline-start-color",
+        ],
+    ),
+    (
+        "border-inline-end",
+        &[
+            "border-inline-end-width",
+            "border-inline-end-style",
+            "border-inline-end-color",
+        ],
+    ),
+    (
+        "border-block-width",
+        &["border-block-start-width", "border-block-end-width"],
+    ),
+    (
+        "border-block-style",
+        &["border-block-start-style", "border-block-end-style"],
+    ),
+    (
+        "border-block-color",
+        &["border-block-start-color", "border-block-end-color"],
+    ),
+    (
+        "border-block",
+        &[
+            "border-block-start-width",
+            "border-block-end-width",
+            "border-block-start-style",
+            "border-block-end-style",
+            "border-block-start-color",
+            "border-block-end-color",
+        ],
+    ),
+    ("margin-block", &["margin-block-start", "margin-block-end"]),
+    (
+        "padding-block",
+        &["padding-block-start", "padding-block-end"],
+    ),
+    ("inset-block", &["inset-block-start", "inset-block-end"]),
+    (
+        "border-inline-width",
+        &["border-inline-start-width", "border-inline-end-width"],
+    ),
+    (
+        "border-inline-style",
+        &["border-inline-start-style", "border-inline-end-style"],
+    ),
+    (
+        "border-inline-color",
+        &["border-inline-start-color", "border-inline-end-color"],
+    ),
+    (
+        "border-inline",
+        &[
+            "border-inline-start-width",
+            "border-inline-end-width",
+            "border-inline-start-style",
+            "border-inline-end-style",
+            "border-inline-start-color",
+            "border-inline-end-color",
+        ],
+    ),
+    (
+        "margin-inline",
+        &["margin-inline-start", "margin-inline-end"],
+    ),
+    (
+        "padding-inline",
+        &["padding-inline-start", "padding-inline-end"],
+    ),
+    ("inset-inline", &["inset-inline-start", "inset-inline-end"]),
+    (
+        "border-radius",
+        &[
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-right-radius",
+            "border-bottom-left-radius",
+        ],
+    ),
+    (
+        "outline",
+        &["outline-width", "outline-style", "outline-color"],
+    ),
+    ("flex", &["flex-grow", "flex-shrink", "flex-basis"]),
+    ("flex-flow", &["flex-direction", "flex-wrap"]),
+    (
+        "font",
+        &[
+            "font-style",
+            "font-variant",
+            "font-weight",
+            "font-stretch",
+            "font-size",
+            "line-height",
+            "font-family",
+            "font-variant-numeric",
+            "font-variant-ligatures",
+        ],
+    ),
+    (
+        "list-style",
+        &["list-style-position", "list-style-image", "list-style-type"],
+    ),
+    (
+        "text-decoration",
+        &[
+            "text-decoration-line",
+            "text-decoration-thickness",
+            "text-decoration-style",
+            "text-decoration-color",
+            "color",
+        ],
+    ),
+    (
+        "background",
+        &[
+            "background-color",
+            "background-image",
+            "background-repeat",
+            "background-attachment",
+            "background-position",
+            "background-size",
+            "background-origin",
+            "background-clip",
+        ],
+    ),
+    ("grid-row", &["grid-row-start", "grid-row-end"]),
+    ("grid-column", &["grid-column-start", "grid-column-end"]),
+    (
+        "grid-area",
+        &[
+            "grid-row-start",
+            "grid-column-start",
+            "grid-row-end",
+            "grid-column-end",
+        ],
+    ),
+    (
+        "grid-template",
+        &[
+            "grid-template-areas",
+            "grid-template-rows",
+            "grid-template-columns",
+        ],
+    ),
+    (
+        "grid",
+        &[
+            "grid-template-rows",
+            "grid-template-columns",
+            "grid-template-areas",
+            "grid-auto-flow",
+            "grid-auto-rows",
+            "grid-auto-columns",
+        ],
+    ),
+    ("place-items", &["align-items", "justify-items"]),
+    ("place-content", &["align-content", "justify-content"]),
+    ("place-self", &["align-self", "justify-self"]),
+    ("columns", &["column-width", "column-count"]),
+    (
+        "column-rule",
+        &[
+            "column-rule-width",
+            "column-rule-style",
+            "column-rule-color",
+        ],
+    ),
+    (
+        "scroll-margin",
+        &[
+            "scroll-margin-top",
+            "scroll-margin-right",
+            "scroll-margin-bottom",
+            "scroll-margin-left",
+        ],
+    ),
+    (
+        "scroll-padding",
+        &[
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+        ],
+    ),
+    (
+        "overscroll-behavior",
+        &["overscroll-behavior-x", "overscroll-behavior-y"],
+    ),
+    (
+        "mask",
+        &[
+            "mask-image",
+            "mask-position",
+            "mask-size",
+            "mask-repeat",
+            "mask-origin",
+            "mask-clip",
+            "mask-composite",
+            "mask-mode",
+        ],
+    ),
+    (
+        "border-image",
+        &[
+            "border-image-source",
+            "border-image-slice",
+            "border-image-width",
+            "border-image-outset",
+            "border-image-repeat",
+        ],
+    ),
+    (
+        "text-emphasis",
+        &["text-emphasis-style", "text-emphasis-color"],
+    ),
+    (
+        "-webkit-text-stroke",
+        &["-webkit-text-stroke-width", "-webkit-text-stroke-color"],
+    ),
+    ("container", &["container-name", "container-type"]),
+    (
+        "offset",
+        &["offset-path", "offset-distance", "offset-rotate"],
+    ),
+    (
+        "contain-intrinsic-size",
+        &["contain-intrinsic-width", "contain-intrinsic-height"],
+    ),
+    (
         "animation",
         &[
             "animation-duration",
@@ -418,8 +757,193 @@ fn derived_shorthand(shorthand: &str, parts: Vec<String>) -> String {
             &["all", "0s", "ease", "0s", "normal"],
             "all",
         ),
+        "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "border-block-start"
+        | "border-block-end"
+        | "border-inline-start"
+        | "border-inline-end"
+        | "outline"
+        | "flex"
+        | "flex-flow"
+        | "list-style"
+        | "text-emphasis"
+        | "-webkit-text-stroke"
+        | "offset" => parts.join(" "),
+        // sides that differ have no text as one border
+        "border" | "border-block" | "border-inline" => {
+            let mut sides = parts.chunks(parts.len() / 3);
+            match sides.all(|of| of.iter().all(|side| *side == of[0])) {
+                true => parts
+                    .chunks(parts.len() / 3)
+                    .map(|of| of[0].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                false => String::new(),
+            }
+        }
+        "border-radius" => {
+            let (across, down): (Vec<_>, Vec<_>) = parts
+                .iter()
+                .map(|corner| corner.split_once(' ').unwrap_or((corner, corner)))
+                .map(|(across, down)| (across.to_string(), down.to_string()))
+                .unzip();
+            let (across, down) = (shortest_sides(across), shortest_sides(down));
+            match across == down {
+                true => across,
+                false => format!("{across} / {down}"),
+            }
+        }
+        "font" => {
+            let [
+                style,
+                variant,
+                weight,
+                stretch,
+                size,
+                line,
+                family,
+                numeric,
+                ligatures,
+            ] = parts.as_slice()
+            else {
+                return String::new();
+            };
+            let stretch = FONT_WIDTHS
+                .iter()
+                .find_map(|&(width, name)| (width == stretch).then_some(name));
+            let (Some(stretch), "normal" | "small-caps", "normal", "normal") = (
+                stretch,
+                variant.as_str(),
+                numeric.as_str(),
+                ligatures.as_str(),
+            ) else {
+                return String::new();
+            };
+            let weight = if weight == "400" { "normal" } else { weight };
+            let size = match line.as_str() {
+                "normal" => size.clone(),
+                line => format!("{size} / {line}"),
+            };
+            [style, variant, weight, stretch]
+                .into_iter()
+                .filter(|part| *part != "normal")
+                .chain([size.as_str(), family])
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        "text-decoration" => {
+            let plain = ["", "auto", "solid", &parts[4]];
+            said(&parts[..4], &plain)
+        }
+        "columns" => match said(&parts, &["auto"; 2]) {
+            none if none.is_empty() => "auto".to_string(),
+            columns => columns,
+        },
+        "column-rule" => said(&parts, &["", "none", ""]),
+        "container" => match parts[1].as_str() {
+            "normal" => parts[0].clone(),
+            kind => format!("{} / {kind}", parts[0]),
+        },
+        "grid" => parts.join(" / "),
+        "grid-row" | "grid-column" | "grid-area" => {
+            let last = parts.iter().rposition(|line| line != "auto").unwrap_or(0);
+            parts[..=last].join(" / ")
+        }
+        "grid-template" => {
+            let [areas, rows, columns] = [&parts[0], &parts[1], &parts[2]];
+            if areas == "none" {
+                return match rows == "none" && columns == "none" {
+                    true => "none".to_string(),
+                    false => format!("{rows} / {columns}"),
+                };
+            }
+            let sizes = crate::css::split_words(rows);
+            let lines = areas.split('"').filter(|line| !line.trim().is_empty());
+            let lines = lines.enumerate().map(|(at, line)| match sizes.get(at) {
+                Some(size) if *size != "none" => format!("\"{line}\" {size}"),
+                _ => format!("\"{line}\""),
+            });
+            let lines = lines.collect::<Vec<_>>().join(" ");
+            match columns.as_str() {
+                "none" => lines,
+                columns => format!("{lines} / {columns}"),
+            }
+        }
+        "background" => layers(&parts, 1, |at, count, part| {
+            let color = (at + 1 == count).then(|| part(0));
+            let image = [part(1), part(2), part(3), part(4), "/"];
+            let boxes = [part(5), part(6), part(7)];
+            let parts = color.into_iter().chain(image).chain(boxes);
+            parts.collect::<Vec<_>>().join(" ")
+        }),
+        "mask" => layers(&parts, 0, |_, _, part| {
+            let mut said = vec![part(0).to_string()];
+            match (part(1), part(2)) {
+                ("0% 0%", "auto") => {}
+                (position, "auto") => said.push(position.to_string()),
+                (position, size) => said.push(format!("{position} / {size}")),
+            }
+            let plain = ["repeat", "border-box", "border-box", "add", "match-source"];
+            let rest = (3..8).filter(|&at| part(at) != plain[at - 3]);
+            said.extend(rest.map(|at| part(at).to_string()));
+            said.join(" ")
+        }),
+        "border-image" => match parts[0].as_str() {
+            "none" => "none".to_string(),
+            source => format!(
+                "{source} {} / {} / {} {}",
+                parts[1], parts[2], parts[3], parts[4]
+            ),
+        },
         _ => shortest_sides(parts),
     }
+}
+
+const FONT_WIDTHS: &[(&str, &str)] = &[
+    ("100%", "normal"),
+    ("50%", "ultra-condensed"),
+    ("62.5%", "extra-condensed"),
+    ("75%", "condensed"),
+    ("87.5%", "semi-condensed"),
+    ("112.5%", "semi-expanded"),
+    ("125%", "expanded"),
+    ("150%", "extra-expanded"),
+    ("200%", "ultra-expanded"),
+];
+
+// the parts that differ from what leaving them out means
+fn said(parts: &[String], plain: &[&str]) -> String {
+    let said = parts
+        .iter()
+        .zip(plain)
+        .filter(|(part, plain)| part != *plain);
+    said.map(|(part, _)| part.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// the text of each layer of a list, as many as there are images
+fn layers<'a>(
+    parts: &'a [String],
+    images: usize,
+    text: impl Fn(usize, usize, &dyn Fn(usize) -> &'a str) -> String,
+) -> String {
+    let lists = parts
+        .iter()
+        .map(|part| crate::css::split_top_level(part))
+        .collect::<Vec<_>>();
+    let count = lists[images].len();
+    let layers = (0..count).map(|at| {
+        // the color is one value, commas and all
+        text(at, count, &|part| match (images, part) {
+            (1, 0) => parts[0].as_str(),
+            _ => lists[part][at % lists[part].len()].trim(),
+        })
+    });
+    layers.collect::<Vec<_>>().join(", ")
 }
 
 // one entry for each item of the list that names them, the shorter lists starting over, with
@@ -609,6 +1133,7 @@ const INHERITED: &[(&str, &str)] = &[
     ("fill", "rgb(0, 0, 0)"),
     ("-webkit-text-fill-color", "currentcolor"),
     ("-webkit-text-stroke-color", "currentcolor"),
+    ("-webkit-text-stroke-width", "0px"),
     ("clip-rule", "nonzero"),
     ("color-interpolation", "srgb"),
     ("color-interpolation-filters", "linearrgb"),
