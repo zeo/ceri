@@ -6349,6 +6349,21 @@ impl LayoutDocument {
         Some(hit.layout.node)
     }
 
+    // every node with a box at the point from the top down: each pass finds the topmost box
+    // not yet found, looking through the ones before it
+    pub fn hit_test_all(&self, x: f32, y: f32) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        while let Some(node) = self.hit_test(x, y) {
+            if found.contains(&node) {
+                break;
+            }
+            found.push(node);
+            HIT_PASSED_OVER.with(|passed| passed.borrow_mut().push(node));
+        }
+        HIT_PASSED_OVER.with(|passed| passed.borrow_mut().clear());
+        found
+    }
+
     fn is_hit_inside_modal_or_above(&self, target: NodeId, modal: NodeId) -> bool {
         fn box_contains_node(layout: &LayoutBox, node: NodeId) -> bool {
             if layout.node == node {
@@ -8123,11 +8138,16 @@ fn inside_clip_path(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> bool {
     }
 }
 
+thread_local! {
+    static HIT_PASSED_OVER: std::cell::RefCell<Vec<NodeId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn hit_target(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> bool {
     !layout.is_document()
         && layout.visible
         && layout.pointer_events
         && inside_corners(rect, layout.radii, x, y)
+        && HIT_PASSED_OVER.with(|passed| !passed.borrow().contains(&layout.node))
 }
 
 // whether a point inside a box's rectangle is also inside its rounded corners

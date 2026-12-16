@@ -12017,13 +12017,13 @@ mod container_queries_l3_style_and_cq_units {
                 document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
                     '<slot></slot><div id="over" style="position: relative; width: 40px; height: 40px"></div>';
                 const ids = document.elementsFromPoint(20, 20).map((node) => node.id || node.localName);
-                document.getElementById("out").textContent = [document.elementFromPoint(20, 20).id, ids[0], ...ids.slice(-2)].join(" ");
+                document.getElementById("out").textContent = [document.elementFromPoint(20, 20).id, ...ids].join(" ");
             </script>
         </body></html>"##;
 
         let mut host = open_host(html, VIEWPORT);
         let _ = render_frame(&mut host);
-        assert_eq!(text_of(&mut host, "out"), "host host body html");
+        assert_eq!(text_of(&mut host, "out"), "host host under host body html");
     }
 
     #[test]

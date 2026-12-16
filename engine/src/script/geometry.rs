@@ -1988,17 +1988,36 @@ impl ScriptRuntime {
         self.measure()?.layout.caret_at_point(x as f32, y as f32)
     }
 
-    // every element at a viewport point from the top down; this follows the top element's
-    // ancestry through slots and shadow hosts, so a box overlapping it from elsewhere in the
-    // tree is left out
+    // every element with a box at a viewport point from the top down, ending with the root
     pub(super) fn elements_from_point(&self, x: f64, y: f64) -> Vec<NodeId> {
-        let Some(top) = self.element_from_point(x, y) else {
+        let (width, height) = (
+            f64::from(self.viewport.width),
+            f64::from(self.viewport.height),
+        );
+        if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
             return Vec::new();
-        };
+        }
+        let hits = self
+            .measure()
+            .map(|measured| measured.layout.hit_test_all(x as f32, y as f32))
+            .unwrap_or_default();
         let document = self.document.borrow();
-        std::iter::successors(Some(top), |&node| document.event_parent(node))
-            .filter(|&node| document.element(node).is_some())
-            .collect()
+        let mut found = Vec::new();
+        for hit in hits {
+            if let Some(element) = std::iter::once(hit)
+                .chain(document.ancestors(hit))
+                .find(|&node| document.element(node).is_some())
+                && !found.contains(&element)
+            {
+                found.push(element);
+            }
+        }
+        if let Some(root) = document.document_element()
+            && found.last() != Some(&root)
+        {
+            found.push(root);
+        }
+        found
     }
 
     // whether an element has a box to see, as far as a document nobody lays out can tell
