@@ -6889,6 +6889,17 @@ fn resolve_insets(edges: Edges, containing: ContainingBlock, font_size: f32) -> 
     }
 }
 
+fn own_alignment(style: &Style, axis: usize) -> AlignItems {
+    [style.justify_self, style.align_self][axis].unwrap_or(AlignItems::Stretch)
+}
+
+// whether an out-of-flow box with an auto size and both insets of an axis takes all the room
+// they leave, rather than fit its content and align in that room
+fn fills_insets(style: &Style, axis: usize) -> bool {
+    style.content_size[axis] == ContentSize::None
+        && own_alignment(style, axis) == AlignItems::Stretch
+}
+
 fn position_layout_box(
     layout: &mut LayoutBox,
     style: &Style,
@@ -6897,6 +6908,7 @@ fn position_layout_box(
     font_size: f32,
 ) {
     let inset = resolve_insets(style.inset, containing, font_size);
+    let mut aligned = (0.0, 0.0);
     // with both insets set, auto margins share what the box leaves between them, the start
     // margin taking none of a shortfall inline
     if mode == LayoutMode::Fixed || mode == LayoutMode::Absolute {
@@ -6916,7 +6928,9 @@ fn position_layout_box(
                 }
                 (true, false) => layout.margin.left += free,
                 (false, true) => layout.margin.right += free,
-                (false, false) => {}
+                (false, false) => {
+                    aligned.0 = align_offset(own_alignment(style, 0), free.max(0.0), 0.0)
+                }
             }
         }
         if let (Some(top), Some(bottom)) = (inset.top, inset.bottom) {
@@ -6933,19 +6947,21 @@ fn position_layout_box(
                 }
                 (true, false) => layout.margin.top += free,
                 (false, true) => layout.margin.bottom += free,
-                (false, false) => {}
+                (false, false) => {
+                    aligned.1 = align_offset(own_alignment(style, 1), free.max(0.0), 0.0)
+                }
             }
         }
     }
     let x = if let Some(left) = inset.left {
-        containing.x + left + layout.margin.left
+        containing.x + left + aligned.0 + layout.margin.left
     } else if let Some(right) = inset.right {
         containing.x + containing.width - right - layout.rect.width - layout.margin.right
     } else {
         containing.x + layout.margin.left
     };
     let y = if let Some(top) = inset.top {
-        containing.y + top + layout.margin.top
+        containing.y + top + aligned.1 + layout.margin.top
     } else if let Some(bottom) = inset.bottom {
         containing.y + containing.height - bottom - layout.rect.height - layout.margin.bottom
     } else {
@@ -6955,6 +6971,24 @@ fn position_layout_box(
         let offset_x = x - layout.rect.x;
         let offset_y = y - layout.rect.y;
         translate_layout_box(layout, offset_x, offset_y);
+    }
+}
+
+// moves an out-of-flow child's margin box to a corner along the axes its insets leave auto
+fn settle_static(child: &mut Rc<LayoutBox>, style: &Style, (x, y): (f32, f32)) {
+    let auto = |start: Length, end: Length| start == Length::Auto && end == Length::Auto;
+    let dx = if auto(style.inset.left, style.inset.right) {
+        x + child.margin.left - child.rect.x
+    } else {
+        0.0
+    };
+    let dy = if auto(style.inset.top, style.inset.bottom) {
+        y + child.margin.top - child.rect.y
+    } else {
+        0.0
+    };
+    if dx != 0.0 || dy != 0.0 {
+        translate_layout_box(Rc::make_mut(child), dx, dy);
     }
 }
 
@@ -7278,25 +7312,13 @@ fn append_positioned_nodes_with_static(
                 Rc::make_mut(&mut layout).anchoring = anchoring;
             }
             if let Some(spot) = static_spot {
-                let (sx, sy) = spot.at.get();
-                let dx = if style.inset.left == Length::Auto && style.inset.right == Length::Auto {
-                    let width = if spot.from_right {
-                        layout.margin.left + layout.rect.width + layout.margin.right
-                    } else {
-                        0.0
-                    };
-                    sx - width - block.x
+                let (x, y) = spot.at.get();
+                let width = if spot.from_right {
+                    layout.margin.left + layout.rect.width + layout.margin.right
                 } else {
                     0.0
                 };
-                let dy = if style.inset.top == Length::Auto && style.inset.bottom == Length::Auto {
-                    sy - block.y
-                } else {
-                    0.0
-                };
-                if dx != 0.0 || dy != 0.0 {
-                    translate_layout_box(Rc::make_mut(&mut layout), dx, dy);
-                }
+                settle_static(&mut layout, &style, (x - width, y));
             }
             children.push(layout);
         }
@@ -9727,7 +9749,7 @@ fn layout_element_with_gutter(
     let explicit_height = resolve_height(style.height, containing_height, font_size)
         .map(inner_height)
         .or_else(|| {
-            let stretch = mode != LayoutMode::Flow && style.content_size[1] == ContentSize::None;
+            let stretch = mode != LayoutMode::Flow && fills_insets(style, 1);
             (stretch && inset.top.is_some() && inset.bottom.is_some()).then(|| {
                 (position_block.height
                     - inset.top.unwrap_or(0.0)
@@ -9773,8 +9795,7 @@ fn layout_element_with_gutter(
                         .map(inner_width)
                 })
                 .or_else(|| {
-                    let stretch =
-                        mode != LayoutMode::Flow && style.content_size[0] == ContentSize::None;
+                    let stretch = mode != LayoutMode::Flow && fills_insets(style, 0);
                     (stretch && inset.left.is_some() && inset.right.is_some()).then(|| {
                         (position_block.width
                             - inset.left.unwrap_or(0.0)
@@ -9861,7 +9882,7 @@ fn layout_element_with_gutter(
         .resolve(containing_width, font_size)
         .map(inner_width)
         .or_else(|| {
-            let stretch = mode != LayoutMode::Flow && style.content_size[0] == ContentSize::None;
+            let stretch = mode != LayoutMode::Flow && fills_insets(style, 0);
             (stretch && inset.left.is_some() && inset.right.is_some()).then(|| {
                 (position_block.width
                     - inset.left.unwrap_or(0.0)
@@ -10755,6 +10776,11 @@ fn layout_element_with_gutter(
             }
             for child in &mut children {
                 translate_layout_box(Rc::make_mut(child), 0.0, offset);
+            }
+            for (_, spot) in &positioned {
+                if let Some(StaticSpot { at, .. }) = spot {
+                    at.set((at.get().0, at.get().1 + offset));
+                }
             }
             if let Some(origin) = &mut control_text_origin {
                 origin.1 += offset;
@@ -13286,7 +13312,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // container's only item, aligned by justify-content and align-self
         let child_style =
             stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
-        let child = Rc::make_mut(&mut layout.children[before]);
+        let child = &mut layout.children[before];
         let main_offset = |free: f32| match style.justify_content {
             JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
                 free / 2.0
@@ -13316,23 +13342,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let place = |free: f32, offset: f32, reverse: bool| {
             if reverse { free - offset } else { offset }
         };
-        let dx = if child_style.inset.left == Length::Auto
-            && child_style.inset.right == Length::Auto
-        {
-            content_box.x + place(free_x, offset_x, reverse_x) - (child.rect.x - child.margin.left)
-        } else {
-            0.0
-        };
-        let dy = if child_style.inset.top == Length::Auto
-            && child_style.inset.bottom == Length::Auto
-        {
-            content_box.y + place(free_y, offset_y, reverse_y) - (child.rect.y - child.margin.top)
-        } else {
-            0.0
-        };
-        if dx != 0.0 || dy != 0.0 {
-            translate_layout_box(child, dx, dy);
-        }
+        let corner = (
+            content_box.x + place(free_x, offset_x, reverse_x),
+            content_box.y + place(free_y, offset_y, reverse_y),
+        );
+        settle_static(child, &child_style, corner);
     }
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(
@@ -14411,23 +14425,90 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = positioned_block_of(&layout, style, padding, content_width);
-    append_positioned_to(
-        &mut layout,
-        positioned,
-        PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                inherited_containing_block
+    let content_box = ContainingBlock {
+        x: layout.rect.x + border.left + padding.left,
+        y: layout.rect.y + border.top + padding.top,
+        width: content_width,
+        height: content_height,
+    };
+    for subject in positioned {
+        let child_style =
+            stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
+        let holds = child_style.position == Position::Absolute && !passes_containing_block(style);
+        let block = if holds {
+            let from_start = if style.rtl {
+                content_box.x + content_box.width - positioned_block.x - positioned_block.width
             } else {
-                positioned_block
+                positioned_block.x - content_box.x
+            };
+            let (start, width) = placed_extent(
+                child_style.grid_column,
+                (&columns, shift[0]),
+                (&column_offsets, &column_sizes),
+                (from_start, positioned_block.width),
+            );
+            let (top, height) = placed_extent(
+                child_style.grid_row,
+                (&rows, shift[1]),
+                (&row_offsets, &row_sizes),
+                (positioned_block.y - content_box.y, positioned_block.height),
+            );
+            ContainingBlock {
+                x: if style.rtl {
+                    content_box.x + content_box.width - start - width
+                } else {
+                    content_box.x + start
+                },
+                y: content_box.y + top,
+                width,
+                height,
+            }
+        } else {
+            inherited_containing_block
+        };
+        let before = layout.children.len();
+        append_positioned_to(
+            &mut layout,
+            vec![subject],
+            PositionedLayoutContext {
+                containing_block: block,
+                viewport: viewport_block(viewport),
+                viewport_size: viewport,
+                parent: child_parent.clone(),
+                stylesheet,
+                style_state,
+                track_viewport,
             },
-            viewport: viewport_block(viewport),
-            viewport_size: viewport,
-            parent: child_parent,
-            stylesheet,
-            style_state,
-            track_viewport,
-        },
-    );
+        );
+        let Some(child) = layout.children.get_mut(before) else {
+            continue;
+        };
+        // an inset left auto puts it where it would stand as the only item of that block
+        let room = if holds { block } else { content_box };
+        let (width, height) = (
+            child.margin.left + child.rect.width + child.margin.right,
+            child.margin.top + child.rect.height + child.margin.bottom,
+        );
+        let across = align_offset(
+            child_style.justify_self.unwrap_or(style.justify_items),
+            room.width,
+            width,
+        );
+        let corner = (
+            if style.rtl {
+                room.x + room.width - width - across
+            } else {
+                room.x + across
+            },
+            room.y
+                + align_offset(
+                    child_style.align_self.unwrap_or(style.align_items),
+                    room.height,
+                    height,
+                ),
+        );
+        settle_static(child, &child_style, corner);
+    }
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(
         &mut layout,
@@ -25399,31 +25480,51 @@ fn find_named_line(lines: &ExplicitTracks, name: &str, suffix: &str, nth: i32) -
     }
 }
 
+const GRID_LINE_LIMIT: i32 = 1_000;
+
+fn grid_line(side: GridLine, lines: &ExplicitTracks, suffix: &str) -> Option<i32> {
+    let line = match side {
+        GridLine::Line(number) if number > 0 => number - 1,
+        GridLine::Line(number) => lines.tracks.len() as i32 + 1 + number,
+        GridLine::Named(name, nth) => find_named_line(lines, &crate::grid::name(name), suffix, nth),
+        GridLine::Auto | GridLine::Span(_) => return None,
+    };
+    Some(line.clamp(-GRID_LINE_LIMIT, GRID_LINE_LIMIT))
+}
+
+// the start and size of the block an absolutely positioned child of a grid is placed in along
+// one axis: its lines are the edges, and an auto side keeps the edge of the container's block
+fn placed_extent(
+    placement: GridPlacement,
+    (lines, shift): (&ExplicitTracks, usize),
+    (offsets, sizes): (&[f32], &[f32]),
+    (start, size): (f32, f32),
+) -> (f32, f32) {
+    let track = |line: Option<i32>, back: i32| {
+        usize::try_from(line? + shift as i32 - back)
+            .ok()
+            .filter(|&track| track < offsets.len())
+    };
+    let first = track(grid_line(placement.start, lines, "start"), 0);
+    let last = track(grid_line(placement.end, lines, "end"), 1);
+    let from = first.map_or(start, |track| offsets[track]);
+    let to = last.map_or(start + size, |track| offsets[track] + sizes[track]);
+    (from, (to - from).max(0.0))
+}
+
 // one axis of an item's placement as a start line, or none for auto placement, and a span
 fn resolve_grid_placement(
     placement: GridPlacement,
     lines: &ExplicitTracks,
 ) -> (Option<i32>, usize) {
-    const LIMIT: i32 = 1_000;
-    let line = |side: GridLine, suffix: &str| {
-        match side {
-            GridLine::Line(number) if number > 0 => Some(number - 1),
-            GridLine::Line(number) => Some(lines.tracks.len() as i32 + 1 + number),
-            GridLine::Named(name, nth) => Some(find_named_line(
-                lines,
-                &crate::grid::name(name),
-                suffix,
-                nth,
-            )),
-            _ => None,
-        }
-        .map(|line| line.clamp(-LIMIT, LIMIT))
-    };
     let span = |side: GridLine| match side {
-        GridLine::Span(span) => span.min(LIMIT as u32) as usize,
+        GridLine::Span(span) => span.min(GRID_LINE_LIMIT as u32) as usize,
         _ => 1,
     };
-    match (line(placement.start, "start"), line(placement.end, "end")) {
+    match (
+        grid_line(placement.start, lines, "start"),
+        grid_line(placement.end, lines, "end"),
+    ) {
         (Some(start), Some(end)) => {
             let (start, end) = (start.min(end), start.max(end));
             (Some(start), (end - start).max(1) as usize)

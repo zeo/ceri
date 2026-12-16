@@ -17140,6 +17140,38 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn an_absolute_box_aligns_between_its_insets_and_in_its_grid_area() {
+        let mut browser = scrolling_page(
+            "<style>
+                section { position: relative; width: 200px; height: 60px }
+                b { position: absolute; width: 10px; height: 10px }
+                i { display: block; width: 20px; height: 20px }
+                .grid { display: grid; grid-template: 20px 30px / 50px 70px; gap: 4px; padding: 3px; box-sizing: border-box }
+            </style>
+            <section><b style='inset: 0; place-self: center'></b></section>
+            <section><b style='inset: 0; margin: 3px; place-self: end'></b></section>
+            <section><b style='inset: 0; margin: auto; place-self: end'></b></section>
+            <section><b style='place-self: center'></b></section>
+            <section><b style='inset: 0; width: auto; height: auto; place-self: center'><i></i></b></section>
+            <section class=grid style='place-items: center'><b></b></section>
+            <section class=grid style='place-items: end; position: static'><b></b></section>
+            <section class=grid><b style='grid-area: 2 / 2'></b></section>
+            <section class=grid><b style='grid-column: 1 / 2; inset: 0; width: auto'></b></section>
+            <section class=grid style='direction: rtl'><b style='grid-column: 2'></b></section>",
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "Array.from(document.querySelectorAll('section'), (section) => {
+                    const [outer, box] = [section, section.querySelector('b')]
+                        .map((item) => item.getBoundingClientRect());
+                    return `${box.left - outer.left} ${box.top - outer.top} ${box.width}`;
+                }).join()"
+            ),
+            Ok("95 25 10,187 47 10,95 25 10,0 0 10,90 20 20,95 25 10,187 47 10,57 27 10,3 0 50,133 0 10".to_string())
+        );
+    }
+
+    #[test]
     fn browser_scrolls_the_document_and_preserves_fixed_viewport_chrome() {
         let mut browser = Browser::new(bundle(
             r##"<style>
