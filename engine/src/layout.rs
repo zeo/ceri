@@ -219,8 +219,8 @@ pub struct LayoutBox {
     pub(crate) visual_offset: (f32, f32),
     pub(crate) z_index: i32,
     pub(crate) creates_stacking_context: bool,
-    // a sticky box's insets, boxed as the rest have none
-    pub(crate) sticky_inset: Option<Box<Edges>>,
+    // boxed as most boxes have none
+    pub(crate) placement: Option<Box<Placement>>,
     pub(crate) font_size: f32,
     pub(crate) overflow: Overflow,
     // the x and y axes, after a scrolling axis has settled the other
@@ -268,6 +268,40 @@ pub struct LayoutBox {
     pub(crate) grid_tracks: Option<Rc<GridTracks>>,
 }
 
+// what moves a box away from where layout placed it, save for relative insets
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Placement {
+    // a sticky box's insets, and the padding of the box around it, which it also keeps inside
+    sticky: Option<(Edges, ResolvedEdges)>,
+    // the part of the visual offset a translate makes, which offsetLeft and offsetTop leave out
+    translated: (f32, f32),
+}
+
+impl Placement {
+    fn of(style: &Style) -> Option<Box<Self>> {
+        (style.position == Position::Sticky).then(|| {
+            Box::new(Self {
+                sticky: Some((style.inset, ResolvedEdges::default())),
+                ..Self::default()
+            })
+        })
+    }
+}
+
+impl LayoutBox {
+    fn translated(&self) -> (f32, f32) {
+        self.placement
+            .as_ref()
+            .map_or((0.0, 0.0), |placement| placement.translated)
+    }
+
+    fn set_translated(&mut self, translated: (f32, f32)) {
+        if translated != self.translated() {
+            self.placement.get_or_insert_default().translated = translated;
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct GridTracks {
     // the columns, then the rows
@@ -312,7 +346,7 @@ impl Clone for LayoutBox {
             visual_offset: self.visual_offset,
             z_index: self.z_index,
             creates_stacking_context: self.creates_stacking_context,
-            sticky_inset: self.sticky_inset.clone(),
+            placement: self.placement.clone(),
             font_size: self.font_size,
             overflow: self.overflow,
             overflow_axes: self.overflow_axes,
@@ -2128,7 +2162,7 @@ pub fn layout_with_state(
         visual_offset: (0.0, 0.0),
         z_index: 0,
         creates_stacking_context: true,
-        sticky_inset: None,
+        placement: None,
         font_size: 16.0,
         overflow: Overflow::Visible,
         overflow_axes: [Overflow::Visible; 2],
@@ -2212,7 +2246,7 @@ pub fn layout_with_state(
     root.has_anchor_data = flags.has_anchor_data;
     root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(&mut root, (0.0, 0.0));
-    finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
+    finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
     // a classic vertical scrollbar takes its width from the initial and fixed containing
     // blocks, while vw, resolved from the layout environment, keeps the whole viewport
     let mut effective_viewport = viewport;
@@ -2240,7 +2274,7 @@ pub fn layout_with_state(
         root.has_anchor_data = flags.has_anchor_data;
         root.has_motion_path = flags.has_motion_path;
         flush_child_shifts(&mut root, (0.0, 0.0));
-        finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
+        finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
     } else if root.has_auto_visibility && root.scroll_offset != requested_root_scroll {
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
         root.children = layout_document_children(
@@ -2260,7 +2294,7 @@ pub fn layout_with_state(
         root.has_anchor_data = flags.has_anchor_data;
         root.has_motion_path = flags.has_motion_path;
         flush_child_shifts(&mut root, (0.0, 0.0));
-        finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
+        finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
     }
     if root.has_anchor_data {
         resolve_anchor_positioning(
@@ -4165,6 +4199,7 @@ fn patch_scroll_target_box(
     };
     layout.visual_offset.0 += next_dx - old_dx;
     layout.visual_offset.1 += next_dy - old_dy;
+    layout.set_translated((next_dx, next_dy));
     layout.opacity = next_style.opacity * parent_opacity;
     layout.background = next_style.background;
     layout.backgrounds = next_style.layers();
@@ -4373,7 +4408,7 @@ fn resolve_scroll_driven_animations(
     root.has_anchor_data = flags.has_anchor_data;
     root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(root, (0.0, 0.0));
-    finalize_scroll(root, ResolvedEdges::default(), style_state);
+    finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
     if root.has_anchor_data {
         resolve_anchor_positioning(
             root,
@@ -5832,6 +5867,46 @@ pub(crate) struct BoxGeometry {
     // for an absolute or fixed box the room between its margin box and its containing block's
     // padding box, and for a relative box the offset it is drawn at, a bare translate included
     pub(crate) inset: ResolvedEdges,
+    // how far scrolling and bare translates have moved the box from where layout placed it
+    pub(crate) moved: (f32, f32),
+    // whether absolute boxes inside are placed against it
+    pub(crate) contains_absolute: bool,
+    // part of a line, which has no client or scroll size
+    pub(crate) inline: bool,
+}
+
+impl BoxGeometry {
+    // what is drawn at a rectangle without a box of its own, such as a run of text
+    fn drawn(rect: Rect, place: &Place) -> Self {
+        Self {
+            rect,
+            client: transformed_client_rect(rect, place.transform),
+            border: ResolvedEdges::default(),
+            position: Position::Static,
+            scrollport: rect,
+            scroll_size: Size {
+                width: rect.width,
+                height: rect.height,
+            },
+            margin: ResolvedEdges::default(),
+            inset: ResolvedEdges::default(),
+            moved: place.moved,
+            contains_absolute: false,
+            inline: true,
+        }
+    }
+}
+
+// where the geometry walk stands: the visual offset so far, how much of it scrolling and
+// bare translates make, for the boxes in flow and for the absolute ones, the transforms above,
+// and the blocks absolute and fixed boxes sit in
+#[derive(Clone, Copy)]
+struct Place {
+    offset: (f32, f32),
+    moved: (f32, f32),
+    absolute_moved: (f32, f32),
+    transform: Option<crate::transform::Matrix>,
+    blocks: (Rect, Rect),
 }
 
 impl LayoutDocument {
@@ -5873,14 +5948,10 @@ impl LayoutDocument {
 
     pub(crate) fn find_node_boxes(&self, target: NodeId) -> Vec<BoxGeometry> {
         let mut boxes = Vec::new();
-        collect_node_boxes(
-            &self.root,
-            (0.0, 0.0),
-            None,
-            self.initial_blocks(),
-            target,
-            &mut boxes,
-        );
+        let wanted = |node| node == target;
+        walk_boxes(&self.root, self.place(), &wanted, &mut |_, geometry| {
+            boxes.push(geometry);
+        });
         boxes
     }
 
@@ -5890,15 +5961,26 @@ impl LayoutDocument {
     }
 
     pub(crate) fn box_index(&self) -> HashMap<NodeId, Vec<BoxGeometry>> {
-        let mut index = HashMap::default();
-        index_boxes(
+        let mut index: HashMap<NodeId, Vec<BoxGeometry>> = HashMap::default();
+        walk_boxes(
             &self.root,
-            (0.0, 0.0),
-            None,
-            self.initial_blocks(),
-            &mut index,
+            self.place(),
+            &|_| true,
+            &mut |node, geometry| {
+                index.entry(node).or_default().push(geometry);
+            },
         );
         index
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            offset: (0.0, 0.0),
+            moved: (0.0, 0.0),
+            absolute_moved: (0.0, 0.0),
+            transform: None,
+            blocks: self.initial_blocks(),
+        }
     }
 
     pub fn paint(&self) -> crate::paint::Canvas {
@@ -6124,6 +6206,27 @@ impl LayoutDocument {
     // a node's box when it scrolls, with where in the viewport its content shows
     pub(crate) fn scroll_box(&self, node: NodeId) -> Option<(ScrollTarget, Rect)> {
         find_scroll_box(&self.root, node, (0.0, 0.0))
+    }
+
+    // the room the viewport's scrollbars leave, and the size of what it scrolls over
+    pub(crate) fn page_sizes(&self) -> (Size, Size) {
+        let port = scrollbar_metrics(&self.root).scrollport;
+        (
+            Size {
+                width: port.width,
+                height: port.height,
+            },
+            self.root.scroll_content,
+        )
+    }
+
+    // how far script may scroll an element and how far it is, none for one that is no scroller
+    pub(crate) fn scroll_range(&self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
+        let layout = find_node_box(&self.root, node)?;
+        if !matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) && !layout.is_document() {
+            return None;
+        }
+        Some((scroll_limits(layout), layout.scroll_offset))
     }
 
     pub(crate) fn grid_tracks(&self, node: NodeId) -> Option<Rc<GridTracks>> {
@@ -6622,15 +6725,22 @@ pub(crate) fn user_scroll_range(layout: &LayoutBox) -> (f32, f32) {
     if layout.overflow != Overflow::Auto && !layout.is_document() {
         return (0.0, 0.0);
     }
-    let scrollport = scrollbar_metrics(layout).scrollport;
     let [user_x, user_y] = user_scroll_axes(layout);
-    let range = |user: bool, content: f32, port: f32| match user {
-        true => (content - port).max(0.0),
-        false => 0.0,
-    };
+    let (max_x, max_y) = scroll_limits(layout);
     (
-        range(user_x, layout.scroll_content.width, scrollport.width),
-        range(user_y, layout.scroll_content.height, scrollport.height),
+        if user_x { max_x } else { 0.0 },
+        if user_y { max_y } else { 0.0 },
+    )
+}
+
+// how far a scroller's content goes past its scrollport, in whole device pixels
+pub(crate) fn scroll_limits(layout: &LayoutBox) -> (f32, f32) {
+    let scrollport = scrollbar_metrics(layout).scrollport;
+    let snap = crate::font::round_to_device;
+    let past = |content: f32, port: f32| (snap(content) - snap(port)).max(0.0);
+    (
+        past(layout.scroll_content.width, scrollport.width),
+        past(layout.scroll_content.height, scrollport.height),
     )
 }
 
@@ -7137,124 +7247,115 @@ fn transformed_client_rect(rect: Rect, transform: Option<crate::transform::Matri
     }
 }
 
-fn collect_node_boxes(
+fn walk_boxes(
     layout: &LayoutBox,
-    ancestor_offset: (f32, f32),
-    transform: Option<crate::transform::Matrix>,
-    blocks: (Rect, Rect),
-    target: NodeId,
-    found: &mut Vec<BoxGeometry>,
+    above: Place,
+    wanted: &impl Fn(NodeId) -> bool,
+    found: &mut impl FnMut(NodeId, BoxGeometry),
 ) {
-    let offset = visual_offset_for(layout, ancestor_offset);
-    let transform = match (transform, layout.transform.as_deref().copied()) {
-        (Some(outer), Some(inner)) => {
-            let own = translate_rect(layout.rect, offset);
-            Some(outer.multiply(&inner.about(own.x, own.y)))
-        }
-        (None, Some(inner)) => {
-            let own = translate_rect(layout.rect, offset);
-            Some(inner.about(own.x, own.y))
-        }
-        (outer, None) => outer,
+    let offset = visual_offset_for(layout, above.offset);
+    let own = translate_rect(layout.rect, offset);
+    let transform = match (above.transform, layout.transform.as_deref()) {
+        (Some(outer), Some(inner)) => Some(outer.multiply(&inner.about(own.x, own.y))),
+        (outer, inner) => outer.or(inner.map(|inner| inner.about(own.x, own.y))),
     };
-    if layout.node == target && !layout.tag.starts_with("::") {
-        let own = translate_rect(layout.rect, offset);
-        found.push(BoxGeometry {
-            rect: own,
-            client: transformed_client_rect(own, transform),
-            border: layout.border.widths,
-            position: layout.position,
-            scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
-            scroll_size: layout.scroll_content,
-            margin: layout.margin,
-            inset: used_inset(layout, blocks),
-        });
+    let carried = match layout.position {
+        Position::Fixed => (0.0, 0.0),
+        Position::Absolute => above.absolute_moved,
+        _ => above.moved,
+    };
+    let translated = layout.translated();
+    let place = Place {
+        offset,
+        moved: (carried.0 + translated.0, carried.1 + translated.1),
+        transform,
+        ..above
+    };
+    let contains_absolute =
+        layout.anchoring.contains_absolute() || layout.position != Position::Static;
+    if !layout.tag.starts_with("::") && wanted(layout.node) {
+        found(
+            layout.node,
+            BoxGeometry {
+                rect: own,
+                client: transformed_client_rect(own, transform),
+                border: layout.border.widths,
+                position: layout.position,
+                scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
+                scroll_size: layout.scroll_content,
+                margin: layout.margin,
+                inset: used_inset(layout, place.blocks),
+                moved: place.moved,
+                contains_absolute,
+                inline: layout.inline,
+            },
+        );
     }
+    // what an svg draws has no boxes of its own, so its elements are measured by their shapes
     if let Some(scene) = &layout.svg {
-        let svg_origin = (layout.rect.x + offset.0, layout.rect.y + offset.1);
+        let origin = (own.x, own.y);
         for (node, [left, top, right, bottom]) in &scene.extents {
-            if *node != target {
-                continue;
+            if wanted(*node) {
+                let rect = Rect {
+                    x: origin.0 + left,
+                    y: origin.1 + top,
+                    width: right - left,
+                    height: bottom - top,
+                };
+                found(*node, BoxGeometry::drawn(rect, &place));
             }
-            let rect = Rect {
-                x: svg_origin.0 + left,
-                y: svg_origin.1 + top,
-                width: right - left,
-                height: bottom - top,
-            };
-            found.push(BoxGeometry {
-                rect,
-                client: transformed_client_rect(rect, transform),
-                border: ResolvedEdges::default(),
-                position: Position::Static,
-                scrollport: rect,
-                scroll_size: Size {
-                    width: rect.width,
-                    height: rect.height,
-                },
-                margin: ResolvedEdges::default(),
-                inset: ResolvedEdges::default(),
-            });
         }
         for fo in scene.foreign_objects() {
-            let (fo_offset, fo_transform) =
-                foreign_object_geometry_space(svg_origin, fo.transform, transform);
-            for run in &fo.layout.text {
-                if run.node != Some(target) {
-                    continue;
-                }
-                let rect = Rect {
-                    x: run.x + fo_offset.0,
-                    y: run.y + fo_offset.1,
-                    width: run.width,
-                    height: run.font_size * 1.25,
-                };
-                found.push(BoxGeometry {
-                    rect,
-                    client: transformed_client_rect(rect, fo_transform),
-                    border: ResolvedEdges::default(),
-                    position: Position::Static,
-                    scrollport: rect,
-                    scroll_size: Size {
-                        width: rect.width,
-                        height: rect.height,
-                    },
-                    margin: ResolvedEdges::default(),
-                    inset: ResolvedEdges::default(),
-                });
-            }
+            let (offset, transform) =
+                foreign_object_geometry_space(origin, fo.transform, transform);
+            let place = Place {
+                offset,
+                transform,
+                ..place
+            };
+            walk_text(&fo.layout.text, &place, wanted, found);
             for child in &fo.layout.children {
-                collect_node_boxes(child, fo_offset, fo_transform, blocks, target, found);
+                walk_boxes(child, place, wanted, found);
             }
         }
     }
-    for run in &layout.text {
-        if run.node != Some(target) {
+    let moved = (
+        place.moved.0 - layout.scroll_offset.0,
+        place.moved.1 - layout.scroll_offset.1,
+    );
+    let inside = Place {
+        moved,
+        absolute_moved: match contains_absolute || layout.is_document() {
+            true => moved,
+            false => place.absolute_moved,
+        },
+        blocks: inner_blocks(layout, place.blocks),
+        ..place
+    };
+    walk_text(&layout.text, &inside, wanted, found);
+    for child in &layout.children {
+        walk_boxes(child, inside, wanted, found);
+    }
+}
+
+// text nodes are measured by the runs they produced
+fn walk_text(
+    runs: &[TextRun],
+    place: &Place,
+    wanted: &impl Fn(NodeId) -> bool,
+    found: &mut impl FnMut(NodeId, BoxGeometry),
+) {
+    for run in runs {
+        let Some(node) = run.node.filter(|node| wanted(*node)) else {
             continue;
-        }
+        };
         let rect = Rect {
-            x: run.x + offset.0,
-            y: run.y + offset.1,
+            x: run.x + place.offset.0,
+            y: run.y + place.offset.1,
             width: run.width,
             height: run.font_size * 1.25,
         };
-        found.push(BoxGeometry {
-            rect,
-            client: transformed_client_rect(rect, transform),
-            border: ResolvedEdges::default(),
-            position: Position::Static,
-            scrollport: rect,
-            scroll_size: Size {
-                width: rect.width,
-                height: rect.height,
-            },
-            margin: ResolvedEdges::default(),
-            inset: ResolvedEdges::default(),
-        });
-    }
-    let blocks = inner_blocks(layout, blocks);
-    for child in &layout.children {
-        collect_node_boxes(child, offset, transform, blocks, target, found);
+        found(node, BoxGeometry::drawn(rect, place));
     }
 }
 
@@ -7276,150 +7377,15 @@ fn find_pseudo_box(
             scroll_size: layout.scroll_content,
             margin: layout.margin,
             inset: ResolvedEdges::default(),
+            moved: (0.0, 0.0),
+            contains_absolute: layout.position != Position::Static,
+            inline: layout.inline,
         });
     }
     layout
         .children
         .iter()
         .find_map(|child| find_pseudo_box(child, offset, target, tag))
-}
-
-fn index_boxes(
-    layout: &LayoutBox,
-    ancestor_offset: (f32, f32),
-    transform: Option<crate::transform::Matrix>,
-    blocks: (Rect, Rect),
-    index: &mut HashMap<NodeId, Vec<BoxGeometry>>,
-) {
-    let offset = visual_offset_for(layout, ancestor_offset);
-    let own = translate_rect(layout.rect, offset);
-    let transform = match (transform, layout.transform.as_deref().copied()) {
-        (Some(outer), Some(inner)) => Some(outer.multiply(&inner.about(own.x, own.y))),
-        (outer, inner) => outer.or(inner.map(|inner| inner.about(own.x, own.y))),
-    };
-    let client = |rect: Rect| {
-        let Some(matrix) = transform else {
-            return rect;
-        };
-        let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
-        let corners = [
-            (rect.x, rect.y),
-            (right, rect.y),
-            (rect.x, bottom),
-            (right, bottom),
-        ]
-        .map(|(x, y)| matrix.map_point(x, y).unwrap_or((x, y)));
-        let edge = |pick: fn(f32, f32) -> f32, axis: fn(&(f32, f32)) -> f32| {
-            corners.iter().map(axis).reduce(pick).unwrap_or(0.0)
-        };
-        let (left, top) = (
-            edge(f32::min, |point| point.0),
-            edge(f32::min, |point| point.1),
-        );
-        Rect {
-            x: left,
-            y: top,
-            width: edge(f32::max, |point| point.0) - left,
-            height: edge(f32::max, |point| point.1) - top,
-        }
-    };
-    if !layout.tag.starts_with("::") {
-        index.entry(layout.node).or_default().push(BoxGeometry {
-            rect: own,
-            client: client(own),
-            border: layout.border.widths,
-            position: layout.position,
-            scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
-            scroll_size: layout.scroll_content,
-            margin: layout.margin,
-            inset: used_inset(layout, blocks),
-        });
-    }
-    // what an svg draws has no boxes of its own, so its elements are measured by their shapes
-    if let Some(scene) = &layout.svg {
-        let svg_origin = (layout.rect.x + offset.0, layout.rect.y + offset.1);
-        for (node, [left, top, right, bottom]) in &scene.extents {
-            let rect = Rect {
-                x: svg_origin.0 + left,
-                y: svg_origin.1 + top,
-                width: right - left,
-                height: bottom - top,
-            };
-            index.entry(*node).or_default().push(BoxGeometry {
-                rect,
-                client: client(rect),
-                border: ResolvedEdges::default(),
-                position: Position::Static,
-                scrollport: rect,
-                scroll_size: Size {
-                    width: rect.width,
-                    height: rect.height,
-                },
-                margin: ResolvedEdges::default(),
-                inset: ResolvedEdges::default(),
-            });
-        }
-        for fo in scene.foreign_objects() {
-            let (fo_offset, fo_transform) =
-                foreign_object_geometry_space(svg_origin, fo.transform, transform);
-            for run in &fo.layout.text {
-                let Some(node) = run.node else {
-                    continue;
-                };
-                let rect = Rect {
-                    x: run.x + fo_offset.0,
-                    y: run.y + fo_offset.1,
-                    width: run.width,
-                    height: run.font_size * 1.25,
-                };
-                index.entry(node).or_default().push(BoxGeometry {
-                    rect,
-                    client: transformed_client_rect(rect, fo_transform),
-                    border: ResolvedEdges::default(),
-                    position: Position::Static,
-                    scrollport: rect,
-                    scroll_size: Size {
-                        width: rect.width,
-                        height: rect.height,
-                    },
-                    margin: ResolvedEdges::default(),
-                    inset: ResolvedEdges::default(),
-                });
-            }
-            for child in &fo.layout.children {
-                index_boxes(child, fo_offset, fo_transform, blocks, index);
-            }
-        }
-    }
-    // text nodes are measured by the runs they produced
-    for run in &layout.text {
-        let Some(node) = run.node else {
-            continue;
-        };
-        let rect = Rect {
-            x: run.x + offset.0,
-            y: run.y + offset.1,
-            width: run.width,
-            height: run.font_size * 1.25,
-        };
-        index.entry(node).or_default().push(BoxGeometry {
-            rect,
-            client: client(rect),
-            border: ResolvedEdges::default(),
-            position: Position::Static,
-            scrollport: rect,
-            scroll_size: Size {
-                width: rect.width,
-                height: rect.height,
-            },
-            margin: ResolvedEdges::default(),
-            inset: ResolvedEdges::default(),
-        });
-    }
-    let blocks = inner_blocks(layout, blocks);
-    for child in &layout.children {
-        index_boxes(child, offset, transform, blocks, index);
-    }
 }
 
 // the padding boxes absolute and fixed children of a box are placed in, where its children are
@@ -9962,12 +9928,11 @@ fn layout_element_with_gutter(
         );
     }
     let local_containing_block = ContainingBlock {
-        x: rect.x,
-        y: rect.y,
-        width: border_box_width,
+        x: rect.x + border.left,
+        y: rect.y + border.top,
+        width: (border_box_width - border.left - border.right - gutter).max(0.0),
         height: explicit_height
-            .map(|height| height.max(0.0) + vertical_inner)
-            .unwrap_or(0.0),
+            .map_or(0.0, |height| height.max(0.0) + padding.top + padding.bottom),
     };
     let static_passthrough = passes_containing_block(style);
     let descendant_block = if static_passthrough {
@@ -10708,6 +10673,7 @@ fn layout_element_with_gutter(
         content_y,
         content_width,
         content_height,
+        flow_height: line.y - content_y,
         border,
         padding,
         margin,
@@ -10932,7 +10898,7 @@ fn layout_skipped_element_box(
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: true,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow,
         overflow_axes,
@@ -10976,7 +10942,13 @@ fn layout_skipped_element_box(
     }
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     Some(layout)
 }
 
@@ -11084,6 +11056,8 @@ struct BlockBoxFinish<'a> {
     content_y: f32,
     content_width: f32,
     content_height: f32,
+    // how far down the lines and blocks inside reach, whatever height the box was given
+    flow_height: f32,
     border: ResolvedEdges,
     padding: ResolvedEdges,
     margin: ResolvedEdges,
@@ -11124,6 +11098,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         content_y,
         content_width,
         content_height,
+        flow_height,
         border,
         padding,
         margin,
@@ -11292,7 +11267,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style)
             || style.opacity * parent_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -11379,7 +11354,13 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         },
     );
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        flow_height,
+        style_state,
+    );
     layout
 }
 
@@ -11515,7 +11496,7 @@ fn anonymous_box(
         visual_offset: (0.0, 0.0),
         z_index: 0,
         creates_stacking_context: false,
-        sticky_inset: None,
+        placement: None,
         font_size,
         overflow: Overflow::Visible,
         overflow_axes: [Overflow::Visible; 2],
@@ -11682,6 +11663,9 @@ fn slider_parts(
     (track, start, (travel, thumb_width))
 }
 
+// a br among the text of a flex or grid container, which breaks the line its text is on
+const LINE_BREAK: (Option<NodeId>, &str) = (None, "\u{2028}");
+
 // lays out a run of text at a width, as an anonymous block
 fn layout_text_item(
     pieces: &[(Option<NodeId>, &str)],
@@ -11742,6 +11726,10 @@ fn layout_text_item(
     }
     let mut text = Vec::new();
     for &(text_node, value) in pieces {
+        if (text_node, value) == LINE_BREAK {
+            break_line(&mut line, &mut text, &context);
+            continue;
+        }
         append_inline_text(
             value,
             context,
@@ -11760,13 +11748,22 @@ fn layout_text_item(
         width,
         height: line.y.max(0.0),
     };
-    anonymous_box(
-        node,
-        rect,
-        text,
-        (context.font_size, context.text.cursor),
-        opacity,
-    )
+    let reach = text
+        .iter()
+        .fold(width, |reach, run| reach.max(run.x + run.width));
+    LayoutBox {
+        scroll_content: Size {
+            width: reach,
+            height: rect.height,
+        },
+        ..anonymous_box(
+            node,
+            rect,
+            text,
+            (context.font_size, context.text.cursor),
+            opacity,
+        )
+    }
 }
 
 // the widest and narrowest a run of text can be laid out
@@ -11777,12 +11774,6 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
         .resolve(context.font_size, context.font_size)
         .unwrap_or(0.0);
     let font = context.font();
-    let joined = pieces
-        .iter()
-        .map(|(_, value)| *value)
-        .collect::<Vec<_>>()
-        .join("");
-    let joined = context.text.transform.apply(&joined);
     let measure = |value: &str| {
         measure_text(
             value,
@@ -11792,7 +11783,16 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
             letter_spacing,
         )
     };
-    text_extents(&joined, &context.text, &measure)
+    pieces
+        .split(|piece| *piece == LINE_BREAK)
+        .map(|line| {
+            let joined = line.iter().map(|(_, value)| *value).collect::<String>();
+            let joined = context.text.transform.apply(&joined);
+            text_extents(&joined, &context.text, &measure)
+        })
+        .fold((0.0, 0.0), |widest: (f32, f32), line| {
+            (widest.0.max(line.0), widest.1.max(line.1))
+        })
 }
 
 // a text's min-content width, its widest unbreakable piece, and its max-content width, its
@@ -12350,6 +12350,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 } else {
                     run.push((text_node, value));
                 }
+            }
+            Child::Element(child)
+                if child.name() == "br" && (!run.is_empty() || pending_text.is_some()) =>
+            {
+                run.extend(pending_text.take());
+                run.push(LINE_BREAK);
             }
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.expect("display child style");
@@ -13067,7 +13073,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -13227,7 +13233,13 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
     }
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     layout
 }
 
@@ -13365,6 +13377,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 } else {
                     run.push((text_node, value));
                 }
+            }
+            Child::Element(child)
+                if child.name() == "br" && (!run.is_empty() || pending_text.is_some()) =>
+            {
+                run.extend(pending_text.take());
+                run.push(LINE_BREAK);
             }
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.expect("display child style");
@@ -14220,7 +14238,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -14307,7 +14325,13 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         },
     );
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     layout
 }
 
@@ -15399,7 +15423,7 @@ fn layout_vertical_block_element(
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -15472,7 +15496,13 @@ fn layout_vertical_block_element(
         },
     );
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     layout
 }
 
@@ -16475,7 +16505,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -18365,7 +18395,7 @@ fn layout_multicol_element(
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -18438,7 +18468,13 @@ fn layout_multicol_element(
         },
     );
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     layout
 }
 
@@ -19257,7 +19293,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -19333,7 +19369,13 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         },
     );
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     layout
 }
 
@@ -21091,7 +21133,7 @@ fn finalize_subgrid(
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(&sub.style),
         creates_stacking_context: creates_stacking_context(&sub.style) || box_opacity < 1.0,
-        sticky_inset: (sub.style.position == Position::Sticky).then(|| Box::new(sub.style.inset)),
+        placement: Placement::of(&sub.style),
         font_size: sub.font_size,
         overflow,
         overflow_axes,
@@ -21171,7 +21213,13 @@ fn finalize_subgrid(
         },
     );
     apply_perspective(&mut layout, &sub.style, sub.font_size);
-    finalize_scroll(&mut layout, sub.padding, env.style_state);
+    finalize_scroll(
+        &mut layout,
+        sub.padding,
+        !passes_containing_block(&sub.style),
+        0.0,
+        env.style_state,
+    );
     layout
 }
 
@@ -23776,7 +23824,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
-        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        placement: Placement::of(style),
         font_size,
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
@@ -23852,7 +23900,13 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         },
     );
     apply_perspective(&mut layout, style, font_size);
-    finalize_scroll(&mut layout, padding, style_state);
+    finalize_scroll(
+        &mut layout,
+        padding,
+        !passes_containing_block(style),
+        0.0,
+        style_state,
+    );
     layout
 }
 
@@ -24599,6 +24653,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let mut joined = String::new();
     let mut after_element = false;
     let mut flex_items = 0_usize;
+    // where the text of a flex item began, and its widest line once a br has ended one
+    let mut text_start = 0.0;
+    let mut broken: Option<f32> = None;
     for (index, child) in children.iter().enumerate() {
         match *child {
             Child::Text(_, value) => {
@@ -24621,9 +24678,10 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 // a run of text in a flex row is an item of its own, with gaps beside it
                 let item =
                     row_flex && style.display != Display::TableRow && !value.trim().is_empty();
-                if item && (nowrap_row || !minimum) {
+                if item && (nowrap_row || !minimum) && broken.is_none() {
                     flex_items += 1;
                 }
+                let before = inline;
                 if minimum && item && nowrap_row {
                     inline += narrowest;
                 } else if wraps_to_min {
@@ -24660,6 +24718,10 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         inline += spaces as f32 * measure(" ");
                     }
                 }
+                match broken.take() {
+                    Some(widest) => inline = text_start + widest.max(inline - before),
+                    None => text_start = before,
+                }
             }
             Child::Element(child) => {
                 // a box taken out of the flow adds nothing to the width of what holds it
@@ -24678,6 +24740,13 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     after_element = false;
                     continue;
                 }
+                if child.name() == "br"
+                    && let Some(Child::Text(..)) = index.checked_sub(1).map(|at| &children[at])
+                {
+                    broken = Some(inline - text_start);
+                    continue;
+                }
+                broken = None;
                 after_element = true;
                 let width = intrinsic_width(
                     MaxContentInput {
@@ -26319,6 +26388,7 @@ fn apply_relative_offset(
                 .unwrap_or(0.0),
         )
     };
+    layout.set_translated(translate);
     if style.position != Position::Relative {
         layout.visual_offset = translate;
         return;
@@ -26353,12 +26423,27 @@ fn apply_relative_offset(
     );
 }
 
-fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: &StyleState) {
+fn finalize_scroll(
+    layout: &mut LayoutBox,
+    padding: ResolvedEdges,
+    contains_absolute: bool,
+    flow_height: f32,
+    style_state: &StyleState,
+) {
+    for child in &mut layout.children {
+        if child.position == Position::Sticky
+            && let Some(placement) = &mut Rc::make_mut(child).placement
+            && let Some((_, around)) = &mut placement.sticky
+        {
+            *around = padding;
+        }
+    }
     let size = Size {
         width: layout.rect.width,
         height: layout.rect.height,
     };
-    let (raw_right, raw_bottom) = raw_scroll_extent(layout, padding);
+    let (raw_right, raw_bottom) =
+        raw_scroll_extent(layout, padding, contains_absolute, flow_height);
     layout.scroll_content = scroll_content_from_raw(layout.rect, raw_right, raw_bottom, size);
     let is_document = layout.is_document();
     // clip never scrolls; hidden scrolls only when script asks
@@ -26376,8 +26461,7 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
     let scrollport = scrollbar_metrics(layout).scrollport;
     layout.scroll_content.width = layout.scroll_content.width.max(scrollport.width);
     layout.scroll_content.height = layout.scroll_content.height.max(scrollport.height);
-    let max_x = (layout.scroll_content.width - scrollport.width).max(0.0);
-    let max_y = (layout.scroll_content.height - scrollport.height).max(0.0);
+    let (max_x, max_y) = scroll_limits(layout);
     let has_snap = layout
         .scroll_snap
         .as_deref()
@@ -26420,12 +26504,18 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
     let offset = settle_container_scroll_snap(layout, clamped, max_x, max_y, None);
     layout.scroll_offset = offset;
     let scrollport = scrollbar_metrics(layout).scrollport;
-    let scroll_area = Rect {
-        x: scrollport.x - offset.0,
-        y: scrollport.y - offset.1,
-        width: layout.scroll_content.width,
-        height: layout.scroll_content.height,
-    };
+    let border = layout.border.widths;
+    let scroll_area = inner_rect(
+        Rect {
+            x: scrollport.x - offset.0,
+            y: scrollport.y - offset.1,
+            width: layout.scroll_content.width,
+            height: layout.scroll_content.height,
+        },
+        border,
+    );
+    // a sticky box keeps its insets from the edges its scroller's own padding leaves
+    let scrollport = inner_rect(inner_rect(scrollport, border), padding);
     if offset == (0.0, 0.0) {
         if layout.children.iter().any(|child| holds_sticky(child)) {
             if layout.child_shift != (0.0, 0.0) {
@@ -26447,9 +26537,7 @@ fn finalize_scroll(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: 
         return;
     }
     flush_child_shifts(layout, (0.0, 0.0));
-    for child in layout.children.iter_mut().map(Rc::make_mut) {
-        translate_scroll_box(child, -offset.0, -offset.1);
-    }
+    scroll_contents(layout, contains_absolute, (-offset.0, -offset.1));
     apply_sticky_descendants(
         &mut layout.children,
         scrollport,
@@ -26477,9 +26565,7 @@ pub(crate) fn rescroll(
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
     ) -> bool {
         if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
-            let scrollport = scrollbar_metrics(layout).scrollport;
-            let max_x = (layout.scroll_content.width - scrollport.width).max(0.0);
-            let max_y = (layout.scroll_content.height - scrollport.height).max(0.0);
+            let (max_x, max_y) = scroll_limits(layout);
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
             let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
             let offset = settle_container_scroll_snap(
@@ -26503,9 +26589,7 @@ pub(crate) fn rescroll(
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
     ) -> bool {
         if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
-            let scrollport = scrollbar_metrics(layout).scrollport;
-            let max_x = (layout.scroll_content.width - scrollport.width).max(0.0);
-            let max_y = (layout.scroll_content.height - scrollport.height).max(0.0);
+            let (max_x, max_y) = scroll_limits(layout);
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
             let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
             let offset = settle_container_scroll_snap(
@@ -26528,9 +26612,8 @@ pub(crate) fn rescroll(
                     layout.scroll_offset.1 - offset.1,
                 );
                 layout.cached_extent.clear();
-                for child in layout.children.iter_mut().map(Rc::make_mut) {
-                    translate_scroll_box(child, shift.0, shift.1);
-                }
+                let contains = layout.anchoring.contains_absolute() || layout.is_document();
+                scroll_contents(layout, contains, shift);
                 layout.scroll_offset = offset;
             }
         }
@@ -26558,9 +26641,8 @@ fn apply_sticky_descendants(
     for child in children.iter_mut().filter(|child| holds_sticky(child)) {
         let child = Rc::make_mut(child);
         let child_rect = visual_rect_for(child, ancestor_offset);
-        if let Some(inset) = child.sticky_inset.as_deref()
-            && child.position == Position::Sticky
-        {
+        if let Some((inset, around)) = child.placement.as_ref().and_then(|held| held.sticky) {
+            let containing_block = inner_rect(containing_block, around);
             let top = inset.top.resolve(scrollport.height, child.font_size);
             let bottom = inset.bottom.resolve(scrollport.height, child.font_size);
             let mut shift_y: f32 = 0.0;
@@ -26596,45 +26678,110 @@ fn apply_sticky_descendants(
         }
         let child_offset = visual_offset_for(child, ancestor_offset);
         let child_rect = visual_rect_for(child, ancestor_offset);
-        let child_inner = Rect {
-            x: child_rect.x + child.border.widths.left,
-            y: child_rect.y + child.border.widths.top,
-            width: (child_rect.width - child.border.widths.left - child.border.widths.right)
-                .max(0.0),
-            height: (child_rect.height - child.border.widths.top - child.border.widths.bottom)
-                .max(0.0),
-        };
+        let child_inner = inner_rect(child_rect, child.border.widths);
         apply_sticky_descendants(&mut child.children, scrollport, child_inner, child_offset);
     }
 }
 
-// in border box coordinates, so the extent counts both borders as the scrollport does
-fn raw_scroll_extent(layout: &LayoutBox, padding: ResolvedEdges) -> (f32, f32) {
-    let mut right = layout.rect.x;
-    let mut bottom = layout.rect.y;
+fn inner_rect(rect: Rect, edges: ResolvedEdges) -> Rect {
+    Rect {
+        x: rect.x + edges.left,
+        y: rect.y + edges.top,
+        width: (rect.width - edges.left - edges.right).max(0.0),
+        height: (rect.height - edges.top - edges.bottom).max(0.0),
+    }
+}
+
+// how far right and down a box reaches as drawn, with what it lets overflow
+fn overflow_reach(layout: &LayoutBox, shift: (f32, f32)) -> (f32, f32) {
     let border = layout.border.widths;
-    for child in &layout.children {
-        if child.position == Position::Fixed {
+    let is_control = layout.control.is_some() || layout.control_value.is_some();
+    let reach = |axis: Overflow, size: f32, content: f32| match axis {
+        Overflow::Visible if !is_control => size.max(content),
+        _ => size,
+    };
+    let [x, y] = layout.overflow_axes;
+    let content = layout.scroll_content;
+    let rect = Rect {
+        x: layout.rect.x + shift.0 + layout.visual_offset.0,
+        y: layout.rect.y + shift.1 + layout.visual_offset.1,
+        width: reach(x, layout.rect.width, content.width - border.right),
+        height: reach(y, layout.rect.height, content.height - border.bottom),
+    };
+    let transform = layout.transform.as_deref();
+    let drawn = transformed_client_rect(rect, transform.map(|own| own.about(rect.x, rect.y)));
+    (drawn.right(), drawn.bottom())
+}
+
+// the absolute boxes inside static ones, which the nearest box to contain them reaches around
+fn for_each_outlying_box(
+    children: &[Rc<LayoutBox>],
+    shift: (f32, f32),
+    visit: &mut impl FnMut(&LayoutBox, (f32, f32)),
+) {
+    for child in children {
+        if !child.has_stacking_descendant
+            || child.position != Position::Static
+            || child.anchoring.contains_absolute()
+        {
             continue;
         }
-        // as in chromium, in-flow margin boxes carry the end padding and border with them,
-        // while an absolutely positioned box reaches only as far as its border box
-        let (end_x, end_y) = if child.position == Position::Absolute {
-            (border.right, border.bottom)
-        } else {
-            (
-                child.margin.right + padding.right + border.right,
-                child.margin.bottom + padding.bottom + border.bottom,
-            )
-        };
-        right = right.max(
-            child.rect.x + layout.child_shift.0 + child.visual_offset.0 + child.rect.width + end_x,
-        );
-        bottom = bottom.max(
-            child.rect.y + layout.child_shift.1 + child.visual_offset.1 + child.rect.height + end_y,
-        );
+        let shift = (shift.0 + child.child_shift.0, shift.1 + child.child_shift.1);
+        for inner in &child.children {
+            if inner.position == Position::Absolute {
+                visit(inner, shift);
+            }
+        }
+        for_each_outlying_box(&child.children, shift, visit);
     }
-    (right, bottom)
+}
+
+// in border box coordinates, so the extent counts both borders as the scrollport does
+fn raw_scroll_extent(
+    layout: &LayoutBox,
+    padding: ResolvedEdges,
+    contains_absolute: bool,
+    flow_height: f32,
+) -> (f32, f32) {
+    let border = layout.border.widths;
+    // as in chromium, what is in a scroller's flow carries the end padding with it, margins
+    // included, while anything else reaches only as far as it is drawn
+    let scrolls =
+        matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document();
+    let end = match scrolls {
+        true => (padding.right, padding.bottom),
+        false => (0.0, 0.0),
+    };
+    let mut right = layout.rect.x;
+    let mut bottom = layout.rect.y;
+    for run in &layout.text {
+        right = right.max(run.x + run.width + end.0);
+    }
+    if !layout.text.is_empty() {
+        bottom = bottom.max(layout.rect.y + border.top + padding.top + flow_height + end.1);
+    }
+    let shift = layout.child_shift;
+    for child in &layout.children {
+        if child.position == Position::Fixed
+            || (child.position == Position::Absolute && !contains_absolute)
+        {
+            continue;
+        }
+        let reach = overflow_reach(child, shift);
+        (right, bottom) = (right.max(reach.0), bottom.max(reach.1));
+        if scrolls && child.position != Position::Absolute && !child.inline {
+            let (rect, margin, offset) = (child.rect, child.margin, child.visual_offset);
+            right = right.max(rect.right() + shift.0 + offset.0 + margin.right + end.0);
+            bottom = bottom.max(rect.bottom() + shift.1 + offset.1 + margin.bottom + end.1);
+        }
+    }
+    if contains_absolute {
+        for_each_outlying_box(&layout.children, shift, &mut |child, shift| {
+            let reach = overflow_reach(child, shift);
+            (right, bottom) = (right.max(reach.0), bottom.max(reach.1));
+        });
+    }
+    (right + border.right, bottom + border.bottom)
 }
 
 fn scroll_content_from_raw(rect: Rect, raw_right: f32, raw_bottom: f32, floor: Size) -> Size {
@@ -26654,23 +26801,36 @@ fn scroll_content_from_raw(rect: Rect, raw_right: f32, raw_bottom: f32, floor: S
     }
 }
 
-fn translate_scroll_box(layout: &mut LayoutBox, offset_x: f32, offset_y: f32) {
-    if (offset_x == 0.0 && offset_y == 0.0) || layout.position == Position::Fixed {
+// moves what a scroller holds: its own text and every box inside, save those placed against
+// something outside it
+fn scroll_contents(layout: &mut LayoutBox, contains_absolute: bool, shift: (f32, f32)) {
+    if shift == (0.0, 0.0) {
         return;
     }
-    layout.cached_extent.clear();
-    layout.rect.x += offset_x;
-    layout.rect.y += offset_y;
+    translate_text(layout, shift);
+    for child in &mut layout.children {
+        if child.position == Position::Fixed
+            || (child.position == Position::Absolute && !contains_absolute)
+        {
+            continue;
+        }
+        let child = Rc::make_mut(child);
+        child.cached_extent.clear();
+        child.rect.x += shift.0;
+        child.rect.y += shift.1;
+        let contains_absolute = contains_absolute || child.anchoring.contains_absolute();
+        scroll_contents(child, contains_absolute, shift);
+    }
+}
+
+fn translate_text(layout: &mut LayoutBox, (x, y): (f32, f32)) {
     for text in &mut layout.text {
-        text.x += offset_x;
-        text.y += offset_y;
+        text.x += x;
+        text.y += y;
     }
     if let Some(origin) = &mut layout.control_text_origin {
-        origin.0 += offset_x;
-        origin.1 += offset_y;
-    }
-    for child in layout.children.iter_mut().map(Rc::make_mut) {
-        translate_scroll_box(child, offset_x, offset_y);
+        origin.0 += x;
+        origin.1 += y;
     }
 }
 
@@ -26681,14 +26841,7 @@ fn translate_layout_box(layout: &mut LayoutBox, offset_x: f32, offset_y: f32) {
     layout.cached_extent.clear();
     layout.rect.x += offset_x;
     layout.rect.y += offset_y;
-    for text in &mut layout.text {
-        text.x += offset_x;
-        text.y += offset_y;
-    }
-    if let Some(origin) = &mut layout.control_text_origin {
-        origin.0 += offset_x;
-        origin.1 += offset_y;
-    }
+    translate_text(layout, (offset_x, offset_y));
     if !layout.children.is_empty() {
         layout.child_shift.0 += offset_x;
         layout.child_shift.1 += offset_y;
@@ -27595,6 +27748,23 @@ fn clear_empty_line_edges(line: &mut InlineLine) {
     }
 }
 
+fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineContext) {
+    if line.has_content() {
+        flush_line(
+            line,
+            text,
+            context.content_x,
+            context.content_width,
+            context.align,
+        );
+    } else {
+        line.y += context.line_height;
+        line.height = 0.0;
+        line.fit_to_floats(context.content_x, context.content_width);
+    }
+    line.advance_bidi_paragraph();
+}
+
 fn append_inline_element<'node, 'b, 'r, 'doc>(
     input: InlineElementInput<'node>,
     text: &mut Vec<TextRun>,
@@ -27602,20 +27772,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     mut split: Option<&mut BlockInlineTarget<'b, 'r, 'doc>>,
 ) {
     if input.node.name() == "br" {
-        if !line.has_content() {
-            line.y += input.context.line_height;
-            line.height = 0.0;
-            line.fit_to_floats(input.context.content_x, input.context.content_width);
-        } else {
-            flush_line(
-                line,
-                text,
-                input.context.content_x,
-                input.context.content_width,
-                input.context.align,
-            );
-        }
-        line.advance_bidi_paragraph();
+        break_line(line, text, &input.context);
         return;
     }
     let style = input
@@ -31050,7 +31207,7 @@ impl LayoutBox {
             visual_offset,
             z_index,
             creates_stacking_context,
-            sticky_inset: _,
+            placement: _,
             font_size,
             overflow,
             overflow_axes,

@@ -3855,13 +3855,11 @@ impl ScriptRuntime {
             }
             ("scroll" | "scrollTo" | "scrollBy", Access::Call) => {
                 let offset = Self::scroll_target(
-                    self.scroll_offset(node),
+                    self.scroll_position(node),
                     arguments,
                     member.name() == "scrollBy",
                 )?;
-                if self.set_scroll_offset(node, offset) {
-                    self.dispatch_node_event(node, "scroll")?;
-                }
+                self.scroll_element(node, offset);
                 Value::Undefined
             }
             ("elementFromPoint", Access::Call) if on_document => {

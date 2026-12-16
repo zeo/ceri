@@ -2537,6 +2537,7 @@ impl EngineHost {
         }
         // what has changed since the last input may start a transition, which this frame shows
         self.browser.sample_transitions(self.viewport)?;
+        self.browser.settle_scroll(self.viewport)?;
         let (canvas, planes) = self
             .browser
             .paint_planes(self.viewport, self.scale, self.planes)?;

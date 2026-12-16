@@ -8711,7 +8711,7 @@ pub(crate) fn scroll_repaint(
     for &(layout_box, ancestor_offset) in chain.iter().rev() {
         if !layout_box.backgrounds.is_empty()
             || layout_box.shadows.iter().any(|shadow| shadow.inset)
-            || !layout_box.text.is_empty()
+            || (!layout_box.text.is_empty() && !std::ptr::eq(layout_box, scroller))
             || layout_box.control.is_some()
             || layout_box.control_value.is_some()
             || layout_box.svg.is_some()
@@ -16622,7 +16622,7 @@ mod tests {
                 visual_offset: (0.0, 0.0),
                 z_index: 0,
                 creates_stacking_context: true,
-                sticky_inset: None,
+                placement: None,
                 font_size: 16.0,
                 overflow: Overflow::Visible,
                 overflow_axes: [Overflow::Visible; 2],
@@ -17336,7 +17336,7 @@ mod tests {
                 visual_offset: (0.0, 0.0),
                 z_index: 0,
                 creates_stacking_context: true,
-                sticky_inset: None,
+                placement: None,
                 font_size: 16.0,
                 overflow: Overflow::Visible,
                 overflow_axes: [Overflow::Visible; 2],
@@ -17523,7 +17523,7 @@ mod tests {
                 visual_offset: (0.0, 0.0),
                 z_index: 0,
                 creates_stacking_context: true,
-                sticky_inset: None,
+                placement: None,
                 font_size: 12.0,
                 overflow: Overflow::Visible,
                 overflow_axes: [Overflow::Visible; 2],

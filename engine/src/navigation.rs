@@ -2616,6 +2616,26 @@ impl Browser {
             .map_or((0.0, 0.0), |page| page.runtime.document_scroll_offset())
     }
 
+    // a scroller whose content shrank stays where that left it, also once the content grows
+    // again; until a page has loaded, the place it is to be restored to is kept instead
+    pub(crate) fn settle_scroll(&mut self, viewport: Size) -> Result<(), NavigationError> {
+        let Some(page) = self
+            .page
+            .as_ref()
+            .filter(|page| page.runtime.has_scrolled())
+        else {
+            return Ok(());
+        };
+        if !page.runtime.has_loaded() {
+            return Ok(());
+        }
+        let layout = self.layout(viewport)?;
+        if let Some(page) = self.page.as_mut() {
+            page.runtime.settle_scroll(&layout);
+        }
+        Ok(())
+    }
+
     pub fn set_document_scroll_offset(&mut self, x: f32, y: f32) {
         if self.page.is_none() {
             return;
@@ -2630,8 +2650,7 @@ impl Browser {
                 height: self.viewport.height,
             };
             if let Ok(layout) = self.layout(viewport) {
-                let max_x = (layout.root.scroll_content.width - layout.root.rect.width).max(0.0);
-                let max_y = (layout.root.scroll_content.height - layout.root.rect.height).max(0.0);
+                let (max_x, max_y) = crate::layout::scroll_limits(&layout.root);
                 target.0 = target.0.clamp(0.0, max_x);
                 target.1 = target.1.clamp(0.0, max_y);
             }
@@ -2639,7 +2658,8 @@ impl Browser {
         if let Some(page) = self.page.as_mut()
             && page.runtime.set_document_scroll_offset(target)
         {
-            let _ = page.runtime.dispatch_window_event("scroll");
+            let root = page.document.borrow().root();
+            let _ = page.runtime.dispatch_scroll(root);
         }
     }
 
@@ -2923,15 +2943,9 @@ impl Browser {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let changed = page.runtime.set_scroll_offset(target.node, offset);
             if changed {
-                if target.node == page.document.borrow().root() {
-                    page.runtime
-                        .dispatch_window_event("scroll")
-                        .map_err(|error| NavigationError::Script(error.to_string()))?;
-                } else {
-                    page.runtime
-                        .dispatch_node_event(target.node, "scroll")
-                        .map_err(|error| NavigationError::Script(error.to_string()))?;
-                }
+                page.runtime
+                    .dispatch_scroll(target.node)
+                    .map_err(|error| NavigationError::Script(error.to_string()))?;
             }
             changed
         };
@@ -3088,15 +3102,9 @@ impl Browser {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let changed = page.runtime.set_scroll_offset(drag.node, offset);
             if changed {
-                if drag.node == page.document.borrow().root() {
-                    page.runtime
-                        .dispatch_window_event("scroll")
-                        .map_err(|error| NavigationError::Script(error.to_string()))?;
-                } else {
-                    page.runtime
-                        .dispatch_node_event(drag.node, "scroll")
-                        .map_err(|error| NavigationError::Script(error.to_string()))?;
-                }
+                page.runtime
+                    .dispatch_scroll(drag.node)
+                    .map_err(|error| NavigationError::Script(error.to_string()))?;
             }
             changed
         };
@@ -16903,6 +16911,124 @@ rustup</i></span></p>
         }
     }
 
+    fn scrolling_page(body: &str) -> Browser {
+        let mut browser = Browser::new(bundle(&format!(
+            "<style>body {{ margin: 8px; font: 16px/20px Arial }} .s {{ width: 120px; height: 60px; border: 2px solid; overflow: hidden }}</style>{body}<script>const $ = (id) => document.getElementById(id), sizes = (...ids) => ids.map((id) => $(id).scrollWidth + 'x' + $(id).scrollHeight).join();</script>"
+        )));
+        browser.set_viewport(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser
+    }
+
+    // every expectation in these is what chromium answers
+    #[test]
+    fn a_scroller_counts_its_text_and_what_overflows_inside_it() {
+        let mut browser = scrolling_page(
+            "<div class=s id=text>1<br>2<br>3<br>4<br>5</div>
+             <div class=s id=padded style='padding: 7px 9px'>1<br>2<br>3<br>4<br>5</div>
+             <div class=s id=short>1</div>
+             <div class=s id=inner><div style='height: 30px'><div style='height: 200px; width: 300px'></div></div></div>
+             <div class=s id=clipped><div style='height: 30px; overflow: hidden'><div style='height: 200px; width: 300px'></div></div></div>
+             <div class=s id=flex style='display: flex'>1<br>2<br>3<br>4<br>5</div>
+             <div class=s id=scaled><div style='width: 100px; height: 20px; transform: scale(3)'></div></div>
+             <div class=s id=placed style='position: relative'><div style='height: 10px'><i style='position: absolute; top: 200px; left: 200px; width: 10px; height: 10px'></i></div></div>
+             <div class=s id=outside><div style='height: 10px'><i style='position: absolute; margin-top: 200px; width: 10px; height: 10px'></i></div></div>
+             <div class=s id=visible style='overflow: visible; padding: 9px'><div style='height: 80px; width: 150px; margin: 5px'></div></div>",
+        );
+        assert_eq!(
+            browser.evaluate_script("sizes('text', 'padded', 'short', 'inner', 'clipped', 'flex', 'scaled', 'placed', 'outside', 'visible')"),
+            Ok("120x100,138x114,120x60,300x200,120x60,120x100,200x60,210x210,120x60,164x94".to_string())
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "$('text').scrollTop = 30; const range = document.createRange(); range.selectNodeContents($('text').firstChild); range.getBoundingClientRect().y - $('text').getBoundingClientRect().y < -20"
+            ),
+            Ok("true".to_string())
+        );
+    }
+
+    #[test]
+    fn scrolling_stops_where_the_content_does_and_holds_there_once_it_shrinks() {
+        let mut browser = scrolling_page(
+            "<div class=s id=a><div id=in style='width: 400px; height: 500px'></div></div>
+             <div class=s id=b style='overflow: visible'><div style='height: 500px'></div></div>
+             <div style='height: 2000px'></div>",
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "const said = []; for (const id of ['a', 'b']) { const el = $(id); el.scrollTop = 1e5; el.scrollLeft = 1e5; said.push(el.scrollTop, el.scrollLeft); el.scrollTop = 10.6; said.push(el.scrollTop); el.scrollTop = -5; said.push(el.scrollTop); } said.join()"
+            ),
+            Ok("440,280,11,0,0,0,0,0".to_string())
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "const html = document.documentElement; const page = [html.clientWidth === innerWidth - 15 || html.clientWidth, html.clientHeight]; html.scrollTop = 100; page.push(scrollY, html.scrollTop); scrollTo(0, 1e6); page.push(scrollY === html.scrollHeight - html.clientHeight); page.slice(1).join()"
+            ),
+            Ok("300,100,100,true".to_string())
+        );
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        browser
+            .evaluate_script("$('a').scrollTop = 300; $('in').style.height = '90px'")
+            .expect("the content should shrink");
+        browser.settle_scroll(viewport).expect("a frame");
+        assert_eq!(
+            browser.evaluate_script("$('in').style.height = '500px'; $('a').scrollTop"),
+            Ok("30".to_string())
+        );
+    }
+
+    #[test]
+    fn a_scroll_is_told_of_once_before_the_frames_callbacks() {
+        let mut browser = scrolling_page(
+            "<div class=s id=a><div style='height: 500px'></div></div><div style='height: 2000px'></div>",
+        );
+        browser
+            .evaluate_script(
+                "var seen = []; $('a').addEventListener('scroll', (event) => seen.push('a' + event.bubbles + $('a').scrollTop)); document.addEventListener('scroll', (event) => seen.push('document' + event.bubbles + (event.target === document))); addEventListener('scroll', () => seen.push('window')); requestAnimationFrame(() => seen.push('frame')); $('a').scrollTop = 20; $('a').scrollTop = 30; scrollTo(0, 10); seen.push('script')",
+            )
+            .expect("the page should scroll");
+        browser.advance_time(17).expect("a frame should pass");
+        assert_eq!(
+            browser.evaluate_script("seen.join()"),
+            Ok("script,afalse30,documenttruetrue,window,frame".to_string())
+        );
+    }
+
+    #[test]
+    fn offsets_are_measured_before_scrolling_and_transforms() {
+        let mut browser = scrolling_page(
+            "<div id=moved style='width: 50px; height: 20px; transform: translate(30px, 10px) scale(2)'></div>
+             <div class=s id=a style='position: relative'><div id=in style='height: 500px; padding-top: 40px'><b id=deep style='display: block; width: 30px; height: 10px'></b><i id=abs style='position: absolute; top: 5px; left: 6px; width: 7px; height: 8px'></i></div></div>
+             <div id=holder style='transform: scale(1)'><p id=held style='margin: 3px'>held</p></div>",
+        );
+        browser
+            .evaluate_script("$('a').scrollTop = 25")
+            .expect("the box should scroll");
+        assert_eq!(
+            browser.evaluate_script(
+                "const at = (id) => [$(id).offsetLeft, $(id).offsetTop, $(id).offsetWidth, $(id).offsetHeight, $(id).offsetParent.id || $(id).offsetParent.tagName].join(' '); [at('moved'), at('deep'), at('abs'), at('held')].join()"
+            ),
+            Ok("8 8 50 20 BODY,0 40 30 10 a,6 5 7 8 a,3 0 378 20 holder".to_string())
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "const outer = $('a').getBoundingClientRect(), inner = $('abs').getBoundingClientRect(); [inner.x - outer.x, inner.y - outer.y].join()"
+            ),
+            Ok("8,-18".to_string())
+        );
+    }
+
     #[test]
     fn browser_scrolls_the_document_and_preserves_fixed_viewport_chrome() {
         let mut browser = Browser::new(bundle(
@@ -16919,13 +17045,14 @@ rustup</i></span></p>
                 });
             </script>"##,
         ));
-        browser
-            .navigate("https://app.ceri.invalid/")
-            .expect("page should load");
         let viewport = Size {
             width: 120.0,
             height: 100.0,
         };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
         let canvas = browser
             .paint(viewport)
             .expect("document scrollbar page should paint");

@@ -1158,6 +1158,25 @@ impl ScriptRuntime {
                 || (measured.state != state
                     && !(only_the_clock && (measured.timeless || held || paint_only)))
         });
+        let scrolled = self.measured.borrow().as_ref().and_then(|measured| {
+            if !stale || measured.version != version || measured.stylesheet != stylesheet {
+                return None;
+            }
+            let mut then = state.clone();
+            if measured.timeless {
+                then.clock = measured.state.clock;
+            }
+            (measured.state.eq_ignoring_scroll(&then))
+                .then(|| crate::layout::rescroll(&measured.layout, &state.scroll_offsets))?
+        });
+        if let Some(layout) = scrolled {
+            if let Some(measured) = self.measured.borrow_mut().as_mut() {
+                measured.state.scroll_offsets = state.scroll_offsets;
+                measured.boxes = RefCell::new(BoxCache::default());
+                measured.layout = Rc::new(layout);
+            }
+            return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
+        }
         if stale && let Some(measured) = self.measured.borrow().as_ref() {
             crate::profile::count(if measured.version != version {
                 "measure: again, document changed"
@@ -1406,6 +1425,9 @@ impl ScriptRuntime {
                     scroll_size: part.scroll_size,
                     margin: Default::default(),
                     inset: Default::default(),
+                    moved: part.moved,
+                    contains_absolute: false,
+                    inline: true,
                 }),
             }
         }
@@ -1575,7 +1597,6 @@ impl ScriptRuntime {
             }
             None => return Ok(()),
         };
-        let root = self.document.borrow().root();
         for (target, port) in boxes {
             let x = align_delta(rect.x, rect.width, port.x, port.width, inline);
             let y = align_delta(rect.y, rect.height, port.y, port.height, block);
@@ -1585,13 +1606,7 @@ impl ScriptRuntime {
             );
             rect.x -= offset.0 - target.offset.0;
             rect.y -= offset.1 - target.offset.1;
-            if self.set_scroll_offset(target.node, offset) {
-                if target.node == root {
-                    self.dispatch_window_event("scroll")?;
-                } else {
-                    self.dispatch_node_event(target.node, "scroll")?;
-                }
-            }
+            self.scroll_element(target.node, offset);
         }
         Ok(())
     }
@@ -1730,10 +1745,14 @@ impl ScriptRuntime {
     }
 
     pub(super) fn bounding_box(&self, node: NodeId) -> Option<Rect> {
+        self.box_union(node, |geometry| geometry.client)
+    }
+
+    fn box_union(&self, node: NodeId, pick: fn(&BoxGeometry) -> Rect) -> Option<Rect> {
         let boxes = self.node_boxes(node);
-        let first = boxes.first()?.client;
+        let first = pick(boxes.first()?);
         Some(boxes.iter().skip(1).fold(first, |union, geometry| {
-            let rect = geometry.client;
+            let rect = pick(geometry);
             let left = union.x.min(rect.x);
             let top = union.y.min(rect.y);
             let right = (union.x + union.width).max(rect.x + rect.width);
@@ -1785,7 +1804,8 @@ impl ScriptRuntime {
         ))
     }
 
-    // the nearest positioned ancestor, or the body, that offsetTop and offsetLeft measure from
+    // the nearest ancestor that places absolute boxes, or the body, that offsetTop and
+    // offsetLeft measure from
     fn offset_parent(&self, node: NodeId) -> Option<NodeId> {
         let own = *self.node_boxes(node).first()?;
         let document = self.document.borrow();
@@ -1803,7 +1823,7 @@ impl ScriptRuntime {
             let positioned = self
                 .node_boxes(ancestor)
                 .first()
-                .is_some_and(|geometry| geometry.position != Position::Static);
+                .is_some_and(|geometry| geometry.contains_absolute);
             if positioned || matches!(name.as_str(), "td" | "th" | "table") {
                 return Some(ancestor);
             }
@@ -1850,6 +1870,27 @@ impl ScriptRuntime {
     ) -> Result<Option<Value>, ScriptError> {
         let boxes = || self.node_boxes(node);
         let number = |value: f32| Value::Number(f64::from(value.round()));
+        // the root element answers for the viewport, and for all there is to scroll in it
+        if matches!(
+            name,
+            "clientWidth"
+                | "clientHeight"
+                | "clientTop"
+                | "clientLeft"
+                | "scrollWidth"
+                | "scrollHeight"
+        ) && self.document.borrow().document_element() == Some(node)
+            && let Some(layout) = self.measure_layout()
+        {
+            let (port, content) = layout.page_sizes();
+            return Ok(Some(number(match name {
+                "clientWidth" => port.width,
+                "clientHeight" => port.height,
+                "scrollWidth" => content.width.max(port.width),
+                "scrollHeight" => content.height.max(port.height),
+                _ => 0.0,
+            })));
+        }
         Ok(Some(match name {
             "getBoundingClientRect" => {
                 self.rect_object(self.bounding_box(node).unwrap_or_default())
@@ -1861,7 +1902,7 @@ impl ScriptRuntime {
                     .collect(),
             ),
             "clientWidth" | "clientHeight" | "clientTop" | "clientLeft" => {
-                let Some(geometry) = boxes().first().copied() else {
+                let Some(geometry) = boxes().first().copied().filter(|found| !found.inline) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
                 let border = geometry.border;
@@ -1877,7 +1918,7 @@ impl ScriptRuntime {
                 })
             }
             "scrollWidth" | "scrollHeight" => {
-                let Some(geometry) = boxes().first().copied() else {
+                let Some(geometry) = boxes().first().copied().filter(|found| !found.inline) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
                 let border = geometry.border;
@@ -1896,7 +1937,9 @@ impl ScriptRuntime {
                 )
             }
             "offsetWidth" | "offsetHeight" => {
-                let rect = self.bounding_box(node).unwrap_or_default();
+                let rect = self
+                    .box_union(node, |geometry| geometry.rect)
+                    .unwrap_or_default();
                 number(if name == "offsetWidth" {
                     rect.width
                 } else {
@@ -1904,22 +1947,33 @@ impl ScriptRuntime {
                 })
             }
             "offsetTop" | "offsetLeft" => {
-                let Some(rect) = self.bounding_box(node) else {
+                // where layout placed the box, before scrolling and transforms move it
+                let placed = |geometry: &BoxGeometry| {
+                    let (x, y) = geometry.moved;
+                    (geometry.rect.x - x, geometry.rect.y - y)
+                };
+                let is_body = |node: NodeId| {
+                    (self.document.borrow().element(node))
+                        .is_some_and(|element| element.name == "body")
+                };
+                let Some(own) = boxes().first().filter(|_| !is_body(node)).map(placed) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
+                // a body no absolute box is placed against measures from the page's corner
                 let origin = self
                     .offset_parent(node)
-                    .and_then(|parent| self.node_boxes(parent).first().copied())
+                    .and_then(|parent| {
+                        let found = self.node_boxes(parent).first().copied()?;
+                        (found.contains_absolute || !is_body(parent)).then_some(found)
+                    })
                     .map_or((0.0, 0.0), |parent| {
-                        (
-                            parent.rect.x + parent.border.left,
-                            parent.rect.y + parent.border.top,
-                        )
+                        let (x, y) = placed(&parent);
+                        (x + parent.border.left, y + parent.border.top)
                     });
                 number(if name == "offsetTop" {
-                    rect.y - origin.1
+                    own.1 - origin.1
                 } else {
-                    rect.x - origin.0
+                    own.0 - origin.0
                 })
             }
             "offsetParent" => self
@@ -3388,7 +3442,7 @@ impl ScriptRuntime {
             }
             WindowMethod::PerformanceNow => Value::Number(self.page_time.now()),
             WindowMethod::VisualViewport(name) => {
-                let (left, top) = self.document_scroll_offset();
+                let (left, top) = self.scroll_position(self.document.borrow().root());
                 Value::Number(f64::from(match name {
                     "width" => self.viewport.width,
                     "height" => self.viewport.height,

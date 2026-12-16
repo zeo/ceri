@@ -1759,6 +1759,8 @@ pub struct ScriptRuntime {
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
+    // scrolled by script since the last frame, to be told of it once
+    scrolled: Vec<NodeId>,
     // document.cookie's name, value and expiry time, kept for the page's lifetime
     cookies: Vec<(String, String, Option<f64>)>,
     viewport: ViewportMetrics,
@@ -2830,6 +2832,8 @@ enum TaskKind {
     Interval(u64),
     AnimationFrame,
     Idle,
+    // tells the scrollers script has moved, ahead of the frame's own callbacks
+    Scroll,
 }
 
 struct ScheduledTask {
@@ -3166,6 +3170,7 @@ impl ScriptRuntime {
             document_writes: HashMap::default(),
             bridge: None,
             scroll_offsets: BTreeMap::new(),
+            scrolled: Vec::new(),
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
             webgl_contexts: HashMap::default(),
@@ -3570,6 +3575,7 @@ impl ScriptRuntime {
         self.selected_files.retain(|node, _| !gone(*node));
         self.file_lists.borrow_mut().retain(|node, _| !gone(*node));
         self.scroll_offsets.retain(|node, _| !gone(*node));
+        self.scrolled.retain(|node| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
         self.forget_webgl(&gone);
         self.forget_webgpu(&gone);
@@ -5136,29 +5142,105 @@ impl ScriptRuntime {
         self.set_scroll_offset(root, offset)
     }
 
-    fn set_scroll_offset_property(
-        &mut self,
-        handle: &ElementHandle,
-        axis: usize,
-        value: f64,
-    ) -> Result<bool, ScriptError> {
-        let node = handle.id;
-        let mut offset = self.scroll_offset(node);
-        let value = if value.is_finite() {
-            (value as f32).max(0.0)
-        } else {
-            0.0
+    // what moves when an element is scrolled: the page itself for the root element
+    fn scroller_of(&self, node: NodeId) -> NodeId {
+        let document = self.document.borrow();
+        let is_page = document.document_element() == Some(node)
+            && (document.element(node)).is_some_and(|element| element.name == "html");
+        if is_page { document.root() } else { node }
+    }
+
+    // how far an element is scrolled, which its content may have kept short of what was asked
+    pub(super) fn scroll_position(&self, node: NodeId) -> (f32, f32) {
+        let node = self.scroller_of(node);
+        let asked = self.scroll_offset(node);
+        if asked == (0.0, 0.0) {
+            return asked;
+        }
+        self.measure_layout().map_or(asked, |layout| {
+            layout
+                .scroll_range(node)
+                .map_or((0.0, 0.0), |(_, offset)| offset)
+        })
+    }
+
+    // scrolls as far as the content goes, to a whole device pixel
+    pub(super) fn scroll_element(&mut self, node: NodeId, offset: (f32, f32)) {
+        let node = self.scroller_of(node);
+        let offset = match self.measure_layout() {
+            None => offset,
+            Some(layout) => {
+                let Some((max, _)) = layout.scroll_range(node) else {
+                    return;
+                };
+                let scale = self.viewport.device_pixel_ratio;
+                let settle = |to: f32, max: f32| {
+                    let to = if to.is_nan() { 0.0 } else { to.clamp(0.0, max) };
+                    ((to * scale).round() / scale).min(max)
+                };
+                (settle(offset.0, max.0), settle(offset.1, max.1))
+            }
         };
-        if axis == 0 {
-            offset.0 = value;
-        } else {
-            offset.1 = value;
+        if self.set_scroll_offset(node, offset) {
+            self.report_scroll(node);
         }
-        let changed = self.set_scroll_offset(node, offset);
-        if changed {
-            self.dispatch_node_event(node, "scroll")?;
+    }
+
+    pub(crate) fn has_scrolled(&self) -> bool {
+        (self.scroll_offsets.values()).any(|offset| *offset != (0.0, 0.0))
+    }
+
+    pub(crate) fn has_loaded(&self) -> bool {
+        self.ready_state.get() == "complete"
+    }
+
+    pub(crate) fn settle_scroll(&mut self, layout: &crate::layout::LayoutDocument) {
+        let moved: Vec<_> = (self.scroll_offsets.iter())
+            .filter(|(_, asked)| **asked != (0.0, 0.0))
+            .filter_map(|(node, asked)| {
+                let (_, offset) = layout.scroll_range(*node)?;
+                (offset != *asked).then_some((*node, offset))
+            })
+            .collect();
+        for (node, offset) in moved {
+            self.scroll_offsets.insert(node, offset);
+            self.report_scroll(node);
         }
-        Ok(changed)
+    }
+
+    fn report_scroll(&mut self, node: NodeId) {
+        if self.scrolled.contains(&node) {
+            return;
+        }
+        if self.scrolled.is_empty() {
+            self.tasks.push(ScheduledTask {
+                // ahead of every callback due in the same frame
+                id: 0,
+                due: self.clock.saturating_add(self.frame_interval),
+                callback: Value::Undefined,
+                arguments: Vec::new(),
+                kind: TaskKind::Scroll,
+            });
+        }
+        self.scrolled.push(node);
+    }
+
+    pub(crate) fn dispatch_scroll(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        // the page's own scrolling goes on from the document to the window
+        let bubbles = node == self.document.borrow().root();
+        let event = self.new_event("Event", "scroll".to_string(), bubbles, false, false, true);
+        self.dispatch(&event, ListenerTarget::Node(node))?;
+        self.drain_microtasks()
+    }
+
+    fn set_scroll_offset_property(&mut self, node: NodeId, axis: usize, value: f64) {
+        let mut offset = self.scroll_position(node);
+        match axis {
+            0 => offset.0 = value as f32,
+            _ => offset.1 = value as f32,
+        }
+        self.scroll_element(node, offset);
     }
 
     pub(crate) fn clear_measured(&mut self) {
@@ -5633,10 +5715,9 @@ impl ScriptRuntime {
         if let Some(node) = target {
             return self.scroll_into_view(node, &Value::Undefined);
         }
-        if (fragment.is_empty() || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top")))
-            && self.set_document_scroll_offset((0.0, 0.0))
-        {
-            self.dispatch_window_event("scroll")?;
+        if fragment.is_empty() || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top")) {
+            let root = self.document.borrow().root();
+            self.scroll_element(root, (0.0, 0.0));
         }
         Ok(())
     }
@@ -5694,10 +5775,18 @@ impl ScriptRuntime {
             if !one_frame {
                 self.page_time.reached = self.clock;
             }
+            if let TaskKind::Scroll = task.kind {
+                for node in std::mem::take(&mut self.scrolled) {
+                    self.dispatch_scroll(node)?;
+                }
+                executed += 1;
+                continue;
+            }
             let arguments = match task.kind {
                 TaskKind::Timeout | TaskKind::Interval(_) => task.arguments.clone(),
                 TaskKind::AnimationFrame => vec![Value::Number(self.clock as f64)],
                 TaskKind::Idle => vec![self.idle_deadline()],
+                TaskKind::Scroll => Vec::new(),
             };
             let callback = task.callback.clone();
             if let TaskKind::Interval(period) = task.kind {
@@ -5784,8 +5873,16 @@ impl ScriptRuntime {
                 1,
             )),
             "devicePixelRatio" => Ok(Value::Number(self.viewport.device_pixel_ratio as f64)),
-            "scrollX" | "pageXOffset" => Ok(Value::Number(self.document_scroll_offset().0 as f64)),
-            "scrollY" | "pageYOffset" => Ok(Value::Number(self.document_scroll_offset().1 as f64)),
+            "scrollX" | "pageXOffset" | "scrollY" | "pageYOffset" => {
+                let root = self.document.borrow().root();
+                let (x, y) = self.scroll_position(root);
+                let along = if matches!(property, "scrollX" | "pageXOffset") {
+                    x
+                } else {
+                    y
+                };
+                Ok(Value::Number(along as f64))
+            }
             "history" => self
                 .global
                 .borrow()
@@ -6085,8 +6182,8 @@ impl ScriptRuntime {
             "defaultChecked" => Value::Bool(self.element_default_checked(&handle)),
             "disabled" => Value::Bool(self.element_attribute(&handle, "disabled").is_some()),
             "readOnly" => Value::Bool(self.element_attribute(&handle, "readonly").is_some()),
-            "scrollLeft" => Value::Number(self.scroll_offset(node).0 as f64),
-            "scrollTop" => Value::Number(self.scroll_offset(node).1 as f64),
+            "scrollLeft" => Value::Number(self.scroll_position(node).0 as f64),
+            "scrollTop" => Value::Number(self.scroll_position(node).1 as f64),
             "dataset" => Value::Dataset(handle.clone()),
             "style" => Value::Style(handle),
             "classList" => Value::ClassList(handle),
@@ -7070,11 +7167,11 @@ impl ScriptRuntime {
                     self.set_element_length_attribute(&handle, "minlength", value.number()?)?
                 }
                 "scrollLeft" => {
-                    self.set_scroll_offset_property(&handle, 0, value.number()?)?;
+                    self.set_scroll_offset_property(handle.id, 0, value.number()?);
                     true
                 }
                 "scrollTop" => {
-                    self.set_scroll_offset_property(&handle, 1, value.number()?)?;
+                    self.set_scroll_offset_property(handle.id, 1, value.number()?);
                     true
                 }
                 _ => false,
@@ -10256,10 +10353,9 @@ impl ScriptRuntime {
         arguments: &[Value],
         relative: bool,
     ) -> Result<(), ScriptError> {
-        let offset = Self::scroll_target(self.document_scroll_offset(), arguments, relative)?;
-        if self.set_document_scroll_offset(offset) {
-            self.dispatch_window_event("scroll")?;
-        }
+        let root = self.document.borrow().root();
+        let offset = Self::scroll_target(self.scroll_position(root), arguments, relative)?;
+        self.scroll_element(root, offset);
         Ok(())
     }
 
@@ -13867,7 +13963,7 @@ impl ScriptRuntime {
                 .transpose()?
                 .map_or(0, delay_milliseconds),
             TaskKind::AnimationFrame => self.frame_interval,
-            TaskKind::Idle => 0,
+            TaskKind::Idle | TaskKind::Scroll => 0,
         };
         let kind = match kind {
             TaskKind::Interval(_) => TaskKind::Interval(delay),
@@ -13875,7 +13971,7 @@ impl ScriptRuntime {
         };
         let from = match kind {
             TaskKind::Timeout | TaskKind::Interval(_) => self.timers_from(),
-            TaskKind::AnimationFrame | TaskKind::Idle => self.clock,
+            TaskKind::AnimationFrame | TaskKind::Idle | TaskKind::Scroll => self.clock,
         };
         let id = self.next_task_id;
         self.next_task_id = self.next_task_id.saturating_add(1);
@@ -20565,6 +20661,7 @@ impl ScriptRuntime {
             cors_images: _,
             document_writes: _,
             scroll_offsets: _,
+            scrolled: _,
             cookies: _,
             viewport: _,
             canvas_contexts: _,
@@ -26822,7 +26919,16 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("12:34:event:34")
+            Some("12:34:idle")
+        );
+        runtime.advance_time(16).expect("a frame should pass");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("event:34")
         );
     }
 
@@ -27012,18 +27118,21 @@ mod tests {
                 const kept = viewport.scrollLeft + ":" + viewport.scrollTop;
                 viewport.scrollBy({ left: 3 });
                 viewport.scrollBy(0, 0);
-                document.getElementById("status").textContent =
-                    kept + "|" + viewport.scrollLeft + ":" + viewport.scrollTop + "|" + events;
+                requestAnimationFrame(() => {
+                    document.getElementById("status").textContent =
+                        kept + "|" + viewport.scrollLeft + ":" + viewport.scrollTop + "|" + events;
+                });
                 "#,
             )
             .expect("element scroll methods should execute");
+        runtime.advance_time(16).expect("a frame should pass");
         let status = document
             .borrow()
             .find_element_by_id("status")
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("10:5|13:5|3")
+            Some("10:5|13:5|1")
         );
     }
 
@@ -27036,7 +27145,7 @@ mod tests {
                 r#"
                 const status = document.getElementById("status");
                 window.addEventListener("scroll", () => {
-                    status.textContent = "event:" + window.scrollY;
+                    status.textContent += "|event:" + window.scrollY;
                 });
                 window.scrollTo(12, 34);
                 const first = window.scrollX + ":" + window.scrollY;
@@ -27045,13 +27154,14 @@ mod tests {
                 "#,
             )
             .expect("window scroll APIs should execute");
+        runtime.advance_time(16).expect("a frame should pass");
         let status = document
             .borrow()
             .find_element_by_id("status")
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("12:34|15:38|event:38")
+            Some("12:34|15:38|idle|event:38")
         );
     }
 
