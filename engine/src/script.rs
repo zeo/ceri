@@ -5799,7 +5799,15 @@ impl ScriptRuntime {
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: tick");
+        let start = self.clock;
         let target = self.page_time.step(self.clock, milliseconds, one_frame);
+        // a window whose scripts read the clock past this step was busy until the end of it,
+        // and no interval makes up for that time
+        let idle_from = if target > start.saturating_add(milliseconds) {
+            target
+        } else {
+            start
+        };
         let mut executed = 0;
         // the first task id an animation frame asked for during this frame would have
         let mut next_frame = None;
@@ -5833,10 +5841,14 @@ impl ScriptRuntime {
             };
             let callback = task.callback.clone();
             if let TaskKind::Interval(period) = task.kind {
-                let mut due = task.due.saturating_add(period.max(1));
-                // a machine that slept for hours does not run an interval for each of them
+                let period = period.max(1);
+                let mut due = task.due.saturating_add(period);
+                // an interval a busy script kept waiting runs once, as a browser runs it, and
+                // a machine that slept for hours does not run it for each of them
                 if one_frame {
-                    due = due.max(target.saturating_sub(INTERVAL_CATCH_UP));
+                    due = due
+                        .max(idle_from.saturating_add(period))
+                        .max(target.saturating_sub(INTERVAL_CATCH_UP));
                 }
                 self.tasks.push(ScheduledTask { due, ..task });
             }
@@ -21418,6 +21430,53 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("9|012|2|later|https://app.ceri.invalid/")
+        );
+    }
+
+    #[test]
+    fn a_window_runs_an_interval_a_busy_script_kept_waiting_once() {
+        let document = Rc::new(RefCell::new(
+            Document::parse("<p id=\"status\"></p>").expect("document should parse"),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.follow_real_time();
+        runtime
+            .execute(
+                r#"
+                let runs = 0;
+                const id = setInterval(() => runs++, 1);
+                const until = Date.now() + 200;
+                while (Date.now() < until) {}
+                setTimeout(() => {
+                    clearInterval(id);
+                    document.getElementById("status").textContent = String(runs);
+                }, 0);
+                "#,
+            )
+            .expect("script should run");
+        runtime.advance_tick(16).expect("timers should run");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("1")
+        );
+        runtime
+            .execute(
+                r#"
+                let ticks = 0;
+                const each = setInterval(() => {
+                    document.getElementById("status").textContent = String(++ticks);
+                }, 10);
+                "#,
+            )
+            .expect("script should run");
+        runtime.advance_tick(45).expect("timers should run");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("4")
         );
     }
 
