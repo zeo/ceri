@@ -39,6 +39,8 @@ pub(super) enum CssomMember {
     LayerNames,
 }
 
+type RuleList = (ArrayHandle, Vec<(Rc<RuleState>, Value)>);
+
 pub(super) struct SheetState {
     // the style element the sheet belongs to; a constructed sheet has none
     owner: Option<NodeId>,
@@ -47,7 +49,7 @@ pub(super) struct SheetState {
     disabled: Cell<bool>,
     media: RefCell<String>,
     // the list cssRules answers with, once read, and the rules it was last made to hold
-    list: RefCell<Option<(ArrayHandle, Vec<(Rc<RuleState>, Value)>)>>,
+    list: RefCell<Option<RuleList>>,
 }
 
 impl SheetState {
