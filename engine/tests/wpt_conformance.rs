@@ -11948,6 +11948,27 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_mouse_event_measures_its_offset_from_the_target_padding_edge() {
+        let html = r##"<!doctype html><html><body style="margin: 0">
+            <div id="t" style="margin: 30px 0 0 50px; padding: 5px; border: 3px solid; width: 100px; height: 50px"></div>
+            <div id="out"></div>
+            <script>
+                const t = document.getElementById("t");
+                const seen = [];
+                t.addEventListener("mousemove", (e) => seen.push(e.offsetX, e.offsetY));
+                const e = new MouseEvent("mousemove", { clientX: 70, clientY: 60 });
+                seen.push(e.offsetX);
+                t.dispatchEvent(e);
+                document.getElementById("out").textContent = seen.join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "70 17 27");
+    }
+
+    #[test]
     fn inline_style_values_read_back_in_their_specified_form() {
         let html = r##"<!doctype html><html><body>
             <div id="d"></div><div id="out"></div>

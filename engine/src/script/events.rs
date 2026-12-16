@@ -1725,6 +1725,20 @@ impl ScriptRuntime {
             )));
         };
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
+        // offsets run from the target's padding edge, wherever it is when they are read
+        if matches!(name, "offsetX" | "offsetY")
+            && member.access == EventAccess::Get
+            && let Some(Value::Element(target)) = event.state.borrow().target.clone()
+            && let Some(geometry) = self.node_boxes(target.id).first().copied()
+        {
+            let (client, edge) = if name == "offsetX" {
+                ("clientX", geometry.client.x + geometry.border.left)
+            } else {
+                ("clientY", geometry.client.y + geometry.border.top)
+            };
+            let position = event.field(client).and_then(|value| value.number().ok());
+            return Ok(Value::Number(position.unwrap_or(0.0) - f64::from(edge)));
+        }
         match (name, member.access) {
             ("preventDefault", EventAccess::Call) => {
                 self.cancel_event(&event);

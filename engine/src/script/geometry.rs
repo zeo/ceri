@@ -1893,7 +1893,7 @@ impl ScriptRuntime {
         )
     }
 
-    fn node_boxes(&self, node: NodeId) -> Vec<BoxGeometry> {
+    pub(super) fn node_boxes(&self, node: NodeId) -> Vec<BoxGeometry> {
         let Some(measured) = self.measure() else {
             return Vec::new();
         };
