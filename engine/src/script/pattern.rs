@@ -158,7 +158,21 @@ enum Inst {
     Progress(usize),
     // resets the captures of a quantified group at the start of each iteration
     Clear(usize, usize),
+    // a greedy run of one character test, taken whole and given back one unit at a time
+    Star {
+        atom: Atom,
+        min: u32,
+        max: Option<u32>,
+    },
     Match,
+}
+
+// a test of one code unit, outside unicode mode where every character is one unit
+#[derive(Clone, Copy, Debug)]
+enum Atom {
+    Char(u32, bool),
+    Any(bool),
+    Class(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +290,8 @@ impl AsciiFast {
 pub(super) struct Regex {
     program: Vec<Inst>,
     classes: Vec<Class>,
+    // which ascii units each class matches, a bit each
+    class_ascii: Vec<u128>,
     // capture groups, group 0 included
     pub(super) groups: usize,
     pub(super) names: Vec<(String, Vec<usize>)>,
@@ -1795,6 +1811,7 @@ struct Compiler<'a> {
     classes: Vec<Class>,
     marks: usize,
     names: &'a [(String, Vec<usize>)],
+    full_unicode: bool,
 }
 
 fn group_range(node: &Node) -> Option<(usize, usize)> {
@@ -1977,6 +1994,21 @@ impl Compiler<'_> {
         backward: bool,
     ) -> Result<(), String> {
         let captures = group_range(node);
+        if greedy && !self.full_unicode {
+            let atom = match node {
+                Node::Char(value, ic) => Some(Atom::Char(*value, *ic)),
+                Node::Any(dot_all) => Some(Atom::Any(*dot_all)),
+                Node::Class(class) => {
+                    self.classes.push(class.clone());
+                    Some(Atom::Class(self.classes.len() - 1))
+                }
+                _ => None,
+            };
+            if let Some(atom) = atom {
+                self.emit(Inst::Star { atom, min, max });
+                return Ok(());
+            }
+        }
         let empty = can_be_empty(node);
         // the required iterations are copies of the body
         let copies = min.min(100_000);
@@ -2129,6 +2161,7 @@ impl Regex {
             classes: Vec::new(),
             marks: 0,
             names: &names,
+            full_unicode: flags.full_unicode(),
         };
         compiler.emit(Inst::Save(0));
         compiler.compile(&node, false)?;
@@ -2137,9 +2170,10 @@ impl Regex {
         let program = compiler.program;
         let classes = compiler.classes;
         let marks = compiler.marks;
-        Ok(Regex {
+        let mut regex = Regex {
             program,
             classes,
+            class_ascii: Vec::new(),
             groups,
             names,
             marks,
@@ -2147,7 +2181,17 @@ impl Regex {
             ascii_units: std::cell::OnceCell::new(),
             ascii_split: std::cell::OnceCell::new(),
             ascii_fast: std::cell::OnceCell::new(),
-        })
+        };
+        regex.class_ascii = regex
+            .classes
+            .iter()
+            .map(|class| {
+                (0..128u32).fold(0u128, |bits, unit| {
+                    bits | (u128::from(regex.class_matches(class, unit)) << unit)
+                })
+            })
+            .collect();
+        Ok(regex)
     }
 
     // the ascii units a pattern of one character or one class matches, a bit each, so a scan
@@ -2173,38 +2217,14 @@ impl Regex {
             let mask = match self.program.as_slice() {
                 [
                     Inst::Save(0),
-                    Inst::Char(c1, ic1),
-                    Inst::Split(3, 5),
-                    Inst::Char(c2, ic2),
-                    Inst::Jump(2),
+                    Inst::Star {
+                        atom: atom @ (Atom::Char(..) | Atom::Class(_)),
+                        min: 1,
+                        max: None,
+                    },
                     Inst::Save(1),
                     Inst::Match,
-                ] if c1 == c2 && ic1 == ic2 => {
-                    let expected = *c1;
-                    let ic = *ic1;
-                    (0..128u32).fold(0u128, |bits, unit| {
-                        let ok = unit == expected
-                            || (ic
-                                && self.canonical_with(unit, true)
-                                    == self.canonical_with(expected, true));
-                        bits | (u128::from(ok) << unit)
-                    })
-                }
-                [
-                    Inst::Save(0),
-                    Inst::Class(i1),
-                    Inst::Split(3, 5),
-                    Inst::Class(i2),
-                    Inst::Jump(2),
-                    Inst::Save(1),
-                    Inst::Match,
-                ] if self.classes[*i1] == self.classes[*i2] => {
-                    let class = &self.classes[*i1];
-                    (0..128u32).fold(0u128, |bits, unit| {
-                        let ok = self.class_matches(class, unit);
-                        bits | (u128::from(ok) << unit)
-                    })
-                }
+                ] => self.atom_ascii(*atom),
                 _ => return None,
             };
             Some((AsciiSplit::from_mask(mask), true))
@@ -2305,6 +2325,19 @@ impl Regex {
                             capture1,
                         });
                     }
+                    [
+                        Inst::Star {
+                            atom: atom @ (Atom::Char(..) | Atom::Class(_)),
+                            min: 1,
+                            max: None,
+                        },
+                    ] => {
+                        return Some(AsciiFast::Class {
+                            mask: self.atom_ascii(*atom),
+                            repeat_plus: true,
+                            capture1,
+                        });
+                    }
                     _ => {}
                 }
                 // plain ascii literal sequence
@@ -2347,6 +2380,19 @@ impl Regex {
                 }
                 if sticky {
                     break;
+                }
+                // a failed start on an unbounded run fails at every later start that run covers,
+                // since those try a subset of its ends against the same rest of the program
+                if let Some(Inst::Star {
+                    atom, max: None, ..
+                }) = self.program.get(1)
+                {
+                    while subject
+                        .get(position)
+                        .is_some_and(|&unit| self.atom_matches(*atom, u32::from(unit)))
+                    {
+                        position += 1;
+                    }
                 }
                 position += 1;
                 // unicode mode never starts inside a surrogate pair
@@ -2394,19 +2440,101 @@ impl Regex {
     }
 
     // a program whose first step reads one character can only match where that character
-    // is, so find skips every other start without setting up a run there
+    // is, so find skips every other start without setting up a run there; the assertions
+    // ahead of that step read without moving, so they leave the start where it is
     fn may_start_at(&self, subject: &[u16], position: usize) -> bool {
         let value = || self.decode(subject, position).map(|(value, _)| value);
-        match self.program.get(1) {
+        let mut first = None;
+        for inst in &self.program[1..] {
+            match inst {
+                Inst::Save(_) => {}
+                Inst::Start(multiline) => {
+                    if !(position == 0
+                        || (*multiline
+                            && Self::is_line_terminator(u32::from(subject[position - 1]))))
+                    {
+                        return false;
+                    }
+                }
+                Inst::Boundary(word, ic) => {
+                    let before = position > 0 && self.is_word(subject, position - 1, *ic);
+                    if (before != self.is_word(subject, position, *ic)) != *word {
+                        return false;
+                    }
+                }
+                inst => {
+                    first = Some(inst);
+                    break;
+                }
+            }
+        }
+        match first {
             Some(Inst::Char(expected, ic)) => value().is_some_and(|value| {
                 value == *expected
                     || (*ic
                         && self.canonical_with(value, true) == self.canonical_with(*expected, true))
             }),
-            Some(Inst::Class(index)) => {
-                value().is_some_and(|value| self.class_matches(&self.classes[*index], value))
-            }
+            Some(Inst::Class(index)) => value().is_some_and(|value| self.class_at(*index, value)),
+            Some(Inst::Star { atom, min, .. }) if *min > 0 => subject
+                .get(position)
+                .is_some_and(|&unit| self.atom_matches(*atom, u32::from(unit))),
             _ => true,
+        }
+    }
+
+    // the ascii units an atom matches, a bit each
+    fn atom_ascii(&self, atom: Atom) -> u128 {
+        (0..128u32).fold(0u128, |bits, unit| {
+            bits | (u128::from(self.atom_matches(atom, unit)) << unit)
+        })
+    }
+
+    // the longest end of a greedy run, from `from` back to `least`, where the character the
+    // program reads next can follow it; any end for a program that reads something else next
+    fn star_fit(
+        &self,
+        subject: &[u16],
+        next: usize,
+        from: usize,
+        least: usize,
+        backward: bool,
+    ) -> Option<usize> {
+        let Inst::Char(expected, ic) = self.program[next] else {
+            return Some(from);
+        };
+        let fits = |end: usize| {
+            let unit = if backward {
+                end.checked_sub(1).map(|before| subject[before])
+            } else {
+                subject.get(end).copied()
+            };
+            unit.is_some_and(|unit| self.atom_matches(Atom::Char(expected, ic), u32::from(unit)))
+        };
+        if backward {
+            (from..=least).find(|&end| fits(end))
+        } else {
+            (least..=from).rev().find(|&end| fits(end))
+        }
+    }
+
+    #[inline]
+    fn atom_matches(&self, atom: Atom, value: u32) -> bool {
+        match atom {
+            Atom::Char(expected, ic) => {
+                value == expected
+                    || (ic
+                        && self.canonical_with(value, true) == self.canonical_with(expected, true))
+            }
+            Atom::Any(dot_all) => dot_all || !Self::is_line_terminator(value),
+            Atom::Class(index) => self.class_at(index, value),
+        }
+    }
+
+    #[inline]
+    fn class_at(&self, index: usize, value: u32) -> bool {
+        match self.class_ascii.get(index) {
+            Some(bits) if value < 128 => bits & (1u128 << value) != 0,
+            _ => self.class_matches(&self.classes[index], value),
         }
     }
 
@@ -2637,7 +2765,7 @@ impl Regex {
                         self.decode(subject, position)
                     };
                     match decoded {
-                        Some((value, width)) if self.class_matches(&self.classes[index], value) => {
+                        Some((value, width)) if self.class_at(index, value) => {
                             if backward {
                                 position -= width;
                             } else {
@@ -2861,6 +2989,53 @@ impl Regex {
                         fail = true;
                     }
                 }
+                Inst::Star { atom, min, max } => {
+                    let limit = max.map_or(usize::MAX, |max| max as usize);
+                    let mut taken = 0usize;
+                    let mut at = position;
+                    while taken < limit {
+                        let unit = if backward {
+                            at.checked_sub(1).map(|before| subject[before])
+                        } else {
+                            subject.get(at).copied()
+                        };
+                        match unit {
+                            Some(unit) if self.atom_matches(atom, u32::from(unit)) => {
+                                taken += 1;
+                                if backward {
+                                    at -= 1;
+                                } else {
+                                    at += 1;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    *steps += taken as u64;
+                    let least = if backward {
+                        position.checked_sub(min as usize)
+                    } else {
+                        Some(position + min as usize)
+                    };
+                    match least.filter(|_| taken >= min as usize).and_then(|least| {
+                        Some((least, self.star_fit(subject, pc + 1, at, least, backward)?))
+                    }) {
+                        Some((least, at)) => {
+                            if at != least {
+                                state.stack.push(Entry::Star {
+                                    pc: pc + 1,
+                                    least,
+                                    position: if backward { at + 1 } else { at - 1 },
+                                    undo: state.undo.len(),
+                                    backward,
+                                });
+                            }
+                            position = at;
+                            pc += 1;
+                        }
+                        None => fail = true,
+                    }
+                }
                 Inst::Match => {
                     state.stack.truncate(stack_base);
                     state.undo.truncate(undo_base);
@@ -2873,23 +3048,44 @@ impl Regex {
                         state.undo.truncate(undo_base);
                         return Ok(None);
                     }
-                    if let Some(Entry::Branch {
-                        pc: next,
-                        position: at,
-                        undo: depth,
-                    }) = state.stack.pop()
-                    {
-                        while state.undo.len() > depth {
-                            match state.undo.pop() {
-                                Some(Entry::Slot(slot, old)) => state.slots[slot] = old,
-                                Some(Entry::Mark(mark, old)) => state.marks[mark] = old,
-                                _ => {}
+                    let (next, at, depth) = match state.stack.pop() {
+                        Some(Entry::Branch { pc, position, undo }) => (pc, position, undo),
+                        // a run gives back one more unit, and keeps the rest to give back after
+                        Some(Entry::Star {
+                            pc,
+                            least,
+                            position,
+                            undo,
+                            backward,
+                        }) => {
+                            let Some(position) =
+                                self.star_fit(subject, pc, position, least, backward)
+                            else {
+                                continue;
+                            };
+                            if position != least {
+                                state.stack.push(Entry::Star {
+                                    pc,
+                                    least,
+                                    position: if backward { position + 1 } else { position - 1 },
+                                    undo,
+                                    backward,
+                                });
                             }
+                            (pc, position, undo)
                         }
-                        pc = next;
-                        position = at;
-                        break;
+                        _ => continue,
+                    };
+                    while state.undo.len() > depth {
+                        match state.undo.pop() {
+                            Some(Entry::Slot(slot, old)) => state.slots[slot] = old,
+                            Some(Entry::Mark(mark, old)) => state.marks[mark] = old,
+                            _ => {}
+                        }
                     }
+                    pc = next;
+                    position = at;
+                    break;
                 }
             }
         }
@@ -2901,6 +3097,14 @@ enum Entry {
         pc: usize,
         position: usize,
         undo: usize,
+    },
+    // where a greedy run goes on from next, and the nearest end it may give back to
+    Star {
+        pc: usize,
+        least: usize,
+        position: usize,
+        undo: usize,
+        backward: bool,
     },
     Slot(usize, Option<usize>),
     Mark(usize, Option<usize>),
@@ -3363,6 +3567,43 @@ mod tests {
         let regex = Regex::new("(a+)+$", Flags::default()).unwrap();
         let subject: Vec<u16> = format!("{}b", "a".repeat(40)).encode_utf16().collect();
         assert!(regex.find(&subject, 0, false).is_err());
+    }
+
+    #[test]
+    fn a_greedy_run_of_one_character_gives_back_what_the_rest_needs() {
+        assert_eq!(whole("a+ab", "", "xaaab").as_deref(), Some("aaab"));
+        assert_eq!(whole(".*foo", "", "afoobfoo!").as_deref(), Some("afoobfoo"));
+        assert_eq!(whole("x{2,3}y", "", "xxxxy").as_deref(), Some("xxxy"));
+        assert_eq!(whole("x{2,3}y", "", "xy"), None);
+        assert_eq!(
+            whole("\\b\\w+ing\\b", "", "a song, singing").as_deref(),
+            Some("singing")
+        );
+        assert_eq!(whole("[a-z]+c", "i", "zABCc").as_deref(), Some("zABCc"));
+        assert_eq!(whole("(?<=a+)b", "", "caab").as_deref(), Some("b"));
+        assert_eq!(whole("(?<=^x\\d*)y", "", "x123y").as_deref(), Some("y"));
+        assert_eq!(whole("(?<=^x\\d*)y", "", "xa3y"), None);
+        assert_eq!(whole("a*", "", "bbb").as_deref(), Some(""));
+        assert_eq!(
+            whole("[\\w.]+@x", "", "aa.b@y cc.d@x").as_deref(),
+            Some("cc.d@x")
+        );
+        assert_eq!(whole("a*b", "", "aaac aab").as_deref(), Some("aab"));
+        assert_eq!(whole("\\w+\\d", "", "ab1c").as_deref(), Some("ab1"));
+        assert_eq!(whole("\\s+$", "", "ab  \ncd   ").as_deref(), Some("   "));
+        assert_eq!(whole("[^,]*,[^,]*$", "", "a,b,c").as_deref(), Some("b,c"));
+        assert_eq!(
+            first("(\\d{3})-(\\d{4})", "", "call 555-1234 now"),
+            Some(vec![
+                Some("555-1234".to_string()),
+                Some("555".to_string()),
+                Some("1234".to_string())
+            ])
+        );
+        assert_eq!(
+            whole("\\u{1F600}+", "u", "\u{1F600}\u{1F600}x").as_deref(),
+            Some("\u{1F600}\u{1F600}")
+        );
     }
 
     #[test]

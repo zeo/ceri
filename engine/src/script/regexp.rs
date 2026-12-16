@@ -382,7 +382,7 @@ impl ScriptRuntime {
             return Ok(result);
         }
         let data = self.regexp_data(rx, RegExpMethod::Exec)?;
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         let found = self.exec_raw(rx, &data, &subject)?;
         Ok(match found {
             Some(found) => self.match_array(&data, &subject, text, &found),
@@ -541,7 +541,7 @@ impl ScriptRuntime {
             M::Exec => {
                 let data = self.regexp_data(&this, method)?;
                 let text = self.coerce_js_str(argument(&arguments, 0))?;
-                let subject = text.to_utf16();
+                let subject = text.utf16_shared();
                 let found = self.exec_raw(&this, &data, &subject)?;
                 Ok(match found {
                     Some(found) => self.match_array(&data, &subject, &text, &found),
@@ -564,7 +564,7 @@ impl ScriptRuntime {
                     {
                         return Ok(Value::Bool(fast.find_next(text.as_bytes(), 0).is_some()));
                     }
-                    let subject = text.to_utf16();
+                    let subject = text.utf16_shared();
                     let found = self.exec_raw(&this, &data, &subject)?;
                     return Ok(Value::Bool(found.is_some()));
                 }
@@ -678,7 +678,7 @@ impl ScriptRuntime {
                     .map_or(-1.0, |(s, _)| s as f64),
             )));
         }
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         let found = data
             .regex
             .find(&subject, 0, data.regex.flags.sticky)
@@ -725,7 +725,7 @@ impl ScriptRuntime {
                 Self::new_array(results)
             }));
         }
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         if !data.regex.flags.global {
             let found = self.exec_raw(rx, &data, &subject)?;
             return Ok(Some(match found {
@@ -814,7 +814,7 @@ impl ScriptRuntime {
         }
         let full_unicode = flags_str.contains('u') || flags_str.contains('v');
         self.set_last_index(&this, 0)?;
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         let mut results = Vec::new();
         loop {
             let result = self.regexp_exec(&this, &text)?;
@@ -915,7 +915,7 @@ impl ScriptRuntime {
                     let m0_str = self.coerce_js_str(m0)?;
                     if m0_str.is_empty() {
                         let this_index = self.last_index(&matcher)?;
-                        let subject = text.to_utf16();
+                        let subject = text.utf16_shared();
                         let next = advance(&subject, this_index, full_unicode);
                         self.set_last_index(&matcher, next)?;
                     }
@@ -955,7 +955,7 @@ impl ScriptRuntime {
         {
             return Ok(result);
         }
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         let mut found_list = Vec::new();
         if flags.global {
             let mut pos = 0usize;
@@ -1272,7 +1272,7 @@ impl ScriptRuntime {
         {
             return self.call_regexp_replace_fast(&this, &data, text, &replacement, callable);
         }
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         let flags_val = self.get_property(&this, "flags")?;
         let flags_str = self.coerce_string(flags_val)?;
         let global = flags_str.contains('g');
@@ -1391,7 +1391,7 @@ impl ScriptRuntime {
         if limit == 0 {
             return Ok(Self::new_array(Vec::new()));
         }
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         if subject.is_empty() {
             let z = self.regexp_exec(&splitter, &text)?;
             return Ok(if matches!(z, Value::Null) {
@@ -1468,7 +1468,7 @@ impl ScriptRuntime {
             return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(parts))));
         }
         let mut parts = Vec::new();
-        let subject = text.to_utf16();
+        let subject = text.utf16_shared();
         let unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
         if subject.is_empty() {
             let found = data
