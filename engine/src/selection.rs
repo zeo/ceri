@@ -1,6 +1,8 @@
 // document selection over rendered prose: the text a reader sees, in document
 // order, with flat UTF-16 positions that map back to the DOM text nodes
 
+use std::collections::HashSet;
+
 use crate::dom::{Document, NodeId};
 use crate::layout::{LayoutDocument, TextRun};
 use crate::text::{
@@ -55,7 +57,7 @@ impl ProseText {
             })
             .collect::<Vec<_>>();
         segments.sort_by_key(|(segment, _)| segment.start);
-        let breaks = break_offsets(document);
+        let breaks = break_offsets(layout, document);
         for index in 1..segments.len() {
             let [(previous, _), (segment, keeps_breaks)] = &segments[index - 1..=index] else {
                 continue;
@@ -222,17 +224,22 @@ impl ProseText {
     }
 }
 
-// where each br falls in the document's text
-fn break_offsets(document: &Document) -> Vec<usize> {
+// where each br that has a box falls in the document's text
+fn break_offsets(layout: &LayoutDocument, document: &Document) -> Vec<usize> {
+    let mut rendered = HashSet::new();
+    let mut boxes = vec![&layout.root];
+    while let Some(layout_box) = boxes.pop() {
+        if layout_box.tag == "br" {
+            rendered.insert(layout_box.node);
+        }
+        boxes.extend(layout_box.children.iter().map(|child| &**child));
+    }
     let mut offsets = Vec::new();
     let mut position = 0;
     for node in document.descendants(document.root()) {
         if let Some(text) = document.text(node) {
             position += text.encode_utf16().count();
-        } else if document
-            .element(node)
-            .is_some_and(|element| element.name == "br")
-        {
+        } else if rendered.contains(&node) {
             offsets.push(position);
         }
     }

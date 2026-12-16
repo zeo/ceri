@@ -5378,7 +5378,7 @@ mod tests {
     #[test]
     fn copied_text_keeps_the_line_breaks_and_tabs_a_reader_sees() {
         let (mut host, clipboard) = prose_host(
-            "<p style='width: 60px'>one two three four</p><pre>fn a() {\n\tlet  b;\n\n}</pre><p style='width: 400px'>five<br><br>six\nseven</p>",
+            "<p style='width: 60px'>one two three four</p><pre>fn a() {\n\tlet  b;\n\n}</pre><p style='width: 400px'>five<br><br><br style='display: none'>six\nseven</p>",
             500.0,
             400.0,
         );
