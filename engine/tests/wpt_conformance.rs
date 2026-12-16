@@ -11948,6 +11948,29 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn inline_style_values_read_back_in_their_specified_form() {
+        let html = r##"<!doctype html><html><body>
+            <div id="d"></div><div id="out"></div>
+            <script>
+                const d = document.getElementById("d");
+                d.style.transform = "translate( 40px ,60px )  scale(1)";
+                d.style.color = "rgba(0,0,0,.5)";
+                d.style.fontFamily = '"Times  New",serif';
+                d.style.backgroundImage = "url(a,b.png)";
+                d.style.setProperty("--x", "a,b  ( c )");
+                document.getElementById("out").textContent = [d.style.transform, d.style.color, d.style.fontFamily, d.style.backgroundImage, d.style.getPropertyValue("--x"), d.getAttribute("style")].join("|");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "translate(40px, 60px) scale(1)|rgba(0, 0, 0, 0.5)|\"Times  New\", serif|url(a,b.png)|a,b  ( c )|transform: translate(40px, 60px) scale(1); color: rgba(0, 0, 0, 0.5); font-family: \"Times  New\", serif; background-image: url(a,b.png); --x: a,b  ( c );"
+        );
+    }
+
+    #[test]
     fn a_fieldset_places_its_absolute_children_below_its_legend() {
         let html = r##"<!doctype html><html><body>
             <style>fieldset { position: relative; width: 200px } legend div { width: 40px; height: 20px } i { position: absolute; top: 0; left: 0; width: 5px; height: 5px }</style>

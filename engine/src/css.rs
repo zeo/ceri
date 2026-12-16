@@ -25951,7 +25951,79 @@ pub(crate) fn style_declarations(text: &str) -> Vec<Declaration> {
     let mut declarations =
         parse_declarations(&without_comments(text), Some(&mut Vec::new())).unwrap_or_default();
     declarations.retain(|declaration| names_property(&declaration.property));
+    for declaration in &mut declarations {
+        declaration.value = specified_text(&declaration.property, &declaration.value);
+    }
     declarations
+}
+
+// a value as cssom gives it back: one space between words and after a comma, none inside
+// brackets, and a zero before a bare decimal point; strings, url() bodies and custom
+// properties stay as written
+fn specified_text(property: &str, value: &str) -> String {
+    if property.starts_with("--") {
+        return value.to_string();
+    }
+    let mut text = String::with_capacity(value.len() + 4);
+    let mut chars = value.trim().chars().peekable();
+    let mut space = false;
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if matches!(c, ',' | ')') {
+            text.push(c);
+            if c == ',' {
+                text.push(' ');
+            }
+            space = false;
+            continue;
+        }
+        if space && !text.ends_with([' ', '(']) {
+            text.push(' ');
+        }
+        space = false;
+        match c {
+            '"' | '\'' => {
+                text.push(c);
+                while let Some(inner) = chars.next() {
+                    text.push(inner);
+                    if inner == '\\' {
+                        text.extend(chars.next());
+                    } else if inner == c {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                text.push(c);
+                text.extend(chars.next());
+            }
+            '(' if text.len() >= 3
+                && text.as_bytes()[text.len() - 3..].eq_ignore_ascii_case(b"url") =>
+            {
+                text.push(c);
+                for inner in chars.by_ref() {
+                    text.push(inner);
+                    if inner == ')' {
+                        break;
+                    }
+                }
+            }
+            '.' if chars.peek().is_some_and(char::is_ascii_digit)
+                && !text
+                    .chars()
+                    .next_back()
+                    .is_some_and(|last| last.is_alphanumeric() || last == '_') =>
+            {
+                text.push_str("0.");
+            }
+            _ => text.push(c),
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
 }
 
 // a declaration as script makes it, none where its value says more than one value
@@ -25968,6 +26040,7 @@ pub(crate) fn style_declaration(name: &str, value: &str, important: bool) -> Opt
         return None;
     }
     declaration.important = important;
+    declaration.value = specified_text(&declaration.property, &declaration.value);
     Some(declaration)
 }
 
