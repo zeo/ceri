@@ -516,6 +516,9 @@ impl JsStr {
             self.header().len
         } else if let Some(units) = self.surrogate_units() {
             units.len()
+        } else if self.header().len > SMALL64_CAP {
+            // a scanner reading a long string a unit at a time asks for its length each time
+            self.utf16_shared().len()
         } else {
             super::strings::utf16_length(self.as_str())
         }
