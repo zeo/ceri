@@ -21,6 +21,7 @@ mod curve25519;
 mod custom;
 mod dates;
 mod debugger;
+mod declarations;
 mod dialogs;
 mod encoding;
 mod events;
@@ -97,6 +98,7 @@ mod segmenter;
 mod sockets;
 mod streams;
 mod strings;
+mod style;
 mod subtle;
 mod temporal;
 mod typed;
@@ -1323,9 +1325,7 @@ enum Builtin {
     TokenListForEach(ElementHandle, TokenAttr),
     // an iterator over the tokens: their indexes, the tokens, or pairs of both
     TokenListWalk(Box<(ElementHandle, TokenAttr, &'static str)>),
-    StyleGetPropertyValue(ElementHandle),
-    StyleSetProperty(ElementHandle),
-    StyleRemoveProperty(ElementHandle),
+    Style(ElementHandle, style::StyleMethod),
     Fetch,
     SubtleDigest,
     SubtleImportKey,
@@ -1574,6 +1574,7 @@ pub struct ScriptRuntime {
     // the last user input was a pointer press, so only text controls show focus
     pointer_modality: bool,
     control_values: HashMap<NodeId, String>,
+    inline_styles: RefCell<style::InlineStyles>,
     control_checked: HashMap<NodeId, bool>,
     dirty_checked_controls: BTreeSet<NodeId>,
     indeterminate: BTreeSet<NodeId>,
@@ -3042,6 +3043,7 @@ impl ScriptRuntime {
             forced_pseudo_classes: BTreeMap::new(),
             pointer_modality: false,
             control_values: HashMap::default(),
+            inline_styles: RefCell::default(),
             control_checked: HashMap::default(),
             dirty_checked_controls: BTreeSet::new(),
             indeterminate: BTreeSet::new(),
@@ -6604,21 +6606,7 @@ impl ScriptRuntime {
                     ))),
                 }
             }
-            Value::Style(handle) => Ok(match property {
-                "getPropertyValue" => Value::builtin(Builtin::StyleGetPropertyValue(handle)),
-                "setProperty" => Value::builtin(Builtin::StyleSetProperty(handle)),
-                "removeProperty" => Value::builtin(Builtin::StyleRemoveProperty(handle)),
-                "cssText" => Value::String(
-                    self.element_attribute(&handle, "style")
-                        .unwrap_or_default()
-                        .into(),
-                ),
-                _ => Value::String(
-                    self.element_style_property(&handle, property)
-                        .unwrap_or_default()
-                        .into(),
-                ),
-            }),
+            Value::Style(handle) => self.member_style(handle, property),
             Value::AnimatedClass(handle) => Ok(match property {
                 "baseVal" | "animVal" => Value::String(
                     self.element_attribute(&handle, "class")
@@ -7209,16 +7197,14 @@ impl ScriptRuntime {
                 signal.borrow_mut().onabort = is_callable(&value).then_some(value);
                 true
             }
-            Value::Style(handle) if property == "cssText" => {
-                if value_string.trim().is_empty() {
-                    self.remove_element_attribute(&handle, "style");
-                } else {
-                    self.set_element_attribute(&handle, "style", value_string);
-                }
-                true
-            }
             Value::Style(handle) => {
-                self.set_element_style_property(&handle, property, value_string)
+                let text = if matches!(value, Value::Null) {
+                    ""
+                } else {
+                    &value_string
+                };
+                self.assign_style(&handle, property, text);
+                true
             }
             Value::CanvasContext(context) if property == "imageSmoothingEnabled" => {
                 context.borrow_mut().set_smoothing_enabled(value.truthy());
@@ -9296,17 +9282,6 @@ impl ScriptRuntime {
             .map(str::to_string)
     }
 
-    fn element_style_property(&self, handle: &ElementHandle, property: &str) -> Option<String> {
-        let document = self.document.borrow();
-        document.style_property(handle.id, property).or_else(|| {
-            if document.style_blocked(handle.id) {
-                return None;
-            }
-            let style = document.attribute(handle.id, "style")?;
-            crate::css::inline_longhand(style, &geometry::kebab_case(property))
-        })
-    }
-
     fn replace_element_text_content_at(
         &mut self,
         node: NodeId,
@@ -9696,52 +9671,6 @@ impl ScriptRuntime {
         self.insert_node(parent, fragment, Some(target))?;
         self.remove_node(target)?;
         Ok(true)
-    }
-
-    fn set_element_style_property(
-        &mut self,
-        handle: &ElementHandle,
-        property: &str,
-        value: String,
-    ) -> bool {
-        // a set that leaves the declaration as it was changes nothing, and queues no mutation
-        // for an observer that sets the same style again
-        let name = if property.starts_with("--") {
-            property.to_string()
-        } else {
-            geometry::kebab_case(property)
-        };
-        let plain = value.strip_suffix(" !important").unwrap_or(&value);
-        if !plain.is_empty() && !crate::css::takes_declaration(&name, plain) {
-            return true;
-        }
-        let unchanged = self
-            .document
-            .borrow()
-            .element(handle.id)
-            .is_some_and(|element| {
-                let current =
-                    element
-                        .attr("style")
-                        .unwrap_or("")
-                        .split(';')
-                        .find_map(|declaration| {
-                            let (found, current) = declaration.split_once(':')?;
-                            found
-                                .trim()
-                                .eq_ignore_ascii_case(&name)
-                                .then(|| current.trim())
-                        });
-                match current {
-                    None => value.is_empty(),
-                    Some(current) => current == value.trim(),
-                }
-            });
-        unchanged
-            || self
-                .document
-                .borrow_mut()
-                .set_style_property(handle.id, property, value)
     }
 
     // calls a function value with an undefined this, as host callbacks are invoked
@@ -10615,11 +10544,7 @@ impl ScriptRuntime {
             | Builtin::TokenListWalk(_)
             | Builtin::TokenListSupports(_, _)
             | Builtin::TokenListToString(_, _)
-            | Builtin::StyleGetPropertyValue(_)
-            | Builtin::StyleSetProperty(_)
-            | Builtin::StyleRemoveProperty(_)) => {
-                self.call_builtin_element_dom_style(builtin, arguments)
-            }
+            | Builtin::Style(..)) => self.call_builtin_element_dom_style(builtin, arguments),
         }
     }
 
@@ -13110,47 +13035,7 @@ impl ScriptRuntime {
                     .unwrap_or_default()
                     .into(),
             )),
-            Builtin::StyleGetPropertyValue(handle) => {
-                let name = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                Ok(Value::String(
-                    self.element_style_property(&handle, &name)
-                        .unwrap_or_default()
-                        .into(),
-                ))
-            }
-            Builtin::StyleSetProperty(handle) => {
-                let mut texts = Vec::with_capacity(arguments.len());
-                for value in arguments {
-                    texts.push(match value {
-                        Value::Undefined | Value::Null => String::new(),
-                        value => self.coerce_string(value)?,
-                    });
-                }
-                let mut arguments = texts.into_iter();
-                let name = arguments.next().unwrap_or_default();
-                let mut value = arguments.next().unwrap_or_default();
-                if !value.is_empty() && arguments.next().is_some_and(|p| p == "important") {
-                    value.push_str(" !important");
-                }
-                self.set_element_style_property(&handle, &name, value);
-                Ok(Value::Undefined)
-            }
-            Builtin::StyleRemoveProperty(handle) => {
-                let name = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let previous = self
-                    .element_style_property(&handle, &name)
-                    .unwrap_or_default();
-                self.set_element_style_property(&handle, &name, String::new());
-                Ok(Value::String(previous.into()))
-            }
+            Builtin::Style(handle, method) => self.call_style_method(&handle, method, &arguments),
             _ => unreachable!(),
         }
     }
@@ -20540,6 +20425,7 @@ impl ScriptRuntime {
             forced_pseudo_classes: _,
             pointer_modality: _,
             control_values: _,
+            inline_styles: _,
             control_checked: _,
             dirty_checked_controls: _,
             indeterminate: _,
@@ -28292,7 +28178,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "left: 40%; width: 0.5%|40%|0.5%|2px !important|left: 40%; --tint: red; top: 2px !important|null"
+                "left: 40%; width: 0.5%;|40%|0.5%|2px|left: 40%; --tint: red; top: 2px !important;|"
             )
         );
     }
@@ -31742,7 +31628,7 @@ mod tests {
         let out = doc.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
-            Some("true|object|function|function|function|true|ok|2|color: red;|false|true|true")
+            Some("true|object|function|function|function|true|ok|3|color: red;|true|true|true")
         );
     }
 

@@ -115,6 +115,8 @@ pub(crate) enum WindowMethod {
     MatchMedia,
     MediaAddListener,
     MediaRemoveListener,
+    PropertyPriority,
+    PropertyItem,
     PropertyValue(Option<(NodeId, Option<crate::css::PseudoElement>)>),
     ComputedStyleTrap(ComputedStyleTrap, NodeId, Option<crate::css::PseudoElement>),
     PerformanceNow,
@@ -446,7 +448,7 @@ fn motion_list(
 
 // one to four values that repeat the way css shorthands do: the second stands for the
 // fourth, the first for the third and the first for the second
-fn shortest_sides(mut parts: Vec<String>) -> String {
+pub(super) fn shortest_sides(mut parts: Vec<String>) -> String {
     if parts.len() == 4 && parts[3] == parts[1] {
         parts.pop();
     }
@@ -2778,6 +2780,13 @@ impl ScriptRuntime {
                 1,
             )),
         ));
+        for (name, method) in [
+            ("getPropertyPriority", WindowMethod::PropertyPriority),
+            ("item", WindowMethod::PropertyItem),
+        ] {
+            let function = self.native_function(Native::Window(method), name, 1);
+            entries.push((name.to_string(), Property::hidden(function)));
+        }
         // a computed declaration serializes to nothing
         entries.push((
             "cssText".to_string(),
@@ -3410,6 +3419,14 @@ impl ScriptRuntime {
                     self.remove_event_listener(target, &arguments)?;
                 }
                 Value::Undefined
+            }
+            WindowMethod::PropertyPriority => Value::String("".into()),
+            WindowMethod::PropertyItem => {
+                let index = super::operations::to_uint32_number(self.coerce_number(first)?);
+                match self.get_property(&this, &index.to_string())? {
+                    Value::Undefined => Value::String("".into()),
+                    name => name,
+                }
             }
             WindowMethod::PropertyValue(lazy_node) => {
                 let mut lookup = self.coerce_string(first)?;
@@ -4251,27 +4268,17 @@ fn computed_style_version(stylesheet: &Stylesheet, document: &Document) -> (u64,
     }
 }
 
-pub(super) fn kebab_case(property: &str) -> String {
-    let mut result = String::with_capacity(property.len() + 4);
-    for ch in property.chars() {
-        if ch.is_ascii_uppercase() {
-            result.push('-');
-            result.push(ch.to_ascii_lowercase());
-        } else {
-            result.push(ch);
-        }
-    }
-    result
+fn known_css_property_key(key: &str) -> Option<&'static str> {
+    let css = crate::properties::standard(crate::properties::scripted(key)?);
+    computes_property(css).then_some(css)
 }
 
-fn known_css_property_key(key: &str) -> Option<&'static str> {
-    let css = crate::properties::scripted(key)?.name;
-    let known = COMPUTED.contains(&css)
+pub(super) fn computes_property(css: &str) -> bool {
+    COMPUTED.contains(&css)
         || DERIVED_SHORTHANDS.iter().any(|&(name, _)| name == css)
         || PLAIN.iter().any(|&(name, _)| name == css)
         || INHERITED.iter().any(|&(name, _)| name == css)
-        || LOGICAL.contains(&css);
-    known.then_some(css)
+        || LOGICAL.contains(&css)
 }
 
 // the styles getComputedStyle worked out, kept for the next read while the style versions,

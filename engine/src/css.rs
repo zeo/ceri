@@ -14946,9 +14946,10 @@ impl Stylesheet {
                 }
                 if let Some(inline_text) = inline {
                     let mut inline_dropped = Vec::new();
-                    if let Ok(declarations) =
-                        parse_declarations(inline_text, Some(&mut inline_dropped))
-                    {
+                    if let Ok(declarations) = parse_declarations(
+                        &without_comments(inline_text),
+                        Some(&mut inline_dropped),
+                    ) {
                         for (position, declaration) in declarations.into_iter().enumerate() {
                             let specificity = if declaration.important {
                                 Specificity::INLINE_IMPORTANT
@@ -15287,7 +15288,8 @@ impl Stylesheet {
         if let Some(inline) = element
             .attr("style")
             .filter(|_| pseudo.is_none() && !document.style_blocked(node))
-            && let Ok(declarations) = parse_declarations(inline, Some(&mut inline_dropped))
+            && let Ok(declarations) =
+                parse_declarations(&without_comments(inline), Some(&mut inline_dropped))
         {
             for (position, declaration) in declarations.into_iter().enumerate() {
                 let specificity = if declaration.important {
@@ -15353,7 +15355,8 @@ impl Stylesheet {
         if let Some(inline) = element
             .attr("style")
             .filter(|_| pseudo.is_none() && !document.style_blocked(node))
-            && let Ok(declarations) = parse_declarations(inline, Some(&mut inline_dropped))
+            && let Ok(declarations) =
+                parse_declarations(&without_comments(inline), Some(&mut inline_dropped))
         {
             for (position, declaration) in declarations.into_iter().enumerate() {
                 let specificity = if declaration.important {
@@ -16461,14 +16464,30 @@ pub(crate) enum QuoteKind {
     NoClose,
 }
 
-#[derive(Clone, Debug)]
-struct Declaration {
-    property: String,
-    value: String,
-    important: bool,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Declaration {
+    pub(crate) property: String,
+    pub(crate) value: String,
+    pub(crate) important: bool,
 }
 
 impl Declaration {
+    // what this gives one of the longhands its property sets, where the engine can tell
+    pub(crate) fn part(&self, longhand: &str) -> Option<String> {
+        let value = &self.value;
+        if CSS_WIDE_KEYWORDS.contains(&value.to_ascii_lowercase().as_str()) {
+            return Some(value.clone());
+        }
+        if value.contains("var(") {
+            return None;
+        }
+        declared_longhand(&self.property, value, longhand).or_else(|| {
+            declared_longhands(&self.property, value)?
+                .into_iter()
+                .find_map(|(name, part)| (name == longhand).then_some(part))
+        })
+    }
+
     fn standard(mut self) -> Self {
         let name = crate::properties::standard(&self.property);
         if name != self.property {
@@ -25129,7 +25148,7 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
 }
 
 // whether a page's declaration stands, or is dropped for a value its property does not take
-pub(crate) fn takes_declaration(property: &str, value: &str) -> bool {
+fn takes_declaration(property: &str, value: &str) -> bool {
     property.starts_with("--") || takes_value(property, value, true)
 }
 
@@ -25693,6 +25712,35 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
             ))
         }
     })
+}
+
+// the declarations of a style attribute that name a property and give it a value it takes
+pub(crate) fn style_declarations(text: &str) -> Vec<Declaration> {
+    let mut declarations =
+        parse_declarations(&without_comments(text), Some(&mut Vec::new())).unwrap_or_default();
+    declarations.retain(|declaration| names_property(&declaration.property));
+    declarations
+}
+
+// a declaration as script makes it, none where its value says more than one value
+pub(crate) fn style_declaration(name: &str, value: &str, important: bool) -> Option<Declaration> {
+    let text = format!("{name}: {value}");
+    let text = without_comments(&text);
+    let mut cursor = 0;
+    let Some(Ok(CssItem::Statement(statement))) = next_css_item(&text, &mut cursor) else {
+        return None;
+    };
+    let mut declaration = parse_declaration(statement).ok()?;
+    let whole = !text[statement.len()..].contains(|c: char| !c.is_whitespace());
+    if !whole || declaration.important || !names_property(&declaration.property) {
+        return None;
+    }
+    declaration.important = important;
+    Some(declaration)
+}
+
+fn names_property(name: &str) -> bool {
+    name.starts_with("--") || crate::properties::find(name).is_some()
 }
 
 fn split_declaration(text: &str) -> Result<Declaration, String> {
@@ -29399,22 +29447,6 @@ fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static
     }
 }
 
-// what an inline style that does not declare a longhand gives it, from the last shorthand there
-// that covers it, as a declaration block expands a shorthand into its longhands
-pub(crate) fn inline_longhand(style: &str, property: &str) -> Option<String> {
-    style
-        .split(';')
-        .rev()
-        .filter_map(|declaration| declaration.split_once(':'))
-        .find_map(|(name, value)| {
-            let value = value.trim();
-            let value = value
-                .strip_suffix("!important")
-                .map_or(value, str::trim_end);
-            declared_longhand(&name.trim().to_ascii_lowercase(), value, property)
-        })
-}
-
 fn declared_longhand(shorthand: &str, value: &str, longhand: &str) -> Option<String> {
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
     let (owner, part) = longhand.rsplit_once('-').unwrap_or_default();
@@ -32431,6 +32463,14 @@ fn default_display(name: &str) -> Display {
         "head" | "link" | "meta" | "noscript" | "script" | "style" | "template" | "title"
         | "::backdrop" => Display::None,
         _ => Display::Inline,
+    }
+}
+
+fn without_comments(source: &str) -> Cow<'_, str> {
+    if source.contains("/*") {
+        Cow::Owned(strip_comments(source).0)
+    } else {
+        Cow::Borrowed(source)
     }
 }
 

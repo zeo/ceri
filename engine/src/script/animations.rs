@@ -1522,10 +1522,9 @@ impl ScriptRuntime {
                         syntax: &|_| None,
                         substitute: &|value| Some(value.to_string()),
                     };
-                    let mut document = self.document.borrow_mut();
                     for custom in [true, false] {
                         for (property, value) in effect.values(self.clock, custom, &underlying) {
-                            document.set_style_property(node, property, value);
+                            self.set_inline_style(node, property, &value, false);
                         }
                     }
                 }

@@ -1769,26 +1769,7 @@ impl ScriptRuntime {
             );
             return entries;
         }
-        let style = self
-            .document
-            .borrow()
-            .element(node)
-            .and_then(|element| element.attr("style").map(str::to_string))
-            .unwrap_or_default();
-        style
-            .split(';')
-            .filter_map(|declaration| {
-                let (name, value) = declaration.split_once(':')?;
-                let name = name.trim();
-                let name = if name.starts_with("--") {
-                    name.to_string()
-                } else {
-                    name.to_ascii_lowercase()
-                };
-                Some((name, value.trim().to_string()))
-            })
-            .filter(|(name, value)| !name.is_empty() && !value.is_empty())
-            .collect()
+        self.inline_declarations(node)
     }
 
     pub(super) fn style_property_map(&self, node: NodeId, computed: bool) -> Value {
@@ -2381,17 +2362,13 @@ impl ScriptRuntime {
                 {
                     text = format!("{existing}, {text}");
                 }
-                self.document
-                    .borrow_mut()
-                    .set_style_property(node, &property, text);
+                self.set_inline_style(node, &property, &text, false);
                 Ok(Value::Undefined)
             }
             M::Delete => {
                 let property =
                     self.map_property(argument(0), node, "delete", "StylePropertyMap")?;
-                self.document
-                    .borrow_mut()
-                    .set_style_property(node, &property, String::new());
+                self.set_inline_style(node, &property, "", false);
                 Ok(Value::Undefined)
             }
             M::Clear => {

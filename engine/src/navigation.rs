@@ -17147,6 +17147,132 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_style_object_edits_its_declarations_one_property_at_a_time() {
+        let mut browser = scrolling_page(
+            "<style>#t { font-size: 30px; margin-left: 9px }</style><b id=t></b>
+            <script>
+                const box = document.getElementById('t');
+                function edit(attribute, change) {
+                    box.setAttribute('style', attribute);
+                    const seen = change(box.style, getComputedStyle(box));
+                    return `${seen} / ${box.getAttribute('style')}`;
+                }
+            </script>",
+        );
+        for (attribute, change, expected) in [
+            (
+                "color:red",
+                "style.color = 'red'; return style.length",
+                "1 / color:red",
+            ),
+            (
+                "color:red",
+                "style.color = 'bogus'; style.width = '5px'",
+                "undefined / color: red; width: 5px;",
+            ),
+            ("color:red", "style.color = null", "undefined / "),
+            (
+                "color:red",
+                "style.color = undefined",
+                "undefined / color:red",
+            ),
+            (
+                "color:red;color:blue;color:bogus",
+                "return style.color + style.length",
+                "blue1 / color:red;color:blue;color:bogus",
+            ),
+            (
+                "",
+                "style.backgroundImage = 'url(\"data:a;b,c\")'; style.width = '5px'; return style.backgroundImage",
+                "url(\"data:a;b,c\") / background-image: url(\"data:a;b,c\"); width: 5px;",
+            ),
+            (
+                "color: red /* ; */; width: 5px",
+                "return [...style] + computed.width",
+                "color,widthauto / color: red /* ; */; width: 5px",
+            ),
+            (
+                "margin: 0px",
+                "style.marginLeft = '7px'; return style.margin + '|' + style.marginLeft",
+                "0px 0px 0px 7px|7px / margin: 0px; margin-left: 7px;",
+            ),
+            (
+                "margin-left: 7px",
+                "style.margin = '0px'",
+                "undefined / margin: 0px;",
+            ),
+            (
+                "margin: 1px",
+                "return style.removeProperty('margin-left')",
+                "1px / margin-top: 1px; margin-right: 1px; margin-bottom: 1px;",
+            ),
+            (
+                "margin: var(--m)",
+                "style.marginLeft = ''",
+                "undefined / margin: var(--m)",
+            ),
+            (
+                "",
+                "style.webkitMaskComposite = 'source-over'; style.pageBreakBefore = 'always'; style.setProperty('page-break-after', 'page')",
+                "undefined / mask-composite: add; break-before: page;",
+            ),
+            (
+                "overflow: hidden",
+                "style.overflowX = 'auto'; return [style.overflow, style.overflowY, computed.getPropertyPriority('overflow'), computed.item(0) === computed[0], computed.item(-1)]",
+                "auto hidden,hidden,,true, / overflow: hidden; overflow-x: auto;",
+            ),
+            (
+                "margin-inline-start: 2px; margin-left: 1px",
+                "style.marginInlineStart = '3px'; return computed.marginLeft",
+                "3px / margin-left: 1px; margin-inline-start: 3px;",
+            ),
+            (
+                "margin-top: 1px !important; margin: 2px",
+                "return [style.marginTop, style.marginLeft, style.margin, style.getPropertyPriority('margin-top')]",
+                "1px,2px,,important / margin-top: 1px !important; margin: 2px",
+            ),
+            (
+                "margin: 1px !important",
+                "style.marginTop = '2px'; return style.getPropertyPriority('margin-left')",
+                "important / margin-right: 1px !important; margin-bottom: 1px !important; margin-left: 1px !important; margin-top: 2px;",
+            ),
+            (
+                "",
+                "style.setProperty('color', 'red', 'IMPORTANT'); style.setProperty('width', '1px', 'bogus'); style.height = '1px !important'",
+                "undefined / color: red !important;",
+            ),
+            (
+                "",
+                "style.setProperty('--Aa', ' '); style.setProperty('--b', ''); style.WebkitTransform = 'none'; style.cssFloat = 'left'",
+                "undefined / --Aa: ; transform: none; float: left;",
+            ),
+            (
+                "color: red",
+                "return [style.item(0), style.item(3), style[0], style[3], 'fontSize' in style, 'nothing' in style, style.nothing]",
+                "color,,color,,true,false, / color: red",
+            ),
+            (
+                "color: red",
+                "let keys = []; for (const key in style) keys.push(key); return keys.slice(0, 2)",
+                "0,accentColor / color: red",
+            ),
+            (
+                "color: red; width: 1px",
+                "style.cssText = 'WIDTH:2px; nothing: 3px; height: zz'",
+                "undefined / width: 2px;",
+            ),
+        ] {
+            assert_eq!(
+                browser.evaluate_script(&format!(
+                    "edit({attribute:?}, (style, computed) => {{ {change} }})"
+                )),
+                Ok(expected.to_string()),
+                "{attribute}: {change}"
+            );
+        }
+    }
+
+    #[test]
     fn an_old_property_name_stands_for_the_property_it_became() {
         let mut browser = scrolling_page(
             "<style>

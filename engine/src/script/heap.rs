@@ -2122,9 +2122,7 @@ impl Tracer {
             | Builtin::TokenListSupports(h, _)
             | Builtin::TokenListToString(h, _)
             | Builtin::TokenListForEach(h, _)
-            | Builtin::StyleGetPropertyValue(h)
-            | Builtin::StyleSetProperty(h)
-            | Builtin::StyleRemoveProperty(h) => self.trace_element(h),
+            | Builtin::Style(h, _) => self.trace_element(h),
             Builtin::TokenListWalk(boxed) => self.trace_element(&boxed.0),
             Builtin::NodeListItem(list)
             | Builtin::NodeListNamedItem(list)

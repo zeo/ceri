@@ -620,8 +620,10 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         "CSSStyleDeclaration",
         &[
             ("getPropertyValue", 1),
+            ("getPropertyPriority", 1),
             ("setProperty", 2),
             ("removeProperty", 1),
+            ("item", 1),
         ],
     ),
     ("Navigator", &[("sendBeacon", 1)]),
@@ -2813,6 +2815,12 @@ fn init_intl_and_hosts(
             );
         }
     }
+    build.method(
+        &hosts["CSSStyleDeclaration"],
+        "@@iterator",
+        Native::ArrayValues,
+        0,
+    );
     let form_data = &hosts["FormData"];
     let entries = form_data
         .borrow()

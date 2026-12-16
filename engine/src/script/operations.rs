@@ -3201,6 +3201,7 @@ impl ScriptRuntime {
                 .into_iter()
                 .map(|(key, item)| (key, Value::String(item.into())))
                 .collect()),
+            Value::Style(handle) => Ok(self.style_entries(handle)),
             other => enumerable_object_properties(other.clone()),
         }
     }
@@ -3293,7 +3294,9 @@ impl ScriptRuntime {
             return self.own_enumerable_keys(value);
         }
         match value {
-            Value::Storage(_) | Value::Dataset(_) => self.own_enumerable_keys(value),
+            Value::Storage(_) | Value::Dataset(_) | Value::Style(_) => {
+                self.own_enumerable_keys(value)
+            }
             Value::Object(object) => {
                 // fast path: if no prototype in the chain has enumerable keys (the common case
                 // with Object.prototype), no shadowing is possible and no HashSet is needed
@@ -4161,6 +4164,10 @@ impl ScriptRuntime {
             }),
             Value::TokenList(list) => Ok(VmIterator::List {
                 values: self.token_list_values(&list.0, list.1.attr_name()),
+                index: 0,
+            }),
+            Value::Style(handle) => Ok(VmIterator::List {
+                values: self.style_names(handle),
                 index: 0,
             }),
             Value::NodeList(list) => Ok(VmIterator::Nodes {
