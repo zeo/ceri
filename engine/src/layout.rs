@@ -1094,6 +1094,7 @@ fn establishes_formatting_context(style: &Style) -> bool {
         || style.position.is_out_of_flow()
         || style.overflow.clips()
         || style.content_visibility != ContentVisibility::Visible
+        || style.contain.separates_flow()
         || style.writing_mode.is_vertical()
         || style.is_multicol()
         || !matches!(
@@ -1104,7 +1105,7 @@ fn establishes_formatting_context(style: &Style) -> bool {
 
 fn effective_overflow(style: &Style) -> (Overflow, [Overflow; 2]) {
     let mut axes = style.overflow_axes();
-    if style.content_visibility != ContentVisibility::Visible {
+    if style.content_visibility != ContentVisibility::Visible || style.contain.clips() {
         for axis in &mut axes {
             if *axis == Overflow::Visible {
                 *axis = Overflow::Clip;
@@ -10033,7 +10034,7 @@ fn layout_element_with_gutter(
                 }
             }
         }
-        if style.content_visibility != ContentVisibility::Visible {
+        if style.content_visibility != ContentVisibility::Visible || style.contain.clips() {
             let (overflow, overflow_axes) = effective_overflow(style);
             layout.overflow = overflow;
             layout.overflow_axes = overflow_axes;
@@ -26001,6 +26002,8 @@ fn creates_stacking_context(style: &Style) -> bool {
         || style.backdrop_filter.is_some()
         || style.mix_blend_mode != crate::css::BlendMode::Normal
         || style.isolate
+        || style.contain.stacks()
+        || style.will_change.stacks()
         || style.content_visibility != ContentVisibility::Visible
         || matches!(style.position, Position::Fixed | Position::Sticky)
         || (style.position != Position::Static && style.z_index.is_some())
@@ -26117,6 +26120,8 @@ fn resolve_box_masks(
 fn passes_containing_block(style: &Style) -> bool {
     style.position == Position::Static
         && style.content_visibility == ContentVisibility::Visible
+        && !style.contain.holds_absolute()
+        && !style.will_change.holds_absolute()
         && !style.transform_style_3d
         && style.perspective.is_none()
         && style.transform.is_none()
@@ -26345,6 +26350,8 @@ fn resolve_motion_subtree(
             || style.perspective.is_some()
             || style.filter.is_some()
             || style.backdrop_filter.is_some()
+            || style.contain.holds_absolute()
+            || style.will_change.holds_absolute()
             || style.content_visibility != ContentVisibility::Visible;
         let child_is_fixed_cb = style.has_transform()
             || style.transform_style_3d
@@ -30875,6 +30882,8 @@ fn patch_motion(
         let moved = layout.control.is_none()
             && last.mix_blend_mode == next.mix_blend_mode
             && last.isolate == next.isolate
+            && last.contain == next.contain
+            && last.will_change == next.will_change
             && last.anchor == next.anchor
             && last.transform == next.transform
             && last.translate == next.translate

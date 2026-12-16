@@ -299,7 +299,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("translate", "none"),
     ("scale", "none"),
     ("rotate", "none"),
-    ("contain", "none"),
+    ("will-change", "auto"),
     ("container-type", "normal"),
     ("container-name", "none"),
     ("aspect-ratio", "auto"),
@@ -703,6 +703,7 @@ const INHERITED: &[(&str, &str)] = &[
 ];
 
 const COMPUTED: &[&str] = &[
+    "contain",
     "display",
     "text-wrap",
     "text-wrap-mode",
@@ -4154,6 +4155,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         "z-index" => style
             .z_index
             .map_or_else(|| "auto".to_string(), |index| index.to_string()),
+        "contain" => style.contain.name(),
         "overflow-x" => style.overflow_axes()[0].name().to_string(),
         "overflow-y" => style.overflow_axes()[1].name().to_string(),
         "flex-direction" => match style.flex_direction {

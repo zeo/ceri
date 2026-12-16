@@ -17063,6 +17063,31 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn contain_and_will_change_make_the_box_they_promise() {
+        let mut browser = scrolling_page(
+            "<div style='position: relative; margin: 30px'><div id=box style='width: 100px; height: 40px; padding: 5px; border: 1px solid'><i id=held style='position: absolute; top: 3px; left: 4px; width: 5px; height: 6px'></i><b id=raised style='display: block; position: relative; z-index: 5; height: 80px; width: 20px'></b></div><u style='position: absolute; z-index: 1; left: 0; top: 0; width: 60px; height: 60px'></u></div>",
+        );
+        let mut made = |style: &str| {
+            browser
+                .evaluate_script(&format!(
+                    "{{ const box = $('box'), style = getComputedStyle(box), name = (x, y) => document.elementFromPoint(x, y).tagName; box.setAttribute('style', 'width: 100px; height: 40px; padding: 5px; border: 1px solid; {style}'); const at = box.getBoundingClientRect(); [style.contain, style.willChange, $('held').getBoundingClientRect().x - at.x, name(at.x + 10, at.y + 20), name(at.x + 10, at.y + 70)].join('|') }}"
+                ))
+                .expect("the page should measure")
+        };
+        assert_eq!(made(""), "none|auto|4|B|B");
+        assert_eq!(made("will-change: top"), "none|top|4|B|B");
+        assert_eq!(made("will-change: opacity"), "none|opacity|4|U|B");
+        assert_eq!(
+            made("will-change: top, transform"),
+            "none|top, transform|5|U|B"
+        );
+        assert_eq!(made("contain: style layout"), "layout style|auto|5|U|B");
+        assert_eq!(made("contain: content"), "content|auto|5|U|HTML");
+        assert_eq!(made("contain: size"), "size|auto|4|B|B");
+        assert_eq!(made("contain: paint paint"), "none|auto|4|B|B");
+    }
+
+    #[test]
     fn a_grid_area_stretches_the_controls_and_tables_in_it() {
         let mut browser = scrolling_page(
             "<div style='display: grid; grid-template-columns: 90px 117px'>

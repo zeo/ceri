@@ -1341,6 +1341,111 @@ pub(crate) enum Visibility {
     Collapse,
 }
 
+// what contain keeps inside a box, or what the properties will-change names would make of it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Containment(u8);
+
+impl Containment {
+    const SIZE: u8 = 1;
+    const INLINE_SIZE: u8 = 2;
+    const LAYOUT: u8 = 4;
+    const STYLE: u8 = 8;
+    const PAINT: u8 = 16;
+    const STACKS: u8 = 32;
+    const HOLDS_ABSOLUTE: u8 = 64;
+    const KEYWORDS: [(&str, u8); 5] = [
+        ("size", Self::SIZE),
+        ("inline-size", Self::INLINE_SIZE),
+        ("layout", Self::LAYOUT),
+        ("style", Self::STYLE),
+        ("paint", Self::PAINT),
+    ];
+    const CONTENT: u8 = Self::LAYOUT | Self::STYLE | Self::PAINT;
+
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "none" => return Some(Self(0)),
+            "strict" => return Some(Self(Self::SIZE | Self::CONTENT)),
+            "content" => return Some(Self(Self::CONTENT)),
+            _ => {}
+        }
+        let mut kept = 0;
+        for word in value.split_ascii_whitespace() {
+            let (_, bit) = Self::KEYWORDS.iter().find(|(name, _)| *name == word)?;
+            if kept & bit != 0 {
+                return None;
+            }
+            kept |= bit;
+        }
+        let both_sizes = Self::SIZE | Self::INLINE_SIZE;
+        (kept != 0 && kept & both_sizes != both_sizes).then_some(Self(kept))
+    }
+
+    pub(crate) fn name(self) -> String {
+        match self.0 {
+            0 => return "none".to_string(),
+            kept if kept == Self::SIZE | Self::CONTENT => return "strict".to_string(),
+            Self::CONTENT => return "content".to_string(),
+            _ => {}
+        }
+        let names = Self::KEYWORDS.iter().filter(|(_, bit)| self.0 & bit != 0);
+        names.map(|(name, _)| *name).collect::<Vec<_>>().join(" ")
+    }
+
+    // the names in a will-change value, none when it is not a valid one
+    pub(crate) fn changing(value: &str) -> Option<Vec<String>> {
+        let names = value
+            .split(',')
+            .map(|name| name.trim().to_ascii_lowercase());
+        let names = names.collect::<Vec<_>>();
+        let valid = |name: &String| {
+            !matches!(name.as_str(), "" | "will-change" | "none" | "all" | "auto")
+                && !CSS_WIDE_KEYWORDS.contains(&name.as_str())
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && (name.chars()).all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        };
+        (names == ["auto"] || names.iter().all(valid)).then_some(names)
+    }
+
+    fn of_changing(names: &[String]) -> Self {
+        Self(names.iter().fold(0, |made, name| {
+            made | match name.as_str() {
+                "transform" | "translate" | "rotate" | "scale" | "perspective"
+                | "transform-style" | "offset-path" | "filter" | "backdrop-filter" | "contain"
+                | "position" => Self::STACKS | Self::HOLDS_ABSOLUTE,
+                "opacity"
+                | "isolation"
+                | "mix-blend-mode"
+                | "clip-path"
+                | "mask"
+                | "mask-image"
+                | "-webkit-mask"
+                | "-webkit-mask-image"
+                | "view-transition-name" => Self::STACKS,
+                _ => 0,
+            }
+        }))
+    }
+
+    pub(crate) fn stacks(self) -> bool {
+        self.0 & (Self::STACKS | Self::LAYOUT | Self::PAINT) != 0
+    }
+
+    pub(crate) fn holds_absolute(self) -> bool {
+        self.0 & (Self::HOLDS_ABSOLUTE | Self::LAYOUT | Self::PAINT) != 0
+    }
+
+    // a formatting context of its own
+    pub(crate) fn separates_flow(self) -> bool {
+        self.0 & (Self::LAYOUT | Self::PAINT) != 0
+    }
+
+    pub(crate) fn clips(self) -> bool {
+        self.0 & Self::PAINT != 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ContentVisibility {
     #[default]
@@ -6940,6 +7045,8 @@ pub(crate) struct Style {
     pub overflow_y: Overflow,
     pub visibility: Visibility,
     pub(crate) content_visibility: ContentVisibility,
+    pub(crate) contain: Containment,
+    pub(crate) will_change: Containment,
     // width/inline-size and height/block-size intrinsic placeholder lengths
     pub(crate) contain_intrinsic: Option<ContainIntrinsicSize>,
     pub cursor: Cursor,
@@ -7276,6 +7383,8 @@ impl Style {
             overflow_y: default_overflow,
             visibility: parent_text.visibility,
             content_visibility: ContentVisibility::Visible,
+            contain: Containment::default(),
+            will_change: Containment::default(),
             contain_intrinsic: None,
             cursor: parent_text.cursor,
             drag_region: parent_text.drag_region,
@@ -23655,6 +23764,8 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "overflow-x" => style.overflow_x = from.overflow_x,
         "overflow-y" => style.overflow_y = from.overflow_y,
         "content-visibility" => style.content_visibility = from.content_visibility,
+        "contain" => style.contain = from.contain,
+        "will-change" => style.will_change = from.will_change,
         "contain-intrinsic-size" => style.contain_intrinsic = from.contain_intrinsic,
         "contain-intrinsic-width" => {
             let mut axes = style.contain_intrinsic_axes();
@@ -24518,6 +24629,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "visibility",
     "widows",
     "content-visibility",
+    "contain",
+    "will-change",
     "contain-intrinsic-size",
     "contain-intrinsic-width",
     "contain-intrinsic-height",
@@ -25080,6 +25193,16 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
                 || lower.contains("var(")
                 || ContentVisibility::parse(value).is_some()
+        }
+        "contain" | "will-change" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || if property == "contain" {
+                    Containment::parse(value).is_some()
+                } else {
+                    Containment::changing(value).is_some()
+                }
         }
         "contain-intrinsic-size" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -26365,6 +26488,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "content-visibility" => {
             if let Some(cv) = ContentVisibility::parse(value) {
                 style.content_visibility = cv;
+            }
+        }
+        "contain" => {
+            if let Some(contain) = Containment::parse(value) {
+                style.contain = contain;
+            }
+        }
+        "will-change" => {
+            if let Some(names) = Containment::changing(value) {
+                style.will_change = Containment::of_changing(&names);
             }
         }
         "contain-intrinsic-size" => {
