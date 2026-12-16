@@ -20950,6 +20950,24 @@ c</pre>
     }
 
     #[test]
+    fn the_columns_of_a_wrapping_flexbox_are_as_wide_as_what_is_in_them() {
+        let mut browser = scrolling_page(
+            "<style>.f { display: flex; flex-flow: column wrap; width: 300px; height: 50px; align-content: flex-start }
+                .f > * { height: 40px } i { display: block; width: 30px; height: 5px }</style>
+            <div class=f><b><i></i></b><b><i></i><i style='width: 70px'></i></b><b style='width: 20px'></b></div>
+            <div class=f style='align-content: normal'><b><i></i></b><b><i></i></b><b style='align-self: center'><i></i></b></div>
+            <div class=f style='height: auto'><b><i></i></b><b><i></i></b></div>",
+        );
+        let boxes = browser.evaluate_script(
+            "[...document.querySelectorAll('b')].map(box => box.offsetLeft - box.parentNode.offsetLeft + ' ' + box.offsetWidth).join()",
+        );
+        assert_eq!(
+            boxes.as_deref(),
+            Ok("0 30,30 70,100 20,0 100,100 100,235 30,0 30,0 30")
+        );
+    }
+
+    #[test]
     fn a_clamped_box_shows_so_many_lines_and_cuts_the_last_one_where_more_follows() {
         let mut browser = scrolling_page(
             "<style>.c { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
@@ -20967,7 +20985,7 @@ c</pre>
             <div class=c style='-webkit-box-orient: horizontal'>a<br>b<br>c</div>
             <div class=c style='display: block'>a<br>b<br>c</div>
             <div class=c style='-webkit-line-clamp: none'>a<br>b<br>c</div>
-            <div class=c style='-webkit-line-clamp: 0'>a<br><br>c</div>",
+            <div class=c style='-webkit-line-clamp: 0; white-space: pre-wrap'>a\n\nc</div>",
         );
         let boxes = browser.evaluate_script(
             "[...document.querySelectorAll('.c')].map(box => box.offsetHeight + ' ' + box.scrollHeight).join()",
@@ -21000,7 +21018,7 @@ c</pre>
             );
             waiting.extend(layout.children.iter().map(|child| &**child));
         }
-        assert_eq!(cut, ["b"; 6]);
+        assert_eq!(cut, ["", "b", "b", "b", "b", "b", "b"]);
     }
 
     #[test]

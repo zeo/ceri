@@ -693,6 +693,8 @@ struct InlineLine {
     bidi: Option<ParagraphBidi>,
     // text-overflow: ellipsis on a block that clips its overflow
     ellipsis: bool,
+    // the ellipsis a cut line ends in, which has the block's style and not that of the text cut
+    mark: Option<Box<InlineFragment>>,
     // buffered breakable items when text-wrap-style is balance or pretty
     balance: Option<Box<BalanceBuffer>>,
     // latest soft break opportunity on this line for inline tokens spanning element edges
@@ -4643,6 +4645,7 @@ fn layout_document_children(
                 rtl: false,
                 bidi: None,
                 ellipsis: false,
+                mark: None,
                 balance: None,
                 last_break: None,
                 fragments: Vec::new(),
@@ -10316,6 +10319,7 @@ fn layout_element_with_clamp(
         rtl: style.rtl,
         bidi: None,
         ellipsis,
+        mark: None,
         balance,
         last_break: None,
         y: content_y,
@@ -10414,6 +10418,9 @@ fn layout_element_with_clamp(
         align: style.text_align,
         raise: 0.0,
     };
+    if ellipsis || clamp.is_some() {
+        line.mark = Some(Box::new(TextPlacer::ellipsis(inline_context)));
+    }
     let child_parent = ParentStyle {
         font_size,
         color: style.color,
@@ -11952,6 +11959,7 @@ fn layout_text_item(
         rtl: context.text.rtl,
         bidi: None,
         ellipsis: false,
+        mark: None,
         balance,
         last_break: None,
         fragments: Vec::new(),
@@ -12737,6 +12745,15 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
     };
 
+    let wrap = style.flex_wrap != crate::css::FlexWrap::NoWrap;
+    // the columns of a container that wraps are as wide as what is in them, so an item there
+    // stretches only once its column has a width
+    let fills_container = |item: &FlexItem<'_>| {
+        !wrap
+            && item.align(style.align_items) == AlignItems::Stretch
+            && !item.auto_margins[2]
+            && !item.auto_margins[3]
+    };
     // flex base and hypothetical main sizes
     for item in &mut items {
         let inner = item.main_inner(row);
@@ -12781,14 +12798,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             {
                 None
             } else {
-                let stretch = item.align(style.align_items) == AlignItems::Stretch
-                    && !item.auto_margins[2]
-                    && !item.auto_margins[3];
                 let available = (available_cross.unwrap_or(content_width)
                     - item.cross_margins(row)
                     - item.cross_inner(row))
                 .max(0.0);
-                Some(if stretch {
+                Some(if fills_container(item) {
                     available
                 } else {
                     intrinsic_width_of(item, false).min(available)
@@ -12873,7 +12887,6 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     }
 
     // collect items into contiguous line ranges
-    let wrap = style.flex_wrap != crate::css::FlexWrap::NoWrap;
     let mut lines: Vec<std::ops::Range<usize>> = Vec::with_capacity(1);
     match available_main.filter(|_| wrap) {
         Some(limit) => {
@@ -12937,14 +12950,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             Some(_) => None,
             None if !row && available_cross.is_some() => {
                 // a column item without a width is stretched or shrinks to its content
-                let stretch = item.align(style.align_items) == AlignItems::Stretch
-                    && !item.auto_margins[2]
-                    && !item.auto_margins[3];
                 let available = (available_cross.unwrap_or(content_width)
                     - item.cross_margins(row)
                     - item.cross_inner(row))
                 .max(0.0);
-                Some(if stretch {
+                Some(if fills_container(item) {
                     available
                 } else {
                     intrinsic_width_of(item, false).min(available)
@@ -13070,7 +13080,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 && !explicit_cross
                 && !item.auto_margins[2]
                 && !item.auto_margins[3];
-            if stretch && (row || (vertical && available_cross.is_none())) {
+            if stretch && (row || wrap || (vertical && available_cross.is_none())) {
                 let inner = item.cross_inner(row);
                 let cross = (cross_size - item.cross_margins(row) - inner).max(0.0);
                 let already = item.layout.as_ref().is_some_and(|layout| {
@@ -18220,13 +18230,15 @@ fn layout_multicol_element(
     }
     let mut seg_atoms: Vec<FragmentAtom> = Vec::new();
     let mut inline_text: Vec<TextRun> = Vec::new();
+    let ellipsis = style.text_overflow_ellipsis && style.overflow_axes()[0].clips();
     let mut inline_line = InlineLine {
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
         rtl: style.rtl,
         bidi: None,
-        ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
+        ellipsis,
+        mark: ellipsis.then(|| Box::new(TextPlacer::ellipsis(inline_context))),
         balance: None,
         last_break: None,
         y: 0.0,
@@ -28123,6 +28135,17 @@ fn clear_empty_line_edges(line: &mut InlineLine) {
 }
 
 fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineContext) {
+    // a blank line that a clamp cuts still holds the ellipsis
+    if !line.has_content()
+        && line.clamp().is_some_and(|clamp| clamp.cuts_this_line())
+        && let Some(mark) = line.mark.as_deref()
+    {
+        line.fragments.push(InlineFragment {
+            text: String::new(),
+            width: 0.0,
+            ..clone_text_fragment(mark)
+        });
+    }
     if line.has_content() {
         flush_line(
             line,
@@ -28323,20 +28346,7 @@ fn append_inline_text(
     text: &mut Vec<TextRun>,
     line: &mut InlineLine,
 ) {
-    let mut placer = TextPlacer {
-        context,
-        source,
-        letter_spacing: context
-            .text
-            .letter_spacing
-            .resolve(context.font_size, context.font_size)
-            .unwrap_or(0.0),
-        font: context.font(),
-        levels: None,
-        space: 0.0,
-        leading: half_leading(context.line_height, context.text.family, context.font_size),
-    };
-    placer.space = placer.measure(" ");
+    let mut placer = TextPlacer::new(context, source);
     if let Some(levels) = line.bidi.as_mut().and_then(ParagraphBidi::take_text_levels) {
         if line.rtl || levels.iter().any(|level| *level > 0) {
             placer.levels = Some(levels);
@@ -28400,6 +28410,36 @@ struct TextUnit<'a> {
 }
 
 impl TextPlacer {
+    fn new(context: InlineContext, source: InlineSource) -> Self {
+        let mut placer = Self {
+            context,
+            source,
+            letter_spacing: context
+                .text
+                .letter_spacing
+                .resolve(context.font_size, context.font_size)
+                .unwrap_or(0.0),
+            font: context.font(),
+            levels: None,
+            space: 0.0,
+            leading: half_leading(context.line_height, context.text.family, context.font_size),
+        };
+        placer.space = placer.measure(" ");
+        placer
+    }
+
+    fn ellipsis(context: InlineContext) -> InlineFragment {
+        let mark = "\u{2026}";
+        let placer = Self::new(
+            context,
+            InlineSource {
+                node: None,
+                offset: 0,
+            },
+        );
+        placer.make_fragment(mark.to_string(), placer.measure(mark), 0, 0, 0, false)
+    }
+
     fn measure(&self, text: &str) -> f32 {
         measure_text(
             text,
@@ -28433,20 +28473,7 @@ impl TextPlacer {
 
     // a line feed kept by white-space ends the line, or makes an empty one
     fn forced_break(&self, text: &mut Vec<TextRun>, line: &mut InlineLine) {
-        if line.has_content() {
-            flush_line(
-                line,
-                text,
-                self.context.content_x,
-                self.context.content_width,
-                self.context.align,
-            );
-        } else {
-            line.y += self.context.line_height;
-            line.height = 0.0;
-            line.fit_to_floats(self.context.content_x, self.context.content_width);
-        }
-        line.advance_bidi_paragraph();
+        break_line(line, text, &self.context);
     }
 
     // white space collapses to single spaces between words; under pre-line, line feeds stay
@@ -30502,7 +30529,7 @@ fn reversed_for_display(text: &str) -> String {
 }
 
 // cuts a line that overflows its clipping block where an ellipsis still fits, and ends it
-// with one in the style of the last text kept
+// with one
 fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
     let measure = |text: &str, fragment: &InlineFragment| {
         measure_text(
@@ -30513,18 +30540,10 @@ fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
             fragment.letter_spacing,
         )
     };
-    let Some(template) = line
-        .fragments
-        .iter()
-        .rev()
-        .find(|fragment| fragment.edge.is_none() && fragment.atomic.is_none())
-        .map(clone_text_fragment)
-    else {
+    let Some(mark) = line.mark.as_deref().map(clone_text_fragment) else {
         return;
     };
-    let ellipsis = "\u{2026}";
-    let ellipsis_width = measure(ellipsis, &template);
-    let limit = (available - ellipsis_width).max(0.0);
+    let limit = (available - mark.width).max(0.0);
     let mut used = 0.0;
     let mut kept = Vec::new();
     for mut fragment in std::mem::take(&mut line.fragments) {
@@ -30553,15 +30572,9 @@ fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
         }
         break;
     }
-    kept.push(InlineFragment {
-        text: ellipsis.to_string(),
-        width: ellipsis_width,
-        node: None,
-        source_len: 0,
-        ..template
-    });
+    line.used = used + mark.width;
+    kept.push(mark);
     line.fragments = kept;
-    line.used = used + ellipsis_width;
 }
 
 fn clone_text_fragment(fragment: &InlineFragment) -> InlineFragment {
@@ -34929,6 +34942,7 @@ mod tests {
             rtl: false,
             bidi: None,
             ellipsis: false,
+            mark: None,
             balance: None,
             last_break: None,
             fragments: Vec::new(),
