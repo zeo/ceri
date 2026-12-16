@@ -13947,7 +13947,7 @@ impl ScriptRuntime {
             .map(|(index, _)| index)
     }
 
-    fn is_svg(&self, node: NodeId) -> bool {
+    pub(super) fn is_svg(&self, node: NodeId) -> bool {
         self.document
             .borrow()
             .element(node)

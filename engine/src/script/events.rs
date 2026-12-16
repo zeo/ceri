@@ -1725,19 +1725,32 @@ impl ScriptRuntime {
             )));
         };
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
-        // offsets run from the target's padding edge, wherever it is when they are read
+        // offsets run from the target's padding edge in its own untransformed units, wherever it
+        // is when they are read; an svg child's from its outermost svg's
         if matches!(name, "offsetX" | "offsetY")
             && member.access == EventAccess::Get
             && let Some(Value::Element(target)) = event.state.borrow().target.clone()
-            && let Some(geometry) = self.node_boxes(target.id).first().copied()
         {
-            let (client, edge) = if name == "offsetX" {
-                ("clientX", geometry.client.x + geometry.border.left)
-            } else {
-                ("clientY", geometry.client.y + geometry.border.top)
-            };
-            let position = event.field(client).and_then(|value| value.number().ok());
-            return Ok(Value::Number(position.unwrap_or(0.0) - f64::from(edge)));
+            let mut node = target.id;
+            while self.is_svg(node)
+                && let Some(parent) = self.document.borrow().parent_element(node)
+                && self.is_svg(parent)
+            {
+                node = parent;
+            }
+            if let Some(geometry) = self.node_boxes(node).first().copied() {
+                let (client, start, scale, border) = if name == "offsetX" {
+                    let scale = geometry.rect.width / geometry.client.width;
+                    ("clientX", geometry.client.x, scale, geometry.border.left)
+                } else {
+                    let scale = geometry.rect.height / geometry.client.height;
+                    ("clientY", geometry.client.y, scale, geometry.border.top)
+                };
+                let scale = if scale.is_finite() { scale } else { 1.0 };
+                let position = event.field(client).and_then(|value| value.number().ok());
+                let local = (position.unwrap_or(0.0) - f64::from(start)) * f64::from(scale);
+                return Ok(Value::Number(local - f64::from(border)));
+            }
         }
         match (name, member.access) {
             ("preventDefault", EventAccess::Call) => {

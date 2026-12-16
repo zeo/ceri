@@ -11951,21 +11951,27 @@ mod container_queries_l3_style_and_cq_units {
     fn a_mouse_event_measures_its_offset_from_the_target_padding_edge() {
         let html = r##"<!doctype html><html><body style="margin: 0">
             <div id="t" style="margin: 30px 0 0 50px; padding: 5px; border: 3px solid; width: 100px; height: 50px"></div>
+            <svg id="s" width="300" height="150" style="display: block; margin-left: 40px; border: 4px solid; padding: 6px"><rect id="r" x="50" y="30" width="100" height="60" /></svg>
+            <div id="z" style="margin-left: 40px; width: 100px; height: 50px; border: 2px solid; transform: scale(2); transform-origin: 0 0"></div>
             <div id="out"></div>
             <script>
-                const t = document.getElementById("t");
                 const seen = [];
-                t.addEventListener("mousemove", (e) => seen.push(e.offsetX, e.offsetY));
+                const t = document.getElementById("t");
                 const e = new MouseEvent("mousemove", { clientX: 70, clientY: 60 });
                 seen.push(e.offsetX);
-                t.dispatchEvent(e);
+                for (const id of ["t", "r", "z"]) {
+                    const target = document.getElementById(id);
+                    const box = target.getBoundingClientRect();
+                    target.addEventListener("mousemove", (e) => seen.push(e.offsetX, e.offsetY));
+                    target.dispatchEvent(id == "t" ? e : new MouseEvent("mousemove", { clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 }));
+                }
                 document.getElementById("out").textContent = seen.join(" ");
             </script>
         </body></html>"##;
 
         let mut host = open_host(html, VIEWPORT);
         let _ = render_frame(&mut host);
-        assert_eq!(text_of(&mut host, "out"), "70 17 27");
+        assert_eq!(text_of(&mut host, "out"), "70 17 27 106 66 50 25");
     }
 
     #[test]
