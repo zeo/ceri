@@ -1989,14 +1989,14 @@ impl ScriptRuntime {
     }
 
     // every element at a viewport point from the top down; this follows the top element's
-    // ancestry, so a box overlapping it from elsewhere in the tree is left out
+    // ancestry through slots and shadow hosts, so a box overlapping it from elsewhere in the
+    // tree is left out
     pub(super) fn elements_from_point(&self, x: f64, y: f64) -> Vec<NodeId> {
         let Some(top) = self.element_from_point(x, y) else {
             return Vec::new();
         };
         let document = self.document.borrow();
-        std::iter::once(top)
-            .chain(document.ancestors(top))
+        std::iter::successors(Some(top), |&node| document.event_parent(node))
             .filter(|&node| document.element(node).is_some())
             .collect()
     }

@@ -1111,7 +1111,7 @@ impl ScriptRuntime {
 
     // the target as listeners at a node see it: a node inside a shadow tree they are not
     // part of shows up as its host
-    fn retarget(&self, origin: NodeId, listener: ListenerTarget) -> NodeId {
+    pub(super) fn retarget(&self, origin: NodeId, listener: ListenerTarget) -> NodeId {
         let document = self.document.borrow();
         let mut target = origin;
         loop {

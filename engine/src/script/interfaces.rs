@@ -3354,11 +3354,12 @@ impl ScriptRuntime {
             ("elementsFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
+                // the document sees a node inside a shadow tree as its host
                 let elements = self.elements_from_point(x, y);
                 Self::new_array(
                     elements
                         .into_iter()
-                        .map(|node| self.node_value(node))
+                        .map(|node| self.node_value(self.retarget(node, ListenerTarget::Window)))
                         .collect(),
                 )
             }
@@ -3867,8 +3868,9 @@ impl ScriptRuntime {
             ("elementFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
-                self.element_from_point(x, y)
-                    .map_or(Value::Null, |node| self.node_value(node))
+                self.element_from_point(x, y).map_or(Value::Null, |node| {
+                    self.node_value(self.retarget(node, ListenerTarget::Window))
+                })
             }
             ("caretPositionFromPoint" | "caretRangeFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
