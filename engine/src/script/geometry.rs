@@ -2674,8 +2674,35 @@ impl ScriptRuntime {
 
     // innerText: the text as the page lays it out, or the text content of what is not rendered
     pub(super) fn rendered_text(&mut self, node: NodeId) -> String {
+        self.rendered_text_in(node, None)
+    }
+
+    // the rendered text of what a selection holds, without what is inert
+    pub(super) fn selected_text(&mut self, range: crate::dom::LiveRange) -> String {
+        let root = {
+            let document = self.document.borrow();
+            std::iter::successors(Some(range.start.node), |&node| document.parent(node))
+                .find(|&node| document.is_inclusive_ancestor(node, range.end.node))
+                .and_then(|node| {
+                    std::iter::once(node)
+                        .chain(document.ancestors(node))
+                        .find(|&node| document.element(node).is_some())
+                        .or_else(|| document.document_element())
+                })
+        };
+        match root {
+            Some(root) if range.start != range.end => self.rendered_text_in(root, Some(range)),
+            _ => String::new(),
+        }
+    }
+
+    fn rendered_text_in(&mut self, node: NodeId, range: Option<crate::dom::LiveRange>) -> String {
+        let unrendered = |runtime: &Self| match range {
+            Some(range) => runtime.range_text(range),
+            None => runtime.document.borrow().text_content(node),
+        };
         if !self.document.borrow().is_connected(node) {
-            return self.document.borrow().text_content(node);
+            return unrendered(self);
         }
         let collected = self.with_computed_styles(None, |stylesheet, document, state| {
             let style = |target: NodeId| stylesheet.computed_style(document, target, state);
@@ -2692,10 +2719,18 @@ impl ScriptRuntime {
                 stylesheet.child_style(document, node, parent, font_size, state)
             };
             let mut items = Vec::new();
-            collect_rendered(document, node, &own, &child, &mut items);
+            collect_rendered(
+                document,
+                node,
+                &own,
+                &child,
+                &|text_node, text| range_part(document, range, text_node, text),
+                range.is_some(),
+                &mut items,
+            );
             Some(join_rendered(&items))
         });
-        collected.unwrap_or_else(|| self.document.borrow().text_content(node))
+        collected.unwrap_or_else(|| unrendered(self))
     }
 
     fn computed_snapshot(
@@ -4920,12 +4955,63 @@ enum Rendered<'a> {
     Breaks(usize),
 }
 
+// the part of a text node's text a range holds, none where it holds none or the text is inert,
+// and all of it without a range
+fn range_part<'a>(
+    document: &Document,
+    range: Option<crate::dom::LiveRange>,
+    text_node: NodeId,
+    text: &'a str,
+) -> Option<&'a str> {
+    let Some(range) = range else {
+        return Some(text);
+    };
+    if crate::layout::is_inert(document, text_node) {
+        return None;
+    }
+    let length = text.encode_utf16().count();
+    let at = |offset| crate::dom::Boundary {
+        node: text_node,
+        offset,
+    };
+    let (start, end) = (range.start, range.end);
+    if (text_node != start.node
+        && document.compare_boundaries(at(length), start) != Some(std::cmp::Ordering::Greater))
+        || (text_node != end.node
+            && document.compare_boundaries(at(0), end) != Some(std::cmp::Ordering::Less))
+    {
+        return None;
+    }
+    let from = if text_node == start.node {
+        start.offset
+    } else {
+        0
+    };
+    let to = if text_node == end.node {
+        end.offset
+    } else {
+        length
+    };
+    let byte = |units: usize| {
+        let mut seen = 0;
+        text.char_indices()
+            .find(|(_, character)| {
+                seen += character.len_utf16();
+                seen > units
+            })
+            .map_or(text.len(), |(index, _)| index)
+    };
+    Some(&text[byte(from)..byte(to).max(byte(from))])
+}
+
 // a node's rendered text, each element styled from its parent's style as the cascade goes
 fn collect_rendered<'a>(
     document: &'a Document,
     node: NodeId,
     (own, font_size): &(crate::css::Style, f32),
     child_style: &dyn Fn(NodeId, &crate::css::Style, f32) -> (crate::css::Style, f32),
+    within: &dyn Fn(NodeId, &'a str) -> Option<&'a str>,
+    selecting: bool,
     items: &mut Vec<Rendered<'a>>,
 ) {
     use crate::Display;
@@ -4954,6 +5040,9 @@ fn collect_rendered<'a>(
             if own.visibility != crate::css::Visibility::Visible {
                 continue;
             }
+            let Some(text) = within(child, text) else {
+                continue;
+            };
             let keeps_spaces = matches!(
                 own.space_collapse,
                 SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
@@ -4994,7 +5083,9 @@ fn collect_rendered<'a>(
             continue;
         }
         if element.name == "br" {
-            items.push(Rendered::LineFeed);
+            if within(child, "").is_some() {
+                items.push(Rendered::LineFeed);
+            }
             continue;
         }
         let blockified = items_are_blocks
@@ -5013,8 +5104,18 @@ fn collect_rendered<'a>(
             | Display::TableRow => 1,
             _ => 0,
         };
-        items.push(Rendered::Breaks(breaks));
-        collect_rendered(document, child, styled, child_style, items);
+        // a selection's text gives a paragraph one line before it and two after
+        let leading = if selecting && breaks == 2 { 1 } else { breaks };
+        items.push(Rendered::Breaks(leading));
+        collect_rendered(
+            document,
+            child,
+            styled,
+            child_style,
+            within,
+            selecting,
+            items,
+        );
         let cell_follows = display == Display::TableCell
             && styles[index + 1..]
                 .iter()

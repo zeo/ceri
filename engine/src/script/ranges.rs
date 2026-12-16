@@ -1269,7 +1269,7 @@ impl ScriptRuntime {
                 )
             }
             _ => Value::String(
-                live.map(|live| self.range_text(live))
+                live.map(|live| self.selected_text(live))
                     .unwrap_or_default()
                     .into(),
             ),

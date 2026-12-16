@@ -12187,7 +12187,7 @@ bb</pre>
             .unwrap_or_else(|| panic!("{:?}", browser.last_navigation_failure()));
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("backward|true|3|true|1|ellowor|forward|3|ld|none")
+            Some("backward|true|3|true|1|ello\n\nwor|forward|3|ld|none")
         );
     }
 

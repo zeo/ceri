@@ -12027,6 +12027,44 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_selection_reads_as_its_rendered_text() {
+        let html = r##"<!doctype html><html><body>
+            <div id="a">alpha <b>bravo</b>   charlie<br>delta<span style="display: none">hidden</span></div>
+            <p id="p1">para one</p><p id="p2">para two</p>
+            <div inert>inert text</div>
+            <pre id="pr">pre  kept
+line</pre>
+            <div id="out"></div>
+            <script>
+                const seen = [], selection = getSelection();
+                const text = (id) => document.getElementById(id).firstChild;
+                const read = (startNode, start, endNode, end) => {
+                    const range = new Range();
+                    range.setStart(startNode, start);
+                    range.setEnd(endNode, end);
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    seen.push(JSON.stringify(selection.toString()));
+                    return range;
+                };
+                read(text("a"), 2, text("a"), 5);
+                const wide = read(text("a"), 0, text("p2"), 4);
+                seen.push(JSON.stringify(wide.toString()));
+                read(text("p2"), 5, text("pr"), 6);
+                selection.removeAllRanges();
+                document.getElementById("out").textContent = seen.join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            r#""pha" "alpha bravo charlie\ndelta\npara one\n\npara" "alpha bravo   charliedeltahidden\n            para onepara" "two\n\npre  k""#
+        );
+    }
+
+    #[test]
     fn inert_content_takes_no_focus_and_no_pointer() {
         let html = r##"<!doctype html><html><body style="margin: 0">
             <div inert><button id="b" style="display: block; width: 60px; height: 30px">b</button></div>
