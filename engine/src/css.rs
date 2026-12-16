@@ -27752,6 +27752,9 @@ fn parse_length_unit(value: &str) -> Option<LengthTerms> {
     terms.is_finite().then_some(terms)
 }
 
+// the longest length chromium lays out, which keeps sums of lengths finite
+const MOST_LENGTH: f32 = 33_554_428.0;
+
 fn split_length_unit(value: &str) -> Option<(f32, &str)> {
     if value == "0" {
         return Some((0.0, "px"));
@@ -27778,7 +27781,7 @@ fn split_length_unit(value: &str) -> Option<(f32, &str)> {
     number
         .parse::<f32>()
         .ok()
-        .map(|number| (number, viewport_unit(unit)))
+        .map(|number| (number.clamp(-MOST_LENGTH, MOST_LENGTH), viewport_unit(unit)))
 }
 
 // with no browser interface that slides away the small, large and dynamic viewports are all
@@ -32551,7 +32554,8 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
 
 pub(crate) mod math {
     use super::{
-        Length, active_container_axes, font_height, layout_environment, line_height, zero_advance,
+        Length, MOST_LENGTH, active_container_axes, font_height, layout_environment, line_height,
+        zero_advance,
     };
     use crate::hashing::HashMap;
     use std::cell::RefCell;
@@ -33605,17 +33609,16 @@ pub(crate) mod math {
         (parser.pos == parser.src.len()).then_some(node)
     }
 
-    #[cfg_attr(debug_assertions, inline(never))]
     // a page may divide by zero or ask for infinity, as a fully round corner does
     fn finite(value: f64) -> f32 {
-        const MOST: f64 = 33_554_428.0;
         if value.is_nan() {
             0.0
         } else {
-            value.clamp(-MOST, MOST) as f32
+            value.clamp(-f64::from(MOST_LENGTH), f64::from(MOST_LENGTH)) as f32
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub(crate) fn eval_length(value: &str) -> Option<Length> {
         let typed = parse_top_math_fn(value, false)?;
         if !matches!(typed.kind, ValueKind::Length | ValueKind::Percent) {
@@ -36938,6 +36941,14 @@ mod tests {
                 ("& .z", " top: 0 "),
             ]
         );
+    }
+
+    #[test]
+    fn a_length_past_the_longest_stays_one() {
+        for text in ["3.40282e38px", "1e99px", "calc(infinity * 1px)"] {
+            assert_eq!(parse_length(text), Some(Length::Px(MOST_LENGTH)), "{text}");
+        }
+        assert_eq!(parse_length("-1e99em"), Some(Length::em(-MOST_LENGTH)));
     }
 
     #[test]
