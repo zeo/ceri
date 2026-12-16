@@ -10316,6 +10316,13 @@ fn layout_element_with_clamp(
         }
     }
     let unclamped_height = explicit_height;
+    // a cell's own height is the least it takes, and its content may make it taller
+    let (explicit_height, min_height) = match explicit_height {
+        Some(height) if style.display == Display::TableCell && size_override.1.is_none() => {
+            (None, min_height.max(height))
+        }
+        height => (height, min_height),
+    };
     let explicit_height = match size_override.1 {
         Some(height) if style.display == Display::TableCell => Some(height),
         height => height

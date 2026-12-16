@@ -11948,6 +11948,25 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_table_cell_height_is_the_least_it_takes() {
+        let html = r##"<!doctype html><html><body style="margin: 0">
+            <style>td { padding: 4px } i { display: block; width: 10px; height: 40px }</style>
+            <table><tr><td id="a" style="height: 10px"><i></i></td></tr></table>
+            <table style="border-collapse: collapse"><tr><td id="b" style="height: 10px; border: 1px solid"><i></i></td></tr></table>
+            <table><tr><td id="c" style="height: 10px; box-sizing: border-box; padding: 10px"><i></i></td></tr></table>
+            <table><tr><td id="d" style="height: 60px"><i></i></td></tr></table>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent = [..."abcd"].map((id) => document.getElementById(id).getBoundingClientRect().height).join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "48 49 60 68");
+    }
+
+    #[test]
     fn collapsed_table_cells_meet_in_the_middle_of_their_borders() {
         let html = r##"<!doctype html><html><body style="margin: 8px">
             <style>table { border-collapse: collapse } td { padding: 4px } i { display: block; width: 10px; height: 18px }</style>
