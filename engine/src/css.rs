@@ -1464,7 +1464,8 @@ impl Containment {
 
     fn of_changing(names: &[String]) -> Self {
         Self(names.iter().fold(0, |made, name| {
-            made | match name.as_str() {
+            let name = crate::properties::standard(name);
+            made | match name {
                 "transform" | "translate" | "rotate" | "scale" | "perspective"
                 | "transform-style" | "offset-path" | "filter" | "backdrop-filter" | "contain"
                 | "position" => Self::STACKS | Self::HOLDS_ABSOLUTE,
@@ -1474,8 +1475,6 @@ impl Containment {
                 | "clip-path"
                 | "mask"
                 | "mask-image"
-                | "-webkit-mask"
-                | "-webkit-mask-image"
                 | "view-transition-name" => Self::STACKS,
                 _ => 0,
             }
@@ -5436,17 +5435,6 @@ impl BreakEdge {
         })
     }
 
-    fn parse_legacy_page_break(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Self::Auto,
-            "always" => Self::Page,
-            "avoid" => Self::Avoid,
-            "left" => Self::Left,
-            "right" => Self::Right,
-            _ => return None,
-        })
-    }
-
     pub(crate) fn forces_column_break(self) -> bool {
         matches!(self, Self::Column | Self::Always)
     }
@@ -5535,14 +5523,6 @@ impl BreakInside {
             "avoid" => Self::Avoid,
             "avoid-page" => Self::AvoidPage,
             "avoid-column" => Self::AvoidColumn,
-            _ => return None,
-        })
-    }
-
-    fn parse_legacy_page_break(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Self::Auto,
-            "avoid" => Self::Avoid,
             _ => return None,
         })
     }
@@ -9708,7 +9688,7 @@ const ANIMATABLE_NAMES: [&str; 101] = [
     "offset-position",
 ];
 
-const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 17] = [
+const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
     (AnimatableProperty::Background, "background"),
     (AnimatableProperty::Border, "border"),
     (AnimatableProperty::BorderTop, "border-top"),
@@ -9722,7 +9702,6 @@ const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 17] = [
     (AnimatableProperty::Padding, "padding"),
     (AnimatableProperty::Inset, "inset"),
     (AnimatableProperty::Gap, "gap"),
-    (AnimatableProperty::Gap, "grid-gap"),
     (AnimatableProperty::Flex, "flex"),
     (AnimatableProperty::Outline, "outline"),
     (AnimatableProperty::Offset, "offset"),
@@ -9911,11 +9890,8 @@ impl AnimatableProperty {
         if name.starts_with("--") {
             return intern_custom_animatable(name);
         }
-        match name {
-            "all" => return Some(Self::All),
-            "grid-row-gap" => return Some(Self::RowGap),
-            "grid-column-gap" => return Some(Self::ColumnGap),
-            _ => {}
+        if name == "all" {
+            return Some(Self::All);
         }
         ANIMATABLE_LONGHANDS
             .iter()
@@ -16490,6 +16466,19 @@ struct Declaration {
     property: String,
     value: String,
     important: bool,
+}
+
+impl Declaration {
+    fn standard(mut self) -> Self {
+        let name = crate::properties::standard(&self.property);
+        if name != self.property {
+            if OWN_VALUES.contains(&self.property.as_str()) {
+                self.value = standard_value(&self.property, &self.value);
+            }
+            self.property = name.to_string();
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -23617,7 +23606,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "letter-spacing" => style.letter_spacing = from.letter_spacing,
         "text-align" => style.text_align = from.text_align,
         "text-transform" => style.text_transform = from.text_transform,
-        "text-decoration" | "-webkit-text-decoration" | "text-decoration-line" => {
+        "text-decoration" | "text-decoration-line" => {
             let from_t = from.text_decoration.l4_data().thickness;
             let mut l4 = style.text_decoration.l4_data();
             l4.thickness = from_t;
@@ -23640,22 +23629,22 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
             let s = from.text_decoration.l4_data().skip_ink;
             style.text_decoration.mutate_l4(|d| d.skip_ink = s);
         }
-        "text-emphasis" | "-webkit-text-emphasis" => {
+        "text-emphasis" => {
             let fd = from.text_decoration.l4_data();
             style.text_decoration.mutate_l4(|d| {
                 d.emphasis_style = fd.emphasis_style;
                 d.emphasis_color = fd.emphasis_color;
             });
         }
-        "text-emphasis-style" | "-webkit-text-emphasis-style" => {
+        "text-emphasis-style" => {
             let es = from.text_decoration.l4_data().emphasis_style;
             style.text_decoration.mutate_l4(|d| d.emphasis_style = es);
         }
-        "text-emphasis-color" | "-webkit-text-emphasis-color" => {
+        "text-emphasis-color" => {
             let ec = from.text_decoration.l4_data().emphasis_color;
             style.text_decoration.mutate_l4(|d| d.emphasis_color = ec);
         }
-        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
+        "text-emphasis-position" => {
             let ep = from.text_decoration.l4_data().emphasis_position;
             style
                 .text_decoration
@@ -23664,9 +23653,9 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "text-shadow" => style.text_decoration.shadows = from.text_decoration.shadows,
         "visibility" => style.visibility = from.visibility,
         "cursor" => style.cursor = from.cursor,
-        "app-region" | "-webkit-app-region" => style.drag_region = from.drag_region,
+        "app-region" => style.drag_region = from.drag_region,
         "pointer-events" => style.pointer_events = from.pointer_events,
-        "user-select" | "-webkit-user-select" => style.selectable = from.selectable,
+        "user-select" => style.selectable = from.selectable,
         "forced-color-adjust" => style.keep_colors = from.keep_colors,
         "list-style" => {
             style.list_style_type = from.list_style_type;
@@ -23680,9 +23669,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "accent-color" => style.accent_color = from.accent_color,
         "scrollbar-color" => style.scrollbar_color = from.scrollbar_color,
         "-webkit-text-fill-color" => style.text_fill = from.text_fill,
-        "background-clip" | "-webkit-background-clip" => {
-            style.background_clip_text = from.background_clip_text
-        }
+        "background-clip" => style.background_clip_text = from.background_clip_text,
         "white-space" => {
             style.space_collapse = from.space_collapse;
             style.wrap = from.wrap;
@@ -23695,9 +23682,9 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         }
         "text-wrap-mode" => style.wrap = from.wrap,
         "text-wrap-style" => style.text_wrap_style = from.text_wrap_style,
-        "hyphens" | "-webkit-hyphens" | "-moz-hyphens" => style.hyphens = from.hyphens,
+        "hyphens" => style.hyphens = from.hyphens,
         "word-break" => style.word_break = from.word_break,
-        "overflow-wrap" | "word-wrap" => style.overflow_wrap = from.overflow_wrap,
+        "overflow-wrap" => style.overflow_wrap = from.overflow_wrap,
         "direction" => style.rtl = from.rtl,
         "writing-mode" => style.writing_mode = from.writing_mode,
         "text-orientation" => style.text_orientation = from.text_orientation,
@@ -23922,25 +23909,12 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
                 .map_or(Length::px(0.0), |s| s.data().margin);
             style.shape_outside = ShapeOutsideStyle::intern(data);
         }
-        "mask" | "-webkit-mask" => {
+        "mask" => {
             style.masks = from.masks;
             style.svg.set_mask_url(from.svg.mask_url());
         }
-        "mask-image"
-        | "mask-mode"
-        | "mask-composite"
-        | "mask-clip"
-        | "mask-origin"
-        | "mask-position"
-        | "mask-repeat"
-        | "mask-size"
-        | "-webkit-mask-image"
-        | "-webkit-mask-composite"
-        | "-webkit-mask-clip"
-        | "-webkit-mask-origin"
-        | "-webkit-mask-position"
-        | "-webkit-mask-repeat"
-        | "-webkit-mask-size" => {
+        "mask-image" | "mask-mode" | "mask-composite" | "mask-clip" | "mask-origin"
+        | "mask-position" | "mask-repeat" | "mask-size" => {
             reset_mask_longhand(style, from, property);
         }
         "backdrop-filter" => style.backdrop_filter = from.backdrop_filter,
@@ -24032,9 +24006,9 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "column-fill" => mutate_multicol_style(style, |data| {
             data.fill = from.multicol_data().map_or(ColumnFill::Balance, |d| d.fill);
         }),
-        "break-before" | "page-break-before" => style.break_before = from.break_before,
-        "break-after" | "page-break-after" => style.break_after = from.break_after,
-        "break-inside" | "page-break-inside" => style.break_inside = from.break_inside,
+        "break-before" => style.break_before = from.break_before,
+        "break-after" => style.break_after = from.break_after,
+        "break-inside" => style.break_inside = from.break_inside,
         "page" => style.page_name = from.page_name,
         "counter-reset" => mutate_counter_ops(style, |data| {
             data.reset = from
@@ -24347,7 +24321,6 @@ fn stretched_size(style: &Style, axis: usize) -> Option<Length> {
 
 // the properties this engine applies, for @supports
 const SUPPORTED_PROPERTIES: &[&str] = &[
-    "-webkit-app-region",
     "accent-color",
     "app-region",
     "scrollbar-color",
@@ -24379,25 +24352,12 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-emphasis-style",
     "text-emphasis-color",
     "text-emphasis-position",
-    "-webkit-text-emphasis",
-    "-webkit-text-emphasis-style",
-    "-webkit-text-emphasis-color",
-    "-webkit-text-emphasis-position",
     "text-shadow",
     "-webkit-text-stroke",
     "-webkit-text-stroke-width",
     "-webkit-text-stroke-color",
     "-webkit-text-fill-color",
     "background-clip",
-    "-webkit-background-clip",
-    "-webkit-mask",
-    "-webkit-mask-clip",
-    "-webkit-mask-composite",
-    "-webkit-mask-image",
-    "-webkit-mask-origin",
-    "-webkit-mask-position",
-    "-webkit-mask-repeat",
-    "-webkit-mask-size",
     "text-overflow",
     "font",
     "font-style",
@@ -24416,14 +24376,12 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "dominant-baseline",
     "direction",
     "unicode-bidi",
-    "word-wrap",
     "overflow-wrap",
     "word-break",
     "text-wrap",
     "text-wrap-mode",
     "text-wrap-style",
     "hyphens",
-    "-webkit-hyphens",
     "white-space-collapse",
     "white-space",
     "align-content",
@@ -24601,9 +24559,6 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "padding-right",
     "padding-top",
     "page",
-    "page-break-after",
-    "page-break-before",
-    "page-break-inside",
     "perspective",
     "perspective-origin",
     "place-items",
@@ -24755,7 +24710,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
 ];
 
 pub(crate) fn is_supported_property(property: &str) -> bool {
-    SUPPORTED_PROPERTIES.contains(&property.to_ascii_lowercase().as_str())
+    let property = property.to_ascii_lowercase();
+    SUPPORTED_PROPERTIES.contains(&crate::properties::standard(&property))
 }
 
 const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "revert-layer"];
@@ -25169,7 +25125,7 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
         return true;
     }
     let property = property.to_ascii_lowercase();
-    SUPPORTED_PROPERTIES.contains(&property.as_str()) && takes_value(&property, value, false)
+    is_supported_property(&property) && takes_value(&property, value, false)
 }
 
 // whether a page's declaration stands, or is dropped for a value its property does not take
@@ -25186,7 +25142,7 @@ fn is_color(value: &str) -> bool {
 // the keywords of a property that takes nothing else, and how many of them one value may hold
 fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
     Some(match property {
-        "-webkit-app-region" | "app-region" => (1, "drag no-drag none"),
+        "app-region" => (1, "drag no-drag none"),
         "fill-rule" | "clip-rule" => (1, "evenodd nonzero"),
         "stroke-linecap" => (1, "butt round square"),
         "resize" => (1, "auto block both horizontal inline none vertical"),
@@ -25257,9 +25213,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "animation-direction" => (usize::MAX, "alternate alternate-reverse normal reverse"),
         "animation-fill-mode" => (usize::MAX, "backwards both forwards none"),
         "animation-play-state" => (usize::MAX, "paused running"),
-        "background-clip" | "-webkit-background-clip" => {
-            (usize::MAX, "border-box content-box padding-box text")
-        }
+        "background-clip" => (usize::MAX, "border-box content-box padding-box text"),
         "mask-clip" => (
             usize::MAX,
             "border-box content-box fill-box no-clip padding-box stroke-box view-box",
@@ -25274,6 +25228,9 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             "clear copy destination-atop destination-in destination-out destination-over plus-lighter source-atop source-in source-out source-over xor",
         ),
         "mask-mode" => (usize::MAX, "alpha luminance match-source"),
+        "page-break-after" | "page-break-before" => (1, "always auto avoid left right"),
+        "-webkit-column-break-after" | "-webkit-column-break-before" => (1, "always auto avoid"),
+        "page-break-inside" | "-webkit-column-break-inside" => (1, "auto avoid"),
         "mask-origin" => (
             usize::MAX,
             "border-box content-box fill-box padding-box stroke-box view-box",
@@ -25282,7 +25239,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             usize::MAX,
             "border border-box content content-box padding padding-box",
         ),
-        "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => {
+        "background-repeat" | "mask-repeat" => {
             (usize::MAX, "no-repeat repeat repeat-x repeat-y round space")
         }
         "touch-action" => (
@@ -25293,9 +25250,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             usize::MAX,
             "blink grammar-error line-through none overline spelling-error underline",
         ),
-        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
-            (usize::MAX, "auto left over right under")
-        }
+        "text-emphasis-position" => (usize::MAX, "auto left over right under"),
         "border-style" => (
             4,
             "dashed dotted double groove hidden inset none outset ridge solid",
@@ -25355,7 +25310,46 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
 // whether a property's grammar holds a value; one whose grammar is not written down here takes
 // any. a page's own sheets are read leniently: a bare number stands for pixels, since the page may
 // be in quirks mode, and a filter may point at an svg one, which draws as none
+// the aliases that take other values than the property they stand for
+const OWN_VALUES: [&str; 9] = [
+    "-webkit-mask-clip",
+    "-webkit-mask-composite",
+    "-webkit-mask-origin",
+    "page-break-after",
+    "page-break-before",
+    "page-break-inside",
+    "-webkit-column-break-after",
+    "-webkit-column-break-before",
+    "-webkit-column-break-inside",
+];
+
+// what a value of such an alias is called by the property itself
+fn standard_value(alias: &str, value: &str) -> String {
+    let part = |word: &str| {
+        let word = word.trim();
+        let standard = match word.to_ascii_lowercase().as_str() {
+            "always" if alias.starts_with("page-") => "page",
+            "always" => "column",
+            "border" => "border-box",
+            "content" => "content-box",
+            "padding" => "padding-box",
+            "source-over" => "add",
+            "source-in" => "intersect",
+            "source-out" => "subtract",
+            "xor" => "exclude",
+            _ => word,
+        };
+        standard.to_string()
+    };
+    value.split(',').map(part).collect::<Vec<_>>().join(", ")
+}
+
 fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
+    let property = if OWN_VALUES.contains(&property) {
+        property
+    } else {
+        crate::properties::standard(property)
+    };
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
     if CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -25427,8 +25421,8 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
             matches!(lower.as_str(), "wrap" | "nowrap")
         }
         "text-wrap-style" => TextWrapStyle::parse(&lower).is_some(),
-        "hyphens" | "-webkit-hyphens" => Hyphens::parse(&lower).is_some(),
-        "overflow-wrap" | "word-wrap" => {
+        "hyphens" => Hyphens::parse(&lower).is_some(),
+        "overflow-wrap" => {
             matches!(lower.as_str(), "normal" | "break-word" | "anywhere")
         }
         "mix-blend-mode" => BlendMode::parse(&lower).is_some(),
@@ -25465,10 +25459,6 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         "break-before" | "break-after" => BreakEdge::parse(&lower).is_some(),
         "orphans" | "widows" => parse_positive_u16(value).is_some(),
         "break-inside" => BreakInside::parse(&lower).is_some(),
-        "page-break-before" | "page-break-after" => {
-            BreakEdge::parse_legacy_page_break(&lower).is_some()
-        }
-        "page-break-inside" => BreakInside::parse_legacy_page_break(&lower).is_some(),
         "page" => lower == "auto" || is_valid_custom_ident(value.trim()),
         "counter-reset" | "counter-set" => parse_counter_ops(value, 0).is_some(),
         "counter-increment" => parse_counter_ops(value, 1).is_some(),
@@ -25500,7 +25490,6 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         | "outline-color"
         | "text-decoration-color"
         | "text-emphasis-color"
-        | "-webkit-text-emphasis-color"
         | "-webkit-text-fill-color"
         | "-webkit-text-stroke-color"
         | "column-rule-color"
@@ -25527,38 +25516,36 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         "offset-anchor" => crate::transform::parse_offset_anchor(value).is_some(),
         "offset-position" => crate::transform::parse_offset_position(value).is_some(),
         "aspect-ratio" => parse_aspect_ratio(value).is_some(),
-        "background-image" | "mask-image" | "-webkit-mask-image" => {
-            split_top_level(value).into_iter().all(|part| {
-                let trimmed = part.trim();
-                let p = trimmed.to_ascii_lowercase();
-                if p.starts_with("image-set(") || p.starts_with("-webkit-image-set(") {
-                    parse_image_set(trimmed).is_some()
-                } else if p.starts_with("linear-gradient(")
-                    || p.starts_with("repeating-linear-gradient(")
-                    || p.starts_with("radial-gradient(")
-                    || p.starts_with("repeating-radial-gradient(")
-                {
-                    parse_gradient(trimmed).is_some()
-                } else {
-                    p == "none"
-                        || [
-                            "url(",
-                            "conic-gradient(",
-                            "repeating-conic-gradient(",
-                            "cross-fade(",
-                            "-webkit-cross-fade(",
-                            "-webkit-gradient(",
-                            "-webkit-linear-gradient(",
-                            "-webkit-repeating-linear-gradient(",
-                            "-webkit-radial-gradient(",
-                            "-webkit-repeating-radial-gradient(",
-                            "paint(",
-                        ]
-                        .iter()
-                        .any(|function| p.starts_with(function))
-                }
-            })
-        }
+        "background-image" | "mask-image" => split_top_level(value).into_iter().all(|part| {
+            let trimmed = part.trim();
+            let p = trimmed.to_ascii_lowercase();
+            if p.starts_with("image-set(") || p.starts_with("-webkit-image-set(") {
+                parse_image_set(trimmed).is_some()
+            } else if p.starts_with("linear-gradient(")
+                || p.starts_with("repeating-linear-gradient(")
+                || p.starts_with("radial-gradient(")
+                || p.starts_with("repeating-radial-gradient(")
+            {
+                parse_gradient(trimmed).is_some()
+            } else {
+                p == "none"
+                    || [
+                        "url(",
+                        "conic-gradient(",
+                        "repeating-conic-gradient(",
+                        "cross-fade(",
+                        "-webkit-cross-fade(",
+                        "-webkit-gradient(",
+                        "-webkit-linear-gradient(",
+                        "-webkit-repeating-linear-gradient(",
+                        "-webkit-radial-gradient(",
+                        "-webkit-repeating-radial-gradient(",
+                        "paint(",
+                    ]
+                    .iter()
+                    .any(|function| p.starts_with(function))
+            }
+        }),
         "list-style-type" => !lower.starts_with(|first: char| first.is_ascii_digit()),
         "font-weight" => {
             matches!(lower.as_str(), "normal" | "bold" | "bolder" | "lighter")
@@ -25698,7 +25685,7 @@ pub(crate) fn media_query_matches(query: &str, state: &StyleState) -> bool {
 fn parse_declaration(text: &str) -> Result<Declaration, String> {
     split_declaration(text).and_then(|declaration| {
         if takes_declaration(&declaration.property, &declaration.value) {
-            Ok(declaration)
+            Ok(declaration.standard())
         } else {
             Err(format!(
                 "invalid {} declaration: {text}",
@@ -26309,13 +26296,13 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "cursor" => style.cursor = Cursor::parse(value).unwrap_or(style.cursor),
-        "app-region" | "-webkit-app-region" => match value.trim().to_ascii_lowercase().as_str() {
+        "app-region" => match value.trim().to_ascii_lowercase().as_str() {
             "drag" => style.drag_region = true,
             "no-drag" => style.drag_region = false,
             _ => {}
         },
         "pointer-events" => style.pointer_events = !value.trim().eq_ignore_ascii_case("none"),
-        "user-select" | "-webkit-user-select" => {
+        "user-select" => {
             style.selectable = !value.trim().eq_ignore_ascii_case("none");
         }
         "forced-color-adjust" => {
@@ -26352,17 +26339,17 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.text_decoration.mutate_l4(|data| data.skip_ink = skip);
             }
         }
-        "text-emphasis" | "-webkit-text-emphasis" => {
+        "text-emphasis" => {
             apply_emphasis_shorthand(&mut style.text_decoration, value, &parse_color);
         }
-        "text-emphasis-style" | "-webkit-text-emphasis-style" => {
+        "text-emphasis-style" => {
             if let Some(em_style) = parse_emphasis_style(value) {
                 style
                     .text_decoration
                     .mutate_l4(|data| data.emphasis_style = em_style);
             }
         }
-        "text-emphasis-color" | "-webkit-text-emphasis-color" => {
+        "text-emphasis-color" => {
             if value.trim().eq_ignore_ascii_case("currentcolor") {
                 style
                     .text_decoration
@@ -26373,7 +26360,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                     .mutate_l4(|data| data.emphasis_color = Some(color));
             }
         }
-        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
+        "text-emphasis-position" => {
             if let Some(pos) = parse_emphasis_position(value) {
                 style
                     .text_decoration
@@ -26470,7 +26457,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.text_wrap_style = wrap_style;
             }
         }
-        "hyphens" | "-webkit-hyphens" | "-moz-hyphens" => {
+        "hyphens" => {
             if let Some(hyphens) = Hyphens::parse(value) {
                 style.hyphens = hyphens;
             }
@@ -26489,7 +26476,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 _ => {}
             }
         }
-        "overflow-wrap" | "word-wrap" => {
+        "overflow-wrap" => {
             style.overflow_wrap = match value.trim().to_ascii_lowercase().as_str() {
                 "anywhere" => OverflowWrap::Anywhere,
                 "break-word" => OverflowWrap::BreakWord,
@@ -26497,7 +26484,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 _ => style.overflow_wrap,
             };
         }
-        "appearance" | "-webkit-appearance" | "-moz-appearance" => {
+        "appearance" => {
             style.appearance_none = value.trim().eq_ignore_ascii_case("none");
         }
         "accent-color" => {
@@ -26700,21 +26687,6 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "widows" => {
             if let Some(lines) = parse_positive_u16(value) {
                 style.widows = lines;
-            }
-        }
-        "page-break-before" => {
-            if let Some(edge) = BreakEdge::parse_legacy_page_break(value) {
-                style.break_before = edge;
-            }
-        }
-        "page-break-after" => {
-            if let Some(edge) = BreakEdge::parse_legacy_page_break(value) {
-                style.break_after = edge;
-            }
-        }
-        "page-break-inside" => {
-            if let Some(inside) = BreakInside::parse_legacy_page_break(value) {
-                style.break_inside = inside;
             }
         }
         "page" => {
@@ -26948,7 +26920,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.background_clip_text = false;
             }
         }
-        "background-clip" | "-webkit-background-clip" => {
+        "background-clip" => {
             match value
                 .split(',')
                 .next()
@@ -26980,7 +26952,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.backgrounds = Some(list);
             }
         }
-        "mask" | "-webkit-mask" => {
+        "mask" => {
             if value.trim().eq_ignore_ascii_case("none") {
                 style.masks = None;
                 style.svg.set_mask_url(0);
@@ -26992,21 +26964,8 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.svg.set_mask_url(0);
             }
         }
-        "mask-image"
-        | "mask-size"
-        | "mask-position"
-        | "mask-repeat"
-        | "mask-mode"
-        | "mask-composite"
-        | "mask-clip"
-        | "mask-origin"
-        | "-webkit-mask-image"
-        | "-webkit-mask-size"
-        | "-webkit-mask-position"
-        | "-webkit-mask-repeat"
-        | "-webkit-mask-composite"
-        | "-webkit-mask-clip"
-        | "-webkit-mask-origin" => {
+        "mask-image" | "mask-size" | "mask-position" | "mask-repeat" | "mask-mode"
+        | "mask-composite" | "mask-clip" | "mask-origin" => {
             if let Some(list) = edit_mask_layers(style.masks, style.svg.mask_url(), property, value)
             {
                 style.masks = Some(list);
@@ -27331,19 +27290,15 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 _ => AlignContent::Stretch,
             };
         }
-        "gap" | "grid-gap" => {
+        "gap" => {
             let mut parts = split_words(value).into_iter().filter_map(parse_gap_length);
             if let Some(row) = parts.next() {
                 style.row_gap = row;
                 style.gap = parts.next().unwrap_or(row);
             }
         }
-        "row-gap" | "grid-row-gap" => {
-            style.row_gap = parse_gap_length(value).unwrap_or(style.row_gap)
-        }
-        "column-gap" | "grid-column-gap" => {
-            style.gap = parse_gap_length(value).unwrap_or(style.gap)
-        }
+        "row-gap" => style.row_gap = parse_gap_length(value).unwrap_or(style.row_gap),
+        "column-gap" => style.gap = parse_gap_length(value).unwrap_or(style.gap),
         "flex-shrink" => {
             style.flex_shrink = parse_number(value).unwrap_or(style.flex_shrink).max(0.0);
         }
@@ -28814,8 +28769,8 @@ fn covering_shorthands(property: &str) -> &'static [&'static str] {
         "border-bottom-color" => &["border-color", "border-bottom", "border"],
         "border-left-color" => &["border-color", "border-left", "border"],
         "outline-width" | "outline-color" => &["outline"],
-        "row-gap" => &["grid-row-gap", "gap", "grid-gap"],
-        "column-gap" => &["grid-column-gap", "gap", "grid-gap"],
+        "row-gap" => &["gap"],
+        "column-gap" => &["gap"],
         "flex-grow" | "flex-shrink" | "flex-basis" => &["flex"],
         "background-color" | "background-image" | "background-position" | "background-size" => {
             &["background"]
@@ -29404,7 +29359,7 @@ fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static
             let (width, color) = extract_border_side_parts(value)?;
             Some(vec![("outline-width", width), ("outline-color", color)])
         }
-        "gap" | "grid-gap" => {
+        "gap" => {
             let words = split_words(value);
             let row = *words.first()?;
             let col = *words.get(1).unwrap_or(&row);
@@ -29579,9 +29534,7 @@ fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str)
                 None
             }
         }
-        "grid-row-gap" => Some(value.trim().to_string()),
-        "grid-column-gap" => Some(value.trim().to_string()),
-        "gap" | "grid-gap" => {
+        "gap" => {
             let words = split_words(value);
             let row = *words.first()?;
             let col = *words.get(1).unwrap_or(&row);
@@ -29912,6 +29865,7 @@ fn resolve_transition_targets(
     mode: WritingMode,
     rtl: bool,
 ) -> Option<[Option<AnimatableProperty>; 2]> {
+    let name = crate::properties::standard(name);
     if let Some(parsed) = AnimatableProperty::parse(name) {
         return Some([Some(parsed), None]);
     }

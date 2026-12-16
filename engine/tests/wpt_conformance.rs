@@ -6822,7 +6822,7 @@ mod text_wrap_hyphens_and_anywhere {
         let _ = render_frame(&mut host);
         assert_eq!(
             text_of(&mut host, "out"),
-            "true,true,true,true,false,true,true,false,true,true,true,true,true,false,true,true,77"
+            "true,true,true,true,false,true,true,false,true,true,true,true,false,false,true,true,77"
         );
     }
 

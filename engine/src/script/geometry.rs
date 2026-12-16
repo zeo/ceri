@@ -3412,18 +3412,17 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             WindowMethod::PropertyValue(lazy_node) => {
-                let name = self.coerce_string(first)?;
+                let mut lookup = self.coerce_string(first)?;
+                if !lookup.starts_with("--") {
+                    lookup.make_ascii_lowercase();
+                    lookup = crate::properties::standard(&lookup).to_string();
+                }
                 if let Some((node, pseudo)) = lazy_node {
                     let value = self
-                        .live_computed_property(node, pseudo, &name)
+                        .live_computed_property(node, pseudo, &lookup)
                         .unwrap_or_default();
                     return Ok(Value::String(value.into()));
                 }
-                let lookup = if name.starts_with("--") {
-                    name
-                } else {
-                    name.to_ascii_lowercase()
-                };
                 let value = match &this {
                     Value::Object(object) => {
                         if let Some(proxy) = proxy_of(object)
@@ -3523,7 +3522,7 @@ impl ScriptRuntime {
                         });
                     }
                     if let Some(css_name) = known_css_property_key(key_str) {
-                        return Ok(match self.live_computed_property(node, pseudo, &css_name) {
+                        return Ok(match self.live_computed_property(node, pseudo, css_name) {
                             Some(value) => Value::String(value.into()),
                             None => Value::Undefined,
                         });
@@ -4265,27 +4264,13 @@ pub(super) fn kebab_case(property: &str) -> String {
     result
 }
 
-fn known_css_property_key(key: &str) -> Option<String> {
-    if key.is_empty()
-        || key == "length"
-        || key.starts_with("@@")
-        || key.as_bytes()[0].is_ascii_digit()
-    {
-        return None;
-    }
-    let css = if key.bytes().any(|b| b.is_ascii_uppercase()) {
-        if key.contains('-') {
-            return None;
-        }
-        kebab_case(key)
-    } else {
-        key.to_string()
-    };
-    let known = COMPUTED.contains(&css.as_str())
+fn known_css_property_key(key: &str) -> Option<&'static str> {
+    let css = crate::properties::scripted(key)?.name;
+    let known = COMPUTED.contains(&css)
         || DERIVED_SHORTHANDS.iter().any(|&(name, _)| name == css)
         || PLAIN.iter().any(|&(name, _)| name == css)
         || INHERITED.iter().any(|&(name, _)| name == css)
-        || LOGICAL.contains(&css.as_str());
+        || LOGICAL.contains(&css);
     known.then_some(css)
 }
 

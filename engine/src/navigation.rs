@@ -17147,6 +17147,31 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn an_old_property_name_stands_for_the_property_it_became() {
+        let mut browser = scrolling_page(
+            "<style>
+                b { display: block; width: 10px; -webkit-transform: translate(5px); -webkit-box-shadow: 0 0 1px red;
+                    -webkit-transition: -webkit-transform 1s; page-break-before: always; page-break-after: page;
+                    -webkit-mask-composite: source-out; mask-composite: source-in; -webkit-hyphens: none }
+            </style><b></b>",
+        );
+        assert_eq!(
+            browser.evaluate_script(
+                "{ const style = getComputedStyle(document.querySelector('b'));
+                [style.transform, style.webkitTransform, style.WebkitTransform, style['-webkit-transform'],
+                    style.getPropertyValue('-WEBKIT-transform'), style.boxShadow !== 'none', style.breakBefore,
+                    style.breakAfter, style.maskComposite, style.hyphens, style.webkitTransitionDuration,
+                    CSS.supports('-webkit-transform', 'none'), CSS.supports('-webkit-transform', '3px'),
+                    CSS.supports('page-break-after', 'column'), CSS.supports('-webkit-hyphens', 'none')].join('|') }"
+            ),
+            Ok(
+                "matrix(1, 0, 0, 1, 5, 0)|matrix(1, 0, 0, 1, 5, 0)|matrix(1, 0, 0, 1, 5, 0)|matrix(1, 0, 0, 1, 5, 0)|matrix(1, 0, 0, 1, 5, 0)|true|page|auto|subtract|manual|1s|true|false|false|false"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn an_absolute_box_aligns_between_its_insets_and_in_its_grid_area() {
         let mut browser = scrolling_page(
             "<style>

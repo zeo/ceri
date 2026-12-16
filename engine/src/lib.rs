@@ -345,6 +345,7 @@ mod png;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
 mod presenter;
 pub mod profile;
+mod properties;
 mod range;
 #[cfg(test)]
 mod replay;
