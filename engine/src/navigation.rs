@@ -16950,6 +16950,111 @@ rustup</i></span></p>
         browser
     }
 
+    // every expectation here is what chromium answers
+    #[test]
+    fn computed_shorthands_are_built_from_their_longhands() {
+        let mut browser = scrolling_page(
+            "<style>div { margin: 1px 2px 3px 4px; padding: 1em 2em; border: 2px solid red; border-radius: 10px 5px; flex-flow: column wrap; columns: 3 100px; column-rule: 2px solid red } p { margin: 0; border-top: 1px solid red; border-radius: 10px / 20px; list-style: square inside; font: italic bold 20px/1.5 Arial; text-decoration: underline wavy red 2px; grid-area: 2 / span 2; background: #123456 }</style><div id=a></div><p id=b></p><input id=c><button id=d></button>",
+        );
+        let mut read = |id: &str, names: &str| {
+            browser
+                .evaluate_script(&format!(
+                    "{{ const s = getComputedStyle($('{id}')); '{names}'.split(' ').map((name) => s[name]).join(' | ') }}"
+                ))
+                .expect("styles read")
+        };
+        assert_eq!(
+            read(
+                "a",
+                "margin padding border borderTop borderRadius marginBlock borderInline outline inset flexFlow columns columnRule"
+            ),
+            "1px 2px 3px 4px | 16px 32px | 2px solid rgb(255, 0, 0) | 2px solid rgb(255, 0, 0) | 10px 5px | 1px 3px | 2px solid rgb(255, 0, 0) | 3px none rgb(0, 0, 0) | auto | column wrap | 100px 3 | 2px solid rgb(255, 0, 0)"
+        );
+        assert_eq!(
+            read(
+                "b",
+                "margin border borderWidth borderRadius listStyle font textDecoration gridArea gridRow background"
+            ),
+            "0px |  | 1px 0px 0px | 10px / 20px | inside none square | italic 700 20px / 30px Arial | underline 2px wavy rgb(255, 0, 0) | 2 / span 2 | 2 | rgb(18, 52, 86) none repeat scroll 0% 0% / auto padding-box border-box"
+        );
+        assert_eq!(
+            read("c", "border padding"),
+            "2px inset rgb(118, 118, 118) | 1px 2px"
+        );
+        assert_eq!(
+            read("d", "border padding"),
+            "2px outset rgb(0, 0, 0) | 1px 6px"
+        );
+    }
+
+    #[test]
+    fn a_control_keeps_its_own_look_until_a_page_restyles_it() {
+        let browser = scrolling_page(
+            "<input id=field><button id=button>b</button><select id=select><option>a</select><input id=off disabled>
+             <input id=red style='border-color: red'><button id=blue style='background: blue'>b</button><input id=bare style='appearance: none'>",
+        );
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let layout = browser.layout(viewport).expect("layout");
+        let document = browser.document().expect("document");
+        let look = |id: &str| {
+            let node = document.borrow().find_element_by_id(id).expect("control");
+            let found = find_node_box(layout.body(), node).expect("box");
+            (
+                found.radii[0].0,
+                found.border.colors[0],
+                found.border.widths.top,
+            )
+        };
+        let gray = Color::opaque(118, 118, 118);
+        assert_eq!(look("field"), (2.0, gray, 2.0));
+        assert_eq!(look("button"), (3.0, gray, 2.0));
+        assert_eq!(look("select"), (2.0, gray, 1.0));
+        assert_eq!(look("off"), (2.0, Color::rgba(118, 118, 118, 77), 2.0));
+        assert_eq!(look("red"), (0.0, Color::opaque(255, 0, 0), 2.0));
+        assert_eq!(look("blue"), (0.0, Color::BLACK, 2.0));
+        assert_eq!(look("bare"), (0.0, gray, 2.0));
+    }
+
+    // the engine's test font is 12px a character at 16px
+    #[test]
+    fn controls_are_sized_by_their_text_and_stand_on_its_baseline() {
+        let mut browser = scrolling_page(
+            "<style>input, select, textarea { font: 16px Arial }</style>
+             <select id=closed><option>a<option>abc</select><select id=one multiple size=1><option>abc</select>
+             <select id=list multiple><option>a<option>abc</select><select id=three size=3><option>abc</select>
+             <input id=wide style='padding: 10px 20px'><input id=narrow size=5 style='padding: 10px 20px'>
+             <div style='height: 60px'><textarea id=area></textarea><i id=base style='display: inline-block'></i></div>",
+        );
+        let mut read = |script: &str| browser.evaluate_script(script).expect("sizes read");
+        assert_eq!(
+            read(
+                "[$('closed').offsetWidth - $('closed').clientWidth, $('closed').offsetWidth, $('one').offsetWidth].join()"
+            ),
+            "2,58,58"
+        );
+        assert_eq!(
+            read("(($('list').offsetHeight - 2) / ($('three').offsetHeight - 2)).toFixed(3)"),
+            "1.333"
+        );
+        assert_eq!(
+            read("$('wide').offsetWidth - $('narrow').offsetWidth"),
+            "180"
+        );
+        assert_eq!(
+            read("[$('wide').offsetWidth - $('wide').clientWidth, $('wide').clientLeft].join()"),
+            "44,22"
+        );
+        assert_eq!(
+            read(
+                "$('area').getBoundingClientRect().bottom - $('base').getBoundingClientRect().bottom"
+            ),
+            "0"
+        );
+    }
+
     // every expectation in these is what chromium answers
     #[test]
     fn a_scroller_counts_its_text_and_what_overflows_inside_it() {
@@ -19296,7 +19401,7 @@ c</pre>
                 button:hover { background: #ff0000; }
                 button:focus { border: 3px solid #00ff00; }
                 input { display: block; width: 24px; height: 24px; background: #111111; }
-                input:checked { background: #0000ff; }
+                input:checked { appearance: none; background: #0000ff; }
             </style>
             <button id="go">go</button><input id="check" type="checkbox">"##,
         ));

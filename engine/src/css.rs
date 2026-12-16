@@ -25987,9 +25987,9 @@ dd { margin-left: 40px }
 table { border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: initial }
 td, th { padding: 1px }
 hr { margin: 0.5em auto; border-style: inset; border-width: 1px; color: gray; overflow: hidden }
-fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0 }
+fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #f0f0f0 }
 legend { padding-left: 2px; padding-right: 2px }
-iframe { border: 2px inset }
+iframe { display: inline-block; width: 300px; height: 150px; border: 2px inset }
 video { object-fit: contain }
 audio:not([controls]) { display: none }
 dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]) { display: none }
@@ -25999,15 +25999,17 @@ dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: ca
 dialog:modal::backdrop { display: block; position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.1) }
 input, button, select, textarea { font-style: normal; font-weight: 400; font-size: 13.3333px; line-height: normal; font-family: Arial; color: black; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; margin: 0 }
 input, textarea, select, button, meter, progress { display: inline-block; cursor: default }
-input:not([type]), input[type="text" i], input[type="search" i], input[type="email" i], input[type="url" i], input[type="tel" i], input[type="password" i], input[type="number" i], input[type="date" i], input[type="datetime-local" i], input[type="month" i], input[type="week" i], input[type="time" i], textarea {
-  padding: 1px 2px; border: 1px solid #767676; border-radius: 2px; background-color: white; cursor: text
+input:not([type]), input[type="text" i], input[type="search" i], input[type="email" i], input[type="url" i], input[type="tel" i], input[type="password" i], input[type="number" i], input[type="date" i], input[type="datetime-local" i], input[type="month" i], input[type="week" i], input[type="time" i] {
+  padding: 1px 2px; border: 2px -ceri-field #767676; background-color: white; cursor: text
 }
-textarea { padding: 2px; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word }
+textarea { padding: 2px; border: 1px -ceri-line #767676; background-color: white; cursor: text; font-family: monospace; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word }
 svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden }
-button, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="file" i]::file-selector-button, select {
-  padding: 1px 6px; border: 1px solid #767676; border-radius: 3px; background-color: #efefef; text-align: center
+button, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="file" i]::file-selector-button {
+  padding: 1px 6px; border: 2px -ceri-button black; background-color: #f0f0f0; text-align: center
 }
-select { padding: 1px 20px 1px 4px; text-align: start; background-color: white }
+input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="file" i], select { white-space: pre }
+select { padding: 0; border: 1px -ceri-line #767676; background-color: white; overflow: clip }
+select[multiple]:not([size]), select[size]:not([size=""], [size="0"], [size="1"]) { border-style: solid; border-radius: 2px; overflow: hidden auto; scrollbar-gutter: stable; white-space: nowrap }
 button, select, meter, progress, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="color" i], input[type="search" i] { box-sizing: border-box }
 [popover]:not(:popover-open):not(dialog[open]) { display: none }
 [popover]:popover-open { overlay: auto }
@@ -26018,19 +26020,28 @@ button, select, meter, progress, input[type="button" i], input[type="submit" i],
 ::view-transition-image-pair(*) { display: block; position: absolute; inset: 0; isolation: isolate; animation-duration: inherit; animation-fill-mode: inherit }
 ::view-transition-old(*), ::view-transition-new(*) { display: block; position: absolute; inset: 0; width: 100%; height: 100%; animation-duration: inherit; animation-fill-mode: inherit; mix-blend-mode: plus-lighter }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas }
-input[type="checkbox" i], input[type="radio" i] { box-sizing: border-box; width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 1px solid #767676; border-radius: 2px; background-color: white }
-input[type="radio" i] { border-radius: 50%; margin: 3px 3px 0 5px }
+input[type="checkbox" i], input[type="radio" i] { box-sizing: border-box; width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0 }
+input[type="radio" i] { margin: 3px 3px 0 5px }
 input[type="range" i] { width: 129px; height: 16px; margin: 2px; padding: 0; border: none; background-color: transparent }
 input[type="range" i]::-webkit-slider-runnable-track, input[type="range" i]::-webkit-slider-thumb { display: block; box-sizing: border-box }
-input[type="color" i] { width: 50px; height: 27px; padding: 1px 2px; border: 1px solid #767676; border-radius: 2px; background-color: #efefef }
+input[type="color" i] { width: 50px; height: 27px; padding: 1px 2px; border: 1px -ceri-line black; background-color: #f0f0f0 }
 input[type="file" i] { padding: 0; border: none }
-progress { width: 10em; height: 1em; border-radius: 0.5em; background-color: #efefef; border: 1px solid #c0c0c0; overflow: hidden }
-meter { width: 5em; height: 1em; border-radius: 0.5em; background-color: #efefef; border: 1px solid #c0c0c0; overflow: hidden }
+progress { width: 10em; height: 1em; vertical-align: -0.2em }
+meter { width: 5em; height: 1em; vertical-align: -0.2em }
 option, optgroup { display: block }
+option { min-height: 1.2em; padding: 0 2px 1px; white-space: nowrap }
+option:disabled { color: #6d6d6d }
+select:is([multiple]:not([size]), [size]:not([size=""], [size="0"], [size="1"])) option:checked { background-color: #767676; color: white }
+optgroup { font-weight: bold }
+optgroup::before { content: attr(label); display: block; min-height: 1.2em; padding: 0 2px 1px }
+optgroup > option { padding-left: 20px; font-weight: normal }
 input::placeholder, textarea::placeholder { color: #757575 }
-input:disabled, button:disabled, select:disabled, textarea:disabled { color: #6d6d6d; cursor: default }
-button:disabled, select:disabled, input[type="button" i]:disabled, input[type="submit" i]:disabled, input[type="reset" i]:disabled { background-color: #f4f4f4; border-color: #c4c4c4 }
-select:disabled { opacity: 0.7 }
+input:disabled, textarea:disabled { color: #545454; cursor: default; background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3) }
+input[type="file" i]:disabled, input[type="range" i]:disabled { background-color: transparent }
+button:disabled, input[type="button" i]:disabled, input[type="submit" i]:disabled, input[type="reset" i]:disabled, input[type="color" i]:disabled {
+  color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3)
+}
+select:disabled { color: #6d6d6d; border-color: rgba(118, 118, 118, 0.3); opacity: 0.7 }
 q::before { content: open-quote }
 q::after { content: close-quote }
 "#;
@@ -29228,6 +29239,66 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                 ("grid-column-start", column_start),
                 ("grid-row-end", row_end),
                 ("grid-column-end", column_end),
+            ])
+        }
+        "flex-flow" => {
+            let words = split_words(value);
+            let (wrap, direction): (Vec<_>, Vec<_>) = words
+                .into_iter()
+                .partition(|word| word.to_ascii_lowercase().contains("wrap"));
+            let one =
+                |words: Vec<&str>, initial: &str| words.first().unwrap_or(&initial).to_string();
+            Some(vec![
+                ("flex-direction", one(direction, "row")),
+                ("flex-wrap", one(wrap, "nowrap")),
+            ])
+        }
+        "columns" => {
+            let words = split_words(value);
+            let mut named = words
+                .into_iter()
+                .filter(|word| !word.eq_ignore_ascii_case("auto"));
+            let (mut width, mut count) = ("auto", "auto");
+            for word in &mut named {
+                match word.parse::<u32>() {
+                    Ok(_) => count = word,
+                    Err(_) => width = word,
+                }
+            }
+            Some(vec![
+                ("column-width", width.to_string()),
+                ("column-count", count.to_string()),
+            ])
+        }
+        "column-rule" => {
+            let (mut width, mut style, mut color) = ("3px", "none", "currentcolor");
+            for word in split_words(value) {
+                if BorderStyle::parse(word).is_some() {
+                    style = word;
+                } else if parse_line_width(word).is_some() {
+                    width = word;
+                } else {
+                    color = word;
+                }
+            }
+            Some(vec![
+                ("column-rule-width", width.to_string()),
+                ("column-rule-style", style.to_string()),
+                ("column-rule-color", color.to_string()),
+            ])
+        }
+        "text-emphasis" => {
+            let (color, style): (Vec<_>, Vec<_>) = split_words(value)
+                .into_iter()
+                .partition(|word| Color::parse(word).is_some());
+            let style = match style.is_empty() {
+                true => "none".to_string(),
+                false => style.join(" "),
+            };
+            let color = color.first().unwrap_or(&"currentcolor").to_string();
+            Some(vec![
+                ("text-emphasis-style", style),
+                ("text-emphasis-color", color),
             ])
         }
         "place-items" => pair("align-items", "justify-items"),

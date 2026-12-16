@@ -15,6 +15,11 @@ pub enum BorderStyle {
     Ridge,
     Inset,
     Outset,
+    // the borders of the default sheet's controls: an inset field, an outset button and a solid
+    // line, which draw the engine's own look until a page restyles the control
+    Field,
+    Button,
+    Line,
 }
 
 impl BorderStyle {
@@ -30,22 +35,35 @@ impl BorderStyle {
             "ridge" => Self::Ridge,
             "inset" => Self::Inset,
             "outset" => Self::Outset,
+            "-ceri-field" => Self::Field,
+            "-ceri-button" => Self::Button,
+            "-ceri-line" => Self::Line,
             _ => return None,
         })
+    }
+
+    // the style css knows a control's border by
+    pub(crate) fn plain(self) -> Self {
+        match self {
+            Self::Field => Self::Inset,
+            Self::Button => Self::Outset,
+            Self::Line => Self::Solid,
+            style => style,
+        }
     }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Hidden => "hidden",
-            Self::Solid => "solid",
+            Self::Solid | Self::Line => "solid",
             Self::Dashed => "dashed",
             Self::Dotted => "dotted",
             Self::Double => "double",
             Self::Groove => "groove",
             Self::Ridge => "ridge",
-            Self::Inset => "inset",
-            Self::Outset => "outset",
+            Self::Inset | Self::Field => "inset",
+            Self::Outset | Self::Button => "outset",
         }
     }
 }
@@ -74,6 +92,43 @@ impl BorderSide {
         let scale = crate::font::device_scale();
         (self.width * scale).floor().max(1.0) / scale
     }
+}
+
+const CONTROL_GRAY: Color = Color::opaque(118, 118, 118);
+const CONTROL_FACE: Color = Color::opaque(240, 240, 240);
+// the default sheet's border, line color and background for each kind of control, and the
+// radius its corners then get: a field, a button, a select or textarea, and a color input
+const CONTROL_LOOKS: [(BorderStyle, f32, Color, Color, f32); 4] = [
+    (BorderStyle::Field, 2.0, CONTROL_GRAY, Color::WHITE, 2.0),
+    (BorderStyle::Button, 2.0, Color::BLACK, CONTROL_FACE, 3.0),
+    (BorderStyle::Line, 1.0, CONTROL_GRAY, Color::WHITE, 2.0),
+    (BorderStyle::Line, 1.0, Color::BLACK, CONTROL_FACE, 3.0),
+];
+// the line and the fill of a disabled control
+pub(crate) const DISABLED_LOOK: (Color, Color) = (
+    Color::rgba(118, 118, 118, 77),
+    Color::rgba(239, 239, 239, 77),
+);
+
+// the corner radius and the line color of a control whose border and background a page has left
+// as the default sheet sets them
+pub(crate) fn control_look(style: &Style) -> Option<(f32, Color)> {
+    let side = style.border[0];
+    let color = side.color.filter(|_| {
+        !style.appearance_none
+            && style.border.iter().all(|other| *other == side)
+            && style.border_radius == SQUARE_CORNERS
+            && style.layers().is_empty()
+    })?;
+    let disabled =
+        color == DISABLED_LOOK.0 && [DISABLED_LOOK.1, Color::WHITE].contains(&style.background);
+    CONTROL_LOOKS
+        .iter()
+        .find(|look| {
+            (look.0, look.1) == (side.style, side.width)
+                && (disabled || (look.2, look.3) == (color, style.background))
+        })
+        .map(|look| (look.4, if disabled { color } else { CONTROL_GRAY }))
 }
 
 // an outline draws outside the border box and takes no space

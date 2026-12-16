@@ -7282,6 +7282,50 @@ struct BorderSpot {
     length: f32,
 }
 
+// the lit and the shaded color of a carved border, as blink picks them: black, which can get no
+// darker, is lightened for both, and a color near white keeps its own for the lit one
+fn edge_colors(color: Color) -> (Color, Color) {
+    let [red, green, blue] = [color.red, color.green, color.blue];
+    let brightest = f32::from(red.max(green).max(blue)) / 255.0;
+    let scaled = |color: Color, factor: f32| {
+        let part = |value: u8| (f32::from(value) / 255.0 * factor * 255.999).min(255.0) as u8;
+        Color {
+            red: part(color.red),
+            green: part(color.green),
+            blue: part(color.blue),
+            ..color
+        }
+    };
+    let lighter = |color: Color| {
+        let brightest = f32::from(color.red.max(color.green).max(color.blue)) / 255.0;
+        if brightest == 0.0 {
+            return Color {
+                red: 84,
+                green: 84,
+                blue: 84,
+                ..color
+            };
+        }
+        scaled(color, (brightest + 0.33).min(1.0) / brightest)
+    };
+    let distance = |from: i32| {
+        [red, green, blue]
+            .map(|value| (i32::from(value) - from).pow(2))
+            .iter()
+            .sum::<i32>()
+    };
+    if distance(0) <= 3 * 32 * 32 {
+        let shade = lighter(color);
+        return (lighter(shade), shade);
+    }
+    let lit = if distance(255) > 3 * 25 * 25 {
+        lighter(color)
+    } else {
+        color
+    };
+    (lit, scaled(color, (brightest - 0.33).max(0.0) / brightest))
+}
+
 // the color and pattern coverage a border style gives one pixel of a side
 fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot) -> (Color, f32) {
     let BorderSpot {
@@ -7290,11 +7334,11 @@ fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot)
         width,
         length,
     } = spot;
-    let shade = Color {
-        red: (u16::from(color.red) * 2 / 3) as u8,
-        green: (u16::from(color.green) * 2 / 3) as u8,
-        blue: (u16::from(color.blue) * 2 / 3) as u8,
-        ..color
+    let (color, shade) = match style {
+        BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge => {
+            edge_colors(color)
+        }
+        _ => (color, color),
     };
     // light falls on the bottom and right of an outset box
     let lit = side == 1 || side == 2;
@@ -7361,6 +7405,23 @@ fn paint_border(
     if border.is_none() {
         return;
     }
+    let look = border.styles[0];
+    if look != look.plain() {
+        // the look of a control is a line a pixel wide however much room its border takes
+        let widths = ResolvedEdges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        };
+        let line = BoxBorder {
+            widths,
+            styles: [BorderStyle::Solid; 4],
+            colors: border.colors,
+        };
+        paint_border(canvas, outer, outer.inset(widths), &line, opacity, clip);
+        return;
+    }
     let widths = border.widths;
     let sides = BorderSides {
         widths: [widths.top, widths.right, widths.bottom, widths.left],
@@ -7416,42 +7477,75 @@ fn paint_control(
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    let point = |x: f32, y: f32| (rect.x + rect.width * x, rect.y + rect.height * y);
     let round = |radius: f32| [(radius, radius); 4];
+    let line = ResolvedEdges {
+        top: 1.0,
+        right: 1.0,
+        bottom: 1.0,
+        left: 1.0,
+    };
+    // the frame of a checkbox or radio button, and what is inside its line
+    let mut frame = |(fill, edge): (Color, Color), radius: f32| {
+        let size = rect.width.min(rect.height);
+        let square = Rect {
+            x: rect.x + (rect.width - size) / 2.0,
+            y: rect.y + (rect.height - size) / 2.0,
+            width: size,
+            height: size,
+        };
+        let outer = Shape::from_rect(square, round(radius.min(size / 2.0)));
+        let border = BoxBorder {
+            widths: line,
+            styles: [BorderStyle::Solid; 4],
+            colors: [edge; 4],
+        };
+        let fill = Paint::Solid(fill.scale_alpha(opacity));
+        canvas.fill_shape(outer, &fill, clip);
+        paint_border(canvas, outer, outer.inset(line), &border, opacity, clip);
+        Rect {
+            x: square.x + 1.0,
+            y: square.y + 1.0,
+            width: (size - 2.0).max(0.0),
+            height: (size - 2.0).max(0.0),
+        }
+    };
     match control {
         ControlPaint::Checkbox {
-            indeterminate: true,
-            ..
+            checked,
+            indeterminate,
+            colors,
         } => {
-            let white = Color::WHITE.scale_alpha(opacity);
-            let stroke = (rect.width * 0.14).max(1.5);
-            canvas.fill_segment((point(0.25, 0.5), point(0.75, 0.5)), stroke, white, clip);
-        }
-        ControlPaint::Checkbox { checked: true, .. } => {
-            let white = Color::WHITE.scale_alpha(opacity);
-            let stroke = (rect.width * 0.14).max(1.5);
-            canvas.fill_segment((point(0.22, 0.52), point(0.42, 0.72)), stroke, white, clip);
-            canvas.fill_segment((point(0.42, 0.72), point(0.8, 0.3)), stroke, white, clip);
-        }
-        ControlPaint::Radio {
-            checked: true,
-            accent,
-        } => {
-            let size = rect.width.min(rect.height) * 0.5;
-            let dot = Rect {
-                x: rect.x + (rect.width - size) / 2.0,
-                y: rect.y + (rect.height - size) / 2.0,
-                width: size,
-                height: size,
+            let inner = frame(colors, 2.0);
+            let point = |x: f32, y: f32| (inner.x + inner.width * x, inner.y + inner.height * y);
+            let strokes: &[_] = match (indeterminate, checked) {
+                (true, _) => &[(point(0.25, 0.5), point(0.75, 0.5))],
+                (_, true) => &[
+                    (point(0.22, 0.52), point(0.42, 0.72)),
+                    (point(0.42, 0.72), point(0.8, 0.3)),
+                ],
+                _ => &[],
             };
-            canvas.fill_shape(
-                Shape::from_rect(dot, round(size / 2.0)),
-                &Paint::Solid(accent.scale_alpha(opacity)),
-                clip,
-            );
+            let stroke = (inner.width * 0.14).max(1.5);
+            for &ends in strokes {
+                canvas.fill_segment(ends, stroke, Color::WHITE.scale_alpha(opacity), clip);
+            }
+        }
+        ControlPaint::Radio { checked, colors } => {
+            let inner = frame(colors, f32::INFINITY);
+            if checked {
+                let size = inner.width * 0.5;
+                let dot = Rect {
+                    x: inner.x + (inner.width - size) / 2.0,
+                    y: inner.y + (inner.height - size) / 2.0,
+                    width: size,
+                    height: size,
+                };
+                let dot = Shape::from_rect(dot, round(size / 2.0));
+                canvas.fill_shape(dot, &Paint::Solid(colors.1.scale_alpha(opacity)), clip);
+            }
         }
         ControlPaint::Select { color } => {
-            let center = (rect.x + rect.width - 11.0, rect.y + rect.height / 2.0);
+            let center = (rect.x + rect.width - 8.0, rect.y + rect.height / 2.0);
             let color = color.scale_alpha(opacity);
             canvas.fill_segment(
                 ((center.0 - 4.0, center.1 - 2.0), (center.0, center.1 + 2.0)),
@@ -7531,12 +7625,32 @@ fn paint_control(
                 clip,
             );
         }
-        ControlPaint::Progress {
-            fraction: Some(fraction),
-            accent,
-        } => fill_bar(canvas, rect, fraction, accent.scale_alpha(opacity), clip),
+        ControlPaint::Progress { fraction, accent } => {
+            let edge = accent.mix(Color::opaque(117, 117, 117), 0.5);
+            let span = fraction.map_or((0.01, 0.21), |fraction| (0.0, fraction));
+            paint_bar(canvas, rect, span, (accent, edge), opacity, clip);
+        }
         ControlPaint::Meter { fraction, color } => {
-            fill_bar(canvas, rect, fraction, color.scale_alpha(opacity), clip);
+            let edge = Color::opaque(178, 178, 178);
+            paint_bar(canvas, rect, (0.0, fraction), (color, edge), opacity, clip);
+        }
+        ControlPaint::Swatch(color) => {
+            let well = Rect {
+                x: rect.x + 5.0,
+                y: rect.y + 6.0,
+                width: (rect.width - 10.0).max(0.0),
+                height: (rect.height - 12.0).max(0.0),
+            };
+            let edge = Paint::Solid(Color::opaque(119, 119, 119).scale_alpha(opacity));
+            canvas.fill_shape(Shape::square(well), &edge, clip);
+            let inner = Rect {
+                x: well.x + 1.0,
+                y: well.y + 1.0,
+                width: (well.width - 2.0).max(0.0),
+                height: (well.height - 2.0).max(0.0),
+            };
+            let fill = Paint::Solid(color.scale_alpha(opacity));
+            canvas.fill_shape(Shape::square(inner), &fill, clip);
         }
         ControlPaint::FileButton { width } => {
             let button = Rect {
@@ -7573,18 +7687,45 @@ fn paint_control(
     }
 }
 
-// the filled part of a progress or meter bar, inside its rounded track
-fn fill_bar(canvas: &mut Canvas, rect: Rect, fraction: f32, color: Color, clip: Option<Rect>) {
-    let radius = rect.height / 2.0;
-    let bar = Rect {
-        width: rect.width * fraction.clamp(0.0, 1.0),
+// a progress or meter bar: a track 8px tall across the middle of its box, filled over a span
+fn paint_bar(
+    canvas: &mut Canvas,
+    rect: Rect,
+    (from, to): (f32, f32),
+    filled: (Color, Color),
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    let height = rect.height.min(8.0);
+    let track = Rect {
+        y: rect.y + (rect.height - height) / 2.0,
+        height,
         ..rect
     };
-    canvas.fill_shape(
-        Shape::from_rect(bar, [(radius, radius); 4]),
-        &Paint::Solid(color),
+    let mut bar = |(fill, edge): (Color, Color), clip: Option<Rect>| {
+        let outer = Shape::from_rect(track, [(height / 2.0, height / 2.0); 4]);
+        let inner = outer.inset(ResolvedEdges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        });
+        for (shape, color) in [(outer, edge), (inner, fill)] {
+            canvas.fill_shape(shape, &Paint::Solid(color.scale_alpha(opacity)), clip);
+        }
+    };
+    bar(
+        (Color::opaque(239, 239, 239), Color::opaque(178, 178, 178)),
         clip,
     );
+    let span = Rect {
+        x: track.x + track.width * from.clamp(0.0, 1.0),
+        width: track.width * (to - from).clamp(0.0, 1.0),
+        ..track
+    };
+    if let Some(span) = intersect_clip(clip, span) {
+        bar(filled, Some(span));
+    }
 }
 
 // an outline traces the border box, pushed out by its offset, and takes no space
@@ -15579,6 +15720,19 @@ fn glyph_rows(character: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
+    // the pairs edge draws a 2px inset border of each color with
+    #[test]
+    fn carved_borders_shade_one_edge_and_light_the_other() {
+        let gray = |value| Color::opaque(value, value, value);
+        assert_eq!(edge_colors(gray(118)), (gray(202), gray(33)));
+        assert_eq!(edge_colors(gray(240)), (gray(240), gray(156)));
+        assert_eq!(edge_colors(Color::BLACK), (gray(168), gray(84)));
+        assert_eq!(
+            edge_colors(Color::opaque(255, 0, 0)).0,
+            Color::opaque(255, 0, 0)
+        );
+    }
+
     #[test]
     fn a_background_with_only_a_ratio_fits_its_area() {
         let layer = |size: BackgroundSize| BackgroundLayer {

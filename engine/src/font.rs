@@ -305,6 +305,16 @@ impl FontFace {
         self.cap_height / self.units_per_em * size
     }
 
+    // how wide the box is that holds every glyph
+    fn widest_glyph(&self, size: f32) -> f32 {
+        let edge = |at: usize| {
+            self.table(b"head")
+                .and_then(|head| read_i16(&self.data, head + at).ok())
+                .map_or(0.0, f32::from)
+        };
+        (edge(40) - edge(36)) / self.units_per_em * size
+    }
+
     // normal line height, each part rounded to whole device pixels as blink's line spacing is
     pub fn line_height(&self, size: f32) -> f32 {
         [self.ascent, self.descent, self.line_gap]
@@ -1735,6 +1745,18 @@ impl FontSet {
             let mut cg = self.color_glyphs.borrow_mut();
             cg.clear();
             cg.shrink_to_fit();
+        }
+    }
+
+    // the average and the widest character a text field is sized by
+    pub(crate) fn field_widths(&self, stack: FontStack, style: FontStyle, size: f32) -> (f32, f32) {
+        let average = self.measure("x", stack, size, style);
+        match self.primary(stack, style) {
+            Some(face) => (
+                average.max(round_to_device(average)),
+                round_to_device(face.widest_glyph(size)),
+            ),
+            None => (average, average),
         }
     }
 

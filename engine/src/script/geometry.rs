@@ -1952,6 +1952,7 @@ impl ScriptRuntime {
                     rect,
                     client: part.client,
                     border: Default::default(),
+                    client_insets: (0.0, 0.0),
                     position: part.position,
                     scrollport: rect,
                     scroll_size: part.scroll_size,
@@ -2437,29 +2438,25 @@ impl ScriptRuntime {
                 let Some(geometry) = boxes().first().copied().filter(|found| !found.inline) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
-                let border = geometry.border;
+                let (border, (left, right)) = (geometry.border, geometry.client_insets);
                 number(match name {
-                    "clientWidth" => {
-                        (geometry.scrollport.width - border.left - border.right).max(0.0)
-                    }
+                    "clientWidth" => (geometry.scrollport.width - left - right).max(0.0),
                     "clientHeight" => {
                         (geometry.scrollport.height - border.top - border.bottom).max(0.0)
                     }
                     "clientTop" => border.top,
-                    _ => border.left,
+                    _ => left,
                 })
             }
             "scrollWidth" | "scrollHeight" => {
                 let Some(geometry) = boxes().first().copied().filter(|found| !found.inline) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
-                let border = geometry.border;
+                let (border, (left, right)) = (geometry.border, geometry.client_insets);
                 // the scroll size and scrollport both span the borders, which scrollWidth leaves out
                 number(
                     if name == "scrollWidth" {
-                        geometry.scroll_size.width.max(geometry.scrollport.width)
-                            - border.left
-                            - border.right
+                        geometry.scroll_size.width.max(geometry.scrollport.width) - left - right
                     } else {
                         geometry.scroll_size.height.max(geometry.scrollport.height)
                             - border.top

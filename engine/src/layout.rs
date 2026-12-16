@@ -509,11 +509,12 @@ pub(crate) enum ControlPaint {
     Checkbox {
         checked: bool,
         indeterminate: bool,
-        accent: Color,
+        // the fill and the line around it
+        colors: (Color, Color),
     },
     Radio {
         checked: bool,
-        accent: Color,
+        colors: (Color, Color),
     },
     // the arrow at the end of a closed select
     Select {
@@ -541,6 +542,8 @@ pub(crate) enum ControlPaint {
     FileButton {
         width: f32,
     },
+    // the color a color input holds
+    Swatch(Color),
 }
 
 // a border as painted: widths, and each side's style and color from the top clockwise
@@ -564,9 +567,17 @@ impl BoxBorder {
     };
 
     pub(crate) fn of(style: &Style) -> Self {
+        let widths = used_border(style);
+        if let Some((_, color)) = crate::border::control_look(style) {
+            return Self {
+                widths,
+                styles: style.border.map(|side| side.style),
+                colors: [color; 4],
+            };
+        }
         Self {
-            widths: used_border(style),
-            styles: style.border.map(|side| side.style),
+            widths,
+            styles: style.border.map(|side| side.style.plain()),
             colors: style.border.map(|side| side.color.unwrap_or(style.color)),
         }
     }
@@ -606,6 +617,13 @@ pub(crate) fn used_border(style: &Style) -> ResolvedEdges {
         right,
         bottom,
         left,
+    }
+}
+
+fn box_radii(style: &Style, rect: Rect, font_size: f32) -> [(f32, f32); 4] {
+    match crate::border::control_look(style) {
+        Some((radius, _)) => [(radius, radius); 4],
+        None => resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
     }
 }
 
@@ -6077,6 +6095,9 @@ pub(crate) struct BoxGeometry {
     // which is what a client rect reports
     pub(crate) client: Rect,
     pub(crate) border: ResolvedEdges,
+    // how far in from the border box's left and right sides the client width starts: past the
+    // border, and past the padding too in a one-line field, whose text scrolls inside it
+    pub(crate) client_insets: (f32, f32),
     pub(crate) position: Position,
     // the border box less any scrollbar, which client sizes start from
     pub(crate) scrollport: Rect,
@@ -6101,6 +6122,7 @@ impl BoxGeometry {
             rect,
             client: transformed_client_rect(rect, place.transform),
             border: ResolvedEdges::default(),
+            client_insets: (0.0, 0.0),
             position: Position::Static,
             scrollport: rect,
             scroll_size: Size {
@@ -7525,6 +7547,7 @@ fn walk_boxes(
                 rect: own,
                 client: transformed_client_rect(own, transform),
                 border: layout.border.widths,
+                client_insets: client_insets(layout),
                 position: layout.position,
                 scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
                 scroll_size: layout.scroll_content,
@@ -7604,6 +7627,14 @@ fn walk_text(
     }
 }
 
+fn client_insets(layout: &LayoutBox) -> (f32, f32) {
+    let border = layout.border.widths;
+    match layout.control_insets.as_deref() {
+        Some(&insets) if layout.tag == "input" => insets,
+        _ => (border.left, border.right),
+    }
+}
+
 fn find_pseudo_box(
     layout: &LayoutBox,
     ancestor_offset: (f32, f32),
@@ -7617,6 +7648,7 @@ fn find_pseudo_box(
             rect: own,
             client: own,
             border: layout.border.widths,
+            client_insets: client_insets(layout),
             position: layout.position,
             scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
             scroll_size: layout.scroll_content,
@@ -10354,7 +10386,7 @@ fn layout_element_with_clamp(
             ),
         ));
     }
-    let line_height = used_line_height(style, font_size);
+    let line_height = control_line_height(node, style, font_size);
     // a box that starts a formatting context keeps a float area of its own
     let (float_area, owns_floats) = match floats {
         Some(area) if !establishes_formatting_context(style) => (area, false),
@@ -10647,12 +10679,52 @@ fn layout_element_with_clamp(
     }
     // a push button, select or file field shows a label of its own instead of its children
     let control = control_type(node, style_state);
+    if matches!(control, Some(ControlType::File)) {
+        at_top_edge = false;
+        has_in_flow_content = true;
+        let files = style_state.control_values.get(&node.node);
+        let chosen = files.and_then(|value| value.rsplit('\\').next());
+        let measure = |label: &str| {
+            measure_text(
+                label,
+                style.font_family,
+                font_size,
+                inline_context.font(),
+                0.0,
+            )
+        };
+        let button = file_button_width(&measure);
+        for (label, x) in [
+            (FILE_BUTTON_LABEL, 8.0),
+            (chosen.unwrap_or(FILE_EMPTY_LABEL), button + 4.0),
+        ] {
+            let laid = layout_text_item(
+                &[(None, label)],
+                node.node,
+                content_width,
+                inline_context,
+                1.0,
+            );
+            text.extend(laid.text.into_iter().map(|run| TextRun {
+                x: run.x + content_x + x,
+                y: run.y + content_y + 3.0,
+                ..run
+            }));
+        }
+        line.y = content_y + line_height + 6.0;
+    }
     if let Some(label) = control.as_ref().and_then(control_label) {
         at_top_edge = false;
         has_in_flow_content = true;
+        let mut label_context = inline_context;
+        if matches!(control, Some(ControlType::Select(_))) && !style.appearance_none {
+            let (start, end) = SELECT_INSETS;
+            label_context.content_x += if style.rtl { end } else { start };
+            label_context.content_width -= start + end;
+        }
         append_inline_text(
             &label,
-            inline_context,
+            label_context,
             InlineSource {
                 node: None,
                 offset: 0,
@@ -10660,8 +10732,18 @@ fn layout_element_with_clamp(
             &mut text,
             &mut line,
         );
+        flush_line(
+            &mut line,
+            &mut text,
+            label_context.content_x,
+            label_context.content_width,
+            style.text_align.last_line(),
+        );
     }
-    let own_children = !matches!(name, "textarea" | "select");
+    let own_children = match name {
+        "select" => matches!(control, Some(ControlType::List(_))),
+        _ => name != "textarea",
+    };
     let block_bidi_active =
         style.rtl || style.unicode_bidi != UnicodeBidi::Normal || element_dir_auto(node);
     let doc_may_bidi = own_children
@@ -10936,6 +11018,7 @@ fn layout_element_with_clamp(
     // layout-unit difference toward zero: buttons and a select's label never rise above the top,
     // a single-line field's editor overflows both ways
     let centring = match name {
+        "select" if matches!(control, Some(ControlType::List(_))) => None,
         "button" | "select" => Some(true),
         "input" if control_value.is_some() || control.is_some() => Some(false),
         _ => None,
@@ -11130,7 +11213,7 @@ fn layout_skipped_element_box(
         backface_hidden: style.backface_hidden,
         preserve_3d: false,
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: style.opacity * parent_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -11495,7 +11578,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, style.opacity * parent_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: style.opacity * parent_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -11575,23 +11658,11 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
-    // a checked box fills with the accent color, and a checked radio rings with it, unless
-    // the page painted the box itself
-    let unstyled = layout.background == Color::WHITE;
-    match layout.control {
-        Some(ControlPaint::Checkbox {
-            checked,
-            indeterminate,
-            accent,
-        }) if unstyled && (checked || indeterminate) => {
-            layout.background = accent;
-            layout.border.colors = [accent; 4];
-        }
-        Some(ControlPaint::Radio {
-            checked: true,
-            accent,
-        }) if unstyled => layout.border.colors = [accent; 4],
-        _ => {}
+    // a checkbox or radio button keeps its own look whatever box a page gives it
+    if let Some(ControlPaint::Checkbox { .. } | ControlPaint::Radio { .. }) = layout.control {
+        layout.background = Color::transparent();
+        layout.backgrounds.clear();
+        layout.border.colors = [Color::transparent(); 4];
     }
     if mode != LayoutMode::Flow {
         let from = (layout.rect.x, layout.rect.y);
@@ -11818,7 +11889,7 @@ pub(crate) fn part_box(
         tag: pseudo.tag().to_string(),
         background: style.background,
         backgrounds: style.layers(),
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
         view_transition_snapshot: None,
@@ -12899,7 +12970,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     }
                 }
             }
-            None if item.style.overflow == Overflow::Visible => {
+            None if matches!(item.style.overflow, Overflow::Visible | Overflow::Clip) => {
                 // a non-flexing item with a definite main size inside max stays frozen at base
                 if resolve_main(item.style.flex_basis).is_none()
                     && specified.is_some()
@@ -13359,7 +13430,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -14514,7 +14585,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -15764,7 +15835,7 @@ fn layout_vertical_block_element(
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -18742,7 +18813,7 @@ fn layout_multicol_element(
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -19644,7 +19715,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -21717,13 +21788,13 @@ impl CollapsedEdge {
     fn style_rank(style: BorderStyle) -> u8 {
         match style {
             BorderStyle::Double => 8,
-            BorderStyle::Solid => 7,
+            BorderStyle::Solid | BorderStyle::Line => 7,
             BorderStyle::Dashed => 6,
             BorderStyle::Dotted => 5,
             BorderStyle::Ridge => 4,
-            BorderStyle::Outset => 3,
+            BorderStyle::Outset | BorderStyle::Button => 3,
             BorderStyle::Groove => 2,
-            BorderStyle::Inset => 1,
+            BorderStyle::Inset | BorderStyle::Field => 1,
             BorderStyle::None | BorderStyle::Hidden => 0,
         }
     }
@@ -24167,7 +24238,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -24289,6 +24360,9 @@ enum ControlType {
     Range,
     File,
     Select(String),
+    // a select that shows this many of its options at once
+    List(f32),
+    Color,
     Progress,
     Meter,
 }
@@ -24306,13 +24380,17 @@ fn control_type(node: Subject<'_>, style_state: &StyleState) -> Option<ControlTy
         "textarea" => ControlType::Textarea,
         "progress" => ControlType::Progress,
         "meter" => ControlType::Meter,
-        "select" => ControlType::Select(select_label(node, style_state)),
+        "select" => match list_rows(element) {
+            Some(rows) => ControlType::List(rows),
+            None => ControlType::Select(select_label(node, style_state)),
+        },
         "input" => match input_type(element).as_str() {
             "checkbox" => ControlType::Checkbox,
             "radio" => ControlType::Radio,
             "range" => ControlType::Range,
             "file" => ControlType::File,
-            "color" | "image" | "hidden" => return None,
+            "color" => ControlType::Color,
+            "image" | "hidden" => return None,
             kind @ ("button" | "submit" | "reset") => {
                 ControlType::Button(element.attr("value").map_or_else(
                     || match kind {
@@ -24327,6 +24405,18 @@ fn control_type(node: Subject<'_>, style_state: &StyleState) -> Option<ControlTy
         },
         _ => return None,
     })
+}
+
+// how many options a select shows as a list, none being the closed one that shows a label
+pub(crate) fn list_rows(select: &Element) -> Option<f32> {
+    let rows = select
+        .attr("size")
+        .and_then(|size| size.trim().parse::<u32>().ok())
+        .filter(|rows| *rows > 0);
+    match rows {
+        Some(rows) => (rows > 1).then_some(rows as f32),
+        None => select.attr("multiple").map(|_| 4.0),
+    }
 }
 
 // a closed select shows its selected option, or its first when none is
@@ -24367,6 +24457,9 @@ fn select_label(node: Subject<'_>, style_state: &StyleState) -> String {
 
 const FILE_BUTTON_LABEL: &str = "Choose File";
 const FILE_EMPTY_LABEL: &str = "No file chosen";
+const FILE_CHARACTERS: f32 = 34.0;
+// what a closed select keeps free at the start of its label and, for its arrow, at the end
+const SELECT_INSETS: (f32, f32) = (4.0, 16.0);
 
 // the content width a grid area stretches a control or a table to, which as a block would keep
 // a width of its own
@@ -24403,7 +24496,7 @@ fn control_content_size(
     let Some(control) = control_type(node, style_state) else {
         return (None, None);
     };
-    let line_height = used_line_height(style, font_size);
+    let line_height = control_line_height(node, style, font_size);
     let element = node.element();
     let measure = |text: &str| {
         measure_text(
@@ -24421,39 +24514,134 @@ fn control_content_size(
             .filter(|value| *value > 0.0)
             .unwrap_or(default)
     };
-    let character = measure("0").max(1.0);
+    let scale = crate::font::device_scale();
+    let whole = |width: f32| (width * scale).ceil() / scale;
+    let text_width = |characters: f32| {
+        let (average, widest) = crate::font::active_fonts().field_widths(
+            style.font_family,
+            font_style(style, font_size),
+            font_size,
+        );
+        (average * characters, widest - average)
+    };
+    let bar = match style.overflow_axes()[1] {
+        Overflow::Auto => crate::font::round_to_device(SCROLLBAR_THICKNESS),
+        _ => 0.0,
+    };
+    let document = node.document;
+    let named = |node: NodeId, name: &str| {
+        document
+            .element(node)
+            .is_some_and(|element| element.name == name)
+    };
+    let widest_option = |around: f32, grouped: f32| {
+        let options = document.descendants(node.node);
+        options
+            .filter(|&option| named(option, "option"))
+            .map(|option| {
+                let group = document.parent(option);
+                let inset = group.is_some_and(|group| named(group, "optgroup"));
+                measure(document.text_content(option).trim()) + if inset { grouped } else { around }
+            })
+            .reduce(f32::max)
+    };
     match control {
-        ControlType::Text => (Some(attribute("size", 20.0) * character), Some(line_height)),
-        ControlType::Textarea => (
-            Some(attribute("cols", 20.0) * character),
-            Some(attribute("rows", 2.0) * line_height),
-        ),
+        ControlType::Text => {
+            let sized = element.is_some_and(|element| {
+                matches!(
+                    input_type(element).as_str(),
+                    "text" | "search" | "tel" | "url" | "email" | "password"
+                )
+            });
+            let characters = if sized { attribute("size", 20.0) } else { 20.0 };
+            let (width, extra) = text_width(characters);
+            (Some(whole(width + extra)), Some(line_height))
+        }
+        ControlType::Textarea => {
+            let (width, _) = text_width(attribute("cols", 20.0).floor());
+            (
+                Some(whole(width) + bar),
+                Some(attribute("rows", 2.0).floor() * line_height),
+            )
+        }
         ControlType::Button(label) => (Some(measure(&label)), Some(line_height)),
         ControlType::Select(_) => {
-            let document = node.document;
-            let widest = document
-                .descendants(node.node)
-                .filter(|descendant| {
-                    document
-                        .element(*descendant)
-                        .is_some_and(|element| element.name == "option")
-                })
-                .map(|option| measure(document.text_content(option).trim()))
-                .fold(0.0, f32::max);
             // chromium rounds the widest option up to a whole device pixel
-            let scale = crate::font::device_scale();
-            (Some((widest * scale).ceil() / scale), Some(line_height))
+            let (across, down) = match style.appearance_none {
+                true => (0.0, 0.0),
+                false => (SELECT_INSETS.0 + SELECT_INSETS.1, 2.0),
+            };
+            (
+                Some(whole(widest_option(0.0, 0.0).unwrap_or(0.0)) + across),
+                Some(line_height + down),
+            )
+        }
+        // each option is padded by 2px at its sides, 20px inside a group, and 1px below
+        ControlType::List(rows) => {
+            let widest = widest_option(4.0, 22.0);
+            let line = match widest {
+                Some(_) => used_line_height(style, font_size).max(font_size * 1.2),
+                None => line_height,
+            };
+            (Some(widest.unwrap_or(0.0) + bar), Some(rows * (line + 1.0)))
         }
         ControlType::File => (
-            Some(file_button_width(&measure) + font_size * 0.4 + measure(FILE_EMPTY_LABEL)),
-            Some(line_height + 4.0),
+            Some(whole(measure("0") * FILE_CHARACTERS)),
+            Some(line_height + 6.0),
         ),
         _ => (None, None),
     }
 }
 
+// a select with the platform's look is sized by its font alone, whatever its line-height
+fn control_line_height(node: Subject<'_>, style: &Style, font_size: f32) -> f32 {
+    if node.name() == "select" && !style.appearance_none {
+        crate::font::active_fonts().content_height(style.font_family, font_size)
+    } else {
+        used_line_height(style, font_size)
+    }
+}
+
+// how far below its margin box's top a control's baseline is where its text doesn't say
+fn control_baseline(
+    node: Subject<'_>,
+    layout: &LayoutBox,
+    style: &Style,
+    font_size: f32,
+) -> Option<f32> {
+    let element = node.element()?;
+    let height = layout.rect.height;
+    let own = match element.name.as_str() {
+        "textarea" => height + layout.margin.bottom,
+        "select" if list_rows(element).is_some() => height - 3.0,
+        "input" => match input_type(element).as_str() {
+            "checkbox" | "radio" | "range" if style.appearance_none => return None,
+            "checkbox" | "radio" | "range" => height,
+            // the bottom of the swatch
+            "color" => height - 6.0,
+            _ if last_baseline(layout).is_some() => return None,
+            _ => line_baseline(height, style, font_size),
+        },
+        _ if last_baseline(layout).is_some() => return None,
+        "select" => line_baseline(height, style, font_size),
+        "button" => {
+            let padding = resolve_edges(style.padding, layout.rect.width, font_size);
+            height - layout.border.widths.bottom - padding.bottom
+        }
+        _ => return None,
+    };
+    Some(layout.margin.top + own)
+}
+
+// the baseline of a line centred in a box
+fn line_baseline(height: f32, style: &Style, font_size: f32) -> f32 {
+    let fonts = crate::font::active_fonts();
+    let text = fonts.content_height(style.font_family, font_size);
+    (height - text) / 2.0 + fonts.ascent(style.font_family, font_size)
+}
+
 fn file_button_width(measure: &dyn Fn(&str) -> f32) -> f32 {
-    measure(FILE_BUTTON_LABEL) + 14.0
+    measure(FILE_BUTTON_LABEL) + 16.0
 }
 
 // the text a button-like control shows inside its box
@@ -24462,7 +24650,6 @@ fn control_label(control: &ControlType) -> Option<String> {
         ControlType::Button(label) | ControlType::Select(label) if !label.is_empty() => {
             Some(label.clone())
         }
-        ControlType::File => Some(format!("{FILE_BUTTON_LABEL}  {FILE_EMPTY_LABEL}")),
         _ => None,
     }
 }
@@ -24487,16 +24674,31 @@ fn control_paint(
     }
     let element = node.element()?;
     let accent = style.accent_color.unwrap_or(Color::opaque(0, 117, 255));
+    let disabled = style_state.is_disabled(element, node.node);
+    let checked = style_state.is_checked(element, node.node);
+    let (face, line, on) = if disabled {
+        let (line, face) = crate::border::DISABLED_LOOK;
+        (face, line, line)
+    } else {
+        (Color::WHITE, Color::opaque(118, 118, 118), accent)
+    };
     let mark = text_color(style);
     Some(match control {
-        ControlType::Checkbox => ControlPaint::Checkbox {
-            checked: style_state.is_checked(element, node.node),
-            indeterminate: style_state.indeterminate.contains(&node.node),
-            accent,
-        },
+        ControlType::Checkbox => {
+            let indeterminate = style_state.indeterminate.contains(&node.node);
+            let colors = match checked || indeterminate {
+                true => (on, on),
+                false => (face, line),
+            };
+            ControlPaint::Checkbox {
+                checked,
+                indeterminate,
+                colors,
+            }
+        }
         ControlType::Radio => ControlPaint::Radio {
-            checked: style_state.is_checked(element, node.node),
-            accent,
+            checked,
+            colors: (face, if checked { on } else { line }),
         },
         ControlType::Select(_) => ControlPaint::Select { color: mark },
         ControlType::Range => {
@@ -24511,7 +24713,7 @@ fn control_paint(
             ControlPaint::Range {
                 fraction: bounds.fraction(value) as f32,
                 accent,
-                disabled: style_state.is_disabled(element, node.node),
+                disabled,
                 styled: style.appearance_none,
                 travel: (0.0, 0.0),
                 thumb: 0.0,
@@ -24533,11 +24735,13 @@ fn control_paint(
                 .clamp(minimum, maximum);
             let low = number_attribute(element, "low").unwrap_or(minimum);
             let high = number_attribute(element, "high").unwrap_or(maximum);
-            // values past the low or high marks read as a warning
-            let color = if value < low || value > high {
-                Color::opaque(255, 185, 0)
-            } else {
-                Color::opaque(16, 124, 16)
+            let optimum = number_attribute(element, "optimum").unwrap_or((minimum + maximum) / 2.0);
+            // how many of the marks stand between the value and the best part of the range
+            let part = |at: f32| i32::from(at >= low) + i32::from(at > high);
+            let color = match (part(value) - part(optimum)).abs() {
+                0 => Color::opaque(16, 124, 16),
+                1 => Color::opaque(255, 185, 0),
+                _ => Color::opaque(216, 59, 1),
             };
             let fraction = if maximum > minimum {
                 (value - minimum) / (maximum - minimum)
@@ -24552,6 +24756,15 @@ fn control_paint(
             });
             ControlPaint::FileButton { width }
         }
+        ControlType::Color => ControlPaint::Swatch(
+            style_state
+                .control_values
+                .get(&node.node)
+                .map(String::as_str)
+                .or_else(|| element.attr("value"))
+                .and_then(crate::css::parse_color)
+                .unwrap_or(Color::BLACK),
+        ),
         _ => return None,
     })
 }
@@ -29597,20 +29810,7 @@ fn append_atomic(
         .map_or(outer_height, |baseline| {
             laid_out.margin.top + baseline - laid_out.rect.y
         });
-    let themed = !style.appearance_none
-        && node.name() == "input"
-        && node.element().is_some_and(|element| {
-            element.attr("type").is_some_and(|kind| {
-                ["checkbox", "radio", "range"]
-                    .iter()
-                    .any(|themed| kind.eq_ignore_ascii_case(themed))
-            })
-        });
-    let baseline = if themed {
-        outer_height - laid_out.margin.bottom
-    } else {
-        baseline
-    };
+    let baseline = control_baseline(node, &laid_out, style, font_size).unwrap_or(baseline);
     let line_height = used_line_height(style, font_size);
     let shift = vertical_shift(
         style.vertical_align,
@@ -32977,11 +33177,10 @@ mod tests {
             Some(ControlPaint::Checkbox {
                 checked: true,
                 indeterminate: false,
-                accent: Color::opaque(0, 117, 255)
+                colors: (Color::opaque(0, 117, 255), Color::opaque(0, 117, 255))
             })
         );
-        assert_eq!(checkbox.background, Color::opaque(0, 117, 255));
-        assert_eq!(checkbox.rect.width, 13.0, "13px with its 1px border inside");
+        assert_eq!(checkbox.rect.width, 13.0);
         assert!(matches!(
             range.control,
             Some(ControlPaint::Range { fraction, .. }) if (fraction - 0.5).abs() < 1e-6
