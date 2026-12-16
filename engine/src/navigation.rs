@@ -2703,6 +2703,7 @@ impl Browser {
         if events.is_empty() {
             return Ok(changed);
         }
+        let _profile = crate::profile::scope("script: motion events");
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         for event in events {
             page.runtime
@@ -5572,6 +5573,7 @@ pub(crate) fn refresh_stylesheet(
         }
         return;
     }
+    let _profile = crate::profile::scope("style: sheets read again");
     let policies = document.content_security_policy().clone();
     let mut sheets = Vec::with_capacity(sources.len());
     for source in sources {

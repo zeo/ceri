@@ -4,9 +4,10 @@ use crate::bidi::{
 };
 use crate::border::{BorderSide, BorderStyle, CornerLengths};
 use crate::css::{
-    AlignContent, AlignItems, Color, Display, Edges, FontWeight, Hyphens, InheritedText,
-    JustifyContent, Length, Overflow, Position, PseudoElement, SharedText, Style, StyleContext,
-    StyleState, Stylesheet, TextAlign, TextWrapStyle, UnicodeBidi, inherited_text,
+    AlignContent, AlignItems, AnimatableProperty, Color, Display, Edges, FontWeight, Hyphens,
+    InheritedText, JustifyContent, Length, Overflow, Position, PseudoElement, Shared, SharedText,
+    Style, StyleContext, StyleState, Stylesheet, TextAlign, TextWrapStyle, TransitionState,
+    UnicodeBidi, inherited_text,
 };
 use crate::css::{
     BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentResult, ContentSize,
@@ -18,11 +19,13 @@ use crate::font::{FontStack, FontStyle};
 use crate::grid::{Breadth, GridLine, GridPlacement, TrackList, TrackSize, Tracks};
 use crate::hashing::HashMap;
 use crate::image::Image;
+use crate::keyframes::EffectClock;
 use crate::linebreak::{
     WordBreak, break_opportunities, grapheme_boundaries, hyphenation_points, strip_soft_hyphens,
 };
 use crate::media::ContainerSize;
 use crate::range::RangeBounds;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -8826,6 +8829,8 @@ struct KeptAnswers {
     // none where no answer outlives its pass; the font set is held so its address stays its
     under: Option<(KeptUnder, Rc<crate::font::FontSet>)>,
     hovered: Option<NodeId>,
+    transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
+    animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
     passes: u64,
     // the number of the pass in progress and the document's change stamp at its start
     pass: Option<(u64, u64)>,
@@ -8947,6 +8952,20 @@ impl Drop for KeptPass {
     }
 }
 
+// the keys one map holds and the other lacks or holds another value for
+fn changed_keys<'a, K: Ord + Copy, V: PartialEq>(
+    last: &'a Shared<BTreeMap<K, V>>,
+    next: &'a Shared<BTreeMap<K, V>>,
+) -> impl Iterator<Item = K> + 'a {
+    let moved = last.id() != next.id();
+    let differs = |map: &'a BTreeMap<K, V>, other: &'a BTreeMap<K, V>| {
+        map.iter()
+            .filter(move |(key, value)| moved && other.get(key) != Some(value))
+            .map(|(key, _)| *key)
+    };
+    differs(last, next).chain(differs(next, last))
+}
+
 // the document, stylesheet and state must stay unchanged while the guard lives
 fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState) -> KeptPass {
     KEPT.with(|kept| {
@@ -8972,6 +8991,8 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 clock: 0,
                 custom_properties: crate::css::Shared::default(),
                 hovered: None,
+                transitions: Shared::default(),
+                animation_clocks: Shared::default(),
                 ..state.clone()
             },
         });
@@ -8982,19 +9003,34 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             kept.table_rows.clear();
             kept.table_auto_rows.clear();
             kept.under = under.map(|under| (under, fonts));
-        } else if kept.hovered != state.hovered {
-            // a pointer move restyles a few subtrees, and with them the chain above each
-            match stylesheet.hover_reach(document, kept.hovered, state.hovered) {
-                Some(roots) => {
-                    let mut stale = crate::hashing::HashSet::default();
-                    for &root in &roots {
-                        stale.extend(document.subtree(root));
-                        stale.extend(document.ancestors(root));
+        } else {
+            // a pointer move restyles a few subtrees, and with them the chain above each, as
+            // does an element that starts or stops moving
+            let hovered = if kept.hovered == state.hovered {
+                Some(Vec::new())
+            } else {
+                stylesheet.hover_reach(document, kept.hovered, state.hovered)
+            };
+            match hovered {
+                Some(mut roots) => {
+                    let moved = changed_keys(&kept.transitions, &state.transitions)
+                        .map(|(node, _)| node)
+                        .chain(changed_keys(
+                            &kept.animation_clocks,
+                            &state.animation_clocks,
+                        ));
+                    roots.extend(moved.filter(|&node| document.contains(node)));
+                    if !roots.is_empty() {
+                        let mut stale = crate::hashing::HashSet::default();
+                        for &root in &roots {
+                            stale.extend(document.subtree(root));
+                            stale.extend(document.ancestors(root));
+                        }
+                        kept.boxes.retain(|(node, _), _| !stale.contains(node));
+                        kept.widths.retain(|(node, ..), _| !stale.contains(node));
+                        kept.table_rows.retain(|node, _| !stale.contains(node));
+                        kept.table_auto_rows.retain(|node, _| !stale.contains(node));
                     }
-                    kept.boxes.retain(|(node, _), _| !stale.contains(node));
-                    kept.widths.retain(|(node, ..), _| !stale.contains(node));
-                    kept.table_rows.retain(|node, _| !stale.contains(node));
-                    kept.table_auto_rows.retain(|node, _| !stale.contains(node));
                 }
                 None => {
                     kept.boxes.clear();
@@ -9008,6 +9044,8 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             drop_reached_answers(&mut kept, document, stylesheet);
         }
         kept.hovered = state.hovered;
+        kept.transitions = state.transitions.clone();
+        kept.animation_clocks = state.animation_clocks.clone();
         kept.passes += 1;
         let stamp = document.change_stamp();
         kept.since = stamp;

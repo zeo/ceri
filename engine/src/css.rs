@@ -9425,10 +9425,10 @@ impl AnimatableProperty {
     const DISCRETE_FIRST: u16 = 75;
     const DISCRETE_LAST: u16 = 94;
     const CUSTOM_BASE: u16 = 256;
-    const FIRST: Self = Self(0);
+    pub(crate) const FIRST: Self = Self(0);
     const LAST: Self = Self(u16::MAX);
     const CUSTOM_FIRST: Self = Self(Self::CUSTOM_BASE);
-    const CUSTOM_LAST: Self = Self(u16::MAX);
+    pub(crate) const CUSTOM_LAST: Self = Self(u16::MAX);
 
     #[inline]
     pub(crate) const fn is_custom(self) -> bool {

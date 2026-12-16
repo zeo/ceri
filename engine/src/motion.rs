@@ -3,14 +3,14 @@
 // they call for wait for the next frame
 
 use crate::css::{
-    AnimatableProperty, Animation, CascadeIdentity, MAX_TRANSITIONS, SelectorReach, Shared,
-    StyleContext, StyleState, Stylesheet, Transition, TransitionState,
+    AnimatableProperty, Animation, CascadeIdentity, SelectorReach, Shared, StyleContext,
+    StyleState, Stylesheet, Transition, TransitionState,
 };
 use crate::dom::{Document, NodeId};
 use crate::hashing::{HashMap, HashSet};
 use crate::keyframes::{EffectClock, Phase};
 use crate::navigation::SheetIdentity;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 type Moved = (NodeId, AnimatableProperty);
@@ -24,13 +24,12 @@ pub(crate) struct Motion {
     // were applied
     animations: BTreeMap<NodeId, Vec<AnimationRun>>,
     clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
-    // the value each property that can move was last declared with
-    declared: BTreeMap<Moved, String>,
     // what the last look read: the document identity, its rules version, the sum of its
     // selector and inline style versions, the sheet and the state without the clock
     read: Option<(u64, u64, u64, SheetIdentity, StyleState)>,
-    // the document change stamp of the last look
+    // the document's change and structure stamps at the last look
     since: u64,
+    structure: u64,
     // each element that can move as the last look read it, with the custom properties it read,
     // so one that neither changed is not read again
     nodes: HashMap<NodeId, MotionNode>,
@@ -40,11 +39,10 @@ pub(crate) struct Motion {
 
 struct MotionNode {
     cascade: CascadeIdentity,
-    keys: Vec<Moved>,
     // it had a box, so a change moves it rather than shows it for the first time
     shown: bool,
-    // one of its values came from an ancestor, which its own cascade does not follow
-    inherits: bool,
+    // the colour it took from an ancestor, which its own cascade does not follow
+    inherited_color: Option<String>,
 }
 
 struct AnimationRun {
@@ -232,12 +230,7 @@ impl Motion {
         state.clock = clock;
         // the declared values can only differ when something they read did
         if self.read.as_ref() == Some(&read) {
-            for (node, runs) in &mut self.animations {
-                for run in runs {
-                    run.advance(*node, clock, &mut self.events);
-                }
-            }
-            return self.advance_transitions(clock);
+            return self.advance(clock);
         }
         let earlier = self.read.replace(read);
         let since = std::mem::replace(&mut self.since, document.change_stamp());
@@ -250,22 +243,19 @@ impl Motion {
                 },
             );
         let dirty = incremental
-            .then(|| dirty_nodes(document, stylesheet, since))
+            .then(|| dirty_elements(document, stylesheet, since))
             .flatten();
 
         // the cascades are read through the ones kept from layout to layout
         let _styles = crate::css::memoize_styles();
-        let candidates = match &dirty {
-            Some((_, elements)) => elements
-                .iter()
-                .copied()
-                .filter(|&node| {
-                    document.element(node).is_some_and(|element| {
-                        stylesheet.may_animate_element(document, node, element, &state)
-                    })
-                })
-                .collect(),
-            None => collect_candidates(stylesheet, &state, document),
+        let may_move = |node: &NodeId| {
+            document.element(*node).is_some_and(|element| {
+                stylesheet.may_animate_element(document, *node, element, &state)
+            })
+        };
+        let (mut candidates, still) = match &dirty {
+            Some(dirty) => dirty.iter().copied().partition(may_move),
+            None => (collect_candidates(stylesheet, &state, document), Vec::new()),
         };
         // an element that could not move until now was last styled by the cascade kept for it,
         // which the first one worked out below replaces
@@ -280,48 +270,55 @@ impl Motion {
         if !candidates.is_empty() || (dirty.is_some() && !self.nodes.is_empty()) {
             stylesheet.populate_custom_properties(document, &mut state);
         }
-        let custom_unchanged = self.custom == state.custom_properties;
-        let (candidates, dirty) = match dirty {
-            Some((dirty, _)) if custom_unchanged => (candidates, Some(dirty)),
-            Some(_) => (collect_candidates(stylesheet, &state, document), None),
-            None => (candidates, None),
-        };
+        let last_custom = std::mem::replace(&mut self.custom, state.custom_properties.clone());
+        let custom_unchanged = last_custom == state.custom_properties;
+        let incremental = dirty.is_some() && custom_unchanged;
+        if dirty.is_some() && !incremental {
+            candidates = collect_candidates(stylesheet, &state, document);
+        }
 
         let mut pass = Pass {
             document,
             stylesheet,
             state: &state,
+            last_state: &StyleState {
+                custom_properties: last_custom,
+                ..StyleState::default()
+            },
+            custom_unchanged,
             clock,
-            seen: BTreeSet::new(),
-            seen_animations: BTreeSet::new(),
             shown: HashMap::default(),
             colors: HashMap::default(),
             transitions: HashMap::default(),
             animations: HashMap::default(),
             changed: false,
         };
-        let mut earlier = std::mem::take(&mut self.nodes);
-        if let Some(dirty) = &dirty {
-            let (written, untouched): (Vec<_>, Vec<_>) = earlier
-                .drain()
-                .filter(|(node, _)| document.is_connected(*node))
-                .partition(|(node, _)| dirty.contains(node));
-            for (node, last) in untouched {
-                self.keep(&mut pass, node, last);
-            }
-            earlier.extend(written);
+        let structure = std::mem::replace(&mut self.structure, document.structural_stamp());
+        let mut gone: Vec<NodeId> = if incremental {
+            still
+                .into_iter()
+                .filter(|node| self.nodes.contains_key(node))
+                .collect()
+        } else {
+            let found: HashSet<NodeId> = candidates.iter().copied().collect();
+            let nodes = self.nodes.keys().copied();
+            nodes.filter(|node| !found.contains(node)).collect()
+        };
+        if incremental && structure != self.structure {
+            let nodes = self.nodes.keys().copied();
+            gone.extend(nodes.filter(|&node| !document.is_connected(node)));
+        }
+        gone.sort_unstable();
+        for node in gone {
+            self.nodes.remove(&node);
+            self.cancel_transitions(&mut pass, node, &[]);
+            self.cancel_animations(node, clock);
         }
         for node in candidates {
-            let last = earlier.remove(&node);
-            self.settle_element(&mut pass, node, last, kept.get(&node), custom_unchanged);
+            self.settle_element(&mut pass, node, kept.get(&node));
         }
-        let Pass {
-            seen,
-            seen_animations,
-            mut changed,
-            ..
-        } = pass;
-        if cfg!(feature = "recheck") && dirty.is_some() {
+        let mut changed = pass.changed;
+        if cfg!(feature = "recheck") && incremental {
             let full = collect_candidates(stylesheet, &state, document);
             assert_eq!(
                 self.nodes.len(),
@@ -335,62 +332,48 @@ impl Motion {
                 );
             }
         }
-        self.custom = state.custom_properties.clone();
-
-        let dropped: Vec<Moved> = self
-            .transitions
-            .keys()
-            .copied()
-            .filter(|key| !seen.contains(key))
-            .collect();
-        for key in dropped {
-            self.cancel_transition(key, clock);
-            changed = true;
-        }
-        changed |= self.advance_transitions(clock);
-        self.declared.retain(|key, _| seen.contains(key));
-        for (node, runs) in &self.animations {
-            if !seen_animations.contains(node) {
-                for run in runs {
-                    run.cancel(*node, clock, &mut self.events);
-                }
-            }
-        }
-        self.animations
-            .retain(|node, _| seen_animations.contains(node));
+        changed |= self.advance(clock);
         self.share_clocks() || changed
-    }
-
-    // an element nothing has reached since the last look goes on as it was
-    fn keep(&mut self, pass: &mut Pass<'_>, node: NodeId, last: MotionNode) {
-        pass.seen.extend(last.keys.iter().copied());
-        pass.shown.insert(node, last.shown);
-        if let Some(runs) = self.animations.get_mut(&node) {
-            pass.seen_animations.insert(node);
-            for run in runs {
-                run.advance(node, pass.clock, &mut self.events);
-            }
-        }
-        self.nodes.insert(node, last);
     }
 
     fn settle_element(
         &mut self,
         pass: &mut Pass<'_>,
         node: NodeId,
-        last: Option<MotionNode>,
         kept: Option<&Rc<crate::css::Cascade>>,
-        custom_unchanged: bool,
     ) {
         let &mut Pass {
             document,
             stylesheet,
             state,
+            last_state,
             clock,
             ..
         } = pass;
         let cascade = stylesheet.cascade_identity(context(document, node, state));
         let custom = crate::css::inherited_custom_properties(state, document, node);
+        let last_custom = crate::css::inherited_custom_properties(last_state, document, node);
+        let last = self.nodes.remove(&node).or_else(|| {
+            let cascade = cascade.with_cascade(kept?.clone());
+            Some(MotionNode {
+                shown: !displays_none(&cascade, last_custom),
+                cascade,
+                inherited_color: None,
+            })
+        });
+        let mut shown = pass.shows(node, &cascade, &self.transitions);
+        // the same kept cascade under the same custom properties declares the same values
+        let same = last.as_ref().is_some_and(|last| {
+            pass.custom_unchanged
+                && last.inherited_color.is_none()
+                && last.cascade == cascade
+                && last.shown == shown
+        });
+        if same {
+            pass.shown.insert(node, shown);
+            self.nodes.extend(last.map(|last| (node, last)));
+            return;
+        }
         let parsed = (
             cascade.ptr(),
             custom.map_or(0, |custom| std::ptr::from_ref(custom) as usize),
@@ -398,43 +381,22 @@ impl Motion {
         let transitions = pass
             .transitions
             .entry(parsed)
-            .or_insert_with(|| cascade.transitions(custom))
+            .or_insert_with(|| cascade.transitions(custom).into_iter().flatten().collect())
             .clone();
-        let before = kept.map(|kept| cascade.with_cascade(kept.clone()));
-        let was_shown = match &last {
-            Some(last) => last.shown,
-            None => before.as_ref().is_some_and(|before| {
-                before
-                    .value("display", custom)
-                    .is_none_or(|display| !display.eq_ignore_ascii_case("none"))
-            }),
-        };
-        let shown = pass.shows(node, &cascade, &self.transitions)
-            || (was_shown
-                && transitions.iter().flatten().any(|transition| {
+        let before = last.as_ref().filter(|last| last.shown);
+        // one whose display is to go with a transition keeps its box until that is over
+        shown |= before.is_some_and(|before| {
+            displays_none(&cascade, custom)
+                && !displays_none(&before.cascade, last_custom)
+                && transitions.iter().any(|transition| {
                     transition.lasts()
                         && transition
                             .property
                             .expand()
                             .any(|property| property == AnimatableProperty::Display)
-                }));
+                })
+        });
         pass.shown.insert(node, shown);
-        // the same kept cascade under the same custom properties declares the same values
-        if let Some(last) = last
-            && custom_unchanged
-            && !last.inherits
-            && last.cascade == cascade
-            && last.shown == shown
-        {
-            return self.keep(pass, node, last);
-        }
-        let mut settled = MotionNode {
-            cascade,
-            keys: Vec::new(),
-            shown,
-            inherits: false,
-        };
-        let cascade = &settled.cascade;
         let mut animations = pass
             .animations
             .entry(parsed)
@@ -444,10 +406,11 @@ impl Motion {
                 animations
             })
             .clone();
-        // an element without a box has nothing in motion, and plays from the start once it
-        // has one again
-        if !animations.is_empty() {
-            pass.seen_animations.insert(node);
+        if animations.is_empty() {
+            self.cancel_animations(node, clock);
+        } else {
+            // an element without a box has nothing in motion, and plays from the start once
+            // it has one again
             if !shown {
                 animations.clear();
             }
@@ -459,44 +422,50 @@ impl Motion {
                 &mut self.events,
             );
         }
-        if shown {
-            // one shown for the first time moves only from its @starting-style
-            let before = if was_shown {
-                before
-            } else {
-                stylesheet.starting_identity(document, node, state, cascade)
-            };
-            for transition in transitions.iter().flatten() {
-                for property in transition.property.expand() {
-                    let own = cascade.value(property.name(), custom);
-                    let Some(value) = own.map(std::borrow::Cow::into_owned).or_else(|| {
-                        settled.inherits |= property == AnimatableProperty::Color;
-                        (property == AnimatableProperty::Color)
-                            .then(|| pass.inherited_color(node))
-                            .flatten()
-                    }) else {
-                        continue;
-                    };
-                    let key = (node, property);
-                    // of several entries for a property the last one listed comes first here
-                    if !pass.seen.insert(key) {
-                        continue;
-                    }
-                    settled.keys.push(key);
-                    let declared = self.declared.insert(key, value.clone());
-                    let Some(from) = declared.filter(|_| was_shown).or_else(|| {
-                        let before = before.as_ref()?;
-                        Some(before.value(property.name(), custom)?.into_owned())
-                    }) else {
-                        continue;
-                    };
-                    if from != value {
-                        self.change(pass, key, transition, from, value);
-                    }
+        // one shown for the first time moves only from its @starting-style
+        let starting = before
+            .is_none()
+            .then(|| stylesheet.starting_identity(document, node, state, &cascade))
+            .flatten();
+        let from = before.map(|before| &before.cascade).or(starting.as_ref());
+        let mut listed = Vec::new();
+        let mut inherited_color = None;
+        for transition in transitions.iter().filter(|_| shown) {
+            for property in transition.property.expand() {
+                // of several entries for a property the last one listed comes first here
+                if listed.contains(&property) {
+                    continue;
+                }
+                listed.push(property);
+                let name = property.name();
+                let mut value = cascade.value(name, custom);
+                let mut from = from.and_then(|from| from.value(name, last_custom));
+                if property == AnimatableProperty::Color && value.is_none() {
+                    inherited_color = pass.inherited_color(node);
+                    value = inherited_color.clone().map(std::borrow::Cow::Owned);
+                }
+                if property == AnimatableProperty::Color && from.is_none() {
+                    from = before
+                        .and_then(|before| before.inherited_color.clone())
+                        .map(std::borrow::Cow::Owned);
+                }
+                if let (Some(from), Some(value)) = (from, value)
+                    && from != value
+                {
+                    let moved = (from.into_owned(), value.into_owned());
+                    self.change(pass, (node, property), transition, moved);
                 }
             }
         }
-        self.nodes.insert(node, settled);
+        self.cancel_transitions(pass, node, &listed);
+        self.nodes.insert(
+            node,
+            MotionNode {
+                cascade,
+                shown,
+                inherited_color,
+            },
+        );
     }
 
     // a declared value has changed, which replaces a transition of it from where that stands
@@ -505,8 +474,7 @@ impl Motion {
         pass: &mut Pass<'_>,
         key: Moved,
         transition: &Transition,
-        from: String,
-        to: String,
+        (from, to): (String, String),
     ) {
         let (node, property) = key;
         let &mut Pass {
@@ -567,6 +535,31 @@ impl Motion {
         pass.changed = true;
     }
 
+    // ends an element's transitions of all but the properties listed
+    fn cancel_transitions(
+        &mut self,
+        pass: &mut Pass<'_>,
+        node: NodeId,
+        listed: &[AnimatableProperty],
+    ) {
+        let ended: Vec<Moved> = self
+            .transitions
+            .range((node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::CUSTOM_LAST))
+            .map(|(key, _)| *key)
+            .filter(|(_, property)| !listed.contains(property))
+            .collect();
+        for key in ended {
+            self.cancel_transition(key, pass.clock);
+            pass.changed = true;
+        }
+    }
+
+    fn cancel_animations(&mut self, node: NodeId, clock: u64) {
+        for run in self.animations.remove(&node).iter().flatten() {
+            run.cancel(node, clock, &mut self.events);
+        }
+    }
+
     fn cancel_transition(&mut self, key: Moved, clock: u64) {
         let Some(active) = self.transitions.make_mut().remove(&key) else {
             return;
@@ -585,9 +578,14 @@ impl Motion {
         }
     }
 
-    // the starts and ends the clock has passed; a finished transition goes, so the page stops
-    // asking for frames
-    fn advance_transitions(&mut self, clock: u64) -> bool {
+    // the starts, turns and ends the clock has passed; a finished transition goes, so the page
+    // stops asking for frames
+    fn advance(&mut self, clock: u64) -> bool {
+        for (node, runs) in &mut self.animations {
+            for run in runs {
+                run.advance(*node, clock, &mut self.events);
+            }
+        }
         if self.transitions.is_empty() {
             return false;
         }
@@ -660,14 +658,15 @@ struct Pass<'a> {
     document: &'a Document,
     stylesheet: &'a Stylesheet,
     state: &'a StyleState,
+    // with the custom properties of the last look
+    last_state: &'a StyleState,
+    custom_unchanged: bool,
     clock: u64,
-    seen: BTreeSet<Moved>,
-    seen_animations: BTreeSet<NodeId>,
     // whether an element generates a box
     shown: HashMap<NodeId, bool>,
     // the colour an element has, from itself or the nearest ancestor that declares one
     colors: HashMap<NodeId, Option<String>>,
-    transitions: Parsed<[Option<Transition>; MAX_TRANSITIONS]>,
+    transitions: Parsed<Rc<[Transition]>>,
     animations: Parsed<Vec<Animation>>,
     changed: bool,
 }
@@ -685,10 +684,7 @@ impl Pass<'_> {
             .and_then(|element| element.attr("hidden"))
             .is_some_and(|hidden| !hidden.eq_ignore_ascii_case("until-found"));
         let custom = crate::css::inherited_custom_properties(self.state, self.document, node);
-        let displayed = !hidden
-            && cascade
-                .value("display", custom)
-                .is_none_or(|display| !display.eq_ignore_ascii_case("none"));
+        let displayed = !hidden && !displays_none(cascade, custom);
         // a display that is in transition keeps the box until it is over
         let leaving = || {
             transitions
@@ -731,6 +727,12 @@ impl Pass<'_> {
         self.colors.insert(parent, color.clone());
         color
     }
+}
+
+fn displays_none(cascade: &CascadeIdentity, custom: Option<&BTreeMap<String, String>>) -> bool {
+    cascade
+        .value("display", custom)
+        .is_some_and(|display| display.eq_ignore_ascii_case("none"))
 }
 
 fn context<'a>(document: &'a Document, node: NodeId, state: &'a StyleState) -> StyleContext<'a> {
@@ -776,14 +778,10 @@ fn collect_candidates(
 
 // connected elements whose motion rules or cascade could have changed since `since`, or none
 // when selector reach requires a full document walk
-fn dirty_nodes(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    since: u64,
-) -> Option<(HashSet<NodeId>, Vec<NodeId>)> {
+fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> Option<Vec<NodeId>> {
     let written = document.written_since(since);
     if written.is_empty() {
-        return Some((HashSet::default(), Vec::new()));
+        return Some(Vec::new());
     }
     let mut roots = Vec::with_capacity(written.len());
     let mut reach = stylesheet.selector_reach();
@@ -835,5 +833,5 @@ fn dirty_nodes(
             }
         }
     }
-    Some((dirty, elements))
+    Some(elements)
 }
