@@ -1233,6 +1233,14 @@ static INTERFACES: &[Interface] = &[
             ("sheet", ReadOnly),
             ("media", Attr("media")),
             ("disabled", ReadWrite),
+            ("as", ReadWrite),
+            ("crossOrigin", ReadWrite),
+            ("type", Attr("type")),
+            ("hreflang", Attr("hreflang")),
+            ("integrity", Attr("integrity")),
+            ("referrerPolicy", Attr("referrerpolicy")),
+            ("imageSrcset", Attr("imagesrcset")),
+            ("imageSizes", Attr("imagesizes")),
         ],
     },
     Interface {
@@ -3030,10 +3038,39 @@ impl ScriptRuntime {
                 }
                 Value::Undefined
             }
-            ("decoding" | "loading", Access::Get) => {
+            ("decoding" | "loading" | "as", Access::Get) => {
                 let (keywords, default): (&[&str], &str) = match member.name() {
                     "decoding" => (&["sync", "async", "auto"], "auto"),
-                    _ => (&["lazy", "eager"], "eager"),
+                    "loading" => (&["lazy", "eager"], "eager"),
+                    // the request destinations a link's as can name
+                    _ => (
+                        &[
+                            "fetch",
+                            "audio",
+                            "audioworklet",
+                            "document",
+                            "embed",
+                            "font",
+                            "frame",
+                            "iframe",
+                            "image",
+                            "json",
+                            "manifest",
+                            "object",
+                            "paintworklet",
+                            "report",
+                            "script",
+                            "serviceworker",
+                            "sharedworker",
+                            "style",
+                            "track",
+                            "video",
+                            "webidentity",
+                            "worker",
+                            "xslt",
+                        ],
+                        "",
+                    ),
                 };
                 let document = self.document.borrow();
                 let keyword = document
@@ -3047,7 +3084,7 @@ impl ScriptRuntime {
                     .unwrap_or(default);
                 Value::String(keyword.into())
             }
-            ("decoding" | "loading", Access::Set) => {
+            ("decoding" | "loading" | "as", Access::Set) => {
                 let keyword = self.coerce_string(first.clone())?;
                 self.set_element_attribute(handle, member.name(), keyword);
                 Value::Undefined

@@ -13497,6 +13497,55 @@ bb</pre>
     }
 
     #[test]
+    fn preload_links_fire_load_or_error_and_a_preloaded_sheet_applies_once_made_a_stylesheet() {
+        let mut resources = bundle(
+            r#"<link rel="preload" href="red.css" as="style" onload="this.onload = null; this.rel = 'stylesheet'">
+            <link rel="preload" href="gone.css" as="style" onerror="log.push('gone error')">
+            <link rel="preload" href="red.css?bare">
+            <p id="out"></p>
+            <script>
+            const log = [];
+            const link = document.createElement('link');
+            link.rel = 'modulepreload';
+            link.href = 'm.js';
+            link.onload = () => log.push('modulepreload load');
+            document.head.appendChild(link);
+            const script = document.createElement('link');
+            script.rel = 'preload';
+            script.as = 'SCRIPT';
+            script.href = 'm.js?preload';
+            script.onload = () => log.push('preload load as ' + script.as);
+            document.head.appendChild(script);
+            setTimeout(() => {
+              log.push(getComputedStyle(document.getElementById('out')).color);
+              document.getElementById('out').textContent = log.join(' | ');
+            }, 50);
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/red.css",
+                "text/css",
+                b"p { color: rgb(255, 0, 0) }".to_vec(),
+            )
+            .expect("stylesheet should be accepted");
+        resources
+            .insert("/m.js", "text/javascript", b"export {}".to_vec())
+            .expect("module should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(100).expect("timers should run");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "gone error | modulepreload load | preload load as script | rgb(255, 0, 0)"
+        );
+    }
+
+    #[test]
     fn an_inserted_stylesheet_link_loads_from_the_base_element_s_address() {
         let mut resources = bundle(
             r#"<base href="/lib/index.html"><p id="out"></p>

@@ -250,31 +250,23 @@ impl ScriptRuntime {
             let Some(element) = document.element(node).filter(|el| el.name == "link") else {
                 return;
             };
-            let is_sheet = element.attr("rel").is_some_and(|rel| {
-                rel.split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-            });
-            let href = element
-                .attr("href")
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match (is_sheet, href) {
-                (true, Some(href)) => {
-                    if href
-                        .get(..5)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-                    {
-                        href.to_string()
-                    } else if let Some(base) = self.document_base() {
-                        base.resolve(href)
-                            .map(|url| url.to_string())
-                            .unwrap_or_else(|_| href.to_string())
-                    } else {
-                        href.to_string()
-                    }
-                }
-                _ => return,
-            }
+            let Some((directive, href)) = link_fetch(element) else {
+                return;
+            };
+            let rel = element.attr("rel").unwrap_or_default().to_ascii_lowercase();
+            let url = if href
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+            {
+                href.to_string()
+            } else if let Some(base) = self.document_base() {
+                base.resolve(href)
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|_| href.to_string())
+            } else {
+                href.to_string()
+            };
+            format!("{directive:?} {rel} {url}")
         };
         if self
             .link_loads
@@ -301,16 +293,33 @@ impl ScriptRuntime {
         {
             return Ok(Value::Undefined);
         }
-        let loaded = self.load_stylesheet_link(node);
+        let loaded = self.load_link(node);
         self.report_refusals();
         self.run_parsed_link(node, loaded)
     }
 
     // the stylesheet links the parser made, each with whether its sheet loaded, fire load or
-    // error once the page's scripts have had their turn
+    // error once the page's scripts have had their turn, and its preload links after them
     pub(crate) fn announce_parsed_links(&mut self, links: Vec<(NodeId, bool)>) {
         for (node, loaded) in links {
             self.schedule_native_task(Native::ParsedLink(node, loaded));
+        }
+        let preloads: Vec<NodeId> = {
+            let document = self.document.borrow();
+            document
+                .connected_elements()
+                .filter(|(_, element)| {
+                    element.name == "link"
+                        && !element.attr("rel").is_some_and(|rel| {
+                            rel.split_ascii_whitespace()
+                                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                        })
+                })
+                .map(|(node, _)| node)
+                .collect()
+        };
+        for node in preloads {
+            self.prepare_link(node);
         }
     }
 
@@ -325,30 +334,20 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    fn load_stylesheet_link(&mut self, node: NodeId) -> bool {
-        let href = {
+    fn load_link(&mut self, node: NodeId) -> bool {
+        let (directive, href) = {
             let document = self.document.borrow();
             if !document.is_connected(node) {
                 return false;
             }
-            let Some(element) = document.element(node).filter(|el| el.name == "link") else {
-                return false;
-            };
-            let is_sheet = element.attr("rel").is_some_and(|rel| {
-                rel.split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-            });
-            let Some(href) = element
-                .attr("href")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let Some((directive, href)) = document
+                .element(node)
+                .filter(|el| el.name == "link")
+                .and_then(link_fetch)
             else {
                 return false;
             };
-            if !is_sheet {
-                return false;
-            }
-            href.to_string()
+            (directive, href.to_string())
         };
         let nonce = self.element_nonce(node);
         let initiator = crate::csp::Initiator {
@@ -360,12 +359,13 @@ impl ScriptRuntime {
             .get(..5)
             .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
         {
-            let check = policies.url(crate::csp::Directive::StyleElem, &href, initiator);
+            let check = policies.url(directive, &href, initiator);
             if !self.permits(check) {
                 return false;
             }
             return crate::image::decode_data_url(&href).is_some_and(|(mime, body)| {
-                crate::navigation::is_css(&crate::navigation::Resource::new(mime, body))
+                directive != crate::csp::Directive::StyleElem
+                    || crate::navigation::is_css(&crate::navigation::Resource::new(mime, body))
             });
         }
         let Some(base) = self.document_base() else {
@@ -374,11 +374,7 @@ impl ScriptRuntime {
         let Ok(url) = base.resolve(&href) else {
             return false;
         };
-        let check = policies.url(
-            crate::csp::Directive::StyleElem,
-            &url.to_string(),
-            initiator,
-        );
+        let check = policies.url(directive, &url.to_string(), initiator);
         if !self.permits(check) {
             return false;
         }
@@ -388,8 +384,42 @@ impl ScriptRuntime {
         else {
             return false;
         };
-        crate::navigation::is_css(&resource)
+        directive != crate::csp::Directive::StyleElem || crate::navigation::is_css(&resource)
     }
+}
+
+// what a link fetches, a stylesheet or a preload, as the policy directive that governs it and
+// its address
+fn link_fetch(element: &crate::dom::Element) -> Option<(crate::csp::Directive, &str)> {
+    use crate::csp::Directive;
+    let href = element
+        .attr("href")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let rel = element.attr("rel")?;
+    let has = |kind: &str| {
+        rel.split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case(kind))
+    };
+    let directive = if has("stylesheet") {
+        Directive::StyleElem
+    } else if has("modulepreload") {
+        Directive::ScriptElem
+    } else if has("preload") {
+        // a preload whose as names no destination fetches nothing
+        match element.attr("as")?.to_ascii_lowercase().as_str() {
+            "style" => Directive::StyleElem,
+            "script" => Directive::ScriptElem,
+            "font" => Directive::Font,
+            "image" => Directive::Img,
+            "audio" | "video" | "track" => Directive::Media,
+            "fetch" => Directive::Connect,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some((directive, href))
 }
 
 #[cfg(test)]
