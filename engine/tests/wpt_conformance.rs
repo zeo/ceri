@@ -12370,6 +12370,7 @@ mod container_queries_l3_style_and_cq_units {
             <div><span id="d">ab </span><span id="e">ab</span></div>
             <div><span id="f" style="font-size:5px">ab</span> <span id="g">cd</span></div>
             <div><span id="h">ab</span> <img style="width:20px;height:5px"></div>
+            <div><span id="i">ab</span> <span id="j" style="white-space:pre">ab</span></div>
             <div id="out"></div>
             <script>
                 const box = (id) => document.getElementById(id).getBoundingClientRect();
@@ -12383,13 +12384,17 @@ mod container_queries_l3_style_and_cq_units {
                     width("d") > width("e") + 2,
                     near(box("g").left - box("f").right, space),
                     near(width("h"), width("a")),
+                    near(width("i"), width("j")),
                 ].join(" ");
             </script>
         </body></html>"##;
 
         let mut host = open_host(html, VIEWPORT);
         let _ = render_frame(&mut host);
-        assert_eq!(text_of(&mut host, "out"), "true true true true true true");
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true true true true true true true"
+        );
     }
 
     #[test]

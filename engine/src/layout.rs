@@ -29472,6 +29472,7 @@ impl TextPlacer {
         let mut units = self.source.offset;
         // a collapsed space the text before left pending is drawn ahead of the first thing kept here
         let mut pending_space = line.trailing_space && line.has_content();
+        self.space_left_before = pending_space;
         let wraps = line.trailing_space_wraps;
         for (index, raw_segment) in value.split('\n').enumerate() {
             if index > 0 {
@@ -29533,6 +29534,7 @@ impl TextPlacer {
                     );
                     units += piece.encode_utf16().count();
                     pending_space = false;
+                    self.space_left_before = false;
                 }
                 after_space = false;
                 rest = &rest[word_end..];
