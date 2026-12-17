@@ -265,7 +265,7 @@ impl ScriptRuntime {
                         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
                     {
                         href.to_string()
-                    } else if let Some(base) = &self.base_url {
+                    } else if let Some(base) = self.document_base() {
                         base.resolve(href)
                             .map(|url| url.to_string())
                             .unwrap_or_else(|_| href.to_string())
@@ -368,7 +368,7 @@ impl ScriptRuntime {
                 crate::navigation::is_css(&crate::navigation::Resource::new(mime, body))
             });
         }
-        let Some(base) = self.base_url.as_ref() else {
+        let Some(base) = self.document_base() else {
             return false;
         };
         let Ok(url) = base.resolve(&href) else {

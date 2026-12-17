@@ -13497,6 +13497,35 @@ bb</pre>
     }
 
     #[test]
+    fn an_inserted_stylesheet_link_loads_from_the_base_element_s_address() {
+        let mut resources = bundle(
+            r#"<base href="/lib/index.html"><p id="out"></p>
+            <script>
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = 'a.css';
+            link.onload = () => { document.getElementById('out').textContent = 'load'; };
+            link.onerror = () => { document.getElementById('out').textContent = 'error'; };
+            document.head.appendChild(link);
+            </script>"#,
+        );
+        resources
+            .insert("/lib/a.css", "text/css", b"p { color: red }".to_vec())
+            .expect("stylesheet should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(50).expect("timers should run");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "load"
+        );
+    }
+
+    #[test]
     fn stylesheet_links_appended_from_hot_code_still_fire_load() {
         let mut resources = bundle(
             r#"<p id="out"></p>
