@@ -1652,7 +1652,9 @@ impl ScriptRuntime {
             Ok(None) => Err(NavigationError::ResourceNotFound(url.path().to_string())),
             Err(error) => Err(NavigationError::ResourceProvider(error.message)),
         };
-        let base = self.location.borrow().clone();
+        let base = self
+            .document_base()
+            .unwrap_or_else(|| self.location.borrow().clone());
         crate::navigation::refresh_stylesheet(&self.document.borrow(), inputs, &base, &load);
     }
 

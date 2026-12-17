@@ -1647,6 +1647,9 @@ pub struct ScriptRuntime {
     // elements or attributes change: the style state is built from them for every layout and
     // measure
     controls: RefCell<Option<ControlLists>>,
+    // the address relative references resolve against, found again once the elements, their
+    // attributes or the page's own address change
+    document_base: RefCell<Option<(u64, AppUrl, AppUrl)>>,
     // which of those controls are disabled, which reads only the document and is asked for by every
     // computed style script reads, so it is found again only once the document changes
     disabled_controls: RefCell<Option<DisabledControls>>,
@@ -3116,6 +3119,7 @@ impl ScriptRuntime {
             measured: RefCell::new(None),
             measure_pinned: Cell::new(false),
             controls: RefCell::new(None),
+            document_base: RefCell::new(None),
             disabled_controls: RefCell::new(None),
             checked_controls: RefCell::new(None),
             checked_version: 0,
@@ -4873,6 +4877,22 @@ impl ScriptRuntime {
     }
 
     // the options, form controls, canvases, videos and images, in that order
+    pub(crate) fn document_base(&self) -> Option<AppUrl> {
+        let page = self.base_url.as_ref()?;
+        let document = self.document.borrow();
+        let version = document.selector_version();
+        let mut cached = self.document_base.borrow_mut();
+        if let Some((found_at, found_for, base)) = cached.as_ref()
+            && *found_at == version
+            && found_for == page
+        {
+            return Some(base.clone());
+        }
+        let base = crate::navigation::document_base(page, &document);
+        *cached = Some((version, page.clone(), base.clone()));
+        Some(base)
+    }
+
     pub(crate) fn element_lists(&self) -> Rc<[Vec<NodeId>; 5]> {
         let document = self.document.borrow();
         let version = document.selector_version();
@@ -20693,6 +20713,7 @@ impl ScriptRuntime {
             measured: _,
             measure_pinned: _,
             controls: _,
+            document_base: _,
             disabled_controls: _,
             checked_controls: _,
             checked_version: _,

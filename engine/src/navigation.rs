@@ -2108,11 +2108,15 @@ impl Browser {
 
     // the page's stylesheet as its style elements and stylesheet links now stand
     fn stylesheet(&self, page: &Page) -> Rc<Stylesheet> {
-        if let Some(base) = &self.current_url {
+        if let Some(page_url) = &self.current_url {
+            let base = page
+                .runtime
+                .document_base()
+                .unwrap_or_else(|| page_url.clone());
             refresh_stylesheet(
                 &page.document.borrow(),
                 &page.layout_inputs,
-                base,
+                &base,
                 &|url: &AppUrl| self.load_subresource(url),
             );
         }
@@ -2460,7 +2464,7 @@ impl Browser {
         }
         self.fonts
             .set_web_font_fetcher(Some(self.web_font_fetcher()));
-        load_web_fonts(&load, &self.fonts, &url, &parsed_stylesheet, &policies);
+        load_web_fonts(&load, &self.fonts, &base, &parsed_stylesheet, &policies);
         runtime.report_refusals();
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
         runtime.set_layout_inputs(layout_inputs.clone());
@@ -4664,6 +4668,7 @@ impl Browser {
     // decodes an image reference once per document, from data: URLs or app-origin resources
     fn image_for(&self, page: &Page, base: &AppUrl, reference: &str) -> Option<Arc<Image>> {
         let reference = reference.trim();
+        let base = &page.runtime.document_base().unwrap_or_else(|| base.clone());
         let key = crate::script::image_key(base, reference)?;
         if let Some(cached) = page.runtime.image_cache().borrow().get(&key) {
             return cached.clone();
@@ -12517,14 +12522,19 @@ bb</pre>
     }
 
     #[test]
-    fn scripts_and_stylesheets_load_from_the_base_element_s_address() {
+    fn scripts_stylesheets_and_images_load_from_the_base_element_s_address() {
         let mut resources = bundle(
             r#"<base href="/lib/index.html"><link rel="stylesheet" href="look.css">
-            <p id="status">idle</p><script src="run.js"></script>
+            <p id="status">idle</p><img id="pic" src="dot.svg"><script src="run.js"></script>
             <script type="module" src="mod.js"></script>"#,
         );
         for (path, kind, body) in [
             ("/lib/look.css", "text/css", "p { width: 123px }"),
+            (
+                "/lib/dot.svg",
+                "image/svg+xml",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="7" height="5"></svg>"#,
+            ),
             (
                 "/lib/run.js",
                 "text/javascript",
@@ -12555,14 +12565,18 @@ bb</pre>
             "{}",
             browser.console_logs().join("\n")
         );
-        let layout = browser.layout(Size {
-            width: 400.0,
-            height: 300.0,
-        });
-        assert_eq!(
-            find_node_box(&layout.expect("layout").root, status).map(|found| found.rect.width),
-            Some(123.0)
-        );
+        let pic = document
+            .borrow()
+            .find_element_by_id("pic")
+            .expect("pic should exist");
+        let layout = browser
+            .layout(Size {
+                width: 400.0,
+                height: 300.0,
+            })
+            .expect("layout");
+        let width = |node| find_node_box(&layout.root, node).map(|found| found.rect.width);
+        assert_eq!([width(status), width(pic)], [Some(123.0), Some(7.0)]);
     }
 
     #[test]

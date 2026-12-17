@@ -882,8 +882,8 @@ impl ScriptRuntime {
         }
         let reference = media_reference(&self.document.borrow(), node);
         let url = reference.as_deref().and_then(|reference| {
-            let base = self.base_url.as_ref()?;
-            images::image_key(base, reference).filter(|_| !reference.trim().is_empty())
+            let base = self.document_base()?;
+            images::image_key(&base, reference).filter(|_| !reference.trim().is_empty())
         });
         let connected = self.document.borrow().is_connected(node);
         let element = self
