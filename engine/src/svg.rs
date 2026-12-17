@@ -1391,6 +1391,8 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
 }
 
 type CachedPath = (Rc<[Segment]>, Option<Extent>);
+// a text's glyph outlines, and the box it reports
+type TextOutline = (Rc<[Segment]>, Rc<[Segment]>);
 
 thread_local! {
     static PATH_CACHE: RefCell<HashMap<String, CachedPath>> = RefCell::new(HashMap::default());
@@ -1685,7 +1687,7 @@ fn text_path(
     style: &Style,
     font_size: f32,
     viewport: Point,
-) -> Option<Rc<[Segment]>> {
+) -> Option<TextOutline> {
     let text = svg_text_content(document, node);
     if text.is_empty() {
         return None;
@@ -1713,7 +1715,22 @@ fn text_path(
     };
     let mut path = Vec::new();
     append_shaped_run(&mut path, &run, font_size, font.features, (start, y));
-    (!path.is_empty()).then(|| Rc::from(path))
+    let cell = text_cell(style.font_family, font_size, (start, y), run.width);
+    Some((Rc::from(path), cell))
+}
+
+// the box a text run reports, its advance by its font's ascent and descent, as chromium measures
+// svg text
+fn text_cell(
+    stack: crate::FontStack,
+    font_size: f32,
+    (x, baseline): Point,
+    width: f32,
+) -> Rc<[Segment]> {
+    let fonts = crate::font::active_fonts();
+    let top = baseline - fonts.ascent(stack, font_size);
+    let height = fonts.content_height(stack, font_size);
+    Rc::from(rounded_rect(x, top, width, height, 0.0, 0.0))
 }
 
 fn shape_path(
@@ -2869,7 +2886,7 @@ fn render_text(
         })
     });
     if !has_tspan {
-        let path = text_path(document, node, element, style, font_size, frame.size)?;
+        let (path, cell) = text_path(document, node, element, style, font_size, frame.size)?;
         let shape_bbox = if matches!(style.svg.fill, Paint::Server(_))
             || matches!(style.svg.stroke, Paint::Server(_))
         {
@@ -2877,13 +2894,10 @@ fn render_text(
         } else {
             None
         };
-        let ext = extent(&path, frame.transform);
-        walk.outlines.push((
-            walk.use_owner.unwrap_or(node),
-            path.clone(),
-            frame.transform,
-        ));
-        if style.visibility == Visibility::Visible {
+        let ext = extent(&cell, frame.transform);
+        walk.outlines
+            .push((walk.use_owner.unwrap_or(node), cell, frame.transform));
+        if style.visibility == Visibility::Visible && !path.is_empty() {
             target.push(Item::Shape(painted(
                 walk,
                 path,
@@ -2996,6 +3010,15 @@ fn render_text(
                 features,
                 (span_x + anchor_shift, base_y),
             );
+            let cell = text_cell(
+                span.style.font_family,
+                span.font_size,
+                (span_x + anchor_shift, base_y),
+                run.width,
+            );
+            total_extent = union(total_extent, extent(&cell, frame.transform));
+            walk.outlines
+                .push((walk.use_owner.unwrap_or(node), cell, frame.transform));
             if segs.is_empty() {
                 continue;
             }
@@ -3007,12 +3030,6 @@ fn render_text(
             } else {
                 None
             };
-            total_extent = union(total_extent, extent(&path, frame.transform));
-            walk.outlines.push((
-                walk.use_owner.unwrap_or(node),
-                path.clone(),
-                frame.transform,
-            ));
             if span.style.visibility == Visibility::Visible {
                 let shape_item = Item::Shape(painted(
                     walk,
@@ -4121,6 +4138,8 @@ fn collect_clip_shapes(
                                     t_font,
                                     t_frame.size,
                                 )
+                                .map(|(path, _)| path)
+                                .filter(|path| !path.is_empty())
                             } else {
                                 shape_path(target_el, t_frame.size, t_font).map(|(p, _)| p)
                             };
@@ -4147,6 +4166,8 @@ fn collect_clip_shapes(
                 font_size,
                 child_frame.size,
             )
+            .map(|(path, _)| path)
+            .filter(|path| !path.is_empty())
         } else {
             shape_path(element, child_frame.size, font_size).map(|(p, _)| p)
         };

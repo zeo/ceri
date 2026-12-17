@@ -12287,6 +12287,32 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn svg_text_measures_its_advance_by_its_font_ascent_and_descent() {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <svg width="300" height="100" style="display:block;font:20px sans-serif">
+                <text id="plain" x="10" y="40">Label</text>
+                <text id="spans" x="150" y="40"><tspan>La</tspan><tspan>bel</tspan></text>
+            </svg>
+            <span id="html" style="font:20px sans-serif">Label</span>
+            <div id="out"></div>
+            <script>
+                const box = (id) => document.getElementById(id).getBoundingClientRect();
+                const html = box("html");
+                const near = (a, b) => Math.abs(a - b) < 0.6;
+                document.getElementById("out").textContent = ["plain", "spans"].map((id) => {
+                    const text = box(id);
+                    return [near(text.left, id === "plain" ? 10 : 150), near(text.width, html.width),
+                        near(text.height, html.height)].join(" ");
+                }).join("|");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true true true|true true true");
+    }
+
+    #[test]
     fn an_element_whose_first_word_wraps_starts_on_the_next_line() {
         let html = r##"<!doctype html><html><body style="margin:0;font:20px sans-serif">
             <div style="width:90px">aaaa <span id="a" style="padding-left:6px">bbbbbbb</span></div>
