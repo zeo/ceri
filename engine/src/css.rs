@@ -5010,18 +5010,26 @@ impl LayerList {
         })
     }
 
-    // first layer on top; a layer whose image is none paints nothing
+    // first layer on top; a layer whose image is none paints nothing, though the lowest stays
+    // when its clip is not the border box, since the background color takes that clip
     pub(crate) fn layers(self) -> Vec<BackgroundLayer> {
         let Some(layers) = LAYER_LISTS.with(|lists| lists.borrow().get(self.0)) else {
             return Vec::new();
         };
-        layers
-            .images
-            .iter()
-            .enumerate()
-            .filter_map(|(index, image)| {
+        let boxes = layers.mask.as_deref();
+        let count = layers.images.len().max(1);
+        (0..count)
+            .filter_map(|index| {
+                let clip = boxes.map_or(MaskBox::BorderBox, |boxes| {
+                    cycled_layer(&boxes.clips, index, MaskBox::BorderBox)
+                });
+                let image = match layers.images.get(index).cloned().flatten() {
+                    Some(image) => image,
+                    None if index + 1 == count && clip != MaskBox::BorderBox => LayerImage::None,
+                    None => return None,
+                };
                 Some(BackgroundLayer {
-                    image: image.clone()?,
+                    image,
                     resolution: cycled_layer(&layers.resolutions, index, 1.0),
                     size: cycled_layer(&layers.sizes, index, BackgroundSize::Auto),
                     position: cycled_layer(
@@ -5036,8 +5044,10 @@ impl LayerList {
                     ),
                     mode: MaskMode::MatchSource,
                     composite: MaskComposite::Add,
-                    clip: MaskBox::BorderBox,
-                    origin: MaskBox::BorderBox,
+                    clip,
+                    origin: boxes.map_or(MaskBox::PaddingBox, |boxes| {
+                        cycled_layer(&boxes.origins, index, MaskBox::PaddingBox)
+                    }),
                     mask_insets: None,
                 })
             })
@@ -27389,6 +27399,14 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "border-box" | "padding-box" | "content-box" => style.background_clip_text = false,
                 _ => {}
             }
+            if let Some(list) = edit_layers(style.backgrounds, property, value) {
+                style.backgrounds = Some(list);
+            }
+        }
+        "background-origin" => {
+            if let Some(list) = edit_layers(style.backgrounds, property, value) {
+                style.backgrounds = Some(list);
+            }
         }
         "-webkit-text-fill-color" => {
             if value.trim().eq_ignore_ascii_case("currentcolor") {
@@ -28972,6 +28990,15 @@ fn parse_mask_composite(value: &str) -> Option<MaskComposite> {
     }
 }
 
+fn parse_background_box(value: &str) -> Option<MaskBox> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "content-box" => Some(MaskBox::ContentBox),
+        "padding-box" => Some(MaskBox::PaddingBox),
+        "border-box" => Some(MaskBox::BorderBox),
+        _ => None,
+    }
+}
+
 fn parse_mask_box(value: &str, allow_no_clip: bool) -> Option<MaskBox> {
     match value.trim().to_ascii_lowercase().as_str() {
         "content-box" => Some(MaskBox::ContentBox),
@@ -29065,6 +29092,20 @@ fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<L
                 .collect::<Option<_>>()?
         }
         "repeat" => layers.repeats = parts.map(parse_background_repeat).collect::<Option<_>>()?,
+        // text clips to the glyphs, which the style keeps apart, over the whole border box
+        "clip" => {
+            layers.mask_mut().clips = parts
+                .map(|part| {
+                    parse_background_box(part).or_else(|| {
+                        part.eq_ignore_ascii_case("text")
+                            .then_some(MaskBox::BorderBox)
+                    })
+                })
+                .collect::<Option<_>>()?
+        }
+        "origin" => {
+            layers.mask_mut().origins = parts.map(parse_background_box).collect::<Option<_>>()?
+        }
         _ => return None,
     }
     Some(intern_layers(list, property, value, layers))
@@ -32716,6 +32757,7 @@ fn parse_url(word: &str) -> Option<&str> {
 fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
     let mut layers = Layers::default();
     let mut background = Color::transparent();
+    let mut background_boxes = Vec::new();
     let parts = split_top_level(value);
     for (index, layer) in parts.iter().enumerate() {
         // the size follows a slash outside parentheses, so a slash inside url() stays put
@@ -32790,7 +32832,11 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
                 && let Some(parsed) = parse_mask_composite(word)
             {
                 composite = Some(parsed);
-            } else if mask && let Some(parsed) = parse_mask_box(word, true) {
+            } else if let Some(parsed) = if mask {
+                parse_mask_box(word, true)
+            } else {
+                parse_background_box(word)
+            } {
                 if parsed == MaskBox::NoClip {
                     if clip.is_some() {
                         return None;
@@ -32809,16 +32855,9 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
             {
                 background = color;
             } else if mask
-                || ![
-                    "border-box",
-                    "padding-box",
-                    "content-box",
-                    "scroll",
-                    "fixed",
-                    "local",
-                ]
-                .iter()
-                .any(|kw| word.eq_ignore_ascii_case(kw))
+                || !["scroll", "fixed", "local"]
+                    .iter()
+                    .any(|kw| word.eq_ignore_ascii_case(kw))
             {
                 positions.push(word);
             }
@@ -32856,7 +32895,21 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
             let resolved_clip = clip.or(origin).unwrap_or(MaskBox::BorderBox);
             ml.origins.push(resolved_origin);
             ml.clips.push(resolved_clip);
+        } else {
+            background_boxes.push((origin, clip.or(origin)));
         }
+    }
+    // a background keeps box lists only when some layer names a box
+    if background_boxes.iter().any(|boxes| *boxes != (None, None)) {
+        let ml = layers.mask_mut();
+        ml.origins = background_boxes
+            .iter()
+            .map(|boxes| boxes.0.unwrap_or(MaskBox::PaddingBox))
+            .collect();
+        ml.clips = background_boxes
+            .iter()
+            .map(|boxes| boxes.1.unwrap_or(MaskBox::BorderBox))
+            .collect();
     }
     layers.normalize_resolutions();
     Some((layers, background))

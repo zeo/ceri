@@ -12284,7 +12284,11 @@ fn paint_backgrounds(
     }
     if layout_box.background.alpha > 0 {
         let color = layout_box.background.scale_alpha(opacity);
-        canvas.fill_shape(outer, &Paint::Solid(color), clip);
+        canvas.fill_shape(
+            color_area(layout_box, outer, surface),
+            &Paint::Solid(color),
+            clip,
+        );
     }
     paint_layers(
         canvas,
@@ -12314,7 +12318,11 @@ fn paint_backgrounds_multi(
     }
     if layout_box.background.alpha > 0 {
         let color = layout_box.background.scale_alpha(opacity);
-        canvas.fill_shape_multi(outer, &Paint::Solid(color), clips);
+        canvas.fill_shape_multi(
+            color_area(layout_box, outer, surface),
+            &Paint::Solid(color),
+            clips,
+        );
     }
     if !layout_box.backgrounds.is_empty() {
         paint_layers_multi(
@@ -12437,7 +12445,11 @@ fn paint_cached_backdrop_multi(
             };
             let mut whole = Canvas::transparent(area, canvas.scale);
             if layout_box.background.alpha > 0 {
-                whole.fill_shape(outer, &Paint::Solid(layout_box.background), None);
+                whole.fill_shape(
+                    color_area(layout_box, outer, surface),
+                    &Paint::Solid(layout_box.background),
+                    None,
+                );
             }
             paint_layers(
                 &mut whole,
@@ -12531,19 +12543,15 @@ fn paint_layers_multi(
     layers: &[BackgroundLayer],
     layout_box: &LayoutBox,
     images: &[ImageLayer],
-    origin: Shape,
-    painted: Shape,
+    surface: Shape,
+    outer: Shape,
     opacity: f32,
     clips: &[Rect],
 ) {
-    let area = Rect {
-        x: origin.x,
-        y: origin.y,
-        width: origin.width,
-        height: origin.height,
-    };
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
+        let (origin, painted) = layer_areas(layer, outer, surface);
+        let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
             LayerImage::Gradient(gradient) => {
@@ -12565,7 +12573,7 @@ fn paint_layers_multi(
                         ImageDraw {
                             image: &found.image,
                             placement,
-                            area: origin,
+                            area: painted,
                             clip: Some(clip),
                             opacity,
                             repeat,
@@ -12579,26 +12587,50 @@ fn paint_layers_multi(
     }
 }
 
-// layers take their place from `origin` and paint across `painted`, the last lowest
+// a background layer is placed in its origin box and painted across its clip box, of the border
+// box `outer` and the padding box `surface`; a content box, which a box does not keep, is taken
+// as its padding box
+fn layer_areas(layer: &BackgroundLayer, outer: Shape, surface: Shape) -> (Shape, Shape) {
+    let area = |which: MaskBox| match which {
+        MaskBox::PaddingBox | MaskBox::ContentBox => surface,
+        _ => outer,
+    };
+    (area(layer.origin), area(layer.clip))
+}
+
+// the background color takes the clip of the lowest layer
+fn color_area(layout_box: &LayoutBox, outer: Shape, surface: Shape) -> Shape {
+    layout_box
+        .backgrounds
+        .last()
+        .map_or(outer, |layer| layer_areas(layer, outer, surface).1)
+}
+
+fn shape_rect(shape: Shape) -> Rect {
+    Rect {
+        x: shape.x,
+        y: shape.y,
+        width: shape.width,
+        height: shape.height,
+    }
+}
+
+// the last layer lowest
 #[allow(clippy::too_many_arguments)]
 fn paint_layers(
     canvas: &mut Canvas,
     layers: &[BackgroundLayer],
     layout_box: &LayoutBox,
     images: &[ImageLayer],
-    origin: Shape,
-    painted: Shape,
+    surface: Shape,
+    outer: Shape,
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    let area = Rect {
-        x: origin.x,
-        y: origin.y,
-        width: origin.width,
-        height: origin.height,
-    };
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
+        let (origin, painted) = layer_areas(layer, outer, surface);
+        let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
             LayerImage::Gradient(gradient) => {
@@ -12618,7 +12650,7 @@ fn paint_layers(
                     ImageDraw {
                         image: &found.image,
                         placement: background_placement(area, Some(&found.image), layer, font_size),
-                        area: origin,
+                        area: painted,
                         clip,
                         opacity,
                         repeat,
@@ -17057,6 +17089,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn background_layers_and_color_keep_to_the_box_each_is_clipped_to() {
+        let document = Document::parse_markup(
+            "<html><body><div id='a'></div><div id='b'></div><div id='c'></div></body></html>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(concat!(
+            "html, body { margin: 0; background: #ffffff }",
+            "div { width: 20px; height: 20px; border: 5px solid transparent }",
+            "#a { background: linear-gradient(#0000ff, #0000ff) padding-box, linear-gradient(#ff0000, #ff0000) border-box }",
+            "#b { background: #00ff00 padding-box }",
+            "#c { background-image: linear-gradient(#0000ff, #0000ff); background-clip: padding-box;",
+            " background-origin: border-box; background-size: 10px 10px; background-repeat: no-repeat }",
+        ))
+        .expect("stylesheet should parse");
+        let canvas = paint(&crate::layout::layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 30.0,
+                height: 90.0,
+            },
+        ));
+        let pixel = |x: usize, y: usize| {
+            let index = (y * canvas.width() as usize + x) * 4;
+            <[u8; 3]>::try_from(&canvas.rgba_pixels()[index..index + 3]).expect("a pixel")
+        };
+        assert_eq!(
+            [pixel(2, 2), pixel(15, 15)],
+            [[255, 0, 0], [0, 0, 255]],
+            "the lower layer shows only under the border"
+        );
+        assert_eq!(
+            [pixel(2, 45), pixel(15, 45)],
+            [[255, 255, 255], [0, 255, 0]],
+            "the color stops at the padding box"
+        );
+        assert_eq!(
+            [pixel(2, 62), pixel(7, 67), pixel(12, 72)],
+            [[255, 255, 255], [0, 0, 255], [255, 255, 255]],
+            "placed from the border box, clipped to the padding box"
+        );
     }
 
     #[test]
