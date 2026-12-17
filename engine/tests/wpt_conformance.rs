@@ -12424,6 +12424,36 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_shrink_to_fit_box_takes_no_width_for_spaces_at_either_end_of_its_line() {
+        let html = r##"<!doctype html><html><body style="margin:0;font:20px sans-serif">
+            <span id="word">Docs</span> <span id="pair">a b</span>
+            <div style="display:flex"><a id="a" style="display:block"> <span>Docs</span> </a></div>
+            <div><a id="b" style="display:inline-block"> <span> <span>Docs</span> </span> </a></div>
+            <div style="display:flex"><a id="c" style="display:block"><b>a</b> <span>b</span> </a></div>
+            <div style="display:flex"><a id="d" style="display:block">a<span> b</span></a></div>
+            <div style="display:flex"><a id="e" style="display:block"><span>a</span><span> </span><span>b</span></a></div>
+            <div style="display:flex"><a id="f" style="display:block">a <span></span> b</a></div>
+            <div id="out"></div>
+            <script>
+                const width = (id) => document.getElementById(id).getBoundingClientRect().width;
+                const near = (a, b) => Math.abs(a - b) < 0.05;
+                document.getElementById("out").textContent = [
+                    near(width("a"), width("word")),
+                    near(width("b"), width("word")),
+                    near(width("c"), width("pair")),
+                    near(width("d"), width("pair")),
+                    near(width("e"), width("pair")),
+                    near(width("f"), width("pair")),
+                ].join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true true true true true true");
+    }
+
+    #[test]
     fn word_spacing_widens_each_space_in_lines_and_intrinsic_sizes() {
         let html = r##"<!doctype html><html><body style="margin:0;font:16px sans-serif">
             <div><span id="plain">a b&nbsp;c</span></div>

@@ -25806,6 +25806,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     }
     let mut joined = String::new();
     let mut after_element = false;
+    // a collapsible space takes width only between content on its line, not at either end
+    let mut pending_space = false;
+    let mut line_has_content = false;
     let mut flex_items = 0_usize;
     // where the text of a flex item began, and its widest line once a br has ended one
     let mut text_start = 0.0;
@@ -25855,11 +25858,16 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         index + 1 < children.len()
                             && value.ends_with(|c: char| c.is_ascii_whitespace()),
                     ];
-                    let spaces = match edges.iter().filter(|edge| **edge).count() {
-                        _ if !keeps_spaces => 0,
-                        2 if value.trim_ascii().is_empty() => 1,
-                        count => count,
-                    };
+                    let has_words = !value.trim_ascii().is_empty();
+                    if keeps_spaces && edges[0] {
+                        pending_space = true;
+                    }
+                    if has_words {
+                        if std::mem::take(&mut pending_space) && line_has_content {
+                            inline += measure(" ");
+                        }
+                        line_has_content = true;
+                    }
                     let breaks = matches!(
                         text.space_collapse,
                         SpaceCollapse::Preserve
@@ -25873,11 +25881,12 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         let last = value.rsplit('\n').next().unwrap_or_default();
                         widest_block = widest_block.max(widest).max(inline + line(first));
                         inline = line(last);
+                        line_has_content = !last.trim_ascii().is_empty();
                     } else {
                         inline += widest;
                     }
-                    if spaces > 0 {
-                        inline += spaces as f32 * measure(" ");
+                    if keeps_spaces && edges[1] {
+                        pending_space = true;
                     }
                 }
                 match broken.take() {
@@ -25901,6 +25910,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     inline = 0.0;
                     indent = 0.0;
                     after_element = false;
+                    pending_space = false;
+                    line_has_content = false;
                     continue;
                 }
                 if child.name() == "br"
@@ -25959,50 +25970,47 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                                 | Display::InlineGrid
                         ))
                 };
+                // an inline child's own text may begin or end with a space, which collapses
+                // with those around the child and takes width only between content
+                let own_text = (!wraps_to_min
+                    && keeps_spaces
+                    && child_display == Display::Inline
+                    && child.generated.is_none())
+                .then(|| child.document.text_content(child.node));
+                let edge = |end: bool| {
+                    own_text.as_deref().is_some_and(|text| {
+                        let edge = if end {
+                            text.chars().next_back()
+                        } else {
+                            text.chars().next()
+                        };
+                        edge.is_some_and(|c| c.is_ascii_whitespace())
+                    })
+                };
+                if edge(false) {
+                    pending_space = true;
+                }
                 if side_by_side {
+                    if width > 0.0 {
+                        if std::mem::take(&mut pending_space) && line_has_content {
+                            inline += measure_text(
+                                " ",
+                                style.font_family,
+                                font_size,
+                                font,
+                                letter_spacing,
+                            ) + word_spacing;
+                        }
+                        line_has_content = true;
+                    }
                     inline += width;
                 } else {
                     widest_block = widest_block.max(width);
+                    pending_space = false;
+                    line_has_content = false;
                 }
-                // a space that ends an inline child's text, or starts it after a sibling that
-                // did not end in one, keeps its width between the two
-                if !wraps_to_min && keeps_spaces && child_display == Display::Inline {
-                    let words = |at: usize| match children.get(at) {
-                        Some(Child::Element(other)) if other.generated.is_none() => {
-                            Some(other.document.text_content(other.node))
-                        }
-                        _ => None,
-                    };
-                    let spaced = |text: &Option<String>, end: bool| {
-                        text.as_deref().is_some_and(|text| {
-                            let edge = if end {
-                                text.chars().next_back()
-                            } else {
-                                text.chars().next()
-                            };
-                            !text.trim_ascii().is_empty()
-                                && edge.is_some_and(|c| c.is_ascii_whitespace())
-                        })
-                    };
-                    let own = words(index);
-                    let has_next_elem = matches!(
-                        children.get(index + 1),
-                        Some(Child::Element(other)) if other.generated.is_none()
-                    );
-                    let after = has_next_elem && spaced(&own, true);
-                    let ahead = if spaced(&own, false) {
-                        let before = index.checked_sub(1).and_then(words);
-                        before.is_some() && !spaced(&before, true)
-                    } else {
-                        false
-                    };
-                    let count = usize::from(after) + usize::from(ahead);
-                    if count > 0 {
-                        let space =
-                            measure_text(" ", style.font_family, font_size, font, letter_spacing)
-                                + word_spacing;
-                        inline += count as f32 * space;
-                    }
+                if edge(true) {
+                    pending_space = true;
                 }
                 if side_by_side && row_flex && child_display != Display::None {
                     flex_items += 1;
