@@ -1213,6 +1213,31 @@ impl Canvas {
                         let row_pixels = &mut self.pixels
                             [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
                         match ramp.shape {
+                            RampShape::Conic(center, from) => {
+                                let table = *ramp_table.get_or_insert_with(|| {
+                                    ramp.table
+                                        .get_or_init(|| RampTable::new(ramp).map(Box::new))
+                                        .as_deref()
+                                });
+                                let pixels = &mut row_pixels.as_chunks_mut::<4>().0
+                                    [unmasked.start as usize..unmasked.end as usize];
+                                for (pixel_x, pixel) in (unmasked.start..).zip(pixels) {
+                                    let x = (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale;
+                                    let color = ramp.lookup_non_repeating(
+                                        conic_offset(x - center.0, y - center.1, from),
+                                        table,
+                                        first,
+                                        last,
+                                        before_first,
+                                        at_or_after_last,
+                                    );
+                                    if color.alpha == 255 {
+                                        *pixel = [color.red, color.green, color.blue, 255];
+                                    } else if color.alpha != 0 {
+                                        blend_rgba(pixel, color);
+                                    }
+                                }
+                            }
                             RampShape::Radial(center, radii) => {
                                 let dy = (y - center.1) / radii.1;
                                 let dy2 = dy * dy;
@@ -6451,6 +6476,13 @@ enum RampShape {
     Linear((f32, f32), (f32, f32)),
     // the center and the radii of the ending shape
     Radial((f32, f32), (f32, f32)),
+    // the center and the starting angle in radians clockwise from up
+    Conic((f32, f32), f32),
+}
+
+// how far round a conic gradient's turn a point lies from its starting angle
+fn conic_offset(dx: f32, dy: f32, from: f32) -> f32 {
+    ((dx.atan2(-dy) - from) / std::f32::consts::TAU).rem_euclid(1.0)
 }
 
 impl Ramp {
@@ -6485,12 +6517,36 @@ impl Ramp {
                 let radii = (radii.0.max(0.001), radii.1.max(0.001));
                 (RampShape::Radial(center, radii), radii.0)
             }
+            GradientKind::Conic(ref conic) => {
+                let (from, center) = **conic;
+                let center = (
+                    center.0.resolve(width, font_size).unwrap_or(width / 2.0),
+                    center.1.resolve(height, font_size).unwrap_or(height / 2.0),
+                );
+                (RampShape::Conic(center, from), 1.0)
+            }
         };
+        // an ellipse's ramp runs fastest along its longer radius
+        let reach = match shape {
+            RampShape::Radial(_, radii) => radii.0.max(radii.1),
+            RampShape::Linear(..) => length,
+            // the turn is longest around the farthest corner
+            RampShape::Conic(center, _) => {
+                let far_x = center.0.abs().max((width - center.0).abs());
+                let far_y = center.1.abs().max((height - center.1).abs());
+                far_x.hypot(far_y) * std::f32::consts::TAU
+            }
+        } * canvas.scale;
         let mut stops = ramp_stops(&gradient.stops, length, font_size, opacity);
         let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
         let mut repeating = gradient.repeating;
-        // a repeat too short to draw paints the average of its stops spread evenly
-        if repeating && last - first < 1.0 / (length * canvas.scale).max(1.0) {
+        // a repeat too short to draw paints the average of its stops spread evenly, and a
+        // conic's offsets count turns, so its repeat is measured round its widest circle
+        let drawn_length = match shape {
+            RampShape::Conic(..) => reach,
+            _ => length * canvas.scale,
+        };
+        if repeating && last - first < 1.0 / drawn_length.max(1.0) {
             let segments = (stops.len() - 1) as f32;
             let mut average = [0.0; 4];
             for pair in stops.windows(2) {
@@ -6502,11 +6558,6 @@ impl Ramp {
             repeating = false;
         }
         let device = canvas.device_shape(Shape::square(tile));
-        // an ellipse's ramp runs fastest along its longer radius
-        let reach = match shape {
-            RampShape::Radial(_, radii) => radii.0.max(radii.1),
-            RampShape::Linear(..) => length,
-        } * canvas.scale;
         Some(Self {
             corner: (device.x, device.y),
             scale: canvas.scale,
@@ -6600,6 +6651,7 @@ impl Ramp {
                 let (dx, dy) = ((x - center.0) / radii.0, (y - center.1) / radii.1);
                 (dx * dx + dy * dy).sqrt()
             }
+            RampShape::Conic(center, from) => conic_offset(x - center.0, y - center.1, from),
         })
     }
 
@@ -17005,6 +17057,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn conic_gradients_turn_clockwise_from_their_starting_angle() {
+        let document = Document::parse_markup(
+            "<html><body><div id='a'></div><div id='b'></div><div id='c'></div></body></html>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(concat!(
+            "html, body { margin: 0; background: #ffffff } div { width: 40px; height: 40px }",
+            "#a { background: conic-gradient(#ff0000 0 25%, #0000ff 0 50%, #00ff00 0 75%, #000000 0) }",
+            "#b { background: conic-gradient(from 90deg at 0 0, #ff0000 0deg 90deg, #0000ff 90deg) }",
+            "#c { background: repeating-conic-gradient(#000000 0 90deg, #ffffff 0 180deg) }",
+        ))
+        .expect("stylesheet should parse");
+        let canvas = paint(&crate::layout::layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 40.0,
+                height: 120.0,
+            },
+        ));
+        let pixel = |x: usize, y: usize| {
+            let index = (y * canvas.width() as usize + x) * 4;
+            <[u8; 3]>::try_from(&canvas.rgba_pixels()[index..index + 3]).expect("a pixel")
+        };
+        assert_eq!(
+            [pixel(30, 10), pixel(30, 30), pixel(10, 30), pixel(10, 10)],
+            [[255, 0, 0], [0, 0, 255], [0, 255, 0], [0, 0, 0]],
+            "the quarters run clockwise from up"
+        );
+        assert_eq!(
+            pixel(20, 50),
+            [255, 0, 0],
+            "turned to start at east, the box below and right of its corner is the first quarter"
+        );
+        assert_eq!(
+            [pixel(30, 90), pixel(30, 110), pixel(10, 110), pixel(10, 90)],
+            [[0, 0, 0], [255, 255, 255], [0, 0, 0], [255, 255, 255]],
+            "the stripes repeat each half turn"
+        );
     }
 
     #[test]

@@ -4869,6 +4869,8 @@ pub(crate) enum GradientKind {
     // toward a corner, as the signs of x and y; the angle follows the box's shape
     Corner(f32, f32),
     Radial(Box<Radial>),
+    // the starting angle in radians clockwise from up, and the center
+    Conic(Box<(f32, (Length, Length))>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25813,14 +25815,14 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
                 || p.starts_with("repeating-linear-gradient(")
                 || p.starts_with("radial-gradient(")
                 || p.starts_with("repeating-radial-gradient(")
+                || p.starts_with("conic-gradient(")
+                || p.starts_with("repeating-conic-gradient(")
             {
                 parse_gradient(trimmed).is_some()
             } else {
                 p == "none"
                     || [
                         "url(",
-                        "conic-gradient(",
-                        "repeating-conic-gradient(",
                         "cross-fade(",
                         "-webkit-cross-fade(",
                         "-webkit-gradient(",
@@ -28470,7 +28472,7 @@ fn calc_terms(value: CalcValue) -> LengthTerms {
     }
 }
 
-// linear and radial gradients and their repeating forms
+// linear, radial and conic gradients and their repeating forms
 fn parse_gradient(value: &str) -> Option<Gradient> {
     let value = value.trim();
     let open = value.find('(')?;
@@ -28538,7 +28540,31 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
                 (default_radial(), &parts[..])
             }
         }
+        "conic-gradient" if !prefixed => match parse_conic_start(&first_clean) {
+            Some(kind) if !first_clean.is_empty() || interpolation.is_some() => (kind, &parts[1..]),
+            _ if interpolation.is_some() => return None,
+            _ => (
+                GradientKind::Conic(Box::new((
+                    0.0,
+                    (Length::percent(50.0), Length::percent(50.0)),
+                ))),
+                &parts[..],
+            ),
+        },
         _ => return None,
+    };
+    let conic = matches!(kind, GradientKind::Conic(_));
+    // a conic stop sits at an angle, kept as its share of a whole turn
+    let parse_position = |word: &str| {
+        if !conic {
+            return parse_length(word);
+        }
+        crate::transform::parse_angle(word)
+            .map(|angle| Length::percent(angle.to_degrees() / 3.6))
+            .or_else(|| {
+                parse_length(word)
+                    .filter(|length| matches!(length, Length::Percent(_) | Length::Px(0.0)))
+            })
     };
     let mut parsed = Vec::new();
     for part in stops {
@@ -28546,7 +28572,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         let (color, positions) = words.split_first()?;
         let Some(color) = parse_color(color) else {
             // a lone position is a transition hint, which blends as a plain midpoint here
-            if words.len() == 1 && parse_length(words[0]).is_some() {
+            if words.len() == 1 && parse_position(words[0]).is_some() {
                 continue;
             }
             return None;
@@ -28563,7 +28589,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         for position in positions {
             parsed.push(GradientStop {
                 color,
-                position: Some(parse_length(position)?),
+                position: Some(parse_position(position)?),
             });
         }
     }
@@ -28623,6 +28649,25 @@ fn parse_legacy_linear_direction(value: &str) -> Option<GradientKind> {
     }
     let (from_x, from_y) = parse_side_keywords(&lower)?;
     Some(gradient_kind_from_vector(-from_x, -from_y))
+}
+
+// the starting angle and center ahead of a conic gradient's stops, an empty start included
+fn parse_conic_start(value: &str) -> Option<GradientKind> {
+    let words = split_words(value);
+    let (from, rest) = match words.split_first() {
+        Some((first, rest)) if first.eq_ignore_ascii_case("from") => {
+            (crate::transform::parse_angle(rest.first()?)?, &rest[1..])
+        }
+        _ => (0.0, &words[..]),
+    };
+    let center = match rest.split_first() {
+        Some((first, position)) if first.eq_ignore_ascii_case("at") => {
+            parse_background_position(&position.join(" "))?
+        }
+        Some(_) => return None,
+        None => (Length::percent(50.0), Length::percent(50.0)),
+    };
+    Some(GradientKind::Conic(Box::new((from, center))))
 }
 
 // the shape, size and center ahead of a radial gradient's stops
