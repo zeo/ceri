@@ -20628,10 +20628,20 @@ fn grid_item_width_contribution(
             }
         }
     };
+    // a preferred width of its own that the grid area does not settle makes the item's
+    // floor its min-content contribution, whatever its min-width
+    let preferred = match item.style.content_size[0] {
+        crate::css::ContentSize::Min | crate::css::ContentSize::Max => true,
+        crate::css::ContentSize::None => {
+            item.style.width != Length::Auto && !item.style.width.has_percent()
+        }
+        _ => false,
+    };
     let floor = if need_floor {
         let scrolls = item.style.overflow_axes()[0] != Overflow::Visible;
         let own = item.style.min_width.resolve(content_width, font_size);
         match own {
+            _ if preferred => get_min(cache),
             None if !scrolls => get_min(cache),
             own => {
                 let inner =
@@ -33815,6 +33825,37 @@ mod tests {
             [(16.0, 190.0), (214.0, 190.0)],
             "each button fills its half"
         );
+    }
+
+    #[test]
+    fn a_grid_item_with_its_own_width_keeps_its_auto_column_whatever_its_min_width() {
+        let document = Document::parse_markup(concat!(
+            "<div style=\"display: grid; width: 300px; grid-template-columns: 100px 1fr auto\">",
+            "<p></p><p style=\"width: 50px\"></p>",
+            "<p style=\"min-width: 0; width: 200px; max-width: 100%\"></p></div>",
+            "<div style=\"display: grid; width: 300px; grid-template-columns: 100px 1fr auto\">",
+            "<p></p><p style=\"width: 50px\"></p>",
+            "<p style=\"min-width: 0; overflow: hidden\"><span style=\"display: inline-block;",
+            " width: 200px\"></span></p></div>",
+        ))
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse("p { margin: 0 }").expect("stylesheet should parse");
+        let layout = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 400.0,
+                height: 200.0,
+            },
+        );
+        let columns = |grid: &LayoutBox| {
+            grid.children
+                .iter()
+                .map(|child| child.rect.width)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(columns(&layout.root.children[0]), [100.0, 50.0, 200.0]);
+        assert_eq!(columns(&layout.root.children[1]), [100.0, 50.0, 150.0]);
     }
 
     #[test]
