@@ -12287,6 +12287,33 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_percentage_inset_resolves_against_an_auto_height_containing_block_laid_out_twice() {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <div style="display:flex;height:100px">
+                <div>
+                    <div style="height:100%;position:relative">
+                        <div id="node" style="position:absolute;width:100px">
+                            <div style="display:grid;padding:10px">
+                                <div id="handle" style="position:absolute;top:50%;width:6px;height:6px"></div>
+                                <div style="height:40px"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const top = (id) => document.getElementById(id).getBoundingClientRect().top;
+                document.getElementById("out").textContent = String(top("handle") - top("node"));
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "30");
+    }
+
+    #[test]
     fn svg_text_measures_its_advance_by_its_font_ascent_and_descent() {
         let html = r##"<!doctype html><html><body style="margin:0">
             <svg width="300" height="100" style="display:block;font:20px sans-serif">

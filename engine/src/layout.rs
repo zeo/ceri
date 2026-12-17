@@ -7426,6 +7426,14 @@ impl Drop for DeferredCbGuard {
     }
 }
 
+// how many boxes wait on the nearest containing block still being laid out
+fn deferred_abspos_mark() -> (usize, usize) {
+    DEFERRED_ABSPOS.with(|stack| {
+        let stack = stack.borrow();
+        (stack.len(), stack.last().map_or(0, Vec::len))
+    })
+}
+
 fn push_deferred_abspos(item: DeferredAbspos) {
     DEFERRED_ABSPOS.with(|stack| {
         if let Some(top) = stack.borrow_mut().last_mut() {
@@ -9743,6 +9751,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         return layout;
     }
     let (reported, looked_up) = (crate::css::moment_reports(), crate::svg::reference_reads());
+    let waiting = deferred_abspos_mark();
     let (style, style_momentary) = input.pre_style.take().unwrap_or_else(|| {
         (
             input.context.stylesheet.style_for_rc(
@@ -9793,8 +9802,10 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     let layout = layout_element_fresh_with_style(input, &style).map(Rc::new);
     let momentary = propagated_body || style_momentary || crate::css::moment_reports() != reported;
     let refers = crate::svg::reference_reads() != looked_up;
-    // content-visibility: auto depends on the active viewport window, which can change within one pass
+    // content-visibility: auto depends on the active viewport window, which can change within one pass,
+    // and a box left for a containing block outside this one to place is placed only when laid out
     if placed() > 0
+        || deferred_abspos_mark() != waiting
         || style.content_visibility == ContentVisibility::Auto
         || layout
             .as_ref()
