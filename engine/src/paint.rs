@@ -17092,6 +17092,46 @@ mod tests {
     }
 
     #[test]
+    fn a_text_decoration_shorthand_takes_back_a_weaker_rule_s_line_but_not_an_ancestor_s() {
+        let pixels = |markup: &str, css: &str| {
+            let document = Document::parse_markup(markup).expect("document should parse");
+            let stylesheet = Stylesheet::parse(&format!(
+                "html, body {{ margin: 0; background: #ffffff; color: #000000; font: 20px sans-serif }} {css}"
+            ))
+            .expect("stylesheet should parse");
+            paint(&crate::layout::layout(
+                &document,
+                &stylesheet,
+                Size {
+                    width: 80.0,
+                    height: 30.0,
+                },
+            ))
+            .rgba_pixels()
+            .to_vec()
+        };
+        let link = "<html><body><p style='margin:0'><a class='z'>link</a></p></body></html>";
+        let plain = pixels(link, "a { text-decoration: none }");
+        assert_eq!(
+            pixels(
+                link,
+                "a { text-decoration-line: underline } p .z { text-decoration: none }"
+            ),
+            plain
+        );
+        let underlined = pixels(link, "a { text-decoration: underline }");
+        assert_ne!(underlined, plain);
+        assert_eq!(
+            pixels(
+                link,
+                "p { text-decoration: underline } a { text-decoration-line: overline } p .z { text-decoration: none }"
+            ),
+            underlined,
+            "the paragraph's underline still runs through the link"
+        );
+    }
+
+    #[test]
     fn background_layers_and_color_keep_to_the_box_each_is_clipped_to() {
         let document = Document::parse_markup(
             "<html><body><div id='a'></div><div id='b'></div><div id='c'></div></body></html>",

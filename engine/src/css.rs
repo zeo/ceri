@@ -12749,6 +12749,15 @@ impl Stylesheet {
                 }
                 continue;
             }
+            // a declaration replaces the lines an element draws itself, and keeps those its
+            // ancestors draw through it
+            if matches!(property, "text-decoration" | "text-decoration-line") {
+                let drawn = parent_text_value.decoration;
+                let own = &mut style.text_decoration;
+                own.underline = drawn.underline;
+                own.overline = drawn.overline;
+                own.line_through = drawn.line_through;
+            }
             apply_declaration(&mut style, property, &value);
             if property == "color-scheme" {
                 scheme_scope.sync(style.color_scheme.resolve(state.color_scheme));
