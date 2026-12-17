@@ -9968,6 +9968,7 @@ fn paint_document_inner(
 ) {
     let _profile = crate::profile::scope("paint: document");
     let _extents = memoize_extents();
+    let _environment = crate::css::use_layout_environment(document.environment);
     if can_use_occlusion(canvas, document) {
         let query_clip = clip.unwrap_or(Rect {
             x: 0.0,
@@ -10018,6 +10019,7 @@ fn paint_document_multi(
 ) {
     let _profile = crate::profile::scope("paint: document");
     let _extents = memoize_extents();
+    let _environment = crate::css::use_layout_environment(document.environment);
     if can_use_occlusion(canvas, document) {
         let mut normal_clips = ClipList::default();
         let mut occluded: Vec<(ClipList, Occluder)> = Vec::new();
@@ -11774,6 +11776,7 @@ pub(crate) fn paint_isolated_box(
     layout_box: &LayoutBox,
     ancestor_offset: (f32, f32),
 ) -> crate::dom::ViewTransitionSnapshot {
+    let _environment = crate::css::use_layout_environment(document.environment);
     let rect = visual_rect_for(layout_box, ancestor_offset);
     let bounds = Rect {
         x: if rect.x.is_finite() { rect.x } else { 0.0 },
@@ -16959,6 +16962,7 @@ mod tests {
     #[test]
     fn prose_selection_highlight_covers_the_selected_glyph_span() {
         let document = LayoutDocument {
+            environment: crate::css::layout_environment(),
             viewport: Size {
                 width: 64.0,
                 height: 24.0,
@@ -17128,6 +17132,34 @@ mod tests {
             ),
             underlined,
             "the paragraph's underline still runs through the link"
+        );
+    }
+
+    #[test]
+    fn rem_sized_backgrounds_paint_against_the_root_font_the_layout_used() {
+        let document =
+            Document::parse_markup("<html><body><div></div></body></html>").expect("document");
+        let stylesheet = Stylesheet::parse(concat!(
+            "html { font-size: 10px } html, body { margin: 0; background: #ffffff }",
+            "div { width: 40px; height: 40px;",
+            " background: linear-gradient(#ff0000, #ff0000) no-repeat 0 0 / 2rem 2rem }",
+        ))
+        .expect("stylesheet should parse");
+        let canvas = paint(&crate::layout::layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        ));
+        let pixel = |x: usize, y: usize| {
+            let index = (y * canvas.width() as usize + x) * 4;
+            <[u8; 3]>::try_from(&canvas.rgba_pixels()[index..index + 3]).expect("a pixel")
+        };
+        assert_eq!(
+            [pixel(19, 19), pixel(25, 25)],
+            [[255, 0, 0], [255, 255, 255]]
         );
     }
 
@@ -17851,6 +17883,7 @@ mod tests {
     #[test]
     fn painting_changes_pixels_and_writes_a_ppm_header() {
         let document = LayoutDocument {
+            environment: crate::css::layout_environment(),
             viewport: Size {
                 width: 32.0,
                 height: 24.0,
@@ -18020,6 +18053,7 @@ mod tests {
     #[test]
     fn painting_textarea_selection_and_caret_use_line_offsets() {
         let mut document = LayoutDocument {
+            environment: crate::css::layout_environment(),
             viewport: Size {
                 width: 40.0,
                 height: 40.0,

@@ -508,6 +508,9 @@ pub struct LayoutDocument {
     pub(crate) has_scroll_timeline: bool,
     // topmost open modal dialog in the top layer so content outside it is inert to hit-testing
     pub(crate) topmost_modal: Option<NodeId>,
+    // the root font and viewport the layout resolved rem and viewport units against, which
+    // paint resolves the lengths it keeps against too
+    pub(crate) environment: crate::css::LayoutEnvironment,
 }
 
 #[derive(Clone, Debug)]
@@ -2659,6 +2662,7 @@ pub fn layout_with_state(
         fonts: Some(LayoutFonts(crate::font::active_fonts())),
         has_scroll_timeline,
         topmost_modal,
+        environment: crate::css::layout_environment(),
     }
 }
 
@@ -19564,6 +19568,7 @@ fn paginate_document(
             fonts: full.fonts.clone(),
             has_scroll_timeline: false,
             topmost_modal: None,
+            environment: full.environment,
         }
     };
 
