@@ -3430,7 +3430,11 @@ impl ScriptRuntime {
             ("getHTML", Access::Call) => {
                 self.member(Value::Element(handle.clone()), "innerHTML")?
             }
-            ("baseURI", Access::Get) | ("URL" | "documentURI", Access::Get) => {
+            ("baseURI", Access::Get) => match self.resolve_document_url("") {
+                Some(base) => Value::String(base.to_string().into()),
+                None => Value::String(self.location.borrow().to_string().into()),
+            },
+            ("URL" | "documentURI", Access::Get) => {
                 Value::String(self.location.borrow().to_string().into())
             }
             ("characterSet" | "charset" | "inputEncoding", Access::Get) => {

@@ -2429,13 +2429,14 @@ impl Browser {
         };
         // a stylesheet that fails to load is left out and the page renders without it
         let load = |url: &AppUrl| self.load_subresource(url);
+        let base = document_base(&url, &document.borrow());
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
         let sheets = stylesheet_sources
             .into_iter()
             .zip(sheet_nodes)
             .map(|(source, (node, _))| {
-                let text = load_sheet(&load, &url, &source, &policies).unwrap_or_else(|error| {
+                let text = load_sheet(&load, &base, &source, &policies).unwrap_or_else(|error| {
                     failed_sheets.push(format!("stylesheet failed to load: {error}"));
                     None
                 });
@@ -4967,7 +4968,7 @@ impl Browser {
     // script was written
     fn execute_scripts(
         &self,
-        base: &AppUrl,
+        page: &AppUrl,
         html: Option<&str>,
         sources: &[(NodeId, Option<String>, ScriptSource)],
         // how many sources run before the parser is done, the rest after
@@ -4975,6 +4976,7 @@ impl Browser {
         policies: &Policies,
         runtime: &mut ScriptRuntime,
     ) {
+        let base = &document_base(page, &runtime.document().borrow());
         let mut module_loader = PackagedModuleLoader {
             resources: &self.resources,
             provider: self.resource_provider.as_deref(),
@@ -5002,7 +5004,7 @@ impl Browser {
                             .map(|found| {
                                 *cursor += found + text.len();
                                 let (line, column) = place_in(html, *cursor - text.len());
-                                (base.to_string(), line, column)
+                                (page.to_string(), line, column)
                             })
                     }
                     ScriptSource::External(reference) => base
@@ -5330,6 +5332,20 @@ fn sealed_sheet(mut text: String) -> String {
         None => {}
     }
     text
+}
+
+// the address a page's relative references resolve against: the first base element's href, or
+// the page's own
+pub(crate) fn document_base(url: &AppUrl, document: &Document) -> AppUrl {
+    document
+        .descendants(document.root())
+        .find_map(|node| {
+            let element = document
+                .element(node)
+                .filter(|element| element.name == "base")?;
+            url.resolve(element.attr("href")?).ok()
+        })
+        .unwrap_or_else(|| url.clone())
 }
 
 // one style element's or stylesheet link's text with its imports spliced in, or none when the
@@ -12498,6 +12514,55 @@ bb</pre>
             NavigationStatus::Loaded
         );
         assert_eq!(browser.current_url().unwrap().path(), "/dashboard");
+    }
+
+    #[test]
+    fn scripts_and_stylesheets_load_from_the_base_element_s_address() {
+        let mut resources = bundle(
+            r#"<base href="/lib/index.html"><link rel="stylesheet" href="look.css">
+            <p id="status">idle</p><script src="run.js"></script>
+            <script type="module" src="mod.js"></script>"#,
+        );
+        for (path, kind, body) in [
+            ("/lib/look.css", "text/css", "p { width: 123px }"),
+            (
+                "/lib/run.js",
+                "text/javascript",
+                "document.getElementById('status').textContent = document.baseURI;",
+            ),
+            (
+                "/lib/mod.js",
+                "text/javascript",
+                "document.getElementById('status').textContent += ' module';",
+            ),
+        ] {
+            resources
+                .insert(path, kind, body.as_bytes().to_vec())
+                .expect("resource should be accepted");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the page should load");
+        let document = browser.document().expect("document should exist");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("https://app.ceri.invalid/lib/index.html module"),
+            "{}",
+            browser.console_logs().join("\n")
+        );
+        let layout = browser.layout(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        assert_eq!(
+            find_node_box(&layout.expect("layout").root, status).map(|found| found.rect.width),
+            Some(123.0)
+        );
     }
 
     #[test]

@@ -159,9 +159,10 @@ impl ScriptRuntime {
     // whether the script's code could be had; an exception it throws is reported, and the
     // script still counts as loaded
     fn load_and_run(&mut self, node: NodeId, source: ScriptSource) -> bool {
-        let Some(base) = self.base_url.clone() else {
+        let Some(page) = self.base_url.as_ref() else {
             return false;
         };
+        let base = crate::navigation::document_base(page, &self.document.borrow());
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
         let policies = self.content_security_policy();
