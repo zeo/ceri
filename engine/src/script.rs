@@ -1696,6 +1696,8 @@ pub struct ScriptRuntime {
     bound_templates: HashMap<(JsStr, u64), object::ObjectTemplate>,
     // milliseconds from an animation frame request to its callback
     frame_interval: u64,
+    // an idle callback runs now, so the callbacks it asks for wait for the next idle period
+    in_idle_callback: bool,
     // whether the page's window shows; a hidden page runs no animation frames
     visible: bool,
     media_queries: Vec<geometry::MediaQueryRecord>,
@@ -3145,6 +3147,7 @@ impl ScriptRuntime {
             vm_iters: Vec::new(),
             bound_templates: HashMap::default(),
             frame_interval: crate::navigation::FRAME_INTERVAL,
+            in_idle_callback: false,
             visible: true,
             media_queries: Vec::new(),
             media_list_prototype: None,
@@ -5811,7 +5814,14 @@ impl ScriptRuntime {
         let mut executed = 0;
         // the first task id an animation frame asked for during this frame would have
         let mut next_frame = None;
-        while let Some(index) = self.next_due_task(target, next_frame) {
+        // likewise in a window the idle callbacks asked for once this frame's idle period
+        // began, however long the frame took
+        let mut next_idle = None;
+        while let Some(index) = self.next_due_task(target, next_frame, next_idle) {
+            if one_frame && next_idle.is_none() && matches!(self.tasks[index].kind, TaskKind::Idle)
+            {
+                next_idle = Some(self.next_task_id);
+            }
             if one_frame
                 && next_frame.is_none()
                 && matches!(self.tasks[index].kind, TaskKind::AnimationFrame)
@@ -5857,12 +5867,15 @@ impl ScriptRuntime {
             let _profile = crate::profile::scope("script: callback");
             let prev_gc = self.gc_safepoint_allowed;
             self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+            self.in_idle_callback = matches!(task.kind, TaskKind::Idle);
             let outcome = self.call(callback, arguments);
             self.gc_safepoint_allowed = prev_gc;
             if let Err(error) = outcome {
                 self.report_exception(error);
             }
-            self.drain_microtasks()?;
+            let drained = self.drain_microtasks();
+            self.in_idle_callback = false;
+            drained?;
             executed += 1;
         }
         self.clock = target;
@@ -14074,6 +14087,7 @@ impl ScriptRuntime {
                 .transpose()?
                 .map_or(0, delay_milliseconds),
             TaskKind::AnimationFrame => self.frame_interval,
+            TaskKind::Idle if self.in_idle_callback => self.frame_interval,
             TaskKind::Idle | TaskKind::Scroll => 0,
         };
         let kind = match kind {
@@ -14103,14 +14117,20 @@ impl ScriptRuntime {
     }
 
     // the animation frames asked for from next_frame on wait for the frame after this one
-    fn next_due_task(&self, until: u64, next_frame: Option<u64>) -> Option<usize> {
+    fn next_due_task(
+        &self,
+        until: u64,
+        next_frame: Option<u64>,
+        next_idle: Option<u64>,
+    ) -> Option<usize> {
         self.tasks
             .iter()
             .enumerate()
             .filter(|(_, task)| task.due <= until && self.runs(task))
-            .filter(|(_, task)| {
-                !matches!(task.kind, TaskKind::AnimationFrame)
-                    || next_frame.is_none_or(|first| task.id < first)
+            .filter(|(_, task)| match task.kind {
+                TaskKind::AnimationFrame => next_frame.is_none_or(|first| task.id < first),
+                TaskKind::Idle => next_idle.is_none_or(|first| task.id < first),
+                _ => true,
             })
             .min_by_key(|(_, task)| (task.due, task.id))
             .map(|(index, _)| index)
@@ -20704,6 +20724,7 @@ impl ScriptRuntime {
             vm_iters: _,
             bound_templates: _,
             frame_interval: _,
+            in_idle_callback: _,
             visible: _,
             media_queries: _,
             media_list_prototype: _,
@@ -21432,6 +21453,60 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("9|012|2|later|https://app.ceri.invalid/")
+        );
+    }
+
+    #[test]
+    fn an_idle_callback_asked_for_from_an_idle_callback_waits_for_the_next_idle_period() {
+        let document = Rc::new(RefCell::new(
+            Document::parse("<p id=\"status\"></p>").expect("document should parse"),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                let runs = 0;
+                function step() { runs++; requestIdleCallback(step); }
+                requestIdleCallback(step);
+                setTimeout(() => {
+                    document.getElementById("status").textContent = String(runs);
+                }, 300);
+                "#,
+            )
+            .expect("script should run");
+        for _ in 0..20 {
+            runtime.advance_time(16).expect("tasks should run");
+        }
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        let runs: u32 = document
+            .borrow()
+            .element_text_content(status)
+            .and_then(|text| text.parse().ok())
+            .expect("the timeout should report");
+        assert!((10..=30).contains(&runs), "{runs} idle runs");
+        runtime
+            .execute(
+                r#"
+                let awaited = 0;
+                async function later() { awaited++; await null; requestIdleCallback(later); }
+                requestIdleCallback(later);
+                "#,
+            )
+            .expect("script should run");
+        runtime.follow_real_time();
+        runtime
+            .advance_tick(3_600_000)
+            .expect("a long tick should run");
+        runtime.advance_tick(16).expect("a frame should run");
+        runtime
+            .execute(r#"document.getElementById("status").textContent = String(awaited);"#)
+            .expect("script should run");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("2")
         );
     }
 
