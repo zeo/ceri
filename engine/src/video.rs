@@ -9839,12 +9839,14 @@ mod tests {
         failing
             .decode(chunk(EncodedChunkKind::Key, 10_000, 9))
             .expect("enqueue bad audio");
-        let bad_token = failing.flush().expect("flush failing");
-        assert!(
-            failing
-                .wait_flush(bad_token, std::time::Duration::from_secs(2))
-                .is_err()
-        );
+        // the worker can meet the bad chunk and close the decoder before the flush is asked for
+        if let Ok(bad_token) = failing.flush() {
+            assert!(
+                failing
+                    .wait_flush(bad_token, std::time::Duration::from_secs(2))
+                    .is_err()
+            );
+        }
         assert_eq!(failing.state(), DecoderQueueState::Closed);
         assert!(failing.take_error().is_some_and(|e| e.contains("corrupt")));
         assert!(failing.reset().is_err());
@@ -10159,12 +10161,14 @@ mod tests {
                 VideoEncodeOptions::default(),
             )
             .expect("enqueue failing frame");
-        let ftok = failing.flush().expect("flush failing");
-        assert!(
-            failing
-                .wait_flush(ftok, std::time::Duration::from_secs(2))
-                .is_err()
-        );
+        // the worker can meet the bad frame and close the encoder before the flush is asked for
+        if let Ok(ftok) = failing.flush() {
+            assert!(
+                failing
+                    .wait_flush(ftok, std::time::Duration::from_secs(2))
+                    .is_err()
+            );
+        }
         assert_eq!(failing.state(), EncoderQueueState::Closed);
         assert!(failing.take_error().is_some_and(|e| e.contains("failure")));
     }
