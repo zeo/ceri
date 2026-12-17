@@ -12257,6 +12257,36 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn checkboxes_radios_and_ranges_keep_their_platform_size_until_a_grid_or_flexbox_stretches_them()
+     {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <input id="box" type="checkbox"><input id="dot" type="radio"><input id="range" type="range">
+            <input id="bare" type="checkbox" style="appearance:none">
+            <input id="padded" type="checkbox" style="padding:5px">
+            <div style="display:grid;width:300px;height:60px"><input id="grid" type="checkbox"></div>
+            <div style="display:flex;width:300px;height:60px"><input id="flex" type="range"></div>
+            <div style="display:flex;width:300px;height:60px"><input id="color" type="color"></div>
+            <div id="out"></div>
+            <script>
+                const size = (id) => {
+                    const box = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(box.width) + "x" + Math.round(box.height);
+                };
+                document.getElementById("out").textContent =
+                    ["box", "dot", "range", "bare", "padded", "grid", "flex"].map(size).join(" ") +
+                    " " + (size("color") !== "300x60");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "13x13 13x13 129x16 0x0 13x13 293x54 129x56 true"
+        );
+    }
+
+    #[test]
     fn word_spacing_widens_each_space_in_lines_and_intrinsic_sizes() {
         let html = r##"<!doctype html><html><body style="margin:0;font:16px sans-serif">
             <div><span id="plain">a b&nbsp;c</span></div>

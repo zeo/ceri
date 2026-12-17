@@ -25166,6 +25166,20 @@ fn control_content_size(
             Some(whole(measure("0") * FILE_CHARACTERS)),
             Some(line_height + 6.0),
         ),
+        // the platform draws a 13px box whatever the padding, border and box-sizing, and
+        // nothing at all without its appearance
+        ControlType::Checkbox | ControlType::Radio if style.appearance_none => {
+            (Some(0.0), Some(0.0))
+        }
+        ControlType::Checkbox | ControlType::Radio => {
+            let padding = resolve_edges(style.padding, 0.0, font_size);
+            let border = used_border(style);
+            (
+                Some((13.0 - padding.left - padding.right - border.left - border.right).max(0.0)),
+                Some((13.0 - padding.top - padding.bottom - border.top - border.bottom).max(0.0)),
+            )
+        }
+        ControlType::Range => (Some(129.0), Some(16.0)),
         _ => (None, None),
     }
 }
