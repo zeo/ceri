@@ -13497,6 +13497,45 @@ bb</pre>
     }
 
     #[test]
+    fn stylesheet_links_appended_from_hot_code_still_fire_load() {
+        let mut resources = bundle(
+            r#"<p id="out"></p>
+            <script>
+            let loads = 0;
+            const add = (i, wrap) => {
+              const link = document.createElement('link');
+              link.rel = 'stylesheet';
+              link.href = 'a.css?' + i;
+              link.addEventListener('load', () => loads++);
+              if (wrap) {
+                const span = document.createElement('span');
+                span.appendChild(link);
+                document.head.appendChild(span);
+              } else {
+                document.head.appendChild(link);
+              }
+            };
+            for (let i = 0; i < 40; i++) add(i, i % 2 === 1);
+            setTimeout(() => { document.getElementById('out').textContent = loads; }, 50);
+            </script>"#,
+        );
+        resources
+            .insert("/a.css", "text/css", b"p { color: red }".to_vec())
+            .expect("stylesheet should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(100).expect("timers should run");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "40"
+        );
+    }
+
+    #[test]
     fn a_lazy_image_loads_once_it_comes_near_the_viewport() {
         let mut resources = bundle(
             r#"<style>body { margin: 0 } .sp { height: 3000px }</style>

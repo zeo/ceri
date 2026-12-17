@@ -2105,7 +2105,7 @@ impl ScriptRuntime {
                     let connected = doc.is_connected(parent.id);
                     let mut found_select = false;
                     if let Some(el) = doc.element(child.id) {
-                        if connected && el.name == "script" {
+                        if connected && matches!(el.name.as_str(), "script" | "link") {
                             return None;
                         }
                         if el.name == "select" {
@@ -2117,7 +2117,7 @@ impl ScriptRuntime {
                         let mut stack = Vec::from(kids);
                         while let Some(cand) = stack.pop() {
                             if let Some(el) = doc.element(cand) {
-                                if connected && el.name == "script" {
+                                if connected && matches!(el.name.as_str(), "script" | "link") {
                                     return None;
                                 }
                                 if el.name == "select" {
