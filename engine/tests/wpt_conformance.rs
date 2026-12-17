@@ -12214,6 +12214,49 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_first_letter_rule_styles_the_first_letter_and_its_punctuation() {
+        let html = r##"<!doctype html><html><head><meta charset="utf-8"><style>
+            body { margin: 0; font: 16px sans-serif }
+            p { margin: 0; width: 300px }
+            .big::first-letter { font-size: 48px }
+            .drop::first-letter { float: left; font-size: 48px; line-height: 1 }
+        </style></head><body>
+            <p id="big" class="big">“Hello</p>
+            <p id="drop" class="drop">Hello world</p>
+            <p id="flex" class="big" style="display: flex">Hello</p>
+            <p id="plain">Hello</p>
+            <div id="out"></div>
+            <script>
+                const rect = (id, index) => {
+                    const range = new Range(), text = document.getElementById(id).firstChild;
+                    range.setStart(text, index);
+                    range.setEnd(text, index + 1);
+                    return range.getBoundingClientRect();
+                };
+                const height = (id, index) => Math.round(rect(id, index).height);
+                const selection = getSelection();
+                selection.selectAllChildren(document.getElementById("drop"));
+                document.getElementById("out").textContent = [
+                    height("big", 0) === height("big", 1),
+                    height("big", 1) > 2 * height("big", 2),
+                    height("drop", 1) < height("drop", 0),
+                    rect("drop", 1).left >= rect("drop", 0).right - 1 && rect("drop", 0).right > 10,
+                    height("flex", 0) === height("plain", 0),
+                    JSON.stringify(selection.toString()),
+                    getComputedStyle(document.getElementById("big"), "::first-letter").fontSize,
+                ].join("|");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true|true|true|true|true|\"Hello world\"|48px"
+        );
+    }
+
+    #[test]
     fn word_spacing_widens_each_space_in_lines_and_intrinsic_sizes() {
         let html = r##"<!doctype html><html><body style="margin:0;font:16px sans-serif">
             <div><span id="plain">a b&nbsp;c</span></div>

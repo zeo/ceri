@@ -16876,6 +16876,8 @@ pub(crate) enum PseudoElement {
     // the highlight behind selected text
     Selection,
     Marker,
+    // the first letter of a block's first line, with the punctuation around it
+    FirstLetter,
     // the parts of an input type=range, which draw only under appearance: none
     SliderTrack,
     SliderThumb,
@@ -16939,6 +16941,7 @@ impl PseudoElement {
             Self::HorizontalScrollbarTrack => 20,
             Self::HorizontalScrollbarThumb => 21,
             Self::Unstyled => 22,
+            Self::FirstLetter => 23,
         }
     }
 }
@@ -16968,6 +16971,7 @@ impl PseudoElement {
             Self::Placeholder => "::placeholder",
             Self::Selection => "::selection",
             Self::Marker => "::marker",
+            Self::FirstLetter => "::first-letter",
             Self::SliderTrack => "::-webkit-slider-runnable-track",
             Self::SliderThumb => "::-webkit-slider-thumb",
             Self::Scrollbar | Self::HorizontalScrollbar => "::-webkit-scrollbar",
@@ -19180,6 +19184,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     }
                     "selection" | "-moz-selection" => Some(PseudoElement::Selection),
                     "marker" => Some(PseudoElement::Marker),
+                    "first-letter" => Some(PseudoElement::FirstLetter),
                     "-webkit-slider-runnable-track" => Some(PseudoElement::SliderTrack),
                     "-webkit-slider-thumb" => Some(PseudoElement::SliderThumb),
                     "-webkit-scrollbar" => Some(PseudoElement::Scrollbar),
@@ -19188,7 +19193,6 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     "-webkit-scrollbar-corner" => Some(PseudoElement::ScrollbarCorner),
                     "backdrop" => Some(PseudoElement::Backdrop),
                     "first-line"
-                    | "first-letter"
                     | "file-selector-button"
                     | "cue"
                     | "spelling-error"

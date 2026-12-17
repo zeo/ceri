@@ -1909,9 +1909,19 @@ impl<'a> Subject<'a> {
         state: &StyleState,
         mut visit: impl FnMut(Child<'a>),
     ) {
-        if let Some((_, content)) = self.generated {
+        if let Some((pseudo, content)) = self.generated {
+            // a first letter is still the text of its node, for ranges and selection
+            let node = (pseudo == PseudoElement::FirstLetter)
+                .then(|| {
+                    self.document
+                        .children(self.node)
+                        .iter()
+                        .copied()
+                        .find(|&child| matches!(self.document.kind(child), Some(NodeKind::Text(_))))
+                })
+                .flatten();
             if !content.is_empty() {
-                visit(Child::Text(None, content));
+                visit(Child::Text(node, content));
             }
             return;
         }
@@ -2732,6 +2742,7 @@ fn pseudo_from_tag(tag: &str) -> Option<PseudoElement> {
         "::before" => Some(PseudoElement::Before),
         "::after" => Some(PseudoElement::After),
         "::backdrop" => Some(PseudoElement::Backdrop),
+        "::first-letter" => Some(PseudoElement::FirstLetter),
         _ => None,
     }
 }
@@ -11123,10 +11134,7 @@ fn layout_element_with_clamp(
                         line.y += pending.total();
                     }
                 }
-                let source = InlineSource {
-                    node: text_node,
-                    offset: 0,
-                };
+                let source = source_in(node.document, text_node, value);
                 append_inline_text(value, effective_context, source, &mut text, &mut line)
             }
             Child::Text(..) => {}
@@ -11216,6 +11224,52 @@ fn layout_element_with_clamp(
             }
         }
     };
+    // the first letter of the block's own first text becomes a box of its own when a rule
+    // styles it
+    let mut first_letter = own_children
+        && node.generated.is_none()
+        && generated[0].is_none()
+        && stylesheet.styles_pseudo(PseudoElement::FirstLetter)
+        && {
+            let letter = Subject {
+                generated: Some((PseudoElement::FirstLetter, "")),
+                ..node
+            };
+            !stylesheet
+                .declared_values(letter.style_context(&child_parent, style_state))
+                .is_empty()
+        };
+    let mut visit = |child,
+                     pre_style: Option<(Rc<Style>, bool)>,
+                     effective_parent: &ParentStyle,
+                     bidi_tail: Option<&[Child<'_>]>| {
+        if first_letter {
+            match child {
+                Child::Text(_, value) if value.trim().is_empty() => {}
+                Child::Text(text_node, value) => {
+                    first_letter = false;
+                    if let Some((start, end)) = first_letter_bounds(value) {
+                        if start > 0 {
+                            let spaces = Child::Text(text_node, &value[..start]);
+                            visit_child(spaces, None, effective_parent, bidi_tail);
+                        }
+                        let letter = Subject {
+                            generated: Some((PseudoElement::FirstLetter, &value[start..end])),
+                            ..node
+                        };
+                        visit_child(Child::Element(letter), None, effective_parent, bidi_tail);
+                        if end < value.len() {
+                            let rest = Child::Text(text_node, &value[end..]);
+                            visit_child(rest, None, effective_parent, bidi_tail);
+                        }
+                        return;
+                    }
+                }
+                Child::Element(_) => first_letter = false,
+            }
+        }
+        visit_child(child, pre_style, effective_parent, bidi_tail)
+    };
     if own_children {
         if doc_may_bidi {
             let mut entries = Vec::new();
@@ -11234,7 +11288,7 @@ fn layout_element_with_clamp(
             let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
             for (child_idx, (child, pre_style, effective_parent)) in entries.into_iter().enumerate()
             {
-                visit_child(
+                visit(
                     child,
                     pre_style,
                     &effective_parent,
@@ -11250,7 +11304,7 @@ fn layout_element_with_clamp(
                 style_state,
                 0,
                 &mut |child, pre_style, effective_parent| {
-                    visit_child(child, pre_style, effective_parent, None);
+                    visit(child, pre_style, effective_parent, None);
                 },
             );
         }
@@ -29040,10 +29094,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             style_state,
             |child| match child {
                 Child::Text(text_node, value) => {
-                    let source = InlineSource {
-                        node: text_node,
-                        offset: 0,
-                    };
+                    let source = source_in(node.document, text_node, value);
                     append_inline_text(value, child_context, source, text, line)
                 }
                 Child::Element(child) => append_inline_element(
@@ -29090,10 +29141,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         style_state,
         |child| match child {
             Child::Text(text_node, value) => {
-                let source = InlineSource {
-                    node: text_node,
-                    offset: 0,
-                };
+                let source = source_in(node.document, text_node, value);
                 append_inline_text(value, child_context, source, text, line)
             }
             Child::Element(child) => append_inline_element(
@@ -29118,6 +29166,50 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         false,
         padding.right + border.right + margin.right,
     );
+}
+
+// where text taken from a text node sits in it, in UTF-16 units: a first letter and the rest
+// after it are slices of the node's own text
+fn source_in(document: &Document, node: Option<NodeId>, value: &str) -> InlineSource {
+    let offset = node
+        .and_then(|node| match document.kind(node) {
+            Some(NodeKind::Text(full)) if full.len() != value.len() => Some(full.as_str()),
+            _ => None,
+        })
+        .and_then(|full| {
+            let at = (value.as_ptr() as usize).checked_sub(full.as_ptr() as usize)?;
+            (at + value.len() <= full.len())
+                .then(|| full.get(..at))
+                .flatten()
+        })
+        .map_or(0, |head| head.encode_utf16().count());
+    InlineSource { node, offset }
+}
+
+// the leading spaces of some text and the end of its first letter, which takes the
+// punctuation before and after it
+fn first_letter_bounds(text: &str) -> Option<(usize, usize)> {
+    let start = text.len()
+        - text
+            .trim_start_matches(|c: char| c.is_ascii_whitespace())
+            .len();
+    let punctuation = |c: char| {
+        c.is_ascii_punctuation()
+            || matches!(
+                c,
+                '\u{a1}' | '\u{ab}' | '\u{bb}' | '\u{bf}' | '\u{2018}'
+                    ..='\u{201f}' | '\u{2039}' | '\u{203a}'
+            )
+    };
+    let rest = &text[start..];
+    let lead = rest.len() - rest.trim_start_matches(punctuation).len();
+    let letter = rest[lead..]
+        .chars()
+        .next()
+        .filter(|c| c.is_alphanumeric())?;
+    let after = lead + letter.len_utf8();
+    let trail = rest[after..].len() - rest[after..].trim_start_matches(punctuation).len();
+    Some((start, start + after + trail))
 }
 
 fn append_inline_text(

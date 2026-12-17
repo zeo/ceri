@@ -5180,7 +5180,8 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
     match (bare, colons, functional) {
         ("before", 0..=2, false) => Ok(Some(PseudoElement::Before)),
         ("after", 0..=2, false) => Ok(Some(PseudoElement::After)),
-        ("first-line" | "first-letter", 1..=2, false) => Ok(Some(PseudoElement::Unstyled)),
+        ("first-letter", 1..=2, false) => Ok(Some(PseudoElement::FirstLetter)),
+        ("first-line", 1..=2, false) => Ok(Some(PseudoElement::Unstyled)),
         (_, 0, _) => Ok(None),
         (_, 1 | 3.., _) => Err(()),
         ("marker", _, false) => Ok(Some(PseudoElement::Marker)),
