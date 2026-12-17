@@ -747,6 +747,10 @@ struct InlineLine {
     trailing_space_wraps: bool,
     // the word-spacing of that text, which widens the space wherever it lands
     trailing_word_spacing: f32,
+    // how many fragments the line held when the text that left the trailing space ended
+    trailing_space_at: usize,
+    // that space as its own text draws it
+    trailing_space_fragment: Option<InlineFragment>,
     // the paragraph runs right to left
     rtl: bool,
     // pre-resolved paragraph bidi levels across text/inline boundaries when bidi is active
@@ -4809,6 +4813,8 @@ fn layout_document_children(
                 trailing_space_level: 0,
                 trailing_space_wraps: false,
                 trailing_word_spacing: 0.0,
+                trailing_space_at: 0,
+                trailing_space_fragment: None,
                 rtl: false,
                 bidi: None,
                 ellipsis: false,
@@ -10729,6 +10735,8 @@ fn layout_element_with_clamp(
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
         trailing_word_spacing: 0.0,
+        trailing_space_at: 0,
+        trailing_space_fragment: None,
         rtl: style.rtl,
         bidi: None,
         ellipsis,
@@ -12431,6 +12439,8 @@ fn layout_text_item(
         trailing_space_level: u8::from(context.text.rtl),
         trailing_space_wraps: false,
         trailing_word_spacing: 0.0,
+        trailing_space_at: 0,
+        trailing_space_fragment: None,
         rtl: context.text.rtl,
         bidi: None,
         ellipsis: false,
@@ -18855,6 +18865,8 @@ fn layout_multicol_element(
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
         trailing_word_spacing: 0.0,
+        trailing_space_at: 0,
+        trailing_space_fragment: None,
         rtl: style.rtl,
         bidi: None,
         ellipsis,
@@ -29434,6 +29446,11 @@ impl TextPlacer {
             line.trailing_space = pending_space;
             line.trailing_space_wraps = self.context.text.wrap;
             line.trailing_word_spacing = self.word_spacing;
+            line.trailing_space_at = line.fragments.len();
+            line.trailing_space_fragment = pending_space.then(|| {
+                let level = line.trailing_space_level;
+                self.make_fragment(" ".to_string(), self.space, 0, 0, level, true)
+            });
         }
     }
 
@@ -30058,92 +30075,119 @@ impl TextPlacer {
         let mut recorded_break: Option<InlineBreak> = None;
         if space_width > 0.0 && after_opening {
             let space_level = self.space_level_at(active_offset, line);
-            let prev_idx = line
-                .fragments
-                .iter()
-                .rposition(|f| f.edge.is_none() && f.atomic.is_none());
-            let same_level = line.text_before_edges().map(|previous| {
-                if self.levels.is_none() || previous.level == space_level {
-                    previous.text.push(' ');
-                    previous.width += space_width;
-                    (true, None)
-                } else {
-                    (
-                        false,
-                        Some((
-                            previous.font,
-                            previous.font_stack,
-                            previous.font_size,
-                            previous.letter_spacing,
-                            previous.line_height,
-                            previous.leading,
-                            previous.baseline,
-                            previous.shift,
-                        )),
-                    )
-                }
+            let last_content = line.fragments.iter().rposition(|f| f.edge.is_none());
+            // a space left by text after a closed element or a picture stays where that text was,
+            // outside the elements around it
+            let outside = last_content
+                .filter(|_| self.space_left_before)
+                .and_then(|last| {
+                    let at = line.trailing_space_at.min(line.fragments.len());
+                    let atomic = line.fragments[last].atomic.is_some();
+                    (at > last + 1 || atomic && at > last).then_some(at)
+                });
+            let own = (
+                self.font,
+                self.context.text.family,
+                self.context.font_size,
+                self.letter_spacing,
+                self.context.line_height,
+                self.leading,
+                line_extent(
+                    self.context.line_height,
+                    self.context.text.family,
+                    self.context.font_size,
+                )
+                .0,
+                LineShift::Raise(self.context.raise),
+            );
+            let previous = line.text_before_edges().map(|previous| {
+                (
+                    previous.font,
+                    previous.font_stack,
+                    previous.font_size,
+                    previous.letter_spacing,
+                    previous.line_height,
+                    previous.leading,
+                    previous.baseline,
+                    previous.shift,
+                )
             });
-            if let Some((merged, split_props)) = same_level {
-                if merged {
-                    line.used += space_width;
-                    if let Some(idx) = prev_idx
-                        && self.context.text.wrap
-                        && active_breakable
-                        && line.has_content()
-                    {
-                        recorded_break = Some(InlineBreak {
-                            frag_idx: idx,
-                            kind: InlineBreakKind::TrimTrailingSpace(space_width),
-                        });
+            let split = match outside {
+                Some(at) => match line.trailing_space_fragment.take() {
+                    Some(mut space) => {
+                        space.level = space_level;
+                        space_width = space.width;
+                        if self.context.text.wrap && active_breakable && line.has_content() {
+                            recorded_break = Some(InlineBreak {
+                                frag_idx: at,
+                                kind: InlineBreakKind::DropSpaceFrag,
+                            });
+                        }
+                        line.used += space_width;
+                        line.fragments.insert(at, space);
+                        space_width = 0.0;
+                        None
                     }
-                } else if let Some((
-                    prev_font,
-                    prev_stack,
-                    prev_size,
-                    prev_spacing,
-                    prev_lh,
-                    prev_leading,
-                    prev_baseline,
-                    prev_shift,
-                )) = split_props
-                {
-                    let insert_at = line
-                        .fragments
-                        .iter()
-                        .rposition(|f| f.edge.is_none())
-                        .map_or(line.fragments.len(), |i| i + 1);
-                    if self.context.text.wrap && active_breakable && line.has_content() {
-                        recorded_break = Some(InlineBreak {
-                            frag_idx: insert_at,
-                            kind: InlineBreakKind::DropSpaceFrag,
-                        });
+                    None => Some((at, previous.unwrap_or(own))),
+                },
+                None => match line.text_before_edges() {
+                    Some(previous) if self.levels.is_none() || previous.level == space_level => {
+                        previous.text.push(' ');
+                        previous.width += space_width;
+                        line.used += space_width;
+                        if let Some(idx) = last_content
+                            && self.context.text.wrap
+                            && active_breakable
+                            && line.has_content()
+                        {
+                            recorded_break = Some(InlineBreak {
+                                frag_idx: idx,
+                                kind: InlineBreakKind::TrimTrailingSpace(space_width),
+                            });
+                        }
+                        space_width = 0.0;
+                        None
                     }
-                    line.used += space_width;
-                    line.fragments.insert(
-                        insert_at,
-                        InlineFragment {
-                            text: " ".to_string(),
-                            width: space_width,
-                            font_size: prev_size,
-                            letter_spacing: prev_spacing,
-                            font_stack: prev_stack,
-                            color: Color::transparent(),
-                            font: prev_font,
-                            node: None,
-                            node_offset: 0,
-                            source_len: 0,
-                            rtl: false,
-                            decoration: Default::default(),
-                            line_height: prev_lh,
-                            atomic: None,
-                            edge: None,
-                            level: space_level,
-                            leading: prev_leading,
-                            baseline: prev_baseline,
-                            shift: prev_shift,
-                        },
-                    );
+                    Some(_) => previous.map(|props| (last_content.map_or(0, |i| i + 1), props)),
+                    None => None,
+                },
+            };
+            if let Some((
+                insert_at,
+                (font, stack, size, spacing, line_height, leading, baseline, shift),
+            )) = split
+            {
+                if self.context.text.wrap && active_breakable && line.has_content() {
+                    recorded_break = Some(InlineBreak {
+                        frag_idx: insert_at,
+                        kind: InlineBreakKind::DropSpaceFrag,
+                    });
                 }
+                line.used += space_width;
+                line.fragments.insert(
+                    insert_at,
+                    InlineFragment {
+                        text: " ".to_string(),
+                        width: space_width,
+                        font_size: size,
+                        letter_spacing: spacing,
+                        font_stack: stack,
+                        color: Color::transparent(),
+                        font,
+                        node: None,
+                        node_offset: 0,
+                        source_len: 0,
+                        rtl: false,
+                        decoration: Default::default(),
+                        line_height,
+                        atomic: None,
+                        edge: None,
+                        level: space_level,
+                        leading,
+                        baseline,
+                        shift,
+                    },
+                );
                 space_width = 0.0;
             }
         }
@@ -30629,7 +30673,15 @@ fn append_atomic(
             None => measure_text(" ", context.text.family, context.font_size, font, 0.0),
         } + line.trailing_word_spacing;
         if !line.overflows(line.used + space + outer_width, context.content_width) {
+            // a space left by text after a closed element stays outside that element
+            let at = line.trailing_space_at.min(line.fragments.len());
+            let own_text = line
+                .fragments
+                .iter()
+                .rposition(|fragment| fragment.edge.is_none())
+                .is_none_or(|last| at <= last + 1);
             if line.bidi.is_none()
+                && own_text
                 && let Some(previous) = line.text_before_edges()
             {
                 previous.text.push(' ');
@@ -30640,36 +30692,39 @@ fn append_atomic(
                 } else {
                     line.base_level()
                 };
-                line.fragments.push(InlineFragment {
-                    text: " ".to_string(),
-                    width: space,
-                    font_size: context.font_size,
-                    letter_spacing: 0.0,
-                    font_stack: context.text.family,
-                    color: Color::transparent(),
-                    font,
-                    node: None,
-                    node_offset: 0,
-                    source_len: 0,
-                    rtl: false,
-                    decoration: Default::default(),
-                    line_height: context.line_height,
-                    atomic: None,
-                    edge: None,
-                    level: space_level,
-                    leading: half_leading(
-                        context.line_height,
-                        context.text.family,
-                        context.font_size,
-                    ),
-                    baseline: line_extent(
-                        context.line_height,
-                        context.text.family,
-                        context.font_size,
-                    )
-                    .0,
-                    shift: LineShift::Raise(context.raise),
-                });
+                line.fragments.insert(
+                    at,
+                    InlineFragment {
+                        text: " ".to_string(),
+                        width: space,
+                        font_size: context.font_size,
+                        letter_spacing: 0.0,
+                        font_stack: context.text.family,
+                        color: Color::transparent(),
+                        font,
+                        node: None,
+                        node_offset: 0,
+                        source_len: 0,
+                        rtl: false,
+                        decoration: Default::default(),
+                        line_height: context.line_height,
+                        atomic: None,
+                        edge: None,
+                        level: space_level,
+                        leading: half_leading(
+                            context.line_height,
+                            context.text.family,
+                            context.font_size,
+                        ),
+                        baseline: line_extent(
+                            context.line_height,
+                            context.text.family,
+                            context.font_size,
+                        )
+                        .0,
+                        shift: LineShift::Raise(context.raise),
+                    },
+                );
             }
             line.used += space;
         }
@@ -36146,6 +36201,8 @@ mod tests {
             trailing_space_level: 0,
             trailing_space_wraps: false,
             trailing_word_spacing: 0.0,
+            trailing_space_at: 0,
+            trailing_space_fragment: None,
             rtl: false,
             bidi: None,
             ellipsis: false,

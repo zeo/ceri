@@ -12287,6 +12287,36 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn a_collapsed_space_between_elements_stays_outside_both_in_its_own_font() {
+        let html = r##"<!doctype html><html><body style="margin:0;font:20px sans-serif">
+            <div><span id="a">ab</span> <span id="b">ab</span></div>
+            <div><img style="width:20px;height:5px"> <span id="c">ab</span></div>
+            <div><span id="d">ab </span><span id="e">ab</span></div>
+            <div><span id="f" style="font-size:5px">ab</span> <span id="g">cd</span></div>
+            <div><span id="h">ab</span> <img style="width:20px;height:5px"></div>
+            <div id="out"></div>
+            <script>
+                const box = (id) => document.getElementById(id).getBoundingClientRect();
+                const width = (id) => box(id).width;
+                const near = (a, b) => Math.abs(a - b) < 0.05;
+                const space = box("b").left - box("a").right;
+                document.getElementById("out").textContent = [
+                    space > 2,
+                    near(width("a"), width("b")),
+                    near(box("c").left, 20 + space),
+                    width("d") > width("e") + 2,
+                    near(box("g").left - box("f").right, space),
+                    near(width("h"), width("a")),
+                ].join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true true true true true true");
+    }
+
+    #[test]
     fn word_spacing_widens_each_space_in_lines_and_intrinsic_sizes() {
         let html = r##"<!doctype html><html><body style="margin:0;font:16px sans-serif">
             <div><span id="plain">a b&nbsp;c</span></div>
