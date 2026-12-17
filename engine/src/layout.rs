@@ -745,6 +745,8 @@ struct InlineLine {
     trailing_space_level: u8,
     // whether the text that left the space pending lets a line end at it
     trailing_space_wraps: bool,
+    // the word-spacing of that text, which widens the space wherever it lands
+    trailing_word_spacing: f32,
     // the paragraph runs right to left
     rtl: bool,
     // pre-resolved paragraph bidi levels across text/inline boundaries when bidi is active
@@ -4795,6 +4797,7 @@ fn layout_document_children(
                 trailing_space: false,
                 trailing_space_level: 0,
                 trailing_space_wraps: false,
+                trailing_word_spacing: 0.0,
                 rtl: false,
                 bidi: None,
                 ellipsis: false,
@@ -10714,6 +10717,7 @@ fn layout_element_with_clamp(
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
+        trailing_word_spacing: 0.0,
         rtl: style.rtl,
         bidi: None,
         ellipsis,
@@ -12372,6 +12376,7 @@ fn layout_text_item(
         trailing_space: false,
         trailing_space_level: u8::from(context.text.rtl),
         trailing_space_wraps: false,
+        trailing_word_spacing: 0.0,
         rtl: context.text.rtl,
         bidi: None,
         ellipsis: false,
@@ -12451,6 +12456,11 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
         .letter_spacing
         .resolve(context.font_size, context.font_size)
         .unwrap_or(0.0);
+    let word_spacing = context
+        .text
+        .word_spacing
+        .resolve(context.font_size, context.font_size)
+        .unwrap_or(0.0);
     let font = context.font();
     let measure = |value: &str| {
         measure_text(
@@ -12459,7 +12469,7 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
             context.font_size,
             font,
             letter_spacing,
-        )
+        ) + word_spacing_in(value, word_spacing)
     };
     let mut indent = used_indent(context.text.text_indent, 0.0, context.font_size);
     pieces
@@ -18790,6 +18800,7 @@ fn layout_multicol_element(
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
+        trailing_word_spacing: 0.0,
         rtl: style.rtl,
         bidi: None,
         ellipsis,
@@ -25646,6 +25657,10 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         .letter_spacing
         .resolve(font_size, font_size)
         .unwrap_or(0.0);
+    let word_spacing = style
+        .word_spacing
+        .resolve(font_size, font_size)
+        .unwrap_or(0.0);
     let font = font_style(&style, font_size);
     let mut inline = 0.0_f32;
     let mut widest_block = 0.0_f32;
@@ -25716,6 +25731,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 let value = style.text_transform.apply(&raw_text);
                 let measure = |text: &str| {
                     measure_text(text, style.font_family, font_size, font, letter_spacing)
+                        + word_spacing_in(text, word_spacing)
                 };
                 let (narrowest, widest) = text_extents(&value, &text, font_size, &measure);
                 let (mut narrowest, mut widest) = (narrowest, widest);
@@ -25887,7 +25903,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     let count = usize::from(after) + usize::from(ahead);
                     if count > 0 {
                         let space =
-                            measure_text(" ", style.font_family, font_size, font, letter_spacing);
+                            measure_text(" ", style.font_family, font_size, font, letter_spacing)
+                                + word_spacing;
                         inline += count as f32 * space;
                     }
                 }
@@ -29134,6 +29151,9 @@ struct TextPlacer {
     context: InlineContext,
     source: InlineSource,
     letter_spacing: f32,
+    word_spacing: f32,
+    // the space before the next word was left by the text before, whose word-spacing it takes
+    space_left_before: bool,
     font: FontStyle,
     // each UTF-16 unit's bidi level, when some text is right to left
     levels: Option<Vec<u8>>,
@@ -29183,6 +29203,12 @@ impl TextPlacer {
                 .letter_spacing
                 .resolve(context.font_size, context.font_size)
                 .unwrap_or(0.0),
+            word_spacing: context
+                .text
+                .word_spacing
+                .resolve(context.font_size, context.font_size)
+                .unwrap_or(0.0),
+            space_left_before: false,
             font: context.font(),
             levels: None,
             space: 0.0,
@@ -29211,7 +29237,7 @@ impl TextPlacer {
             self.context.font_size,
             self.font,
             self.letter_spacing,
-        )
+        ) + word_spacing_in(text, self.word_spacing)
     }
 
     // where a word may break inside, for scripts without spaces, hyphens and the like
@@ -29245,6 +29271,7 @@ impl TextPlacer {
         let keep_breaks = self.context.text.space_collapse == SpaceCollapse::PreserveBreaks;
         let mut pending_space = line.trailing_space;
         let mut wraps = line.trailing_space && line.trailing_space_wraps;
+        self.space_left_before = line.trailing_space;
         let mut units = self.source.offset;
         let mut rest = value;
         while !rest.is_empty() {
@@ -29259,6 +29286,7 @@ impl TextPlacer {
                     }
                     pending_space = false;
                     wraps = false;
+                    self.space_left_before = false;
                 } else {
                     pending_space = true;
                     if let Some(levels) = &self.levels {
@@ -29291,6 +29319,7 @@ impl TextPlacer {
                     line,
                 );
                 units += piece.encode_utf16().count();
+                self.space_left_before = false;
             }
             pending_space = false;
             rest = &rest[word_end..];
@@ -29298,6 +29327,7 @@ impl TextPlacer {
         if !value.is_empty() {
             line.trailing_space = pending_space;
             line.trailing_space_wraps = self.context.text.wrap;
+            line.trailing_word_spacing = self.word_spacing;
         }
     }
 
@@ -29325,7 +29355,8 @@ impl TextPlacer {
                     .unwrap_or(rest.len());
                 if space_end > 0 {
                     if std::mem::take(&mut pending_space) {
-                        self.push(" ".to_string(), self.measure(" "), units, 0, line);
+                        let space = self.space - self.word_spacing + line.trailing_word_spacing;
+                        self.push(" ".to_string(), space, units, 0, line);
                     }
                     let mut kept = &rest[..space_end];
                     while !kept.is_empty() {
@@ -29812,13 +29843,18 @@ impl TextPlacer {
         let spaced = space_before && line.has_content();
         let mut space_width = match line.text_before_edges() {
             _ if !spaced => 0.0,
-            Some(previous) if after_opening => measure_text(
-                " ",
-                previous.font_stack,
-                previous.font_size,
-                previous.font,
-                previous.letter_spacing,
-            ),
+            Some(previous) if after_opening => {
+                measure_text(
+                    " ",
+                    previous.font_stack,
+                    previous.font_size,
+                    previous.font,
+                    previous.letter_spacing,
+                ) + line.trailing_word_spacing
+            }
+            _ if self.space_left_before => {
+                self.space - self.word_spacing + line.trailing_word_spacing
+            }
             _ => self.space,
         };
         let mut active_word = word;
@@ -30056,7 +30092,11 @@ impl TextPlacer {
                 return;
             }
         }
-        if self.levels.is_some() {
+        // with word spacing a space is a run of its own, so the words after it are drawn
+        // where the line put them
+        if self.levels.is_some()
+            || space_width > 0.0 && (self.word_spacing != 0.0 || space_width != self.space)
+        {
             if space_width > 0.0 {
                 if self.context.text.wrap && active_breakable && line.has_content() {
                     recorded_break = Some(InlineBreak {
@@ -30114,7 +30154,7 @@ impl TextPlacer {
         } else {
             active_width
         };
-        self.push(shown, width, active_offset, active_source_len, line);
+        self.push_spaced(shown, width, active_offset, active_source_len, line);
         if let Some(brk) = recorded_break {
             line.last_break = Some(brk);
         }
@@ -30141,7 +30181,7 @@ impl TextPlacer {
         line: &mut InlineLine,
     ) {
         let Some(levels) = &self.levels else {
-            self.push(word.to_string(), word_width, offset, source_len, line);
+            self.push_spaced(word.to_string(), word_width, offset, source_len, line);
             return;
         };
         let rel = offset.saturating_sub(self.source.offset);
@@ -30200,6 +30240,30 @@ impl TextPlacer {
                 run_level,
                 line,
             );
+        }
+    }
+
+    // word-spacing widens a no-break space inside a word, so the word is drawn in pieces that
+    // each start where the line put them
+    fn push_spaced(
+        &self,
+        shown: String,
+        width: f32,
+        offset: usize,
+        source_len: usize,
+        line: &mut InlineLine,
+    ) {
+        if self.word_spacing == 0.0
+            || !shown.contains('\u{a0}')
+            || shown.encode_utf16().count() != source_len
+        {
+            return self.push(shown, width, offset, source_len, line);
+        }
+        let mut offset = offset;
+        for piece in shown.split_inclusive('\u{a0}') {
+            let length = piece.encode_utf16().count();
+            self.push(piece.to_string(), self.measure(piece), offset, length, line);
+            offset += length;
         }
     }
 
@@ -30394,7 +30458,8 @@ fn append_atomic(
     if line.balance.is_some() {
         let space_before = if line.trailing_space && line.has_content() {
             let font = context.font();
-            let space = measure_text(" ", context.text.family, context.font_size, font, 0.0);
+            let space = measure_text(" ", context.text.family, context.font_size, font, 0.0)
+                + line.trailing_word_spacing;
             let space_level = if line.bidi.is_some() {
                 line.trailing_space_level
             } else {
@@ -30456,7 +30521,7 @@ fn append_atomic(
                 previous.letter_spacing,
             ),
             None => measure_text(" ", context.text.family, context.font_size, font, 0.0),
-        };
+        } + line.trailing_word_spacing;
         if !line.overflows(line.used + space + outer_width, context.content_width) {
             if line.bidi.is_none()
                 && let Some(previous) = line.text_before_edges()
@@ -32329,6 +32394,14 @@ thread_local! {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         });
+}
+
+// the room word-spacing adds to the spaces of some text
+fn word_spacing_in(text: &str, word_spacing: f32) -> f32 {
+    if word_spacing == 0.0 {
+        return 0.0;
+    }
+    word_spacing * text.chars().filter(|c| matches!(c, ' ' | '\u{a0}')).count() as f32
 }
 
 fn measure_text(
@@ -35966,6 +36039,7 @@ mod tests {
             trailing_space: false,
             trailing_space_level: 0,
             trailing_space_wraps: false,
+            trailing_word_spacing: 0.0,
             rtl: false,
             bidi: None,
             ellipsis: false,

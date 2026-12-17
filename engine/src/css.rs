@@ -3654,6 +3654,7 @@ impl TabSize {
 pub(crate) struct InheritedText {
     pub(crate) transform: TextTransform,
     pub(crate) letter_spacing: Length,
+    pub(crate) word_spacing: Length,
     pub(crate) text_indent: Length,
     pub(crate) tab_size: TabSize,
     pub(crate) family: crate::font::FontStack,
@@ -3708,6 +3709,7 @@ impl Default for InheritedText {
         Self {
             transform: TextTransform::None,
             letter_spacing: Length::px(0.0),
+            word_spacing: Length::px(0.0),
             text_indent: Length::px(0.0),
             tab_size: TabSize::INITIAL,
             family: crate::font::FontStack::default(),
@@ -3807,6 +3809,7 @@ impl InheritedText {
         let Self {
             transform,
             letter_spacing,
+            word_spacing,
             text_indent,
             tab_size,
             family,
@@ -3856,6 +3859,7 @@ impl InheritedText {
             && *line_height == style.line_height
             && *cursor == style.cursor
             && *letter_spacing == style.letter_spacing
+            && *word_spacing == style.word_spacing
             && *text_indent == style.text_indent
             && *tab_size == style.tab_size
             && *family == style.font_family
@@ -3963,6 +3967,9 @@ impl InheritedText {
         }
         self.line_height.hash_key().hash(&mut h);
         self.letter_spacing.hash_key().hash(&mut h);
+        if self.word_spacing != Length::px(0.0) {
+            self.word_spacing.hash_key().hash(&mut h);
+        }
         if self.text_indent != Length::px(0.0) {
             self.text_indent.hash_key().hash(&mut h);
         }
@@ -4086,6 +4093,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
     InheritedText {
         transform: style.text_transform,
         letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
         text_indent: style.text_indent,
         tab_size: style.tab_size,
         family: style.font_family,
@@ -7333,6 +7341,8 @@ pub(crate) struct Style {
     pub(crate) text_align_last: Option<TextAlign>,
     pub text_transform: TextTransform,
     pub letter_spacing: Length,
+    // the room added to each space between words
+    pub(crate) word_spacing: Length,
     pub(crate) text_indent: Length,
     pub(crate) tab_size: TabSize,
     pub font_family: crate::font::FontStack,
@@ -7680,6 +7690,7 @@ impl Style {
             text_align_last: parent_text.text_align_last,
             text_transform: parent_text.transform,
             letter_spacing: parent_text.letter_spacing,
+            word_spacing: parent_text.word_spacing,
             text_indent: parent_text.text_indent,
             tab_size: parent_text.tab_size,
             font_family: parent_text.family,
@@ -12941,7 +12952,10 @@ impl Stylesheet {
         // spacing in font units is measured in this element's font, and inherited in pixels
         let in_font_units =
             |length: Length| !matches!(length, Length::Px(_)) && !length.has_percent();
-        if in_font_units(style.letter_spacing) || in_font_units(style.text_indent) {
+        if in_font_units(style.letter_spacing)
+            || in_font_units(style.word_spacing)
+            || in_font_units(style.text_indent)
+        {
             let font_size = style
                 .font_size
                 .resolve(parent_font_size, parent_font_size)
@@ -12951,7 +12965,11 @@ impl Stylesheet {
                 crate::layout::font_style(&style, font_size),
                 crate::layout::used_line_height(&style, font_size),
             );
-            for length in [&mut style.letter_spacing, &mut style.text_indent] {
+            for length in [
+                &mut style.letter_spacing,
+                &mut style.word_spacing,
+                &mut style.text_indent,
+            ] {
                 if in_font_units(*length) {
                     *length = Length::px(length.resolve(font_size, font_size).unwrap_or(0.0));
                 }
@@ -23836,6 +23854,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "color-scheme" => style.color_scheme = from.color_scheme,
         "quotes" => style.quotes = from.quotes,
         "letter-spacing" => style.letter_spacing = from.letter_spacing,
+        "word-spacing" => style.word_spacing = from.word_spacing,
         "text-indent" => style.text_indent = from.text_indent,
         "tab-size" => style.tab_size = from.tab_size,
         "text-align" => style.text_align = from.text_align,
@@ -27854,6 +27873,13 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.letter_spacing = Length::px(0.0);
             } else if let Some(length) = parse_length(value) {
                 style.letter_spacing = length;
+            }
+        }
+        "word-spacing" => {
+            if value.trim().eq_ignore_ascii_case("normal") {
+                style.word_spacing = Length::px(0.0);
+            } else if let Some(length) = parse_length(value) {
+                style.word_spacing = length;
             }
         }
         "tab-size" => style.tab_size = TabSize::parse(value).unwrap_or(style.tab_size),

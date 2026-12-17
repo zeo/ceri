@@ -12214,6 +12214,40 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn word_spacing_widens_each_space_in_lines_and_intrinsic_sizes() {
+        let html = r##"<!doctype html><html><body style="margin:0;font:16px sans-serif">
+            <div><span id="plain">a b&nbsp;c</span></div>
+            <div style="word-spacing:10px"><span id="spaced">a b&nbsp;c</span></div>
+            <div style="word-spacing:10px"><span id="block" style="display:inline-block">a b&nbsp;c</span></div>
+            <div style="word-spacing:10px;white-space:pre"><span id="pre">a  b</span></div>
+            <div style="white-space:pre"><span id="pre0">a  b</span></div>
+            <div style="word-spacing:1em;font-size:10px"><span id="em">x</span></div>
+            <div><span id="code0">The <code>go</code> tool</span></div>
+            <div><span id="left0"><span>a </span>b</span></div>
+            <div><span id="left"><span style="word-spacing:10px">a </span>b</span></div>
+            <div><span id="code">The <code style="word-spacing:-3px">go</code> tool</span></div>
+            <div id="out"></div>
+            <script>
+                const width = (id) => document.getElementById(id).getBoundingClientRect().width;
+                const height = (id) => document.getElementById(id).getBoundingClientRect().height;
+                document.getElementById("out").textContent = [
+                    Math.round(width("spaced") - width("plain")),
+                    Math.round(width("block") - width("plain")),
+                    Math.round(height("block") / height("plain")),
+                    Math.round(width("pre") - width("pre0")),
+                    getComputedStyle(document.getElementById("em")).wordSpacing,
+                    Math.round(width("code") - width("code0")),
+                    Math.round(width("left") - width("left0")),
+                ].join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "20 20 1 20 10px 0 10");
+    }
+
+    #[test]
     fn a_selection_reads_as_its_rendered_text() {
         let html = r##"<!doctype html><html><body>
             <div id="a">alpha <b>bravo</b>   charlie<br>delta<span style="display: none">hidden</span></div>

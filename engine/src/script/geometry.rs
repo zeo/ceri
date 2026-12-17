@@ -1295,6 +1295,7 @@ const COMPUTED: &[&str] = &[
     "text-indent",
     "tab-size",
     "letter-spacing",
+    "word-spacing",
 ];
 
 // blink prints css numbers to six significant digits
@@ -4852,6 +4853,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             TextTransform::Capitalize => "capitalize",
         }
         .to_string(),
+        "word-spacing" => computed_length(style.word_spacing, font_size),
         _ => style
             .letter_spacing
             .resolve(0.0, font_size)
