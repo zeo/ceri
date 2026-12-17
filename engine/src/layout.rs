@@ -30043,7 +30043,7 @@ impl TextPlacer {
                     continue;
                 }
                 if line.has_content() && active_breakable {
-                    flush_line(line, text, content_x, content_width, self.context.align);
+                    wrap_line(line, text, content_x, content_width, self.context.align);
                     space_width = 0.0;
                     after_opening = false;
                     active_breakable = false;
@@ -30064,7 +30064,7 @@ impl TextPlacer {
             && line.overflows(line.used + space_width + active_width, content_width)
         {
             if active_breakable {
-                flush_line(line, text, content_x, content_width, self.context.align);
+                wrap_line(line, text, content_x, content_width, self.context.align);
                 // the space that broke the line is not drawn at the start of the next
                 space_width = 0.0;
             } else if flush_at_last_break(line, text, content_x, content_width, self.context.align)
@@ -30730,7 +30730,7 @@ fn append_atomic(
         }
     }
     if line.has_content() && line.overflows(line.used + outer_width, context.content_width) {
-        flush_line(
+        wrap_line(
             line,
             text,
             context.content_x,
@@ -31111,6 +31111,27 @@ fn flush_at_last_break(
         .filter(|f| f.edge.is_none())
         .fold(0.0_f32, |height, f| height.max(f.line_height));
     true
+}
+
+// a soft wrap takes the elements that opened just before what did not fit to the next line
+fn wrap_line(
+    line: &mut InlineLine,
+    text: &mut Vec<TextRun>,
+    content_x: f32,
+    content_width: f32,
+    align: TextAlign,
+) {
+    let opened = line
+        .fragments
+        .iter()
+        .rposition(|fragment| !matches!(fragment.edge, Some((_, true))))
+        .map_or(0, |last| last + 1);
+    let carried = line.fragments.split_off(opened);
+    let width: f32 = carried.iter().map(|fragment| fragment.width).sum();
+    line.used -= width;
+    flush_line(line, text, content_x, content_width, align);
+    line.used += width;
+    line.fragments.extend(carried);
 }
 
 fn flush_line(

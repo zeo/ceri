@@ -12287,6 +12287,29 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn an_element_whose_first_word_wraps_starts_on_the_next_line() {
+        let html = r##"<!doctype html><html><body style="margin:0;font:20px sans-serif">
+            <div style="width:90px">aaaa <span id="a" style="padding-left:6px">bbbbbbb</span></div>
+            <div style="width:90px">aaaa <a id="b" href="#"><img style="width:80px;height:5px"></a></div>
+            <div id="out"></div>
+            <script>
+                const rects = (id) => document.getElementById(id).getClientRects();
+                document.getElementById("out").textContent = ["a", "b"]
+                    .map((id) => {
+                        const first = rects(id)[0];
+                        const line = document.getElementById(id).parentNode.getBoundingClientRect();
+                        return rects(id).length + " " + first.left + " " + (first.top > line.top + 10);
+                    })
+                    .join("|");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "1 0 true|1 0 true");
+    }
+
+    #[test]
     fn a_collapsed_space_between_elements_stays_outside_both_in_its_own_font() {
         let html = r##"<!doctype html><html><body style="margin:0;font:20px sans-serif">
             <div><span id="a">ab</span> <span id="b">ab</span></div>
