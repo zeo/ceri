@@ -12363,6 +12363,32 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn form_controls_stay_one_box_whatever_display_they_are_given() {
+        let html = r##"<!doctype html><html><body style="margin:0;font:16px sans-serif">
+            <div><input id="a" style="display:inline"><input id="b" type="submit" value="Go" style="display:inline"><input id="c" style="display:inline;appearance:none"><textarea id="d" style="display:inline;appearance:none"></textarea></div>
+            <input id="e" style="display:table"><input id="f" style="display:table-cell"><select id="g" style="display:list-item"><option>a</option></select>
+            <input id="h" type="hidden" style="display:inline"><input id="i" style="display:contents"><button id="j" style="display:contents">j</button><meter id="k" style="display:inline"></meter>
+            <div id="out"></div>
+            <script>
+                const ids = "abcdefghijk".split("");
+                document.getElementById("out").textContent = ids
+                    .map((id) => {
+                        const element = document.getElementById(id);
+                        return getComputedStyle(element).display + ":" + (element.getBoundingClientRect().width > 10);
+                    })
+                    .join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "inline-block:true inline-block:true inline:true inline:true block:true inline-block:true block:true none:false none:false contents:false inline-block:true"
+        );
+    }
+
+    #[test]
     fn a_collapsed_space_between_elements_stays_outside_both_in_its_own_font() {
         let html = r##"<!doctype html><html><body style="margin:0;font:20px sans-serif">
             <div><span id="a">ab</span> <span id="b">ab</span></div>

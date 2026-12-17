@@ -12926,6 +12926,42 @@ impl Stylesheet {
         if style.clamped_lines().is_some() && style.display == Display::Block {
             style.display = Display::FlowRoot;
         }
+        // a form control is one box: with its native look its inline and table displays become
+        // inline-block or block, and it has no children of its own to show in its place
+        if let Some(element) = own.and_then(|node| document.element(node))
+            && matches!(
+                name,
+                "input" | "select" | "textarea" | "button" | "meter" | "progress"
+            )
+        {
+            let native = !style.appearance_none;
+            style.display = match style.display {
+                _ if name == "input"
+                    && element
+                        .attr("type")
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")) =>
+                {
+                    Display::None
+                }
+                Display::Contents if name != "button" => Display::None,
+                Display::Table | Display::ListItem if native => Display::Block,
+                Display::Inline
+                | Display::InlineTable
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn
+                | Display::TableColumnGroup
+                    if native =>
+                {
+                    Display::InlineBlock
+                }
+                display => display,
+            };
+        }
         for axis in 0..2 {
             style.stretched[axis] = style.content_size[axis] == ContentSize::Stretch;
             if style.stretched[axis] {
@@ -20228,8 +20264,9 @@ fn apply_all_reset(
                 FontWeight::NORMAL,
                 Default::default(),
             );
+            style.appearance_none = true;
         }
-        Some(_) => {
+        Some(keyword) => {
             *style = Style::default_for(
                 "",
                 parent_font_size,
@@ -20237,6 +20274,9 @@ fn apply_all_reset(
                 parent_weight,
                 parent_text_value,
             );
+            // appearance starts as none and is not inherited, so only reverting keeps a
+            // control's look
+            style.appearance_none = !matches!(keyword, "revert" | "revert-layer");
         }
         None => {}
     }

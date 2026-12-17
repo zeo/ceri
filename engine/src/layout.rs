@@ -29077,6 +29077,10 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             | Display::InlineTable
             | Display::Ruby
     ) || input.node.replaced()
+        || matches!(
+            input.node.name(),
+            "input" | "select" | "textarea" | "button" | "meter" | "progress"
+        )
     {
         append_atomic(input, &style, text, line);
         return;
