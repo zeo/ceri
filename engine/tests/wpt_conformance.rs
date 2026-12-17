@@ -12191,6 +12191,29 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn text_align_last_places_the_last_line_and_the_line_before_a_break() {
+        let html = r##"<!doctype html><html><body style="margin:0">
+            <p id="a" style="width:200px;margin:0;text-align-last:center"><span>abc</span><br><span>de</span></p>
+            <p id="b" style="width:200px;margin:0;text-align:center;text-align-last:right"><span>abc</span></p>
+            <div style="text-align-last:end"><p id="c" style="width:200px;margin:0"><span>abc</span></p></div>
+            <div id="out"></div>
+            <script>
+                // the middle of each centred span, and the right edge of each right-aligned one
+                const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                const middle = (selector) => Math.round((box(selector).left + box(selector).right) / 2);
+                document.getElementById("out").textContent = [
+                    middle("#a span"), middle("#a span:last-child"),
+                    Math.round(box("#b span").right), Math.round(box("#c span").right),
+                ].join(" ");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "100 100 200 200");
+    }
+
+    #[test]
     fn a_selection_reads_as_its_rendered_text() {
         let html = r##"<!doctype html><html><body>
             <div id="a">alpha <b>bravo</b>   charlie<br>delta<span style="display: none">hidden</span></div>

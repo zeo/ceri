@@ -2145,6 +2145,7 @@ struct InlineContext {
     content_height: Option<f32>,
     content_x: f32,
     align: TextAlign,
+    align_last: Option<TextAlign>,
     // how far this text's baseline sits above the line's
     raise: f32,
 }
@@ -4819,6 +4820,7 @@ fn layout_document_children(
                         content_height: None,
                         content_x: 0.0,
                         align: TextAlign::Start,
+                        align_last: None,
                         raise: 0.0,
                     },
                     stylesheet,
@@ -10792,6 +10794,7 @@ fn layout_element_with_clamp(
         content_height: explicit_height.filter(|_| !open_height),
         content_x,
         align: style.text_align,
+        align_last: style.text_align_last,
         raise: 0.0,
     };
     if let Some(value) = control_placeholder
@@ -11037,7 +11040,7 @@ fn layout_element_with_clamp(
             &mut text,
             label_context.content_x,
             label_context.content_width,
-            style.text_align.last_line(),
+            style.text_align.last_line(style.text_align_last),
         );
     }
     let own_children = match name {
@@ -11253,7 +11256,7 @@ fn layout_element_with_clamp(
         &mut text,
         content_x,
         content_width,
-        style.text_align.last_line(),
+        style.text_align.last_line(style.text_align_last),
     );
     children.extend(line.placed.drain(..).map(Rc::new));
     let self_collapsing = in_block_flow
@@ -12409,7 +12412,13 @@ fn layout_text_item(
             &mut line,
         );
     }
-    flush_line(&mut line, &mut text, 0.0, width, context.align.last_line());
+    flush_line(
+        &mut line,
+        &mut text,
+        0.0,
+        width,
+        context.align.last_line(context.align_last),
+    );
     let rect = Rect {
         x: 0.0,
         y: 0.0,
@@ -13095,6 +13104,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         content_height: None,
         content_x: 0.0,
         align: style.text_align,
+        align_last: style.text_align_last,
         raise: 0.0,
     };
     if items.iter().any(|item| item.style.order != 0) {
@@ -14202,6 +14212,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         content_height: None,
         content_x: 0.0,
         align: style.text_align,
+        align_last: style.text_align_last,
         raise: 0.0,
     };
     if items.iter().any(|item| item.style.order != 0) {
@@ -18752,6 +18763,7 @@ fn layout_multicol_element(
         content_height: None,
         content_x: 0.0,
         align: style.text_align,
+        align_last: style.text_align_last,
         raise: 0.0,
     };
     let generated = node.generated_content(stylesheet, style_state);
@@ -18807,7 +18819,13 @@ fn layout_multicol_element(
          runs: &mut Vec<TextRun>,
          next_group: &mut usize,
          atoms: &mut Vec<FragmentAtom>| {
-            flush_line(line, runs, 0.0, col_width, style.text_align.last_line());
+            flush_line(
+                line,
+                runs,
+                0.0,
+                col_width,
+                style.text_align.last_line(style.text_align_last),
+            );
             let placed: Vec<Rc<LayoutBox>> = line.placed.drain(..).map(Rc::new).collect();
             if !runs.is_empty() || !placed.is_empty() {
                 let bands = collect_line_bands(runs, &placed, 0.0, line.y, line_height);
@@ -20704,6 +20722,7 @@ fn prepare_subgrid_item<'a>(
         content_height: None,
         content_x: 0.0,
         align: style.text_align,
+        align_last: style.text_align_last,
         raise: 0.0,
     };
     let col_gap = if subgridded[0] && style.gap == Length::Auto {
@@ -25990,6 +26009,7 @@ fn measure_grid_intrinsic_width(
         content_height: None,
         content_x: 0.0,
         align: style.text_align,
+        align_last: style.text_align_last,
         raise: 0.0,
     };
     let areas = style.grid_template_areas.map();
@@ -28569,7 +28589,9 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
                 text,
                 self.content_x,
                 self.content_width,
-                self.block_style.text_align.last_line(),
+                self.block_style
+                    .text_align
+                    .last_line(self.block_style.text_align_last),
             );
             line.open_inlines.clear();
             self.children.extend(line.placed.drain(..).map(Rc::new));
@@ -28715,7 +28737,9 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
                 inline_text,
                 0.0,
                 self.col_width,
-                self.block_style.text_align.last_line(),
+                self.block_style
+                    .text_align
+                    .last_line(self.block_style.text_align_last),
             );
             inline_line.open_inlines.clear();
             let placed: Vec<Rc<LayoutBox>> = inline_line.placed.drain(..).map(Rc::new).collect();
@@ -28857,7 +28881,7 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
             text,
             context.content_x,
             context.content_width,
-            context.align.last_line(),
+            context.align.last_line(context.align_last),
         );
     } else {
         line.y += context.line_height;
@@ -28987,6 +29011,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         content_height: context.content_height,
         content_x: context.content_x,
         align: context.align,
+        align_last: context.align_last,
         raise,
     };
     if style.display == Display::Contents {

@@ -3677,6 +3677,7 @@ pub(crate) struct InheritedText {
     // -webkit-text-fill-color, which paints glyphs in place of color; none is currentcolor
     pub(crate) text_fill: Option<Color>,
     pub(crate) text_align: TextAlign,
+    pub(crate) text_align_last: Option<TextAlign>,
     // a factor of the font size, or a length an ancestor already turned into pixels
     pub(crate) line_height: Length,
     pub(crate) space_collapse: SpaceCollapse,
@@ -3728,6 +3729,7 @@ impl Default for InheritedText {
             scrollbar_color: None,
             text_fill: None,
             text_align: TextAlign::Start,
+            text_align_last: None,
             line_height: Length::Auto,
             space_collapse: SpaceCollapse::Collapse,
             wrap: true,
@@ -3826,6 +3828,7 @@ impl InheritedText {
             scrollbar_color,
             text_fill,
             text_align,
+            text_align_last,
             line_height,
             space_collapse,
             wrap,
@@ -3849,6 +3852,7 @@ impl InheritedText {
             svg,
         } = self;
         *text_align == style.text_align
+            && *text_align_last == style.text_align_last
             && *line_height == style.line_height
             && *cursor == style.cursor
             && *letter_spacing == style.letter_spacing
@@ -3953,6 +3957,9 @@ impl InheritedText {
         }
         if self.orphans != 2 || self.widows != 2 {
             (self.orphans, self.widows).hash(&mut h);
+        }
+        if let Some(last) = self.text_align_last {
+            (last as u8).hash(&mut h);
         }
         self.line_height.hash_key().hash(&mut h);
         self.letter_spacing.hash_key().hash(&mut h);
@@ -4100,6 +4107,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         scrollbar_color: style.scrollbar_color,
         text_fill: style.text_fill,
         text_align: style.text_align,
+        text_align_last: style.text_align_last,
         line_height: style.line_height,
         space_collapse: style.space_collapse,
         wrap: style.wrap,
@@ -4177,11 +4185,13 @@ pub(crate) enum TextAlign {
 }
 
 impl TextAlign {
-    // how the value aligns the last line of a paragraph, which is never justified
-    pub(crate) fn last_line(self) -> Self {
-        match self {
-            Self::Justify => Self::Start,
-            other => other,
+    // how the value aligns the last line of a paragraph: as text-align-last says, or else
+    // as the value does without justifying
+    pub(crate) fn last_line(self, last: Option<Self>) -> Self {
+        match (last, self) {
+            (Some(last), _) => last,
+            (None, Self::Justify) => Self::Start,
+            (None, other) => other,
         }
     }
 
@@ -7319,6 +7329,8 @@ pub(crate) struct Style {
     pub border: [BorderSide; 4],
     pub outline: OutlineStyle,
     pub text_align: TextAlign,
+    // how the last line of a paragraph aligns, by text-align when not given
+    pub(crate) text_align_last: Option<TextAlign>,
     pub text_transform: TextTransform,
     pub letter_spacing: Length,
     pub(crate) text_indent: Length,
@@ -7665,6 +7677,7 @@ impl Style {
             border: [BorderSide::INITIAL; 4],
             outline: OutlineStyle::INITIAL,
             text_align,
+            text_align_last: parent_text.text_align_last,
             text_transform: parent_text.transform,
             letter_spacing: parent_text.letter_spacing,
             text_indent: parent_text.text_indent,
@@ -23826,6 +23839,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "text-indent" => style.text_indent = from.text_indent,
         "tab-size" => style.tab_size = from.tab_size,
         "text-align" => style.text_align = from.text_align,
+        "text-align-last" => style.text_align_last = from.text_align_last,
         "text-transform" => style.text_transform = from.text_transform,
         "text-decoration" | "text-decoration-line" => {
             let from_t = from.text_decoration.l4_data().thickness;
@@ -25445,6 +25459,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             1,
             "-webkit-auto -webkit-center -webkit-left -webkit-match-parent -webkit-right center end justify left right start",
         ),
+        "text-align-last" => (1, "auto center end justify left match-parent right start"),
         "text-transform" => (1, "capitalize lowercase none uppercase"),
         "user-select" => (1, "all auto none text"),
         "vector-effect" => (1, "non-scaling-stroke none"),
@@ -27809,6 +27824,18 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "justify" => TextAlign::Justify,
                 "end" => TextAlign::End,
                 _ => style.text_align,
+            };
+        }
+        "text-align-last" => {
+            style.text_align_last = match ascii_lower(value).as_ref() {
+                "auto" => None,
+                "center" => Some(TextAlign::Center),
+                "right" => Some(TextAlign::Right),
+                "left" => Some(TextAlign::Left),
+                "start" => Some(TextAlign::Start),
+                "end" => Some(TextAlign::End),
+                "justify" => Some(TextAlign::Justify),
+                _ => style.text_align_last,
             };
         }
         "font-family" => {
