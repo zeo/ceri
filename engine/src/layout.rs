@@ -31707,19 +31707,28 @@ fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
     let limit = (available - mark.width).max(0.0);
     let mut used = 0.0;
     let mut kept = Vec::new();
+    // the line keeps its first character or atomic box even where that overflows, as chromium
+    // keeps it
+    let mut has_content = false;
     for mut fragment in std::mem::take(&mut line.fragments) {
         if used + fragment.width <= limit {
+            has_content |= fragment.edge.is_none();
             used += fragment.width;
             kept.push(fragment);
             continue;
         }
-        if fragment.edge.is_none() && fragment.atomic.is_none() {
+        if fragment.atomic.is_some() && !has_content {
+            used += fragment.width;
+            kept.push(fragment);
+        } else if fragment.edge.is_none() && fragment.atomic.is_none() {
             // as many whole characters of the crossing piece as fit
             let mut cut = String::new();
             for character in fragment.text.chars() {
                 cut.push(character);
                 if used + measure(&cut, &fragment) > limit {
-                    cut.pop();
+                    if cut.chars().count() > 1 || has_content {
+                        cut.pop();
+                    }
                     break;
                 }
             }
@@ -36748,6 +36757,46 @@ mod tests {
                 backdrop.rect.height
             ),
             (0.0, 0.0, 800.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn an_ellipsis_too_wide_for_its_box_still_follows_the_first_character() {
+        let document = Document::parse_markup(
+            r#"<div id="text" style="width: 6px">Blog</div>
+            <div id="atom" style="width: 6px"><img style="width: 20px; height: 4px">ab</div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(
+            "div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px }",
+        )
+        .expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        );
+        let text = document.find_element_by_id("text").expect("text");
+        let text = find_node_box(&result.root, text).expect("text box");
+        assert_eq!(
+            text.text
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "\u{2026}"]
+        );
+        let atom = document.find_element_by_id("atom").expect("atom");
+        let atom = find_node_box(&result.root, atom).expect("atom box");
+        assert_eq!(atom.children.len(), 1);
+        assert_eq!(
+            atom.text
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect::<Vec<_>>(),
+            ["\u{2026}"]
         );
     }
 
