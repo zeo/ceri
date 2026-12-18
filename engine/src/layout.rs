@@ -79,9 +79,16 @@ pub struct TextRun {
     pub node_offset: usize,
     // UTF-16 length of the source word, which text-transform may change in text
     pub source_len: usize,
+    // how much of y a relatively positioned inline element around the word added
+    pub(crate) relative_y: f32,
 }
 
 impl TextRun {
+    // the top of the word where its line put it
+    pub(crate) fn line_y(&self) -> f32 {
+        self.y - self.relative_y
+    }
+
     // a collapsed space drawn before the word, which spaces kept as written are not
     pub(crate) fn prefix_units(&self) -> usize {
         let kept = self.source_len > 0 && self.text.trim_matches(' ').is_empty();
@@ -428,7 +435,8 @@ pub(crate) enum BoxFlowMeta {
 
 // how a box stands toward the absolute boxes about it, in a byte as boxes are copied often: the
 // axes an out-of-flow box's insets fix to its containing block, which moving the boxes between
-// the two leaves alone, and whether a box is the containing block of the absolute boxes in it
+// the two leaves alone, whether a box is the containing block of the absolute boxes in it, and
+// whether it is a box of a positioned inline element, which is drawn in the flow as a static one
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Anchoring(u8);
 
@@ -436,6 +444,15 @@ impl Anchoring {
     const PINNED_X: u8 = 1;
     const PINNED_Y: u8 = 2;
     const CONTAINS_ABSOLUTE: u8 = 4;
+    const POSITIONED_INLINE: u8 = 8;
+
+    fn positioned_inline() -> Self {
+        Self(Self::CONTAINS_ABSOLUTE | Self::POSITIONED_INLINE)
+    }
+
+    fn is_positioned_inline(self) -> bool {
+        self.0 & Self::POSITIONED_INLINE != 0
+    }
 
     fn pinned(style: &Style) -> Self {
         let x = style.inset.left != Length::Auto || style.inset.right != Length::Auto;
@@ -827,6 +844,8 @@ struct LineSpot {
     spot: StaticSpot,
     // how much of the line came before it, or none for a block
     used: Option<f32>,
+    // how far relatively positioned inline elements around it move it
+    carried: (f32, f32),
 }
 
 struct BalanceItem {
@@ -915,6 +934,9 @@ struct InlineDecoration {
     border: ResolvedEdges,
     margin: ResolvedEdges,
     opacity: f32,
+    // how far relative positioning, its own and that of the inline elements around it, moves
+    // its boxes and what they hold
+    carried: (f32, f32),
 }
 
 impl InlineLine {
@@ -924,6 +946,13 @@ impl InlineLine {
 
     fn base_level(&self) -> u8 {
         u8::from(self.rtl)
+    }
+
+    // how far the inline elements around what comes next carry it
+    fn carried(&self) -> (f32, f32) {
+        self.nesting.last().map_or((0.0, 0.0), |&decoration| {
+            self.decorations[decoration].carried
+        })
     }
 
     // the nearest positioned inline element around what comes next
@@ -978,11 +1007,15 @@ impl InlineLine {
             ))),
             from_right: self.rtl,
         };
+        let carried = self.carried();
         if inline || self.has_content() {
             self.spots.push(LineSpot {
                 spot: spot.clone(),
                 used: inline.then_some(self.used),
+                carried,
             });
+        } else {
+            spot.shift(carried);
         }
         spot
     }
@@ -1002,12 +1035,18 @@ impl InlineLine {
 
     // places what waited for the line, which began so far in from its start edge
     fn settle_spots(&mut self, start: f32, content: (f32, f32)) {
-        for LineSpot { spot, used } in std::mem::take(&mut self.spots) {
+        for LineSpot {
+            spot,
+            used,
+            carried,
+        } in std::mem::take(&mut self.spots)
+        {
             let (x, y) = spot.at.get();
             spot.at.set(match used {
                 Some(used) => (self.x_from_start(start + used, content), y),
                 None => (x, self.y),
             });
+            spot.shift(carried);
         }
     }
 
@@ -1074,6 +1113,7 @@ impl InlineLine {
             leading: 0.0,
             baseline: 0.0,
             shift: LineShift::Raise(0.0),
+            carried: (0.0, 0.0),
         };
         if let Some(ref mut buf) = self.balance {
             if opening {
@@ -1717,6 +1757,8 @@ struct InlineFragment {
     // how far below its top the baseline sits, and where the line puts it
     baseline: f32,
     shift: LineShift,
+    // how far relatively positioned inline elements around it move it from that place
+    carried: (f32, f32),
 }
 
 // raised above the line's baseline, or pinned to the line's top or bottom
@@ -5587,7 +5629,7 @@ impl LayoutDocument {
             line = runs
                 .iter()
                 .filter(|(run, _)| {
-                    run.run.y == nearest.0.run.y && run.box_node == nearest.0.box_node
+                    run.run.line_y() == nearest.0.run.line_y() && run.box_node == nearest.0.box_node
                 })
                 .collect();
         }
@@ -5737,7 +5779,7 @@ impl LayoutDocument {
             line = runs
                 .iter()
                 .filter(|(run, _)| {
-                    run.run.y == nearest.0.run.y && run.box_node == nearest.0.box_node
+                    run.run.line_y() == nearest.0.run.line_y() && run.box_node == nearest.0.box_node
                 })
                 .collect();
         }
@@ -6145,7 +6187,7 @@ fn offset_in_line(runs: &[TextRun], run: &TextRun, x: f32, fonts: &crate::font::
         && run.text.ends_with(' ')
         && runs
             .iter()
-            .any(|next| next.node_offset == end && next.y > run.y + 0.5);
+            .any(|next| next.node_offset == end && next.line_y() > run.line_y() + 0.5);
     offset - usize::from(wrapped)
 }
 
@@ -6189,7 +6231,7 @@ fn control_run_at(
         line_runs = with_bases
             .iter()
             .copied()
-            .filter(|&(_, run)| (run.y - last.y).abs() <= 0.5)
+            .filter(|&(_, run)| (run.line_y() - last.line_y()).abs() <= 0.5)
             .collect();
     }
     let lx = x - origin.0;
@@ -7775,15 +7817,20 @@ fn inline_containing_block(
         };
     };
     let last = boxes.next_back().unwrap_or(first);
+    // the boxes of a relatively positioned element stand where its offset puts them
+    let (first_rect, last_rect) = (
+        translate_rect(first.rect, first.visual_offset),
+        translate_rect(last.rect, last.visual_offset),
+    );
     let (x, y) = (
-        first.rect.x + first.border.widths.left,
-        first.rect.y + first.border.widths.top,
+        first_rect.x + first.border.widths.left,
+        first_rect.y + first.border.widths.top,
     );
     ContainingBlock {
         x,
         y,
-        width: (last.rect.right() - last.border.widths.right - x).max(0.0),
-        height: (last.rect.bottom() - last.border.widths.bottom - y).max(0.0),
+        width: (last_rect.right() - last.border.widths.right - x).max(0.0),
+        height: (last_rect.bottom() - last.border.widths.bottom - y).max(0.0),
     }
 }
 
@@ -7848,7 +7895,10 @@ fn walk_boxes(
                 client: transformed_client_rect(own, transform),
                 border: layout.border.widths,
                 client_insets: client_insets(layout),
-                position: layout.position,
+                position: match layout.anchoring.is_positioned_inline() {
+                    true => Position::Relative,
+                    false => layout.position,
+                },
                 scrollport: translate_rect(scrollbar_metrics(layout).scrollport, offset),
                 scroll_size: layout.scroll_content,
                 margin: layout.margin,
@@ -7986,7 +8036,9 @@ fn used_inset(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> ResolvedEd
     let block = match layout.position {
         Position::Absolute => absolute,
         Position::Fixed => fixed,
-        Position::Relative => {
+        Position::Relative | Position::Static
+            if layout.position == Position::Relative || layout.anchoring.is_positioned_inline() =>
+        {
             let (x, y) = layout.visual_offset;
             return ResolvedEdges {
                 top: y,
@@ -11124,6 +11176,7 @@ fn layout_element_with_clamp(
                     leading: 0.0,
                     baseline: 0.0,
                     shift: LineShift::Top,
+                    carried: (0.0, 0.0),
                 });
             }
             None => {}
@@ -12835,7 +12888,7 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     let fonts = crate::font::active_fonts();
     let mut best: Option<f32> = None;
     for run in &layout.text {
-        let y = run.y + shift_y + fonts.ascent(run.font_stack, run.font_size);
+        let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
         best = Some(best.map_or(y, |current| current.min(y)));
     }
     let child_shift = shift_y + layout.child_shift.1;
@@ -12857,7 +12910,7 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     let fonts = crate::font::active_fonts();
     let mut best: Option<f32> = None;
     for run in &layout.text {
-        let y = run.y + shift_y + fonts.ascent(run.font_stack, run.font_size);
+        let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
         best = Some(best.map_or(y, |current| current.max(y)));
     }
     let child_shift = shift_y + layout.child_shift.1;
@@ -15831,6 +15884,7 @@ fn layout_vertical_block_element(
                             node: text_node,
                             node_offset: start,
                             source_len: spaces.encode_utf16().count(),
+                            relative_y: 0.0,
                         },
                         inline_advance: adv,
                         block_thickness: run_line_height,
@@ -15944,6 +15998,7 @@ fn layout_vertical_block_element(
                         node: text_node,
                         node_offset: word_start + seg_start,
                         source_len: segment.encode_utf16().count(),
+                        relative_y: 0.0,
                     },
                     inline_advance: adv,
                     block_thickness: run_line_height,
@@ -16972,6 +17027,7 @@ fn emit_ruby_runs_horizontal(
             writing_mode: crate::css::WritingMode::HorizontalTb,
             text_orientation: crate::css::TextOrientation::Mixed,
             decoration: piece.style.text_decoration,
+            relative_y: 0.0,
         }
     };
     if extra <= 0.01 {
@@ -17071,6 +17127,7 @@ fn emit_ruby_runs_vertical(
                 crate::css::TextOrientation::Sideways
             },
             decoration: piece.style.text_decoration,
+            relative_y: 0.0,
         }
     };
     let chars: Vec<(usize, char)> = transformed.char_indices().collect();
@@ -17970,7 +18027,11 @@ fn collect_line_bands(
         }
     };
     for run in text {
-        let idx = bucket(&mut bands, run.y, fallback_line_h.max(run.font_size * 1.2));
+        let idx = bucket(
+            &mut bands,
+            run.line_y(),
+            fallback_line_h.max(run.font_size * 1.2),
+        );
         bands[idx].runs.push(run.clone());
     }
     for child in children {
@@ -20033,6 +20094,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     node: pieces.first().and_then(|(n, _)| *n),
                     node_offset: 0,
                     source_len: 0,
+                    relative_y: 0.0,
                 };
                 Some(Rc::new(anonymous_box(
                     node.node,
@@ -22373,7 +22435,11 @@ fn cell_content_shift(
         cell.children
             .iter()
             .map(|child| child.rect.bottom() + cell.child_shift.1 + child.margin.bottom)
-            .chain(cell.text.iter().map(|run| run.y + run.font_size * 1.25))
+            .chain(
+                cell.text
+                    .iter()
+                    .map(|run| run.line_y() + run.font_size * 1.25),
+            )
             .fold(top, f32::max)
             - top
     };
@@ -27734,6 +27800,12 @@ fn apply_relative_offset(
         layout.visual_offset = translate;
         return;
     }
+    let inset = relative_inset(style, (width, height), font_size);
+    layout.visual_offset = (translate.0 + inset.0, translate.1 + inset.1);
+}
+
+// how far the insets of a relatively positioned box move it
+fn relative_inset(style: &Style, (width, height): RelativeBasis, font_size: f32) -> (f32, f32) {
     let containing = ContainingBlock {
         x: 0.0,
         y: 0.0,
@@ -27750,18 +27822,16 @@ fn apply_relative_offset(
             inset.bottom = None;
         }
     }
-    layout.visual_offset = (
-        translate.0
-            + inset
-                .left
-                .or_else(|| inset.right.map(|value| -value))
-                .unwrap_or(0.0),
-        translate.1
-            + inset
-                .top
-                .or_else(|| inset.bottom.map(|value| -value))
-                .unwrap_or(0.0),
-    );
+    (
+        inset
+            .left
+            .or_else(|| inset.right.map(|value| -value))
+            .unwrap_or(0.0),
+        inset
+            .top
+            .or_else(|| inset.bottom.map(|value| -value))
+            .unwrap_or(0.0),
+    )
 }
 
 // painting leaves a fixed box out of its ancestors' offsets, so one standing at its static place
@@ -29198,6 +29268,7 @@ fn place_break(node: NodeId, style: Rc<Style>, context: &InlineContext, line: &m
         border: ResolvedEdges::default(),
         margin: ResolvedEdges::default(),
         opacity: context.opacity,
+        carried: line.carried(),
     };
     if line.has_content() {
         let decoration = line.decorations.len();
@@ -29342,6 +29413,16 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     let border = used_border(&style);
     let decoration = line.decorations.len();
     let inline_opacity = style.opacity * parent.opacity;
+    let carried = line.carried();
+    let own = if style.position == Position::Relative {
+        relative_inset(
+            &style,
+            (context.content_width, context.content_height),
+            font_size,
+        )
+    } else {
+        (0.0, 0.0)
+    };
     line.decorations.push(InlineDecoration {
         node: node.node,
         tag: node.name().to_string(),
@@ -29352,6 +29433,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         border,
         margin,
         opacity: inline_opacity,
+        carried: (carried.0 + own.0, carried.1 + own.1),
     });
     line.push_edge(decoration, true, margin.left + border.left + padding.left);
     line.nesting.push(decoration);
@@ -29804,6 +29886,7 @@ impl TextPlacer {
             )
             .0,
             shift: LineShift::Raise(self.context.raise),
+            carried: (0.0, 0.0),
         }
     }
 
@@ -30385,6 +30468,7 @@ impl TextPlacer {
                         leading,
                         baseline,
                         shift,
+                        carried: (0.0, 0.0),
                     },
                 );
                 space_width = 0.0;
@@ -30670,6 +30754,7 @@ impl TextPlacer {
             )
             .0,
             shift: LineShift::Raise(self.context.raise),
+            carried: (0.0, 0.0),
         });
     }
 }
@@ -30803,6 +30888,7 @@ fn append_atomic(
         leading: 0.0,
         baseline,
         shift,
+        carried: (0.0, 0.0),
     };
     if line.balance.is_some() {
         let space_before = if line.trailing_space && line.has_content() {
@@ -30835,6 +30921,7 @@ fn append_atomic(
                 baseline: line_extent(context.line_height, context.text.family, context.font_size)
                     .0,
                 shift: LineShift::Raise(context.raise),
+                carried: (0.0, 0.0),
             })
         } else {
             None
@@ -30922,6 +31009,7 @@ fn append_atomic(
                         )
                         .0,
                         shift: LineShift::Raise(context.raise),
+                        carried: (0.0, 0.0),
                     },
                 );
             }
@@ -31426,6 +31514,27 @@ fn flush_line_inner(
     let mut open_edges: HashMap<usize, (f32, f32)> = HashMap::default();
     let mut close_edges: HashMap<usize, (f32, f32)> = HashMap::default();
     let mut fragments = std::mem::take(&mut line.fragments);
+    // what a relatively positioned inline element holds moves with it: in the order of the
+    // text the innermost element open is the latest one made
+    if line
+        .decorations
+        .iter()
+        .any(|decoration| decoration.carried != (0.0, 0.0))
+    {
+        let mut open = line.open_inlines.clone();
+        for fragment in &mut fragments {
+            match fragment.edge {
+                Some((decoration, true)) => open.push(decoration),
+                Some((decoration, false)) => open.retain(|&it| it != decoration),
+                None => {
+                    fragment.carried = open
+                        .iter()
+                        .max()
+                        .map_or((0.0, 0.0), |&inner| line.decorations[inner].carried);
+                }
+            }
+        }
+    }
     if line.rtl || fragments.iter().any(|fragment| fragment.level > 0) {
         fragments = visual_fragments(fragments, line.base_level());
     }
@@ -31447,18 +31556,21 @@ fn flush_line_inner(
             LineShift::Top => line.y,
             LineShift::Bottom => line.y + height - fragment.line_height,
         };
+        let carried = fragment.carried;
         if let Some(mut atomic) = fragment.atomic {
             let outer_x = atomic.rect.x - atomic.margin.left;
             let outer_y = atomic.rect.y - atomic.margin.top;
             translate_layout_box(&mut atomic, x - outer_x, top - outer_y);
+            atomic.visual_offset.0 += carried.0;
+            atomic.visual_offset.1 += carried.1;
             line.placed.push(*atomic);
             x += fragment.width;
             continue;
         }
         text.push(TextRun {
-            y: top + fragment.leading,
+            y: top + fragment.leading + carried.1,
             text: fragment.text,
-            x,
+            x: x + carried.0,
             width: fragment.width,
             font_size: fragment.font_size,
             letter_spacing: fragment.letter_spacing,
@@ -31472,6 +31584,7 @@ fn flush_line_inner(
             writing_mode: crate::css::WritingMode::HorizontalTb,
             text_orientation: crate::css::TextOrientation::Mixed,
             decoration: fragment.decoration,
+            relative_y: carried.1,
         });
         x += fragment.width;
     }
@@ -31502,7 +31615,7 @@ fn flush_line_inner(
                 }
                 (None, None) => (line_start, x, false, false),
             };
-        let fragment = inline_fragment_box(
+        let mut fragment = inline_fragment_box(
             &line.decorations[decoration],
             (start, end),
             (first, last),
@@ -31514,6 +31627,7 @@ fn flush_line_inner(
                         .ascent(decoration.style.font_family, decoration.font_size)
             },
         );
+        fragment.visual_offset = line.decorations[decoration].carried;
         line.placed.push(fragment);
     }
     line.open_inlines = active
@@ -31588,6 +31702,9 @@ fn inline_fragment_box(
         if first { radii[3] } else { (0.0, 0.0) },
     ];
     fragment.outline = box_outline(style);
+    if matches!(style.position, Position::Relative | Position::Sticky) {
+        fragment.anchoring = Anchoring::positioned_inline();
+    }
     fragment
 }
 
@@ -31641,6 +31758,7 @@ fn outside_marker(
                 writing_mode: crate::css::WritingMode::HorizontalTb,
                 text_orientation: crate::css::TextOrientation::Mixed,
                 decoration: style.text_decoration,
+                relative_y: 0.0,
             };
             let mut marker = anonymous_box(node, rect, vec![run], (font_size, style.cursor), 1.0);
             marker.tag = "::marker".to_string();
@@ -32015,6 +32133,7 @@ fn clone_text_fragment(fragment: &InlineFragment) -> InlineFragment {
         leading: fragment.leading,
         baseline: fragment.baseline,
         shift: fragment.shift,
+        carried: fragment.carried,
     }
 }
 

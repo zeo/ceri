@@ -15417,6 +15417,7 @@ fn paint_emphasis_mark(
                 writing_mode: crate::css::WritingMode::HorizontalTb,
                 text_orientation: crate::css::TextOrientation::Mixed,
                 decoration: crate::css::TextDecoration::default(),
+                relative_y: 0.0,
             };
             paint_glyphs_colored(canvas, &mark_run, color, clip, (0.0, 0.0), false);
         }
@@ -17013,6 +17014,7 @@ mod tests {
                     writing_mode: crate::css::WritingMode::HorizontalTb,
                     text_orientation: crate::css::TextOrientation::Mixed,
                     decoration: Default::default(),
+                    relative_y: 0.0,
                 }],
                 control_value: None,
                 control_selection: None,
@@ -17934,6 +17936,7 @@ mod tests {
                     writing_mode: crate::css::WritingMode::HorizontalTb,
                     text_orientation: crate::css::TextOrientation::Mixed,
                     decoration: Default::default(),
+                    relative_y: 0.0,
                 }],
                 control_value: None,
                 control_selection: None,
@@ -18105,6 +18108,7 @@ mod tests {
                         writing_mode: crate::css::WritingMode::HorizontalTb,
                         text_orientation: crate::css::TextOrientation::Mixed,
                         decoration: Default::default(),
+                        relative_y: 0.0,
                     },
                     TextRun {
                         text: "CD".to_string(),
@@ -18123,6 +18127,7 @@ mod tests {
                         writing_mode: crate::css::WritingMode::HorizontalTb,
                         text_orientation: crate::css::TextOrientation::Mixed,
                         decoration: Default::default(),
+                        relative_y: 0.0,
                     },
                 ],
                 control_value: Some("ABCD".to_string()),

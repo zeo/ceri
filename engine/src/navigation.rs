@@ -13595,6 +13595,53 @@ b</code></pre>
     }
 
     #[test]
+    fn a_relatively_positioned_inline_element_moves_with_what_it_holds_and_leaves_the_line_alone() {
+        let resources = bundle(
+            r#"<style>
+            body { margin: 0; font-size: 16px }
+            p { margin: 0; width: 500px }
+            .down { position: relative; top: 10px; left: 4px }
+            .block { display: inline-block }
+            #held { position: absolute; left: 0; top: 100%; width: 5px; height: 5px }
+            </style>
+            <p id="first">base <span class="down" id="moved">moved <b id="inner">inner</b><i id="held"></i></span> <span class="block" id="holder"><span class="down">in</span></span> <span class="block" id="beside">ib</span> <span id="share" style="position: relative; left: 10%; bottom: 3px">far</span></p>
+            <p id="second">base <span id="twin">moved <b id="twin-inner">inner</b></span></p>
+            <table><tr><td><span id="placed" style="position: relative">a</span><span id="flowing">b</span></td></tr></table>
+            <pre id="out"></pre>
+            <script>
+            const rect = (id) => document.getElementById(id).getBoundingClientRect();
+            const near = (value) => Math.round(value * 100) / 100;
+            const down = (id, twin) => near(rect(id).top - rect('first').top - rect(twin).top + rect('second').top);
+            document.getElementById('out').textContent = [
+              down('moved', 'twin'),
+              near(rect('moved').left - rect('twin').left),
+              down('inner', 'twin-inner'),
+              near(rect('inner').left - rect('twin-inner').left),
+              near(rect('held').top - rect('moved').bottom),
+              near(rect('held').left - rect('moved').left),
+              document.getElementById('held').offsetParent.id,
+              near(rect('holder').top - rect('beside').top),
+              rect('first').height === rect('second').height,
+              getComputedStyle(document.getElementById('share')).left,
+              getComputedStyle(document.getElementById('share')).top,
+              document.getElementById('placed').offsetParent.tagName,
+              document.getElementById('flowing').offsetParent.tagName,
+            ].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "10 4 10 4 0 0 moved 0 true 50px -3px BODY TD"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>

@@ -2376,7 +2376,11 @@ impl ScriptRuntime {
                 .node_boxes(ancestor)
                 .first()
                 .is_some_and(|geometry| geometry.contains_absolute);
-            if positioned || matches!(name.as_str(), "td" | "th" | "table") {
+            // a table and its cells are only offset parents of a box that is not positioned
+            if positioned
+                || own.position == Position::Static
+                    && matches!(name.as_str(), "td" | "th" | "table")
+            {
                 return Some(ancestor);
             }
         }
@@ -4769,7 +4773,6 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 && !undisplayed
                 && (matches!(style.position, Position::Absolute | Position::Fixed)
                     || style.position == Position::Relative
-                        && (style.display != crate::Display::Inline || blockified)
                         && match side {
                             "top" | "bottom" => [style.inset.top, style.inset.bottom],
                             _ => [style.inset.left, style.inset.right],
