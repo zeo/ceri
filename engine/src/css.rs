@@ -26383,7 +26383,7 @@ fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; 
 legend { padding-left: 2px; padding-right: 2px }
 iframe { display: inline-block; width: 300px; height: 150px; border: 2px inset }
 video { object-fit: contain }
-audio:not([controls]) { display: none }
+audio:not([controls]) { display: none !important }
 dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]) { display: none }
 noscript { display: none !important }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: white; color: black }

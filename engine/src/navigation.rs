@@ -13793,13 +13793,14 @@ b</code></pre>
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>
             <audio id="wide" controls style="width: 500px"></audio>
             <audio id="hidden"></audio>
+            <audio id="shown" style="display: block; width: 100px"></audio>
             <pre id="out"></pre>
             <script>
             const size = (id) => {
               const rect = document.getElementById(id).getBoundingClientRect();
               return rect.width + 'x' + rect.height;
             };
-            document.getElementById('out').textContent = ['plain', 'wide', 'hidden'].map(size).join(' ');
+            document.getElementById('out').textContent = ['plain', 'wide', 'hidden', 'shown'].map(size).join(' ');
             </script>"#,
         );
         let mut browser = Browser::new(resources);
@@ -13810,7 +13811,7 @@ b</code></pre>
             browser
                 .evaluate_script("document.getElementById('out').textContent")
                 .expect("output should read"),
-            "300x54 500x54 0x0"
+            "300x54 500x54 0x0 0x0"
         );
     }
 
