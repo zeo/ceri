@@ -14059,6 +14059,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 + end_auto
                 + main_gap
                 + between;
+            stack_item(&mut child, &item.style);
             children.push(child);
         }
         cross_cursor += cross_size + cross_gap + line_extra;
@@ -15131,8 +15132,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     box_opacity,
                     &subgrid_env,
                 );
+                let mut sub_box = Rc::new(sub_box);
+                stack_item(&mut sub_box, &item.style);
                 grid_order.push((item.area[1].0, item.area[0].0, children.len()));
-                children.push(Rc::new(sub_box));
+                children.push(sub_box);
                 continue;
             }
             let Some(mut child) = item.layout.take() else {
@@ -15168,6 +15171,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 translate_layout_box(child, offset.0, offset.1);
                 hold_pinned(child, offset.0, offset.1);
             }
+            stack_item(&mut child, &item.style);
             grid_order.push((item.area[1].0, item.area[0].0, children.len()));
             children.push(child);
             continue;
@@ -15223,6 +15227,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             translate_layout_box(child, offset.0, offset.1);
             hold_pinned(child, offset.0, offset.1);
         }
+        stack_item(&mut child, &item.style);
         grid_order.push((item.area[1].0, item.area[0].0, children.len()));
         children.push(child);
     }
@@ -20397,6 +20402,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             translate_layout_box(child, offset.0, offset.1);
             hold_pinned(child, offset.0, offset.1);
         }
+        stack_item(&mut child, &item.style);
         children.push(child);
     }
     let horizontal_inner = padding.left + padding.right + border.left + border.right;
@@ -27427,6 +27433,17 @@ fn positioned_z_index(style: &Style) -> i32 {
         style.z_index.unwrap_or(0)
     } else {
         0
+    }
+}
+
+// a flex or grid item takes its z-index, and a stacking context with it, without being positioned
+fn stack_item(child: &mut Rc<LayoutBox>, style: &Style) {
+    if style.position == Position::Static
+        && let Some(z_index) = style.z_index
+    {
+        let child = Rc::make_mut(child);
+        child.z_index = z_index;
+        child.creates_stacking_context = true;
     }
 }
 
@@ -37178,6 +37195,34 @@ mod tests {
         let canvas = result.paint();
         let pixel = &canvas.rgba_pixels()[(10 * canvas.width() as usize + 10) * 4..];
         assert_eq!(&pixel[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn flex_and_grid_items_stack_by_z_index_without_being_positioned() {
+        let document = Document::parse_markup(
+            "<style>body { margin: 0 } .flex { display: flex } .grid { display: grid } .item { z-index: 1; width: 30px; height: 10px; background: #0000ff; } .over { position: relative; width: 30px; height: 10px; margin-top: -10px; background: #ff0000; }</style><div class='flex'><div class='item'></div></div><div class='over'></div><div class='grid'><div class='item'></div></div><div class='over'></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        );
+        let canvas = result.paint();
+        for y in [5, 15] {
+            let pixel = &canvas.rgba_pixels()[(y * canvas.width() as usize + 10) * 4..];
+            assert_eq!(&pixel[..4], &[0, 0, 255, 255], "row {y}");
+            assert_eq!(
+                result
+                    .hit_test(10.0, y as f32)
+                    .map(|node| document.attribute(node, "class")),
+                Some(Some("item"))
+            );
+        }
     }
 
     #[test]
