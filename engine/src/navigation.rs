@@ -13686,6 +13686,45 @@ b</code></pre>
     }
 
     #[test]
+    fn legacy_and_hidden_elements_take_the_html_rendering_defaults() {
+        let resources = bundle(
+            r#"<body style="font-size: 20px">
+            <big id="big">big</big><label id="label">label</label>
+            <xmp id="xmp">a</xmp><listing id="listing">b</listing>
+            <pre id="out"></pre>
+            <script>
+            const style = (id) => getComputedStyle(document.getElementById(id));
+            const hidden = ['area', 'base', 'basefont', 'noembed', 'noframes', 'param'].map((name) => {
+              const element = document.body.appendChild(document.createElement(name));
+              return getComputedStyle(element).display;
+            });
+            const framed = ['plaintext', 'frame', 'frameset'].map((name) => {
+              const element = document.body.appendChild(document.createElement(name));
+              return getComputedStyle(element).display;
+            });
+            document.getElementById('out').textContent = [
+              style('big').fontSize,
+              style('label').cursor,
+              style('xmp').display,
+              style('listing').display,
+              ...framed,
+              ...hidden,
+            ].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "24px default block block block block block none none none none none none"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>

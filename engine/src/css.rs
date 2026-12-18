@@ -26306,6 +26306,7 @@ b, strong { font-weight: bolder }
 th, optgroup { font-weight: bold }
 em, i, cite, var, dfn, address { font-style: italic }
 small, sub, sup { font-size: smaller }
+big { font-size: larger }
 sub { vertical-align: sub }
 sup { vertical-align: super }
 code, kbd, pre, samp, tt, listing, xmp, plaintext { font-family: monospace }
@@ -26356,6 +26357,7 @@ dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: ca
 dialog:modal::backdrop { display: block; position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.1) }
 input, button, select, textarea { font-style: normal; font-weight: 400; font-size: 13.3333px; line-height: normal; font-family: Arial; color: black; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; margin: 0 }
 input, textarea, select, button, meter, progress { display: inline-block; cursor: default }
+label { cursor: default }
 input:not([type]), input[type="text" i], input[type="search" i], input[type="email" i], input[type="url" i], input[type="tel" i], input[type="password" i], input[type="number" i], input[type="date" i], input[type="datetime-local" i], input[type="month" i], input[type="week" i], input[type="time" i] {
   padding: 1px 2px; border: 2px -ceri-field #767676; background-color: white; cursor: text
 }
@@ -33206,7 +33208,9 @@ fn default_display(name: &str) -> Display {
         | "dl" | "dd" | "dt" | "details" | "summary" | "fieldset" | "figcaption" | "figure"
         | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup"
         | "hr" | "legend" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "search" | "section"
-        | "ul" | "center" | "dialog" => Display::Block,
+        | "ul" | "center" | "dialog" | "listing" | "plaintext" | "xmp" | "frameset" | "frame" => {
+            Display::Block
+        }
         "li" => Display::ListItem,
         "table" => Display::Table,
         "thead" => Display::TableHeaderGroup,
@@ -33218,7 +33222,9 @@ fn default_display(name: &str) -> Display {
         "col" => Display::TableColumn,
         "colgroup" => Display::TableColumnGroup,
         "head" | "link" | "meta" | "noscript" | "script" | "style" | "template" | "title"
-        | "::backdrop" => Display::None,
+        | "area" | "base" | "basefont" | "noembed" | "noframes" | "param" | "::backdrop" => {
+            Display::None
+        }
         _ => Display::Inline,
     }
 }
