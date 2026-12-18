@@ -10943,11 +10943,9 @@ fn layout_element_with_clamp(
         marker_render = match explicit_content {
             ContentResult::None => None,
             ContentResult::Text(label) => Some(MarkerRender::Text(label)),
-            ContentResult::Normal => stylesheet.format_list_marker(
-                style.list_style_type,
-                list_ordinal,
-                style.list_inside,
-            ),
+            ContentResult::Normal => {
+                stylesheet.format_list_marker(style.list_style_type, list_ordinal)
+            }
         };
     }
     let marker_style: &Style = marker_style_owned.as_deref().unwrap_or(style);
@@ -10975,23 +10973,28 @@ fn layout_element_with_clamp(
                 );
             }
             Some(MarkerRender::Bullet(kind)) => {
-                let size = bullet_size(marker_font_size);
-                let rect = Rect {
-                    x: 0.0,
-                    y: (line_height - size) / 2.0,
-                    width: size,
-                    height: size,
-                };
-                let mut bullet =
-                    bullet_marker(marker_style, *kind, node.node, rect, marker_font_size);
+                let (rect, advance, _) =
+                    bullet_place(*kind, marker_style, marker_font_size, line_height);
+                let mut bullet = bullet_marker(
+                    marker_style,
+                    *kind,
+                    node.node,
+                    Rect { x: 0.0, ..rect },
+                    marker_font_size,
+                );
                 // the bullet sits on the line like a word, with a space after it
+                let after = advance - rect.x - rect.width;
                 bullet.margin.top = rect.y;
-                bullet.margin.right = marker_font_size * 0.5;
-                line.used += size + bullet.margin.right;
+                (bullet.margin.left, bullet.margin.right) = if marker_style.rtl {
+                    (after, rect.x)
+                } else {
+                    (rect.x, after)
+                };
+                line.used += advance;
                 line.height = line.height.max(line_height);
                 line.fragments.push(InlineFragment {
                     text: String::new(),
-                    width: size + bullet.margin.right,
+                    width: advance,
                     font_size: marker_font_size,
                     letter_spacing: 0.0,
                     font_stack: marker_style.font_family,
@@ -31461,7 +31464,6 @@ fn outside_marker(
     rtl: bool,
 ) -> LayoutBox {
     let color = text_color(style);
-    let gap = font_size * 0.5;
     match render {
         // a text marker ends at the content edge, its suffix giving the space between
         MarkerRender::Text(raw_label) => {
@@ -31507,11 +31509,11 @@ fn outside_marker(
             marker
         }
         MarkerRender::Bullet(kind) => {
-            let size = bullet_size(font_size);
+            let (rect, _, reach) = bullet_place(kind, style, font_size, line_height);
             let x = if rtl {
-                content_x + content_width + gap
+                content_x + content_width + reach - rect.width - rect.x
             } else {
-                content_x - gap - size
+                content_x - reach + rect.x
             };
             bullet_marker(
                 style,
@@ -31519,9 +31521,8 @@ fn outside_marker(
                 node,
                 Rect {
                     x,
-                    y: content_y + (line_height - size) / 2.0,
-                    width: size,
-                    height: size,
+                    y: content_y + rect.y,
+                    ..rect
                 },
                 font_size,
             )
@@ -31529,11 +31530,54 @@ fn outside_marker(
     }
 }
 
-fn bullet_size(font_size: f32) -> f32 {
-    (font_size * 0.35).max(3.0)
+// where a bullet sits on a line of this height as it reads left to right, how far it moves
+// the text after it, and how far before the content it hangs when outside
+fn bullet_place(
+    kind: BulletKind,
+    style: &Style,
+    font_size: f32,
+    line_height: f32,
+) -> (Rect, f32, f32) {
+    let baseline = line_extent(line_height, style.font_family, font_size).0;
+    match kind {
+        BulletKind::DisclosureOpen | BulletKind::DisclosureClosed => {
+            // chromium draws the triangle in a square of two thirds of the font size that
+            // stands on the baseline, whatever the font
+            let side = font_size * 0.66;
+            let (inset, width, height) = if kind == BulletKind::DisclosureOpen {
+                (side * 0.07, side, side * 0.86)
+            } else {
+                (0.0, side * 0.86, side)
+            };
+            let rect = Rect {
+                x: 0.0,
+                y: baseline - side + inset,
+                width,
+                height,
+            };
+            (rect, side + font_size * 0.4, side + 8.3)
+        }
+        _ => {
+            // chromium sizes and drops a bullet in whole pixels of the font's ascent
+            let ascent = crate::font::active_fonts()
+                .ascent(style.font_family, font_size)
+                .round();
+            let third = (ascent * 2.0 / 3.0).floor();
+            let size = ((third + 1.0) / 2.0).floor();
+            // chromium strokes a circle along the bullet's edge, which darkens a pixel
+            // outside it
+            let stroke = if kind == BulletKind::Circle { 1.0 } else { 0.0 };
+            let rect = Rect {
+                x: -stroke,
+                y: baseline - ascent + (3.0 * (ascent - third) / 2.0).floor() - stroke,
+                width: size + stroke * 2.0,
+                height: size + stroke * 2.0,
+            };
+            (rect, 1.0 + size + font_size, third + 7.0)
+        }
+    }
 }
 
-// a disc, circle or square drawn as a box, so it needs no glyph from the font
 fn bullet_marker(
     style: &Style,
     kind: BulletKind,
@@ -31552,7 +31596,7 @@ fn bullet_marker(
             marker.radii = round;
         }
         BulletKind::Circle => {
-            let width = (size / 5.0).max(1.0);
+            let width = 1.0;
             marker.radii = round;
             marker.border = BoxBorder {
                 widths: ResolvedEdges {
@@ -31566,6 +31610,35 @@ fn bullet_marker(
             };
         }
         BulletKind::Square => marker.background = color,
+        // a triangle from one solid border and two clear ones beside it
+        BulletKind::DisclosureOpen | BulletKind::DisclosureClosed => {
+            let (width, height) = (rect.width, rect.height);
+            let clear = Color::transparent();
+            let (widths, colors) = match (kind, style.rtl) {
+                (BulletKind::DisclosureOpen, _) => (
+                    (height, width / 2.0, 0.0, width / 2.0),
+                    [color, clear, clear, clear],
+                ),
+                (_, false) => (
+                    (height / 2.0, 0.0, height / 2.0, width),
+                    [clear, clear, clear, color],
+                ),
+                (_, true) => (
+                    (height / 2.0, width, height / 2.0, 0.0),
+                    [clear, color, clear, clear],
+                ),
+            };
+            marker.border = BoxBorder {
+                widths: ResolvedEdges {
+                    top: widths.0,
+                    right: widths.1,
+                    bottom: widths.2,
+                    left: widths.3,
+                },
+                styles: [BorderStyle::Solid; 4],
+                colors,
+            };
+        }
     }
     marker
 }

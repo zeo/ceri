@@ -6751,6 +6751,8 @@ pub(crate) enum BulletKind {
     Disc,
     Circle,
     Square,
+    DisclosureOpen,
+    DisclosureClosed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10989,7 +10991,6 @@ impl Stylesheet {
         &self,
         list_style: ListStyleType,
         ordinal: i32,
-        inside: bool,
     ) -> Option<MarkerRender> {
         match list_style {
             ListStyleType::None => None,
@@ -11011,16 +11012,12 @@ impl Stylesheet {
                     ListStyleType::Disc => Some(MarkerRender::Bullet(BulletKind::Disc)),
                     ListStyleType::Circle => Some(MarkerRender::Bullet(BulletKind::Circle)),
                     ListStyleType::Square => Some(MarkerRender::Bullet(BulletKind::Square)),
-                    ListStyleType::DisclosureOpen => Some(MarkerRender::Text(if inside {
-                        "\u{25BE} ".to_string()
-                    } else {
-                        "\u{25BE}".to_string()
-                    })),
-                    ListStyleType::DisclosureClosed => Some(MarkerRender::Text(if inside {
-                        "\u{25B8} ".to_string()
-                    } else {
-                        "\u{25B8}".to_string()
-                    })),
+                    ListStyleType::DisclosureOpen => {
+                        Some(MarkerRender::Bullet(BulletKind::DisclosureOpen))
+                    }
+                    ListStyleType::DisclosureClosed => {
+                        Some(MarkerRender::Bullet(BulletKind::DisclosureClosed))
+                    }
                     _ => {
                         let label = builtin.marker_text(ordinal)?;
                         Some(MarkerRender::Text(format!("{label} ")))

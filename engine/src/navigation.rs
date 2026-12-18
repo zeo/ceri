@@ -13594,6 +13594,83 @@ b</code></pre>
     }
 
     #[test]
+    fn bullets_take_their_size_and_place_from_the_font_ascent() {
+        for (kind, stroke) in [("disc", 0.0), ("circle", 1.0)] {
+            let resources = bundle(&format!(
+                "<style>body {{ margin: 0 }} ul {{ margin: 0; font-size: 100px; line-height: 1; \
+                 list-style: {kind} }}</style><ul><li>a</li></ul>"
+            ));
+            let mut browser = Browser::new(resources);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let layout = browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 300.0,
+                })
+                .expect("layout should build");
+            let marker = find_marker(&layout.root).expect("the list item has a marker");
+            let rect = marker.rect;
+            assert_eq!(
+                (
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    marker.border.widths.top
+                ),
+                (
+                    -33.0 - stroke,
+                    51.0 - stroke,
+                    33.0 + stroke * 2.0,
+                    33.0 + stroke * 2.0,
+                    stroke
+                ),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn disclosure_markers_are_triangles_hung_from_the_inline_start_of_the_content() {
+        for (dir, x, solid) in [("ltr", -34.3, 3), ("rtl", 417.54, 1)] {
+            let resources = bundle(&format!(
+                "<style>body {{ margin: 0 }} ul {{ margin: 0; width: 400px; font-size: 100px; \
+                 line-height: 1; list-style: disclosure-closed }}</style>\
+                 <ul dir=\"{dir}\"><li>a</li></ul>"
+            ));
+            let mut browser = Browser::new(resources);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let layout = browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 300.0,
+                })
+                .expect("layout should build");
+            let marker = find_marker(&layout.root).expect("the list item has a marker");
+            let widths = marker.border.widths;
+            let sides = [widths.top, widths.right, widths.bottom, widths.left];
+            let colored = (0..4)
+                .filter(|&side| marker.border.colors[side].alpha == 255)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                (
+                    (marker.rect.x * 100.0).round() / 100.0,
+                    marker.rect.width.round(),
+                    marker.rect.height.round(),
+                    colored,
+                    sides[solid].round(),
+                ),
+                (x, 57.0, 66.0, vec![solid], 57.0),
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
     fn scope_and_root_answer_for_the_element_or_document_a_query_runs_on() {
         let resources = bundle(
             r#"<div id="m"><b>x</b><i><b>z</b></i></div>
