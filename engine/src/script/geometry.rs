@@ -1056,6 +1056,30 @@ fn bound_size(value: &str, font_size: f32) -> Option<String> {
         .map(|size| px(size.max(0.0)))
 }
 
+// an aspect ratio as it computes: auto first, and both numbers of the ratio around a spaced slash
+fn aspect_ratio_text(value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    let ratio = lower
+        .strip_prefix("auto")
+        .or_else(|| lower.strip_suffix("auto"))
+        .unwrap_or(&lower)
+        .trim();
+    let (width, height) = ratio.split_once('/').unwrap_or((ratio, "1"));
+    match (width.trim().parse::<f64>(), height.trim().parse::<f64>()) {
+        (Ok(width), Ok(height)) => format!(
+            "{}{} / {}",
+            if ratio.len() < lower.len() {
+                "auto "
+            } else {
+                ""
+            },
+            css_number(width),
+            css_number(height)
+        ),
+        _ => value.to_string(),
+    }
+}
+
 fn unprefixed_size(value: &str) -> Option<&'static str> {
     match value.to_ascii_lowercase().as_str() {
         "-webkit-fit-content" => Some("fit-content"),
@@ -3293,6 +3317,9 @@ impl ScriptRuntime {
         }
         if let Some(pixels) = svg_length(property, &value) {
             value = pixels;
+        }
+        if property == "aspect-ratio" {
+            value = aspect_ratio_text(&value);
         }
         if matches!(
             property,

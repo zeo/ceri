@@ -13725,6 +13725,38 @@ b</code></pre>
     }
 
     #[test]
+    fn the_width_and_height_written_on_an_image_give_its_ratio_until_one_loads() {
+        let resources = bundle(
+            r#"<style>img { display: block; width: 200px; height: auto }</style>
+            <img id="unloaded" width="400" height="200">
+            <img id="square" width="400" height="200" style="aspect-ratio: 1/1">
+            <img id="named" width="400" height="200" style="aspect-ratio: auto">
+            <img id="percent" width="40%" height="200">
+            <pre id="out"></pre>
+            <script>
+            const height = (id) => document.getElementById(id).getBoundingClientRect().height;
+            const ratio = (id) => getComputedStyle(document.getElementById(id)).aspectRatio;
+            document.getElementById('out').textContent = [
+              height('unloaded'), ratio('unloaded'),
+              height('square'), ratio('square'),
+              height('named'),
+              height('percent'),
+            ].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "100 auto 400 / 200 200 1 / 1 0 0"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>

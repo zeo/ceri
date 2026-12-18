@@ -7479,6 +7479,8 @@ pub(crate) struct Style {
     pub shadows: Option<ShadowList>,
     // width over height, from aspect-ratio or a replaced element's natural size
     pub aspect_ratio: Option<f32>,
+    // aspect-ratio named auto, so a replaced element's natural ratio comes before its own
+    pub(crate) aspect_ratio_auto: bool,
     // the size an image, a canvas or a video has by itself
     pub(crate) natural: Option<(f32, f32)>,
     pub object_fit: ObjectFit,
@@ -7816,6 +7818,7 @@ impl Style {
             background_clip_text: false,
             shadows: None,
             aspect_ratio: None,
+            aspect_ratio_auto: true,
             natural: None,
             object_fit: ObjectFit::Fill,
             object_position: None,
@@ -12978,8 +12981,10 @@ impl Stylesheet {
         {
             let natural = state.image_sizes.get(&node).copied();
             let natural = natural.unwrap_or(crate::image::Natural::of((0, 0)));
-            if let Some(ratio) = natural.ratio {
-                style.aspect_ratio.get_or_insert(ratio);
+            if let Some(ratio) = natural.ratio
+                && (style.aspect_ratio_auto || style.aspect_ratio.is_none())
+            {
+                style.aspect_ratio = Some(ratio);
             }
             let default = natural.ratio.is_none().then_some((300.0, 150.0));
             style.natural = natural.size.or(default);
@@ -15937,6 +15942,17 @@ fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hi
                         value,
                     );
                 }
+            }
+            // the size written on an image or a video gives its ratio until one loads
+            if matches!(tag, "img" | "video" | "input")
+                && let [Some((width, false)), Some((height, false))] =
+                    ["width", "height"].map(|name| attr(name).and_then(parse_html_dimension))
+            {
+                hint(
+                    &mut hints,
+                    "aspect-ratio",
+                    format!("auto {width} / {height}"),
+                );
             }
             if tag != "video" {
                 if let Some(value) = pixels("hspace") {
@@ -27539,8 +27555,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "aspect-ratio" => {
-            if let Some(ratio) = parse_aspect_ratio(value) {
+            if let Some((auto, ratio)) = parse_aspect_ratio(value) {
                 style.aspect_ratio = ratio;
+                style.aspect_ratio_auto = auto;
             }
         }
         "object-position" => {
@@ -33080,15 +33097,17 @@ fn parse_background_repeat(value: &str) -> Option<BackgroundRepeat> {
 }
 
 // "16 / 9", "1.5" or "auto 4 / 3"; Some(None) clears a declared ratio
-fn parse_aspect_ratio(value: &str) -> Option<Option<f32>> {
+// whether auto is named, and the ratio
+fn parse_aspect_ratio(value: &str) -> Option<(bool, Option<f32>)> {
     let value = value.trim().to_ascii_lowercase();
     let ratio = value
         .strip_prefix("auto")
         .or_else(|| value.strip_suffix("auto"))
         .unwrap_or(&value)
         .trim();
+    let auto = ratio.len() < value.len();
     if ratio.is_empty() {
-        return (value == "auto").then_some(None);
+        return (value == "auto").then_some((true, None));
     }
     let mut depth = 0_usize;
     let mut slash = None;
@@ -33111,8 +33130,10 @@ fn parse_aspect_ratio(value: &str) -> Option<Option<f32>> {
         None => (math::eval_number(ratio)?, 1.0),
     };
     // a ratio with a zero in it constrains nothing
-    (width.is_finite() && height.is_finite() && width >= 0.0 && height >= 0.0)
-        .then_some((width > 0.0 && height > 0.0).then_some(width / height))
+    (width.is_finite() && height.is_finite() && width >= 0.0 && height >= 0.0).then_some((
+        auto,
+        (width > 0.0 && height > 0.0).then_some(width / height),
+    ))
 }
 
 // flex-direction keywords
