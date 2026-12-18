@@ -1367,6 +1367,9 @@ pub(crate) enum Overflow {
     // clips like hidden, but never scrolls, even from script
     Clip,
     Auto,
+    // as auto, with its scrollbar showing whether or not there is anything to scroll; only an
+    // axis holds it, as a box that scrolls on some axis is auto
+    Scroll,
 }
 
 impl Overflow {
@@ -1375,7 +1378,8 @@ impl Overflow {
             "visible" => Self::Visible,
             "hidden" => Self::Hidden,
             "clip" => Self::Clip,
-            "auto" | "scroll" | "overlay" => Self::Auto,
+            "auto" | "overlay" => Self::Auto,
+            "scroll" => Self::Scroll,
             _ => return None,
         })
     }
@@ -1386,7 +1390,12 @@ impl Overflow {
             Self::Hidden => "hidden",
             Self::Clip => "clip",
             Self::Auto => "auto",
+            Self::Scroll => "scroll",
         }
+    }
+
+    pub(crate) fn scrolls(self) -> bool {
+        matches!(self, Self::Auto | Self::Scroll)
     }
 
     pub(crate) fn clips(self) -> bool {
@@ -7654,7 +7663,7 @@ impl Style {
 
     // a scrolling axis turns the other one from visible into auto, and from clip into hidden
     pub(crate) fn overflow_axes(&self) -> [Overflow; 2] {
-        let scrolls = |axis: Overflow| matches!(axis, Overflow::Hidden | Overflow::Auto);
+        let scrolls = |axis: Overflow| axis == Overflow::Hidden || axis.scrolls();
         let settle = |axis: Overflow, other: Overflow| match axis {
             Overflow::Visible if scrolls(other) => Overflow::Auto,
             Overflow::Clip if scrolls(other) => Overflow::Hidden,
@@ -26822,7 +26831,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 _ => {}
             }
             style.overflow = match style.overflow_axes() {
-                axes if axes.contains(&Overflow::Auto) => Overflow::Auto,
+                axes if axes.iter().any(|axis| axis.scrolls()) => Overflow::Auto,
                 axes if axes.contains(&Overflow::Hidden) => Overflow::Hidden,
                 axes if axes.contains(&Overflow::Clip) => Overflow::Clip,
                 _ => Overflow::Visible,

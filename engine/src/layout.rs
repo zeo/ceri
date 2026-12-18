@@ -1431,7 +1431,7 @@ fn effective_overflow(style: &Style) -> (Overflow, [Overflow; 2]) {
         }
     }
     let overflow = match axes {
-        axes if axes.contains(&Overflow::Auto) => Overflow::Auto,
+        axes if axes.iter().any(|axis| axis.scrolls()) => Overflow::Auto,
         axes if axes.contains(&Overflow::Hidden) => Overflow::Hidden,
         axes if axes.contains(&Overflow::Clip) => Overflow::Clip,
         _ => Overflow::Visible,
@@ -2448,7 +2448,7 @@ fn positioned_block_of(
     content_width: f32,
 ) -> ContainingBlock {
     let mut block = padding_block(layout);
-    if style.overflow_axes()[1] == Overflow::Auto {
+    if style.overflow_axes()[1].scrolls() {
         block.width = block
             .width
             .min((content_width + padding.left + padding.right).max(0.0));
@@ -4231,8 +4231,14 @@ thread_local! {
 fn is_scroll_container_box(layout: &LayoutBox) -> bool {
     layout.is_document()
         || matches!(layout.overflow, Overflow::Auto | Overflow::Hidden)
-        || matches!(layout.overflow_axes[0], Overflow::Auto | Overflow::Hidden)
-        || matches!(layout.overflow_axes[1], Overflow::Auto | Overflow::Hidden)
+        || matches!(
+            layout.overflow_axes[0],
+            Overflow::Auto | Overflow::Scroll | Overflow::Hidden
+        )
+        || matches!(
+            layout.overflow_axes[1],
+            Overflow::Auto | Overflow::Scroll | Overflow::Hidden
+        )
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -7053,16 +7059,22 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     let [user_x, user_y] = user_scroll_axes(layout);
     let user_x = user_x && thickness_y > 0.0;
     let user_y = user_y && thickness_x > 0.0;
-    let mut vertical = user_y && layout.scroll_content.height > rect.height;
-    let mut horizontal = user_x
-        && layout.scroll_content.width
-            > (rect.width - if vertical { thickness_x } else { 0.0 }).max(0.0);
-    vertical = user_y
-        && layout.scroll_content.height
-            > (rect.height - if horizontal { thickness_y } else { 0.0 }).max(0.0);
-    horizontal = user_x
-        && layout.scroll_content.width
-            > (rect.width - if vertical { thickness_x } else { 0.0 }).max(0.0);
+    // overflow: scroll shows the bar with nothing to scroll
+    let [always_x, always_y] = layout.overflow_axes.map(|axis| axis == Overflow::Scroll);
+    let (always_x, always_y) = (always_x && user_x, always_y && user_y);
+    let mut vertical = always_y || user_y && layout.scroll_content.height > rect.height;
+    let mut horizontal = always_x
+        || user_x
+            && layout.scroll_content.width
+                > (rect.width - if vertical { thickness_x } else { 0.0 }).max(0.0);
+    vertical = always_y
+        || user_y
+            && layout.scroll_content.height
+                > (rect.height - if horizontal { thickness_y } else { 0.0 }).max(0.0);
+    horizontal = always_x
+        || user_x
+            && layout.scroll_content.width
+                > (rect.width - if vertical { thickness_x } else { 0.0 }).max(0.0);
     let border = layout.border.widths;
     let inner = Rect {
         x: rect.x + border.left,
@@ -7222,7 +7234,7 @@ fn user_scroll_axes(layout: &LayoutBox) -> [bool; 2] {
     let is_document = layout.is_document();
     layout
         .overflow_axes
-        .map(|axis| axis == Overflow::Auto || is_document && axis == Overflow::Visible)
+        .map(|axis| axis.scrolls() || is_document && axis == Overflow::Visible)
 }
 
 // how far a user can scroll a box on each axis, zero for boxes that are not scroll containers
@@ -10129,7 +10141,7 @@ fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> O
                     .get(&id)
                     .is_some_and(|&(x, y)| x != 0.0 || y != 0.0)
             }));
-    if style.overflow_axes()[1] != Overflow::Auto {
+    if !style.overflow_axes()[1].scrolls() {
         if !may_clamp_scroll {
             return layout_element_with_gutter(input, style, 0.0, None);
         }
@@ -25422,7 +25434,7 @@ fn control_content_size(
         (average * characters, widest - average)
     };
     let bar = match style.overflow_axes()[1] {
-        Overflow::Auto => crate::font::round_to_device(SCROLLBAR_THICKNESS),
+        Overflow::Auto | Overflow::Scroll => crate::font::round_to_device(SCROLLBAR_THICKNESS),
         _ => 0.0,
     };
     let document = node.document;

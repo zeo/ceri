@@ -13757,6 +13757,37 @@ b</code></pre>
     }
 
     #[test]
+    fn overflow_scroll_keeps_its_scrollbars_with_nothing_to_scroll() {
+        let resources = bundle(
+            r#"<style>div { width: 200px; height: 100px; border: 1px solid }</style>
+            <div id="both" style="overflow: scroll">short</div>
+            <div id="down" style="overflow-y: scroll">short</div>
+            <div id="across" style="overflow-x: scroll">short</div>
+            <div id="auto" style="overflow: auto">short</div>
+            <pre id="out"></pre>
+            <script>
+            const sizes = (id) => {
+              const box = document.getElementById(id);
+              const style = getComputedStyle(box);
+              return [box.clientWidth, box.clientHeight, style.overflowX, style.overflowY].join(',');
+            };
+            document.getElementById('out').textContent =
+              ['both', 'down', 'across', 'auto'].map(sizes).join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "185,85,scroll,scroll 185,100,auto,scroll 200,85,scroll,auto 200,100,auto,auto"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>

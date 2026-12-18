@@ -13341,6 +13341,9 @@ fn paint_scrollbars(
         )),
         _ => None,
     };
+    // a bar with nothing to scroll, as overflow: scroll shows, has no thumb
+    let range = user_scroll_range(layout_box);
+    let movable = |vertical: bool| if vertical { range.1 } else { range.0 } > 0.0;
     let placed = |vertical: bool| {
         thumb_placement(layout_box, &metrics, vertical).map(|placement| ThumbPlacement {
             region: translate_rect(placement.region, offset),
@@ -13383,7 +13386,9 @@ fn paint_scrollbars(
                 if let Some(style) = own_track {
                     surface(PseudoElement::ScrollbarTrack, style, track);
                 }
-                if let (Some(style), Some(placement)) = (thumb, placed(vertical)) {
+                if let (Some(style), Some(placement)) = (thumb, placed(vertical))
+                    && movable(vertical)
+                {
                     surface(PseudoElement::ScrollbarThumb, style, placement.thumb);
                 }
             }
@@ -13441,6 +13446,9 @@ fn paint_scrollbars(
                 &solid(thumb_color),
                 clip,
             );
+        }
+        if !movable(vertical) {
+            continue;
         }
         let thumb = placement.thumb;
         let radius = thumb.width.min(thumb.height) / 2.0;
