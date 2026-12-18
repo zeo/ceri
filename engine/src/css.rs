@@ -11023,11 +11023,7 @@ impl Stylesheet {
                     })),
                     _ => {
                         let label = builtin.marker_text(ordinal)?;
-                        Some(MarkerRender::Text(if inside {
-                            format!("{label} ")
-                        } else {
-                            label
-                        }))
+                        Some(MarkerRender::Text(format!("{label} ")))
                     }
                 }
             }

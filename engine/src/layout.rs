@@ -31436,6 +31436,7 @@ fn outside_marker(
     let color = text_color(style);
     let gap = font_size * 0.5;
     match render {
+        // a text marker ends at the content edge, its suffix giving the space between
         MarkerRender::Text(raw_label) => {
             let label = style.text_transform.apply(&raw_label);
             let font = font_style(style, font_size);
@@ -31446,9 +31447,9 @@ fn outside_marker(
             let width = measure_text(&label, style.font_family, font_size, font, letter_spacing);
             let marker_line_height = used_line_height(style, font_size).max(line_height);
             let x = if rtl {
-                content_x + content_width + gap
+                content_x + content_width
             } else {
-                content_x - gap - width
+                content_x - width
             };
             let rect = Rect {
                 x,

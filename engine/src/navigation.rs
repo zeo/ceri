@@ -13497,6 +13497,36 @@ bb</pre>
     }
 
     #[test]
+    fn an_outside_text_marker_ends_at_the_content_edge() {
+        for (list, label) in [
+            ("<ol><li>a</li></ol>", "1. "),
+            ("<ul style=\"list-style-type: '-'\"><li>a</li></ul>", "-"),
+        ] {
+            let resources = bundle(&format!(
+                "<style>body {{ margin: 0 }} ol, ul {{ margin: 0; padding-left: 100px }}</style>{list}"
+            ));
+            let mut browser = Browser::new(resources);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let layout = browser
+                .layout(Size {
+                    width: 400.0,
+                    height: 300.0,
+                })
+                .expect("layout should build");
+            let marker = find_marker(&layout.root).expect("the list item has a marker");
+            assert_eq!(
+                (
+                    marker.text[0].text.as_str(),
+                    (marker.rect.x + marker.rect.width).round()
+                ),
+                (label, 100.0)
+            );
+        }
+    }
+
+    #[test]
     fn scope_and_root_answer_for_the_element_or_document_a_query_runs_on() {
         let resources = bundle(
             r#"<div id="m"><b>x</b><i><b>z</b></i></div>
@@ -16851,7 +16881,7 @@ rustup</i></span></p>
             })
             .expect("layout should build");
         let marker = find_marker(&layout.root).expect("the list item has a marker");
-        assert_eq!(marker.text[0].text, "4.");
+        assert_eq!(marker.text[0].text, "4. ");
     }
 
     fn find_node_box(
