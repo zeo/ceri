@@ -13497,6 +13497,31 @@ bb</pre>
     }
 
     #[test]
+    fn a_first_child_inside_display_contents_collapses_its_margin_through_the_parent() {
+        let resources = bundle(
+            r#"<style>body { margin: 0 } p { margin: 20px 0; height: 10px } .top { height: 10px; margin-bottom: 10px }</style>
+            <div class="top"></div>
+            <div id="outer" style="margin-top: 5px"><div style="display: contents"><div style="display: contents"><p id="inner"></p></div></div></div>
+            <div id="out"></div>
+            <script>
+            document.getElementById('out').textContent = ['outer', 'inner']
+              .map((id) => document.getElementById(id).getBoundingClientRect().top)
+              .join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "30 30"
+        );
+    }
+
+    #[test]
     fn an_absolute_grid_or_flex_container_s_auto_placed_absolute_child_starts_at_its_edge() {
         let resources = bundle(
             r#"<style>body { margin: 0 } .c { position: relative; width: 300px; height: 40px } .s { position: absolute; width: 1px; height: 1px } i { display: block; width: 30px; height: 20px }</style>

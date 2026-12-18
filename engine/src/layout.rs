@@ -32171,6 +32171,35 @@ fn scan_leading_children(
         {
             continue;
         }
+        // a child without a box of its own lends the scan its children
+        if child_style.display == Display::Contents {
+            let inner = scan_leading_children(
+                child,
+                &child_style,
+                child_style
+                    .font_size
+                    .resolve(font_size, font_size)
+                    .unwrap_or(font_size)
+                    .max(0.0),
+                width,
+                containing_height,
+                styles,
+            );
+            if inner.any {
+                margin = if any {
+                    margin.join(inner.margin)
+                } else {
+                    inner.margin
+                };
+                any = true;
+            }
+            had_in_flow_block |= inner.had_in_flow_block;
+            if !inner.all_self_collapsing {
+                all_self_collapsing = false;
+                break;
+            }
+            continue;
+        }
         // text on a line of its own, or a child moved clear of floats, keeps the margins apart
         if child_style.display.is_inline_level() || child_style.clear != Clear::None {
             all_self_collapsing = false;
