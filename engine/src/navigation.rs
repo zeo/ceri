@@ -13556,6 +13556,44 @@ b</code></pre>
     }
 
     #[test]
+    fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
+        let resources = bundle(
+            r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>
+            <ul id="u1"><li>x</li></ul><ul id="u2" dir="rtl"><li>x</li></ul>
+            <ul id="u3" class="a"><li>x</li></ul><ul id="u4" class="a" dir="rtl"><li>x</li></ul>
+            <ul id="u5" class="b" dir="rtl"><li>x</li></ul><ul id="u6" style="padding: 0"><li>x</li></ul>
+            <dl dir="rtl"><dd id="d1">x</dd></dl><ol id="u7" style="writing-mode: vertical-rl"><li>x</li></ol>
+            <p id="p1" style="writing-mode: vertical-rl">x</p><h1 id="h1" style="margin-top: 3px">x</h1>
+            <blockquote id="b1" dir="rtl" style="margin-left: 1px">x</blockquote>
+            <pre id="out"></pre>
+            <script>
+            const sides = [...document.querySelectorAll('[id^=u],[id^=d]')].map((element) => {
+              const style = getComputedStyle(element);
+              return element.id + ':' + [style.paddingLeft, style.paddingRight, style.paddingTop, style.marginLeft, style.marginRight].join(',');
+            });
+            const margins = ['p1', 'h1', 'b1'].map((id) => {
+              const style = getComputedStyle(document.getElementById(id));
+              return id + ':' + [style.marginTop, style.marginRight, style.marginBottom, style.marginLeft].join(',');
+            });
+            document.getElementById('out').textContent = sides.concat(margins).join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "u1:40px,0px,0px,0px,0px u2:0px,40px,0px,0px,0px u3:0px,0px,0px,0px,0px \
+             u4:0px,40px,0px,0px,0px u5:0px,5px,0px,0px,0px u6:0px,0px,0px,0px,0px \
+             d1:0px,0px,0px,0px,40px u7:0px,0px,40px,16px,16px p1:0px,16px,0px,16px \
+             h1:3px,0px,21.44px,0px b1:16px,40px,16px,1px"
+        );
+    }
+
+    #[test]
     fn scope_and_root_answer_for_the_element_or_document_a_query_runs_on() {
         let resources = bundle(
             r#"<div id="m"><b>x</b><i><b>z</b></i></div>

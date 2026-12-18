@@ -26297,14 +26297,14 @@ fn parse_block(
 // the rendering defaults of the HTML standard for the properties this engine applies
 pub(crate) const USER_AGENT_CSS: &str = r#"
 body { margin: 8px }
-p, blockquote, figure, dl, ul, ol, menu, pre, listing, xmp, plaintext { margin-top: 1em; margin-bottom: 1em }
-blockquote, figure { margin-left: 40px; margin-right: 40px }
-h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2em; font-weight: bold }
-h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.5em; font-weight: bold }
-h3 { margin-top: 1em; margin-bottom: 1em; font-size: 1.17em; font-weight: bold }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold }
-h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; font-weight: bold }
-h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; font-weight: bold }
+p, blockquote, figure, dl, ul, ol, menu, pre, listing, xmp, plaintext { margin-block-start: 1em; margin-block-end: 1em }
+blockquote, figure { margin-inline-start: 40px; margin-inline-end: 40px }
+h1 { margin-block-start: 0.67em; margin-block-end: 0.67em; font-size: 2em; font-weight: bold }
+h2 { margin-block-start: 0.83em; margin-block-end: 0.83em; font-size: 1.5em; font-weight: bold }
+h3 { margin-block-start: 1em; margin-block-end: 1em; font-size: 1.17em; font-weight: bold }
+h4 { margin-block-start: 1.33em; margin-block-end: 1.33em; font-weight: bold }
+h5 { margin-block-start: 1.67em; margin-block-end: 1.67em; font-size: 0.83em; font-weight: bold }
+h6 { margin-block-start: 2.33em; margin-block-end: 2.33em; font-size: 0.67em; font-weight: bold }
 b, strong { font-weight: bolder }
 th, optgroup { font-weight: bold }
 em, i, cite, var, dfn, address { font-style: italic }
@@ -26335,13 +26335,13 @@ summary { display: block }
 details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside }
 details[open] > summary:first-of-type { list-style-type: disclosure-open }
 th, caption { text-align: center }
-ul, ol, menu { padding-left: 40px }
+ul, ol, menu { padding-inline-start: 40px }
 ul, menu { list-style-type: disc }
 ol { list-style-type: decimal }
-ul ul, ol ul, menu ul, ul ol, ol ol, menu ol, ul menu, ol menu, menu menu { margin-top: 0; margin-bottom: 0 }
+ul ul, ol ul, menu ul, ul ol, ol ol, menu ol, ul menu, ol menu, menu menu { margin-block-start: 0; margin-block-end: 0 }
 ul ul, ol ul, menu ul, ul menu, ol menu, menu menu { list-style-type: circle }
 :is(ul, ol, menu) :is(ul, ol, menu) ul, :is(ul, ol, menu) :is(ul, ol, menu) menu { list-style-type: square }
-dd { margin-left: 40px }
+dd { margin-inline-start: 40px }
 table { border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: initial }
 td, th { padding: 1px }
 tr, td, th { vertical-align: inherit }
