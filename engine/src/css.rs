@@ -3435,6 +3435,15 @@ fn note_moving_value(node: Option<NodeId>, property: &str, value: &str) {
     });
 }
 
+fn is_asked_moving(node: NodeId) -> bool {
+    MOVING.with(|moving| {
+        moving
+            .borrow()
+            .as_ref()
+            .is_some_and(|(asked, _)| *asked == node)
+    })
+}
+
 fn note_motion<'a>(node: Option<NodeId>, mut properties: impl Iterator<Item = &'a str>) {
     report_clock_read();
     MOTION.with(|motion| {
@@ -12306,6 +12315,11 @@ impl Stylesheet {
     }
 
     pub(crate) fn style_for_rc(&self, context: StyleContext<'_>) -> Rc<Style> {
+        // a remembered style has no record of the animated values that made it, which a script
+        // reading this element's computed style needs
+        if context.pseudo.is_none() && is_asked_moving(context.node) {
+            return Rc::new(self.compute_style(context));
+        }
         let key = (context.node, pseudo_cache_key(context.pseudo));
         let environment = layout_environment();
         let zero_font = ZERO_FONT.with(std::cell::Cell::get);

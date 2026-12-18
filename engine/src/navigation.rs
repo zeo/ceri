@@ -13788,6 +13788,33 @@ b</code></pre>
     }
 
     #[test]
+    fn every_animated_property_reads_back_from_computed_style_one_at_a_time() {
+        let resources = bundle(
+            r#"<style>
+            @keyframes move {
+              from { scale: 2; opacity: 0; transform: translateX(100px); rotate: 90deg; translate: 10px }
+              to { scale: 1; opacity: 1; transform: none; rotate: 0deg; translate: 0px }
+            }
+            #moving { animation: move 1000s linear -500s }
+            </style>
+            <div id="moving">moving</div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const style = getComputedStyle(document.getElementById('moving'));
+                    [style.scale, style.opacity, style.transform, style.rotate, style.translate].join(' | ')"
+                )
+                .expect("styles should read"),
+            "1.5 | 0.5 | matrix(1, 0, 0, 1, 50, 0) | 45deg | 5px"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>
