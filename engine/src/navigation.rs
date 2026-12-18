@@ -13497,6 +13497,32 @@ bb</pre>
     }
 
     #[test]
+    fn an_absolute_grid_or_flex_container_s_auto_placed_absolute_child_starts_at_its_edge() {
+        let resources = bundle(
+            r#"<style>body { margin: 0 } .c { position: relative; width: 300px; height: 40px } .s { position: absolute; width: 1px; height: 1px } i { display: block; width: 30px; height: 20px }</style>
+            <div class="c"><div style="position: absolute; left: 100px; top: 0; display: grid; padding: 0 5px"><span class="s" id="grid"></span><i></i></div></div>
+            <div class="c"><div style="position: absolute; left: 100px; top: 0; display: flex; padding: 0 5px"><span class="s" id="flex"></span><i></i></div></div>
+            <p id="out"></p>
+            <script>
+            document.getElementById('out').textContent = ['grid', 'flex'].map((id) => {
+              const rect = document.getElementById(id).getBoundingClientRect();
+              return rect.left + ',' + rect.top;
+            }).join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "100,0 105,40"
+        );
+    }
+
+    #[test]
     fn preload_links_fire_load_or_error_and_a_preloaded_sheet_applies_once_made_a_stylesheet() {
         let mut resources = bundle(
             r#"<link rel="preload" href="red.css" as="style" onload="this.onload = null; this.rel = 'stylesheet'">

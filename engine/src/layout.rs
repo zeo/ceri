@@ -14063,6 +14063,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // container's only item, aligned by justify-content and align-self
         let child_style =
             stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
+        let shift = layout.child_shift;
         let child = &mut layout.children[before];
         let main_offset = |free: f32| match style.justify_content {
             JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
@@ -14095,9 +14096,10 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let place = |free: f32, offset: f32, reverse: bool| {
             if reverse { free - offset } else { offset }
         };
+        // children wait on the container's pending shift, so the corner is taken back by it
         let corner = (
-            content_box.x + place(free_x, offset_x, reverse_x),
-            content_box.y + place(free_y, offset_y, reverse_y),
+            content_box.x + place(free_x, offset_x, reverse_x) - shift.0,
+            content_box.y + place(free_y, offset_y, reverse_y) - shift.1,
         );
         settle_static(child, &child_style, corner);
     }
@@ -15241,10 +15243,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 track_viewport,
             },
         );
+        let shift = layout.child_shift;
         let Some(child) = layout.children.get_mut(before) else {
             continue;
         };
-        // an inset left auto puts it where it would stand as the only item of that block
+        // an inset left auto puts it where it would stand as the only item of that block, taken
+        // back by the shift the container still owes its children
         let room = if holds { block } else { content_box };
         let (width, height) = (
             child.margin.left + child.rect.width + child.margin.right,
@@ -15268,7 +15272,11 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     height,
                 ),
         );
-        settle_static(child, &child_style, corner);
+        settle_static(
+            child,
+            &child_style,
+            (corner.0 - shift.0, corner.1 - shift.1),
+        );
     }
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(
