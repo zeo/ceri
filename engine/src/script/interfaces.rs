@@ -3134,24 +3134,24 @@ impl ScriptRuntime {
                 let source = self.coerce_string(first.clone())?;
                 let selectors = self.selector_list(&source)?;
                 let state = self.selector_state(self.hovered_node);
-                Value::Bool(
+                Value::Bool(crate::css::with_scope_root(node, || {
                     self.document
                         .borrow()
-                        .matches_selectors_in(node, &selectors, &state),
-                )
+                        .matches_selectors_in(node, &selectors, &state)
+                }))
             }
             ("closest", Access::Call) => {
                 let source = self.coerce_string(first.clone())?;
                 let selectors = self.selector_list(&source)?;
                 let state = self.selector_state(self.hovered_node);
-                let found = {
+                let found = crate::css::with_scope_root(node, || {
                     let document = self.document.borrow();
                     std::iter::once(node)
                         .chain(document.ancestors(node))
                         .find(|&candidate| {
                             document.matches_selectors_in(candidate, &selectors, &state)
                         })
-                };
+                });
                 self.optional_node(found)
             }
             ("getElementsByTagName", Access::Call) => {

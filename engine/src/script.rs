@@ -4994,6 +4994,23 @@ impl ScriptRuntime {
     }
 
     // what selectors match against, without the scroll and animation state only styling reads
+    // an element's own queries take it as :scope, while a document or fragment leaves :scope
+    // to its root element
+    fn select_scoped(
+        &self,
+        node: NodeId,
+        selector: &str,
+        state: &StyleState,
+    ) -> Option<Vec<NodeId>> {
+        let document = self.document.borrow();
+        let select = || document.select_within(node, selector, state);
+        if document.element(node).is_some() {
+            crate::css::with_scope_root(node, select)
+        } else {
+            select()
+        }
+    }
+
     pub(crate) fn selector_state(&self, hovered_path: Option<NodeId>) -> StyleState {
         let mut state = StyleState {
             hovered: hovered_path,
@@ -13135,10 +13152,8 @@ impl ScriptRuntime {
                     .unwrap_or_default();
                 let node = handle.id;
                 let state = self.selector_state(self.hovered_node);
-                Ok(self
-                    .document
-                    .borrow()
-                    .select_within(node, &selector, &state)
+                let found = self.select_scoped(node, &selector, &state);
+                Ok(found
                     .and_then(|found| found.first().copied())
                     .map_or(Value::Null, |node| self.node_value(node)))
             }
@@ -13151,9 +13166,7 @@ impl ScriptRuntime {
                 let node = handle.id;
                 let state = self.selector_state(self.hovered_node);
                 let nodes = self
-                    .document
-                    .borrow()
-                    .select_within(node, &selector, &state)
+                    .select_scoped(node, &selector, &state)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|node| self.node_handle(node))

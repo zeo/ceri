@@ -18111,10 +18111,9 @@ impl PseudoClass {
         state: &StyleState,
     ) -> bool {
         match self {
-            Self::Root => state.root.map_or_else(
-                || document.document_element() == Some(node),
-                |root| root == node,
-            ),
+            Self::Root => state
+                .root
+                .map_or_else(|| document_root(document, node), |root| root == node),
             Self::ActiveViewTransition => {
                 document.is_view_transition_in_flight()
                     && state.root.map_or_else(
@@ -18134,10 +18133,9 @@ impl PseudoClass {
             }
             Self::Scope => ACTIVE_SCOPE_ROOT.with(std::cell::Cell::get).map_or_else(
                 || {
-                    state.root.map_or_else(
-                        || document.document_element() == Some(node),
-                        |root| root == node,
-                    )
+                    state
+                        .root
+                        .map_or_else(|| document_root(document, node), |root| root == node)
                 },
                 |scope_root| scope_root == node,
             ),
@@ -20247,6 +20245,19 @@ thread_local! {
 }
 
 struct ScopeRootGuard(Option<NodeId>);
+
+// the element a selector's :scope stands for while work runs, as for element.querySelector
+pub(crate) fn with_scope_root<R>(root: NodeId, work: impl FnOnce() -> R) -> R {
+    let _guard = ScopeRootGuard::enter(Some(root));
+    work()
+}
+
+// the root element of whichever document holds the node, one DOMParser made included
+fn document_root(document: &Document, node: NodeId) -> bool {
+    document
+        .parent(node)
+        .is_some_and(|parent| matches!(document.kind(parent), Some(crate::dom::NodeKind::Document)))
+}
 
 impl ScopeRootGuard {
     fn enter(root: Option<NodeId>) -> Self {

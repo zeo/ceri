@@ -13497,6 +13497,44 @@ bb</pre>
     }
 
     #[test]
+    fn scope_and_root_answer_for_the_element_or_document_a_query_runs_on() {
+        let resources = bundle(
+            r#"<div id="m"><b>x</b><i><b>z</b></i></div>
+            <pre id="out"></pre>
+            <script>
+            const m = document.getElementById('m');
+            const feed = new DOMParser().parseFromString('<feed><entry><title>A</title></entry></feed>', 'application/xml');
+            const fragment = document.createDocumentFragment();
+            fragment.append(document.createElement('div'));
+            document.getElementById('out').textContent = [
+              m.querySelectorAll(':scope > b').length,
+              m.querySelectorAll(':scope b').length,
+              m.querySelector(':scope'),
+              m.querySelector('i b').closest(':scope').localName,
+              m.querySelector('b').closest(':scope > b'),
+              document.body.matches(':scope'),
+              document.querySelectorAll(':scope > body').length,
+              feed.querySelectorAll(':root > entry').length,
+              feed.querySelector('entry').querySelector(':scope > title').textContent,
+              feed.documentElement.matches(':root'),
+              fragment.querySelectorAll(':scope > div').length,
+              m.matches(':root'),
+            ].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "1 2  b  true 1 1 A true 0 false"
+        );
+    }
+
+    #[test]
     fn a_generic_monospace_family_scales_sizes_that_are_not_absolute() {
         let resources = bundle(
             r#"<pre id="pre">a</pre><p><code id="code">b</code></p><pre id="em" style="font-size: 120%">c</pre><pre id="px" style="font-size: 14px">d</pre><pre id="pair" style="font-family: monospace, monospace">e</pre><pre id="small" style="font-size: small">f</pre><pre id="large" style="font-size: xx-large">g</pre><pre><span id="back" style="font-family: serif">h</span></pre><div style="font-size: 20px"><code id="absolute">i</code></div><div style="font-size: 1.5em"><code id="relative">j</code></div><pre id="rem" style="font-size: 2rem">k</pre><pre id="calc" style="font-size: calc(1em)">l</pre><pre id="percent" style="font-size: calc(120%)">m</pre>
