@@ -22418,16 +22418,78 @@ struct TableCellSlot<'a> {
     layout: Option<Rc<LayoutBox>>,
 }
 
-// how far down its row a cell's vertical-align takes its content
+// how far down its row a cell's vertical-align takes its content, with the baseline the row's
+// baseline-aligned cells share
 fn cell_content_shift(
     cell: &LayoutBox,
     style: &Style,
     padding: ResolvedEdges,
-    row_height: f32,
+    (row_height, row_baseline): (f32, Option<f32>),
 ) -> f32 {
     if style.display != Display::TableCell {
         return 0.0;
     }
+    if let (Some(row), Some(own)) = (row_baseline, cell_baseline(cell, style, padding)) {
+        return row - own;
+    }
+    let (top, content) = cell_content_extent(cell, padding);
+    let bottom =
+        cell.rect.y + row_height.max(cell.rect.height) - cell.border.widths.bottom - padding.bottom;
+    let free = (bottom - top - content).max(0.0);
+    match style.vertical_align {
+        VerticalAlign::Middle => free / 2.0,
+        VerticalAlign::Bottom => free,
+        _ => 0.0,
+    }
+}
+
+// how far below its top a cell aligned to its row's baseline has its first baseline; with no
+// text, a box such as an image stands on the baseline and an empty cell's content bottom is it;
+// none for a cell aligned to the top, middle or bottom
+fn cell_baseline(cell: &LayoutBox, style: &Style, padding: ResolvedEdges) -> Option<f32> {
+    if style.display != Display::TableCell
+        || matches!(
+            style.vertical_align,
+            VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
+        )
+    {
+        return None;
+    }
+    let baseline = first_baseline(cell)
+        .or_else(|| {
+            cell.children
+                .iter()
+                .filter(|child| !child.inline && !child.position.is_out_of_flow())
+                .map(|child| child.rect.bottom() + child.margin.bottom + cell.child_shift.1)
+                .reduce(f32::max)
+        })
+        .unwrap_or_else(|| {
+            let (top, content) = cell_content_extent(cell, padding);
+            top + content
+        });
+    Some(baseline - cell.rect.y)
+}
+
+// the baseline a row's baseline-aligned cells share, those spanning down from it among them, and
+// the height the cells of the row alone need to stand on it
+fn row_baseline<'a>(
+    cells: impl Iterator<Item = (&'a LayoutBox, &'a Style, ResolvedEdges, bool)> + Clone,
+) -> Option<(f32, f32)> {
+    let row = cells
+        .clone()
+        .filter_map(|(cell, style, padding, _)| cell_baseline(cell, style, padding))
+        .reduce(f32::max)?;
+    let height = cells
+        .filter(|&(.., spans)| !spans)
+        .filter_map(|(cell, style, padding, _)| {
+            cell_baseline(cell, style, padding).map(|own| row - own + cell.rect.height)
+        })
+        .fold(0.0, f32::max);
+    Some((row, height))
+}
+
+// the top of a cell's content and how tall it is
+fn cell_content_extent(cell: &LayoutBox, padding: ResolvedEdges) -> (f32, f32) {
     let top = cell.rect.y + cell.border.widths.top + padding.top;
     let content = if let BoxFlowMeta::CellContent(height) = cell.flow_meta {
         height
@@ -22443,14 +22505,7 @@ fn cell_content_shift(
             .fold(top, f32::max)
             - top
     };
-    let bottom =
-        cell.rect.y + row_height.max(cell.rect.height) - cell.border.widths.bottom - padding.bottom;
-    let free = (bottom - top - content).max(0.0);
-    match style.vertical_align {
-        VerticalAlign::Middle => free / 2.0,
-        VerticalAlign::Bottom => free,
-        _ => 0.0,
-    }
+    (top, content)
 }
 
 fn table_span(cell: Subject<'_>, attribute: &str, limit: usize) -> usize {
@@ -24290,16 +24345,29 @@ fn layout_cached_table_row<'a>(
             }
             laid.push(cell_box);
         }
+        let paddings = active_cells
+            .iter()
+            .map(|cell| resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size))
+            .collect::<Vec<_>>();
+        let baseline = row_baseline(active_cells.iter().zip(&laid).zip(&paddings).filter_map(
+            |((cell, laid), &padding)| Some((laid.as_deref()?, &*cell.style, padding, false)),
+        ));
+        if let Some((_, needed)) = baseline {
+            height = height.max(needed);
+        }
         let mut finished = Vec::with_capacity(laid.len());
-        for (cell, cell_box) in active_cells.iter().zip(laid) {
+        for ((cell, cell_box), cell_padding) in active_cells.iter().zip(laid).zip(paddings) {
             let Some(mut laid_out) = cell_box else {
                 continue;
             };
-            let cell_padding =
-                resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
             let own_cell = cell.style.display == Display::TableCell;
             let grow_height = own_cell && height > laid_out.rect.height;
-            let vertical_shift = cell_content_shift(&laid_out, &cell.style, cell_padding, height);
+            let vertical_shift = cell_content_shift(
+                &laid_out,
+                &cell.style,
+                cell_padding,
+                (height, baseline.map(|(row, _)| row)),
+            );
             if grow_height || vertical_shift != 0.0 {
                 let laid = Rc::make_mut(&mut laid_out);
                 if grow_height {
@@ -24471,6 +24539,7 @@ fn layout_table_rows_and_sections<'a>(
         })
         .collect::<Vec<_>>();
     let mut row_y = Vec::with_capacity(row_count);
+    let mut row_baselines = vec![None; row_count];
     let mut spans_ending: Vec<Vec<usize>> = Vec::new();
     let mut built_rows: Vec<Option<Rc<LayoutBox>>> = vec![None; row_count];
     let columns_bits = SharedColumns(ctx.column_widths.iter().map(|w| w.to_bits()).collect());
@@ -24520,6 +24589,26 @@ fn layout_table_rows_and_sections<'a>(
                 let end_row = grid.cells[index].row + grid.cells[index].rows - 1;
                 spans_ending[end_row].push(index);
             }
+        }
+        let paddings = grid.cells[row_start..row_end]
+            .iter()
+            .map(|cell| resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size))
+            .collect::<Vec<_>>();
+        if let Some((row, needed)) = row_baseline(
+            grid.cells[row_start..row_end]
+                .iter()
+                .zip(&paddings)
+                .filter_map(|(cell, &padding)| {
+                    Some((
+                        cell.layout.as_deref()?,
+                        &*cell.style,
+                        padding,
+                        cell.rows > 1,
+                    ))
+                }),
+        ) {
+            row_baselines[row_index] = Some(row);
+            row_heights[row_index] = row_heights[row_index].max(needed);
         }
         if !spans_ending.is_empty() && !spans_ending[row_index].is_empty() {
             spans_ending[row_index].sort_by_key(|index| grid.cells[*index].rows);
@@ -24583,7 +24672,9 @@ fn layout_table_rows_and_sections<'a>(
         let cell_padding = resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
         let own_cell = cell.style.display == Display::TableCell;
         let grow_height = own_cell && height > laid_out.rect.height;
-        let vertical_shift = cell_content_shift(&laid_out, &cell.style, cell_padding, height);
+        let baseline = row_baselines[cell.row];
+        let vertical_shift =
+            cell_content_shift(&laid_out, &cell.style, cell_padding, (height, baseline));
         let target = (ctx.table_x + ctx.column_x[cell.column], row_y[cell.row]);
         let offset = (target.0 - laid_out.rect.x, target.1 - laid_out.rect.y);
         if grow_height || vertical_shift != 0.0 || offset != (0.0, 0.0) {

@@ -13642,6 +13642,50 @@ b</code></pre>
     }
 
     #[test]
+    fn baseline_aligned_table_cells_share_their_row_baseline() {
+        let resources = bundle(
+            r#"<style>
+            body { margin: 0; font: 16px Arial }
+            td { padding: 1px; border: 0 }
+            tr { vertical-align: baseline }
+            i { display: inline-block; width: 0; height: 0 }
+            </style>
+            <table><tr>
+            <td>small<i id="small"></i></td>
+            <td style="font-size: 32px">Big<i id="big"></i></td>
+            <td style="padding-top: 10px">pad<i id="padded"></i></td>
+            <td><img id="image" style="width: 10px; height: 30px"></td>
+            <td style="vertical-align: top">top<i id="top"></i></td>
+            </tr></table>
+            <table><tr><td rowspan="2">spans<i id="spans"></i></td>
+            <td style="font-size: 24px">first<i id="first"></i></td></tr>
+            <tr><td>second</td></tr></table>
+            <pre id="out"></pre>
+            <script>
+            const at = (id) => document.getElementById(id).getBoundingClientRect().bottom;
+            const near = (value) => Math.round(value * 100) / 100;
+            document.getElementById('out').textContent = [
+              near(at('small') - at('big')),
+              near(at('padded') - at('big')),
+              near(at('image') - at('big')),
+              at('top') < at('big'),
+              near(at('spans') - at('first')),
+            ].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "0 0 0 true 0"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>
