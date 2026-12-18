@@ -13497,6 +13497,35 @@ bb</pre>
     }
 
     #[test]
+    fn empty_inline_boxes_and_blank_lines_hold_their_line_heights() {
+        let resources = bundle(
+            r#"<div style="font: 16px sans-serif; line-height: 20px">
+            <div id="empty">a<span style="line-height: 100px"></span>b</div>
+            <div id="space">a<span style="line-height: 100px"> </span>b</div>
+            <div id="alone"><span style="line-height: 100px"></span></div>
+            <div id="closing">a<span style="line-height: 50px"><br></span>b</div>
+            <pre id="pre" style="margin: 0; line-height: 30px"><code style="line-height: 10px">a
+
+b</code></pre>
+            </div>
+            <pre id="out"></pre>
+            <script>
+            document.getElementById('out').textContent = ['empty', 'space', 'alone', 'closing', 'pre'].map((id) => document.getElementById(id).getBoundingClientRect().height).join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "100 100 0 70 90"
+        );
+    }
+
+    #[test]
     fn an_outside_text_marker_ends_at_the_content_edge() {
         for (list, label) in [
             ("<ol><li>a</li></ol>", "1. "),

@@ -29023,7 +29023,17 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
             context.align.last_line(context.align_last),
         );
     } else {
-        line.y += context.line_height;
+        // the break keeps the line, so the block's strut stands beside the inline it ended in
+        let strut = match line.strut {
+            LineStrut::Resolved(above, below) => (above, below),
+            LineStrut::Pending(height, family, size) => {
+                let extent = line_extent(height, family, size);
+                line.strut = LineStrut::Resolved(extent.0, extent.1);
+                extent
+            }
+        };
+        let own = line_extent(context.line_height, context.text.family, context.font_size);
+        line.y += strut.0.max(own.0) + strut.1.max(own.1);
         if let Some(clamp) = line.clamp() {
             clamp.line_ended(line.y);
         }
@@ -31239,11 +31249,28 @@ fn flush_line_inner(
         }
     };
     let mut pinned = 0.0_f32;
-    for fragment in line
-        .fragments
-        .iter()
-        .filter(|fragment| fragment.edge.is_none())
-    {
+    for fragment in &line.fragments {
+        if let Some((decoration, opening)) = fragment.edge {
+            // an inline box opened on the line holds it open by its own line height, content
+            // or none, while one that only closes after a break does not
+            let Some(decoration) = line.decorations.get(decoration).filter(|_| opening) else {
+                continue;
+            };
+            let style = &decoration.style;
+            let height = used_line_height(style, decoration.font_size);
+            if matches!(
+                style.vertical_align,
+                VerticalAlign::Top | VerticalAlign::Bottom
+            ) {
+                pinned = pinned.max(height);
+            } else {
+                let (own_above, own_below) =
+                    line_extent(height, style.font_family, decoration.font_size);
+                above = above.max(own_above + decoration.raise);
+                below = below.max(own_below - decoration.raise);
+            }
+            continue;
+        }
         match fragment.shift {
             LineShift::Raise(raise) => {
                 above = above.max(fragment.baseline + raise);
