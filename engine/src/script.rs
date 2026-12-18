@@ -651,6 +651,23 @@ struct WindowNames {
 }
 
 // the names an element gives the window it is in
+// the dom standard's valid element local name: past a leading ascii letter only what would
+// end the tag in markup is refused, and otherwise the name keeps to the xml-like characters
+pub(crate) fn valid_element_local_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        None => false,
+        Some(first) if first.is_ascii_alphabetic() => {
+            !chars.any(|c| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '>'))
+        }
+        Some(first) => {
+            let extra = |c: char| matches!(c, ':' | '_') || c as u32 >= 0x80;
+            extra(first)
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.') || extra(c))
+        }
+    }
+}
+
 fn window_names(element: &crate::dom::Element) -> impl Iterator<Item = &str> {
     let named = matches!(element.name.as_str(), "embed" | "form" | "img" | "object");
     element
@@ -10866,8 +10883,11 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
-                if name.is_empty() {
-                    return Err(runtime_error("element name must not be empty"));
+                if !valid_element_local_name(&name) {
+                    return Err(self.throw_value(dom_exception(
+                        "InvalidCharacterError",
+                        &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{name}') is not a valid name."),
+                    )));
                 }
                 let node = self.document.borrow_mut().create_element(&name);
                 Ok(self.node_value(node))
@@ -24832,6 +24852,36 @@ mod tests {
         assert_eq!(
             document.borrow().find_element_by_id("reference"),
             Some(document.borrow().node_at(&[1, 1]))
+        );
+    }
+
+    #[test]
+    fn create_element_refuses_names_that_are_not_valid_element_names_however_hot() {
+        let document = document(r#"<p id="status"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const make = (name) => {
+                    try { return document.createElement(name).localName; } catch (e) { return e.name; }
+                };
+                const seen = new Set();
+                for (let i = 0; i < 40; i++) {
+                    seen.add(['DIV', 'my-El', '1x', 'a b', '', 'x/y', '_x:y', '\u00e9t\u00e9', ':a\u00e9'].map(make).join(' '));
+                }
+                document.getElementById("status").textContent = [...seen].join(' || ');
+                "#,
+            )
+            .expect("script should run");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some(
+                "div my-el InvalidCharacterError InvalidCharacterError InvalidCharacterError InvalidCharacterError _x:y \u{e9}t\u{e9} :a\u{e9}"
+            )
         );
     }
 

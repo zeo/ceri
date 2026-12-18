@@ -1993,6 +1993,9 @@ impl ScriptRuntime {
                 let Some(Value::String(name)) = arguments.first() else {
                     return None;
                 };
+                if !crate::script::valid_element_local_name(name.as_str()) {
+                    return None;
+                }
                 self.document.borrow_mut().create_element(name.as_str())
             }
             "createElementNS" => {
