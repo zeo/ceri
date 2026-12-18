@@ -743,6 +743,8 @@ struct InlineLine {
     // inline elements seen in this block, and those still open at the start of the line
     decorations: Vec<InlineDecoration>,
     open_inlines: Vec<usize>,
+    // the inline elements being filled, outermost first
+    nesting: Vec<usize>,
     // whether the text appended so far ended on whitespace, which decides word joining
     trailing_space: bool,
     trailing_space_level: u8,
@@ -787,6 +789,38 @@ impl StaticSpot {
         let (x, y) = self.at.get();
         self.at.set((x + dx, y + dy));
     }
+}
+
+// an out-of-flow box that waits for the box it is laid out against
+struct OutOfFlow<'a> {
+    node: Subject<'a>,
+    spot: Option<StaticSpot>,
+    origin: Option<InlineOrigin>,
+}
+
+impl<'a> OutOfFlow<'a> {
+    fn of(node: Subject<'a>) -> Self {
+        Self {
+            node,
+            spot: None,
+            origin: None,
+        }
+    }
+}
+
+// the inline element an out-of-flow box was met in: the box inherits from it, may be a
+// pseudo-element of it, and has the nearest positioned inline box around it, if any, for its
+// containing block
+struct InlineOrigin {
+    parent: ParentStyle,
+    generated: Option<(PseudoElement, String)>,
+    anchor: Option<InlineAnchor>,
+}
+
+#[derive(Clone, Copy)]
+struct InlineAnchor {
+    node: NodeId,
+    content_height: f32,
 }
 
 struct LineSpot {
@@ -890,6 +924,25 @@ impl InlineLine {
 
     fn base_level(&self) -> u8 {
         u8::from(self.rtl)
+    }
+
+    // the nearest positioned inline element around what comes next
+    fn anchor(&self) -> Option<InlineAnchor> {
+        self.nesting
+            .iter()
+            .rev()
+            .map(|&decoration| &self.decorations[decoration])
+            .find(|decoration| {
+                matches!(
+                    decoration.style.position,
+                    Position::Relative | Position::Sticky
+                )
+            })
+            .map(|decoration| InlineAnchor {
+                node: decoration.node,
+                content_height: crate::font::active_fonts()
+                    .content_height(decoration.style.font_family, decoration.font_size),
+            })
     }
 
     // how far a line with so much room left over starts from its start edge
@@ -4812,6 +4865,7 @@ fn layout_document_children(
                 strut: LineStrut::Resolved(0.0, 0.0),
                 floats: Some(root_floats.clone()),
                 decorations: Vec::new(),
+                nesting: Vec::new(),
                 open_inlines: Vec::new(),
                 trailing_space: false,
                 trailing_space_level: 0,
@@ -7331,13 +7385,13 @@ fn append_positioned_to(
     if nodes.is_empty() {
         return;
     }
-    let nodes = nodes.into_iter().map(|node| (node, None)).collect();
+    let nodes = nodes.into_iter().map(OutOfFlow::of).collect();
     append_positioned_with_static_to(layout, nodes, context);
 }
 
 fn append_positioned_with_static_to(
     layout: &mut LayoutBox,
-    nodes: Vec<(Subject<'_>, Option<StaticSpot>)>,
+    nodes: Vec<OutOfFlow<'_>>,
     context: PositionedLayoutContext<'_>,
 ) {
     if nodes.is_empty() {
@@ -7390,7 +7444,7 @@ fn append_positioned_nodes(
     if nodes.is_empty() {
         return;
     }
-    let nodes = nodes.into_iter().map(|node| (node, None)).collect();
+    let nodes = nodes.into_iter().map(OutOfFlow::of).collect();
     append_positioned_nodes_with_static(children, nodes, context);
 }
 
@@ -7586,7 +7640,7 @@ fn resolve_deferred_abspos(
 
 fn append_positioned_nodes_with_static(
     children: &mut Vec<Rc<LayoutBox>>,
-    nodes: Vec<(Subject<'_>, Option<StaticSpot>)>,
+    nodes: Vec<OutOfFlow<'_>>,
     context: PositionedLayoutContext<'_>,
 ) {
     let PositionedLayoutContext {
@@ -7604,19 +7658,36 @@ fn append_positioned_nodes_with_static(
         .filter(|(_, child)| !child.position.is_out_of_flow() && child.paints_in_layers())
         .map(|(index, child)| (index, child.node))
         .collect::<Vec<_>>();
-    for (node, static_spot) in nodes {
+    for OutOfFlow {
+        node,
+        spot: static_spot,
+        origin,
+    } in nodes
+    {
+        let parent = origin.as_ref().map_or(&parent, |origin| &origin.parent);
+        let node = match origin.as_ref().and_then(|origin| origin.generated.as_ref()) {
+            Some((pseudo, content)) => Subject {
+                generated: Some((*pseudo, content.as_str())),
+                ..node
+            },
+            None => node,
+        };
+        let anchor = origin.as_ref().and_then(|origin| origin.anchor);
         let before_style = crate::css::moment_reports();
-        let style = stylesheet.style_for_rc(node.style_context(&parent, style_state));
+        let style = stylesheet.style_for_rc(node.style_context(parent, style_state));
         let style_momentary = crate::css::moment_reports() != before_style;
         let mode = if style.position == Position::Fixed {
             LayoutMode::Fixed
         } else {
             LayoutMode::Absolute
         };
+        let inline_block = anchor
+            .filter(|_| mode == LayoutMode::Absolute)
+            .map(|anchor| inline_containing_block(children, anchor, static_spot.as_ref()));
         let block = if mode == LayoutMode::Fixed {
             viewport
         } else {
-            containing_block
+            inline_block.unwrap_or(containing_block)
         };
         if let Some(mut layout) = layout_element_rc(ElementLayoutInput {
             node,
@@ -7640,6 +7711,7 @@ fn append_positioned_nodes_with_static(
             pre_style: Some((style.clone(), style_momentary)),
         }) {
             if mode == LayoutMode::Absolute
+                && inline_block.is_none()
                 && block.height == 0.0
                 && (style.inset.top.has_percent()
                     || style.inset.bottom != Length::Auto
@@ -7651,7 +7723,13 @@ fn append_positioned_nodes_with_static(
                     parent: parent.clone(),
                 });
             }
-            let anchoring = Anchoring::pinned(&style).with_contains_absolute(true);
+            // a box held by an inline box moves with the block that inline box is in
+            let pinned = if inline_block.is_some() {
+                Anchoring::default()
+            } else {
+                Anchoring::pinned(&style)
+            };
+            let anchoring = pinned.with_contains_absolute(true);
             if layout.anchoring != anchoring {
                 Rc::make_mut(&mut layout).anchoring = anchoring;
             }
@@ -7673,6 +7751,39 @@ fn append_positioned_nodes_with_static(
             }
             children.push(layout);
         }
+    }
+}
+
+// the containing block a positioned inline element gives: from the start of its first box to
+// the end of its last, inside their borders, or an empty box where it would stand when no
+// line holds one
+fn inline_containing_block(
+    children: &[Rc<LayoutBox>],
+    anchor: InlineAnchor,
+    spot: Option<&StaticSpot>,
+) -> ContainingBlock {
+    let mut boxes = children
+        .iter()
+        .filter(|child| child.inline && child.node == anchor.node && !child.tag.starts_with("::"));
+    let Some(first) = boxes.next() else {
+        let (x, y) = spot.map_or((0.0, 0.0), |spot| spot.at.get());
+        return ContainingBlock {
+            x,
+            y,
+            width: 0.0,
+            height: anchor.content_height,
+        };
+    };
+    let last = boxes.next_back().unwrap_or(first);
+    let (x, y) = (
+        first.rect.x + first.border.widths.left,
+        first.rect.y + first.border.widths.top,
+    );
+    ContainingBlock {
+        x,
+        y,
+        width: (last.rect.right() - last.border.widths.right - x).max(0.0),
+        height: (last.rect.bottom() - last.border.widths.bottom - y).max(0.0),
     }
 }
 
@@ -10768,6 +10879,7 @@ fn layout_element_with_clamp(
         strut: LineStrut::Pending(line_height, style.font_family, font_size),
         floats: Some(float_area.clone()),
         decorations: Vec::new(),
+        nesting: Vec::new(),
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
@@ -11178,7 +11290,7 @@ fn layout_element_with_clamp(
                     return;
                 }
                 if child_style.position.is_out_of_flow() {
-                    flow_host.defer_positioned(child, &child_style, &mut line);
+                    flow_host.defer_positioned(child, &child_style, &mut line, None);
                     return;
                 }
                 if child_style.float != Float::None {
@@ -11428,7 +11540,7 @@ fn layout_element_with_clamp(
             for child in &mut children {
                 translate_layout_box(Rc::make_mut(child), 0.0, offset);
             }
-            for spot in positioned.iter().filter_map(|(_, spot)| spot.as_ref()) {
+            for spot in positioned.iter().filter_map(|it| it.spot.as_ref()) {
                 spot.shift((0.0, offset));
             }
         }
@@ -11802,7 +11914,7 @@ struct BlockBoxFinish<'a> {
     child_parent: ParentStyle,
     text: Vec<TextRun>,
     children: Vec<Rc<LayoutBox>>,
-    positioned: Vec<(Subject<'a>, Option<StaticSpot>)>,
+    positioned: Vec<OutOfFlow<'a>>,
     marker_render: Option<MarkerRender>,
     marker_style: &'a Style,
     marker_font_size: f32,
@@ -12065,7 +12177,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         let from = (layout.rect.x, layout.rect.y);
         position_layout_box(&mut layout, style, mode, position_block, font_size);
         let moved = (layout.rect.x - from.0, layout.rect.y - from.1);
-        for spot in positioned.iter().filter_map(|(_, spot)| spot.as_ref()) {
+        for spot in positioned.iter().filter_map(|it| it.spot.as_ref()) {
             spot.shift(moved);
         }
     }
@@ -12452,6 +12564,7 @@ fn layout_text_item(
         strut: LineStrut::Pending(context.line_height, context.text.family, context.font_size),
         floats: None,
         decorations: Vec::new(),
+        nesting: Vec::new(),
         open_inlines: Vec::new(),
         trailing_space: false,
         trailing_space_level: u8::from(context.text.rtl),
@@ -18909,6 +19022,7 @@ fn layout_multicol_element(
         strut: LineStrut::Pending(line_height, style.font_family, font_size),
         floats: None,
         decorations: Vec::new(),
+        nesting: Vec::new(),
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
@@ -28682,7 +28796,7 @@ struct FlowBlockHost<'r, 'doc> {
     reversed_list: bool,
     float_area: &'r Rc<FloatArea>,
     children: &'r mut Vec<Rc<LayoutBox>>,
-    positioned: &'r mut Vec<(Subject<'doc>, Option<StaticSpot>)>,
+    positioned: &'r mut Vec<OutOfFlow<'doc>>,
     pending_margin: &'r mut Option<MarginCollapse>,
     at_top_edge: &'r mut bool,
     has_in_flow_content: &'r mut bool,
@@ -28691,7 +28805,13 @@ struct FlowBlockHost<'r, 'doc> {
 }
 
 impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
-    fn defer_positioned(&mut self, child: Subject<'doc>, style: &Style, line: &mut InlineLine) {
+    fn defer_positioned(
+        &mut self,
+        child: Subject<'doc>,
+        style: &Style,
+        line: &mut InlineLine,
+        origin: Option<InlineOrigin>,
+    ) {
         let margin = self.pending_margin.as_ref().map_or(0.0, |it| it.total());
         let spot = line.static_spot(
             style.display.is_inline_level(),
@@ -28699,7 +28819,11 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             (self.content_x, self.content_width),
             self.block_style.text_align,
         );
-        self.positioned.push((child, Some(spot)));
+        self.positioned.push(OutOfFlow {
+            node: child,
+            spot: Some(spot),
+            origin,
+        });
     }
 
     fn place_block(
@@ -28963,17 +29087,29 @@ enum BlockInlineTarget<'b, 'r, 'doc> {
 }
 
 impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
-    fn push_positioned(&mut self, child: Subject<'_>, style: &Style, line: &mut InlineLine) {
-        if child.generated.is_some() {
-            return;
-        }
+    fn push_positioned(
+        &mut self,
+        child: Subject<'_>,
+        style: &Style,
+        parent: &ParentStyle,
+        line: &mut InlineLine,
+    ) {
         match self {
             Self::Flow(host) => {
-                host.defer_positioned(Subject::new(host.document, child.node), style, line);
+                let origin = InlineOrigin {
+                    parent: parent.clone(),
+                    generated: child
+                        .generated
+                        .map(|(pseudo, content)| (pseudo, content.to_string())),
+                    anchor: line.anchor(),
+                };
+                let child = Subject::new(host.document, child.node);
+                host.defer_positioned(child, style, line, Some(origin));
             }
-            Self::Columns(host) => host
+            Self::Columns(host) if child.generated.is_none() => host
                 .positioned
                 .push(Subject::new(host.document, child.node)),
+            Self::Columns(_) => {}
         }
     }
 
@@ -29099,7 +29235,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     }
     if style.position.is_out_of_flow() {
         if let Some(target) = split.as_deref_mut() {
-            target.push_positioned(input.node, &style, line);
+            target.push_positioned(input.node, &style, &input.parent, line);
         }
         return;
     }
@@ -29218,6 +29354,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         opacity: inline_opacity,
     });
     line.push_edge(decoration, true, margin.left + border.left + padding.left);
+    line.nesting.push(decoration);
     let generated = node.generated_content(stylesheet, style_state);
     node.for_each_child(
         &generated,
@@ -29246,6 +29383,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             ),
         },
     );
+    line.nesting.pop();
     line.push_edge(
         decoration,
         false,
@@ -36435,6 +36573,7 @@ mod tests {
             strut: LineStrut::Resolved(0.0, 0.0),
             floats: None,
             decorations: Vec::new(),
+            nesting: Vec::new(),
             open_inlines: Vec::new(),
             trailing_space: false,
             trailing_space_level: 0,

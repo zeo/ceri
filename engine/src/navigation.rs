@@ -13556,6 +13556,45 @@ b</code></pre>
     }
 
     #[test]
+    fn out_of_flow_boxes_in_an_inline_element_inherit_from_it_and_use_its_box_when_positioned() {
+        let resources = bundle(
+            r#"<style>
+            body { margin: 0; font-size: 16px }
+            .big { font-size: 30px }
+            .big::after { content: "zz"; position: absolute; left: 100px; top: 0 }
+            .anchor, a { position: relative }
+            .anchor > i { position: absolute; top: 100%; left: 0; width: 50px; height: 10px }
+            a::after { content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 2px }
+            </style>
+            <div style="position: relative; height: 60px"><span class="big" id="big">span <b id="inner" style="position: absolute; left: 200px; top: 0">abs</b></span><b id="alone" style="position: absolute; left: 300px; top: 0; font-size: 30px">abs</b></div>
+            <p style="margin: 0">text <span class="anchor" id="anchor">anchor<i id="held"></i></span> <a id="link" href="/x">link</a></p>
+            <pre id="out"></pre>
+            <script>
+            const rect = (id) => document.getElementById(id).getBoundingClientRect();
+            const pseudo = (id) => getComputedStyle(document.getElementById(id), '::after');
+            document.getElementById('out').textContent = [
+              rect('held').left - rect('anchor').left,
+              rect('held').top - rect('anchor').bottom,
+              rect('inner').width === rect('alone').width && rect('inner').height === rect('alone').height,
+              parseFloat(pseudo('link').width) === rect('link').width,
+              pseudo('link').height,
+              pseudo('big').width !== 'auto' && pseudo('big').fontSize,
+            ].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "0 0 true true 2px 30px"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>
