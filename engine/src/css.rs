@@ -7652,12 +7652,7 @@ impl Style {
             border_spacing: parent_text.border_spacing,
             caption_bottom: parent_text.caption_bottom,
             table_fixed: false,
-            // rows and their cells center their content unless told otherwise
-            vertical_align: if matches!(name, "td" | "th" | "tr" | "tbody" | "thead" | "tfoot") {
-                VerticalAlign::Middle
-            } else {
-                VerticalAlign::Baseline
-            },
+            vertical_align: VerticalAlign::Baseline,
             width: Length::Auto,
             height: Length::Auto,
             content_size: [ContentSize::None; 2],
@@ -26262,6 +26257,8 @@ ul ul, ol ul, menu ul, ul menu, ol menu, menu menu { list-style-type: circle }
 dd { margin-left: 40px }
 table { border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: initial }
 td, th { padding: 1px }
+tr, td, th { vertical-align: inherit }
+thead, tbody, tfoot, table > tr { vertical-align: middle }
 hr { margin: 0.5em auto; border-style: inset; border-width: 1px; color: gray; overflow: hidden }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #f0f0f0 }
 legend { padding-left: 2px; padding-right: 2px }

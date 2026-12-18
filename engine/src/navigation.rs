@@ -13497,6 +13497,33 @@ bb</pre>
     }
 
     #[test]
+    fn table_cells_take_their_vertical_alignment_from_their_row_group() {
+        let resources = bundle(
+            r#"<table id="t" style="vertical-align: bottom"><tbody style="vertical-align: top"><tr><td id="top">top</td><td><div style="height: 40px"></div></td></tr></tbody><tbody><tr><td id="middle">mid</td><td id="cell">x</td></tr></tbody></table><div style="vertical-align: sub"><span id="loose"></span></div>
+            <pre id="out"></pre>
+            <script>
+            const loose = document.createElement('td');
+            document.getElementById('loose').replaceWith(loose);
+            const row = document.createElement('tr');
+            row.append(document.createElement('td'));
+            document.getElementById('t').append(row);
+            const text = (id) => { const range = document.createRange(); range.selectNodeContents(document.getElementById(id)); return range.getBoundingClientRect().y - document.getElementById(id).getBoundingClientRect().y; };
+            document.getElementById('out').textContent = [text('top') < 5, getComputedStyle(document.getElementById('top')).verticalAlign, getComputedStyle(document.getElementById('middle')).verticalAlign, getComputedStyle(row).verticalAlign, getComputedStyle(row.firstChild).verticalAlign, getComputedStyle(loose).verticalAlign, getComputedStyle(document.getElementById('t')).verticalAlign].join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "true top middle middle middle sub bottom"
+        );
+    }
+
+    #[test]
     fn an_inline_flex_or_grid_item_resolves_its_origins_against_its_box() {
         let resources = bundle(
             r#"<div style="display: flex"><span id="flex" style="width: 8px; height: 18px">y</span></div><div style="display: grid; width: 300px"><i id="grid" style="height: 18px">z</i></div><p><span id="inline">plain</span></p>
