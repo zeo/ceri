@@ -2420,6 +2420,33 @@ impl ScriptRuntime {
         node: NodeId,
         name: &str,
     ) -> Result<Option<Value>, ScriptError> {
+        // an element whose display is contents has no box, only its children have
+        if matches!(
+            name,
+            "getBoundingClientRect"
+                | "getClientRects"
+                | "offsetWidth"
+                | "offsetHeight"
+                | "offsetTop"
+                | "offsetLeft"
+                | "offsetParent"
+        ) && self
+            .measure()
+            .is_some_and(|measured| measured.lookup_boxes(node).is_empty())
+            && self
+                .with_computed_styles(Some(node), |stylesheet, document, state| {
+                    let (style, _) = stylesheet.computed_style(document, node, state)?;
+                    Some(style.display == crate::Display::Contents)
+                })
+                .unwrap_or(false)
+        {
+            return Ok(Some(match name {
+                "getBoundingClientRect" => self.rect_object(Rect::default()),
+                "getClientRects" => Self::new_array(Vec::new()),
+                "offsetParent" => Value::Null,
+                _ => Value::Number(0.0),
+            }));
+        }
         let boxes = || self.node_boxes(node);
         let number = |value: f32| Value::Number(f64::from(value.round()));
         // the root element answers for the viewport, and for all there is to scroll in it

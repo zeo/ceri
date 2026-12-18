@@ -13497,6 +13497,30 @@ bb</pre>
     }
 
     #[test]
+    fn an_element_whose_display_is_contents_measures_as_having_no_box() {
+        let resources = bundle(
+            r#"<style>body { margin: 8px }</style><div id="d" style="display: contents"><p id="p" style="width: 200px; margin: 30px 0 0 50px">x</p></div><span id="s" style="display: contents">y</span>
+            <pre id="out"></pre>
+            <script>
+            document.getElementById('out').textContent = ['d', 's', 'p'].map((id) => {
+              const element = document.getElementById(id), rect = element.getBoundingClientRect();
+              return [id, rect.x, rect.y, rect.width, element.getClientRects().length, element.offsetWidth, element.offsetTop, element.offsetParent && element.offsetParent.localName].join(' ');
+            }).join(' | ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "d 0 0 0 0 0 0  | s 0 0 0 0 0 0  | p 58 30 200 1 200 30 body"
+        );
+    }
+
+    #[test]
     fn a_first_child_inside_display_contents_collapses_its_margin_through_the_parent() {
         let resources = bundle(
             r#"<style>body { margin: 0 } p { margin: 20px 0; height: 10px } .top { height: 10px; margin-bottom: 10px }</style>
