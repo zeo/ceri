@@ -13497,6 +13497,30 @@ bb</pre>
     }
 
     #[test]
+    fn an_inline_flex_or_grid_item_resolves_its_origins_against_its_box() {
+        let resources = bundle(
+            r#"<div style="display: flex"><span id="flex" style="width: 8px; height: 18px">y</span></div><div style="display: grid; width: 300px"><i id="grid" style="height: 18px">z</i></div><p><span id="inline">plain</span></p>
+            <pre id="out"></pre>
+            <script>
+            document.getElementById('out').textContent = ['flex', 'grid', 'inline'].map((id) => {
+              const style = getComputedStyle(document.getElementById(id));
+              return style.transformOrigin + ' / ' + style.perspectiveOrigin;
+            }).join(' | ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "4px 9px / 4px 9px | 150px 9px / 150px 9px | 0px 0px / 0px 0px"
+        );
+    }
+
+    #[test]
     fn an_element_whose_display_is_contents_measures_as_having_no_box() {
         let resources = bundle(
             r#"<style>body { margin: 8px }</style><div id="d" style="display: contents"><p id="p" style="width: 200px; margin: 30px 0 0 50px">x</p></div><span id="s" style="display: contents">y</span>

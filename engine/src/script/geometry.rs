@@ -3162,12 +3162,15 @@ impl ScriptRuntime {
                 let computed = stylesheet
                     .computed_style(document, node, state)
                     .map(Box::new)?;
-                let parent = (matches!(property, "display" | "width" | "height")
-                    || property.starts_with("margin-"))
-                .then(|| parent_display(stylesheet, document, node, state))
-                .flatten();
-                let item =
-                    matches!(property, "display" | "width" | "height") && is_flex_or_grid(parent);
+                // a flex or grid item is blockified, which gives it a size and an origin within it
+                let sizes = matches!(
+                    property,
+                    "display" | "width" | "height" | "transform-origin" | "perspective-origin"
+                );
+                let parent = (sizes || property.starts_with("margin-"))
+                    .then(|| parent_display(stylesheet, document, node, state))
+                    .flatten();
+                let item = sizes && is_flex_or_grid(parent);
                 let undisplayed =
                     matches!(
                         property,
