@@ -3650,8 +3650,75 @@ impl TabSize {
     }
 }
 
+// how a font size came about: a generic monospace family scales any size but an absolute one,
+// and takes named sizes from its own smaller table, as Chromium does
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FontSizeBasis {
+    Keyword(u8),
+    Relative,
+    Absolute,
+}
+
+const MEDIUM_FONT_SIZE: FontSizeBasis = FontSizeBasis::Keyword(3);
+
+const FONT_SIZE_KEYWORDS: [&str; 8] = [
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+];
+
+// the named sizes for a 16px default font and for the 13px default monospace font
+const KEYWORD_FONT_SIZES: [[f32; 8]; 2] = [
+    [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0],
+    [9.0, 10.0, 12.0, 13.0, 16.0, 20.0, 26.0, 39.0],
+];
+
+// math counts as absolute unless it comes down to a bare percentage
+fn font_size_basis(size: Length, source: &str) -> FontSizeBasis {
+    match size {
+        Length::Percent(_) => FontSizeBasis::Relative,
+        Length::Em(_) | Length::Ch(_) if !source.contains('(') => FontSizeBasis::Relative,
+        _ => FontSizeBasis::Absolute,
+    }
+}
+
+fn generic_monospace(stack: crate::font::FontStack) -> bool {
+    crate::font::font_stack_families(stack)
+        .is_some_and(|families| matches!(&families[..], [only] if only == "monospace"))
+}
+
+// resolves a size that keyword or inheritance left to the family, once the family is known
+fn settle_font_size(style: &mut Style, parent_font_size: f32, parent: &InheritedText) {
+    if style.font_size_basis == FontSizeBasis::Relative
+        && parent.font_size_basis == FontSizeBasis::Absolute
+    {
+        style.font_size_basis = FontSizeBasis::Absolute;
+    }
+    let mono = generic_monospace(style.font_family);
+    match style.font_size_basis {
+        FontSizeBasis::Keyword(index) => {
+            style.font_size = Length::px(KEYWORD_FONT_SIZES[usize::from(mono)][usize::from(index)]);
+        }
+        FontSizeBasis::Relative if mono != generic_monospace(parent.family) => {
+            let size = style
+                .font_size
+                .resolve(parent_font_size, parent_font_size)
+                .unwrap_or(parent_font_size);
+            let scale = KEYWORD_FONT_SIZES[1][3] / KEYWORD_FONT_SIZES[0][3];
+            style.font_size = Length::px(if mono { size * scale } else { size / scale });
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InheritedText {
+    pub(crate) font_size_basis: FontSizeBasis,
     pub(crate) transform: TextTransform,
     pub(crate) letter_spacing: Length,
     pub(crate) word_spacing: Length,
@@ -3707,6 +3774,7 @@ pub(crate) struct InheritedText {
 impl Default for InheritedText {
     fn default() -> Self {
         Self {
+            font_size_basis: MEDIUM_FONT_SIZE,
             transform: TextTransform::None,
             letter_spacing: Length::px(0.0),
             word_spacing: Length::px(0.0),
@@ -3807,6 +3875,7 @@ impl Default for SharedText {
 impl InheritedText {
     fn matches_style(&self, style: &Style) -> bool {
         let Self {
+            font_size_basis,
             transform,
             letter_spacing,
             word_spacing,
@@ -3863,6 +3932,7 @@ impl InheritedText {
             && *text_indent == style.text_indent
             && *tab_size == style.tab_size
             && *family == style.font_family
+            && *font_size_basis == style.font_size_basis
             && *svg == style.svg
             && *transform == style.text_transform
             && *visibility == style.visibility
@@ -3908,6 +3978,7 @@ impl InheritedText {
         use std::hash::{Hash, Hasher};
         let mut h = crate::hashing::Fast::default();
         self.family.hash(&mut h);
+        self.font_size_basis.hash(&mut h);
         if self.font_stretch != crate::font::NORMAL_STRETCH {
             self.font_stretch.hash(&mut h);
         }
@@ -4091,6 +4162,7 @@ impl SharedText {
 
 pub(crate) fn inherited_text(style: &Style) -> InheritedText {
     InheritedText {
+        font_size_basis: style.font_size_basis,
         transform: style.text_transform,
         letter_spacing: style.letter_spacing,
         word_spacing: style.word_spacing,
@@ -7316,6 +7388,7 @@ pub(crate) struct Style {
     pub background: Color,
     pub color: Color,
     pub font_size: Length,
+    pub(crate) font_size_basis: FontSizeBasis,
     pub line_height: Length,
     // a line-height with units, which descendants inherit in pixels rather than as a factor
     pub line_height_absolute: bool,
@@ -7668,6 +7741,7 @@ impl Style {
             background: Color::transparent(),
             color: parent_color,
             font_size: Length::px(parent_font_size),
+            font_size_basis: parent_text.font_size_basis,
             line_height: parent_text.line_height,
             line_height_absolute: false,
             space_collapse: parent_text.space_collapse,
@@ -12989,6 +13063,7 @@ impl Stylesheet {
                 }
             }
         }
+        settle_font_size(&mut style, parent_font_size, &parent_text_value);
         // a line height with units is computed here, so descendants inherit the pixels
         if style.line_height_absolute {
             let font_size = style
@@ -23882,6 +23957,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "font" => {
             style.font_family = from.font_family;
             style.font_size = from.font_size;
+            style.font_size_basis = from.font_size_basis;
             style.font_weight = from.font_weight;
             style.italic = from.italic;
             style.font_stretch = from.font_stretch;
@@ -23892,7 +23968,10 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
             style.line_height_absolute = from.line_height_absolute;
         }
         "font-family" => style.font_family = from.font_family,
-        "font-size" => style.font_size = from.font_size,
+        "font-size" => {
+            style.font_size = from.font_size;
+            style.font_size_basis = from.font_size_basis;
+        }
         "font-weight" => style.font_weight = from.font_weight,
         "font-style" => style.italic = from.italic,
         "font-stretch" => style.font_stretch = from.font_stretch,
@@ -24582,6 +24661,7 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     let mut size = size_text.splitn(2, '/');
     if let Some(font_size) = size.next().and_then(parse_length) {
         style.font_size = font_size;
+        style.font_size_basis = font_size_basis(font_size, &size_text);
     }
     if let Some((height, absolute)) = size.next().and_then(parse_line_height) {
         style.line_height = height;
@@ -27639,19 +27719,18 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "font-size" => {
-            // the named sizes, with medium the 16px default, and a step down or up of 1.2
-            style.font_size = match value.trim().to_ascii_lowercase().as_str() {
-                "xx-small" => Length::px(9.0),
-                "x-small" => Length::px(10.0),
-                "small" => Length::px(13.0),
-                "medium" => Length::px(16.0),
-                "large" => Length::px(18.0),
-                "x-large" => Length::px(24.0),
-                "xx-large" => Length::px(32.0),
-                "xxx-large" => Length::px(48.0),
-                "smaller" => Length::em(1.0 / 1.2),
-                "larger" => Length::em(1.2),
-                _ => parse_length(value).unwrap_or(style.font_size),
+            // the named sizes, with medium the default, and a step down or up of 1.2
+            let value = value.trim().to_ascii_lowercase();
+            if let Some(index) = FONT_SIZE_KEYWORDS.iter().position(|name| *name == value) {
+                style.font_size = Length::px(KEYWORD_FONT_SIZES[0][index]);
+                style.font_size_basis = FontSizeBasis::Keyword(index as u8);
+            } else if let Some(size) = match value.as_str() {
+                "smaller" => Some(Length::em(1.0 / 1.2)),
+                "larger" => Some(Length::em(1.2)),
+                _ => parse_length(&value),
+            } {
+                style.font_size = size;
+                style.font_size_basis = font_size_basis(size, &value);
             }
         }
         "line-height" => {
@@ -36418,10 +36497,20 @@ mod tests {
         parent_weight: FontWeight,
     ) -> Style {
         let placed = placed(element, ancestors);
+        // a parent off the medium size had it set in pixels
+        let font_size_basis = if parent_font_size == 16.0 {
+            MEDIUM_FONT_SIZE
+        } else {
+            FontSizeBasis::Absolute
+        };
         stylesheet.style_for(StyleContext {
             parent_font_size,
             parent_color,
             parent_weight,
+            parent_text: SharedText::of(&InheritedText {
+                font_size_basis,
+                ..InheritedText::default()
+            }),
             ..context(&placed, &StyleState::default())
         })
     }

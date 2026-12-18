@@ -13497,6 +13497,28 @@ bb</pre>
     }
 
     #[test]
+    fn a_generic_monospace_family_scales_sizes_that_are_not_absolute() {
+        let resources = bundle(
+            r#"<pre id="pre">a</pre><p><code id="code">b</code></p><pre id="em" style="font-size: 120%">c</pre><pre id="px" style="font-size: 14px">d</pre><pre id="pair" style="font-family: monospace, monospace">e</pre><pre id="small" style="font-size: small">f</pre><pre id="large" style="font-size: xx-large">g</pre><pre><span id="back" style="font-family: serif">h</span></pre><div style="font-size: 20px"><code id="absolute">i</code></div><div style="font-size: 1.5em"><code id="relative">j</code></div><pre id="rem" style="font-size: 2rem">k</pre><pre id="calc" style="font-size: calc(1em)">l</pre><pre id="percent" style="font-size: calc(120%)">m</pre>
+            <pre id="out"></pre>
+            <script>
+            const ids = ['pre', 'code', 'em', 'px', 'pair', 'small', 'large', 'back', 'absolute', 'relative', 'rem', 'calc', 'percent'];
+            document.getElementById('out').textContent = ids.map((id) => getComputedStyle(document.getElementById(id)).fontSize).join(' ') + ' ' + getComputedStyle(document.getElementById('pre')).marginTop;
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "13px 13px 15.6px 14px 16px 12px 26px 16px 20px 19.5px 32px 16px 15.6px 13px"
+        );
+    }
+
+    #[test]
     fn table_cells_take_their_vertical_alignment_from_their_row_group() {
         let resources = bundle(
             r#"<table id="t" style="vertical-align: bottom"><tbody style="vertical-align: top"><tr><td id="top">top</td><td><div style="height: 40px"></div></td></tr></tbody><tbody><tr><td id="middle">mid</td><td id="cell">x</td></tr></tbody></table><div style="vertical-align: sub"><span id="loose"></span></div>
