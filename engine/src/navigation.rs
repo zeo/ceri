@@ -20458,9 +20458,7 @@ c</pre>
                 let req = builder
                     .body(request.body().to_vec())
                     .map_err(|e| NavigationError::ResourceProvider(e.to_string()))?;
-                let mut resp = self
-                    .agent
-                    .run(req)
+                let mut resp = crate::native_http::run_request(&self.agent, req)
                     .map_err(|e| NavigationError::ResourceProvider(e.to_string()))?;
                 let status = resp.status().as_u16();
                 let mut headers = BTreeMap::new();

@@ -65,9 +65,7 @@ impl NativeHttpProvider {
         let request = builder.body(request.body().to_vec()).map_err(|error| {
             NavigationError::ResourceProvider(format!("could not build HTTP request: {error}"))
         })?;
-        let mut response = self
-            .agent
-            .run(request)
+        let mut response = run_request(&self.agent, request)
             .map_err(|error| NavigationError::ResourceProvider(error.to_string()))?;
         let status = response.status().as_u16();
         let mut headers = BTreeMap::new();
@@ -120,8 +118,7 @@ pub fn request_external(
     let outgoing = builder.body(request.body().to_vec()).map_err(|error| {
         NavigationError::ResourceProvider(format!("could not build HTTP request: {error}"))
     })?;
-    let mut response = agent
-        .run(outgoing)
+    let mut response = run_request(&agent, outgoing)
         .map_err(|error| NavigationError::ResourceProvider(error.to_string()))?;
     let status = response.status().as_u16();
     let mut headers = BTreeMap::new();
@@ -161,6 +158,35 @@ impl ResourceProvider for NativeHttpProvider {
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.request_response(request).map(Some)
+    }
+}
+
+// ureq 3 leaves retries to its caller: a safe request whose connection the server had already
+// closed, as a pooled one can be, goes out once more on a fresh connection as browsers send it
+pub(crate) fn run_request(
+    agent: &Agent,
+    request: Request<Vec<u8>>,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let again = matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS").then(|| {
+        let mut copy = Request::new(request.body().clone());
+        *copy.method_mut() = request.method().clone();
+        *copy.uri_mut() = request.uri().clone();
+        *copy.headers_mut() = request.headers().clone();
+        copy
+    });
+    match (agent.run(request), again) {
+        (Err(ureq::Error::Io(error)), Some(again))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            agent.run(again)
+        }
+        (outcome, _) => outcome,
     }
 }
 
@@ -218,6 +244,64 @@ fn mime_type_for_path(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_get_whose_pooled_connection_was_closed_is_sent_again() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener should have an address");
+        // each connection answers one request and stays open as if alive, but the first is closed
+        // just after the client has taken it from the pool for its next request
+        let server = std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for (index, stream) in listener.incoming().take(2).enumerate() {
+                let mut stream = stream.expect("connection should arrive");
+                let mut reader = BufReader::new(stream.try_clone().expect("stream should clone"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n{index}").as_bytes(),
+                    )
+                    .expect("response should write");
+                if index == 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(stream);
+                } else {
+                    kept.push(stream);
+                }
+            }
+            kept
+        });
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let get = || {
+            Request::get(format!("http://{address}/"))
+                .body(Vec::new())
+                .expect("request should build")
+        };
+        let mut first = run_request(&agent, get()).expect("first request should succeed");
+        assert_eq!(
+            first.body_mut().read_to_string().expect("body should read"),
+            "0"
+        );
+        let mut second = run_request(&agent, get()).expect("second request should be sent again");
+        assert_eq!(
+            second
+                .body_mut()
+                .read_to_string()
+                .expect("body should read"),
+            "1"
+        );
+        drop(agent);
+        let _ = server.join();
+    }
 
     #[test]
     fn validates_https_base_urls_without_creating_a_listener() {
