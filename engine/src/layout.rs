@@ -1856,7 +1856,7 @@ impl<'a> Subject<'a> {
     }
 
     fn replaced(self) -> bool {
-        matches!(self.name(), "img" | "canvas" | "video") || self.svg_root().is_some()
+        matches!(self.name(), "img" | "canvas" | "video" | "audio") || self.svg_root().is_some()
     }
 
     // the node whose own state, such as a control value or focus, belongs to the box
@@ -1950,8 +1950,8 @@ impl<'a> Subject<'a> {
             }
             return items;
         }
-        // canvas and video children are fallback content for agents that cannot show them
-        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video") {
+        // canvas, video and audio children are fallback content for agents that cannot show them
+        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video" | "audio") {
             return items;
         }
         let generated_box = |pseudo: PseudoElement, content: &'a Option<String>| {
@@ -2027,7 +2027,7 @@ impl<'a> Subject<'a> {
             }
             return;
         }
-        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video") {
+        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video" | "audio") {
             return;
         }
         if let Some(content) = generated[0].as_deref() {

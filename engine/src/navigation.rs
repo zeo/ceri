@@ -13788,6 +13788,33 @@ b</code></pre>
     }
 
     #[test]
+    fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
+        let resources = bundle(
+            r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>
+            <audio id="wide" controls style="width: 500px"></audio>
+            <audio id="hidden"></audio>
+            <pre id="out"></pre>
+            <script>
+            const size = (id) => {
+              const rect = document.getElementById(id).getBoundingClientRect();
+              return rect.width + 'x' + rect.height;
+            };
+            document.getElementById('out').textContent = ['plain', 'wide', 'hidden'].map(size).join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "300x54 500x54 0x0"
+        );
+    }
+
+    #[test]
     fn list_and_heading_defaults_follow_the_direction_and_writing_mode() {
         let resources = bundle(
             r#"<style>.a { padding-left: 0 } .b { padding-right: 5px }</style>

@@ -2552,6 +2552,11 @@ fn default_tag_kind(name: &str) -> u8 {
         "body" => 2,
         "table" => 3,
         "foreignObject" => 4,
+        // replaced elements take a natural size their rules alone do not give
+        "img" => 5,
+        "canvas" => 6,
+        "video" => 7,
+        "audio" => 8,
         _ => 0,
     }
 }
@@ -12982,6 +12987,10 @@ impl Stylesheet {
                 note_moving_value(own, property, &value);
                 base_values.insert(property.to_string(), value);
             }
+        }
+        // an audio element shows its controls at chromium's size, which a width stretches alone
+        if own.is_some() && name == "audio" {
+            style.natural = Some((300.0, 54.0));
         }
         // a picture with a ratio alone takes its width from the room there is, one with neither a
         // size nor a ratio is 300 by 150, and one that has not loaded is empty

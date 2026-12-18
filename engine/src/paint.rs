@@ -11636,6 +11636,20 @@ fn paint_box_surface_with_runs(
             },
         );
     }
+    if layout_box.tag == "audio" {
+        let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
+        paint_audio_controls(
+            canvas,
+            Rect {
+                x: padding_box.x,
+                y: padding_box.y,
+                width: padding_box.width,
+                height: padding_box.height,
+            },
+            opacity,
+            content_clip,
+        );
+    }
     if let Some(scene) = &layout_box.svg {
         // blink translates an svg root to its pixel-snapped border box before it paints
         paint_svg(
@@ -12245,6 +12259,18 @@ fn paint_box_surface_multi(
                     video: (layout_box.tag == "video").then_some(layout_box.node),
                 },
             );
+        }
+    }
+    if layout_box.tag == "audio" {
+        let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
+        let content = Rect {
+            x: padding_box.x,
+            y: padding_box.y,
+            width: padding_box.width,
+            height: padding_box.height,
+        };
+        for &clip in content_clips.as_slice() {
+            paint_audio_controls(canvas, content, opacity, Some(clip));
         }
     }
     if let Some(scene) = &layout_box.svg {
@@ -13460,6 +13486,39 @@ fn paint_scrollbars(
     }
     if let Some(corner) = corner {
         canvas.fill_shape(Shape::square(corner), &solid(track_color), clip);
+    }
+}
+
+// chromium's audio controls with nothing loaded: a pill holding an empty timeline and the
+// menu's three dots
+fn paint_audio_controls(canvas: &mut Canvas, rect: Rect, opacity: f32, clip: Option<Rect>) {
+    let solid = |color: Color| Paint::Solid(color.scale_alpha(opacity));
+    let round = |rect: Rect, radius: f32| Shape::from_rect(rect, [(radius, radius); 4]);
+    let pill = rect.height.min(rect.width) / 2.0;
+    canvas.fill_shape(
+        round(rect, pill),
+        &solid(Color::opaque(241, 243, 244)),
+        clip,
+    );
+    let timeline = Rect {
+        x: rect.x + 26.0,
+        y: rect.y + rect.height / 2.0 - 2.0,
+        width: (rect.width - 84.0).max(0.0),
+        height: 4.0,
+    };
+    canvas.fill_shape(
+        round(timeline, 2.0),
+        &solid(Color::opaque(192, 194, 195)),
+        clip,
+    );
+    for row in [-5.0, 0.0, 5.0] {
+        let dot = Rect {
+            x: rect.x + rect.width - 28.0,
+            y: rect.y + rect.height / 2.0 + row - 2.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        canvas.fill_shape(round(dot, 2.0), &solid(Color::BLACK), clip);
     }
 }
 
