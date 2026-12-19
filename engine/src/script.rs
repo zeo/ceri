@@ -88,6 +88,7 @@ mod p384;
 mod parser;
 mod path2d;
 mod pattern;
+mod pattern_binary;
 mod pattern_unicode;
 mod perf_observers;
 mod promises;

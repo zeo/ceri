@@ -95,6 +95,7 @@ enum Property {
     Diacritic,
     Category(super::pattern_unicode::Category),
     Script(super::pattern_unicode::Script),
+    Binary(&'static [(u32, u32)]),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -473,6 +474,7 @@ fn property_ranges(property: Property, negated: bool) -> Vec<(u32, u32)> {
         Property::Diacritic => super::pattern_unicode::diacritic_ranges(),
         Property::Category(category) => super::pattern_unicode::category_ranges(category),
         Property::Script(script) => super::pattern_unicode::script_ranges(script),
+        Property::Binary(ranges) => ranges.to_vec(),
         _ => {
             let mut out = Vec::new();
             let mut in_run = false;
@@ -1437,7 +1439,9 @@ impl<'a> Parser<'a> {
                 Some(category) => Ok(Property::Category(category)),
                 None => match super::pattern_unicode::parse_script(name) {
                     Some(script) => Ok(Property::Script(script)),
-                    None => Err(syntax(format!("Invalid property name {name}"))),
+                    None => super::pattern_binary::binary_property(name)
+                        .map(Property::Binary)
+                        .ok_or_else(|| syntax(format!("Invalid property name {name}"))),
                 },
             },
         }
@@ -3312,6 +3316,7 @@ fn has_property(property: Property, value: u32) -> bool {
         Property::Diacritic => super::pattern_unicode::is_diacritic(value),
         Property::Category(category) => super::pattern_unicode::matches_category(category, value),
         Property::Script(script) => super::pattern_unicode::matches_script(script, value),
+        Property::Binary(ranges) => in_table(ranges, value),
     }
 }
 
@@ -3548,6 +3553,18 @@ mod tests {
             whole(r"\P{Dia}+", "u", "\u{300}ab\u{b4}"),
             Some("ab".to_string())
         );
+        assert_eq!(
+            whole(
+                r"([^\p{White_Space}\p{Pattern_Syntax}]*)",
+                "yu",
+                "plural{one"
+            ),
+            Some("plural".to_string())
+        );
+        assert_eq!(whole(r"\P{Cased}+", "u", "ab12CD"), Some("12".to_string()));
+        assert_eq!(whole(r"\p{Pat_Syn}+", "u", "a{}b"), Some("{}".to_string()));
+        assert_eq!(whole(r"\p{Math}+", "u", "x+=y"), Some("+=".to_string()));
+        assert_eq!(whole(r"\p{Cased}", "u", "1"), None);
         assert_eq!(
             whole(r"[\p{Dia}--\p{ASCII}]+", "v", "^`\u{a8}\u{b8}x"),
             Some("\u{a8}\u{b8}".to_string())
