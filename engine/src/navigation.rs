@@ -14073,6 +14073,37 @@ b</code></pre>
     }
 
     #[test]
+    fn vw_leaves_out_the_scrollbar_only_when_the_root_always_keeps_its_gutter() {
+        let width = |root: &str| {
+            let mut browser = Browser::new(bundle(&format!(
+                r#"<style>html {{ {root} }} body {{ margin: 0 }} #half {{ width: 50vw; height: 2000px }}</style>
+                <div id="half"></div>"#
+            )));
+            browser.set_viewport(
+                Size {
+                    width: 400.0,
+                    height: 300.0,
+                },
+                1.0,
+            );
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            browser
+                .evaluate_script("document.getElementById('half').getBoundingClientRect().width")
+                .expect("geometry should read")
+        };
+        assert_eq!(
+            [
+                width("overflow-y: scroll"),
+                width("scrollbar-gutter: stable"),
+                width("overflow: auto")
+            ],
+            ["192.5", "192.5", "200"]
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

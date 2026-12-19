@@ -2616,6 +2616,7 @@ pub fn layout_with_state(
         grid_tracks: None,
     };
     // the root element's scrollbar styles draw the viewport's bars
+    let mut root_keeps_gutter = false;
     if let Some(html) = document.document_element() {
         let font_size = root_font;
         let style = stylesheet.style_for(Subject::new(document, html).style_context(
@@ -2628,6 +2629,7 @@ pub fn layout_with_state(
             },
             style_state,
         ));
+        root_keeps_gutter = style.scrollbar_gutter || style.overflow_axes()[1] == Overflow::Scroll;
         // the viewport scrolls whatever the root's own overflow
         let style = Style {
             overflow: Overflow::Auto,
@@ -2662,7 +2664,8 @@ pub fn layout_with_state(
     flush_child_shifts(&mut root, (0.0, 0.0));
     finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
     // a classic vertical scrollbar takes its width from the initial and fixed containing
-    // blocks, while vw, resolved from the layout environment, keeps the whole viewport
+    // blocks; vw keeps the whole viewport unless the root always holds the bar's gutter, as
+    // chromium 145 has it
     let mut effective_viewport = viewport;
     if let Some(bar) = scrollbar_metrics(&root).vertical_track {
         let scrollport = Size {
@@ -2670,6 +2673,13 @@ pub fn layout_with_state(
             ..viewport
         };
         effective_viewport = scrollport;
+        let _gutter_units = root_keeps_gutter.then(|| {
+            crate::css::use_layout_environment(crate::css::LayoutEnvironment {
+                viewport: scrollport,
+                root_font_size: root_font,
+                root_line_height,
+            })
+        });
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
         root.children = layout_document_children(
             document,
