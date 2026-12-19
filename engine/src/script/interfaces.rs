@@ -727,7 +727,11 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGSVGElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("createSVGRect", Method(0)),
+            ("createSVGPoint", Method(0)),
+            ("createSVGMatrix", Method(0)),
+        ],
     },
     Interface {
         name: "SVGGeometryElement",
@@ -4101,6 +4105,16 @@ impl ScriptRuntime {
             }
             ("startViewTransition", Access::Call) => self.start_view_transition(first.clone())?,
             ("getBBox", Access::Call) => self.svg_bounding_box(node),
+            // svg's own rect, point and matrix types are the geometry interfaces today
+            ("createSVGRect" | "createSVGPoint" | "createSVGMatrix", Access::Call) => {
+                let constructor = match member.name() {
+                    "createSVGRect" => "DOMRect",
+                    "createSVGPoint" => "DOMPoint",
+                    _ => "DOMMatrix",
+                };
+                let constructor = self.lookup_global(constructor).unwrap_or(Value::Undefined);
+                self.construct(constructor, Vec::new(), None)?
+            }
             ("execCommand", Access::Call) => {
                 let command = self.coerce_string(first.clone())?;
                 let value = match arguments.get(2).cloned() {

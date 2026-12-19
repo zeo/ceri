@@ -26124,6 +26124,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let mut pending_space = false;
     let mut line_has_content = false;
     let mut flex_items = 0_usize;
+    // floats at their widest sit side by side with the line they float beside
+    let mut floats_on_line = false;
     // where the text of a flex item began, and its widest line once a br has ended one
     let mut text_start = 0.0;
     let mut broken: Option<f32> = None;
@@ -26218,6 +26220,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     continue;
                 }
                 let child_display = child_style.display;
+                let floating = child_style.float != Float::None;
+                let clears = child_style.clear != crate::css::Clear::None;
+                let keeps_clear = establishes_formatting_context(&child_style);
                 // a line break ends the line the content so far sat on
                 if child.name() == "br" && child_display != Display::None && !row_flex {
                     widest_block = widest_block.max(inline);
@@ -26264,6 +26269,38 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 };
                 if child_display != Display::None {
                     indent = 0.0;
+                }
+                if !minimum && keeps_lines && floating {
+                    if clears && floats_on_line {
+                        widest_block = widest_block.max(inline);
+                        inline = 0.0;
+                        line_has_content = false;
+                    }
+                    inline += width;
+                    floats_on_line = true;
+                    continue;
+                }
+                // a block after floats ends their line, and one that keeps clear of them sits
+                // beside them
+                if std::mem::take(&mut floats_on_line)
+                    && !matches!(
+                        child_display,
+                        Display::Inline
+                            | Display::InlineBlock
+                            | Display::InlineFlex
+                            | Display::InlineGrid
+                    )
+                {
+                    let beside = if keeps_clear {
+                        inline + width
+                    } else {
+                        inline.max(width)
+                    };
+                    widest_block = widest_block.max(beside);
+                    inline = 0.0;
+                    pending_space = false;
+                    line_has_content = false;
+                    continue;
                 }
                 let side_by_side = if wraps_to_min {
                     nowrap_row

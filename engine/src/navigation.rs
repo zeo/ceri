@@ -13972,6 +13972,49 @@ b</code></pre>
     }
 
     #[test]
+    fn floats_at_their_widest_sit_beside_each_other_and_their_line() {
+        let resources = bundle(
+            r#"<style>body { margin: 0; font: 16px sans-serif } .f { float: left; height: 10px }</style>
+            <div id="pair" style="float: left"><div class="f" style="width: 100px"></div><div class="f" style="width: 50px"></div></div>
+            <div id="media" style="float: left; clear: both"><div class="f" style="width: 60px"></div><div style="overflow: hidden; width: 40px; height: 10px"></div></div>
+            <div id="cleared" style="float: left; clear: both"><div class="f" style="width: 40px"></div><div class="f" style="clear: left; width: 70px"></div></div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "['pair', 'media', 'cleared'].map((id) => document.getElementById(id).getBoundingClientRect().width).join(' ')"
+                )
+                .expect("geometry should read"),
+            "150 100 70"
+        );
+    }
+
+    #[test]
+    fn an_svg_root_makes_the_rects_points_and_matrices_feature_tests_look_for() {
+        let resources = bundle(r#"<svg id="root"></svg>"#);
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                    const rect = svg.createSVGRect();
+                    rect.width = 5;
+                    [!!svg.createSVGRect, rect.width, svg.createSVGPoint().x, svg.createSVGMatrix().a,
+                      'createSVGRect' in document.createElementNS('http://www.w3.org/2000/svg', 'g')].join(' ')"
+                )
+                .expect("svg factories should answer"),
+            "true 5 0 1 false"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>
