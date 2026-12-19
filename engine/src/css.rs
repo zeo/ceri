@@ -1885,7 +1885,7 @@ impl TermsList {
         Self(TERMS_LISTS.with(|lists| lists.borrow_mut().insert(&key, Rc::from(terms))))
     }
 
-    fn terms(self) -> Rc<[LengthTerms]> {
+    pub(crate) fn terms(self) -> Rc<[LengthTerms]> {
         TERMS_LISTS
             .with(|lists| lists.borrow().get(self.0))
             .unwrap_or_else(|| Rc::from(Vec::new()))

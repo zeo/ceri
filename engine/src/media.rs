@@ -195,23 +195,40 @@ enum Feature {
     Always(bool),
 }
 
+// a length in a media feature, with calc(), min(), max() and clamp() too; em and rem take the
+// initial font size, and units that need an element or the viewport don't parse
 fn parse_dimension(value: &str) -> Option<f32> {
-    let value = value.trim().to_ascii_lowercase();
-    if value == "0" {
-        return Some(0.0);
+    use crate::css::{Length, LengthTerms};
+    let value = value.trim();
+    if value.parse::<f32>().is_ok_and(|number| number != 0.0) {
+        return None;
     }
-    let split = value
-        .find(|character: char| {
-            !(character.is_ascii_digit() || matches!(character, '.' | '-' | '+'))
-        })
-        .unwrap_or(value.len());
-    let number = value[..split].parse::<f32>().ok()?;
-    let scale = match &value[split..] {
-        "px" => 1.0,
-        "em" | "rem" => 16.0,
-        _ => return None,
+    let px = |terms: LengthTerms| {
+        let LengthTerms { px, em, rem, .. } = terms;
+        (terms
+            == LengthTerms {
+                px,
+                em,
+                rem,
+                ..LengthTerms::default()
+            })
+        .then_some(px + (em + rem) * 16.0)
     };
-    let size = number * scale;
+    let size = match crate::css::parse_length(value)? {
+        Length::Clamp(list) => match *list.terms() {
+            [minimum, preferred, maximum] => px(minimum)?.max(px(preferred)?.min(px(maximum)?)),
+            _ => return None,
+        },
+        Length::Smallest(list) => match *list.terms() {
+            [first, second] => px(first)?.min(px(second)?),
+            _ => return None,
+        },
+        Length::Largest(list) => match *list.terms() {
+            [first, second] => px(first)?.max(px(second)?),
+            _ => return None,
+        },
+        length => px(length.as_terms()?)?,
+    };
     size.is_finite().then_some(size)
 }
 
@@ -599,6 +616,15 @@ mod tests {
         assert!(matches("(min-aspect-ratio: 4/3)"));
         assert!(!matches("(not (hover)) or (max-width: 10px)"));
         assert!(!matches("(unknown-feature: 1)"));
+        assert!(matches("(width >= calc(40rem + 120px))"));
+        assert!(!matches("(width < calc(50rem))"));
+        assert!(matches("(min-width: min(50em, 2000px))"));
+        assert!(matches(
+            "(calc(100px * 2) <= width <= clamp(1px, 900px, 2000px))"
+        ));
+        assert!(!matches("(width >= max(10px, 801px))"));
+        assert!(!matches("(min-width: 400)"));
+        assert!(!matches("(min-width: 50%)"));
         assert!(matches(
             "only screen and ((prefers-reduced-motion: no-preference) and (pointer: fine))"
         ));
