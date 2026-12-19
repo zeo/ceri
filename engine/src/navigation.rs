@@ -14104,6 +14104,25 @@ b</code></pre>
     }
 
     #[test]
+    fn a_box_sized_to_its_text_rounds_up_to_a_64th_of_a_pixel() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>span { display: inline-block; font: 16px serif; letter-spacing: 0.013px }</style>
+            <span id="a">AB</span><div style="display: flex"><b id="b" style="letter-spacing: 0.013px">AB AB</b></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "['a', 'b'].map((id) => document.getElementById(id).getBoundingClientRect().width * 64).join(' ')"
+                )
+                .expect("geometry should read"),
+            "1538 3845"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

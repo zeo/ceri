@@ -12771,6 +12771,20 @@ fn text_extents(
     font_size: f32,
     measure: &dyn Fn(&str) -> f32,
 ) -> (f32, f32) {
+    // blink takes a shaped run's width up to the next 1/64 of a device pixel, so a box sized
+    // to its text never comes out narrower than the text it then lays out
+    let scale = crate::font::device_scale();
+    let snapped = |width: f32| ((width * scale * 64.0 - 1e-3).ceil() / 64.0 / scale).max(0.0);
+    let (narrowest, widest) = shaped_extents(value, text, font_size, measure);
+    (snapped(narrowest), snapped(widest))
+}
+
+fn shaped_extents(
+    value: &str,
+    text: &InheritedText,
+    font_size: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> (f32, f32) {
     let preserve = matches!(
         text.space_collapse,
         SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
