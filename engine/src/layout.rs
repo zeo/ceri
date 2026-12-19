@@ -32726,7 +32726,6 @@ fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
         && !establishes_formatting_context(style)
         && !(style.display == Display::ListItem && style.list_inside)
         && node.document.document_element() != Some(node.node)
-        && node.document.shadow_root(node.node).is_none()
         && node.svg_root().is_none()
         && !matches!(
             node.name(),
@@ -32757,13 +32756,13 @@ fn scan_leading_children(
     styles: (&Stylesheet, &StyleState),
 ) -> LeadingScan {
     let (stylesheet, style_state) = styles;
-    let raw = node.document.children(node.node);
+    let raw = node.document.flat_children(node.node);
     let mut margin = MarginCollapse::default();
     let mut any = false;
     let mut all_self_collapsing = true;
     let mut had_in_flow_block = false;
     let mut parent: Option<ParentStyle> = None;
-    for &child_id in raw {
+    for &child_id in raw.iter() {
         match node.document.kind(child_id) {
             Some(crate::dom::NodeKind::Text(text))
                 if text.is_empty()

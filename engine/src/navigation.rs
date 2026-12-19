@@ -14123,6 +14123,30 @@ b</code></pre>
     }
 
     #[test]
+    fn margins_collapse_through_a_shadow_host_and_its_shadow_tree() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } div { border-top: 1px solid } x-s { display: block; margin-top: 8px } h1 { margin: 16px 0; font-size: 20px }</style>
+            <div><x-s id="empty"></x-s><h1>a</h1></div>
+            <div><x-s id="full"></x-s><h1>b</h1></div>
+            <script>
+            document.getElementById('empty').attachShadow({ mode: 'open' }).innerHTML = '<!---->';
+            document.getElementById('full').attachShadow({ mode: 'open' }).innerHTML = '<p style="margin: 20px 0; line-height: 18px">c</p>';
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "[...document.querySelectorAll('h1')].map((h) => h.getBoundingClientRect().y - h.parentElement.getBoundingClientRect().y).join(' ')"
+                )
+                .expect("geometry should read"),
+            "17 59"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>
