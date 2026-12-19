@@ -13949,6 +13949,29 @@ b</code></pre>
     }
 
     #[test]
+    fn a_narrow_table_cell_width_never_takes_its_column_below_the_content() {
+        let resources = bundle(
+            r#"<table style="width: 400px" cellspacing="0" cellpadding="0">
+              <tr><td>wide</td><td id="narrow" style="width: 1px; white-space: nowrap">kept whole</td></tr>
+            </table>
+            <span id="text" style="white-space: nowrap">kept whole</span>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "document.getElementById('narrow').getBoundingClientRect().width
+                      === document.getElementById('text').getBoundingClientRect().width"
+                )
+                .expect("geometry should read"),
+            "true"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

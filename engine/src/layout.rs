@@ -23890,7 +23890,7 @@ fn resolve_table_column_widths(
     }
 
     let row_count = structure.rows.len();
-    let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool| {
+    let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool, own_width: bool| {
         let width = intrinsic_width(
             MaxContentInput {
                 node: cell.node,
@@ -23899,7 +23899,7 @@ fn resolve_table_column_widths(
                 parent: child_parent.clone(),
                 containing_width: effective_content_width,
                 containing_height: None,
-                own_width: !cell.style.width.has_percent(),
+                own_width,
                 definite: true,
                 pre_style: None,
             },
@@ -23937,8 +23937,14 @@ fn resolve_table_column_widths(
         };
         let mut row_auto = Vec::with_capacity(range.len());
         for cell in &grid.cells[range] {
-            let minimum = intrinsic(cell, true);
-            let maximum = intrinsic(cell, false);
+            let own_width = !cell.style.width.has_percent();
+            // a cell's width is a floor on its column and never takes it below the content
+            let minimum = if own_width && cell.style.width != Length::Auto {
+                intrinsic(cell, true, true).max(intrinsic(cell, true, false))
+            } else {
+                intrinsic(cell, true, own_width)
+            };
+            let maximum = intrinsic(cell, false, own_width);
             let percent_share = if cell.columns == 1 && cell.style.width.has_percent() {
                 let at = |basis: f32| cell.style.width.resolve(basis, font_size).unwrap_or(0.0);
                 at(1.0) - at(0.0)
