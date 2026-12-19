@@ -30347,6 +30347,16 @@ impl TextPlacer {
         let visible = visible_cow.as_ref();
         let word_width = self.measure(visible);
         let source_len = source_text.encode_utf16().count();
+        // an inline-block or replaced element breaks like an object replacement character: the
+        // line may end after it whatever text follows
+        let breakable = breakable
+            || self.context.text.wrap
+                && line
+                    .fragments
+                    .iter()
+                    .rev()
+                    .find(|fragment| fragment.edge.is_none())
+                    .is_some_and(|fragment| fragment.atomic.is_some());
         if line.balance.is_some() {
             self.place_balanced(
                 word,
@@ -31084,7 +31094,9 @@ fn append_atomic(
             ),
             None => measure_text(" ", context.text.family, context.font_size, font, 0.0),
         } + line.trailing_word_spacing;
-        if !line.overflows(line.used + space + outer_width, context.content_width) {
+        if !context.text.wrap
+            || !line.overflows(line.used + space + outer_width, context.content_width)
+        {
             // a space left by text after a closed element stays outside that element
             let at = line.trailing_space_at.min(line.fragments.len());
             let own_text = line
@@ -31142,7 +31154,10 @@ fn append_atomic(
             line.used += space;
         }
     }
-    if line.has_content() && line.overflows(line.used + outer_width, context.content_width) {
+    if context.text.wrap
+        && line.has_content()
+        && line.overflows(line.used + outer_width, context.content_width)
+    {
         wrap_line(
             line,
             text,

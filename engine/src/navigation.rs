@@ -13922,6 +13922,33 @@ b</code></pre>
     }
 
     #[test]
+    fn lines_break_after_an_inline_block_unless_white_space_keeps_them_whole() {
+        let resources = bundle(
+            r#"<style>
+            body { margin: 0; width: 300px }
+            .box { display: inline-block; width: 300px }
+            </style>
+            <div>a<span class="box">x</span><span id="wrapped">.</span></div>
+            <div style="white-space: nowrap">a<span class="box" id="kept">x</span><span id="after">b</span></div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const at = (id) => document.getElementById(id).getBoundingClientRect();
+                    const box = document.querySelector('.box').getBoundingClientRect();
+                    [at('wrapped').x, at('wrapped').top > box.top, at('kept').x > 0,
+                      at('after').x > 300].join(' ')"
+                )
+                .expect("geometry should read"),
+            "0 true true true"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

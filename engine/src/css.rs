@@ -26428,7 +26428,10 @@ center { text-align: -webkit-center }
 summary { display: block }
 details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside }
 details[open] > summary:first-of-type { list-style-type: disclosure-open }
-th, caption { text-align: center }
+th { text-align: center }
+caption { text-align: -webkit-center }
+marquee { display: inline-block; overflow: hidden; width: -webkit-fill-available }
+slot { display: contents }
 ul, ol, menu { padding-inline-start: 40px }
 ul, menu { list-style-type: disc }
 ol { list-style-type: decimal }
