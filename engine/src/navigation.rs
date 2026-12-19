@@ -13815,6 +13815,35 @@ b</code></pre>
     }
 
     #[test]
+    fn colors_inside_gradients_filters_and_text_shadows_compute_to_rgb() {
+        let resources = bundle(
+            r#"<style>
+            #painted {
+              color: #123;
+              background-image: linear-gradient(to right, Red,#00f8 40%), url("a, b.png");
+              text-shadow: red 1px 2px, 0 0 3px;
+              filter: blur(2px) drop-shadow(hsl(0 100% 50% / .5) 1px 1px);
+              mask-image: radial-gradient(circle, currentcolor, transparent);
+            }
+            </style>
+            <div id="painted">painted</div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const style = getComputedStyle(document.getElementById('painted'));
+                    [style.backgroundImage.replace(/url\\([^)]*\\)/, 'url'), style.textShadow, style.filter, style.maskImage].join(' | ')"
+                )
+                .expect("styles should read"),
+            "linear-gradient(to right, rgb(255, 0, 0), rgba(0, 0, 255, 0.533) 40%), url | rgb(255, 0, 0) 1px 2px 0px, rgb(17, 34, 51) 0px 0px 3px | blur(2px) drop-shadow(rgba(255, 0, 0, 0.5) 1px 1px 0px) | radial-gradient(circle, rgb(17, 34, 51), rgba(0, 0, 0, 0))"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

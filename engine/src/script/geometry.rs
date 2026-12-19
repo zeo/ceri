@@ -1120,6 +1120,146 @@ fn resolved_color(property: &str, value: &str, color: crate::Color) -> Option<St
     crate::css::parse_color_with_current(value, color).map(color_text)
 }
 
+// properties whose colors sit among other values, each of which getComputedStyle gives as rgb()
+const EMBEDDED_COLORS: &[&str] = &[
+    "background-image",
+    "border-image-source",
+    "mask-image",
+    "list-style-image",
+    "filter",
+    "backdrop-filter",
+    "text-shadow",
+];
+
+fn resolved_colors_in(property: &str, value: &str, color: crate::Color) -> Option<String> {
+    if !EMBEDDED_COLORS.contains(&property) || value == "none" {
+        return None;
+    }
+    let recolored = legacy_colors_resolved(value, color);
+    Some(match property {
+        "text-shadow" => crate::css::split_top_level(&recolored)
+            .into_iter()
+            .map(|shadow| color_first(shadow, Some(color_text(color)), 3))
+            .collect::<Vec<_>>()
+            .join(", "),
+        "filter" | "backdrop-filter" => {
+            let mut out = String::new();
+            let mut rest = recolored.as_str();
+            while let Some(at) = rest.find("drop-shadow(") {
+                let open = at + "drop-shadow".len();
+                let close = open + closing_paren(&rest[open..]);
+                out.push_str(&rest[..=open]);
+                out.push_str(&color_first(&rest[open + 1..close - 1], None, 3));
+                out.push(')');
+                rest = &rest[close..];
+            }
+            out.push_str(rest);
+            out
+        }
+        _ => recolored,
+    })
+}
+
+// a shadow's color ahead of its lengths, the way chromium serializes one, with the lengths it
+// leaves out given as zero
+fn color_first(shadow: &str, current: Option<String>, lengths: usize) -> String {
+    let (numbers, colors): (Vec<&str>, Vec<&str>) = crate::css::split_words(shadow.trim())
+        .into_iter()
+        .partition(|word| {
+            word.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        });
+    let mut numbers = numbers
+        .into_iter()
+        .map(|number| {
+            if number == "0" {
+                "0px".to_string()
+            } else {
+                number.to_string()
+            }
+        })
+        .collect::<Vec<_>>();
+    while numbers.len() < lengths {
+        numbers.push("0px".to_string());
+    }
+    let color = colors.first().map(|color| color.to_string()).or(current);
+    color
+        .into_iter()
+        .chain(numbers)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// the index just past the parenthesis that closes the one a text starts with
+fn closing_paren(text: &str) -> usize {
+    let mut depth = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+// the named, hex, rgb, hsl and hwb colors of a value in rgb() form, currentcolor among them; urls
+// and the other color functions stay as written
+fn legacy_colors_resolved(value: &str, current: crate::Color) -> String {
+    let color_of = |text: &str| crate::css::parse_color_with_current(text, current).map(color_text);
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(first) = rest.chars().next() {
+        if first == '#' {
+            let end = 1 + rest[1..]
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(rest.len() - 1);
+            out.push_str(&color_of(&rest[..end]).unwrap_or_else(|| rest[..end].to_string()));
+            rest = &rest[end..];
+        } else if first.is_ascii_alphabetic() || first == '-' {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if rest[end..].starts_with('(') {
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "rgb" | "rgba" | "hsl" | "hsla" | "hwb"
+                ) {
+                    let close = end + closing_paren(&rest[end..]);
+                    out.push_str(
+                        &color_of(&rest[..close]).unwrap_or_else(|| rest[..close].to_string()),
+                    );
+                    rest = &rest[close..];
+                } else if name.to_ascii_lowercase().ends_with("gradient")
+                    || name.eq_ignore_ascii_case("drop-shadow")
+                {
+                    out.push_str(&rest[..=end]);
+                    rest = &rest[end + 1..];
+                } else {
+                    let close = end + closing_paren(&rest[end..]);
+                    out.push_str(&rest[..close]);
+                    rest = &rest[close..];
+                }
+            } else {
+                out.push_str(&color_of(name).unwrap_or_else(|| name.to_string()));
+                rest = &rest[end..];
+            }
+        } else if first == ',' {
+            out.push_str(", ");
+            rest = rest[1..].trim_start();
+        } else {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    out
+}
+
 // the svg lengths that take a bare number as pixels
 fn svg_length(property: &str, value: &str) -> Option<String> {
     matches!(
@@ -2959,8 +3099,9 @@ impl ScriptRuntime {
             values.entry(property).or_insert(value);
         }
         for (property, value) in values.iter_mut() {
-            if let Some(resolved) =
-                resolved_color(property, value, style.color).or_else(|| svg_length(property, value))
+            if let Some(resolved) = resolved_color(property, value, style.color)
+                .or_else(|| svg_length(property, value))
+                .or_else(|| resolved_colors_in(property, value, style.color))
             {
                 *value = resolved;
             }
@@ -3312,6 +3453,15 @@ impl ScriptRuntime {
                 .and_then(|color| crate::css::parse_color(&color))
                 .unwrap_or(crate::Color::BLACK);
             if let Some(resolved) = resolved_color(property, &value, color) {
+                value = resolved;
+            }
+        }
+        if EMBEDDED_COLORS.contains(&property) {
+            let color = self
+                .computed_single_property(node, "color")
+                .and_then(|color| crate::css::parse_color(&color))
+                .unwrap_or(crate::Color::BLACK);
+            if let Some(resolved) = resolved_colors_in(property, &value, color) {
                 value = resolved;
             }
         }
