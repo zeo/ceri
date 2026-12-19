@@ -17825,9 +17825,12 @@ struct PseudoSnapshotTarget<'a> {
     lang: Option<&'a str>,
 }
 
+// a generated ::before or ::after is the element's first or last child, so its own counter
+// operations run at the children's depth and only when it does generate a box
 fn eval_generated_pseudo_snapshot(
     target: &PseudoSnapshotTarget<'_>,
-    counters: &CounterSnapshotMap,
+    scopes: &mut Vec<(usize, String, i32)>,
+    depth: usize,
     pseudo: PseudoElement,
     quote_depth: &mut usize,
 ) -> Option<String> {
@@ -17849,20 +17852,64 @@ fn eval_generated_pseudo_snapshot(
             quote_depth,
         )
     };
+    let ops = target.stylesheet.style_for_rc(ctx.clone()).counter_ops;
+    let mut applied = scopes.clone();
+    if let Some(ops) = ops {
+        apply_counter_ops(&mut applied, &ops.data(), depth);
+    }
+    let values = counter_values(&applied);
     match target.stylesheet.evaluate_content_with_quotes(
         ctx,
-        &|name| {
-            counters
-                .get(&target.node)
-                .and_then(|c| c.get(name))
-                .cloned()
-                .unwrap_or_default()
-        },
+        &|name| values.get(name).cloned().unwrap_or_default(),
         &mut quote_fn,
     ) {
-        ContentResult::Text(text) => Some(text),
+        ContentResult::Text(text) => {
+            *scopes = applied;
+            Some(text)
+        }
         ContentResult::Normal | ContentResult::None => None,
     }
+}
+
+fn apply_counter_ops(
+    scopes: &mut Vec<(usize, String, i32)>,
+    ops: &crate::css::CounterOpsData,
+    depth: usize,
+) {
+    for op in &ops.reset {
+        if let Some(existing) = scopes
+            .iter_mut()
+            .rev()
+            .find(|(d, n, _)| *d == depth && *n == op.name)
+        {
+            existing.2 = op.value;
+        } else {
+            scopes.push((depth, op.name.clone(), op.value));
+        }
+    }
+    for op in &ops.set {
+        if let Some(existing) = scopes.iter_mut().rev().find(|(_, n, _)| *n == op.name) {
+            existing.2 = op.value;
+        } else {
+            scopes.push((depth, op.name.clone(), op.value));
+        }
+    }
+    for op in &ops.increment {
+        if let Some(existing) = scopes.iter_mut().rev().find(|(_, n, _)| *n == op.name) {
+            existing.2 = existing.2.saturating_add(op.value);
+        } else {
+            scopes.push((depth, op.name.clone(), op.value));
+        }
+    }
+}
+
+fn counter_values(scopes: &[(usize, String, i32)]) -> std::collections::BTreeMap<String, Vec<i32>> {
+    let mut values: std::collections::BTreeMap<String, Vec<i32>> =
+        std::collections::BTreeMap::new();
+    for (_, name, value) in scopes {
+        values.entry(name.clone()).or_default().push(*value);
+    }
+    values
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17888,41 +17935,11 @@ fn walk_css_counters(
         .element(node)
         .and_then(|el| el.attr("lang").or_else(|| el.attr("xml:lang")));
     let effective_lang = own_lang.or(inherited_lang);
-    if let Some(ops_handle) = style.counter_ops {
-        let ops = ops_handle.data();
-        for op in &ops.reset {
-            if let Some(existing) = scopes
-                .iter_mut()
-                .rev()
-                .find(|(d, n, _)| *d == parent_depth && *n == op.name)
-            {
-                existing.2 = op.value;
-            } else {
-                scopes.push((parent_depth, op.name.clone(), op.value));
-            }
-        }
-        for op in &ops.set {
-            if let Some(existing) = scopes.iter_mut().rev().find(|(_, n, _)| *n == op.name) {
-                existing.2 = op.value;
-            } else {
-                scopes.push((parent_depth, op.name.clone(), op.value));
-            }
-        }
-        for op in &ops.increment {
-            if let Some(existing) = scopes.iter_mut().rev().find(|(_, n, _)| *n == op.name) {
-                existing.2 = existing.2.saturating_add(op.value);
-            } else {
-                scopes.push((parent_depth, op.name.clone(), op.value));
-            }
-        }
+    if let Some(ops) = style.counter_ops {
+        apply_counter_ops(scopes, &ops.data(), parent_depth);
     }
     if !scopes.is_empty() {
-        let mut entry: std::collections::BTreeMap<String, Vec<i32>> =
-            std::collections::BTreeMap::new();
-        for (_, name, value) in scopes.iter() {
-            entry.entry(name.clone()).or_default().push(*value);
-        }
-        out.insert(node, entry);
+        out.insert(node, counter_values(scopes));
     }
     let font_size = style
         .font_size
@@ -17946,12 +17963,18 @@ fn walk_css_counters(
         element_quotes: style.quotes,
         lang: effective_lang,
     };
+    let before_children = scopes.len();
     let before = may_gen
         .then(|| {
-            eval_generated_pseudo_snapshot(&snap_target, out, PseudoElement::Before, quote_depth)
+            eval_generated_pseudo_snapshot(
+                &snap_target,
+                scopes,
+                parent_depth + 1,
+                PseudoElement::Before,
+                quote_depth,
+            )
         })
         .flatten();
-    let before_children = scopes.len();
     for child in document.element_children(node) {
         walk_css_counters(
             document,
@@ -17967,12 +17990,18 @@ fn walk_css_counters(
             content_out,
         );
     }
-    scopes.truncate(before_children);
     let after = may_gen
         .then(|| {
-            eval_generated_pseudo_snapshot(&snap_target, out, PseudoElement::After, quote_depth)
+            eval_generated_pseudo_snapshot(
+                &snap_target,
+                scopes,
+                parent_depth + 1,
+                PseudoElement::After,
+                quote_depth,
+            )
         })
         .flatten();
+    scopes.truncate(before_children);
     if before.is_some() || after.is_some() {
         content_out.insert(node, [before, after]);
     }
@@ -34985,6 +35014,35 @@ mod tests {
             runs.extend(collect_text_runs(child));
         }
         runs
+    }
+
+    #[test]
+    fn counters_step_on_the_generated_boxes_that_declare_them() {
+        let document = Document::parse_markup(
+            "<style>code { counter-reset: line; display: block } \
+             .l::after { content: counter(line); counter-increment: line } \
+             ol { counter-reset: x } li::before { counter-increment: x 2; content: counter(x) '.' } \
+             .n::before { content: counter(line) } \
+             .off::after { content: none; counter-increment: line 50 }</style>\
+             <code><span class=l>a</span><span class=off></span><span class=l>b</span></code>\
+             <ol><li>x</li><li>y</li></ol><div class=n></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let text: Vec<String> = collect_text_runs(&result.root)
+            .into_iter()
+            .map(|run| run.text)
+            .collect();
+        // the list markers count list-item on their own
+        assert_eq!(text.join(" "), "a 1 b 2 2. x 1.  4. y 2.  2");
     }
 
     #[test]
