@@ -275,6 +275,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("lighting-color", "rgb(255, 255, 255)"),
     ("content", "normal"),
     ("will-change", "auto"),
+    ("unicode-bidi", "normal"),
     ("user-select", "auto"),
     ("object-fit", "fill"),
     ("object-position", "50% 50%"),

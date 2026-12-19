@@ -11265,8 +11265,7 @@ fn layout_element_with_clamp(
         "select" => matches!(control, Some(ControlType::List(_))),
         _ => name != "textarea",
     };
-    let block_bidi_active =
-        style.rtl || style.unicode_bidi != UnicodeBidi::Normal || element_dir_auto(node);
+    let block_bidi_active = style.rtl || bidi_reorders_block(style) || element_dir_auto(node);
     let doc_may_bidi = own_children
         && (block_bidi_active
             || stylesheet.has_bidi_properties()
@@ -19360,8 +19359,7 @@ fn layout_multicol_element(
         direct_widows,
     };
     let raw_children = node.children(&generated, stylesheet, &child_parent, style_state);
-    let block_bidi_active =
-        style.rtl || style.unicode_bidi != UnicodeBidi::Normal || element_dir_auto(node);
+    let block_bidi_active = style.rtl || bidi_reorders_block(style) || element_dir_auto(node);
     let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
     for (child_idx, child) in raw_children.iter().copied().enumerate() {
         match child {
@@ -28515,6 +28513,14 @@ fn dom_subtree_may_need_bidi(subject: Subject<'_>, depth: usize) -> bool {
         }
     }
     false
+}
+
+// isolation sets a block apart from its surroundings and leaves the order of what it holds alone
+fn bidi_reorders_block(style: &Style) -> bool {
+    !matches!(
+        style.unicode_bidi,
+        UnicodeBidi::Normal | UnicodeBidi::Isolate
+    )
 }
 
 fn slice_may_need_bidi(

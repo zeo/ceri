@@ -13871,6 +13871,32 @@ b</code></pre>
     }
 
     #[test]
+    fn block_list_and_table_elements_isolate_their_bidi_text() {
+        let resources = bundle(
+            r#"<div id="div"><span id="span">x</span><output id="output">1</output></div>
+            <ul><li id="li">x</li></ul>
+            <table><tr><td id="td">x</td></tr></table>
+            <p id="p">x</p>
+            <pre id="out"></pre>
+            <script>
+            document.getElementById('out').textContent = ['div', 'span', 'output', 'li', 'td', 'p']
+              .map((id) => getComputedStyle(document.getElementById(id)).unicodeBidi)
+              .join(' ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "isolate normal isolate isolate isolate isolate"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

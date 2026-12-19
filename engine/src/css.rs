@@ -26361,6 +26361,10 @@ code, kbd, pre, samp, tt, listing, xmp, plaintext { font-family: monospace }
 pre, listing, xmp, plaintext { white-space: pre }
 [dir="rtl" i] { direction: rtl; unicode-bidi: isolate }
 [dir="ltr" i] { direction: ltr; unicode-bidi: isolate }
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing,
+main, p, plaintext, pre, search, summary, xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav,
+section, ul, ol, menu, dir, li, dl, dt, dd, table, caption, colgroup, col, thead, tbody, tfoot, tr,
+td, th, output { unicode-bidi: isolate }
 [dir="auto" i], bdi { unicode-bidi: isolate }
 bdo, bdo[dir] { unicode-bidi: isolate-override }
 textarea[dir="auto" i], pre[dir="auto" i] { unicode-bidi: plaintext }
