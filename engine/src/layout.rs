@@ -11017,10 +11017,12 @@ fn layout_element_with_clamp(
     {
         let mut context = inline_context;
         if control_placeholder.is_some() {
-            context.color = pseudo_style(PseudoElement::Placeholder)
-                .map_or(Color::opaque(117, 117, 117), |placeholder| {
-                    placeholder.color
-                });
+            context.color = Color::opaque(117, 117, 117);
+            if let Some(placeholder) = pseudo_style(PseudoElement::Placeholder) {
+                context.color = placeholder.color;
+                context.opacity = placeholder.opacity;
+                context.text = *child_text.child(&placeholder);
+            }
             context.text.text_fill = None;
         }
         context.text.space_collapse = SpaceCollapse::Preserve;
@@ -35043,6 +35045,30 @@ mod tests {
             .collect();
         // the list markers count list-item on their own
         assert_eq!(text.join(" "), "a 1 b 2 2. x 1.  4. y 2.  2");
+    }
+
+    #[test]
+    fn a_placeholder_takes_its_own_text_transform_and_spacing() {
+        let document = Document::parse_markup(
+            "<style>input::placeholder { text-transform: lowercase; letter-spacing: 4px; color: #ff0000 }</style>\
+             <input placeholder=\"Search Here\">",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let runs = collect_text_runs(&result.root);
+        let run = runs.first().expect("the placeholder draws");
+        assert_eq!(
+            (run.text.as_str(), run.letter_spacing, run.color),
+            ("search here", 4.0, Color::opaque(255, 0, 0))
+        );
     }
 
     #[test]
