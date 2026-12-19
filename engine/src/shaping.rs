@@ -2657,7 +2657,7 @@ impl<'a> Shaper<'a> {
                         if let Some(vr) = lookup.subtables.iter().find_map(|sub| {
                             sub.filter
                                 .may_contain(g)
-                                .then(|| single_pos(data, sub.offset, g))
+                                .then(|| single_pos(data, self.face, sub.offset, g))
                                 .flatten()
                         }) {
                             glyphs[index].advance += vr.x_advance;
@@ -2703,7 +2703,7 @@ impl<'a> Shaper<'a> {
                         if let Some((v1, v2, has_v2)) = lookup.subtables.iter().find_map(|sub| {
                             sub.filter
                                 .may_contain(first)
-                                .then(|| pair_pos(data, sub.offset, first, second))
+                                .then(|| pair_pos(data, self.face, sub.offset, first, second))
                                 .flatten()
                         }) {
                             glyphs[index].advance += v1.x_advance;
@@ -2904,7 +2904,13 @@ fn value_record_size(format: u16) -> usize {
 }
 
 #[inline]
-fn read_value_record(data: &[u8], mut at: usize, format: u16) -> Option<ValueRecord> {
+fn read_value_record(
+    data: &[u8],
+    mut at: usize,
+    format: u16,
+    subtable: usize,
+    face: &FontFace,
+) -> Option<ValueRecord> {
     if format == 0x0004 {
         return Some(ValueRecord {
             x_place: 0.0,
@@ -2923,8 +2929,36 @@ fn read_value_record(data: &[u8], mut at: usize, format: u16) -> Option<ValueRec
     }
     if format & 0x0004 != 0 {
         rec.x_advance = f32::from(i16_at(data, at)?);
+        at += 2;
     }
+    if format & 0x0008 != 0 {
+        at += 2;
+    }
+    let mut vary = |bit: u16| -> Option<f32> {
+        if format & bit == 0 {
+            return Some(0.0);
+        }
+        let offset = u16_at(data, at)?;
+        at += 2;
+        Some(device_delta(data, subtable, offset, face))
+    };
+    rec.x_place += vary(0x0010)?;
+    rec.y_place += vary(0x0020)?;
+    rec.x_advance += vary(0x0040)?;
     Some(rec)
+}
+
+// a variable font moves a value at its instance through a device table's VariationIndex;
+// the ppem hinting deltas of the other formats stay unapplied, as in chromium
+fn device_delta(data: &[u8], subtable: usize, offset: u16, face: &FontFace) -> f32 {
+    if offset == 0 {
+        return 0.0;
+    }
+    let at = subtable + usize::from(offset);
+    match (u16_at(data, at), u16_at(data, at + 2), u16_at(data, at + 4)) {
+        (Some(outer), Some(inner), Some(0x8000)) => face.layout_delta(outer, inner),
+        _ => 0.0,
+    }
 }
 
 fn read_anchor(data: &[u8], table: usize) -> Option<(f32, f32)> {
@@ -2952,7 +2986,7 @@ fn read_mark_record(data: &[u8], mark_array: usize, index: usize) -> Option<(usi
     Some((mark_class, anchor))
 }
 
-fn single_pos(data: &[u8], subtable: usize, glyph: u16) -> Option<ValueRecord> {
+fn single_pos(data: &[u8], face: &FontFace, subtable: usize, glyph: u16) -> Option<ValueRecord> {
     let format = u16_at(data, subtable)?;
     let covered = coverage(
         data,
@@ -2961,14 +2995,14 @@ fn single_pos(data: &[u8], subtable: usize, glyph: u16) -> Option<ValueRecord> {
     )?;
     let value_format = u16_at(data, subtable + 4)?;
     match format {
-        1 => read_value_record(data, subtable + 6, value_format),
+        1 => read_value_record(data, subtable + 6, value_format, subtable, face),
         2 => {
             let count = usize::from(u16_at(data, subtable + 6)?);
             if covered >= count {
                 return None;
             }
             let record = subtable + 8 + covered * value_record_size(value_format);
-            read_value_record(data, record, value_format)
+            read_value_record(data, record, value_format, subtable, face)
         }
         _ => None,
     }
@@ -2977,6 +3011,7 @@ fn single_pos(data: &[u8], subtable: usize, glyph: u16) -> Option<ValueRecord> {
 // returns (value1, value2, value_format2 != 0) for a gpos pairpos subtable
 fn pair_pos(
     data: &[u8],
+    face: &FontFace,
     subtable: usize,
     first: u16,
     second: u16,
@@ -2993,9 +3028,9 @@ fn pair_pos(
     let size2 = value_record_size(value_format2);
     let has_v2 = value_format2 != 0;
     let read_pair = |record: usize| -> Option<(ValueRecord, ValueRecord, bool)> {
-        let v1 = read_value_record(data, record, value_format1)?;
+        let v1 = read_value_record(data, record, value_format1, subtable, face)?;
         let v2 = if has_v2 {
-            read_value_record(data, record + size1, value_format2)?
+            read_value_record(data, record + size1, value_format2, subtable, face)?
         } else {
             ValueRecord::default()
         };

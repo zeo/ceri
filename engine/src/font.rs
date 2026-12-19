@@ -355,6 +355,16 @@ impl FontFace {
         self.tables.get(tag).map(|(start, _)| *start)
     }
 
+    // how far this instance moves a gpos value that a device table varies
+    pub(crate) fn layout_delta(&self, outer: u16, inner: u16) -> f32 {
+        self.table(b"GDEF")
+            .filter(|_| !self.coordinates.is_empty())
+            .and_then(|gdef| {
+                crate::variation::layout_delta(&self.data, gdef, outer, inner, &self.coordinates)
+            })
+            .unwrap_or(0.0)
+    }
+
     // a glyph's advance in font units, as HVAR or else the phantom points move it
     pub(crate) fn advance_units(&self, glyph: u16) -> f32 {
         let metrics = self.horizontal_metrics.max(1);
@@ -2714,7 +2724,8 @@ mod tests {
     // the synthetic font with a wght axis from 100 to 900, default 400, whose heaviest end
     // moves the square's lower right corner 100 units right, its upper left corner 50 units
     // up, and the advance phantom point 100 units right; with an HVAR table the advance grows
-    // by 50 instead
+    // by 50 instead, and a kern of -100 between two squares, which GDEF's copy of the same
+    // variation store moves by 50 too
     fn synthetic_variable_font(hvar: bool) -> Vec<u8> {
         synthetic_axis_font(b"wght", [100, 400, 900], hvar)
     }
@@ -2754,20 +2765,51 @@ mod tests {
         gvar.extend_from_slice(&glyph);
         let mut extra: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"fvar", fvar), (b"gvar", gvar)];
         if hvar {
+            let mut store = Vec::new();
+            store.extend_from_slice(&1_u16.to_be_bytes());
+            store.extend_from_slice(&12_u32.to_be_bytes());
+            store.extend_from_slice(&1_u16.to_be_bytes());
+            store.extend_from_slice(&22_u32.to_be_bytes());
+            for value in [1_u16, 1, 0, 0x4000, 0x4000, 2, 0, 1, 0] {
+                store.extend_from_slice(&value.to_be_bytes());
+            }
+            store.extend_from_slice(&[0, 50]);
             let mut table = Vec::new();
             table.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
             for value in [20_u32, 0, 0, 0] {
                 table.extend_from_slice(&value.to_be_bytes());
             }
-            table.extend_from_slice(&1_u16.to_be_bytes());
-            table.extend_from_slice(&12_u32.to_be_bytes());
-            table.extend_from_slice(&1_u16.to_be_bytes());
-            table.extend_from_slice(&22_u32.to_be_bytes());
-            for value in [1_u16, 1, 0, 0x4000, 0x4000, 2, 0, 1, 0] {
-                table.extend_from_slice(&value.to_be_bytes());
-            }
-            table.extend_from_slice(&[0, 50]);
+            table.extend_from_slice(&store);
             extra.push((b"HVAR", table));
+            let mut gdef = Vec::new();
+            for value in [1_u16, 3, 0, 0, 0, 0, 0] {
+                gdef.extend_from_slice(&value.to_be_bytes());
+            }
+            gdef.extend_from_slice(&18_u32.to_be_bytes());
+            gdef.extend_from_slice(&store);
+            extra.push((b"GDEF", gdef));
+            // a kern feature whose one pair lookup kerns the square against itself by -100,
+            // varied through the device table at the end
+            let mut gpos = Vec::new();
+            gpos.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+            for value in [10_u16, 30, 44, 1] {
+                gpos.extend_from_slice(&value.to_be_bytes());
+            }
+            gpos.extend_from_slice(b"DFLT");
+            for value in [8_u16, 4, 0, 0, 0xFFFF, 1, 0, 1] {
+                gpos.extend_from_slice(&value.to_be_bytes());
+            }
+            gpos.extend_from_slice(b"kern");
+            for value in [8_u16, 0, 1, 0, 1, 4, 2, 0, 1, 8] {
+                gpos.extend_from_slice(&value.to_be_bytes());
+            }
+            for value in [1_u16, 20, 0x0044, 0, 1, 12, 1, 1, (-100_i16) as u16, 26] {
+                gpos.extend_from_slice(&value.to_be_bytes());
+            }
+            for value in [1_u16, 1, 1, 0, 1, 0x8000] {
+                gpos.extend_from_slice(&value.to_be_bytes());
+            }
+            extra.push((b"GPOS", gpos));
         }
         synthetic_font_with(extra)
     }
@@ -2825,6 +2867,18 @@ mod tests {
             hvar.instance(weight(900), weights(100, 900))
                 .advance(1, 1000.0),
             650.0
+        );
+        let kerned = |face: &FontFace| {
+            crate::shaping::Shaper::new(face)
+                .shape(&['A', 'A'], &[])
+                .iter()
+                .map(|glyph| glyph.advance)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kerned(&hvar), vec![500.0, 600.0]);
+        assert_eq!(
+            kerned(&hvar.instance(weight(900), weights(100, 900))),
+            vec![600.0, 650.0]
         );
     }
 

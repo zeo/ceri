@@ -422,6 +422,30 @@ fn delta_set_index(data: &[u8], at: usize, item: u32) -> Option<(u32, u32)> {
     Some((entry >> inner_bits, entry & ((1 << inner_bits) - 1)))
 }
 
+// the change a gpos device table's VariationIndex makes, through GDEF's item variation store
+pub(crate) fn layout_delta(
+    data: &[u8],
+    gdef: usize,
+    outer: u16,
+    inner: u16,
+    coordinates: &[f32],
+) -> Option<f32> {
+    if read_u16(data, gdef)? != 1 || read_u16(data, gdef + 2)? < 3 {
+        return None;
+    }
+    let store = read_u32(data, gdef + 14)? as usize;
+    if store == 0 {
+        return None;
+    }
+    item_delta(
+        data,
+        gdef + store,
+        usize::from(outer),
+        usize::from(inner),
+        coordinates,
+    )
+}
+
 // an item variation store's delta for one item, summed over the regions it varies in
 fn item_delta(
     data: &[u8],
