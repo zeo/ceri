@@ -2521,7 +2521,7 @@ fn read_f2dot14(data: &[u8], offset: usize) -> Result<f32, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2642,6 +2642,7 @@ mod tests {
             (b"loca", loca),
             (b"maxp", maxp),
         ];
+        tables.retain(|(tag, _)| extra.iter().all(|(other, _)| other != tag));
         tables.extend(extra);
         let mut file = Vec::new();
         file.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
@@ -2788,30 +2789,55 @@ mod tests {
             gdef.extend_from_slice(&18_u32.to_be_bytes());
             gdef.extend_from_slice(&store);
             extra.push((b"GDEF", gdef));
-            // a kern feature whose one pair lookup kerns the square against itself by -100,
-            // varied through the device table at the end
-            let mut gpos = Vec::new();
-            gpos.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
-            for value in [10_u16, 30, 44, 1] {
-                gpos.extend_from_slice(&value.to_be_bytes());
-            }
-            gpos.extend_from_slice(b"DFLT");
-            for value in [8_u16, 4, 0, 0, 0xFFFF, 1, 0, 1] {
-                gpos.extend_from_slice(&value.to_be_bytes());
-            }
-            gpos.extend_from_slice(b"kern");
-            for value in [8_u16, 0, 1, 0, 1, 4, 2, 0, 1, 8] {
-                gpos.extend_from_slice(&value.to_be_bytes());
-            }
-            for value in [1_u16, 20, 0x0044, 0, 1, 12, 1, 1, (-100_i16) as u16, 26] {
-                gpos.extend_from_slice(&value.to_be_bytes());
-            }
-            for value in [1_u16, 1, 1, 0, 1, 0x8000] {
-                gpos.extend_from_slice(&value.to_be_bytes());
-            }
-            extra.push((b"GPOS", gpos));
+            extra.push((b"GPOS", square_kern(true)));
         }
         synthetic_font_with(extra)
+    }
+
+    // a kern feature whose one pair lookup kerns the square against itself by -100, varied
+    // through a device table at the end when the font varies
+    fn square_kern(varied: bool) -> Vec<u8> {
+        let mut gpos = Vec::new();
+        gpos.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        for value in [10_u16, 30, 44, 1] {
+            gpos.extend_from_slice(&value.to_be_bytes());
+        }
+        gpos.extend_from_slice(b"DFLT");
+        for value in [8_u16, 4, 0, 0, 0xFFFF, 1, 0, 1] {
+            gpos.extend_from_slice(&value.to_be_bytes());
+        }
+        gpos.extend_from_slice(b"kern");
+        for value in [8_u16, 0, 1, 0, 1, 4, 2, 0, 1, 8] {
+            gpos.extend_from_slice(&value.to_be_bytes());
+        }
+        let kern = (-100_i16) as u16;
+        let pair: &[u16] = if varied {
+            &[
+                1, 20, 0x0044, 0, 1, 12, 1, 1, kern, 26, 1, 1, 1, 0, 1, 0x8000,
+            ]
+        } else {
+            &[1, 18, 0x0004, 0, 1, 12, 1, 1, kern, 1, 1, 1]
+        };
+        for value in pair {
+            gpos.extend_from_slice(&value.to_be_bytes());
+        }
+        gpos
+    }
+
+    // the synthetic font with its square drawn for the space too, kerned against itself, so
+    // a space kerns against the letters on either side of it
+    pub(crate) fn space_kerning_font() -> Vec<u8> {
+        let mut cmap = Vec::new();
+        for value in [0_u16, 1, 3, 1] {
+            cmap.extend_from_slice(&value.to_be_bytes());
+        }
+        cmap.extend_from_slice(&12_u32.to_be_bytes());
+        for value in [6_u16, 78, 0, 0x20, 34, 1] {
+            cmap.extend_from_slice(&value.to_be_bytes());
+        }
+        cmap.extend_from_slice(&[0; 64]);
+        cmap.extend_from_slice(&1_u16.to_be_bytes());
+        synthetic_font_with(vec![(b"cmap", cmap), (b"GPOS", square_kern(false))])
     }
 
     fn weight(weight: u16) -> FontStyle {

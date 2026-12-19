@@ -29851,6 +29851,27 @@ impl TextPlacer {
         placer.make_fragment(mark.to_string(), placer.measure(mark), 0, 0, 0, false)
     }
 
+    // a font may kern the letters on either side of a space against it, which measuring the
+    // words apart would miss, so a line could break where the whole run still fits; gives the
+    // kern before the space and the whole of it
+    fn kerns_around_space(&self, previous: &InlineFragment, word: &str) -> (f32, f32) {
+        let same_font = previous.font_stack == self.context.text.family
+            && previous.font_size == self.context.font_size
+            && previous.font == self.font
+            && previous.letter_spacing == self.letter_spacing;
+        let (Some(last), Some(first)) = (previous.text.chars().next_back(), word.chars().next())
+        else {
+            return (0.0, 0.0);
+        };
+        if !same_font || last.is_whitespace() {
+            return (0.0, 0.0);
+        }
+        let (last, first) = (last.to_string(), first.to_string());
+        let before = self.measure(&format!("{last} ")) - self.measure(&last) - self.space;
+        let after = self.measure(&format!(" {first}")) - self.space - self.measure(&first);
+        (before, before + after)
+    }
+
     fn measure(&self, text: &str) -> f32 {
         measure_text(
             text,
@@ -30480,6 +30501,7 @@ impl TextPlacer {
         // a space before an element's first word belongs to the text before the element, in
         // that text's font
         let spaced = space_before && line.has_content();
+        let (mut kern_before, mut kern) = (0.0, 0.0);
         let mut space_width = match line.text_before_edges() {
             _ if !spaced => 0.0,
             Some(previous) if after_opening => {
@@ -30494,7 +30516,11 @@ impl TextPlacer {
             _ if self.space_left_before => {
                 self.space - self.word_spacing + line.trailing_word_spacing
             }
-            _ => self.space,
+            Some(previous) => {
+                (kern_before, kern) = self.kerns_around_space(previous, visible);
+                self.space + kern
+            }
+            None => self.space,
         };
         let mut active_word = word;
         let mut active_offset = offset;
@@ -30762,7 +30788,7 @@ impl TextPlacer {
         // with word spacing a space is a run of its own, so the words after it are drawn
         // where the line put them
         if self.levels.is_some()
-            || space_width > 0.0 && (self.word_spacing != 0.0 || space_width != self.space)
+            || space_width > 0.0 && (self.word_spacing != 0.0 || space_width != self.space + kern)
         {
             if space_width > 0.0 {
                 if self.context.text.wrap && active_breakable && line.has_content() {
@@ -30817,7 +30843,7 @@ impl TextPlacer {
             active_visible.to_string()
         };
         let width = if space_width > 0.0 {
-            self.measure(&shown)
+            self.measure(&shown) + kern_before
         } else {
             active_width
         };
@@ -36411,6 +36437,28 @@ mod tests {
         // the curve reaches three quarters of the way to its control points
         assert_eq!(measured("p"), [17.0, 17.0, 40.0, 30.0]);
         assert_eq!(measured("g"), [17.0, 17.0, 60.0, 30.0]);
+    }
+
+    #[test]
+    fn a_box_sized_to_its_text_keeps_words_whose_space_kerns_on_one_line() {
+        let face = crate::font::FontFace::parse(crate::font::tests::space_kerning_font())
+            .expect("the font should parse");
+        let fonts = Rc::new(crate::font::FontSet::new(Rc::new(face), None));
+        let _fonts = crate::font::use_fonts(fonts, 1.0);
+        let markup = "<style>* { margin: 0; } div { width: max-content; font-size: 10px; line-height: 10px; }</style><div id='s'>A A</div>";
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 800.0,
+                height: 300.0,
+            },
+        );
+        let rect = result.box_index()[&document.find_element_by_id("s").expect("element")][0].rect;
+        // three squares of six pixels, each pair kerned in by one
+        assert_eq!((rect.width, rect.height), (16.0, 10.0));
     }
 
     #[test]
