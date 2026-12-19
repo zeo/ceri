@@ -13897,6 +13897,31 @@ b</code></pre>
     }
 
     #[test]
+    fn font_relative_widths_and_lengths_resolve_against_the_elements_own_font() {
+        let resources = bundle(
+            r#"<div id="box" style="font-size: 20px; border: .1em solid; outline: .1em solid;
+              -webkit-text-stroke: .1em red; vertical-align: -.5em; flex-basis: calc(1em + 10%);
+              outline-offset: .2em; perspective: 10em; font-size: 30px">x</div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const box = document.getElementById('box');
+                    const style = getComputedStyle(box);
+                    [box.offsetHeight].concat(['border-top-width', 'outline-width', '-webkit-text-stroke-width',
+                      'vertical-align', 'flex-basis', 'outline-offset', 'perspective']
+                      .map((property) => style.getPropertyValue(property))).join(' ')"
+                )
+                .expect("styles should read"),
+            "44 3px 3px 3px -15px calc(10% + 30px) 6px 300px"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

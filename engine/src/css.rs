@@ -445,7 +445,7 @@ fn parse_stroke_width(value: &str) -> Option<f32> {
         "medium" => Some(3.0),
         "thick" => Some(5.0),
         other => parse_length(other)?
-            .resolve(0.0, 16.0)
+            .resolve(0.0, crate::border::unit_font())
             .map(|width| width.max(0.0)),
     }
 }
@@ -12801,6 +12801,49 @@ impl Stylesheet {
         } else {
             parent_font_size
         };
+        // border, outline and stroke widths keep pixels alone, so their font relative lengths
+        // resolve against this element's font size as they apply
+        let _unit_font = values
+            .iter()
+            .any(|&(_, _, _, property, value)| {
+                (matches!(
+                    property,
+                    "outline"
+                        | "outline-width"
+                        | "-webkit-text-stroke"
+                        | "-webkit-text-stroke-width"
+                ) || property.strip_prefix("border").is_some_and(|side| {
+                    side.ends_with("-width")
+                        || matches!(
+                            side,
+                            "" | "-top"
+                                | "-right"
+                                | "-bottom"
+                                | "-left"
+                                | "-inline"
+                                | "-block"
+                                | "-inline-start"
+                                | "-inline-end"
+                                | "-block-start"
+                                | "-block-end"
+                        )
+                })) && [b"em".as_slice(), b"ex", b"ch", b"var("]
+                    .iter()
+                    .any(|unit| contains_ascii_ci(value, unit))
+            })
+            .then(|| {
+                crate::border::use_unit_font(if may_have_attr {
+                    attr_font_size
+                } else {
+                    self.resolve_attr_font_size(
+                        context,
+                        &style,
+                        &values,
+                        custom_properties,
+                        shareable,
+                    )
+                })
+            });
         for (_, rank, _, property, value) in values {
             let Some(mut value) = resolve_custom_value(value, custom_properties) else {
                 continue;

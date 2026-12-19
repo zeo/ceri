@@ -150,6 +150,27 @@ pub(crate) type CornerLengths = [(Length, Length); 4];
 
 pub(crate) const SQUARE_CORNERS: CornerLengths = [(Length::px(0.0), Length::px(0.0)); 4];
 
+thread_local! {
+    static UNIT_FONT: std::cell::Cell<f32> = const { std::cell::Cell::new(16.0) };
+}
+
+// the font size an element's em widths resolve against while its declarations apply
+pub(crate) struct UnitFont(f32);
+
+pub(crate) fn use_unit_font(font_size: f32) -> UnitFont {
+    UnitFont(UNIT_FONT.replace(font_size))
+}
+
+impl Drop for UnitFont {
+    fn drop(&mut self) {
+        UNIT_FONT.set(self.0);
+    }
+}
+
+pub(crate) fn unit_font() -> f32 {
+    UNIT_FONT.get()
+}
+
 fn parse_width(word: &str) -> Option<f32> {
     match word.to_ascii_lowercase().as_str() {
         "thin" => Some(1.0),
@@ -157,7 +178,7 @@ fn parse_width(word: &str) -> Option<f32> {
         "thick" => Some(5.0),
         _ => parse_length(word)
             .filter(|length| !length.has_percent())
-            .and_then(|length| length.resolve(0.0, 16.0))
+            .and_then(|length| length.resolve(0.0, unit_font()))
             .filter(|width| *width >= 0.0),
     }
 }

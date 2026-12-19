@@ -1261,6 +1261,50 @@ fn legacy_colors_resolved(value: &str, current: crate::Color) -> String {
     out
 }
 
+// properties whose lengths compute to pixels from the cascaded text, percentages kept
+const CASCADED_LENGTHS: &[&str] = &[
+    "vertical-align",
+    "outline-offset",
+    "border-spacing",
+    "column-rule-width",
+    "column-width",
+    "text-underline-offset",
+    "text-decoration-thickness",
+    "shape-margin",
+    "perspective",
+    "flex-basis",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+];
+
+fn resolved_lengths(property: &str, value: &str, font_size: f32) -> Option<String> {
+    if !CASCADED_LENGTHS.contains(&property) {
+        return None;
+    }
+    let words = crate::css::split_words(value.trim());
+    let resolved = words
+        .iter()
+        .map(|word| match crate::css::parse_length(word) {
+            Some(length @ crate::css::Length::Calc(_)) => computed_length(length, font_size),
+            Some(crate::css::Length::Auto | crate::css::Length::Percent(_)) | None => {
+                word.to_string()
+            }
+            // min(), max() and clamp() keep their percentages, and size bounds resolve elsewhere
+            Some(_) if word.contains('(') => word.to_string(),
+            Some(length) => length
+                .resolve(0.0, font_size)
+                .map_or_else(|| word.to_string(), px),
+        })
+        .collect::<Vec<_>>();
+    resolved
+        .iter()
+        .zip(&words)
+        .any(|(resolved, word)| resolved != word)
+        .then(|| resolved.join(" "))
+}
+
 // the svg lengths that take a bare number as pixels
 fn svg_length(property: &str, value: &str) -> Option<String> {
     matches!(
@@ -1287,7 +1331,6 @@ const INHERITED: &[(&str, &str)] = &[
     ("fill", "rgb(0, 0, 0)"),
     ("-webkit-text-fill-color", "currentcolor"),
     ("-webkit-text-stroke-color", "currentcolor"),
-    ("-webkit-text-stroke-width", "0px"),
     ("clip-rule", "nonzero"),
     ("color-interpolation", "srgb"),
     ("color-interpolation-filters", "linearrgb"),
@@ -1385,6 +1428,7 @@ const INHERITED: &[(&str, &str)] = &[
 ];
 
 const COMPUTED: &[&str] = &[
+    "-webkit-text-stroke-width",
     "contain",
     "display",
     "text-wrap",
@@ -3103,6 +3147,7 @@ impl ScriptRuntime {
             if let Some(resolved) = resolved_color(property, value, style.color)
                 .or_else(|| svg_length(property, value))
                 .or_else(|| resolved_colors_in(property, value, style.color))
+                .or_else(|| resolved_lengths(property, value, font_size))
             {
                 *value = resolved;
             }
@@ -3463,6 +3508,17 @@ impl ScriptRuntime {
                 .and_then(|color| crate::css::parse_color(&color))
                 .unwrap_or(crate::Color::BLACK);
             if let Some(resolved) = resolved_colors_in(property, &value, color) {
+                value = resolved;
+            }
+        }
+        if CASCADED_LENGTHS.contains(&property) {
+            let font_size = self
+                .computed_single_property(node, "font-size")
+                .and_then(|size| size.strip_suffix("px")?.parse::<f32>().ok())
+                .unwrap_or(16.0);
+            let _environment = self.use_viewport_environment(self.kept_root());
+            let _containers = self.use_container_environment(node);
+            if let Some(resolved) = resolved_lengths(property, &value, font_size) {
                 value = resolved;
             }
         }
@@ -4924,6 +4980,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         }
         "outline-style" => style.outline.side.style.name().to_string(),
         // unlike a border, an outline keeps its width with no style to draw
+        "-webkit-text-stroke-width" => px(style.text_decoration.stroke.width),
         "outline-width" => {
             let width = style.outline.side.width;
             let scale = crate::font::device_scale();
