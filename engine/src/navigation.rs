@@ -5570,15 +5570,37 @@ fn load_web_fonts(
     fonts.clear_web_faces();
     let fetcher = fonts.web_font_fetcher();
     for rule in stylesheet.font_faces() {
-        let urls: Vec<AppUrl> = rule
-            .sources
-            .iter()
-            .filter_map(|source| {
-                let url = base.resolve(source).ok()?;
-                let check = policies.url(Directive::Font, &url.to_string(), Initiator::default());
-                policies.permits(check).then_some(url)
-            })
-            .collect();
+        let permitted =
+            |url: &str| policies.permits(policies.url(Directive::Font, url, Initiator::default()));
+        let mut urls: Vec<AppUrl> = Vec::new();
+        let mut inline = None;
+        for source in &rule.sources {
+            // a data: source carries its face with it, and stands in order with the fetched ones
+            if let Some((_, bytes)) = crate::image::decode_data_url(source.trim()) {
+                if urls.is_empty() && permitted(source.trim()) {
+                    inline = crate::font::FontFace::parse(bytes).ok();
+                    if inline.is_some() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Ok(url) = base.resolve(source)
+                && permitted(&url.to_string())
+            {
+                urls.push(url);
+            }
+        }
+        if let Some(face) = inline {
+            fonts.add_web_face(
+                &rule.family,
+                rule.used_for,
+                rule.italic,
+                rule.ranges.clone(),
+                Rc::new(face),
+            );
+            continue;
+        }
         if urls.is_empty() {
             continue;
         }
@@ -14011,6 +14033,42 @@ b</code></pre>
                 )
                 .expect("svg factories should answer"),
             "true 5 0 1 false"
+        );
+    }
+
+    #[test]
+    fn a_font_face_from_a_data_url_draws_its_glyphs() {
+        let font = std::fs::read(format!(
+            "{}/tests/fixtures/fonts/ceri-color.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture font should exist");
+        let resources = bundle(&format!(
+            r#"<style>
+            @font-face {{ font-family: "Inline"; src: url(/fonts/missing.eot) }}
+            @font-face {{ font-family: "Inline"; src: url(data:application/x-font-woff;charset=utf-8;base64,{}) format("truetype") }}
+            body {{ margin: 0; background: #ffffff; color: #0000ff; font: 30px "Inline" }}
+            </style>&#x263A;&#xFE0F;"#,
+            crate::devtools::encode_base64(&font)
+        ));
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let canvas = browser
+            .paint(Size {
+                width: 60.0,
+                height: 40.0,
+            })
+            .expect("page should paint");
+        assert!(
+            canvas
+                .rgba_pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[..3] == [255, 0, 0]),
+            "the colour glyph paints its palette red"
         );
     }
 
