@@ -13844,6 +13844,33 @@ b</code></pre>
     }
 
     #[test]
+    fn ruby_annotations_outside_ruby_are_plain_inline_text() {
+        let resources = bundle(
+            r#"<div>a<rt id="rt">note</rt><rtc id="rtc">notes</rtc><rb id="rb">base</rb>b</div>
+            <ruby id="ruby">base<rt id="inside">note</rt></ruby>
+            <pre id="out"></pre>
+            <script>
+            document.getElementById('out').textContent = ['rt', 'rtc', 'rb', 'inside']
+              .map((id) => {
+                const style = getComputedStyle(document.getElementById(id));
+                return style.display + ' ' + style.fontSize;
+              })
+              .join(', ');
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('out').textContent")
+                .expect("output should read"),
+            "inline 16px, inline 16px, inline 16px, ruby-text 8px"
+        );
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

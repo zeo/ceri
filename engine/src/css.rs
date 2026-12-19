@@ -26372,9 +26372,10 @@ a:any-link { color: #0000ee; cursor: pointer; text-decoration: underline }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 ruby { display: ruby }
-rb { display: ruby-base }
-rt { display: ruby-text; font-size: 50%; line-height: 1; text-emphasis: none }
-rtc { display: ruby-text-container; font-size: 50%; line-height: 1; text-emphasis: none }
+ruby > rb { display: ruby-base }
+ruby > rt { display: ruby-text; font-size: 50%; line-height: 1; text-emphasis: none }
+ruby > rtc { display: ruby-text-container; font-size: 50%; line-height: 1; text-emphasis: none }
+ruby > rtc > rt { display: ruby-text; line-height: 1; text-emphasis: none }
 rp { display: none }
 center { text-align: -webkit-center }
 summary { display: block }
