@@ -603,7 +603,8 @@ struct DrawState {
     font_variant_caps: &'static str,
     text_rendering: &'static str,
     lang: Rc<str>,
-    filter: Rc<str>,
+    // the filter as script gave it, and its functions in pixels
+    filter: (Rc<str>, Rc<[crate::filter::Filter]>),
     // how much of each pixel of the bitmap drawing may reach, out of 255; none is all of it
     clip: Option<Rc<Clip>>,
     // the shadow a shape casts: its colour, how far it blurs and where it falls, in pixels of
@@ -646,7 +647,7 @@ impl Default for DrawState {
             font_variant_caps: "normal",
             text_rendering: "auto",
             lang: "inherit".into(),
-            filter: "none".into(),
+            filter: ("none".into(), Rc::from(Vec::new())),
             clip: None,
             shadow_color: Color::transparent(),
             shadow_blur: 0.0,
@@ -1140,10 +1141,50 @@ impl CanvasContextData {
 
     // a shape and the shadow it casts beneath it
     fn paint(&mut self, coverage: Option<Coverage>, paint: &Paint) {
+        let filtered = self.begin_filter();
         if let Some(coverage) = &coverage {
             self.cast_shadow(coverage, paint);
         }
         self.lay(coverage, paint);
+        self.end_filter(filtered);
+    }
+
+    // with a filter in force, drawing goes to a clear layer of its own in the plain state,
+    // which the filter runs over before it composites with the state's alpha, mode, clip and
+    // shadow; None without one
+    fn begin_filter(&mut self) -> Option<(Bitmap, DrawState)> {
+        if self.state.filter.1.is_empty() {
+            return None;
+        }
+        let (width, height) = self.size();
+        let saved = self.state.clone();
+        let state = &mut self.state;
+        state.alpha = 1.0;
+        state.composite = Composite::SourceOver;
+        state.clip = None;
+        state.shadow_color = Color::transparent();
+        state.filter.1 = Rc::from(Vec::new());
+        let bitmap = std::mem::replace(&mut self.bitmap, Bitmap::new(width, height));
+        Some((bitmap, saved))
+    }
+
+    fn end_filter(&mut self, filtered: Option<(Bitmap, DrawState)>) {
+        let Some((bitmap, state)) = filtered else {
+            return;
+        };
+        let mut layer = std::mem::replace(&mut self.bitmap, bitmap);
+        let filters = state.filter.1.clone();
+        self.state = state;
+        let size = (layer.width as usize, layer.height as usize);
+        let pixels = Rc::make_mut(&mut layer.pixels).as_flattened_mut();
+        crate::filter::apply(&filters, pixels, size, 1.0, false);
+        let whole = (0.0, 0.0, size.0 as f32, size.1 as f32);
+        let transform = std::mem::replace(&mut self.state.transform, IDENTITY);
+        if let Some(picture) = Picture::new(layer, whole, whole, Sampling::Nearest) {
+            self.draw_unfiltered_picture(&picture);
+        }
+        self.state.transform = transform;
+        self.snapshot = None;
     }
 
     fn casts_shadow(&self) -> bool {
@@ -1404,6 +1445,12 @@ impl CanvasContextData {
     }
 
     fn draw_picture(&mut self, picture: &Picture) {
+        let filtered = self.begin_filter();
+        self.draw_unfiltered_picture(picture);
+        self.end_filter(filtered);
+    }
+
+    fn draw_unfiltered_picture(&mut self, picture: &Picture) {
         let state = &self.state;
         let [a, b, c, d, _, _] = state.transform;
         let (x, y, width, height) = picture.to;
@@ -1598,6 +1645,7 @@ impl CanvasContextData {
                     && state.alpha == 1.0
                     && state.clip.is_none()
                     && state.composite == Composite::SourceOver
+                    && state.filter.1.is_empty()
                     && !self.casts_shadow() =>
             {
                 Some(color)
@@ -1706,8 +1754,33 @@ impl CanvasContextData {
             }
             "lang" => state.lang = text.into(),
             "filter" => {
-                if crate::css::parse_filter_list(text).is_some() {
-                    state.filter = text.trim().into();
+                if let Some(list) = crate::css::parse_filter_list(text) {
+                    let font_size = state.font.1;
+                    let length =
+                        |length: crate::css::Length| length.resolve(0.0, font_size).unwrap_or(0.0);
+                    let filters = list.map_or_else(Vec::new, |list| {
+                        list.filters()
+                            .iter()
+                            .map(|filter| match *filter {
+                                crate::filter::Filter::Blur(sigma) => {
+                                    crate::filter::Filter::Blur(length(sigma).max(0.0))
+                                }
+                                crate::filter::Filter::DropShadow {
+                                    offset,
+                                    blur,
+                                    color,
+                                } => crate::filter::Filter::DropShadow {
+                                    offset: (length(offset.0), length(offset.1)),
+                                    blur: length(blur).max(0.0),
+                                    color,
+                                },
+                                crate::filter::Filter::Matrix(matrix) => {
+                                    crate::filter::Filter::Matrix(matrix)
+                                }
+                            })
+                            .collect()
+                    });
+                    state.filter = (text.trim().into(), Rc::from(filters));
                 }
             }
             "globalCompositeOperation" => {
@@ -2525,6 +2598,7 @@ impl ScriptRuntime {
             let device_size = size * a;
             let origin = context.place((x, y));
             let shaped = fonts.shape(text, stack, device_size, style, true);
+            let filtered = context.begin_filter();
             let (canvas_width, canvas_height) = context.size();
             // the line casts one shadow, so the glyphs gather before any of them is laid
             let mut glyphs = Vec::new();
@@ -2604,6 +2678,7 @@ impl ScriptRuntime {
             for glyph in glyphs {
                 context.lay(Some(glyph), &state.fill_style);
             }
+            context.end_filter(filtered);
             return;
         }
         // the outlines as a path in user space, each glyph where the line sets it
@@ -4141,7 +4216,7 @@ fn canvas_attribute(context: &CanvasContextHandle, name: &str) -> Value {
         "fontVariantCaps" => Value::String(context.borrow().state.font_variant_caps.into()),
         "textRendering" => Value::String(context.borrow().state.text_rendering.into()),
         "lang" => Value::String(context.borrow().state.lang.to_string().into()),
-        "filter" => Value::String(context.borrow().state.filter.to_string().into()),
+        "filter" => Value::String(context.borrow().state.filter.0.to_string().into()),
         "imageSmoothingEnabled" => Value::Bool(context.borrow().smoothing_enabled),
         "imageSmoothingQuality" => Value::String(context.borrow().smoothing_quality.name().into()),
         _ => Value::Undefined,
@@ -4880,13 +4955,20 @@ mod tests {
                     refused = error.name;
                 }
                 document.body.title += ` ${data instanceof ImageData} ${String(data)} ${refused}`;
+                const small = document.createElement("canvas");
+                small.width = small.height = 2;
+                const gray = small.getContext("2d");
+                gray.filter = "grayscale(1)";
+                gray.fillStyle = "red";
+                gray.fillRect(0, 0, 2, 2);
+                document.body.title += ` ${gray.getImageData(1, 1, 1, 1).data.join()}`;
                 "#,
             )
             .unwrap();
         let body = document.borrow().body().unwrap();
         assert_eq!(
             document.borrow().attribute(body, "title").unwrap(),
-            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError"
+            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError 54,54,54,255"
         );
     }
 
