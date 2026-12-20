@@ -7889,6 +7889,7 @@ impl Edges {
 #[derive(Clone, Debug, Default)]
 struct StylesheetIndexes {
     index: RuleIndex,
+    class_keys: std::cell::OnceCell<BTreeSet<String>>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
     // indexed rules that declare a custom property, so unchanged elements skip full cascades
@@ -10358,6 +10359,7 @@ impl Stylesheet {
     ) -> Rc<StylesheetIndexes> {
         Rc::new(StylesheetIndexes {
             index: RuleIndex::build(rules),
+            class_keys: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, motion_rules),
             custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
             generated_content_index: RuleIndex::build_subset(rules, content_rules),
@@ -15073,6 +15075,71 @@ impl Stylesheet {
         }
     }
 
+    fn class_keys(&self) -> &BTreeSet<String> {
+        self.indexes.class_keys.get_or_init(|| {
+            let mut keys = BTreeSet::new();
+            for selector in all_rule_selectors(&self.rules, &self.scope_chains) {
+                selector.class_keys(&mut keys);
+            }
+            let reads_class = |decl: &Declaration| {
+                contains_ascii_ci(&decl.value, b"attr(") && contains_ascii_ci(&decl.value, b"class")
+            };
+            if (self.has_attr_functions
+                && self
+                    .rules
+                    .iter()
+                    .flat_map(|rule| &rule.declarations)
+                    .any(reads_class))
+                || self
+                    .keyframes
+                    .iter()
+                    .flat_map(|frames| &frames.stops)
+                    .flat_map(|stop| &stop.declarations)
+                    .any(reads_class)
+                || self
+                    .position_tries
+                    .iter()
+                    .flat_map(|rule| &rule.declarations)
+                    .any(reads_class)
+            {
+                keys.insert("[class]".to_string());
+            }
+            keys
+        })
+    }
+
+    pub(crate) fn ignores_class_changes(
+        &self,
+        document: &Document,
+        since: u64,
+        version: u64,
+    ) -> bool {
+        if document.has_shadow_roots() {
+            return false;
+        }
+        let Some(changes) = document.selector_changes_since(since) else {
+            return false;
+        };
+        with_user_agent_sheet(|ua| {
+            let mut accounted = version;
+            for (node, changed) in changes {
+                if changed[0] != "[class]"
+                    || changed
+                        .iter()
+                        .any(|key| self.class_keys().contains(key) || ua.class_keys().contains(key))
+                    || document
+                        .attribute(node, "style")
+                        .is_some_and(|s| contains_ascii_ci(s, b"attr("))
+                {
+                    return false;
+                }
+                accounted += 1;
+            }
+            // style, text and tree edits advance the version without a selector change
+            accounted == document.version()
+        })
+    }
+
     // whether an attribute change the document names so can restyle the element's siblings
     pub(crate) fn reaches_siblings(&self, changed: &[String]) -> bool {
         with_user_agent_sheet(|ua| {
@@ -17966,6 +18033,23 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
 }
 
 impl Selector {
+    fn class_keys(&self, keys: &mut BTreeSet<String>) {
+        for part in &self.parts {
+            let compound = &part.compound;
+            keys.extend(compound.classes.iter().map(|name| format!("class:{name}")));
+            for attribute in &compound.attributes {
+                let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
+                    attribute;
+                if name.eq_ignore_ascii_case("class") {
+                    keys.insert("[class]".to_string());
+                }
+            }
+            for inner in compound.pseudo_classes.iter().flat_map(PseudoClass::inner) {
+                inner.class_keys(keys);
+            }
+        }
+    }
+
     // the keys of the compounds a sibling's match hangs on: each one before a + or ~, and
     // each one an :nth-child() of S counts
     fn sibling_keys(&self, keys: &mut std::collections::BTreeSet<String>) {
@@ -37916,6 +38000,35 @@ mod tests {
         assert_eq!(style(button, &state).background, Color::opaque(0, 128, 0));
         state.unchecked.make_mut().insert(input);
         assert_eq!(style(input, &state).color, Color::BLACK);
+    }
+
+    #[test]
+    fn unused_class_changes_check_nested_selectors_and_attribute_reads() {
+        let mut document =
+            Document::parse("<html class='kept removed'><body></body></html>").unwrap();
+        let root = document.document_element().unwrap();
+        let version = document.version();
+        let stamp = document.change_stamp();
+        document.set_attribute(root, "class", "kept added".to_string());
+        let ignored = |css: &str| {
+            Stylesheet::parse(css)
+                .unwrap()
+                .ignores_class_changes(&document, stamp, version)
+        };
+        assert!(ignored(".kept body { height: 10px }"));
+        assert!(ignored("a::after { content: attr(href) }"));
+        for css in [
+            ".removed body { height: 10px }",
+            ":where(:not(.added)) body { height: 10px }",
+            "div:has(.added) { height: 10px }",
+            ":nth-child(1 of .added) { height: 10px }",
+            "@scope (.added) { body { height: 10px } }",
+            "[CLASS] { height: 10px }",
+            "[class*=add] { height: 10px }",
+            "html::before { content: attr(class) }",
+        ] {
+            assert!(!ignored(css), "{css}");
+        }
     }
 
     #[test]

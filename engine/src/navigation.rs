@@ -4235,9 +4235,7 @@ impl Browser {
         }
         // a script that read a box since the document last changed has made this layout already
         let sheet_id = SheetIdentity::of(stylesheet);
-        let measured =
-            page.runtime
-                .measured_layout(document.version(), sheet_id.clone(), &style_state);
+        let measured = page.runtime.measured_layout(sheet_id.clone(), &style_state);
         let reused = measured.is_some();
         let (mut layout, motion, wake_at, timeless) = match measured {
             Some((layout, wake_at, motion)) => {
@@ -19339,6 +19337,47 @@ rustup</i></span></p>
             .layout(viewport)
             .expect("second layout should build");
         assert_eq!(inner_width(&second), 120.0);
+    }
+
+    #[test]
+    fn unused_class_changes_keep_the_measured_layout() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { height: 20px } :is(.tall) body { height: 40px }</style>
+            <div class="item">text</div>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let viewport = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        let first = browser.layout(viewport).unwrap();
+        let read = browser
+            .evaluate_script(
+                r#"const root = document.documentElement;
+                root.classList.add('one');
+                root.classList.add('two');
+                [root.className, document.body.offsetHeight].join(':')"#,
+            )
+            .unwrap();
+        assert_eq!(read, "one two:20");
+        assert!(Rc::ptr_eq(&first, &browser.layout(viewport).unwrap()));
+        browser
+            .evaluate_script("root.classList.remove('one')")
+            .unwrap();
+        assert!(Rc::ptr_eq(&first, &browser.layout(viewport).unwrap()));
+        let height = browser
+            .evaluate_script("root.classList.add('tall'); document.body.offsetHeight")
+            .unwrap();
+        assert_eq!(height, "40");
+        let height = browser
+            .evaluate_script(
+                "document.body.style.height = '60px';
+                root.classList.remove('two');
+                document.body.offsetHeight",
+            )
+            .unwrap();
+        assert_eq!(height, "60");
     }
 
     #[test]

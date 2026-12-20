@@ -48,6 +48,7 @@ impl Default for BoxCache {
 // a layout of the document as it stood, shared with the frame and indexed lazily on box reads
 pub(super) struct MeasuredLayout {
     version: u64,
+    stamp: u64,
     // the sheet it was styled by, which devtools can replace while the document stays
     stylesheet: crate::navigation::SheetIdentity,
     state: StyleState,
@@ -1867,6 +1868,23 @@ impl ScriptRuntime {
         crate::navigation::refresh_stylesheet(&self.document.borrow(), inputs, &base, &load);
     }
 
+    fn measured_version(&self, stylesheet: &crate::navigation::SheetIdentity) -> u64 {
+        let document = self.document.borrow();
+        let version = document.version();
+        if let Ok(mut measured) = self.measured.try_borrow_mut()
+            && let Some(last) = measured.as_mut()
+            && last.version != version
+            && last.stylesheet == *stylesheet
+            && stylesheet
+                .sheet()
+                .ignores_class_changes(&document, last.stamp, last.version)
+        {
+            last.version = version;
+            last.stamp = document.change_stamp();
+        }
+        version
+    }
+
     // a fresh layout when the document or its state changed since the last measurement
     pub(super) fn measure(&self) -> Option<std::cell::Ref<'_, MeasuredLayout>> {
         if self.measure_pinned.get() && self.measured.borrow().is_some() {
@@ -1876,10 +1894,9 @@ impl ScriptRuntime {
         let inputs_cell = self.layout_inputs.as_ref()?;
         let inputs = inputs_cell.borrow();
         let state = self.layout_state(&inputs);
-        let version = self.document.borrow().version();
         let stylesheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
+        let version = self.measured_version(&stylesheet);
         let stale = self.measured.borrow().as_ref().is_none_or(|measured| {
-            let only_the_clock = measured.state.eq_ignoring_clock(&state);
             // a stepping animation shows the same thing until its next step
             let held = measured
                 .holds_until
@@ -1888,8 +1905,9 @@ impl ScriptRuntime {
             let paint_only = measured.motion.is_some();
             measured.version != version
                 || measured.stylesheet != stylesheet
-                || (measured.state != state
-                    && !(only_the_clock && (measured.timeless || held || paint_only)))
+                || !measured.state.eq_for_measured(&state)
+                || (measured.state.clock != state.clock
+                    && !(measured.timeless || held || paint_only))
         });
         let scrolled = self.measured.borrow().as_ref().and_then(|measured| {
             if !stale || measured.version != version || measured.stylesheet != stylesheet {
@@ -1915,7 +1933,7 @@ impl ScriptRuntime {
                 "measure: again, document changed"
             } else if measured.stylesheet != stylesheet {
                 "measure: again, sheet changed"
-            } else if measured.state.eq_ignoring_clock(&state) {
+            } else if measured.state.eq_for_measured(&state) {
                 "measure: again, clock moved under a timed layout"
             } else {
                 "measure: again, state changed"
@@ -1950,6 +1968,7 @@ impl ScriptRuntime {
             let wake_at = wake.map(|delay| state.clock.saturating_add(delay));
             *self.measured.borrow_mut() = Some(MeasuredLayout {
                 version,
+                stamp: self.document.borrow().change_stamp(),
                 stylesheet,
                 timeless: crate::css::clock_reads() == reported && state.transitions.is_empty(),
                 holds_until: wake_at.filter(|_| state.transitions.is_empty()),
@@ -2031,10 +2050,10 @@ impl ScriptRuntime {
     // that same layout: the same document, sheet, state and effective clock
     pub(crate) fn measured_layout(
         &self,
-        version: u64,
         stylesheet: crate::navigation::SheetIdentity,
         state: &StyleState,
     ) -> Option<MeasuredFrame> {
+        let version = self.measured_version(&stylesheet);
         let measured = self.measured.borrow();
         let measured = measured.as_ref()?;
         let same = measured.state.eq_for_measured(state);
@@ -2072,6 +2091,7 @@ impl ScriptRuntime {
         let holds_until = wake_at.filter(|_| state.transitions.is_empty());
         *self.measured.borrow_mut() = Some(MeasuredLayout {
             version,
+            stamp: self.document.borrow().change_stamp(),
             stylesheet,
             timeless,
             holds_until,
