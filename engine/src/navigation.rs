@@ -14330,6 +14330,36 @@ b</code></pre>
     }
 
     #[test]
+    fn scrollbars_take_the_colors_of_their_boxs_color_scheme() {
+        let mut browser = Browser::new(bundle(
+            r#"<html style="color-scheme: dark"><style>
+            body { margin: 0; height: 2000px }
+            div { width: 50px; height: 50px; overflow: scroll }
+            </style><body><div></div><div style="color-scheme: light"></div><div style="scrollbar-color: rgb(1, 2, 3) rgb(4, 5, 6)"></div><div style="scrollbar-width: thin"></div></body></html>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let size = Size {
+            width: 200.0,
+            height: 220.0,
+        };
+        let canvas = browser.paint(size).expect("page should paint");
+        let pixels = canvas.rgba_pixels();
+        // the corner between a box's bars, and the viewport's own track beside its thumb
+        let at = |x: usize, y: usize| {
+            let pixel = &pixels[(y * 200 + x) * 4..];
+            (pixel[0], pixel[1], pixel[2])
+        };
+        assert_eq!(at(48, 48), (44, 44, 44));
+        assert_eq!(at(48, 98), (252, 252, 252));
+        assert_eq!(at(48, 148), (4, 5, 6));
+        assert_eq!(at(48, 198), (44, 44, 44));
+        assert_eq!(at(186, 100), (44, 44, 44));
+        assert_eq!(at(192, 25), (159, 159, 159));
+    }
+
+    #[test]
     fn audio_controls_take_chromiums_size_and_keep_their_height_when_stretched() {
         let resources = bundle(
             r#"<span id="before"></span><audio id="plain" controls><p>fallback</p></audio>

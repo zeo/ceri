@@ -6970,6 +6970,16 @@ fn scrollbar_for(
     if style.overflow != Overflow::Auto {
         return Scrollbar::Native;
     }
+    // chromium's bars in a dark color scheme, as (thumb, track)
+    let dark = (style.color_scheme.resolve(state.color_scheme) == crate::css::ColorScheme::Dark)
+        .then_some((Color::opaque(159, 159, 159), Color::opaque(44, 44, 44)));
+    let native = || match dark {
+        Some(_) => Scrollbar::Standard {
+            thin: false,
+            colors: dark,
+        },
+        None => Scrollbar::Native,
+    };
     let thin = match style.scrollbar_width {
         ScrollbarWidth::None => return Scrollbar::Hidden,
         ScrollbarWidth::Thin => true,
@@ -6978,13 +6988,14 @@ fn scrollbar_for(
     if thin || style.scrollbar_color.is_some() {
         return Scrollbar::Standard {
             thin,
-            colors: style.scrollbar_color,
+            colors: style.scrollbar_color.or(dark),
         };
     }
     if !stylesheet.styles_pseudo(PseudoElement::Scrollbar) {
-        return Scrollbar::Native;
+        return native();
     }
     styled_scrollbar_for(stylesheet, (document, node), style, font_size, state)
+        .unwrap_or_else(native)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -6994,7 +7005,7 @@ fn styled_scrollbar_for(
     style: &Style,
     font_size: f32,
     state: &StyleState,
-) -> Scrollbar {
+) -> Option<Scrollbar> {
     let parent_text = SharedText::of(&inherited_text(style));
     let matched = |pseudo: PseudoElement| {
         if !stylesheet.styles_pseudo(pseudo.wildcard_fallback().unwrap_or(pseudo)) {
@@ -7019,10 +7030,10 @@ fn styled_scrollbar_for(
         matched(PseudoElement::HorizontalScrollbar),
     );
     let (Some(bar), Some(across)) = (bars.0.or(bars.1), bars.1.or(bars.0)) else {
-        return Scrollbar::Native;
+        return None;
     };
     if bar.display == Display::None && across.display == Display::None {
-        return Scrollbar::Hidden;
+        return Some(Scrollbar::Hidden);
     }
     let size = |length: Length| {
         length
@@ -7036,7 +7047,7 @@ fn styled_scrollbar_for(
             size(length)
         }
     };
-    Scrollbar::Styled(Box::new(ScrollbarParts {
+    Some(Scrollbar::Styled(Box::new(ScrollbarParts {
         thickness: (shown(&bar, bar.width), shown(&across, across.height)),
         bar: (bar, across),
         track: (
@@ -7048,7 +7059,7 @@ fn styled_scrollbar_for(
             matched(PseudoElement::HorizontalScrollbarThumb),
         ),
         corner: matched(PseudoElement::ScrollbarCorner),
-    }))
+    })))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
