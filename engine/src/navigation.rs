@@ -5581,7 +5581,7 @@ fn load_web_fonts(
                 if urls.is_empty() && permitted(source.trim()) {
                     inline = crate::font::FontFace::parse(bytes)
                         .ok()
-                        .map(|face| face.size_adjusted(rule.size_adjust));
+                        .map(|face| face.adjusted(rule.adjust));
                     if inline.is_some() {
                         break;
                     }
@@ -5609,7 +5609,7 @@ fn load_web_fonts(
         }
         if let Some(fetcher) = fetcher.clone() {
             let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
-            let adjust = rule.size_adjust;
+            let adjust = rule.adjust;
             fonts.add_lazy_web_face(
                 &rule.family,
                 rule.used_for,
@@ -5620,7 +5620,7 @@ fn load_web_fonts(
                         let body = fetcher(url)?;
                         crate::font::FontFace::parse(body)
                             .ok()
-                            .map(|face| Rc::new(face.size_adjusted(adjust)))
+                            .map(|face| Rc::new(face.adjusted(adjust)))
                     })
                 }),
             );
@@ -5628,7 +5628,7 @@ fn load_web_fonts(
             let resource = load(url).ok()?;
             crate::font::FontFace::parse(resource.body)
                 .ok()
-                .map(|face| face.size_adjusted(rule.size_adjust))
+                .map(|face| face.adjusted(rule.adjust))
         }) {
             fonts.add_web_face(
                 &rule.family,
@@ -14155,13 +14155,15 @@ b</code></pre>
     }
 
     #[test]
-    fn a_font_face_size_adjust_scales_its_glyphs_and_metrics() {
+    fn font_face_descriptors_scale_a_face_and_override_its_metrics() {
         let mut resources = bundle(
             r#"<style>
             @font-face { font-family: "Plain"; src: url(/fonts/ceri-test.woff2) format("woff2") }
             @font-face { font-family: "Half"; src: url(/fonts/ceri-test.woff2) format("woff2"); size-adjust: 50% }
-            span { font-size: 40px; line-height: normal }
-            </style><span id="plain" style="font-family: Plain">AB</span><span id="half" style="font-family: Half">AB</span>"#,
+            @font-face { font-family: "Over"; src: url(/fonts/ceri-test.woff2) format("woff2"); size-adjust: 50%; ascent-override: 120%; descent-override: 60%; line-gap-override: 50% }
+            @font-face { font-family: "Bad"; src: url(/fonts/ceri-test.woff2) format("woff2"); ascent-override: -20%; descent-override: 10px; line-gap-override: normal }
+            div { font-size: 40px; line-height: normal }
+            </style><div style="font-family: Plain"><span>AB</span></div><div style="font-family: Half"><span>AB</span></div><div style="font-family: Over"><span>AB</span></div><div style="font-family: Bad"><span>AB</span></div>"#,
         );
         let font = std::fs::read(format!(
             "{}/tests/fixtures/fonts/ceri-test.woff2",
@@ -14178,10 +14180,10 @@ b</code></pre>
         assert_eq!(
             browser
                 .evaluate_script(
-                    "['plain', 'half'].map((id) => { const box = document.getElementById(id).getBoundingClientRect(); return box.width + 'x' + box.height }).join(' ')"
+                    "[...document.querySelectorAll('div')].map((line) => { const box = line.firstChild.getBoundingClientRect(); return box.width + 'x' + box.height + ' in ' + line.getBoundingClientRect().height }).join(', ')"
                 )
                 .expect("geometry should read"),
-            "44x40 22x20"
+            "44x40 in 40, 22x20 in 20, 22x36 in 46, 44x40 in 40"
         );
     }
 

@@ -58,6 +58,16 @@ pub struct FontFace {
     instances: RefCell<HashMap<Vec<i16>, Rc<FontFace>>>,
 }
 
+// the descriptors of an @font-face rule that change its face's size and line metrics, as
+// shares of the font size
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FaceAdjust {
+    pub(crate) size: Option<f32>,
+    pub(crate) ascent: Option<f32>,
+    pub(crate) descent: Option<f32>,
+    pub(crate) line_gap: Option<f32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outline {
     pub contours: Vec<Vec<OutlinePoint>>,
@@ -312,14 +322,24 @@ impl FontFace {
         self.units_per_em
     }
 
-    // an @font-face size-adjust draws and measures the face at that multiple of the font size,
-    // which a smaller em does for every metric, advance and outline at once
-    pub(crate) fn size_adjusted(mut self, adjust: f32) -> Self {
-        if adjust.is_finite() && adjust > 0.0 {
-            self.units_per_em /= adjust;
+    // an @font-face rule's metric overrides replace the face's own, and its size-adjust draws
+    // and measures the face at that multiple of the font size, overrides too, which a smaller
+    // em does for every metric, advance and outline at once
+    pub(crate) fn adjusted(mut self, adjust: FaceAdjust) -> Self {
+        for (metric, share) in [
+            (&mut self.ascent, adjust.ascent),
+            (&mut self.descent, adjust.descent),
+            (&mut self.line_gap, adjust.line_gap),
+        ] {
+            if let Some(share) = share {
+                *metric = share * self.units_per_em;
+            }
+        }
+        if let Some(size) = adjust.size.filter(|size| *size > 0.0) {
+            self.units_per_em /= size;
             #[cfg(windows)]
             {
-                self.size_adjust *= adjust;
+                self.size_adjust = size;
             }
         }
         self
