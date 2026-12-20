@@ -856,6 +856,19 @@ impl CanvasContextData {
         }
     }
 
+    // the bitmap as anything outside the context sees it: a canvas without alpha shows its
+    // pixels over opaque black, which leaves premultiplied colour as it is
+    fn shown(&self) -> std::borrow::Cow<'_, Bitmap> {
+        if self.settings.alpha {
+            return std::borrow::Cow::Borrowed(&self.bitmap);
+        }
+        let mut bitmap = self.bitmap.clone();
+        for pixel in Rc::make_mut(&mut bitmap.pixels) {
+            pixel[3] = 255;
+        }
+        std::borrow::Cow::Owned(bitmap)
+    }
+
     // a point of user space where the transform puts it now
     fn place(&self, point: (f32, f32)) -> (f32, f32) {
         crate::svg::map(self.state.transform, point)
@@ -2414,19 +2427,16 @@ impl ScriptRuntime {
             .values()
             .filter_map(|context| {
                 let mut context = context.borrow_mut();
-                let CanvasContextData {
-                    node,
-                    bitmap,
-                    snapshot,
-                    ..
-                } = &mut *context;
-                if bitmap.pixels.is_empty() || !document.is_connected(*node) {
+                let node = context.node;
+                if context.bitmap.pixels.is_empty() || !document.is_connected(node) {
                     return None;
                 }
-                let image = snapshot.get_or_insert_with(|| std::sync::Arc::new(bitmap.to_image()));
+                if context.snapshot.is_none() {
+                    context.snapshot = Some(std::sync::Arc::new(context.shown().to_image()));
+                }
                 Some(ImageLayer {
-                    node: *node,
-                    image: image.clone(),
+                    node,
+                    image: context.snapshot.clone()?,
                     background: None,
                 })
             })
@@ -3583,7 +3593,7 @@ impl ScriptRuntime {
     pub(super) fn canvas_bitmap(&self, node: NodeId) -> Option<Bitmap> {
         self.canvas_contexts
             .get(&node)
-            .map(|context| context.borrow().bitmap.clone())
+            .map(|context| context.borrow().shown().into_owned())
             .or_else(|| {
                 self.webgl_image(node)
                     .or_else(|| self.webgpu_image(node))
@@ -3969,7 +3979,7 @@ impl ScriptRuntime {
         if crate::image::check_dimensions(width, height).is_err() {
             return Err(self.range_error("Out of memory at ImageData creation"));
         }
-        let data = context.borrow().bitmap.image_data(x, y, width, height);
+        let data = context.borrow().shown().image_data(x, y, width, height);
         Ok(self.image_data_object(width, height, data))
     }
 
@@ -4962,13 +4972,16 @@ mod tests {
                 gray.fillStyle = "red";
                 gray.fillRect(0, 0, 2, 2);
                 document.body.title += ` ${gray.getImageData(1, 1, 1, 1).data.join()}`;
+                context.fillStyle = "rgba(255, 0, 0, 0.5)";
+                context.fillRect(0, 0, 1, 1);
+                document.body.title += ` ${context.getImageData(0, 0, 1, 1).data.join()}`;
                 "#,
             )
             .unwrap();
         let body = document.borrow().body().unwrap();
         assert_eq!(
             document.borrow().attribute(body, "title").unwrap(),
-            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError 54,54,54,255"
+            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError 54,54,54,255 128,0,0,255"
         );
     }
 
