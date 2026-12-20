@@ -10404,6 +10404,169 @@ mod tests {
         }
     }
 
+    fn play_split_stream(script: &str) -> (Vec<String>, f32) {
+        use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser, ResourceBundle};
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Default)]
+        struct Tap(RefCell<Option<AudioRender>>);
+        struct Output(u32);
+        impl AudioOutput for Output {
+            fn sample_rate(&self) -> u32 {
+                self.0
+            }
+        }
+        impl AudioDevice for Tap {
+            fn open(
+                &self,
+                rate: Option<u32>,
+                render: AudioRender,
+            ) -> Result<Box<dyn AudioOutput>, String> {
+                self.0.replace(Some(render));
+                Ok(Box::new(Output(rate.unwrap())))
+            }
+        }
+
+        let page = r#"
+            <video id="v"></video>
+            <script>
+                const v = document.getElementById('v');
+                const video = new Uint8Array(VIDEO_BYTES);
+                const audio = new Uint8Array(AUDIO_BYTES);
+                const ms = new MediaSource();
+                ms.onsourceopen = () => { START_STREAM };
+                v.onerror = () => console.log('failed:' + v.error.code);
+                v.src = URL.createObjectURL(ms);
+            </script>"#
+            .replace("START_STREAM", script)
+            .replace(
+                "VIDEO_BYTES",
+                &format!("{:?}", include_bytes!("../tests/fixtures/fragmented.mp4")),
+            )
+            .replace(
+                "AUDIO_BYTES",
+                &format!(
+                    "{:?}",
+                    include_bytes!("../tests/fixtures/fragmented-audio.mp4")
+                ),
+            );
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/index.html", "text/html", page.into_bytes())
+            .unwrap();
+        let tap = Rc::new(Tap::default());
+        let mut browser =
+            crate::with_desktop_media(Browser::new(resources)).with_audio_device(tap.clone());
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut peak = 0.0_f32;
+        loop {
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+            let logs = browser.console_logs();
+            if let Some(render) = tap.0.borrow().as_ref() {
+                let mut samples = [0.0; 768];
+                render.render(&mut samples, 1);
+                for sample in samples {
+                    peak = peak.max(sample.abs());
+                }
+            }
+            if logs.iter().any(|s| s.starts_with("end:")) {
+                return (logs.to_vec(), peak);
+            }
+            assert!(
+                std::time::Instant::now() < deadline
+                    && !logs
+                        .iter()
+                        .any(|s| s.starts_with("Uncaught") || s.starts_with("failed:")),
+                "split stream failed: {logs:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    #[test]
+    fn desktop_media_source_keeps_separate_audio_and_video_on_one_clock() {
+        if host_lacks_codecs() {
+            assert!(!DesktopVideo.codec_capabilities().h264);
+            return;
+        }
+        let (logs, peak) = play_split_stream(
+            r#"
+            const ctx = document.createElement('canvas').getContext('2d');
+            const red = () => {
+                ctx.drawImage(v, 0, 0);
+                return ctx.getImageData(12, 41, 1, 1).data[0];
+            };
+            const a = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+            const b = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            let sent = false;
+            a.onupdateend = () => {
+                console.log('audio:' + [v.readyState, ms.activeSourceBuffers.length, a.buffered.end(0) > 1]);
+                b.appendBuffer(video.subarray(0, 1857));
+            };
+            b.onupdateend = () => {
+                if (sent) ms.endOfStream();
+            };
+            v.onloadedmetadata = () => console.log('metadata:' + [ms.activeSourceBuffers.length, v.videoWidth]);
+            v.onloadeddata = () => {
+                console.log('ready:' + [v.buffered.end(0), b.buffered.end(0), red() > 180]);
+                v.play();
+            };
+            v.onwaiting = () => {
+                if (v.currentTime < 0.39 || sent) return;
+                sent = true;
+                console.log('gap:' + [v.currentTime, v.ended, v.paused]);
+                b.appendBuffer(video.subarray(1857));
+            };
+            v.onended = () => console.log('end:' + [
+                red() < 45, b.buffered.end(0), v.buffered.end(0) === a.buffered.end(0),
+                v.currentTime === a.buffered.end(0), ms.readyState
+            ]);
+            a.appendBuffer(audio);
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "audio:0,1,true",
+                "metadata:2,64",
+                "ready:0.4,0.4,true",
+                "gap:0.4,false,false",
+                "end:true,1,true,true,ended"
+            ]
+        );
+        assert!(peak > 0.1, "no decoded audio after the gap: {peak}");
+    }
+
+    #[test]
+    fn desktop_media_source_adds_video_late_then_releases_the_longer_audio_track() {
+        if host_lacks_codecs() {
+            assert!(!DesktopVideo.codec_capabilities().h264);
+            return;
+        }
+        let (logs, _) = play_split_stream(
+            r#"
+            const a = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+            const active = ms.activeSourceBuffers;
+            v.onloadeddata = () => {
+                console.log('audio:' + [active.length, v.videoWidth]);
+                const b = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                b.onupdateend = () => {
+                    ms.endOfStream();
+                    ms.removeSourceBuffer(a);
+                    console.log('video:' + [active.length, active[0] === b, v.buffered.end(0)]);
+                    v.play();
+                };
+                b.appendBuffer(video);
+            };
+            v.onended = () => console.log('end:' + [v.videoWidth, v.videoHeight, v.currentTime === ms.duration]);
+            a.appendBuffer(audio);
+        "#,
+        );
+        assert_eq!(logs, ["audio:1,0", "video:1,true,1", "end:64,48,true"]);
+    }
+
     #[test]
     fn a_seek_decodes_on_from_at_or_before_its_target() {
         let body = std::fs::read(reel()).expect("the fixture should read");

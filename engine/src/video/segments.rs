@@ -4,6 +4,42 @@ use std::collections::HashMap;
 
 const LIMIT: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tracks {
+    Audio,
+    Video,
+    Both,
+}
+
+impl Tracks {
+    pub(crate) fn declared(mime: &str) -> Self {
+        let Some(codecs) = mime_codecs(mime) else {
+            return if mime.trim().to_ascii_lowercase().starts_with("audio/") {
+                Self::Audio
+            } else {
+                Self::Video
+            };
+        };
+        let mut codecs = codecs.split(',').filter_map(MediaCodec::from_rfc6381);
+        match (
+            codecs.clone().any(MediaCodec::is_video),
+            codecs.any(MediaCodec::is_audio),
+        ) {
+            (true, true) => Self::Both,
+            (false, true) => Self::Audio,
+            _ => Self::Video,
+        }
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self == other || self == Self::Both || other == Self::Both
+    }
+
+    pub(crate) fn accepts(self, actual: Self, only_buffer: bool) -> bool {
+        self == actual || (only_buffer && self == Self::Video && actual == Self::Both)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Segments {
     pending: Vec<u8>,
@@ -37,6 +73,21 @@ fn next_box(bytes: &[u8]) -> Result<Option<([u8; 4], usize, usize)>, String> {
 }
 
 impl Segments {
+    pub(crate) fn initialized(&self) -> bool {
+        self.media.is_some()
+    }
+
+    pub(crate) fn tracks(&self) -> Option<Tracks> {
+        let video = self.tracks.values().any(|t| t.is_video);
+        let audio = self.tracks.values().any(|t| !t.is_video);
+        match (video, audio) {
+            (true, true) => Some(Tracks::Both),
+            (true, false) => Some(Tracks::Video),
+            (false, true) => Some(Tracks::Audio),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fits(&self, len: usize) -> bool {
         self.stored + self.pending.len() + len <= LIMIT
     }

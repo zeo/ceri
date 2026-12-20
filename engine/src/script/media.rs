@@ -80,7 +80,7 @@ impl MediaState {
         self.mse.trace(tracer);
         for element in self.elements.values() {
             if let Some(stream) = &element.stream {
-                tracer.trace_value(&Value::Object(stream.source.clone()));
+                stream.trace(tracer);
             }
             for waiter in &element.waiters {
                 tracer.trace_promise(waiter);
@@ -421,8 +421,10 @@ impl MediaElement {
             now.saturating_sub(anchor) as f64 / 1000.0 * self.rate
         });
         let time = self.position + running;
-        if let Some(stream) = &self.stream {
-            return time.min(stream.segments.end.max(self.position));
+        if let Some(stream) = &self.stream
+            && !stream.ended
+        {
+            return time.min(stream.buffered().1.max(self.position));
         }
         match self.duration() {
             duration if duration.is_finite() => time.min(duration),
@@ -544,6 +546,14 @@ impl MediaElement {
         let mut drop_track = false;
         if let Some(track) = &self.track {
             let mut state = track.lock();
+            if let (Some(info), Some(Ok(video))) = (&mut self.info, state.opened.as_ref())
+                && info.width == 0
+                && video.width != 0
+            {
+                info.width = video.width;
+                info.height = video.height;
+                step.cues.push(Cue::Event("resize"));
+            }
             if matches!(state.opened, Some(Err(_))) {
                 drop_track = true;
             } else {
@@ -586,7 +596,7 @@ impl MediaElement {
         let stalled = self
             .stream
             .as_ref()
-            .is_some_and(|stream| !stream.ended && self.current_time(now) >= stream.segments.end);
+            .is_some_and(|stream| !stream.ended && self.current_time(now) >= stream.buffered().1);
         if stalled && self.ready >= HAVE_FUTURE_DATA {
             self.ready = HAVE_CURRENT_DATA;
             if !self.paused {
@@ -1211,7 +1221,7 @@ impl ScriptRuntime {
         }
         element.dormant = false;
         if element.stream.is_some() {
-            self.refresh_stream(node);
+            self.refresh_stream(node, None);
             return;
         }
         let Some(source) = element.source.clone() else {
@@ -1685,7 +1695,7 @@ impl ScriptRuntime {
             .media
             .elements
             .get(&node)
-            .is_some_and(|element| element.error == Some(MEDIA_ERR_SRC_NOT_SUPPORTED));
+            .is_some_and(|element| element.error.is_some());
         if errored {
             return self.rejected_promise_value(dom_exception(
                 "NotSupportedError",
@@ -2444,7 +2454,7 @@ mod tests {
     impl MediaDecoder for ChurnDecoder {
         fn can_play(&self, mime: &str) -> &'static str {
             match mime {
-                "video/mp4" | "video/webm" => "maybe",
+                "video/mp4" | "audio/mp4" | "video/webm" => "maybe",
                 _ => "",
             }
         }
@@ -2506,8 +2516,7 @@ mod tests {
         ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources, base)
     }
 
-    #[test]
-    fn media_source_queues_events_and_cancels_stale_appends() {
+    fn stream_page() -> ScriptRuntime {
         let mut rt = audio_page(r#"<video id="v" muted></video>"#);
         rt.set_media_decoder(
             Some(Arc::new(ChurnDecoder {
@@ -2517,6 +2526,72 @@ mod tests {
             })),
             None,
         );
+        rt
+    }
+
+    #[test]
+    fn media_source_buffers_append_abort_and_detach_independently() {
+        let mut rt = stream_page();
+        rt.execute(r#"
+            const v = document.getElementById('v');
+            const ms = new MediaSource();
+            const list = ms.sourceBuffers, active = ms.activeSourceBuffers;
+            const events = [];
+            function check(f) { try { f(); } catch (e) { events.push(e.name); } }
+            ms.onsourceopen = () => {
+                const a = ms.addSourceBuffer('audio/mp4');
+                const b = ms.addSourceBuffer('video/mp4');
+                events.push(list !== active, list.length, list[0] === a, list[1] === b, active.length);
+                check(() => ms.addSourceBuffer('video/mp4'));
+                check(() => ms.addSourceBuffer('audio/mp4'));
+                a.onabort = () => events.push('aborted');
+                a.onupdate = () => events.push('stale');
+                b.onupdate = () => events.push('video');
+                b.onupdateend = () => events.push('done');
+                a.appendBuffer(new Uint8Array(8));
+                b.appendBuffer(new Uint8Array(0));
+                events.push(a.updating, b.updating);
+                ms.removeSourceBuffer(a);
+                events.push(a.updating, b.updating, list.length, list[0] === b, list[1] === undefined);
+                check(() => a.abort());
+                check(() => ms.endOfStream());
+                check(() => { ms.duration = 2; });
+            };
+            v.src = URL.createObjectURL(ms);
+        "#).unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("events.includes('done')").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script("events.join(',')").as_deref(),
+            Ok(concat!(
+                "true,2,true,true,0,QuotaExceededError,QuotaExceededError,true,true,false,true,1,true,true,",
+                "InvalidStateError,InvalidStateError,InvalidStateError,aborted,video,done"
+            ))
+        );
+        rt.execute(
+            r#"
+            const b = list[0];
+            ms.addSourceBuffer('audio/mp4');
+            b.appendBuffer(new Uint8Array(8));
+            v.removeAttribute('src');
+            v.load();
+        "#,
+        )
+        .unwrap();
+        rt.pump().unwrap();
+        assert_eq!(
+            rt.evaluate_script(
+                "[ms.readyState, list.length, active.length, b.updating, v.error].join(',')"
+            )
+            .as_deref(),
+            Ok("closed,0,0,false,")
+        );
+    }
+
+    #[test]
+    fn media_source_queues_events_and_cancels_stale_appends() {
+        let mut rt = stream_page();
         rt.execute(
             r#"
             const v = document.getElementById('v');

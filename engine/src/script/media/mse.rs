@@ -1,5 +1,5 @@
 use super::*;
-use crate::video::segments::Segments;
+use crate::video::segments::{Segments, Tracks};
 
 #[derive(Clone, Copy)]
 pub(in crate::script) enum Member {
@@ -9,6 +9,7 @@ pub(in crate::script) enum Member {
     Duration,
     SetDuration,
     Buffers,
+    ActiveBuffers,
     Add,
     Remove,
     End,
@@ -80,7 +81,7 @@ pub(in crate::script) fn create(
         Some(native(SetDuration)),
     );
     build.getter(&source, "sourceBuffers", native(Buffers), None);
-    build.getter(&source, "activeSourceBuffers", native(Buffers), None);
+    build.getter(&source, "activeSourceBuffers", native(ActiveBuffers), None);
     build.method(&source, "addSourceBuffer", native(Add), 1);
     build.method(&source, "removeSourceBuffer", native(Remove), 1);
     build.method(&source, "endOfStream", native(End), 0);
@@ -105,6 +106,7 @@ pub(super) struct Sources {
 struct Source {
     node: Option<NodeId>,
     list: ObjectHandle,
+    active: ObjectHandle,
 }
 
 impl Sources {
@@ -112,7 +114,7 @@ impl Sources {
         for obj in self
             .urls
             .values()
-            .chain(self.sources.values().map(|s| &s.list))
+            .chain(self.sources.values().flat_map(|s| [&s.list, &s.active]))
         {
             tracer.trace_value(&Value::Object(obj.clone()));
         }
@@ -120,13 +122,64 @@ impl Sources {
 }
 
 pub(super) struct Playback {
-    pub(super) source: ObjectHandle,
-    pub(super) segments: Segments,
+    source: ObjectHandle,
     pub(super) ended: bool,
     pub(super) duration: f64,
-    buffer: Option<u32>,
+    buffers: Vec<Buffer>,
+}
+
+struct Buffer {
+    object: ObjectHandle,
+    tracks: Tracks,
+    segments: Segments,
     pending: Option<Vec<u8>>,
     revision: u64,
+}
+
+impl Buffer {
+    fn active(&self) -> bool {
+        self.segments.initialized()
+    }
+}
+
+impl Playback {
+    pub(super) fn trace(&self, tracer: &mut crate::script::heap::Tracer) {
+        tracer.trace_value(&Value::Object(self.source.clone()));
+        for b in &self.buffers {
+            tracer.trace_value(&Value::Object(b.object.clone()));
+        }
+    }
+
+    fn index(&self, key: u32) -> usize {
+        self.buffers
+            .iter()
+            .position(|b| id(&b.object) == key)
+            .unwrap()
+    }
+
+    fn highest_end(&self) -> f64 {
+        self.buffers
+            .iter()
+            .map(|b| b.segments.end)
+            .fold(0.0, f64::max)
+    }
+
+    fn initialized(&self) -> bool {
+        !self.buffers.is_empty() && self.buffers.iter().all(Buffer::active)
+    }
+
+    pub(super) fn buffered(&self) -> (f64, f64) {
+        let mut start = 0.0_f64;
+        let mut end = self.highest_end();
+        for b in self.buffers.iter().filter(|b| b.active()) {
+            start = start.max(b.segments.start);
+            // at end of stream the last samples cover the longest track's tail
+            if !self.ended || b.segments.end == 0.0 {
+                end = end.min(b.segments.end);
+            }
+        }
+        (start, end)
+    }
 }
 
 fn id(object: &ObjectHandle) -> u32 {
@@ -146,21 +199,21 @@ fn target(value: &Value) -> Option<u32> {
     }
 }
 
-fn set_list(list: &ObjectHandle, buffer: Option<ObjectHandle>) {
+fn set_list(list: &ObjectHandle, buffers: impl Iterator<Item = ObjectHandle>) {
     let mut list = list.borrow_mut();
     let property = |v| Property {
         writable: false,
         ..Property::data(v)
     };
-    list.define(
-        "length".into(),
-        property(Value::Number(if buffer.is_some() { 1.0 } else { 0.0 })),
-    );
-    if let Some(buffer) = buffer {
-        list.define("0".into(), property(Value::Object(buffer)));
-    } else {
-        list.remove("0");
+    let mut length = 0;
+    for (index, buffer) in buffers.enumerate() {
+        list.define(index.to_string(), property(Value::Object(buffer)));
+        length = index + 1;
     }
+    for index in length..2 {
+        list.remove(&index.to_string());
+    }
+    list.define("length".into(), property(Value::Number(length as f64)));
 }
 
 impl ScriptRuntime {
@@ -172,11 +225,17 @@ impl ScriptRuntime {
             self.prototype_from_constructor_or(&new_target, &self.intrinsics.mse.source.clone())?;
         let source = self.new_event_target(proto);
         let list = self.new_event_target(self.intrinsics.mse.list.clone());
-        set_list(&list, None);
-        self.media
-            .mse
-            .sources
-            .insert(id(&source), Source { node: None, list });
+        let active = self.new_event_target(self.intrinsics.mse.list.clone());
+        set_list(&list, std::iter::empty());
+        set_list(&active, std::iter::empty());
+        self.media.mse.sources.insert(
+            id(&source),
+            Source {
+                node: None,
+                list,
+                active,
+            },
+        );
         Ok(Value::Object(source))
     }
 
@@ -224,12 +283,9 @@ impl ScriptRuntime {
         element.pictures = pictures;
         element.stream = Some(Box::new(Playback {
             source: obj,
-            segments: Segments::default(),
             ended: false,
             duration: f64::NAN,
-            buffer: None,
-            pending: None,
-            revision: 0,
+            buffers: Vec::new(),
         }));
         self.stream_event(key, "sourceopen");
         true
@@ -247,9 +303,10 @@ impl ScriptRuntime {
         let key = id(&stream.source);
         let source = self.media.mse.sources.get_mut(&key).unwrap();
         source.node = None;
-        set_list(&source.list, None);
-        if let Some(buffer) = stream.buffer {
-            self.media.mse.buffers.remove(&buffer);
+        set_list(&source.list, std::iter::empty());
+        set_list(&source.active, std::iter::empty());
+        for buffer in stream.buffers {
+            self.media.mse.buffers.remove(&id(&buffer.object));
         }
         self.stream_event(key, "sourceclose");
     }
@@ -268,35 +325,62 @@ impl ScriptRuntime {
             .unwrap()
     }
 
-    pub(super) fn refresh_stream(&mut self, node: NodeId) {
+    fn sync_buffers(&mut self, node: NodeId, active: bool, event: &'static str) {
+        let stream = self.stream(node);
+        let source = &self.media.mse.sources[&id(&stream.source)];
+        let list = if active { &source.active } else { &source.list };
+        set_list(
+            list,
+            stream
+                .buffers
+                .iter()
+                .filter(|b| !active || b.active())
+                .map(|b| b.object.clone()),
+        );
+        self.stream_event(id(list), event);
+    }
+
+    pub(super) fn refresh_stream(&mut self, node: NodeId, appended: Option<u32>) {
         let element = self.media.elements.get_mut(&node).unwrap();
         let stream = element.stream.as_ref().unwrap();
-        if element.dormant || stream.segments.end == 0.0 {
+        if element.dormant || element.error.is_some() || !stream.initialized() {
             return;
         }
-        if element.track.is_none() && element.sound.is_none() {
-            let Some(decoder) = self.media.decoder.clone() else {
-                return;
-            };
-            let pos = element.current_time(self.clock);
-            (element.track, element.sound) =
-                stream
-                    .segments
-                    .readers(decoder, element.pictures, self.media.waker.clone());
-            if element.info.is_some() {
-                if let Some(track) = &element.track {
+        let Some(decoder) = &self.media.decoder else {
+            return;
+        };
+        if element.ready < HAVE_CURRENT_DATA && !element.seeking && element.start_at.is_none() {
+            element.position = stream.buffered().0;
+        }
+        let pos = element.current_time(self.clock);
+        for b in &stream.buffers {
+            let video = b.tracks != Tracks::Audio && element.pictures;
+            let audio = b.tracks != Tracks::Video;
+            if (video && element.track.is_some()) || (audio && element.sound.is_some()) {
+                if appended == Some(id(&b.object)) {
+                    if video && let Some(track) = &element.track {
+                        track.appended();
+                    }
+                    if audio && let Some(sound) = &element.sound {
+                        sound.appended();
+                    }
+                }
+                continue;
+            }
+            let (track, sound) =
+                b.segments
+                    .readers(decoder.clone(), video, self.media.waker.clone());
+            if let Some(track) = track {
+                if pos > 0.0 || element.seek != 0 {
                     track.seek(element.seek, pos);
                 }
-                if let Some(sound) = &element.sound {
+                element.track = Some(track);
+            }
+            if let Some(sound) = sound {
+                if pos > 0.0 || element.seek != 0 {
                     sound.seek(element.seek, pos);
                 }
-            }
-        } else {
-            if let Some(track) = &element.track {
-                track.appended();
-            }
-            if let Some(sound) = &element.sound {
-                sound.appended();
+                element.sound = Some(sound);
             }
         }
     }
@@ -323,7 +407,8 @@ impl ScriptRuntime {
         if let Some(stream) = &el.stream
             && !(seekable && stream.duration.is_finite())
         {
-            return self.ranges(stream.segments.start, stream.segments.end);
+            let (start, end) = stream.buffered();
+            return self.ranges(start, end);
         }
         self.ranges(0.0, el.duration())
     }
@@ -346,38 +431,45 @@ impl ScriptRuntime {
             return;
         };
         let stream = self.stream_mut(node);
-        if revision != stream.revision {
+        let index = stream.index(buffer);
+        let only_buffer = stream.buffers.len() == 1;
+        let b = &mut stream.buffers[index];
+        if revision != b.revision {
             return;
         }
-        let Some(bytes) = stream.pending.take() else {
+        let Some(bytes) = b.pending.take() else {
             return;
         };
-        let previous = stream.segments.end;
-        if stream.segments.append(&bytes).is_err() {
-            stream.segments.abort();
+        let previous = b.segments.end;
+        let was_active = b.active();
+        let parsed = b.segments.append(&bytes);
+        let activated = !was_active && b.active();
+        let tracks = b.segments.tracks();
+        if parsed.is_err() || tracks.is_some_and(|t| !b.tracks.accepts(t, only_buffer)) {
+            b.segments.abort();
             self.stream_event(buffer, "error");
             self.stream_event(buffer, "updateend");
             self.finish_stream(node, Some(3));
             return;
         }
-        let end = stream.segments.end;
-        if end > previous {
-            let extended = end > stream.duration;
-            if stream.duration.is_nan() {
-                stream.duration = f64::INFINITY;
-            } else if extended {
-                stream.duration = end;
-            }
-            if previous == 0.0 {
-                let start = stream.segments.start;
-                let element = self.media.elements.get_mut(&node).unwrap();
-                element.position = start;
-                element.seek = 0;
-            }
-            self.refresh_stream(node);
-            if extended {
-                self.queue_cues(node, vec![Cue::Event("durationchange")]);
-            }
+        if let Some(tracks) = tracks {
+            b.tracks = tracks;
+        }
+        let end = b.segments.end;
+        let extended = end > stream.duration;
+        if activated && stream.duration.is_nan() {
+            stream.duration = f64::INFINITY;
+        } else if extended {
+            stream.duration = end;
+        }
+        if activated {
+            self.sync_buffers(node, true, "addsourcebuffer");
+        }
+        if activated || end > previous {
+            self.refresh_stream(node, (end > previous).then_some(buffer));
+        }
+        if extended {
+            self.queue_cues(node, vec![Cue::Event("durationchange")]);
         }
         self.stream_event(buffer, "update");
         self.stream_event(buffer, "updateend");
@@ -387,11 +479,24 @@ impl ScriptRuntime {
         let stream = self.stream_mut(node);
         stream.ended = true;
         let key = id(&stream.source);
-        let changed = stream.duration != stream.segments.end;
-        stream.duration = stream.segments.end;
+        let end = stream.highest_end();
+        let changed = stream.duration != end;
+        stream.duration = end;
+        if error.is_some() {
+            let pending = stream
+                .buffers
+                .iter()
+                .find(|b| b.pending.is_some())
+                .map(|b| id(&b.object));
+            if let Some(buffer) = pending {
+                self.cancel_append(node, buffer);
+            }
+        }
         self.stream_event(key, "sourceended");
         if let Some(code) = error {
             let el = self.media.elements.get_mut(&node).unwrap();
+            el.track = None;
+            el.sound = None;
             el.error = Some(code);
             el.network = NETWORK_IDLE;
             el.paused = true;
@@ -407,8 +512,10 @@ impl ScriptRuntime {
 
     fn cancel_append(&mut self, node: NodeId, buffer: u32) {
         let stream = self.stream_mut(node);
-        stream.segments.abort();
-        if stream.pending.take().is_some() {
+        let index = stream.index(buffer);
+        let b = &mut stream.buffers[index];
+        b.segments.abort();
+        if b.pending.take().is_some() {
             self.stream_event(buffer, "abort");
             self.stream_event(buffer, "updateend");
         }
@@ -428,24 +535,27 @@ impl ScriptRuntime {
             return Err(self.stream_error("InvalidStateError"));
         };
         let stream = self.stream(node);
+        let index = stream.index(buffer);
+        let b = &stream.buffers[index];
         match member {
-            Updating => return Ok(Value::Bool(stream.pending.is_some())),
-            Buffered => return Ok(self.media_ranges(node, false)),
+            Updating => return Ok(Value::Bool(b.pending.is_some())),
+            Buffered => return Ok(self.ranges(b.segments.start, b.segments.end)),
             Abort if !stream.ended => self.cancel_append(node, buffer),
-            Append if stream.pending.is_none() && self.media.elements[&node].error.is_none() => {
+            Append if b.pending.is_none() && self.media.elements[&node].error.is_none() => {
                 if matches!(first, Value::Undefined) {
                     return Err(self.type_error("appendBuffer requires a BufferSource"));
                 }
                 let bytes = self.buffer_source_bytes(&first)?;
                 let stream = self.stream_mut(node);
-                if !stream.segments.fits(bytes.len()) {
+                let b = &mut stream.buffers[index];
+                if !b.segments.fits(bytes.len()) {
                     return Err(self.stream_error("QuotaExceededError"));
                 }
                 let reopen = std::mem::take(&mut stream.ended);
                 let key = id(&stream.source);
-                stream.pending = Some(bytes);
-                stream.revision += 1;
-                let revision = stream.revision;
+                b.pending = Some(bytes);
+                b.revision += 1;
+                let revision = b.revision;
                 if reopen {
                     self.stream_event(key, "sourceopen");
                 }
@@ -502,7 +612,7 @@ impl ScriptRuntime {
         } else {
             f64::NAN
         };
-        if matches!(member, Add) {
+        let requested_tracks = if matches!(member, Add) {
             let mime = self.coerce_string(first.clone())?;
             if mime.is_empty() {
                 return Err(self.type_error("Expected a media type"));
@@ -510,7 +620,10 @@ impl ScriptRuntime {
             if !self.stream_type_supported(&mime) {
                 return Err(self.stream_error("NotSupportedError"));
             }
-        }
+            Some(Tracks::declared(&mime))
+        } else {
+            None
+        };
         let Some(source) = self.media.mse.sources.get(&key) else {
             return Err(self.type_error("Illegal invocation"));
         };
@@ -528,50 +641,75 @@ impl ScriptRuntime {
             }
             Duration => return Ok(Value::Number(current.map_or(f64::NAN, |s| s.duration))),
             Buffers => return Ok(Value::Object(source.list.clone())),
+            ActiveBuffers => return Ok(Value::Object(source.active.clone())),
             _ => {}
         }
         let Some(node) = source.node else {
             return Err(self.stream_error("InvalidStateError"));
         };
-        let list = source.list.clone();
         let stream = self.stream(node);
         if stream.ended && !matches!(member, Remove) {
             return Err(self.stream_error("InvalidStateError"));
         }
         match member {
             Add => {
-                if stream.buffer.is_some() {
+                let tracks = requested_tracks.unwrap();
+                if stream.buffers.iter().any(|b| b.tracks.overlaps(tracks)) {
                     return Err(self.stream_error("QuotaExceededError"));
                 }
                 let obj = self.new_event_target(self.intrinsics.mse.buffer.clone());
                 let buffer = id(&obj);
                 self.media.mse.buffers.insert(buffer, node);
-                self.stream_mut(node).buffer = Some(buffer);
-                set_list(&list, Some(obj.clone()));
-                self.stream_event(id(&list), "addsourcebuffer");
+                self.stream_mut(node).buffers.push(Buffer {
+                    object: obj.clone(),
+                    tracks,
+                    segments: Segments::default(),
+                    pending: None,
+                    revision: 0,
+                });
+                self.sync_buffers(node, false, "addsourcebuffer");
                 return Ok(Value::Object(obj));
             }
             Remove => {
-                let Some(buffer) = stream.buffer.filter(|&b| target(&first) == Some(b)) else {
+                let Some(buffer) =
+                    target(&first).filter(|b| self.media.mse.buffers.get(b) == Some(&node))
+                else {
                     return Err(self.stream_error("NotFoundError"));
                 };
+                let index = stream.index(buffer);
                 self.cancel_append(node, buffer);
                 self.media.mse.buffers.remove(&buffer);
+                let removed = self.stream_mut(node).buffers.remove(index);
                 let el = self.media.elements.get_mut(&node).unwrap();
-                el.track = None;
-                el.sound = None;
-                el.ready = HAVE_NOTHING;
-                el.info = None;
-                el.frame = None;
-                el.shown = false;
-                el.settle_clock(self.clock);
-                let stream = self.stream_mut(node);
-                stream.segments = Segments::default();
-                stream.buffer = None;
-                set_list(&list, None);
-                self.stream_event(id(&list), "removesourcebuffer");
+                if removed.tracks != Tracks::Audio {
+                    el.track = None;
+                    el.frame = None;
+                    el.shown = false;
+                    if let Some(info) = &mut el.info {
+                        info.width = 0;
+                        info.height = 0;
+                    }
+                }
+                if removed.tracks != Tracks::Video {
+                    el.sound = None;
+                }
+                if el.track.is_none() && el.sound.is_none() {
+                    el.ready = HAVE_NOTHING;
+                    el.info = None;
+                    el.settle_clock(self.clock);
+                }
+                if removed.active() {
+                    self.sync_buffers(node, true, "removesourcebuffer");
+                    if removed.tracks != Tracks::Audio {
+                        self.queue_cues(node, vec![Cue::Event("resize")]);
+                    }
+                }
+                self.sync_buffers(node, false, "removesourcebuffer");
+                self.refresh_stream(node, None);
             }
-            _ if stream.pending.is_some() => return Err(self.stream_error("InvalidStateError")),
+            _ if stream.buffers.iter().any(|b| b.pending.is_some()) => {
+                return Err(self.stream_error("InvalidStateError"));
+            }
             End => {
                 let code = match first {
                     Value::Undefined => None,
@@ -585,7 +723,7 @@ impl ScriptRuntime {
                 if duration.is_nan() || duration < 0.0 {
                     return Err(self.type_error("Invalid duration"));
                 }
-                if duration < stream.segments.end {
+                if duration < stream.highest_end() {
                     return Err(self.stream_error("InvalidStateError"));
                 }
                 if duration != stream.duration {

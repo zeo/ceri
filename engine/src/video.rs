@@ -687,37 +687,16 @@ pub fn can_play_mime(
     containers: &[&str],
     caps: CodecCapabilities,
 ) -> &'static str {
-    let mut parts = mime_type.split(';');
-    let essence = parts.next().unwrap_or_default().trim();
+    let essence = mime_type.split(';').next().unwrap_or_default().trim();
     if !containers
         .iter()
         .any(|known| known.eq_ignore_ascii_case(essence))
     {
         return "";
     }
-    let mut codecs_param = None;
-    for param in parts {
-        let param = param.trim();
-        if let Some((key, value)) = param.split_once('=')
-            && key.trim().eq_ignore_ascii_case("codecs")
-        {
-            codecs_param = Some(value.trim());
-            break;
-        }
-    }
-    let Some(raw_codecs) = codecs_param else {
+    let Some(unquoted) = mime_codecs(mime_type) else {
         return "maybe";
     };
-    let unquoted = raw_codecs
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            raw_codecs
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
-        .unwrap_or(raw_codecs)
-        .trim();
     if unquoted.is_empty() {
         return "";
     }
@@ -730,6 +709,23 @@ pub fn can_play_mime(
         }
     }
     "probably"
+}
+
+pub(crate) fn mime_codecs(mime_type: &str) -> Option<&str> {
+    let value = mime_type.split(';').skip(1).find_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("codecs")
+            .then(|| value.trim())
+    })?;
+    Some(
+        value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(value)
+            .trim(),
+    )
 }
 
 pub trait MediaDecoder: Send + Sync {
