@@ -6,6 +6,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, Property, S
 use super::realm::{Builder, Native};
 use super::typed::{ElementKind, new_typed};
 use super::*;
+use crate::css::BlendMode;
 use crate::dom::Namespace;
 use crate::image::Image;
 use crate::layout::ImageLayer;
@@ -460,63 +461,92 @@ enum Paint {
     Pattern(PatternHandle, Value),
 }
 
-// how what is drawn meets what is there; each of these changes only where the shape lands
+// how what is drawn meets what is there
 #[derive(Clone, Copy, PartialEq)]
 enum Composite {
     SourceOver,
-    DestinationOver,
-    DestinationOut,
+    SourceIn,
+    SourceOut,
     SourceAtop,
-    Xor,
+    DestinationOver,
+    DestinationIn,
+    DestinationOut,
+    DestinationAtop,
     Lighter,
-    Multiply,
-    Screen,
-    Darken,
-    Lighten,
+    Copy,
+    Xor,
+    Blend(BlendMode),
 }
 
 impl Composite {
     const NAMES: &[(&str, Self)] = &[
         ("source-over", Self::SourceOver),
-        ("destination-over", Self::DestinationOver),
-        ("destination-out", Self::DestinationOut),
+        ("source-in", Self::SourceIn),
+        ("source-out", Self::SourceOut),
         ("source-atop", Self::SourceAtop),
-        ("xor", Self::Xor),
+        ("destination-over", Self::DestinationOver),
+        ("destination-in", Self::DestinationIn),
+        ("destination-out", Self::DestinationOut),
+        ("destination-atop", Self::DestinationAtop),
         ("lighter", Self::Lighter),
-        ("multiply", Self::Multiply),
-        ("screen", Self::Screen),
-        ("darken", Self::Darken),
-        ("lighten", Self::Lighten),
+        ("copy", Self::Copy),
+        ("xor", Self::Xor),
+        ("multiply", Self::Blend(BlendMode::Multiply)),
+        ("screen", Self::Blend(BlendMode::Screen)),
+        ("overlay", Self::Blend(BlendMode::Overlay)),
+        ("darken", Self::Blend(BlendMode::Darken)),
+        ("lighten", Self::Blend(BlendMode::Lighten)),
+        ("color-dodge", Self::Blend(BlendMode::ColorDodge)),
+        ("color-burn", Self::Blend(BlendMode::ColorBurn)),
+        ("hard-light", Self::Blend(BlendMode::HardLight)),
+        ("soft-light", Self::Blend(BlendMode::SoftLight)),
+        ("difference", Self::Blend(BlendMode::Difference)),
+        ("exclusion", Self::Blend(BlendMode::Exclusion)),
+        ("hue", Self::Blend(BlendMode::Hue)),
+        ("saturation", Self::Blend(BlendMode::Saturation)),
+        ("color", Self::Blend(BlendMode::Color)),
+        ("luminosity", Self::Blend(BlendMode::Luminosity)),
     ];
 
-    // premultiplied source onto premultiplied backdrop, channels from 0 to 1
-    fn blend(self, source: [f32; 4], backdrop: [f32; 4]) -> [f32; 4] {
-        let (sa, ba) = (source[3], backdrop[3]);
-        let alpha = match self {
-            Self::DestinationOut => ba * (1.0 - sa),
-            Self::SourceAtop => ba,
-            Self::Xor => sa + ba - 2.0 * sa * ba,
-            Self::Lighter => (sa + ba).min(1.0),
-            _ => sa + ba - sa * ba,
+    // whether a pixel the shape leaves alone is drawn on too, as by a clear source
+    fn reaches_everywhere(self) -> bool {
+        matches!(
+            self,
+            Self::SourceIn
+                | Self::SourceOut
+                | Self::DestinationIn
+                | Self::DestinationAtop
+                | Self::Copy
+        )
+    }
+
+    // a premultiplied source onto a premultiplied pixel
+    fn blend(self, source: [u8; 4], pixel: &mut [u8; 4]) {
+        let unit = |pixel: [u8; 4]| pixel.map(|channel| f32::from(channel) / 255.0);
+        let (from, onto) = (unit(source), unit(*pixel));
+        let (sa, ba) = (from[3], onto[3]);
+        // how much of the source and of what is there stays
+        let (keep, stay) = match self {
+            Self::SourceOver => return source_over(pixel, source),
+            Self::Blend(mode) => {
+                let source = source.map(f32::from);
+                return crate::paint::blend_premultiplied_over(pixel, source, 1.0, mode);
+            }
+            Self::SourceIn => (ba, 0.0),
+            Self::SourceOut => (1.0 - ba, 0.0),
+            Self::SourceAtop => (ba, 1.0 - sa),
+            Self::DestinationOver => (1.0 - ba, 1.0),
+            Self::DestinationIn => (0.0, sa),
+            Self::DestinationOut => (0.0, 1.0 - sa),
+            Self::DestinationAtop => (1.0 - ba, sa),
+            Self::Lighter => (1.0, 1.0),
+            Self::Copy => (1.0, 0.0),
+            Self::Xor => (1.0 - ba, 1.0 - sa),
         };
-        let channel = |s: f32, b: f32| match self {
-            Self::SourceOver => s + b * (1.0 - sa),
-            Self::DestinationOver => b + s * (1.0 - ba),
-            Self::DestinationOut => b * (1.0 - sa),
-            Self::SourceAtop => s * ba + b * (1.0 - sa),
-            Self::Xor => s * (1.0 - ba) + b * (1.0 - sa),
-            Self::Lighter => (s + b).min(1.0),
-            Self::Multiply => s * b + s * (1.0 - ba) + b * (1.0 - sa),
-            Self::Screen => s + b - s * b,
-            Self::Darken => (s * ba).min(b * sa) + s * (1.0 - ba) + b * (1.0 - sa),
-            Self::Lighten => (s * ba).max(b * sa) + s * (1.0 - ba) + b * (1.0 - sa),
-        };
-        [
-            channel(source[0], backdrop[0]),
-            channel(source[1], backdrop[1]),
-            channel(source[2], backdrop[2]),
-            alpha,
-        ]
+        *pixel = std::array::from_fn(|channel| {
+            let value = from[channel] * keep + onto[channel] * stay;
+            (value.min(1.0) * 255.0).round() as u8
+        });
     }
 }
 
@@ -1156,6 +1186,23 @@ impl CanvasContextData {
     // a paint through a coverage onto the bitmap: thinned by the global alpha and the clip,
     // then composited as the state says
     fn lay(&mut self, coverage: Option<Coverage>, paint: &Paint) {
+        let smooth = self.smoothing_enabled;
+        let pixel_at = |point| match paint {
+            Paint::Color(color) => Some(premultiply([
+                color.red,
+                color.green,
+                color.blue,
+                color.alpha,
+            ])),
+            Paint::Gradient(gradient, _) => gradient
+                .borrow()
+                .color_at(point)
+                .map(|color| premultiply([color.red, color.green, color.blue, color.alpha])),
+            Paint::Pattern(pattern, _) => pattern.pixel_at(point, smooth),
+        };
+        if self.state.composite.reaches_everywhere() {
+            return self.lay_everywhere(coverage, pixel_at);
+        }
         let Some(coverage) = coverage.and_then(|coverage| self.within_clip(coverage)) else {
             return;
         };
@@ -1206,33 +1253,54 @@ impl CanvasContextData {
                     }
                     let source = scale(premultiplied, amount);
                     let pixel = &mut pixels[at];
-                    if composite == Composite::SourceOver {
-                        source_over(pixel, source);
-                    } else {
-                        let unit = |pixel: [u8; 4]| pixel.map(|channel| f32::from(channel) / 255.0);
-                        let blended = composite.blend(unit(source), unit(*pixel));
-                        *pixel =
-                            blended.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
-                    }
+                    composite.blend(source, pixel);
                 }
             }
             self.snapshot = None;
             return;
         }
-        let smooth = self.smoothing_enabled;
-        self.lay_pixels(&coverage, |point| match paint {
-            Paint::Color(color) => Some(premultiply([
-                color.red,
-                color.green,
-                color.blue,
-                color.alpha,
-            ])),
-            Paint::Gradient(gradient, _) => gradient
-                .borrow()
-                .color_at(point)
-                .map(|color| premultiply([color.red, color.green, color.blue, color.alpha])),
-            Paint::Pattern(pattern, _) => pattern.pixel_at(point, smooth),
-        });
+        self.lay_pixels(&coverage, pixel_at);
+    }
+
+    // composites over every pixel the clip lets drawing reach, clear where the shape is not
+    fn lay_everywhere(
+        &mut self,
+        coverage: Option<Coverage>,
+        pixel_at: impl Fn((f32, f32)) -> Option<[u8; 4]>,
+    ) {
+        let Some(back) = inverse(self.state.transform) else {
+            return;
+        };
+        let (alpha, composite) = (self.state.alpha, self.state.composite);
+        let clip = self.state.clip.clone();
+        let stride = (self.bitmap.width as usize).max(1);
+        let pixels = Rc::make_mut(&mut self.bitmap.pixels);
+        for (at, pixel) in pixels.iter_mut().enumerate() {
+            let reach = clip.as_ref().map_or(255, |clip| clip.values[at]);
+            if reach == 0 {
+                continue;
+            }
+            let (x, y) = (at % stride, at / stride);
+            let value = coverage.as_ref().map_or(0, |coverage| {
+                x.checked_sub(coverage.left as usize)
+                    .filter(|&column| column < coverage.width)
+                    .zip(y.checked_sub(coverage.top as usize))
+                    .and_then(|(column, row)| coverage.values.get(row * coverage.width + column))
+                    .map_or(0, |&value| value)
+            });
+            let amount = (f32::from(value) * alpha).round() as u32;
+            let source = (amount > 0)
+                .then(|| pixel_at(crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5))))
+                .flatten()
+                .map_or([0; 4], |color| scale(color, amount));
+            let mut blended = *pixel;
+            composite.blend(source, &mut blended);
+            *pixel = std::array::from_fn(|channel| {
+                let (new, old) = (u32::from(blended[channel]), u32::from(pixel[channel]));
+                ((new * u32::from(reach) + old * (255 - u32::from(reach)) + 127) / 255) as u8
+            });
+        }
+        self.snapshot = None;
     }
 
     // composites the colour each covered pixel has in the user space of the moment it paints
@@ -1279,13 +1347,7 @@ impl CanvasContextData {
                 };
                 let source = scale(premultiplied, amount);
                 let pixel = &mut pixels[at];
-                if composite == Composite::SourceOver {
-                    source_over(pixel, source);
-                } else {
-                    let unit = |pixel: [u8; 4]| pixel.map(|channel| f32::from(channel) / 255.0);
-                    let blended = composite.blend(unit(source), unit(*pixel));
-                    *pixel = blended.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
-                }
+                composite.blend(source, pixel);
             }
         }
         self.snapshot = None;
@@ -1324,12 +1386,16 @@ impl CanvasContextData {
             _ => (0, 0, self.size()),
         };
         let shift = [1.0, 0.0, 0.0, 1.0, -(left as f32), -(top as f32)];
-        let Some(mut coverage) = crate::svg::path_coverage(&path, shift, None, false, size) else {
-            return;
-        };
-        coverage.left += left as i32;
-        coverage.top += top as i32;
-        if self.casts_shadow() && coverage.width > 0 {
+        let coverage =
+            crate::svg::path_coverage(&path, shift, None, false, size).map(|coverage| Coverage {
+                left: coverage.left + left as i32,
+                top: coverage.top + top as i32,
+                ..coverage
+            });
+        // the shadow is a pass of its own, in the same blend mode as the picture
+        if let Some(coverage) = coverage.as_ref().filter(|_| self.casts_shadow())
+            && coverage.width > 0
+        {
             // the shadow takes the picture's own shape, so its clear pixels cast none
             let values = coverage
                 .values
@@ -1342,10 +1408,18 @@ impl CanvasContextData {
                     mul255(value.into(), alpha.into()) as u8
                 })
                 .collect();
-            let shape = Coverage { values, ..coverage };
+            let shape = Coverage {
+                values,
+                left: coverage.left,
+                top: coverage.top,
+                width: coverage.width,
+            };
             self.cast_shadow(&shape, &Paint::Color(Color::BLACK));
         }
-        if let Some(coverage) = self.within_clip(coverage) {
+        if self.state.composite.reaches_everywhere() {
+            return self.lay_everywhere(coverage, |point| Some(picture.pixel_at(point)));
+        }
+        if let Some(coverage) = coverage.and_then(|coverage| self.within_clip(coverage)) {
             self.lay_pixels(&coverage, |point| Some(picture.pixel_at(point)));
         }
     }
@@ -4722,6 +4796,22 @@ mod tests {
         assert_eq!(
             draw(&|context| context.state.composite = Composite::DestinationOut),
             ".bbbbbbb"
+        );
+        assert_eq!(
+            draw(&|context| context.state.composite = Composite::DestinationIn),
+            "b......."
+        );
+        assert_eq!(
+            draw(&|context| context.state.composite = Composite::Copy),
+            "r......."
+        );
+        assert_eq!(
+            draw(&|context| {
+                context.state.composite = Composite::SourceIn;
+                context.state.shadow_color = Color::BLACK;
+                context.state.shadow_offset = (2.0, 1.0);
+            }),
+            "........"
         );
         assert_eq!(
             draw(&|context| {

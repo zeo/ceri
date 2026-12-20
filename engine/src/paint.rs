@@ -3988,7 +3988,12 @@ fn blend_rgb(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
 
 // premultiplied source-over compositing after blending unpremultiplied source against backdrop
 #[inline]
-fn blend_premultiplied_over(dst: &mut [u8; 4], src: [f32; 4], factor: f32, mode: BlendMode) {
+pub(crate) fn blend_premultiplied_over(
+    dst: &mut [u8; 4],
+    src: [f32; 4],
+    factor: f32,
+    mode: BlendMode,
+) {
     let sa = (src[3] * factor / 255.0).clamp(0.0, 1.0);
     if sa <= 0.0 || src[3] <= 0.0 {
         return;
