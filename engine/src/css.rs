@@ -7887,9 +7887,30 @@ impl Edges {
 }
 
 #[derive(Clone, Debug, Default)]
+struct ClassKeys {
+    exact: BTreeSet<String>,
+    substrings: BTreeSet<(String, bool)>,
+}
+
+impl ClassKeys {
+    fn reads(&self, key: &str) -> bool {
+        self.exact.contains(key)
+            || key.strip_prefix("class:").is_some_and(|token| {
+                self.substrings.iter().any(|(value, ignore_case)| {
+                    if *ignore_case {
+                        contains_ascii_ci(token, value.as_bytes())
+                    } else {
+                        token.contains(value)
+                    }
+                })
+            })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct StylesheetIndexes {
     index: RuleIndex,
-    class_keys: std::cell::OnceCell<BTreeSet<String>>,
+    class_keys: std::cell::OnceCell<ClassKeys>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
     // indexed rules that declare a custom property, so unchanged elements skip full cascades
@@ -15075,9 +15096,9 @@ impl Stylesheet {
         }
     }
 
-    fn class_keys(&self) -> &BTreeSet<String> {
+    fn class_keys(&self) -> &ClassKeys {
         self.indexes.class_keys.get_or_init(|| {
-            let mut keys = BTreeSet::new();
+            let mut keys = ClassKeys::default();
             for selector in all_rule_selectors(&self.rules, &self.scope_chains) {
                 selector.class_keys(&mut keys);
             }
@@ -15102,7 +15123,7 @@ impl Stylesheet {
                     .flat_map(|rule| &rule.declarations)
                     .any(reads_class)
             {
-                keys.insert("[class]".to_string());
+                keys.exact.insert("[class]".to_string());
             }
             keys
         })
@@ -15126,7 +15147,7 @@ impl Stylesheet {
                 if changed[0] != "[class]"
                     || changed
                         .iter()
-                        .any(|key| self.class_keys().contains(key) || ua.class_keys().contains(key))
+                        .any(|key| self.class_keys().reads(key) || ua.class_keys().reads(key))
                     || document
                         .attribute(node, "style")
                         .is_some_and(|s| contains_ascii_ci(s, b"attr("))
@@ -18033,15 +18054,40 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
 }
 
 impl Selector {
-    fn class_keys(&self, keys: &mut BTreeSet<String>) {
+    fn class_keys(&self, keys: &mut ClassKeys) {
         for part in &self.parts {
             let compound = &part.compound;
-            keys.extend(compound.classes.iter().map(|name| format!("class:{name}")));
+            keys.exact
+                .extend(compound.classes.iter().map(|name| format!("class:{name}")));
             for attribute in &compound.attributes {
                 let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
                     attribute;
-                if name.eq_ignore_ascii_case("class") {
-                    keys.insert("[class]".to_string());
+                if !name.eq_ignore_ascii_case("class") {
+                    continue;
+                }
+                // a substring without whitespace can only match inside one class token
+                match attribute {
+                    AttributeSelector::Match {
+                        operator: AttributeOperator::Substring,
+                        value,
+                        ignore_case,
+                        ..
+                    } if !value.bytes().any(|b| b.is_ascii_whitespace()) => {
+                        if !value.is_empty() {
+                            keys.substrings.insert((value.clone(), *ignore_case));
+                        }
+                    }
+                    AttributeSelector::Match {
+                        operator: AttributeOperator::Includes,
+                        value,
+                        ignore_case: false,
+                        ..
+                    } => {
+                        keys.exact.insert(format!("class:{value}"));
+                    }
+                    _ => {
+                        keys.exact.insert("[class]".to_string());
+                    }
                 }
             }
             for inner in compound.pseudo_classes.iter().flat_map(PseudoClass::inner) {
@@ -38041,6 +38087,8 @@ mod tests {
         };
         assert!(ignored(".kept body { height: 10px }"));
         assert!(ignored("a::after { content: attr(href) }"));
+        assert!(ignored("[class*='cookie-consent'] { display: none }"));
+        assert!(ignored("[class~='kept'] { display: none }"));
         for css in [
             ".removed body { height: 10px }",
             ":where(:not(.added)) body { height: 10px }",
@@ -38049,6 +38097,9 @@ mod tests {
             "@scope (.added) { body { height: 10px } }",
             "[CLASS] { height: 10px }",
             "[class*=add] { height: 10px }",
+            "[class*='MOV' i] { height: 10px }",
+            "[class*='kept add'] { height: 10px }",
+            "[class~='removed'] { height: 10px }",
             "html::before { content: attr(class) }",
         ] {
             assert!(!ignored(css), "{css}");

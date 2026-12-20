@@ -19428,6 +19428,9 @@ rustup</i></span></p>
             r#"<style>body { height: 20px } :is(.tall) body { height: 40px }</style>
             <div class="item">text</div>"#,
         ));
+        browser.set_user_stylesheet(Some(
+            "[class*=cookie-consent] { display: none !important }".to_string(),
+        ));
         browser.navigate("https://app.ceri.invalid/").unwrap();
         let viewport = Size {
             width: 600.0,
@@ -19461,6 +19464,20 @@ rustup</i></span></p>
             )
             .unwrap();
         assert_eq!(height, "60");
+        let height = browser
+            .evaluate_script(
+                "const item = document.querySelector('.item');
+                item.classList.add('site-cookie-consent-banner');
+                item.offsetHeight",
+            )
+            .unwrap();
+        assert_eq!(height, "0");
+        let visible = browser
+            .evaluate_script(
+                "item.classList.remove('site-cookie-consent-banner'); item.offsetHeight > 0",
+            )
+            .unwrap();
+        assert_eq!(visible, "true");
     }
 
     #[test]
