@@ -2485,6 +2485,7 @@ impl Browser {
         };
         runtime.set_history_position(history_length, history_index);
         runtime.load_document_images();
+        runtime.load_document_frames();
         runtime.queue_parsed_details_toggles();
         runtime.announce_parsed_links(parsed_links);
         if let HistoryCommit::Traverse { state, .. } = &commit {

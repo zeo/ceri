@@ -30,6 +30,7 @@ mod events;
 mod eventsource;
 mod filereader;
 mod fontfaces;
+mod frames;
 mod from_async;
 mod geometry;
 mod geometry_values;
@@ -670,7 +671,10 @@ pub(crate) fn valid_element_local_name(name: &str) -> bool {
 }
 
 fn window_names(element: &crate::dom::Element) -> impl Iterator<Item = &str> {
-    let named = matches!(element.name.as_str(), "embed" | "form" | "img" | "object");
+    let named = matches!(
+        element.name.as_str(),
+        "embed" | "form" | "iframe" | "img" | "object"
+    );
     element
         .attr("id")
         .into_iter()
@@ -1581,7 +1585,7 @@ impl Default for ViewportMetrics {
 }
 
 // the selector version the lists were found at, then the options and the form controls
-type ControlLists = (u64, Rc<[Vec<NodeId>; 5]>);
+type ControlLists = (u64, Rc<[Vec<NodeId>; 6]>);
 
 // the selector version a disabled set was found at, and the set
 type DisabledControls = (u64, Shared<BTreeSet<NodeId>>);
@@ -1748,6 +1752,7 @@ pub struct ScriptRuntime {
     channels: broadcast::Channels,
     readers: filereader::Readers,
     ports: messaging::Ports,
+    frame_windows: HashMap<NodeId, frames::FrameWindow>,
     animations: animations::Animations,
     audio: audio::AudioState,
     // decoded images by URL, shared with layout so a picture is decoded once per document
@@ -3194,6 +3199,7 @@ impl ScriptRuntime {
             channels: broadcast::Channels::default(),
             readers: filereader::Readers::default(),
             ports: messaging::Ports::default(),
+            frame_windows: HashMap::default(),
             animations: animations::Animations::default(),
             audio: audio::AudioState::default(),
             images: RefCell::default(),
@@ -3520,6 +3526,7 @@ impl ScriptRuntime {
 
     // frees detached trees that no script value reaches, along with their runtime state
     fn collect_detached_nodes(&mut self) {
+        self.discard_detached_frames();
         let mut candidates = self.document.borrow_mut().take_orphans();
         let has_detached_media = self
             .media
@@ -3798,6 +3805,9 @@ impl ScriptRuntime {
             Ok(inserted) => inserted,
             Err(error) => return Err(self.dom_error(error)),
         };
+        if self.document.borrow().has_iframes {
+            self.prepare_frame_trees(&inserted);
+        }
         match old_parent {
             Some(old_parent) => self.refresh_select_state_after_move(old_parent, node),
             None => {
@@ -4914,14 +4924,14 @@ impl ScriptRuntime {
         Some(base)
     }
 
-    pub(crate) fn element_lists(&self) -> Rc<[Vec<NodeId>; 5]> {
+    pub(crate) fn element_lists(&self) -> Rc<[Vec<NodeId>; 6]> {
         let document = self.document.borrow();
         let version = document.selector_version();
         let mut controls = self.controls.borrow_mut();
         match controls.as_ref() {
             Some((found_at, lists)) if *found_at == version => lists.clone(),
             _ => {
-                let mut lists: [Vec<NodeId>; 5] = Default::default();
+                let mut lists: [Vec<NodeId>; 6] = Default::default();
                 for (node, element) in document.connected_elements() {
                     match element.name.as_str() {
                         "option" => {
@@ -4934,6 +4944,9 @@ impl ScriptRuntime {
                         "canvas" => lists[2].push(node),
                         "video" => lists[3].push(node),
                         "img" => lists[4].push(node),
+                        "iframe" if element.namespace == crate::dom::Namespace::Html => {
+                            lists[5].push(node)
+                        }
                         _ => {}
                     }
                 }
@@ -6047,11 +6060,12 @@ impl ScriptRuntime {
                     .filter(|value| !operations::is_primitive(value))
                     .unwrap_or(Value::Null))
             }
-            // a top-level window is its own self, top and parent, with no frames in it
             "self" | "window" | "frames" => Ok(Value::Window),
             "top" | "parent" if self.worker_sender.is_none() => Ok(Value::Window),
             "opener" | "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
-            "length" if self.worker_sender.is_none() => Ok(Value::Number(0.0)),
+            "length" if self.worker_sender.is_none() => {
+                Ok(Value::Number(self.element_lists()[5].len() as f64))
+            }
             "closed" if self.worker_sender.is_none() => Ok(Value::Bool(false)),
             "close" | "focus" | "blur" | "stop" | "moveTo" | "moveBy" | "resizeTo" | "resizeBy"
             | "captureEvents" | "releaseEvents"
@@ -6268,7 +6282,7 @@ impl ScriptRuntime {
             ),
             "hasChildNodes" => bound(Builtin::ElementHasChildNodes),
             "cloneNode" => bound(Builtin::ElementCloneNode),
-            "isConnected" => Value::Bool(self.document.borrow().is_connected(node)),
+            "isConnected" => Value::Bool(self.connected_to_document(node)),
             "parentNode" => related(self.document.borrow().parent(node)),
             "parentElement" => related(self.document.borrow().parent_element(node)),
             "files" => self.element_files(&handle),
@@ -9717,6 +9731,9 @@ impl ScriptRuntime {
             && self.is_details(node)
             && self.document.borrow().attribute(node, "open").is_none();
         let changed = self.document.borrow_mut().set_attribute(node, name, value);
+        if changed && (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc")) {
+            self.frame_source_changed(node, name);
+        }
         if opened {
             self.queue_toggle(node, false);
         }
@@ -9941,9 +9958,13 @@ impl ScriptRuntime {
             document.remove(child);
         }
         if let Some(replacement) = replacement {
-            document
+            let inserted = document
                 .append_child(parent, replacement)
                 .expect("a new node always fits under an element");
+            if document.has_iframes {
+                drop(document);
+                self.prepare_frame_trees(&inserted);
+            }
         }
     }
 
@@ -10024,6 +10045,9 @@ impl ScriptRuntime {
     fn remove_element_attribute(&mut self, handle: &ElementHandle, name: &str) -> bool {
         let node = handle.id;
         let changed = self.document.borrow_mut().remove_attribute(node, name);
+        if changed && (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc")) {
+            self.frame_source_changed(node, name);
+        }
         if changed && name.eq_ignore_ascii_case("open") && self.is_details(node) {
             self.queue_toggle(node, true);
         }
@@ -12107,7 +12131,7 @@ impl ScriptRuntime {
                     .unwrap_or(Value::Null))
             }
             Builtin::CreateImageBitmap => self.create_image_bitmap(&arguments),
-            Builtin::WindowPostMessage => self.post_window_message(&arguments),
+            Builtin::WindowPostMessage => self.post_window_message(&arguments, None),
             Builtin::ElementAnimate(handle) => self.animate_element(handle.id, &arguments),
             Builtin::ElementGetAnimations(handle) => {
                 self.animations_of(Some(handle.id), arguments.first())
@@ -20808,6 +20832,7 @@ impl ScriptRuntime {
             channels: _,
             readers: _,
             ports: _,
+            frame_windows: _,
             animations: _,
             audio: _,
             images: _,
@@ -21195,6 +21220,10 @@ impl ScriptRuntime {
         }
         for handle in self.node_handles.borrow().values() {
             tracer.mark_object(handle.object.clone());
+        }
+        for frame in self.frame_windows.values() {
+            tracer.mark_object(frame.window.clone());
+            tracer.mark_object(frame.inner.clone());
         }
     }
 }
@@ -32018,8 +32047,8 @@ mod tests {
                 document.getElementById("out").textContent = [
                     frame instanceof HTMLIFrameElement,
                     frame instanceof HTMLElement,
-                    frame.contentWindow === null,
-                    frame.contentDocument === null,
+                    frame.contentWindow.frameElement === frame,
+                    frame.contentDocument.defaultView === frame.contentWindow,
                     deleted.join(","),
                     params.toString(),
                     comment.data,

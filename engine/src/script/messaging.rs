@@ -1,5 +1,4 @@
-// MessageChannel and its two entangled ports, and window.postMessage to the page itself;
-// a message is cloned when posted and arrives from a task as a MessageEvent
+// a message is cloned when posted and arrives from a task as a message event
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property};
 use super::realm::{Builder, Native};
@@ -64,12 +63,17 @@ pub(super) fn create(
     PortInterfaces { prototype }
 }
 
+enum Destination {
+    Port(u32),
+    Window,
+    Frame(NodeId, u32),
+}
+
 #[derive(Default)]
 pub(super) struct Ports {
     // each port's partner, while the pair is open
     partners: HashMap<u32, Option<u32>>,
-    // messages on their way: the port that hears it, or none for the window, and the message
-    inbox: Vec<(Option<u32>, CloneValue)>,
+    inbox: std::collections::VecDeque<(Destination, CloneValue)>,
 }
 
 impl ScriptRuntime {
@@ -148,7 +152,9 @@ impl ScriptRuntime {
                     {
                         self.held_targets.insert(other, object);
                     }
-                    self.ports.inbox.push((Some(other), message));
+                    self.ports
+                        .inbox
+                        .push_back((Destination::Port(other), message));
                     self.schedule_native_task(Native::PortDeliver);
                 }
             }
@@ -156,10 +162,10 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    // window.postMessage, which a page can only aim at itself
     pub(super) fn post_window_message(
         &mut self,
         arguments: &[Value],
+        frame: Option<(NodeId, u32)>,
     ) -> Result<Value, ScriptError> {
         let message = arguments.first().cloned().unwrap_or(Value::Undefined);
         let target = match arguments.get(1).map(Value::resolve) {
@@ -170,10 +176,12 @@ impl ScriptRuntime {
             },
             _ => None,
         };
-        let own = crate::navigation::APP_ORIGIN;
+        let own = self.location.borrow().origin().to_owned();
         match target.as_deref().map(str::trim) {
             None | Some("*" | "/") => {}
-            Some(origin) if origin.trim_end_matches('/') == own => {}
+            Some(origin)
+                if crate::weburl::Url::parse(origin, None)
+                    .is_some_and(|url| url.origin() == own && own != "null") => {}
             Some(origin) if crate::weburl::Url::parse(origin, None).is_none() => {
                 return Err(self.throw_value(dom_exception(
                     "SyntaxError",
@@ -186,24 +194,38 @@ impl ScriptRuntime {
             Some(_) => return Ok(Value::Undefined),
         }
         let message = clone_payload(&message, MAX_CLONE_BYTES)?;
-        self.ports.inbox.push((None, message));
+        let target = match frame {
+            Some((node, id)) => Destination::Frame(node, id),
+            None => Destination::Window,
+        };
+        self.ports.inbox.push_back((target, message));
         self.schedule_native_task(Native::PortDeliver);
         Ok(Value::Undefined)
     }
 
     pub(super) fn deliver_port_messages(&mut self) -> Result<Value, ScriptError> {
-        for (port, message) in std::mem::take(&mut self.ports.inbox) {
+        if let Some((port, message)) = self.ports.inbox.pop_front() {
             let (target, origin, source) = match port {
-                Some(id) => (
+                Destination::Port(id) => (
                     events::ListenerTarget::Object(id),
                     String::new(),
                     Value::Null,
                 ),
-                None => (
+                Destination::Window => (
                     events::ListenerTarget::Window,
-                    crate::navigation::APP_ORIGIN.to_string(),
+                    self.location.borrow().origin().to_string(),
                     Value::Window,
                 ),
+                Destination::Frame(owner, id) => {
+                    if !self.live_frame_target(owner, id) {
+                        return Ok(Value::Undefined);
+                    }
+                    (
+                        events::ListenerTarget::Object(id),
+                        self.location.borrow().origin().to_string(),
+                        Value::Window,
+                    )
+                }
             };
             let fields = events::HostEventFields {
                 value: Some(message.into_value()?),

@@ -754,6 +754,8 @@ pub struct Document {
     template_contents: HashMap<NodeId, NodeId>,
     // shadow roots by host, and each root's host and whether script may reach it from the host
     shadow_roots: HashMap<NodeId, NodeId>,
+    pub(crate) frame_hosts: HashSet<NodeId>,
+    pub(crate) has_iframes: bool,
     shadow_hosts: HashMap<NodeId, (NodeId, bool)>,
     live_ranges: LiveRanges,
     // mutations since the observers last looked, recorded only while something observes
@@ -997,6 +999,8 @@ impl Document {
             started_scripts: std::collections::HashSet::default(),
             template_contents: HashMap::default(),
             shadow_roots: HashMap::default(),
+            frame_hosts: HashSet::default(),
+            has_iframes: false,
             shadow_hosts: HashMap::default(),
             live_ranges: LiveRanges::default(),
             mutations: None,
@@ -1142,6 +1146,11 @@ impl Document {
     }
 
     fn allocate_inner(&mut self, kind: NodeKind, orphan: bool) -> NodeId {
+        if !self.has_iframes
+            && matches!(&kind, NodeKind::Element(el) if el.name == "iframe" && el.namespace == Namespace::Html)
+        {
+            self.has_iframes = true;
+        }
         if !matches!(kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
             self.selector_version = next_stamp();
         }
@@ -1357,6 +1366,12 @@ impl Document {
         let siblings = &mut self.data_mut(parent)?.children;
         siblings.remove(index);
         self.data_mut(id)?.parent = None;
+        // removing an ancestor also destroys the browsing contexts in its shadow trees
+        if !self.frame_hosts.is_empty() && !self.is_character_data(id) {
+            let mut hosts = std::mem::take(&mut self.frame_hosts);
+            hosts.retain(|&host| self.shadow_including_root(host) != id);
+            self.frame_hosts = hosts;
+        }
         self.version += 1;
         if !self.is_character_data(id) {
             self.selector_version = next_stamp();

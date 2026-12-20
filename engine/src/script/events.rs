@@ -1023,6 +1023,7 @@ impl ScriptRuntime {
             Value::Window => Some(ListenerTarget::Window),
             Value::Object(object) => match object.borrow().class {
                 ObjectClass::EventTarget(id) => Some(ListenerTarget::Object(id)),
+                ObjectClass::Proxy(_) => self.frame_target(&object).map(ListenerTarget::Object),
                 _ => None,
             },
             _ => None,
@@ -1034,9 +1035,13 @@ impl ScriptRuntime {
             ListenerTarget::Node(node) => self.node_value(node),
             ListenerTarget::Window => Value::Window,
             ListenerTarget::Object(id) => self
-                .event_targets
-                .get(&id)
-                .and_then(super::object::ObjectWeak::upgrade)
+                .frame_by_target(id)
+                .map(|frame| frame.window.clone())
+                .or_else(|| {
+                    self.event_targets
+                        .get(&id)
+                        .and_then(super::object::ObjectWeak::upgrade)
+                })
                 .map_or(Value::Null, Value::Object),
         }
     }
@@ -1313,6 +1318,7 @@ impl ScriptRuntime {
                     Native::ScriptElement(_)
                         | Native::LinkElement(..)
                         | Native::ParsedLink(..)
+                        | Native::Frame(super::frames::FrameMethod::Load(..))
                         | Native::ImageDeliver(..)
                 )))
         });
@@ -1360,9 +1366,13 @@ impl ScriptRuntime {
                 None
             }
             ListenerTarget::Node(node) => Some(node),
-            ListenerTarget::Object(_) => {
-                let handler = match self.target_value(target) {
-                    Value::Object(object) => object
+            ListenerTarget::Object(id) => {
+                let handler = match self
+                    .event_targets
+                    .get(&id)
+                    .and_then(super::object::ObjectWeak::upgrade)
+                {
+                    Some(object) => object
                         .borrow()
                         .get(&format!("on{event}"))
                         .cloned()

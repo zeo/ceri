@@ -153,6 +153,7 @@ pub(super) enum Native {
     Range(super::ranges::RangeMember),
     RangeConstructor(&'static str),
     Window(super::geometry::WindowMethod),
+    Frame(super::frames::FrameMethod),
     Observer(super::observers::ObserverMethod),
     ObserverConstructor(super::observers::ObserverKind),
     Xhr(super::xhr::XhrMember),
@@ -4636,6 +4637,7 @@ impl ScriptRuntime {
             }
             Native::Event(member) => self.call_event_member(*member, this, arguments),
             Native::Window(method) => self.call_window_method(*method, this, arguments),
+            Native::Frame(method) => self.call_frame_method(*method, arguments),
             Native::Console(method) => self.call_console(*method, arguments),
             Native::Helper(member) => self.call_iterator_helper(*member, this, arguments),
             Native::ArrayIteratorNext => self.call_array_iter_next(this),

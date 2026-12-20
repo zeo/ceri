@@ -18326,6 +18326,221 @@ mod css_scroll_snap_and_overscroll {
     }
 }
 
+mod frame_windows {
+    use super::*;
+
+    #[test]
+    fn connected_frames_have_their_own_window_and_document() {
+        let mut host = open_host(
+            r#"<iframe name="child" srcdoc="<title>inside</title><p id='text'>child</p>"></iframe>"#,
+            VIEWPORT,
+        );
+        let result = host.evaluate(r#"
+            const f = document.querySelector('iframe');
+            const w = f.contentWindow, d = f.contentDocument;
+            const clone = document.createElement('iframe');
+            const detached = clone.contentWindow === null && clone.contentDocument === null;
+            document.body.append(clone);
+            w.marker = 7;
+            [w !== window, w === f.contentWindow, w === w.window, w.self === w,
+             w.parent === window, w.top === window, w.frameElement === f,
+             w.document === d, d.defaultView === w, d !== document,
+             w === frames[0], frames.child === w, frames.length,
+             d.title, d.getElementById('text').textContent, document.getElementById('text') === null,
+             d.body.ownerDocument === d, d.body.isConnected, d.URL, w.location.href,
+             w.crypto.getRandomValues(new Uint8Array(4)).length,
+             detached, clone.contentDocument.URL, clone.contentWindow !== w,
+             f.contentWindow.marker, typeof window.marker].join('|')
+        "#).unwrap();
+        assert_eq!(
+            result,
+            "true|true|true|true|true|true|true|true|true|true|true|true|2|inside|child|true|true|true|about:srcdoc|about:srcdoc|4|true|about:blank|true|7|undefined"
+        );
+    }
+
+    #[test]
+    fn changing_the_document_preserves_the_window_but_removal_discards_it() {
+        let mut host = open_host("<div id='owner'></div>", VIEWPORT);
+        let result = host
+            .evaluate(
+                r#"
+            const owner = document.getElementById('owner');
+            const root = owner.attachShadow({mode:'open'});
+            const frame = document.createElement('iframe');
+            root.appendChild(frame);
+            const first = frame.contentWindow;
+            const blank = first.document;
+            frame.srcdoc = '<body>second</body>';
+            const changed = first.document;
+            const kept = first === frame.contentWindow && blank !== changed;
+            owner.remove();
+            const gone = !frame.contentWindow && !frame.contentDocument && first.closed;
+            document.body.appendChild(owner);
+            [kept, changed.body.textContent, blank.defaultView === null, gone,
+             first.closed, frame.contentWindow !== first, frame.contentDocument !== changed,
+             frame.contentDocument.defaultView === frame.contentWindow].join('|')
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, "true|second|true|true|true|true|true|true");
+    }
+
+    #[test]
+    fn foreign_and_sandboxed_frames_protect_their_document() {
+        let mut host = open_host(
+            r#"<iframe src="https://other.invalid/"></iframe>
+            <iframe sandbox srcdoc="<p>private</p>"></iframe>
+            <iframe sandbox="allow-same-origin" srcdoc="<p>visible</p>"></iframe>"#,
+            VIEWPORT,
+        );
+        let result = host.evaluate(r#"
+            const all = document.querySelectorAll('iframe');
+            function check(f) {
+                const w = f.contentWindow;
+                let denied = [];
+                for (const key of ['document', 'crypto', 'frameElement']) {
+                    try { w[key]; } catch(e) { denied.push(e.name); }
+                }
+                return [f.contentDocument === null, w === w.self, typeof w.postMessage, denied.join(',')].join(':');
+            }
+            [check(all[0]), check(all[1]), all[2].contentDocument.body.textContent].join('|')
+        "#).unwrap();
+        assert_eq!(
+            result,
+            "true:true:function:SecurityError,SecurityError,SecurityError|true:true:function:SecurityError,SecurityError,SecurityError|visible"
+        );
+    }
+
+    #[test]
+    fn messages_are_cloned_and_delivered_to_the_addressed_window_only() {
+        let mut host = open_host("<iframe></iframe><iframe></iframe>", VIEWPORT);
+        host.evaluate(r#"
+            const child = document.querySelector('iframe').contentWindow;
+            const received = [];
+            child.addEventListener('message', function(e) {
+                received.push([e.data.x,e.source===window,e.origin,e.target===child,e.currentTarget===child,this===child].join('/'));
+            });
+            window.addEventListener('message', () => received.push('wrong window'));
+            const data = {x: 4};
+            child.postMessage(data, location.origin);
+            data.x = 9;
+            child.postMessage(data, 'https://other.invalid');
+        "#).unwrap();
+        host.browser_mut().advance_time(10).unwrap();
+        assert_eq!(
+            host.evaluate("received.join(',')").unwrap(),
+            "4/true/https://app.ceri.invalid/true/true/true"
+        );
+    }
+
+    #[test]
+    fn a_frame_load_and_queued_messages_follow_the_active_document() {
+        let mut host = open_host("<div></div>", VIEWPORT);
+        host.evaluate(
+            r#"
+            const f = document.createElement('iframe');
+            const seen = [];
+            f.onload = () => seen.push('load:' + f.contentDocument.title);
+            f.srcdoc = '<title>one</title>';
+            document.body.appendChild(f);
+            const w = f.contentWindow;
+            w.onmessage = () => seen.push('stale');
+            w.postMessage('first', '*');
+            f.srcdoc = '<title>two</title>';
+            w.onmessage = e => seen.push(e.data);
+            w.postMessage('second', '*');
+        "#,
+        )
+        .unwrap();
+        host.browser_mut().advance_time(10).unwrap();
+        assert_eq!(host.evaluate("seen.join(',')").unwrap(), "load:two,second");
+        host.evaluate(
+            r#"
+            w.postMessage('third', '*');
+            f.remove();
+            document.body.append(f);
+        "#,
+        )
+        .unwrap();
+        host.browser_mut().advance_time(10).unwrap();
+        assert_eq!(
+            host.evaluate("seen.join(',')").unwrap(),
+            "load:two,second,load:two"
+        );
+    }
+
+    #[test]
+    fn sandbox_changes_apply_only_to_the_next_frame_navigation() {
+        let mut host = open_host("<iframe sandbox srcdoc='<p>one</p>'></iframe>", VIEWPORT);
+        let result = host
+            .evaluate(
+                r#"
+            const f = document.querySelector('iframe');
+            const w = f.contentWindow;
+            f.removeAttribute('sandbox');
+            f.src = 'https://other.invalid';
+            const hidden = f.contentDocument === null;
+            let blocked = false;
+            try { w.document; } catch (e) { blocked = e.name === 'SecurityError'; }
+            f.setAttribute('srcdoc', '<p>two</p>');
+            const visible = w.document;
+            f.setAttribute('sandbox', '');
+            const same = f.contentDocument === visible;
+            f.srcdoc = '<p>three</p>';
+            [hidden, blocked, visible.body.textContent, same, w===f.contentWindow,
+             f.contentDocument === null].join('|')
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, "true|true|two|true|true|true");
+    }
+
+    #[test]
+    fn dynamic_frame_loads_do_not_depend_on_reading_content_window() {
+        let mut host = open_host("<div></div>", VIEWPORT);
+        host.evaluate(
+            r#"
+            const seen = [];
+            const div = document.querySelector('div');
+            div.innerHTML = '<iframe srcdoc="<p>first</p>"></iframe>';
+            const f = div.firstElementChild;
+            f.onload = () => seen.push(f.contentDocument.body.textContent);
+            const next = document.createElement('iframe');
+            next.srcdoc = '<p>second</p>';
+            next.onload = () => seen.push(next.contentDocument.body.textContent);
+            document.body.appendChild(next);
+        "#,
+        )
+        .unwrap();
+        host.browser_mut().advance_time(10).unwrap();
+        assert_eq!(host.evaluate("seen.join(',')").unwrap(), "first,second");
+    }
+
+    #[test]
+    fn a_window_reference_rechecks_access_after_navigation() {
+        let mut host = open_host("<iframe srcdoc='<p>one</p>'></iframe>", VIEWPORT);
+        let result = host
+            .evaluate(
+                r#"
+            const f = document.querySelector('iframe');
+            const w = f.contentWindow, oldDoc = w.document;
+            w.fromFirst = true;
+            f.removeAttribute('srcdoc');
+            f.src = 'https://other.invalid';
+            const same = w === f.contentWindow;
+            let blocked = false;
+            try { w.document; } catch (e) { blocked = e.name === 'SecurityError'; }
+            const inaccessible = f.contentDocument === null && oldDoc.defaultView === null;
+            f.srcdoc = '<p>new</p>';
+            [same,blocked,inaccessible,w===f.contentWindow,w.document.body.textContent,
+              typeof w.fromFirst].join('|')
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, "true|true|true|true|new|undefined");
+    }
+}
+
 mod css_light_dark_and_color_scheme {
     use super::*;
     use ceri_engine::{ColorScheme, UserPreferences};

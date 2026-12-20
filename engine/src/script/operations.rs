@@ -1401,6 +1401,12 @@ impl ScriptRuntime {
     }
 
     fn window_get(&mut self, key: &str) -> Result<Value, ScriptError> {
+        if self.worker_sender.is_none()
+            && let Some(index) = super::runtime_array_property_index(key)
+            && let Some(&node) = self.element_lists()[5].get(index)
+        {
+            return self.frame_content(node, false);
+        }
         if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
             return Ok(Value::Undefined);
         }
@@ -1417,6 +1423,15 @@ impl ScriptRuntime {
                 if !self.has_property(&Value::Object(prototype.clone()), key)?
                     && let Some(named) = self.window_named_property(key)
                 {
+                    if let Value::Element(handle) = &named
+                        && self
+                            .document
+                            .borrow()
+                            .element(handle.id)
+                            .is_some_and(|e| e.name == "iframe" && e.attr("name") == Some(key))
+                    {
+                        return self.frame_content(handle.id, false);
+                    }
                     return Ok(named);
                 }
                 self.ordinary_get(prototype, key, &Value::Window)

@@ -2155,6 +2155,9 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .insert_before(parent.id, child.id, reference)
                     .ok()?;
+                if self.document.borrow().has_iframes {
+                    self.prepare_frame_trees(&inserted);
+                }
                 match old_parent {
                     Some(old_parent) => self.refresh_select_state_after_move(old_parent, child.id),
                     None if has_select || parent_in_select => {
@@ -2188,6 +2191,7 @@ impl ScriptRuntime {
                     && !matches!(
                         attr_s.as_str(),
                         "src"
+                            | "srcdoc"
                             | "style"
                             | "value"
                             | "width"
@@ -2749,7 +2753,7 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("contentWindow", Access::Get) | ("contentDocument", Access::Get) if !on_document => {
-                Value::Null
+                self.frame_content(node, member.name() == "contentDocument")?
             }
             ("fonts", Access::Get) if on_document => self.font_set(),
             ("requestFullscreen", Access::Call) => self.request_fullscreen(node)?,
@@ -2929,6 +2933,7 @@ impl ScriptRuntime {
                 self.set_element_text_content(&element, title)?;
                 Value::Undefined
             }
+            ("defaultView", Access::Get) if parsed_document => self.document_view(node),
             ("defaultView", Access::Get) => Value::Window,
             ("readyState", Access::Get) => Value::String(
                 if parsed_document {
@@ -3478,6 +3483,9 @@ impl ScriptRuntime {
                 Some(base) => Value::String(base.to_string().into()),
                 None => Value::String(self.location.borrow().to_string().into()),
             },
+            ("URL" | "documentURI", Access::Get) if on_document && node != self.document_node() => {
+                self.parsed_document_url(node)
+            }
             ("URL" | "documentURI", Access::Get) => {
                 Value::String(self.location.borrow().to_string().into())
             }
@@ -3488,6 +3496,14 @@ impl ScriptRuntime {
             ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
             ("implementation", Access::Get) => self.dom_implementation_object(),
             ("referrer", Access::Get) => Value::String("".into()),
+            ("location", Access::Get) if on_document && node != self.document_node() => {
+                let view = self.document_view(node);
+                if matches!(view, Value::Null) {
+                    Value::Null
+                } else {
+                    self.get_property(&view, "location")?
+                }
+            }
             ("location", Access::Get) if on_document => self.member(Value::Window, "location")?,
             ("scrollingElement", Access::Get) => {
                 let root = self.document.borrow().document_element_of(node);
