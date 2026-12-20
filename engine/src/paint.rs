@@ -13093,8 +13093,8 @@ fn paint_box_text(
         }
         _ => clip,
     };
-    paint_control_selection(canvas, layout_box, clip, offset);
-    let selected = paint_prose_selection(canvas, layout_box, prose_selections, clip, offset);
+    let mut selected = paint_prose_selection(canvas, layout_box, prose_selections, clip, offset);
+    paint_control_selection(canvas, layout_box, clip, offset, &mut selected);
     for run in &layout_box.text {
         paint_text(canvas, run, clip, offset);
     }
@@ -13225,6 +13225,7 @@ fn paint_control_selection(
     layout_box: &LayoutBox,
     clip: Option<Rect>,
     offset: (f32, f32),
+    selected: &mut Vec<(usize, Rect)>,
 ) {
     let Some(&(start, end, _)) = layout_box.control_selection.as_deref() else {
         return;
@@ -13233,7 +13234,7 @@ fn paint_control_selection(
         return;
     }
     let fonts = crate::font::active_fonts();
-    for run in &layout_box.text {
+    for (index, run) in layout_box.text.iter().enumerate() {
         let run_start = run.node_offset;
         let selected_start = start.max(run_start);
         let selected_end = end.min(run_start + run.source_len);
@@ -13246,15 +13247,24 @@ fn paint_control_selection(
             selected_end - run_start,
             &fonts,
         );
+        let area = Rect {
+            x: run.x + offset.0 + from,
+            y: run.y + offset.1,
+            width: (to - from).max(0.0),
+            height: fonts.content_height(run.font_stack, run.font_size).max(1.0),
+        };
         fill_rect_optional(
             canvas,
-            run.x + offset.0 + from,
-            run.y + offset.1,
-            (to - from).max(0.0),
-            run.font_size.max(1.0),
+            area.x,
+            area.y,
+            area.width,
+            area.height,
             layout_box.selection.unwrap_or(SELECTION_BACKGROUND),
             clip,
         );
+        if layout_box.selection_color.is_some() {
+            selected.push((index, area));
+        }
     }
 }
 
@@ -13273,12 +13283,12 @@ fn paint_control_caret(
     if layout_box.control_insets.is_none() {
         return;
     }
-    let caret = layout_box
-        .control_selection
-        .as_deref()
-        .map(|&(start, end, backward)| if backward { start } else { end })
-        .unwrap_or_else(|| value.encode_utf16().count());
-    let Some((x, y)) = control_text_position(layout_box, caret) else {
+    let caret = match layout_box.control_selection.as_deref() {
+        Some(&(start, end, _)) if start != end => return,
+        Some(&(start, _, _)) => start,
+        None => value.encode_utf16().count(),
+    };
+    let Some((x, run)) = control_text_position(layout_box, caret) else {
         return;
     };
     // past text that fills the field, the caret stands on its edge
@@ -13290,15 +13300,17 @@ fn paint_control_caret(
     fill_rect_optional(
         canvas,
         x + offset.0,
-        y + offset.1,
+        run.y + offset.1,
         1.0,
-        layout_box.font_size.max(1.0),
-        Color::BLACK,
+        crate::font::active_fonts()
+            .content_height(run.font_stack, run.font_size)
+            .max(1.0),
+        run.color,
         clip,
     );
 }
 
-fn control_text_position(layout_box: &LayoutBox, offset: usize) -> Option<(f32, f32)> {
+fn control_text_position(layout_box: &LayoutBox, offset: usize) -> Option<(f32, &TextRun)> {
     let runs = &layout_box.text;
     let end = |run: &TextRun| run.node_offset + run.source_len;
     let hit = runs
@@ -13311,10 +13323,7 @@ fn control_text_position(layout_box: &LayoutBox, offset: usize) -> Option<(f32, 
         .or_else(|| runs.last())?;
     let local = offset.saturating_sub(hit.node_offset).min(hit.source_len);
     let fonts = crate::font::active_fonts();
-    Some((
-        hit.x + crate::layout::run_caret_x(hit, local, &fonts),
-        hit.y,
-    ))
+    Some((hit.x + crate::layout::run_caret_x(hit, local, &fonts), hit))
 }
 
 // the width of a run's first characters as the font draws them
@@ -18103,13 +18112,13 @@ mod tests {
         assert_ne!(
             focused_canvas.rgba_pixels(),
             canvas.rgba_pixels(),
-            "focused controls should add a software caret"
+            "focused controls should highlight the selection"
         );
         let caret_x = (4.0 + text_advance(12.0)) as u32;
         let caret_index = ((5 * focused_canvas.width() + caret_x) * 4) as usize;
         assert_eq!(
-            &focused_canvas.rgba_pixels()[caret_index..caret_index + 3],
-            &[0, 0, 0]
+            focused_canvas.rgba_pixels()[caret_index..caret_index + 3],
+            canvas.rgba_pixels()[caret_index..caret_index + 3]
         );
         let selection_index = ((5 * focused_canvas.width() + 4) * 4) as usize;
         assert_eq!(
@@ -18118,10 +18127,15 @@ mod tests {
         );
         focused.root.control_selection = Some(Box::new((0, 1, true)));
         let backward_canvas = paint(&focused);
-        let backward_caret_index = ((5 * backward_canvas.width() + 4) * 4) as usize;
-        assert_eq!(
-            &backward_canvas.rgba_pixels()[backward_caret_index..backward_caret_index + 3],
-            &[0, 0, 0]
+        assert_eq!(backward_canvas.rgba_pixels(), focused_canvas.rgba_pixels());
+        focused.root.selection_color = Some(Color::opaque(198, 0, 20));
+        let colored = paint(&focused);
+        assert!(
+            colored
+                .rgba_pixels()
+                .as_chunks::<4>()
+                .0
+                .contains(&[198, 0, 20, 255])
         );
 
         let path = std::env::temp_dir().join(format!("ceri-engine-{}.bmp", std::process::id()));
@@ -18290,9 +18304,11 @@ mod tests {
             &[170, 205, 238]
         );
         let caret_index = ((20 * canvas.width() + 10) * 4) as usize;
+        document.root.control_selection = Some(Box::new((3, 3, false)));
+        let collapsed = paint(&document);
         assert_eq!(
-            &canvas.rgba_pixels()[caret_index..caret_index + 3],
-            &[0, 0, 0]
+            &collapsed.rgba_pixels()[caret_index..caret_index + 3],
+            &[255, 255, 255]
         );
         document.root.control_selection = Some(Box::new((0, 0, false)));
         assert_ne!(paint(&document).rgba_pixels(), canvas.rgba_pixels());
