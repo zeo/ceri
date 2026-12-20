@@ -18331,6 +18331,60 @@ mod css_light_dark_and_color_scheme {
     use ceri_engine::{ColorScheme, UserPreferences};
 
     #[test]
+    fn default_links_follow_the_used_scheme_without_overriding_author_colours() {
+        let html = r#"<html><style>
+            html { color-scheme: light dark }
+            body { margin: 0; color: teal }
+            a { display: block; width: 40px; height: 20px; background: currentColor }
+        </style><body>
+            <a href="next"></a>
+            <a href="next" style="color-scheme: normal"></a>
+            <a href="next" style="color-scheme: dark"></a>
+            <a href="next" style="color: red"></a>
+            <a href="next" style="color: inherit"></a>
+            <a></a>
+        </body></html>"#;
+        let mut host = open_host(html, VIEWPORT);
+        let light = [0, 0, 238];
+        let dark = [158, 158, 255];
+        let teal = [0, 128, 128];
+        for (color_scheme, link) in [
+            (ColorScheme::Light, light),
+            (ColorScheme::Dark, dark),
+            (ColorScheme::Light, light),
+        ] {
+            host.input(InputEvent::PreferencesChanged(UserPreferences {
+                color_scheme,
+                ..UserPreferences::default()
+            }))
+            .unwrap();
+            let frame = render_frame(&mut host);
+            let expected = [link, light, dark, [255, 0, 0], teal, teal];
+            for (row, color) in expected.iter().enumerate() {
+                let pixel = pixel_at(&frame, 10, 10 + row as u32 * 20);
+                assert_eq!(&pixel[..3], color, "{color_scheme:?} row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pressed_link_uses_the_active_colour_until_release() {
+        let mut host = open_host(
+            r#"<html style="color-scheme: dark"><body style="margin: 0">
+            <a id="link" href="next" style="display: block; height: 40px">link</a>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        let color = "getComputedStyle(document.getElementById('link')).color";
+        let (x, y, button) = (10.0, 10.0, PointerButton::Primary);
+        host.input(InputEvent::PointerDown { x, y, button })
+            .unwrap();
+        assert_eq!(host.evaluate(color).unwrap(), "rgb(255, 0, 0)");
+        host.input(InputEvent::PointerUp { x, y, button }).unwrap();
+        assert_eq!(host.evaluate(color).unwrap(), "rgb(158, 158, 255)");
+    }
+
+    #[test]
     fn default_text_tracks_the_root_scheme_across_preference_changes() {
         let html = r#"<html><style>
             html { color-scheme: light dark; background: light-dark(#eee, #222) }
@@ -18468,7 +18522,7 @@ mod css_light_dark_and_color_scheme {
         let canvas = render_frame(&mut host);
         assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
         assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 0, 0]);
-        assert_eq!(&pixel_at(&canvas, 10, 90)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 10, 90)[..3], &[255, 0, 0]);
     }
 
     #[test]

@@ -16583,17 +16583,16 @@ impl ColorSchemePref {
 
     pub(crate) fn resolve(self, host: ColorScheme) -> ColorScheme {
         match self {
-            Self::Light | Self::OnlyLight => ColorScheme::Light,
+            Self::Normal | Self::Light | Self::OnlyLight => ColorScheme::Light,
             Self::Dark | Self::OnlyDark => ColorScheme::Dark,
-            Self::Both | Self::Normal => host,
+            Self::Both => host,
         }
     }
 
     pub(crate) fn canvas_colors(self, state: &StyleState) -> SystemColors {
-        state.forced_colors.unwrap_or_else(|| match self {
-            Self::Normal => SystemColors::LIGHT,
-            _ => SystemColors::for_scheme(self.resolve(state.color_scheme)),
-        })
+        state
+            .forced_colors
+            .unwrap_or_else(|| SystemColors::for_scheme(self.resolve(state.color_scheme)))
     }
 }
 
@@ -26443,7 +26442,8 @@ textarea { white-space: pre-wrap }
 nobr { white-space: nowrap }
 td[nowrap], th[nowrap] { white-space: nowrap }
 mark { background-color: yellow; color: black }
-a:any-link { color: #0000ee; cursor: pointer; text-decoration: underline }
+a:any-link { color: LinkText; cursor: pointer; text-decoration: underline }
+a:any-link:active { color: ActiveText }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 ruby { display: ruby }
