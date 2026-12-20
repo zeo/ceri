@@ -1155,6 +1155,8 @@ static INTERFACES: &[Interface] = &[
             ("preload", Attr("preload")),
             ("load", Method(0)),
             ("canPlayType", Method(1)),
+            ("buffered", ReadOnly),
+            ("seekable", ReadOnly),
             ("readyState", ReadOnly),
             ("seeking", ReadOnly),
             ("currentTime", ReadWrite),

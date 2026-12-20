@@ -11,6 +11,9 @@ use crate::css::Color;
 use crate::image::Image;
 use crate::sound::{AudioChunk, AudioReader};
 
+#[cfg(feature = "media")]
+pub(crate) mod segments;
+
 #[derive(Clone)]
 pub enum MediaSource {
     // a file the decoder reads in place
@@ -3118,6 +3121,7 @@ struct Shared {
 
 #[derive(Default)]
 pub(crate) struct TrackState {
+    revision: u64,
     pub(crate) opened: Option<Result<MediaInfo, String>>,
     frames: VecDeque<(f64, Picture)>,
     // the seek the frames answer, and a newer one not reached yet
@@ -3157,6 +3161,13 @@ impl Track {
         source: MediaSource,
         waker: Option<Waker>,
     ) -> Self {
+        Self::from_reader(waker, move || decoder.open(&source))
+    }
+
+    pub(crate) fn from_reader(
+        waker: Option<Waker>,
+        open: impl FnOnce() -> Result<Box<dyn VideoReader>, String> + Send + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -3164,11 +3175,17 @@ impl Track {
         let decoding = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("ceri-media".into())
-            .spawn(move || decode(&*decoder, &source, &decoding, &waker));
+            .spawn(move || decode(open(), &decoding, &waker));
         if let Err(error) = spawned {
             shared.lock().opened = Some(Err(error.to_string()));
         }
         Self(shared)
+    }
+
+    pub(crate) fn appended(&self) {
+        let mut state = self.lock();
+        state.revision += 1;
+        state.ended = false;
     }
 
     // whatever script changes, a frame taken or a seek asked, may give the thread work; it
@@ -3232,18 +3249,13 @@ impl Shared {
     }
 }
 
-fn decode(
-    decoder: &dyn MediaDecoder,
-    source: &MediaSource,
-    shared: &Shared,
-    waker: &Option<Waker>,
-) {
+fn decode(opened: Result<Box<dyn VideoReader>, String>, shared: &Shared, waker: &Option<Waker>) {
     let wake = || {
         if let Some(waker) = waker {
             waker();
         }
     };
-    let mut reader = match decoder.open(source) {
+    let mut reader = match opened {
         Ok(reader) => reader,
         Err(error) => {
             shared.lock().opened = Some(Err(error));
@@ -3254,7 +3266,7 @@ fn decode(
     shared.lock().opened = Some(Ok(reader.info()));
     wake();
     loop {
-        let (wanted, planed) = {
+        let (wanted, planed, revision) = {
             let mut state = shared.lock();
             while !state.closed
                 && state.wanted.is_none()
@@ -3268,7 +3280,7 @@ fn decode(
             if state.closed {
                 return;
             }
-            (state.wanted, state.planed)
+            (state.wanted, state.planed, state.revision)
         };
         let (frames, ended) = match wanted {
             Some(seek) => seek_to(&mut *reader, seek.target, seek.forward, || {
@@ -3288,6 +3300,8 @@ fn decode(
         if state.closed {
             return;
         }
+        // an append racing an empty read already supplied more work
+        let ended = ended && state.revision == revision;
         if wanted.is_none()
             && let Some(Seek {
                 id,
@@ -6767,7 +6781,28 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
         .iter()
         .find(|b| &b.tag == b"moov")
         .ok_or_else(|| "mp4 container missing moov box".to_string())?;
-    let moov_boxes = iter_mp4_boxes(moov.body)?;
+    let mut tracks = std::collections::HashMap::new();
+    let mut media = mp4_header(moov.body, bytes, &mut tracks)?;
+    for moof in top.iter().filter(|b| &b.tag == b"moof") {
+        parse_mp4_moof(
+            moof.offset,
+            moof.body,
+            bytes,
+            &mut tracks,
+            &mut media.video_chunks,
+            &mut media.audio_chunks,
+            &mut media.duration_us,
+        )?;
+    }
+    Ok(media)
+}
+
+fn mp4_header(
+    moov: &[u8],
+    bytes: &[u8],
+    frag_tracks: &mut std::collections::HashMap<u32, Mp4FragmentTrackState>,
+) -> Result<DemuxedMedia, String> {
+    let moov_boxes = iter_mp4_boxes(moov)?;
     let (movie_timescale, mut movie_duration_us) = parse_mvhd_timescale_and_duration(&moov_boxes)?;
     let mut video_config = None;
     let mut video_chunks = Vec::new();
@@ -6775,9 +6810,6 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
     let mut audio_chunks = Vec::new();
     let mut trex_defaults: std::collections::HashMap<u32, Mp4TrackExtDefaults> =
         std::collections::HashMap::new();
-    let mut frag_tracks: std::collections::HashMap<u32, Mp4FragmentTrackState> =
-        std::collections::HashMap::new();
-
     for b in &moov_boxes {
         match &b.tag {
             b"mvex" => {
@@ -6839,21 +6871,10 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
             _ => {}
         }
     }
-    for (tid, state) in &mut frag_tracks {
+    for (tid, state) in frag_tracks {
         if let Some(&defaults) = trex_defaults.get(tid) {
             state.defaults = defaults;
         }
-    }
-    for moof in top.iter().filter(|b| &b.tag == b"moof") {
-        parse_mp4_moof(
-            moof.offset,
-            moof.body,
-            bytes,
-            &mut frag_tracks,
-            &mut video_chunks,
-            &mut audio_chunks,
-            &mut movie_duration_us,
-        )?;
     }
     if video_config.is_none() && audio_config.is_none() {
         return Err("mp4 container contains no supported video or audio tracks".to_string());

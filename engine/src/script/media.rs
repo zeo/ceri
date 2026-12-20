@@ -15,12 +15,15 @@ use crate::video::{
     VideoReader, VideoSurface,
 };
 
+pub(super) mod mse;
+
 const NETWORK_EMPTY: u8 = 0;
 const NETWORK_IDLE: u8 = 1;
 const NETWORK_LOADING: u8 = 2;
 const NETWORK_NO_SOURCE: u8 = 3;
 const HAVE_NOTHING: u8 = 0;
 const HAVE_METADATA: u8 = 1;
+const HAVE_CURRENT_DATA: u8 = 2;
 const HAVE_FUTURE_DATA: u8 = 3;
 const HAVE_ENOUGH_DATA: u8 = 4;
 const MEDIA_ERR_SRC_NOT_SUPPORTED: u16 = 4;
@@ -33,6 +36,7 @@ pub(super) struct MediaState {
     pub(super) encoder: Option<Arc<dyn MediaEncoder>>,
     pub(super) waker: Option<crate::bridge::Waker>,
     elements: HashMap<NodeId, MediaElement>,
+    mse: mse::Sources,
     track_elements: HashMap<NodeId, ObjectHandle>,
     track_lists: HashMap<u32, NodeId>,
     tracks: HashMap<u32, TextTrackData>,
@@ -73,7 +77,11 @@ struct TextTrackData {
 
 impl MediaState {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        self.mse.trace(tracer);
         for element in self.elements.values() {
+            if let Some(stream) = &element.stream {
+                tracer.trace_value(&Value::Object(stream.source.clone()));
+            }
             for waiter in &element.waiters {
                 tracer.trace_promise(waiter);
             }
@@ -314,6 +322,7 @@ struct MediaElement {
     url: Option<String>,
     candidate: Option<(usize, NodeId)>,
     source: Option<MediaSource>,
+    stream: Option<Box<mse::Playback>>,
     pictures: bool,
     // true when sound decoding was skipped for a muted video and should open if unmuted
     sound_deferred: bool,
@@ -364,6 +373,7 @@ impl MediaElement {
             url: None,
             candidate: None,
             source: None,
+            stream: None,
             pictures: false,
             sound_deferred: false,
             dormant: false,
@@ -400,6 +410,9 @@ impl MediaElement {
     }
 
     fn duration(&self) -> f64 {
+        if let Some(stream) = &self.stream {
+            return stream.duration;
+        }
         self.info.map_or(f64::NAN, |info| info.duration)
     }
 
@@ -408,6 +421,9 @@ impl MediaElement {
             now.saturating_sub(anchor) as f64 / 1000.0 * self.rate
         });
         let time = self.position + running;
+        if let Some(stream) = &self.stream {
+            return time.min(stream.segments.end.max(self.position));
+        }
         match self.duration() {
             duration if duration.is_finite() => time.min(duration),
             _ => time,
@@ -463,7 +479,7 @@ impl MediaElement {
             if self.track.is_some() || self.sound.is_some() {
                 self.track = None;
                 self.sound = None;
-                self.dormant = self.source.is_some();
+                self.dormant = self.source.is_some() || self.stream.is_some();
             }
             if !self.paused {
                 self.paused = true;
@@ -567,10 +583,23 @@ impl MediaElement {
             step.cues.extend(self.begin_seek(now, start));
             return step;
         }
-        if landed && self.ready < HAVE_ENOUGH_DATA {
+        let stalled = self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| !stream.ended && self.current_time(now) >= stream.segments.end);
+        if stalled && self.ready >= HAVE_FUTURE_DATA {
+            self.ready = HAVE_CURRENT_DATA;
+            if !self.paused {
+                step.cues
+                    .extend([Cue::Event("timeupdate"), Cue::Event("waiting")]);
+            }
+        }
+        if landed && !stalled && self.ready < HAVE_ENOUGH_DATA {
+            if self.ready < HAVE_CURRENT_DATA {
+                step.cues.push(Cue::Event("loadeddata"));
+            }
             self.ready = HAVE_ENOUGH_DATA;
-            step.cues
-                .extend([Cue::Event("loadeddata"), Cue::Event("canplay")]);
+            step.cues.push(Cue::Event("canplay"));
             if !self.paused {
                 step.cues.push(Cue::Playing);
             } else if autoplay && self.can_autoplay {
@@ -579,7 +608,7 @@ impl MediaElement {
             }
             step.cues.push(Cue::Event("canplaythrough"));
         }
-        if landed && self.seeking {
+        if landed && !stalled && self.seeking {
             self.seeking = false;
             step.cues
                 .extend([Cue::Event("timeupdate"), Cue::Event("seeked")]);
@@ -588,9 +617,12 @@ impl MediaElement {
         if self.anchor.is_some() {
             let time = self.current_time(now);
             let duration = self.duration();
-            let at_end = match duration.is_finite() && duration > 0.0 {
-                true => time >= duration,
-                false => exhausted && time >= self.frame_time,
+            let at_end = if let Some(stream) = &self.stream {
+                stream.ended && time >= duration
+            } else if duration.is_finite() && duration > 0.0 {
+                time >= duration
+            } else {
+                exhausted && time >= self.frame_time
             };
             if at_end && looped {
                 step.cues.extend(self.begin_seek(now, 0.0));
@@ -721,6 +753,15 @@ impl ScriptRuntime {
     }
 
     pub(super) fn forget_media(&mut self, gone: impl Fn(NodeId) -> bool) {
+        let streams: Vec<_> = self
+            .media
+            .elements
+            .iter()
+            .filter_map(|(&node, el)| (el.stream.is_some() && gone(node)).then_some(node))
+            .collect();
+        for node in streams {
+            self.detach_stream(node);
+        }
         self.media.elements.retain(|node, _| !gone(*node));
     }
 
@@ -996,6 +1037,7 @@ impl ScriptRuntime {
             (direct, candidate, doc.is_connected(node))
         };
         let url = if direct { self.media_url(node) } else { None };
+        self.detach_stream(node);
         let element = self
             .media
             .elements
@@ -1072,6 +1114,12 @@ impl ScriptRuntime {
             .borrow()
             .element(node)
             .is_some_and(|element| element.name == "video");
+        let url = url.filter(|url| self.permits_media(url));
+        if let Some(url) = &url
+            && self.attach_stream(node, url, pictures)
+        {
+            return Ok(Value::Undefined);
+        }
         let source = url.and_then(|url| self.media_source(&url));
         let waker = self.media.waker.clone();
         let (connected, muted_attribute) = {
@@ -1162,6 +1210,10 @@ impl ScriptRuntime {
             return;
         }
         element.dormant = false;
+        if element.stream.is_some() {
+            self.refresh_stream(node);
+            return;
+        }
         let Some(source) = element.source.clone() else {
             return;
         };
@@ -1223,16 +1275,17 @@ impl ScriptRuntime {
         self.queue_cues(node, vec![Cue::Event("error")]);
     }
 
-    // what the embedder holds is read where it is; anything else is fetched whole
-    fn media_source(&mut self, url: &str) -> Option<MediaSource> {
+    fn permits_media(&mut self, url: &str) -> bool {
         let check = self.content_security_policy().url(
             crate::csp::Directive::Media,
             url,
             crate::csp::Initiator::default(),
         );
-        if !self.permits(check) {
-            return None;
-        }
+        self.permits(check)
+    }
+
+    // what the embedder holds is read where it is; anything else is fetched whole
+    fn media_source(&mut self, url: &str) -> Option<MediaSource> {
         if url
             .get(..5)
             .is_some_and(|s| s.eq_ignore_ascii_case("blob:") || s.eq_ignore_ascii_case("data:"))
@@ -1373,6 +1426,9 @@ impl ScriptRuntime {
         }
         if access == Get && name == "textTracks" {
             return Ok(Some(Value::Object(self.ensure_text_track_list(node))));
+        }
+        if access == Get && matches!(name, "buffered" | "seekable") {
+            return Ok(Some(self.media_ranges(node, name == "seekable")));
         }
         if access == Call && name == "addTextTrack" {
             let kind = match arguments.first() {
@@ -2386,6 +2442,13 @@ mod tests {
     }
 
     impl MediaDecoder for ChurnDecoder {
+        fn can_play(&self, mime: &str) -> &'static str {
+            match mime {
+                "video/mp4" | "video/webm" => "maybe",
+                _ => "",
+            }
+        }
+
         fn open(&self, _source: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
             self.video_opens.fetch_add(1, Ordering::Relaxed);
             self.active_video.fetch_add(1, Ordering::Relaxed);
@@ -2441,6 +2504,109 @@ mod tests {
             .unwrap();
         let base = AppUrl::parse("https://app.ceri.invalid/").unwrap();
         ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources, base)
+    }
+
+    #[test]
+    fn media_source_queues_events_and_cancels_stale_appends() {
+        let mut rt = audio_page(r#"<video id="v" muted></video>"#);
+        rt.set_media_decoder(
+            Some(Arc::new(ChurnDecoder {
+                active_video: Arc::default(),
+                video_opens: Arc::default(),
+                audio_opens: Arc::default(),
+            })),
+            None,
+        );
+        rt.execute(
+            r#"
+            const v = document.getElementById('v');
+            const ms = new MediaSource();
+            const events = [ms.readyState, MediaSource.isTypeSupported('video/mp4'),
+                MediaSource.isTypeSupported('video/webm')];
+            function check(f) { try { f(); } catch (e) { events.push(e.name); } }
+            check(() => ms.addSourceBuffer('video/mp4'));
+            ms.onsourceopen = () => {
+                events.push(ms.readyState);
+                check(() => ms.addSourceBuffer('video/webm'));
+                const list = ms.sourceBuffers;
+                const b = ms.addSourceBuffer('video/mp4');
+                events.push(list.length, b === list[0], b instanceof SourceBuffer);
+                b.onupdatestart = () => events.push('start');
+                b.onabort = () => events.push('abort');
+                b.onerror = () => events.push('error');
+                b.onupdate = () => events.push('update');
+                b.onupdateend = () => events.push('end');
+                b.appendBuffer(new Uint8Array(8));
+                events.push(b.updating);
+                check(() => b.appendBuffer(new Uint8Array(1)));
+                check(() => ms.endOfStream());
+                b.abort();
+                events.push(b.updating);
+                b.appendBuffer(new ArrayBuffer(0));
+            };
+            const url = URL.createObjectURL(ms);
+            v.src = url;
+            events.push(ms.readyState);
+        "#,
+        )
+        .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("events.filter(x => x === 'end').length === 2")
+                .as_deref()
+                == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script("events.join(',')").as_deref(),
+            Ok(
+                "closed,true,false,InvalidStateError,closed,open,NotSupportedError,1,true,true,true,InvalidStateError,InvalidStateError,false,start,abort,end,start,update,end"
+            )
+        );
+        rt.execute(
+            r#"
+            const b = ms.sourceBuffers[0];
+            ms.removeSourceBuffer(b);
+            events.length = 0;
+            events.push(ms.sourceBuffers.length);
+            check(() => b.appendBuffer(new Uint8Array(8)));
+            const next = ms.addSourceBuffer('video/mp4');
+            next.onerror = () => events.push('error');
+            next.onupdateend = () => events.push('end');
+            ms.onsourceended = () => events.push(ms.readyState);
+            next.appendBuffer(new Uint8Array(8));
+        "#,
+        )
+        .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("events.includes('ended')").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script("events.join(',') + '|' + v.error.code")
+                .as_deref(),
+            Ok("0,InvalidStateError,error,end,ended|3")
+        );
+    }
+
+    #[test]
+    fn media_source_revoked_before_load_cannot_attach() {
+        let mut rt = audio_page(r#"<video id="v" muted></video>"#);
+        rt.execute(
+            r#"
+            const ms = new MediaSource();
+            const v = document.getElementById('v');
+            const url = URL.createObjectURL(ms);
+            URL.revokeObjectURL(url);
+            v.src = url;
+        "#,
+        )
+        .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("!!v.error").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script("ms.readyState + '|' + v.error.code")
+                .as_deref(),
+            Ok("closed|4")
+        );
     }
 
     #[test]

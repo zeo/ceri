@@ -56,6 +56,7 @@ struct Shared {
 
 #[derive(Default)]
 pub(crate) struct SoundState {
+    revision: u64,
     pub(crate) opened: Option<Result<AudioInfo, String>>,
     queue: VecDeque<f32>,
     // the media time of the queue's first frame, and how far past it the speakers have read
@@ -385,6 +386,18 @@ impl Sound {
         source: MediaSource,
         waker: Option<Waker>,
     ) -> Self {
+        Self::from_reader(waker, move || match WaveReader::open(&source) {
+            Some(reader) => Ok(Box::new(reader) as Box<dyn AudioReader>),
+            None => decoder
+                .ok_or_else(|| "nothing here decodes the media's sound".to_string())
+                .and_then(|decoder| decoder.open_audio(&source)),
+        })
+    }
+
+    pub(crate) fn from_reader(
+        waker: Option<Waker>,
+        open: impl FnOnce() -> Result<Box<dyn AudioReader>, String> + Send + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(SoundState {
                 rate: 1.0,
@@ -403,7 +416,7 @@ impl Sound {
         let reading = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("ceri-media-sound".into())
-            .spawn(move || read(decoder, &source, &reading, &waker));
+            .spawn(move || read(open(), &reading, &waker));
         if let Err(error) = spawned {
             shared.lock().opened = Some(Err(error.to_string()));
         }
@@ -420,6 +433,12 @@ impl Sound {
         let state = self.shared.lock();
         self.shared.changed.notify_all();
         state
+    }
+
+    pub(crate) fn appended(&self) {
+        let mut state = self.lock();
+        state.revision += 1;
+        state.ended = false;
     }
 
     pub(crate) fn seek(&self, id: u64, seconds: f64) {
@@ -499,22 +518,11 @@ impl Shared {
     }
 }
 
-fn read(
-    decoder: Option<Arc<dyn MediaDecoder>>,
-    source: &MediaSource,
-    shared: &Shared,
-    waker: &Option<Waker>,
-) {
+fn read(opened: Result<Box<dyn AudioReader>, String>, shared: &Shared, waker: &Option<Waker>) {
     let wake = || {
         if let Some(waker) = waker {
             waker();
         }
-    };
-    let opened = match WaveReader::open(source) {
-        Some(reader) => Ok(Box::new(reader) as Box<dyn AudioReader>),
-        None => decoder
-            .ok_or_else(|| "nothing here decodes the media's sound".to_string())
-            .and_then(|decoder| decoder.open_audio(source)),
     };
     let opened = opened.and_then(|reader| match reader.info() {
         info if info.rate == 0 || info.channels == 0 => {
@@ -536,7 +544,7 @@ fn read(
     let limit = (AHEAD * f64::from(info.rate)) as usize * usize::from(info.channels);
     let mut fresh = true;
     loop {
-        let wanted = {
+        let (wanted, revision) = {
             let mut state = shared.lock();
             while !state.closed
                 && state.wanted.is_none()
@@ -550,7 +558,7 @@ fn read(
             if state.closed {
                 return;
             }
-            state.wanted
+            (state.wanted, state.revision)
         };
         let (chunk, ended) = match wanted {
             Some((_, target)) => seek_to(&mut *reader, info, target, || {
@@ -567,6 +575,7 @@ fn read(
         if state.wanted != wanted {
             continue;
         }
+        let ended = ended && state.revision == revision;
         let mut news = state.ended != ended;
         if let Some((id, target)) = wanted {
             state.wanted = None;

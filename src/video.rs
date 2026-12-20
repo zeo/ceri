@@ -143,15 +143,7 @@ mod annexb {
         let Some(avcc) = avcc else {
             return Ok(data.to_vec());
         };
-        if has_start_code(data) {
-            if keyframe && !avcc.param_sets.is_empty() {
-                let mut out = Vec::with_capacity(avcc.param_sets.len() + data.len());
-                out.extend_from_slice(&avcc.param_sets);
-                out.extend_from_slice(data);
-                return Ok(out);
-            }
-            return Ok(data.to_vec());
-        }
+        // four-byte avc lengths from 256 to 511 also begin with 00 00 01
         let mut out =
             Vec::with_capacity(data.len() + if keyframe { avcc.param_sets.len() } else { 0 } + 16);
         if keyframe && !avcc.param_sets.is_empty() {
@@ -10308,6 +10300,105 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "no frame after seek: {:?}",
                 browser.console_logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn avcc_lengths_with_a_start_code_prefix_still_delimit_nals() {
+        let config = super::annexb::AvccConfig {
+            nal_len_size: 4,
+            param_sets: vec![0, 0, 0, 1, 0x67],
+        };
+        let mut sample = vec![0, 0, 1, 12, 0x65];
+        sample.resize(4 + 268, 0x44);
+        sample.extend_from_slice(&[0, 0, 0, 2, 6, 8]);
+        let decoded = super::annexb::to_annexb(&sample, Some(&config), true).unwrap();
+        assert_eq!(&decoded[..10], &[0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65]);
+        assert_eq!(&decoded[277..], &[0, 0, 0, 1, 6, 8]);
+        assert_eq!(
+            super::annexb::to_annexb(&decoded, None, true).unwrap(),
+            decoded
+        );
+    }
+
+    #[test]
+    fn desktop_media_source_streams_then_seeks_across_fragments() {
+        if host_lacks_codecs() {
+            assert!(!DesktopVideo.codec_capabilities().h264);
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = r#"
+            <video id="v" muted></video>
+            <script>
+                const v = document.getElementById('v');
+                const bytes = new Uint8Array(FRAGMENTS);
+                const source = new MediaSource();
+                const url = URL.createObjectURL(source);
+                const ctx = document.createElement('canvas').getContext('2d');
+                function red() {
+                    ctx.drawImage(v, 0, 0);
+                    return ctx.getImageData(12, 41, 1, 1).data[0];
+                }
+                source.addEventListener('sourceopen', () => {
+                    URL.revokeObjectURL(url);
+                    const sb = source.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                    let part = 0;
+                    sb.onerror = () => console.log('append error');
+                    sb.onupdateend = () => {
+                        if (++part === 1) sb.appendBuffer(bytes.subarray(742, 1000));
+                        else if (part === 2) sb.appendBuffer(bytes.subarray(1000, 1857));
+                        else if (part === 4) {
+                            source.endOfStream();
+                            v.currentTime = 0.91;
+                        }
+                    };
+                    v.onloadeddata = () => {
+                        console.log('first:' + [source.readyState, sb.buffered.end(0), red()]);
+                        v.play();
+                    };
+                    v.onwaiting = () => {
+                        if (v.currentTime < 0.39) return;
+                        console.log('waiting:' + [v.currentTime, v.ended, v.paused]);
+                        v.pause();
+                        sb.appendBuffer(bytes.subarray(1857));
+                    };
+                    v.onseeked = () => {
+                        console.log('last:' + [source.readyState, v.duration, v.buffered.end(0), red()]);
+                        v.removeAttribute('src');
+                        v.load();
+                    };
+                    sb.appendBuffer(bytes.subarray(0, 742));
+                });
+                source.onsourceclose = () => console.log('closed:' + source.sourceBuffers.length);
+                v.onerror = () => console.log('video error');
+                v.src = url;
+            </script>"#
+            .replace("FRAGMENTS", &format!("{:?}", include_bytes!("../tests/fixtures/fragmented.mp4")));
+        resources
+            .insert("/index.html", "text/html", page.into_bytes())
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+            let logs = browser.console_logs();
+            if logs.iter().any(|s| s == "closed:0") {
+                assert_eq!(logs.len(), 4, "{logs:?}");
+                let first = logs[0].strip_prefix("first:open,0.4,").unwrap();
+                assert!(first.parse::<u8>().unwrap() > 180, "{logs:?}");
+                assert_eq!(logs[1], "waiting:0.4,false,false");
+                let last = logs[2].strip_prefix("last:ended,1,1,").unwrap();
+                assert!(last.parse::<u8>().unwrap() < 45, "{logs:?}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream stalled: {logs:?}"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

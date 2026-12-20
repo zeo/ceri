@@ -270,6 +270,8 @@ pub(super) enum Native {
     // a media element's source selection and its events, for one run of its load algorithm
     MediaLoad(crate::dom::NodeId, u64),
     MediaCue(Box<(crate::dom::NodeId, u64, super::media::Cue)>),
+    #[cfg(feature = "media")]
+    MediaSource(Box<super::media::mse::Member>),
     TextTrack(super::media::TextTrackMember),
     VttCueConstructor,
     CustomElements(super::custom::RegistryMethod),
@@ -293,6 +295,10 @@ pub(super) enum Native {
 
 impl Native {
     pub(super) fn is_constructor(&self) -> bool {
+        #[cfg(feature = "media")]
+        if let Native::MediaSource(member) = self {
+            return matches!(**member, super::media::mse::Member::Constructor);
+        }
         matches!(
             self,
             Native::ObjectConstructor
@@ -801,6 +807,8 @@ pub(super) struct Intrinsics {
     pub(super) urls: super::urls::UrlInterfaces,
     pub(super) audio: super::audio::AudioInterfaces,
     pub(super) text_tracks: super::media::TextTrackInterfaces,
+    #[cfg(feature = "media")]
+    pub(super) mse: super::media::mse::Interfaces,
     pub(super) wasm: super::wasm_api::WasmInterfaces,
     pub(super) webgpu: super::webgpu::WebGpuInterfaces,
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
@@ -943,6 +951,10 @@ impl Intrinsics {
                 return Some(theirs.clone());
             }
         }
+        #[cfg(feature = "media")]
+        if let Some(other) = self.mse.matching_prototype(proto, &other.mse) {
+            return Some(other);
+        }
         self.wasm
             .matching_prototype(proto, &other.wasm)
             .or_else(|| self.webgpu.matching_prototype(proto, &other.webgpu))
@@ -1015,6 +1027,8 @@ impl Intrinsics {
         self.webgpu.collect_roots(out);
         self.webcodecs.collect_roots(out);
         self.media_recorder.collect_roots(out);
+        #[cfg(feature = "media")]
+        self.mse.collect_roots(out);
     }
 }
 
@@ -1050,7 +1064,7 @@ impl Builder {
         handle
     }
 
-    fn method(&self, target: &ObjectHandle, key: &str, native: Native, length: u32) {
+    pub(super) fn method(&self, target: &ObjectHandle, key: &str, native: Native, length: u32) {
         let name = match symbol_description(key) {
             Some(description) if is_symbol_key(key) => format!("[{description}]"),
             _ => key.to_string(),
@@ -1246,6 +1260,8 @@ struct PlatformWebApiIntrinsics {
     urls: super::urls::UrlInterfaces,
     audio: super::audio::AudioInterfaces,
     text_tracks: super::media::TextTrackInterfaces,
+    #[cfg(feature = "media")]
+    mse: super::media::mse::Interfaces,
     wasm: super::wasm_api::WasmInterfaces,
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
@@ -3047,6 +3063,8 @@ fn init_platform_web_apis(
     let audio = super::audio::create(build, event_target_prototype, object_prototype, globals);
     let text_tracks =
         super::media::create_text_tracks(build, event_target_prototype, object_prototype, globals);
+    #[cfg(feature = "media")]
+    let mse = super::media::mse::create(build, event_target_prototype, globals);
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs = super::webcodecs::create(build, object_prototype, globals);
@@ -3062,6 +3080,8 @@ fn init_platform_web_apis(
         urls,
         audio,
         text_tracks,
+        #[cfg(feature = "media")]
+        mse,
         wasm,
         webgpu,
         webcodecs,
@@ -3301,6 +3321,8 @@ fn create_intrinsics_inner(
         urls: platform.urls,
         audio: platform.audio,
         text_tracks: platform.text_tracks,
+        #[cfg(feature = "media")]
+        mse: platform.mse,
         wasm: platform.wasm,
         webgpu: platform.webgpu,
         webcodecs: platform.webcodecs,
@@ -4795,6 +4817,8 @@ impl ScriptRuntime {
                 self.deliver_media_cue(node, generation, cue)
             }
             Native::TextTrack(member) => self.call_text_track(*member, this, arguments),
+            #[cfg(feature = "media")]
+            Native::MediaSource(member) => self.call_media_source(**member, this, arguments),
             Native::Audio(member) => self.call_audio(*member, this, arguments),
             Native::AudioStateChange(id) => self.deliver_audio_state(*id),
             Native::AudioWorkletPortPost => self.call_audio_worklet_port_post(arguments),
@@ -7112,6 +7136,8 @@ impl ScriptRuntime {
             }
             Native::AudioConstructor(class) => self.construct_audio(class, arguments, new_target),
             Native::VttCueConstructor => self.construct_vtt_cue(arguments, new_target),
+            #[cfg(feature = "media")]
+            Native::MediaSource(_) => self.construct_media_source(new_target),
             Native::Wasm(member) => self.construct_wasm(&member, arguments, new_target),
             Native::WebCodecs(member) => self.construct_webcodecs(&member, arguments, new_target),
             Native::MediaRecorder(member) => {

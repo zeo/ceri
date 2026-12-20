@@ -390,6 +390,13 @@ impl ScriptRuntime {
                 return Ok(Value::Bool(self.url_arguments(&arguments)?.is_some()));
             }
             M::CreateObjectUrl => {
+                let mut random = [0_u8; 16];
+                fill_random(&mut random).map_err(|error| runtime_error(error.to_string()))?;
+                let url = format!("blob:{}/{}", crate::navigation::APP_ORIGIN, uuid_v4(random));
+                #[cfg(feature = "media")]
+                if self.register_media_url(&url, arguments.first()) {
+                    return Ok(Value::String(url.into()));
+                }
                 let (mime_type, bytes) = match arguments.first() {
                     Some(Value::Blob(blob)) => (blob.mime_type.clone(), blob.bytes.clone()),
                     Some(Value::File(file)) => (file.mime_type.clone(), file.bytes.clone()),
@@ -399,9 +406,6 @@ impl ScriptRuntime {
                         ));
                     }
                 };
-                let mut random = [0_u8; 16];
-                fill_random(&mut random).map_err(|error| runtime_error(error.to_string()))?;
-                let url = format!("blob:{}/{}", crate::navigation::APP_ORIGIN, uuid_v4(random));
                 self.object_urls.insert(url.clone(), (mime_type, bytes));
                 return Ok(Value::String(url.into()));
             }
@@ -409,6 +413,8 @@ impl ScriptRuntime {
                 if let Some(url) = arguments.first() {
                     let url = self.coerce_string(url.clone())?;
                     self.object_urls.remove(&*url);
+                    #[cfg(feature = "media")]
+                    self.revoke_media_url(&url);
                 }
                 return Ok(Value::Undefined);
             }

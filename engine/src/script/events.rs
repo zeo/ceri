@@ -1078,6 +1078,8 @@ impl ScriptRuntime {
         self.animations.retain(|id| live.contains_key(&id));
         self.prune_audio();
         self.prune_media_recorder();
+        #[cfg(feature = "media")]
+        self.prune_media_sources();
     }
 
     // the targets an event visits, innermost first; the window follows a connected node
