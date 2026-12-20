@@ -69,6 +69,8 @@ pub use ceri_engine::{
     VideoEncoderSupport, WindowAction, WindowConfig, WindowControl, WindowState,
     diff_accessibility_snapshots, png_from_rgba,
 };
+#[cfg(feature = "media")]
+pub use custom::with_desktop_media;
 pub use custom::{App, AppHandle, run};
 pub use dialog::{FileDialog, FileFilter, MessageButtons, MessageDialog, MessageLevel};
 pub use files::FileScope;

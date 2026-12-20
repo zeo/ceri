@@ -10259,6 +10259,61 @@ mod tests {
     }
 
     #[test]
+    fn desktop_media_presents_the_sought_frame_to_the_page() {
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let mime = if cfg!(target_os = "windows") {
+            "video/mp4"
+        } else {
+            "video/webm"
+        };
+        resources
+            .insert("/reel", mime, std::fs::read(reel()).unwrap())
+            .unwrap();
+        resources
+            .insert(
+                "/index.html",
+                "text/html",
+                br#"
+            <video id="v" muted src="/reel"></video>
+            <script>
+                const v = document.getElementById('v');
+                v.addEventListener('loadeddata', () => { v.currentTime = 0.65; });
+                v.addEventListener('seeked', () => {
+                    const ctx = document.createElement('canvas').getContext('2d');
+                    ctx.drawImage(v, 0, 0);
+                    const pixel = ctx.getImageData(32, 16, 1, 1).data;
+                    console.log('frame:' + pixel[0] + ',' + pixel[3]);
+                });
+            </script>"#
+                    .to_vec(),
+            )
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+            if let Some(pixel) = browser
+                .console_logs()
+                .iter()
+                .find_map(|s| s.strip_prefix("frame:"))
+            {
+                let (level, alpha) = pixel.split_once(',').unwrap();
+                assert_eq!(alpha, "255");
+                assert!((62..=78).contains(&level.parse::<u8>().unwrap()), "{pixel}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no frame after seek: {:?}",
+                browser.console_logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn a_seek_decodes_on_from_at_or_before_its_target() {
         let body = std::fs::read(reel()).expect("the fixture should read");
         let mut reader = DesktopVideo
@@ -12072,9 +12127,7 @@ mod tests {
                     .to_vec(),
             )
             .expect("insert html");
-        let mut browser = ceri_engine::Browser::new(resources)
-            .with_media_decoder(std::sync::Arc::new(DesktopVideo))
-            .with_audio_device(std::rc::Rc::new(crate::audio::DesktopAudio));
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("navigate video page");

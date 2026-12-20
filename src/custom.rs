@@ -1122,10 +1122,15 @@ fn attach_browser_runtime(browser: Box<Browser>, bridge: HostBridge) -> Box<Brow
 fn attach_browser_devices(browser: Box<Browser>) -> Box<Browser> {
     let browser = (*browser).with_clipboard_provider(Rc::new(DesktopClipboard::default()));
     #[cfg(feature = "media")]
-    let browser = browser
-        .with_audio_device(Rc::new(DesktopAudio))
-        .with_media_decoder(Arc::new(DesktopVideo));
+    let browser = with_desktop_media(browser);
     Box::new(browser)
+}
+
+#[cfg(feature = "media")]
+pub fn with_desktop_media(browser: Browser) -> Browser {
+    browser
+        .with_audio_device(Rc::new(DesktopAudio))
+        .with_media_decoder(Arc::new(DesktopVideo))
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
