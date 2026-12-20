@@ -1030,7 +1030,7 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     pub(crate) fn new(face: &FontFace) -> Option<Self> {
-        let units_per_em = face.units_per_em() as i64;
+        let units_per_em = (face.units_per_em() * face.size_adjust).round() as i64;
         let glyphs = |ranges: &[(u32, u32)]| {
             let mut glyphs = ranges
                 .iter()

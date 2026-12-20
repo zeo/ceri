@@ -1,5 +1,5 @@
 use crate::csp::{Directive, Initiator, Policies};
-use crate::css::{ColorScheme, Shared, StyleState, Stylesheet};
+use crate::css::{ColorScheme, FontFaceSource, Shared, StyleState, Stylesheet};
 use crate::dom::{AccessibilityNode, Document, NodeId, ScriptSource, StylesheetSource};
 use crate::font::FontSet;
 use crate::image::{Image, Natural};
@@ -5584,73 +5584,76 @@ fn load_web_fonts(
 ) {
     fonts.clear_web_faces();
     let fetcher = fonts.web_font_fetcher();
+    let is_data_url = |url: &str| {
+        url.get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+    };
     for rule in stylesheet.font_faces() {
         let permitted =
             |url: &str| policies.permits(policies.url(Directive::Font, url, Initiator::default()));
-        let mut urls: Vec<AppUrl> = Vec::new();
-        let mut inline = None;
-        for source in &rule.sources {
-            // a data: source carries its face with it, and stands in order with the fetched ones
-            if let Some((_, bytes)) = crate::image::decode_data_url(source.trim()) {
-                if urls.is_empty() && permitted(source.trim()) {
-                    inline = crate::font::FontFace::parse(bytes)
-                        .ok()
-                        .map(|face| face.adjusted(rule.adjust));
-                    if inline.is_some() {
-                        break;
-                    }
+        let sources: Vec<FontFaceSource> = rule
+            .sources
+            .iter()
+            .filter_map(|source| match source {
+                FontFaceSource::Local(_) => Some(source.clone()),
+                FontFaceSource::Url(url) => {
+                    let url = url.trim();
+                    let url = if is_data_url(url) {
+                        url.to_string()
+                    } else {
+                        base.resolve(url).ok()?.to_string()
+                    };
+                    permitted(&url).then_some(FontFaceSource::Url(url))
                 }
-                continue;
+            })
+            .collect();
+        let inline = match sources.first() {
+            None => continue,
+            Some(FontFaceSource::Url(url)) => is_data_url(url),
+            Some(FontFaceSource::Local(_)) => false,
+        };
+        let adjust = rule.adjust;
+        let installed = fonts.source();
+        let resolve = move |fetch: &dyn Fn(&str) -> Option<Vec<u8>>| {
+            sources.iter().find_map(|source| {
+                let bytes = match source {
+                    FontFaceSource::Local(name) => {
+                        let face = installed.as_ref()?.local(name)?;
+                        if adjust == crate::font::FaceAdjust::default() {
+                            return Some(face);
+                        }
+                        face.data().to_vec()
+                    }
+                    FontFaceSource::Url(url) => match crate::image::decode_data_url(url) {
+                        Some((_, bytes)) => bytes,
+                        None => fetch(url)?,
+                    },
+                };
+                let face = crate::font::FontFace::parse(bytes).ok()?;
+                Some(Rc::new(face.adjusted(adjust)))
+            })
+        };
+        // a face whose bytes are already here needs no waiting for its first glyph
+        match fetcher.clone().filter(|_| !inline) {
+            Some(fetcher) => fonts.add_lazy_web_face(
+                &rule.family,
+                rule.used_for,
+                rule.italic,
+                rule.ranges.clone(),
+                Rc::new(move || resolve(&*fetcher)),
+            ),
+            None => {
+                let fetch = |url: &str| Some(load(&base.resolve(url).ok()?).ok()?.body);
+                if let Some(face) = resolve(&fetch) {
+                    fonts.add_web_face(
+                        &rule.family,
+                        rule.used_for,
+                        rule.italic,
+                        rule.ranges.clone(),
+                        face,
+                    );
+                }
             }
-            if let Ok(url) = base.resolve(source)
-                && permitted(&url.to_string())
-            {
-                urls.push(url);
-            }
-        }
-        if let Some(face) = inline {
-            fonts.add_web_face(
-                &rule.family,
-                rule.used_for,
-                rule.italic,
-                rule.ranges.clone(),
-                Rc::new(face),
-            );
-            continue;
-        }
-        if urls.is_empty() {
-            continue;
-        }
-        if let Some(fetcher) = fetcher.clone() {
-            let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
-            let adjust = rule.adjust;
-            fonts.add_lazy_web_face(
-                &rule.family,
-                rule.used_for,
-                rule.italic,
-                rule.ranges.clone(),
-                Rc::new(move || {
-                    url_strings.iter().find_map(|url| {
-                        let body = fetcher(url)?;
-                        crate::font::FontFace::parse(body)
-                            .ok()
-                            .map(|face| Rc::new(face.adjusted(adjust)))
-                    })
-                }),
-            );
-        } else if let Some(face) = urls.iter().find_map(|url| {
-            let resource = load(url).ok()?;
-            crate::font::FontFace::parse(resource.body)
-                .ok()
-                .map(|face| face.adjusted(rule.adjust))
-        }) {
-            fonts.add_web_face(
-                &rule.family,
-                rule.used_for,
-                rule.italic,
-                rule.ranges.clone(),
-                Rc::new(face),
-            );
         }
     }
 }
@@ -14198,6 +14201,50 @@ b</code></pre>
                 )
                 .expect("geometry should read"),
             "44x40 in 40, 22x20 in 20, 22x36 in 46, 44x40 in 40"
+        );
+    }
+
+    #[test]
+    fn font_face_sources_are_tried_in_order_and_local_ones_name_an_installed_face() {
+        struct Installed(Rc<crate::font::FontFace>);
+        impl crate::font::FontSource for Installed {
+            fn face(
+                &self,
+                _family: &str,
+                _style: crate::font::FontStyle,
+            ) -> Option<Rc<crate::font::FontFace>> {
+                None
+            }
+
+            fn local(&self, name: &str) -> Option<Rc<crate::font::FontFace>> {
+                (name == "Some Installed (Bold)").then(|| self.0.clone())
+            }
+        }
+        let font = std::fs::read(format!(
+            "{}/tests/fixtures/fonts/ceri-test.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture font should exist");
+        let face = Rc::new(crate::font::FontFace::parse(font).expect("font should parse"));
+        let fonts = Rc::new(FontSet::from_source(Rc::new(Installed(face))));
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            @font-face { font-family: "Half"; src: local("Some Installed (Bold)"); size-adjust: 50% }
+            @font-face { font-family: "Last"; src: local(Absent), url(/missing.woff2), local(Some Installed (Bold)) }
+            span { font-size: 40px }
+            </style><span style="font-family: Half">AB</span><span style="font-family: Last">AB</span>"#,
+        ))
+        .with_fonts(fonts);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "[...document.querySelectorAll('span')].map((text) => text.getBoundingClientRect().width).join(' ')"
+                )
+                .expect("geometry should read"),
+            "22 44"
         );
     }
 

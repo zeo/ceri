@@ -14,10 +14,9 @@ const MAX_GLYPH_PIXELS: usize = 4_000_000;
 pub struct FontFace {
     data: Arc<[u8]>,
     units_per_em: f32,
-    // the @font-face size-adjust the em above was shrunk by, for the system rasterizer, which
-    // takes a size in pixels per em
-    #[cfg(windows)]
-    size_adjust: f32,
+    // the @font-face size-adjust the em above was shrunk by, for the system rasterizer and the
+    // hinter, which take the font's own em and a size in pixels
+    pub(crate) size_adjust: f32,
     ascent: f32,
     descent: f32,
     line_gap: f32,
@@ -181,7 +180,6 @@ impl FontFace {
         Ok(Self {
             data: data.into(),
             units_per_em,
-            #[cfg(windows)]
             size_adjust: 1.0,
             ascent,
             descent: -descent,
@@ -337,10 +335,7 @@ impl FontFace {
         }
         if let Some(size) = adjust.size.filter(|size| *size > 0.0) {
             self.units_per_em /= size;
-            #[cfg(windows)]
-            {
-                self.size_adjust = size;
-            }
+            self.size_adjust = size;
         }
         self
     }
@@ -1470,6 +1465,11 @@ impl FontFeatures {
 pub trait FontSource {
     fn face(&self, family: &str, style: FontStyle) -> Option<Rc<FontFace>>;
 
+    // the one installed face whose full or postscript name an @font-face local() gives
+    fn local(&self, _name: &str) -> Option<Rc<FontFace>> {
+        None
+    }
+
     // a face that can draw a character none of the requested families have
     fn fallback(&self, _character: char, _style: FontStyle) -> Option<Rc<FontFace>> {
         None
@@ -1701,6 +1701,10 @@ impl FontSet {
 
     pub fn new(regular: Rc<FontFace>, bold: Option<Rc<FontFace>>) -> Self {
         Self::from_source(Rc::new(SingleFaceSource { regular, bold }))
+    }
+
+    pub(crate) fn source(&self) -> Option<Rc<dyn FontSource>> {
+        self.source.clone()
     }
 
     pub(crate) fn web_face_changes(&self) -> u64 {
@@ -2045,7 +2049,10 @@ impl FontSet {
                 // linux text takes freetype's light hinting as skia asks for it, so its heights
                 // sit on the pixel grid as chromium's do
                 let hinted = (cfg!(not(windows)) && stroke <= 0.0)
-                    .then(|| chosen.face.autohint()?.hint(glyph, &outline, size))
+                    .then(|| {
+                        let size = size * chosen.face.size_adjust;
+                        chosen.face.autohint()?.hint(glyph, &outline, size)
+                    })
                     .flatten();
                 let (outline, scale) = match hinted {
                     Some(hinted) => (hinted, 1.0),

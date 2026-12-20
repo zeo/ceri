@@ -16,6 +16,8 @@ struct IndexedFace {
     path: PathBuf,
     weight: u16,
     italic: bool,
+    // the full and postscript names in lower case, which local() matches
+    names: Vec<String>,
 }
 
 struct FontIndex {
@@ -160,6 +162,7 @@ impl SystemFonts {
                         path,
                         weight,
                         italic,
+                        names: Vec::new(),
                     })
                 })
                 .collect()
@@ -396,6 +399,24 @@ impl FontSource for SystemFonts {
     fn face(&self, family: &str, style: FontStyle) -> Option<Rc<FontFace>> {
         let path = self.lookup_path(family, style)?;
         self.load(&path)
+    }
+
+    fn local(&self, name: &str) -> Option<Rc<FontFace>> {
+        let name = name.to_lowercase();
+        // a standard family's regular face is mostly named as its family, so it needs no scan
+        #[cfg(target_os = "windows")]
+        if self.allow_direct()
+            && let Some((_, candidates)) = windows_standard_faces(&name)
+            && let Some(directory) = windows_fonts_dir()
+            && let Some(face) = candidates
+                .iter()
+                .filter_map(|(file, ..)| read_face_names(&directory.join(file), &mut Vec::new()))
+                .find(|face| face.names.contains(&name))
+        {
+            return self.load(&face.path);
+        }
+        let mut faces = self.index().faces.iter();
+        self.load(&faces.find(|face| face.names.contains(&name))?.path)
     }
 
     // the platform's broad-coverage families first, then any installed face that has it
@@ -1062,6 +1083,7 @@ fn read_face_names(path: &Path, scratch: &mut Vec<u8>) -> Option<IndexedFace> {
     let subfamily = read_name(scratch, &[17, 2])
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let names = face_names(scratch);
     let weight = os2
         .map(|table| u16::from_be_bytes([table[4], table[5]]))
         .filter(|weight| (1..=1000).contains(weight))
@@ -1074,50 +1096,61 @@ fn read_face_names(path: &Path, scratch: &mut Vec<u8>) -> Option<IndexedFace> {
         path: path.to_path_buf(),
         weight,
         italic,
+        names,
     })
 }
 
 fn read_name(table: &[u8], wanted: &[u16]) -> Option<String> {
+    wanted
+        .iter()
+        .find_map(|&name_id| names_with_id(table, name_id).next())
+}
+
+// the full and postscript names in every language, in lower case
+fn face_names(table: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = [4, 6]
+        .into_iter()
+        .flat_map(|id| names_with_id(table, id))
+        .map(|name| name.to_lowercase())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+// the non-empty texts of one name id, over the platforms and languages that give it
+fn names_with_id(table: &[u8], name_id: u16) -> impl Iterator<Item = String> {
     let count = usize::from(u16::from_be_bytes([table[2], table[3]]));
     let storage = usize::from(u16::from_be_bytes([table[4], table[5]]));
-    for &name_id in wanted {
-        for index in 0..count {
-            let record = 6 + index * 12;
-            let record = table.get(record..record + 12)?;
-            let platform = u16::from_be_bytes([record[0], record[1]]);
-            let current = u16::from_be_bytes([record[6], record[7]]);
-            if current != name_id {
-                continue;
-            }
-            let length = usize::from(u16::from_be_bytes([record[8], record[9]]));
-            let offset = storage + usize::from(u16::from_be_bytes([record[10], record[11]]));
-            let bytes = table.get(offset..offset + length)?;
-            let text = if platform == 1 {
-                bytes.iter().map(|byte| char::from(*byte)).collect()
-            } else {
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                    .collect::<Vec<_>>()
-                    .iter()
-                    .filter_map(|unit| char::from_u32(u32::from(*unit)))
-                    .collect::<String>()
-            };
-            let text = text.trim().to_string();
-            if !text.is_empty() {
-                return Some(text);
-            }
+    (0..count).filter_map(move |index| {
+        let record = 6 + index * 12;
+        let record = table.get(record..record + 12)?;
+        let platform = u16::from_be_bytes([record[0], record[1]]);
+        if u16::from_be_bytes([record[6], record[7]]) != name_id {
+            return None;
         }
-    }
-    None
+        let length = usize::from(u16::from_be_bytes([record[8], record[9]]));
+        let offset = storage + usize::from(u16::from_be_bytes([record[10], record[11]]));
+        let bytes = table.get(offset..offset + length)?;
+        let text: String = if platform == 1 {
+            bytes.iter().map(|byte| char::from(*byte)).collect()
+        } else {
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|pair| char::from_u32(u32::from(u16::from_be_bytes(*pair))))
+                .collect()
+        };
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CustomIndex, FontIndex, IndexedFace, SystemFonts, css_distance, generic_family,
+        CustomIndex, FontIndex, IndexedFace, SystemFonts, css_distance, face_names, generic_family,
         nearest_distance, shared_index,
     };
     use ceri_engine::{FontSource, FontStyle};
@@ -1169,6 +1202,7 @@ mod tests {
                 path: PathBuf::from("arial.ttf"),
                 weight: 400,
                 italic: false,
+                names: Vec::new(),
             }],
             HashMap::new(),
         );
@@ -1183,12 +1217,62 @@ mod tests {
     }
 
     #[test]
+    fn local_takes_only_a_whole_full_or_postscript_name() {
+        // a mac full name, a german windows one, then a windows postscript name
+        let german = "Muster Fett".encode_utf16().flat_map(u16::to_be_bytes);
+        let postscript = "Sample-Bold".encode_utf16().flat_map(u16::to_be_bytes);
+        let texts: Vec<u8> = b"Sample Bold"
+            .iter()
+            .copied()
+            .chain(german)
+            .chain(postscript)
+            .collect();
+        let table: Vec<u8> = [
+            [0, 3, 42].as_slice(),
+            &[1, 0, 0, 4, 11, 0],
+            &[3, 1, 0x407, 4, 22, 11],
+            &[3, 1, 0x409, 6, 22, 33],
+        ]
+        .concat()
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .chain(texts)
+        .collect();
+        let names = face_names(&table);
+        assert_eq!(names, ["muster fett", "sample bold", "sample-bold"]);
+        let fonts = test_fonts(
+            vec![IndexedFace {
+                family: "sample".into(),
+                path: PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/engine/tests/fixtures/fonts/ceri-test.ttf"
+                )),
+                weight: 700,
+                italic: false,
+                names,
+            }],
+            HashMap::new(),
+        );
+        for (name, found) in [
+            ("Sample Bold", true),
+            ("SAMPLE-BOLD", true),
+            ("Muster Fett", true),
+            ("Sample", false),
+            ("Sample Bold Italic", false),
+            ("sans-serif", false),
+        ] {
+            assert_eq!(fonts.local(name).is_some(), found, "{name}");
+        }
+    }
+
+    #[test]
     fn configured_preferences_pick_the_first_installed_family() {
         let face = |family: &str| IndexedFace {
             family: family.into(),
             path: PathBuf::from(format!("{family}.ttf")),
             weight: 400,
             italic: false,
+            names: Vec::new(),
         };
         let list = |families: &[&str]| families.iter().map(|family| family.to_string()).collect();
         let fonts = test_fonts(

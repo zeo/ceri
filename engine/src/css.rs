@@ -21246,12 +21246,19 @@ struct RuleSink<'a> {
     base: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FontFaceSource {
+    Url(String),
+    // an installed face by its full or postscript name
+    Local(String),
+}
+
 // an @font-face rule: where a family's face for some weights and slant can be fetched
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FontFaceRule {
     pub(crate) family: String,
-    // urls in order of preference, with formats this engine cannot read left out
-    pub(crate) sources: Vec<String>,
+    // in order of preference, with formats this engine cannot read left out
+    pub(crate) sources: Vec<FontFaceSource>,
     pub(crate) used_for: crate::font::FaceRange,
     pub(crate) italic: bool,
     pub(crate) ranges: Vec<(u32, u32)>,
@@ -21277,6 +21284,10 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
         .into_iter()
         .filter_map(|source| {
             let source = source.trim();
+            if let Some(name) = source.strip_prefix("local(") {
+                let name = name.strip_suffix(')')?.trim().trim_matches(['"', '\'']);
+                return (!name.is_empty()).then(|| FontFaceSource::Local(name.to_string()));
+            }
             let url = source.strip_prefix("url(")?;
             let end = url.find(')')?;
             let format = source[4 + end + 1..].trim().to_ascii_lowercase();
@@ -21284,7 +21295,9 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
                 || ["woff2", "woff", "truetype", "opentype", "collection"]
                     .iter()
                     .any(|kind| format.contains(kind));
-            readable.then(|| url[..end].trim().trim_matches(['"', '\'']).to_string())
+            readable.then(|| {
+                FontFaceSource::Url(url[..end].trim().trim_matches(['"', '\'']).to_string())
+            })
         })
         .collect::<Vec<_>>();
     if family.is_empty() || sources.is_empty() {
