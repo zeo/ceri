@@ -4818,7 +4818,9 @@ impl ScriptRuntime {
             }
             Native::TextTrack(member) => self.call_text_track(*member, this, arguments),
             #[cfg(feature = "media")]
-            Native::MediaSource(member) => self.call_media_source(**member, this, arguments),
+            Native::MediaSource(member) => {
+                self.call_media_source((**member).clone(), this, arguments)
+            }
             Native::Audio(member) => self.call_audio(*member, this, arguments),
             Native::AudioStateChange(id) => self.deliver_audio_state(*id),
             Native::AudioWorkletPortPost => self.call_audio_worklet_port_post(arguments),

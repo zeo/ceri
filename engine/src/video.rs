@@ -3130,6 +3130,16 @@ pub(crate) struct TrackState {
 }
 
 impl TrackState {
+    fn reseek(&mut self, id: u64, target: f64) {
+        self.wanted = Some(Seek {
+            id,
+            target,
+            forward: false,
+        });
+        self.frames.clear();
+        self.ended = false;
+    }
+
     // the newest frame due at time, or the first one after a seek when the seek just landed
     pub(crate) fn take_frame(&mut self, time: f64, first: bool) -> Option<(f64, Picture)> {
         if self.wanted.is_some() {
@@ -3222,13 +3232,11 @@ impl Track {
                 return;
             }
         }
-        state.wanted = Some(Seek {
-            id,
-            target: seconds,
-            forward: false,
-        });
-        state.frames.clear();
-        state.ended = false;
+        state.reseek(id, seconds);
+    }
+
+    pub(crate) fn reseek(&self, id: u64, seconds: f64) {
+        self.lock().reseek(id, seconds);
     }
 }
 

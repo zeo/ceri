@@ -10540,6 +10540,62 @@ mod tests {
     }
 
     #[test]
+    fn desktop_media_source_removes_and_refills_a_playback_gap() {
+        if host_lacks_codecs() {
+            assert!(!DesktopVideo.codec_capabilities().h264);
+            return;
+        }
+        let (logs, peak) = play_split_stream(
+            r#"
+            const a = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+            const b = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            let phase = 0, original;
+            b.onupdateend = () => {
+                if (phase === 1) {
+                    const ranges = b.buffered;
+                    console.log('trim:' + [original.length, original.end(0), ranges.length,
+                        ranges.start(0), ranges.end(0), ranges.start(1), ranges.end(1),
+                        v.buffered.length, v.buffered.start(1), a.buffered.length]);
+                    v.play();
+                } else if (phase === 2) {
+                    console.log('fill:' + [b.buffered.length, b.buffered.end(0)]);
+                    ms.endOfStream();
+                }
+            };
+            v.onloadeddata = () => {
+                original = b.buffered;
+                phase = 1;
+                b.remove(0.4, 0.6);
+            };
+            v.onwaiting = () => {
+                if (v.currentTime < 0.39 || phase !== 1) return;
+                console.log('wait:' + [v.currentTime, v.ended, v.paused]);
+                phase = 2;
+                b.appendBuffer(video.subarray(1857, 2367));
+            };
+            v.onended = () => {
+                const ctx = document.createElement('canvas').getContext('2d');
+                ctx.drawImage(v, 0, 0);
+                console.log('end:' + [ctx.getImageData(12, 41, 1, 1).data[0] < 45,
+                    v.currentTime === a.buffered.end(0)]);
+            };
+            a.appendBuffer(audio);
+            b.appendBuffer(video);
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "trim:1,1,2,0,0.4,0.8,1,2,0.8,1",
+                "wait:0.4,false,false",
+                "fill:1,1",
+                "end:true,true"
+            ]
+        );
+        assert!(peak > 0.1, "no sound after refilling the gap: {peak}");
+    }
+
+    #[test]
     fn desktop_media_source_adds_video_late_then_releases_the_longer_audio_track() {
         if host_lacks_codecs() {
             assert!(!DesktopVideo.codec_capabilities().h264);

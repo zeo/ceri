@@ -333,6 +333,7 @@ struct MediaElement {
     info: Option<MediaInfo>,
     network: u8,
     ready: u8,
+    loaded_data: bool,
     error: Option<u16>,
     paused: bool,
     ended: bool,
@@ -382,6 +383,7 @@ impl MediaElement {
             info: None,
             network: NETWORK_EMPTY,
             ready: HAVE_NOTHING,
+            loaded_data: false,
             error: None,
             paused: true,
             ended: false,
@@ -421,10 +423,8 @@ impl MediaElement {
             now.saturating_sub(anchor) as f64 / 1000.0 * self.rate
         });
         let time = self.position + running;
-        if let Some(stream) = &self.stream
-            && !stream.ended
-        {
-            return time.min(stream.buffered().1.max(self.position));
+        if let Some(stream) = &self.stream {
+            return time.min(stream.limit(self.position));
         }
         match self.duration() {
             duration if duration.is_finite() => time.min(duration),
@@ -459,6 +459,21 @@ impl MediaElement {
             Vec::new()
         } else {
             vec![Cue::Event("timeupdate"), Cue::Event("waiting")]
+        }
+    }
+
+    fn reset_stream_readers(&mut self, position: f64, now: u64) {
+        // the old clock anchor may now be inside a removed range
+        self.position = position;
+        if self.anchor.is_some() {
+            self.anchor = Some(now);
+        }
+        self.seek += 1;
+        if let Some(track) = &self.track {
+            track.reseek(self.seek, position);
+        }
+        if let Some(sound) = &self.sound {
+            sound.seek(self.seek, position);
         }
     }
 
@@ -556,6 +571,10 @@ impl MediaElement {
             step.cues
                 .extend([Cue::Event("durationchange"), Cue::Event("loadedmetadata")]);
         }
+        let time = self.current_time(now);
+        let stalled = self.stream.as_ref().is_some_and(|stream| {
+            time >= stream.limit(self.position) && !(stream.ended && time >= stream.duration)
+        });
         let (mut exhausted, mut landed) = (true, true);
         let mut drop_track = false;
         if let Some(track) = &self.track {
@@ -573,8 +592,9 @@ impl MediaElement {
             } else {
                 let mut done = false;
                 if state.reached == self.seek {
-                    let time = self.current_time(now);
-                    if let Some((at, picture)) = state.take_frame(time, !self.shown) {
+                    if (!stalled || self.shown)
+                        && let Some((at, picture)) = state.take_frame(time, !self.shown)
+                    {
                         self.frame = Some(picture);
                         self.frame_time = at;
                         self.shown = true;
@@ -607,15 +627,12 @@ impl MediaElement {
             step.cues.extend(self.begin_seek(now, start));
             return step;
         }
-        let stalled = self
-            .stream
-            .as_ref()
-            .is_some_and(|stream| !stream.ended && self.current_time(now) >= stream.buffered().1);
         if stalled {
-            step.cues.extend(self.wait_for_data(self.current_time(now)));
+            step.cues.extend(self.wait_for_data(time));
         }
         if landed && !stalled && self.ready < HAVE_ENOUGH_DATA {
-            if self.ready < HAVE_CURRENT_DATA {
+            if !self.loaded_data {
+                self.loaded_data = true;
                 step.cues.push(Cue::Event("loadeddata"));
             }
             self.ready = HAVE_ENOUGH_DATA;
@@ -2596,6 +2613,53 @@ mod tests {
             )
             .as_deref(),
             Ok("closed,0,0,false,")
+        );
+    }
+
+    #[test]
+    fn media_source_removal_is_async_and_exclusive() {
+        let mut rt = stream_page();
+        rt.execute(
+            r#"
+            const v = document.getElementById('v'), ms = new MediaSource(), events = [];
+            function check(f) { try { f(); } catch (e) { events.push(e.name); } }
+            ms.onsourceopen = () => {
+                if (ms.sourceBuffers.length) { events.push('reopen'); return; }
+                const b = ms.addSourceBuffer('video/mp4');
+                check(() => b.remove(0, 1));
+                ms.duration = 2;
+                for (const [s,e] of [[-1,1], [3,4], [1,1], [0,NaN], [NaN,1]])
+                    check(() => b.remove(s,e));
+                ms.endOfStream();
+                b.onupdatestart = () => events.push('start', b.updating);
+                b.onupdate = () => events.push('update', b.updating);
+                b.onupdateend = () => {
+                    events.push('end', b.updating, b.buffered.length);
+                    check(() => b.buffered.start(0));
+                    ms.removeSourceBuffer(b);
+                    check(() => b.remove(0, 1));
+                };
+                b.remove(0, Infinity);
+                events.push(ms.readyState, b.updating);
+                check(() => b.remove(0, 1));
+                check(() => b.appendBuffer(new Uint8Array(0)));
+                check(() => b.abort());
+                check(() => ms.endOfStream());
+            };
+            v.src = URL.createObjectURL(ms);
+        "#,
+        )
+        .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("events.includes('end')").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script("events.join(',')").as_deref(),
+            Ok(concat!(
+                "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,open,true,",
+                "InvalidStateError,InvalidStateError,InvalidStateError,InvalidStateError,",
+                "reopen,start,true,update,false,end,false,0,IndexSizeError,InvalidStateError"
+            ))
         );
     }
 

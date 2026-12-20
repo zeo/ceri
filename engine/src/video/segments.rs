@@ -3,6 +3,166 @@ use crate::sound::{AudioInfo, Sound};
 use std::collections::HashMap;
 
 const LIMIT: usize = 64 * 1024 * 1024;
+// timestamps and durations round independently to microseconds before conversion to seconds
+const TICK: f64 = 1.5 / 1e6;
+
+pub(crate) type Ranges = Vec<(f64, f64)>;
+
+pub(crate) fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], ended: bool) -> Ranges {
+    let mut ranges = Vec::new();
+    let (Some(last_a), Some(last_b)) = (a.last(), b.last()) else {
+        return ranges;
+    };
+    let last = last_a.1.max(last_b.1);
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&(a_start, mut a_end)), Some(&(b_start, mut b_end))) = (a.get(i), b.get(j)) {
+        if ended {
+            if i + 1 == a.len() {
+                a_end = last;
+            }
+            if j + 1 == b.len() {
+                b_end = last;
+            }
+        }
+        let start = a_start.max(b_start);
+        let end = a_end.min(b_end);
+        if start < end {
+            ranges.push((start, end));
+        }
+        if a_end <= b_end {
+            i += 1;
+        }
+        if b_end <= a_end {
+            j += 1;
+        }
+    }
+    ranges
+}
+
+struct Sample {
+    start: f64,
+    end: f64,
+    key: bool,
+    bytes: usize,
+}
+
+fn video_sample(c: &EncodedVideoChunk) -> Sample {
+    Sample::new(c.timestamp_us, c.duration_us, c.kind, c.data.len())
+}
+
+fn audio_sample(c: &EncodedAudioChunk) -> Sample {
+    Sample::new(c.timestamp_us, c.duration_us, c.kind, c.data.len())
+}
+
+impl Sample {
+    fn new(pts: i64, duration: Option<u64>, kind: EncodedChunkKind, bytes: usize) -> Self {
+        Self {
+            start: pts as f64 / 1e6,
+            end: (pts as f64 + duration.unwrap_or_default() as f64) / 1e6,
+            key: kind == EncodedChunkKind::Key,
+            bytes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Timeline {
+    ranges: Ranges,
+    bytes: usize,
+}
+
+impl Timeline {
+    fn end(&self) -> f64 {
+        self.ranges.last().map_or(0.0, |r| r.1)
+    }
+
+    fn record(&mut self, sample: Sample) {
+        self.bytes += sample.bytes;
+        let start = sample.start.max(0.0);
+        if sample.end <= start {
+            return;
+        }
+        // presentation order can differ from decode order
+        let first = self.ranges.partition_point(|r| r.1 + TICK < start);
+        let after = self.ranges.partition_point(|r| r.0 <= sample.end + TICK);
+        if first == after {
+            self.ranges.insert(first, (start, sample.end));
+        } else {
+            self.ranges[first] = (
+                start.min(self.ranges[first].0),
+                sample.end.max(self.ranges[after - 1].1),
+            );
+            self.ranges.drain(first + 1..after);
+        }
+    }
+
+    fn remove<T>(
+        &mut self,
+        chunks: &mut Vec<T>,
+        start: f64,
+        end: f64,
+        sample: fn(&T) -> Sample,
+    ) -> bool {
+        let until = chunks
+            .iter()
+            .map(sample)
+            .filter(|s| s.key && s.start >= end)
+            .map(|s| s.start)
+            .fold(f64::INFINITY, f64::min);
+        let before = chunks.len();
+        let mut dependent = false;
+        chunks.retain(|c| {
+            let s = sample(c);
+            if s.key {
+                dependent = false;
+            }
+            dependent |= s.start >= start && s.start < until;
+            !dependent
+        });
+        if before == chunks.len() {
+            return false;
+        }
+        self.ranges.clear();
+        self.bytes = 0;
+        for c in chunks.iter() {
+            self.record(sample(c));
+        }
+        true
+    }
+
+    fn insert<T>(
+        &mut self,
+        chunks: &mut Vec<T>,
+        incoming: Vec<T>,
+        sample: fn(&T) -> Sample,
+    ) -> bool {
+        if incoming.is_empty() {
+            return false;
+        }
+        let start = incoming
+            .iter()
+            .map(|c| sample(c).start)
+            .fold(f64::INFINITY, f64::min);
+        let before_tail = start + TICK < self.end();
+        let mut index = chunks.len();
+        if before_tail {
+            let end = incoming.iter().map(|c| sample(c).end).fold(start, f64::max);
+            self.remove(chunks, start, end - TICK, sample);
+            index = chunks
+                .iter()
+                .position(|c| {
+                    let s = sample(c);
+                    s.key && s.start >= start
+                })
+                .unwrap_or(chunks.len());
+        }
+        for c in &incoming {
+            self.record(sample(c));
+        }
+        chunks.splice(index..index, incoming);
+        before_tail
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tracks {
@@ -46,9 +206,8 @@ pub(crate) struct Segments {
     ftyp: bool,
     tracks: HashMap<u32, Mp4FragmentTrackState>,
     media: Option<Arc<Mutex<DemuxedMedia>>>,
-    stored: usize,
-    pub(crate) start: f64,
-    pub(crate) end: f64,
+    video: Timeline,
+    audio: Timeline,
 }
 
 fn next_box(bytes: &[u8]) -> Result<Option<([u8; 4], usize, usize)>, String> {
@@ -89,7 +248,55 @@ impl Segments {
     }
 
     pub(crate) fn fits(&self, len: usize) -> bool {
-        self.stored + self.pending.len() + len <= LIMIT
+        self.video.bytes + self.audio.bytes + self.pending.len() + len <= LIMIT
+    }
+
+    pub(crate) fn evict(&mut self, len: usize, position: f64) -> bool {
+        if self.fits(len) || self.pending.len() + len > LIMIT {
+            return false;
+        }
+        let Some(media) = &self.media else {
+            return false;
+        };
+        let media = media.lock().unwrap_or_else(PoisonError::into_inner);
+        // keep the current video keyframe and the audio packet covering the playhead
+        let time = (position * 1e6) as i64;
+        let video = media
+            .seek_video_keyframe_index(time)
+            .map(|i| media.video_chunks[i].timestamp_us);
+        let audio = media
+            .seek_audio_chunk_index(time)
+            .map(|i| media.audio_chunks[i].timestamp_us);
+        let keep = video.into_iter().chain(audio).fold(time, i64::min);
+        drop(media);
+        keep > 0 && self.remove(0.0, keep as f64 / 1e6)
+    }
+
+    pub(crate) fn end(&self) -> f64 {
+        self.video.end().max(self.audio.end())
+    }
+
+    pub(crate) fn buffered(&self, ended: bool) -> Ranges {
+        match self.tracks() {
+            Some(Tracks::Video) => self.video.ranges.clone(),
+            Some(Tracks::Audio) => self.audio.ranges.clone(),
+            Some(Tracks::Both) => intersect(&self.video.ranges, &self.audio.ranges, ended),
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, start: f64, end: f64) -> bool {
+        let Some(media) = &self.media else {
+            return false;
+        };
+        let mut media = media.lock().unwrap_or_else(PoisonError::into_inner);
+        let video = self
+            .video
+            .remove(&mut media.video_chunks, start, end, video_sample);
+        let audio = self
+            .audio
+            .remove(&mut media.audio_chunks, start, end, audio_sample);
+        video || audio
     }
 
     pub(crate) fn abort(&mut self) {
@@ -97,8 +304,9 @@ impl Segments {
         self.ftyp = false;
     }
 
-    pub(crate) fn append(&mut self, data: &[u8]) -> Result<(), String> {
+    pub(crate) fn append(&mut self, data: &[u8]) -> Result<bool, String> {
         self.pending.extend_from_slice(data);
+        let mut reindexed = false;
         let mut pos = 0;
         while let Some((tag, header, size)) = next_box(&self.pending[pos..])? {
             let bytes = &self.pending[pos..];
@@ -164,10 +372,8 @@ impl Segments {
                     else {
                         return Err("fragment contains no samples".into());
                     };
-                    let start = start.max(0) as f64 / 1e6;
-                    let end = end as f64 / 1e6;
-                    if end <= start || (self.end > 0.0 && (start - self.end).abs() > 0.05) {
-                        return Err("expected consecutive media fragments".into());
+                    if end <= start.max(0) as u64 {
+                        return Err("invalid fragment duration".into());
                     }
                     let mut media = media.lock().unwrap_or_else(PoisonError::into_inner);
                     if media.video_chunks.len()
@@ -178,13 +384,15 @@ impl Segments {
                     {
                         return Err("too many buffered samples".into());
                     }
-                    if self.end == 0.0 {
-                        self.start = start;
+                    reindexed |= self
+                        .video
+                        .insert(&mut media.video_chunks, video, video_sample);
+                    reindexed |= self
+                        .audio
+                        .insert(&mut media.audio_chunks, audio, audio_sample);
+                    if self.video.bytes + self.audio.bytes > LIMIT {
+                        return Err("too much buffered media".into());
                     }
-                    self.end = end;
-                    self.stored += size + len;
-                    media.video_chunks.extend(video);
-                    media.audio_chunks.extend(audio);
                     pos += len;
                 }
                 _ => return Err("unexpected segment box".into()),
@@ -192,7 +400,7 @@ impl Segments {
             pos += size;
         }
         self.pending.drain(..pos);
-        Ok(())
+        Ok(reindexed)
     }
 
     pub(crate) fn readers(
@@ -249,6 +457,7 @@ struct Packets<I, D: ?Sized, F> {
     info: I,
     decoder: Box<D>,
     next: usize,
+    audio_end: Option<f64>,
     output: VecDeque<F>,
 }
 
@@ -259,6 +468,7 @@ impl<I, D: ?Sized, F> Packets<I, D, F> {
             info,
             decoder,
             next: 0,
+            audio_end: None,
             output: VecDeque::new(),
         }
     }
@@ -307,6 +517,7 @@ impl AudioReader for Packets<AudioInfo, dyn AudioPacketDecoder, DecodedAudioData
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
         let index = self.media().seek_audio_chunk_index((seconds * 1e6) as i64);
         self.next = index.unwrap_or(0);
+        self.audio_end = None;
         self.output.clear();
         self.decoder.reset()
     }
@@ -317,6 +528,13 @@ impl AudioReader for Packets<AudioInfo, dyn AudioPacketDecoder, DecodedAudioData
                 self.output.extend(self.decoder.flush()?);
                 break;
             };
+            // the audio queue holds consecutive samples without timestamps
+            let sample = audio_sample(&chunk);
+            if self.audio_end.is_some_and(|end| sample.start > end + TICK) {
+                self.output.extend(self.decoder.flush()?);
+                break;
+            }
+            self.audio_end = Some(sample.end);
             self.next += 1;
             self.output.extend(self.decoder.decode(&chunk)?);
         }
@@ -357,15 +575,96 @@ mod tests {
         for byte in &CLIP[..1856] {
             segments.append(&[*byte]).unwrap();
         }
-        assert_eq!(segments.end, 0.0);
+        assert_eq!(segments.end(), 0.0);
         segments.append(&CLIP[1856..1857]).unwrap();
-        assert_eq!(segments.end, 0.4);
+        assert_eq!(segments.end(), 0.4);
         segments.append(&CLIP[1857..]).unwrap();
-        assert_eq!(segments.end, 1.0);
+        assert_eq!(segments.end(), 1.0);
         assert_eq!(
             segments.media.unwrap().lock().unwrap().video_chunks.len(),
             10
         );
+    }
+
+    #[test]
+    fn media_source_removes_dependencies_and_restores_quota() {
+        let mut segments = Segments::default();
+        segments.append(CLIP).unwrap();
+        let bytes = segments.video.bytes;
+        assert!(bytes > 0 && !segments.fits(LIMIT - bytes + 1));
+        assert!(segments.remove(0.25, 0.6));
+        assert_eq!(segments.buffered(false), [(0.0, 0.3), (0.8, 1.0)]);
+        assert!(segments.fits(LIMIT - bytes + 1));
+        assert!(!segments.remove(0.3, 0.8));
+        assert!(segments.append(&CLIP[742..2367]).unwrap());
+        assert_eq!(segments.buffered(false), [(0.0, 1.0)]);
+        assert_eq!(segments.video.bytes, bytes);
+        assert!(segments.remove(0.0, f64::INFINITY));
+        assert!(segments.buffered(false).is_empty());
+        assert_eq!(segments.video.bytes, 0);
+        assert!(segments.fits(LIMIT));
+        assert!(segments.initialized());
+        segments.append(&CLIP[2367..]).unwrap();
+        segments.append(&CLIP[742..1857]).unwrap();
+        assert_eq!(segments.buffered(true), [(0.0, 0.4), (0.8, 1.0)]);
+        segments.append(&CLIP[1857..2367]).unwrap();
+        let media = segments.media.unwrap();
+        let packets = media.lock().unwrap();
+        assert_eq!(packets.video_chunks.len(), 10);
+        for (i, packet) in packets.video_chunks.iter().enumerate() {
+            assert_eq!(packet.timestamp_us, i as i64 * 100_000);
+        }
+    }
+
+    #[test]
+    fn media_source_evicts_only_played_groups_when_space_is_short() {
+        let mut segments = Segments::default();
+        segments.append(CLIP).unwrap();
+        let len = LIMIT - segments.video.bytes + 1;
+        assert!(!segments.evict(len - 1, 0.65));
+        assert!(!segments.evict(LIMIT + 1, 0.65));
+        assert!(!segments.evict(len, 0.3));
+        assert_eq!(segments.buffered(false), [(0.0, 1.0)]);
+        assert!(segments.evict(len, 0.65));
+        assert!(segments.fits(len));
+        assert_eq!(segments.buffered(false), [(0.4, 1.0)]);
+        let mut audio = Segments::default();
+        audio
+            .append(include_bytes!(
+                "../../../tests/fixtures/fragmented-audio.mp4"
+            ))
+            .unwrap();
+        let len = LIMIT - audio.audio.bytes + 1;
+        assert!(audio.evict(len, 0.41));
+        assert!(audio.fits(len));
+        assert!((audio.buffered(false)[0].0 - 0.405333).abs() <= TICK);
+    }
+
+    #[test]
+    fn media_source_intersects_tracks_across_holes() {
+        let mut audio = Segments::default();
+        audio
+            .append(include_bytes!(
+                "../../../tests/fixtures/fragmented-audio.mp4"
+            ))
+            .unwrap();
+        let end = audio.end();
+        assert_eq!(audio.buffered(false), [(0.0, end)]);
+        assert!(audio.remove(0.4, 0.6));
+        let a = audio.buffered(false);
+        assert_eq!(a.len(), 2);
+        assert!((a[0].1 - 0.405333).abs() <= TICK);
+        assert!((a[1].0 - 0.618667).abs() <= TICK);
+        let v = [(0.0, 0.2), (0.4, 1.0)];
+        assert_eq!(
+            intersect(&v, &a, false),
+            [(0.0, 0.2), (0.4, a[0].1), (a[1].0, 1.0)]
+        );
+        assert_eq!(
+            intersect(&a, &v, true),
+            [(0.0, 0.2), (0.4, a[0].1), (a[1].0, end)]
+        );
+        assert!(intersect(&a, &[], true).is_empty());
     }
 
     #[test]
@@ -379,7 +678,12 @@ mod tests {
         segments.append(&CLIP[..1000]).unwrap();
         segments.abort();
         segments.append(&CLIP[742..1857]).unwrap();
-        assert_eq!(segments.end, 0.4);
-        assert!(segments.append(&CLIP[742..1857]).is_err());
+        assert_eq!(segments.end(), 0.4);
+        assert!(segments.append(&CLIP[742..1857]).unwrap());
+        assert_eq!(segments.end(), 0.4);
+        assert_eq!(
+            segments.media.unwrap().lock().unwrap().video_chunks.len(),
+            4
+        );
     }
 }
