@@ -916,6 +916,10 @@ pub trait ClipboardProvider {
 // navigation fails, as it always did
 pub trait LinkOpener {
     fn open(&self, url: &str);
+
+    fn open_in_background(&self, url: &str) {
+        self.open(url);
+    }
 }
 
 // the modal alert, confirm and prompt a page asks for, titled with the page's title; without
@@ -3599,7 +3603,10 @@ impl Browser {
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         page.runtime.set_pointer_position(x, y);
         let hit = node;
-        let node = page.runtime.pointer_target(node).map_err(script_error)?;
+        let node = page
+            .runtime
+            .pointer_event_target(node, event)
+            .map_err(script_error)?;
         // a press that reaches no element is dropped, so the profile says why, for a lost click
         if event == "pointerdown" {
             self.pressed_at = Some((x, y));
@@ -4820,7 +4827,10 @@ impl Browser {
             NavigationRequest::Traverse { delta } => self.traverse_history(delta),
             // window.open: a page outside the app opens in the host's handler; the app has one
             // window per page, so an app page opens nowhere new
-            NavigationRequest::Open { reference } => {
+            NavigationRequest::Open {
+                reference,
+                background,
+            } => {
                 if self.web_mode {
                     let trimmed = reference.trim();
                     if !trimmed.is_empty()
@@ -4835,7 +4845,11 @@ impl Browser {
                             .and_then(|base| base.resolve(trimmed).ok())
                             .map(|url| url.to_string())
                             .unwrap_or_else(|| trimmed.to_string());
-                        opener.open(&target);
+                        if background {
+                            opener.open_in_background(&target);
+                        } else {
+                            opener.open(&target);
+                        }
                     }
                 } else if outside_app(&reference)
                     && let Some(opener) = &self.link_opener

@@ -322,7 +322,10 @@ impl ScriptRuntime {
             && let Some((reference, blank)) = link
         {
             if blank && self.web_mode {
-                self.queue_navigation(NavigationRequest::Open { reference });
+                self.queue_navigation(NavigationRequest::Open {
+                    reference,
+                    background: false,
+                });
             } else {
                 self.request_location_navigation(reference, false)?;
             }

@@ -2748,6 +2748,7 @@ pub(crate) enum NavigationRequest {
     },
     Open {
         reference: String,
+        background: bool,
     },
 }
 
@@ -11228,7 +11229,10 @@ impl ScriptRuntime {
                     Some(reference) => self.coerce_string(reference.clone())?,
                 };
                 if !reference.is_empty() && reference != "about:blank" {
-                    self.queue_navigation(NavigationRequest::Open { reference });
+                    self.queue_navigation(NavigationRequest::Open {
+                        reference,
+                        background: false,
+                    });
                 }
                 Ok(Value::Null)
             }

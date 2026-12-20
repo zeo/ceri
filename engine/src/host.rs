@@ -3242,6 +3242,66 @@ mod tests {
     }
 
     #[test]
+    fn a_middle_click_opens_only_the_uncancelled_link_under_both_press_and_release() {
+        #[derive(Default)]
+        struct Links(std::cell::RefCell<Vec<String>>);
+        impl crate::LinkOpener for Links {
+            fn open(&self, url: &str) {
+                panic!("unexpected foreground navigation to {url}");
+            }
+
+            fn open_in_background(&self, url: &str) {
+                self.0.borrow_mut().push(url.to_owned());
+            }
+        }
+
+        struct Page;
+        impl ResourceProvider for Page {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = br#"<html><head><base href="/docs/">
+                <style>body { margin: 0 } a, span { display: block; height: 20px }</style></head>
+                <body><a href="next" style="height:40px"><span id="one">a</span><span id="two">b</span></a>
+                <a id="cancel" href="next">c</a>
+                <script>
+                  var seen = [];
+                  document.getElementById('cancel').addEventListener('auxclick', e => e.preventDefault());
+                  document.addEventListener('auxclick', e => seen.push(e.target.id || e.target.tagName));
+                </script></body></html>"#;
+                Ok(Some(Resource::new("text/html", html.to_vec())))
+            }
+        }
+        let links = Rc::new(Links::default());
+        let browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Page))
+            .with_web_mode(true)
+            .with_link_opener(links.clone());
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 120.0,
+                height: 90.0,
+            },
+        );
+        host.navigate("https://site.test/").unwrap();
+        let button = PointerButton::Auxiliary;
+        for (down, up) in [(10.0, 30.0), (50.0, 50.0), (50.0, 10.0)] {
+            host.input(InputEvent::PointerDown {
+                x: 10.0,
+                y: down,
+                button,
+            })
+            .unwrap();
+            host.input(InputEvent::PointerUp {
+                x: 10.0,
+                y: up,
+                button,
+            })
+            .unwrap();
+        }
+        assert_eq!(host.evaluate("seen.join(',')").unwrap(), "A,cancel,BODY");
+        assert_eq!(&*links.0.borrow(), &["https://site.test/docs/next"]);
+    }
+
+    #[test]
     fn host_keeps_scrollbar_gutter_out_of_content_hit_testing() {
         let browser = Browser::new(bundle(
             r#"<style>

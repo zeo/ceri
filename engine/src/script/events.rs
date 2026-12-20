@@ -667,6 +667,8 @@ pub(super) struct PointerState {
     pending_capture: Option<NodeId>,
     // the capture the last release had, which its click goes to
     released_capture: Option<NodeId>,
+    middle_down: Option<NodeId>,
+    middle_up: Option<NodeId>,
     // keyboard modifiers active for pointer, mouse, wheel, and drag events
     pub(super) modifiers: KeyModifiers,
     // wheel delta carried while dispatching a trusted wheel event
@@ -2250,6 +2252,22 @@ impl ScriptRuntime {
             _ => None,
         };
         let mut handled = pointer.handled;
+        if event_type == "auxclick"
+            && self.pointer.button == 1
+            && self.web_mode
+            && !pointer.default_prevented
+            && self.pending_navigation.is_none()
+            && self.document.borrow().is_connected(node)
+        {
+            let href = self.document.borrow().link_reference(node);
+            if let Some(url) = href.and_then(|href| self.resolve_document_url(&href)) {
+                self.queue_navigation(NavigationRequest::Open {
+                    reference: url.to_string(),
+                    background: true,
+                });
+                handled = true;
+            }
+        }
         let mut prevented = false;
         if let Some(mouse) = mouse
             && !self.pointer.suppress_mouse
@@ -2309,6 +2327,34 @@ impl ScriptRuntime {
     ) -> Result<Option<NodeId>, ScriptError> {
         self.process_pointer_capture()?;
         Ok(self.pointer.capture.or(hit))
+    }
+
+    pub(crate) fn pointer_event_target(
+        &mut self,
+        hit: Option<NodeId>,
+        event: &str,
+    ) -> Result<Option<NodeId>, ScriptError> {
+        if self.pointer.button != 1 {
+            return self.pointer_target(hit);
+        }
+        if event == "auxclick" {
+            let down = self.pointer.middle_down.take();
+            let up = self.pointer.middle_up.take();
+            let document = self.document.borrow();
+            return Ok(down.zip(up).and_then(|(down, up)| {
+                self.pointer
+                    .released_capture
+                    .or_else(|| document.common_ancestor(down, up))
+                    .filter(|&node| document.is_connected(node))
+            }));
+        }
+        let target = self.pointer_target(hit)?;
+        match event {
+            "pointerdown" => self.pointer.middle_down = target,
+            "pointerup" => self.pointer.middle_up = target,
+            _ => {}
+        }
+        Ok(target)
     }
 
     // a click after a captured release goes to the element that had the capture
