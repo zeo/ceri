@@ -14,6 +14,10 @@ const MAX_GLYPH_PIXELS: usize = 4_000_000;
 pub struct FontFace {
     data: Arc<[u8]>,
     units_per_em: f32,
+    // the @font-face size-adjust the em above was shrunk by, for the system rasterizer, which
+    // takes a size in pixels per em
+    #[cfg(windows)]
+    size_adjust: f32,
     ascent: f32,
     descent: f32,
     line_gap: f32,
@@ -167,6 +171,8 @@ impl FontFace {
         Ok(Self {
             data: data.into(),
             units_per_em,
+            #[cfg(windows)]
+            size_adjust: 1.0,
             ascent,
             descent: -descent,
             line_gap,
@@ -304,6 +310,19 @@ impl FontFace {
 
     pub fn units_per_em(&self) -> f32 {
         self.units_per_em
+    }
+
+    // an @font-face size-adjust draws and measures the face at that multiple of the font size,
+    // which a smaller em does for every metric, advance and outline at once
+    pub(crate) fn size_adjusted(mut self, adjust: f32) -> Self {
+        if adjust.is_finite() && adjust > 0.0 {
+            self.units_per_em /= adjust;
+            #[cfg(windows)]
+            {
+                self.size_adjust *= adjust;
+            }
+        }
+        self
     }
 
     pub fn ascent(&self, size: f32) -> f32 {
@@ -2068,7 +2087,7 @@ impl FontSet {
                     &chosen.face,
                     &dwrite,
                     glyph,
-                    size,
+                    size * chosen.face.size_adjust,
                     f32::from(quarter) / 4.0,
                     chosen.synthetic_italic,
                 )

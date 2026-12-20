@@ -5578,7 +5578,9 @@ fn load_web_fonts(
             // a data: source carries its face with it, and stands in order with the fetched ones
             if let Some((_, bytes)) = crate::image::decode_data_url(source.trim()) {
                 if urls.is_empty() && permitted(source.trim()) {
-                    inline = crate::font::FontFace::parse(bytes).ok();
+                    inline = crate::font::FontFace::parse(bytes)
+                        .ok()
+                        .map(|face| face.size_adjusted(rule.size_adjust));
                     if inline.is_some() {
                         break;
                     }
@@ -5606,6 +5608,7 @@ fn load_web_fonts(
         }
         if let Some(fetcher) = fetcher.clone() {
             let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+            let adjust = rule.size_adjust;
             fonts.add_lazy_web_face(
                 &rule.family,
                 rule.used_for,
@@ -5614,13 +5617,17 @@ fn load_web_fonts(
                 Rc::new(move || {
                     url_strings.iter().find_map(|url| {
                         let body = fetcher(url)?;
-                        crate::font::FontFace::parse(body).ok().map(Rc::new)
+                        crate::font::FontFace::parse(body)
+                            .ok()
+                            .map(|face| Rc::new(face.size_adjusted(adjust)))
                     })
                 }),
             );
         } else if let Some(face) = urls.iter().find_map(|url| {
             let resource = load(url).ok()?;
-            crate::font::FontFace::parse(resource.body).ok()
+            crate::font::FontFace::parse(resource.body)
+                .ok()
+                .map(|face| face.size_adjusted(rule.size_adjust))
         }) {
             fonts.add_web_face(
                 &rule.family,
@@ -14143,6 +14150,37 @@ b</code></pre>
                 )
                 .expect("geometry should read"),
             "17 59"
+        );
+    }
+
+    #[test]
+    fn a_font_face_size_adjust_scales_its_glyphs_and_metrics() {
+        let mut resources = bundle(
+            r#"<style>
+            @font-face { font-family: "Plain"; src: url(/fonts/ceri-test.woff2) format("woff2") }
+            @font-face { font-family: "Half"; src: url(/fonts/ceri-test.woff2) format("woff2"); size-adjust: 50% }
+            span { font-size: 40px; line-height: normal }
+            </style><span id="plain" style="font-family: Plain">AB</span><span id="half" style="font-family: Half">AB</span>"#,
+        );
+        let font = std::fs::read(format!(
+            "{}/tests/fixtures/fonts/ceri-test.woff2",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture font should exist");
+        resources
+            .insert("/fonts/ceri-test.woff2", "font/woff2", font)
+            .expect("font should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "['plain', 'half'].map((id) => { const box = document.getElementById(id).getBoundingClientRect(); return box.width + 'x' + box.height }).join(' ')"
+                )
+                .expect("geometry should read"),
+            "44x40 22x20"
         );
     }
 

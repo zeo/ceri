@@ -21241,6 +21241,8 @@ pub(crate) struct FontFaceRule {
     pub(crate) used_for: crate::font::FaceRange,
     pub(crate) italic: bool,
     pub(crate) ranges: Vec<(u32, u32)>,
+    // size-adjust as a multiple of the font size
+    pub(crate) size_adjust: f32,
 }
 
 fn parse_font_face(body: &str) -> Option<FontFaceRule> {
@@ -21300,12 +21302,17 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
         style.starts_with("italic") || style.starts_with("oblique")
     });
     let ranges = value("unicode-range").map_or_else(Vec::new, parse_unicode_ranges);
+    let size_adjust = value("size-adjust")
+        .and_then(|adjust| adjust.trim().strip_suffix('%')?.trim().parse::<f32>().ok())
+        .filter(|percent| percent.is_finite() && *percent >= 0.0)
+        .map_or(1.0, |percent| percent / 100.0);
     Some(FontFaceRule {
         family,
         sources,
         used_for: crate::font::FaceRange { weights, stretch },
         italic,
         ranges,
+        size_adjust,
     })
 }
 
