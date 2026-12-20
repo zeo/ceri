@@ -1,6 +1,6 @@
 // webgpu api over crate::host::gpu (d3d11/warp on windows, software backend everywhere)
 
-use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, Property, Slot, new_object};
 use super::operations::{is_primitive, plain_object};
 use super::realm::{Builder, Native};
 use super::*;
@@ -684,7 +684,8 @@ impl GpuCanvasContextState {
     }
 }
 
-pub(super) type WebGpuHandle = (ObjectHandle, Rc<GpuCanvasContextState>);
+// the context's object is weak, so a context whose canvas and object script dropped frees
+pub(super) type WebGpuHandle = (ObjectWeak, Rc<GpuCanvasContextState>);
 
 #[derive(Clone)]
 pub(super) enum WebGpuObject {
@@ -2757,8 +2758,12 @@ impl ScriptRuntime {
         canvas: Value,
         node: NodeId,
     ) -> Result<Value, ScriptError> {
-        if let Some((obj, _)) = self.webgpu_contexts.get(&node) {
-            return Ok(Value::Object(obj.clone()));
+        if let Some(obj) = self
+            .webgpu_contexts
+            .get(&node)
+            .and_then(|(obj, _)| obj.upgrade())
+        {
+            return Ok(Value::Object(obj));
         }
         if self.canvas_contexts.contains_key(&node) || self.has_webgl_context(node) {
             return Ok(Value::Null);
@@ -2777,7 +2782,7 @@ impl ScriptRuntime {
             &self.intrinsics.webgpu.canvas_context,
             WebGpuObject::CanvasContext(state.clone()),
         );
-        self.webgpu_contexts.insert(node, (obj.clone(), state));
+        self.webgpu_contexts.insert(node, (obj.downgrade(), state));
         Ok(Value::Object(obj))
     }
 
@@ -2821,6 +2826,28 @@ impl ScriptRuntime {
 
     pub(super) fn forget_webgpu(&mut self, gone: &dyn Fn(NodeId) -> bool) {
         self.webgpu_contexts.retain(|node, _| !gone(*node));
+    }
+
+    // a context whose object was collected lets its canvas go
+    pub(super) fn drop_collected_webgpu(&mut self) {
+        self.webgpu_contexts
+            .retain(|_, (object, _)| object.upgrade().is_some());
+    }
+
+    // a context lives as long as its object, which script reaches through the canvas while
+    // the canvas is in the document or held by more than its handle and the context
+    pub(super) fn trace_webgpu_contexts(&self, tracer: &mut super::heap::Tracer) {
+        let document = self.document.borrow();
+        let handles = self.node_handles.borrow();
+        for (node, (object, _)) in &self.webgpu_contexts {
+            let held = document.is_connected(*node)
+                || handles
+                    .get(node)
+                    .is_some_and(|handle| Rc::strong_count(handle) > 2);
+            if held && let Some(object) = object.upgrade() {
+                tracer.mark_object(object);
+            }
+        }
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -6315,6 +6342,43 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_webgpu_context_frees_with_a_detached_canvas_and_lives_while_either_is_held() {
+        let document = crate::dom::Document::parse("<html><body></body></html>").unwrap();
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                for (let i = 0; i < 3; i++) document.createElement("canvas").getContext("webgpu");
+                globalThis.context = document.createElement("canvas").getContext("webgpu");
+                context.mark = 1;
+                globalThis.canvas = document.createElement("canvas");
+                canvas.getContext("webgpu").mark = 2;
+                const shown = document.createElement("canvas");
+                document.body.append(shown);
+                shown.getContext("webgpu").mark = 3;
+                "#,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            runtime.collect_garbage();
+            runtime.collect_detached_nodes();
+        }
+        assert_eq!(runtime.webgpu_contexts.len(), 3);
+        runtime
+            .execute(
+                r#"
+                document.body.title = [context.canvas.getContext("webgpu").mark,
+                    canvas.getContext("webgpu").mark,
+                    document.querySelector("canvas").getContext("webgpu").mark].join(" ");
+                "#,
+            )
+            .unwrap();
+        let body = document.borrow().body().unwrap();
+        assert_eq!(document.borrow().attribute(body, "title").unwrap(), "1 2 3");
+    }
 
     #[test]
     fn webgpu_gc_traces_device_queue_lost_and_pending_map_async() {
