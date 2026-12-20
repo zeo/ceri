@@ -5239,7 +5239,7 @@ impl FilterList {
 }
 
 // none, or the list; None when the value is invalid
-fn parse_filter_list(value: &str) -> Option<Option<FilterList>> {
+pub(crate) fn parse_filter_list(value: &str) -> Option<Option<FilterList>> {
     if value.trim().eq_ignore_ascii_case("none") {
         return Some(None);
     }

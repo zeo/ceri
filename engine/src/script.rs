@@ -11572,7 +11572,8 @@ impl ScriptRuntime {
                     .unwrap_or_default();
                 match kind.as_str() {
                     "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
-                        Ok(self.canvas_context_object(Value::Element(handle.clone()), node))
+                        let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                        self.canvas_context_object(Value::Element(handle.clone()), node, &options)
                     }
                     "webgl" | "experimental-webgl" | "webgl2" => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);

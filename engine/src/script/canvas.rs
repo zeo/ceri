@@ -60,6 +60,9 @@ const METHODS: &[(&str, u32)] = &[
     ("getImageData", 4),
     ("putImageData", 3),
     ("createImageData", 1),
+    ("reset", 0),
+    ("isContextLost", 0),
+    ("getContextAttributes", 0),
 ];
 
 const ATTRIBUTES: &[&str] = &[
@@ -82,6 +85,14 @@ const ATTRIBUTES: &[&str] = &[
     "direction",
     "imageSmoothingEnabled",
     "imageSmoothingQuality",
+    "letterSpacing",
+    "wordSpacing",
+    "fontKerning",
+    "fontStretch",
+    "fontVariantCaps",
+    "textRendering",
+    "lang",
+    "filter",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -584,6 +595,15 @@ struct DrawState {
     text_align: &'static str,
     text_baseline: &'static str,
     direction: &'static str,
+    // the spacing after each character and after each space, as script gave it and in pixels
+    letter_spacing: (Rc<str>, f32),
+    word_spacing: (Rc<str>, f32),
+    font_kerning: &'static str,
+    font_stretch: &'static str,
+    font_variant_caps: &'static str,
+    text_rendering: &'static str,
+    lang: Rc<str>,
+    filter: Rc<str>,
     // how much of each pixel of the bitmap drawing may reach, out of 255; none is all of it
     clip: Option<Rc<Clip>>,
     // the shadow a shape casts: its colour, how far it blurs and where it falls, in pixels of
@@ -619,6 +639,14 @@ impl Default for DrawState {
             text_align: "start",
             text_baseline: "alphabetic",
             direction: "ltr",
+            letter_spacing: ("0px".into(), 0.0),
+            word_spacing: ("0px".into(), 0.0),
+            font_kerning: "auto",
+            font_stretch: "normal",
+            font_variant_caps: "normal",
+            text_rendering: "auto",
+            lang: "inherit".into(),
+            filter: "none".into(),
             clip: None,
             shadow_color: Color::transparent(),
             shadow_blur: 0.0,
@@ -721,6 +749,27 @@ pub(super) struct CanvasContextData {
     tainted: bool,
     // the object script holds the context by
     object: Option<ObjectWeak>,
+    // what the first getContext call asked for
+    settings: Settings,
+}
+
+#[derive(Clone)]
+struct Settings {
+    alpha: bool,
+    color_space: &'static str,
+    desynchronized: bool,
+    will_read_frequently: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            alpha: true,
+            color_space: "srgb",
+            desynchronized: false,
+            will_read_frequently: false,
+        }
+    }
 }
 
 impl CanvasContextData {
@@ -802,6 +851,7 @@ impl CanvasContextData {
             snapshot: None,
             tainted: false,
             object: None,
+            settings: Settings::default(),
         }
     }
 
@@ -1603,6 +1653,63 @@ impl CanvasContextData {
                 let known = ["ltr", "rtl", "inherit"];
                 state.direction = keyword(text, &known).unwrap_or(state.direction);
             }
+            "letterSpacing" | "wordSpacing" => {
+                let pixels = crate::css::parse_length(text)
+                    .and_then(|length| length.resolve(f32::NAN, state.font.1))
+                    .filter(|pixels| pixels.is_finite());
+                if let Some(pixels) = pixels {
+                    let spacing = (text.trim().into(), pixels);
+                    match property {
+                        "letterSpacing" => state.letter_spacing = spacing,
+                        _ => state.word_spacing = spacing,
+                    }
+                }
+            }
+            "fontKerning" => {
+                let known = ["auto", "normal", "none"];
+                state.font_kerning = keyword(text, &known).unwrap_or(state.font_kerning);
+            }
+            "fontStretch" => {
+                let known = [
+                    "ultra-condensed",
+                    "extra-condensed",
+                    "condensed",
+                    "semi-condensed",
+                    "normal",
+                    "semi-expanded",
+                    "expanded",
+                    "extra-expanded",
+                    "ultra-expanded",
+                ];
+                state.font_stretch = keyword(text, &known).unwrap_or(state.font_stretch);
+            }
+            "fontVariantCaps" => {
+                let known = [
+                    "normal",
+                    "small-caps",
+                    "all-small-caps",
+                    "petite-caps",
+                    "all-petite-caps",
+                    "unicase",
+                    "titling-caps",
+                ];
+                state.font_variant_caps = keyword(text, &known).unwrap_or(state.font_variant_caps);
+            }
+            "textRendering" => {
+                let known = [
+                    "auto",
+                    "optimizeSpeed",
+                    "optimizeLegibility",
+                    "geometricPrecision",
+                ];
+                state.text_rendering = keyword(text, &known).unwrap_or(state.text_rendering);
+            }
+            "lang" => state.lang = text.into(),
+            "filter" => {
+                if crate::css::parse_filter_list(text).is_some() {
+                    state.filter = text.trim().into();
+                }
+            }
             "globalCompositeOperation" => {
                 if let Some(&(_, composite)) =
                     Composite::NAMES.iter().find(|(name, _)| *name == text)
@@ -2106,11 +2213,46 @@ impl ScriptRuntime {
     }
 
     // getContext("2d"): the same object for as long as script can tell
-    pub(super) fn canvas_context_object(&mut self, canvas: Value, node: NodeId) -> Value {
+    pub(super) fn canvas_context_object(
+        &mut self,
+        canvas: Value,
+        node: NodeId,
+        options: &Value,
+    ) -> Result<Value, ScriptError> {
+        let created = !self.canvas_contexts.contains_key(&node);
         let data = self.canvas_context(node);
+        if created && matches!(options, Value::Object(_)) {
+            let flag = |runtime: &mut Self, name: &str, default: bool| {
+                Ok::<_, ScriptError>(match runtime.get_property(options, name)? {
+                    Value::Undefined => default,
+                    value => value.truthy(),
+                })
+            };
+            let alpha = flag(self, "alpha", true)?;
+            let desynchronized = flag(self, "desynchronized", false)?;
+            let will_read_frequently = flag(self, "willReadFrequently", false)?;
+            let color_space = match self.get_property(options, "colorSpace")? {
+                Value::Undefined => "srgb",
+                value => match self.coerce_string(value)?.as_str() {
+                    "srgb" => "srgb",
+                    "display-p3" => "display-p3",
+                    other => {
+                        return Err(self.type_error(format!(
+                            "Failed to execute 'getContext' on 'HTMLCanvasElement': The provided value '{other}' is not a valid enum value of type PredefinedColorSpace."
+                        )));
+                    }
+                },
+            };
+            data.borrow_mut().settings = Settings {
+                alpha,
+                color_space,
+                desynchronized,
+                will_read_frequently,
+            };
+        }
         let known = data.borrow().object.as_ref().and_then(ObjectWeak::upgrade);
         if let Some(object) = known {
-            return Value::Object(object);
+            return Ok(Value::Object(object));
         }
         let interface = match canvas {
             Value::Element(_) => "CanvasRenderingContext2D",
@@ -2124,7 +2266,7 @@ impl ScriptRuntime {
             })),
         ));
         data.borrow_mut().object = Some(object.downgrade());
-        Value::Object(object)
+        Ok(Value::Object(object))
     }
 
     // a context keeps its canvas, so it is a root only while something else holds that canvas:
@@ -2183,10 +2325,10 @@ impl ScriptRuntime {
         let (width, height) = canvas_size(&self.document.borrow(), node);
         let mut context = context.borrow_mut();
         let smoothing = (context.smoothing_enabled, context.smoothing_quality);
-        let object = context.object.take();
+        let (object, settings) = (context.object.take(), context.settings.clone());
         *context = CanvasContextData::new(node, width, height);
         (context.smoothing_enabled, context.smoothing_quality) = smoothing;
-        context.object = object;
+        (context.object, context.settings) = (object, settings);
     }
 
     // a layer for each connected canvas with a bitmap, for paint to place like an img
@@ -2338,11 +2480,12 @@ impl ScriptRuntime {
     // above and below the baseline
     fn canvas_text_metrics(&self, context: &CanvasContextHandle, text: &str) -> (f32, f32, f32) {
         let (_, size, stack, style) = context.borrow().state.font.clone();
+        let spacing = spacing_before(&context.borrow().state, text, usize::MAX);
         let fonts = self.canvas_fonts();
         let _active = crate::font::use_fonts(fonts.clone(), 1.0);
         let ascent = fonts.ascent(stack, size);
         (
-            fonts.measure(text, stack, size, style),
+            fonts.measure(text, stack, size, style) + spacing,
             ascent,
             fonts.content_height(stack, size) - ascent,
         )
@@ -2385,11 +2528,17 @@ impl ScriptRuntime {
             let (canvas_width, canvas_height) = context.size();
             // the line casts one shadow, so the glyphs gather before any of them is laid
             let mut glyphs = Vec::new();
-            for glyph in &shaped.glyphs {
+            let spaced = shaped.glyphs.len() == text.chars().count();
+            for (index, glyph) in shaped.glyphs.iter().enumerate() {
                 let Some(face) = &glyph.face else {
                     continue;
                 };
-                let pen = ((origin.0 + glyph.x) * 4.0).round() / 4.0;
+                let spacing = if spaced {
+                    spacing_before(&state, text, index) * a
+                } else {
+                    0.0
+                };
+                let pen = ((origin.0 + glyph.x + spacing) * 4.0).round() / 4.0;
                 let Some(bitmap) = fonts.text_glyph(face, glyph.glyph, device_size, pen, 0.0)
                 else {
                     continue;
@@ -2459,14 +2608,20 @@ impl ScriptRuntime {
         }
         // the outlines as a path in user space, each glyph where the line sets it
         let shaped = fonts.shape(text, stack, size, style, true);
+        let spaced = shaped.glyphs.len() == text.chars().count();
         let mut path = Vec::new();
-        for glyph in &shaped.glyphs {
+        for (index, glyph) in shaped.glyphs.iter().enumerate() {
             let Some(face) = &glyph.face else {
                 continue;
             };
+            let spacing = if spaced {
+                spacing_before(&state, text, index)
+            } else {
+                0.0
+            };
             let mut last = None;
             for (from, to) in crate::font::glyph_edges(&face.face, glyph.glyph, size) {
-                let at = |point: (f32, f32)| (x + glyph.x + point.0, y + point.1);
+                let at = |point: (f32, f32)| (x + glyph.x + spacing + point.0, y + point.1);
                 if last != Some(from) {
                     path.push(Segment::Move(at(from)));
                 }
@@ -2781,6 +2936,43 @@ impl ScriptRuntime {
             return Ok(Value::Undefined);
         }
         match name {
+            // back to a cleared bitmap and the default state, keeping what getContext asked for
+            "reset" => {
+                let mut context = context.borrow_mut();
+                let (width, height) = context.size();
+                let fresh = CanvasContextData::new(context.node, width, height);
+                let (object, settings, tainted) = (
+                    context.object.take(),
+                    context.settings.clone(),
+                    context.tainted,
+                );
+                *context = fresh;
+                (context.object, context.settings, context.tainted) = (object, settings, tainted);
+                Ok(Value::Undefined)
+            }
+            "isContextLost" => Ok(Value::Bool(false)),
+            "getContextAttributes" => {
+                let settings = context.borrow().settings.clone();
+                let tone_mapping =
+                    plain_object([("mode".to_string(), Value::String("standard".into()))]);
+                Ok(plain_object([
+                    ("alpha".to_string(), Value::Bool(settings.alpha)),
+                    (
+                        "colorSpace".to_string(),
+                        Value::String(settings.color_space.into()),
+                    ),
+                    ("colorType".to_string(), Value::String("unorm8".into())),
+                    (
+                        "desynchronized".to_string(),
+                        Value::Bool(settings.desynchronized),
+                    ),
+                    ("toneMapping".to_string(), tone_mapping),
+                    (
+                        "willReadFrequently".to_string(),
+                        Value::Bool(settings.will_read_frequently),
+                    ),
+                ]))
+            }
             "save" => {
                 let mut context = context.borrow_mut();
                 let state = context.state.clone();
@@ -3836,6 +4028,18 @@ fn gradient_object(gradient: GradientHandle) -> Value {
     )])
 }
 
+// the letter and word spacing the characters before one add, each character carrying its own
+fn spacing_before(state: &DrawState, text: &str, index: usize) -> f32 {
+    let (letter, word) = (state.letter_spacing.1, state.word_spacing.1);
+    if letter == 0.0 && word == 0.0 {
+        return 0.0;
+    }
+    text.chars()
+        .take(index)
+        .map(|character| letter + if character == ' ' { word } else { 0.0 })
+        .sum()
+}
+
 fn canvas_attribute(context: &CanvasContextHandle, name: &str) -> Value {
     match name {
         "fillStyle" | "strokeStyle" => {
@@ -3884,6 +4088,16 @@ fn canvas_attribute(context: &CanvasContextHandle, name: &str) -> Value {
             }
             .into(),
         ),
+        "letterSpacing" => {
+            Value::String(context.borrow().state.letter_spacing.0.to_string().into())
+        }
+        "wordSpacing" => Value::String(context.borrow().state.word_spacing.0.to_string().into()),
+        "fontKerning" => Value::String(context.borrow().state.font_kerning.into()),
+        "fontStretch" => Value::String(context.borrow().state.font_stretch.into()),
+        "fontVariantCaps" => Value::String(context.borrow().state.font_variant_caps.into()),
+        "textRendering" => Value::String(context.borrow().state.text_rendering.into()),
+        "lang" => Value::String(context.borrow().state.lang.to_string().into()),
+        "filter" => Value::String(context.borrow().state.filter.to_string().into()),
         "imageSmoothingEnabled" => Value::Bool(context.borrow().smoothing_enabled),
         "imageSmoothingQuality" => Value::String(context.borrow().smoothing_quality.name().into()),
         _ => Value::Undefined,
@@ -4603,6 +4817,42 @@ mod tests {
         assert_eq!(
             document.text_content(status),
             "10px sans-serif|start|alphabetic|ltr|bold 20px Arial|start|middle|true|true|0|number|true|bold 20px Arial"
+        );
+    }
+
+    #[test]
+    fn a_context_resets_reports_its_attributes_and_keeps_valid_text_settings() {
+        let document = crate::dom::Document::parse("<html><body></body></html>").unwrap();
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const canvas = document.createElement("canvas");
+                const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+                const plain = context.measureText("abc").width;
+                context.letterSpacing = "3px";
+                context.letterSpacing = "wide";
+                context.fontKerning = "none";
+                context.fontKerning = "Bad";
+                context.filter = "blur(2px)";
+                context.filter = "junk(";
+                const spaced = context.measureText("abc").width - plain;
+                const kept = [context.letterSpacing, context.fontKerning, context.filter];
+                context.fillStyle = "red";
+                context.translate(3, 3);
+                context.reset();
+                const { alpha, willReadFrequently, colorSpace } = context.getContextAttributes();
+                document.body.title = [spaced, ...kept, context.fillStyle, context.getTransform().e,
+                    context.letterSpacing, alpha, willReadFrequently, colorSpace,
+                    context.isContextLost()].join(" ");
+                "#,
+            )
+            .unwrap();
+        let body = document.borrow().body().unwrap();
+        assert_eq!(
+            document.borrow().attribute(body, "title").unwrap(),
+            "9 3px none blur(2px) #000000 0 0px false true srgb false"
         );
     }
 

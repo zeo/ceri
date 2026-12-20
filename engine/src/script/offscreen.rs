@@ -174,7 +174,8 @@ impl ScriptRuntime {
                 let kind = self.coerce_string(first)?;
                 Ok(match kind.as_str() {
                     "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
-                        self.canvas_context_object(this.clone(), node)
+                        let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                        return self.canvas_context_object(this.clone(), node, &options);
                     }
                     "webgl" | "webgl2" => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
