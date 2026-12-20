@@ -5581,6 +5581,8 @@ fn load_web_fonts(
     policies: &Policies,
 ) {
     fonts.clear_web_faces();
+    // every rule takes a face, even one that cannot load, as document.fonts finds a rule's face
+    // by the rule's place in the sheet
     let fetcher = fonts.web_font_fetcher();
     let is_data_url = |url: &str| {
         url.get(..5)
@@ -5605,11 +5607,7 @@ fn load_web_fonts(
                 }
             })
             .collect();
-        let inline = match sources.first() {
-            None => continue,
-            Some(FontFaceSource::Url(url)) => is_data_url(url),
-            Some(FontFaceSource::Local(_)) => false,
-        };
+        let inline = matches!(sources.first(), Some(FontFaceSource::Url(url)) if is_data_url(url));
         let adjust = rule.adjust;
         let installed = fonts.source();
         let resolve = move |fetch: &dyn Fn(&str) -> Option<Vec<u8>>| {
@@ -5642,14 +5640,18 @@ fn load_web_fonts(
             ),
             None => {
                 let fetch = |url: &str| Some(load(&base.resolve(url).ok()?).ok()?.body);
-                if let Some(face) = resolve(&fetch) {
-                    fonts.add_web_face(
-                        &rule.family,
+                let (family, ranges) = (&rule.family, rule.ranges.clone());
+                match resolve(&fetch) {
+                    Some(face) => {
+                        fonts.add_web_face(family, rule.used_for, rule.italic, ranges, face);
+                    }
+                    None => fonts.add_lazy_web_face(
+                        family,
                         rule.used_for,
                         rule.italic,
-                        rule.ranges.clone(),
-                        face,
-                    );
+                        ranges,
+                        Rc::new(|| None),
+                    ),
                 }
             }
         }
@@ -14243,6 +14245,87 @@ b</code></pre>
                 )
                 .expect("geometry should read"),
             "22 44"
+        );
+    }
+
+    #[test]
+    fn document_fonts_holds_the_faces_of_the_sheets_rules() {
+        let mut resources = bundle(
+            r##"<html><head><style id="sheet">
+                @font-face { font-family: "Used"; src: url(/fonts/ceri-test.woff2); font-weight: 200 700; size-adjust: 90%; ascent-override: -5% }
+                @font-face { font-family: Unused; src: url(/fonts/ceri-test.woff2); unicode-range: U+41-5a, U+61 }
+                @font-face { font-family: Gone; src: url(/missing.woff2) }
+                @font-face { font-family: NoSource }
+                p { font-family: Used }
+            </style></head><body><p>AB</p><pre id="status"></pre><script>
+                const set = document.fonts, lines = [];
+                const families = () => [...set].map((face) => face.family).join(" ");
+                const [used, unused, gone] = set;
+                used.loaded.then(async (face) => {
+                    lines.push(face === used, [...set].map((face) => face.status).join(" "));
+                    lines.push([used.weight, used.sizeAdjust, used.ascentOverride, unused.unicodeRange].join(" "));
+                    lines.push(set.delete(used), set.has(used), set.add(used).size);
+                    set.clear();
+                    lines.push(set.size, set.check("12px Unused"), set.check("12px Unused", "A"));
+                    lines.push((await set.load("12px Unused")).length, (await set.load("12px Nope, unused", "A"))[0] === unused, unused.status);
+                    lines.push(await set.load("12px Gone").catch((error) => error.name), gone.status);
+                    lines.push(await set.load("Unused").catch((error) => error.name));
+                    const scripted = new FontFace("Scripted", "local(Nothing), url(/fonts/ceri-test.woff2)", { sizeAdjust: "50%" });
+                    set.add(scripted);
+                    const text = document.querySelector("p").appendChild(document.createElement("span"));
+                    text.textContent = "AB";
+                    text.style.font = "40px Scripted";
+                    lines.push(text.getBoundingClientRect().width, families());
+                    document.getElementById("sheet").sheet.insertRule("@font-face { font-family: Late; src: url(/fonts/ceri-test.woff2) }", 0);
+                    lines.push(families(), [...set][1] === used);
+                    document.getElementById("sheet").remove();
+                    lines.push(families(), used.status);
+                    document.getElementById("status").textContent = lines.join("\n");
+                }).catch((error) => { document.getElementById("status").textContent = lines.join("\n") + error; });
+            </script></body></html>"##,
+        );
+        let font = std::fs::read(format!(
+            "{}/tests/fixtures/fonts/ceri-test.woff2",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture font should exist");
+        resources
+            .insert("/fonts/ceri-test.woff2", "font/woff2", font)
+            .expect("font should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(1).expect("tasks should run");
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('status').textContent")
+                .expect("status should read")
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "true",
+                "loaded unloaded unloaded",
+                "200 700 90% normal U+41-5A, U+61",
+                "false",
+                "true",
+                "3",
+                "3",
+                "true",
+                "false",
+                "0",
+                "true",
+                "loaded",
+                "NetworkError",
+                "error",
+                "SyntaxError",
+                "22",
+                "Used Unused Gone Scripted",
+                "Late Used Unused Gone Scripted",
+                "true",
+                "Scripted",
+                "loaded",
+            ]
         );
     }
 

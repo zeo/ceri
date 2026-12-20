@@ -21347,24 +21347,19 @@ pub(crate) struct FontFaceRule {
     pub(crate) italic: bool,
     pub(crate) ranges: Vec<(u32, u32)>,
     pub(crate) adjust: crate::font::FaceAdjust,
+    // the other descriptors as written, which document.fonts gives back
+    pub(crate) descriptors: Vec<(String, String)>,
 }
 
-fn parse_font_face(body: &str) -> Option<FontFaceRule> {
-    // a descriptor may hold what the property of its name does not, such as a range of weights
-    let declarations = parse_block(body, Some(&mut Vec::new()), split_declaration).ok()?;
-    let value = |name: &str| {
-        declarations
-            .iter()
-            .rev()
-            .find(|declaration| declaration.property == name)
-            .map(|declaration| declaration.value.as_str())
-    };
-    let family = value("font-family")?
-        .trim()
-        .trim_matches(['"', '\''])
-        .trim()
-        .to_string();
-    let sources = split_top_level(value("src")?)
+// a metric descriptor of @font-face, as a share of the font size
+pub(crate) fn font_face_share(value: &str) -> Option<f32> {
+    let percent = value.trim().strip_suffix('%')?.parse::<f32>().ok()?;
+    (percent.is_finite() && percent >= 0.0).then_some(percent / 100.0)
+}
+
+// the sources a src descriptor lists, in order, with formats this engine cannot read left out
+pub(crate) fn parse_font_sources(source: &str) -> Vec<FontFaceSource> {
+    split_top_level(source)
         .into_iter()
         .filter_map(|source| {
             let source = source.trim();
@@ -21383,7 +21378,25 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
                 FontFaceSource::Url(url[..end].trim().trim_matches(['"', '\'']).to_string())
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn parse_font_face(body: &str) -> Option<FontFaceRule> {
+    // a descriptor may hold what the property of its name does not, such as a range of weights
+    let declarations = parse_block(body, Some(&mut Vec::new()), split_declaration).ok()?;
+    let value = |name: &str| {
+        declarations
+            .iter()
+            .rev()
+            .find(|declaration| declaration.property == name)
+            .map(|declaration| declaration.value.as_str())
+    };
+    let family = value("font-family")?
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .to_string();
+    let sources = parse_font_sources(value("src")?);
     if family.is_empty() || sources.is_empty() {
         return None;
     }
@@ -21412,12 +21425,22 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
         style.starts_with("italic") || style.starts_with("oblique")
     });
     let ranges = value("unicode-range").map_or_else(Vec::new, parse_unicode_ranges);
-    let share = |name: &str| {
-        value(name)
-            .and_then(|share| share.trim().strip_suffix('%')?.parse::<f32>().ok())
-            .filter(|percent| percent.is_finite() && *percent >= 0.0)
-            .map(|percent| percent / 100.0)
-    };
+    let share = |name: &str| value(name).and_then(font_face_share);
+    let descriptors = declarations
+        .iter()
+        .filter(|declaration| {
+            let name = declaration.property.as_str();
+            !matches!(name, "src" | "font-family")
+                && (!name.ends_with("-override") && name != "size-adjust"
+                    || font_face_share(&declaration.value).is_some())
+        })
+        .map(|declaration| {
+            (
+                declaration.property.to_string(),
+                declaration.value.to_string(),
+            )
+        })
+        .collect();
     Some(FontFaceRule {
         family,
         sources,
@@ -21430,11 +21453,12 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
             descent: share("descent-override"),
             line_gap: share("line-gap-override"),
         },
+        descriptors,
     })
 }
 
 // unicode-range: U+41, U+0-7F, U+4??
-fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
+pub(crate) fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
     value
         .split(',')
         .filter_map(|range| {

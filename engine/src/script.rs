@@ -1861,6 +1861,7 @@ pub struct ScriptRuntime {
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
     font_set_faces: RefCell<Vec<object::ObjectHandle>>,
+    font_sheet_faces: RefCell<Vec<(crate::css::FontFaceRule, object::ObjectHandle)>>,
     // the sheet object of each style element, and the constructed sheets each root adopted
     sheet_objects: RefCell<HashMap<NodeId, object::ObjectHandle>>,
     adopted_sheets: RefCell<HashMap<NodeId, Vec<object::ObjectHandle>>>,
@@ -3271,6 +3272,7 @@ impl ScriptRuntime {
             fullscreen_element: None,
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
+            font_sheet_faces: RefCell::new(Vec::new()),
             sheet_objects: RefCell::new(HashMap::default()),
             adopted_sheets: RefCell::new(HashMap::default()),
             lock_queue: RefCell::new(Vec::new()),
@@ -20882,6 +20884,7 @@ impl ScriptRuntime {
             fullscreen_element: _,
             font_set: _,
             font_set_faces: _,
+            font_sheet_faces: _,
             sheet_objects: _,
             adopted_sheets: _,
             lock_queue: _,
@@ -21143,6 +21146,9 @@ impl ScriptRuntime {
             tracer.mark_object(obj.clone());
         }
         for obj in self.font_set_faces.borrow().iter() {
+            tracer.mark_object(obj.clone());
+        }
+        for (_, obj) in self.font_sheet_faces.borrow().iter() {
             tracer.mark_object(obj.clone());
         }
         for obj in self.sheet_objects.borrow().values() {

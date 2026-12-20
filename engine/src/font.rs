@@ -2310,6 +2310,44 @@ impl FontSet {
         faces
     }
 
+    // an @font-face rule's face by the rule's place in the sheet: none while nothing has asked
+    // for it, then whether it loaded
+    pub(crate) fn sheet_face_loaded(&self, index: usize) -> Option<bool> {
+        match &self.web_faces.borrow().get(index)?.source {
+            FaceSource::Ready(_) => Some(true),
+            FaceSource::Lazy(lazy) => lazy.loaded.get().map(Option::is_some),
+        }
+    }
+
+    pub(crate) fn load_sheet_face(&self, index: usize) -> bool {
+        let source = self
+            .web_faces
+            .borrow()
+            .get(index)
+            .map(|web| web.source.clone());
+        source.is_some_and(|source| source.resolve().is_some())
+    }
+
+    // the places of the web faces that set a text in a style: of a family's faces nearest to
+    // it, those used for any of the characters
+    pub(crate) fn faces_for_text(&self, family: &str, style: FontStyle, text: &str) -> Vec<usize> {
+        let web_faces = self.web_faces.borrow();
+        let matching = || {
+            web_faces
+                .iter()
+                .enumerate()
+                .filter(|(_, web)| web.family == family)
+        };
+        let Some(nearest) = matching().map(|(_, web)| web.distance(style)).min() else {
+            return Vec::new();
+        };
+        matching()
+            .filter(|(_, web)| web.distance(style) == nearest)
+            .filter(|(_, web)| text.chars().any(|c| range_contains(&web.ranges, c)))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     // the @font-face faces of a family, nearest to the style first, each covering only its
     // unicode-range
     fn web_faces_for(&self, family: &str, style: FontStyle) -> Vec<StackFace> {

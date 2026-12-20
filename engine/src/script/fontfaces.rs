@@ -5,6 +5,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
+use crate::css::FontFaceSource;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,24 +30,22 @@ pub(super) enum FontMember {
     Check,
 }
 
-const DESCRIPTORS: [&str; 7] = [
-    "family",
-    "style",
-    "weight",
-    "stretch",
-    "unicodeRange",
-    "display",
-    "featureSettings",
+// each descriptor as script and as css name it, and what it is when not given
+const DESCRIPTORS: [(&str, &str, &str); 12] = [
+    ("family", "font-family", ""),
+    ("style", "font-style", "normal"),
+    ("weight", "font-weight", "normal"),
+    ("stretch", "font-stretch", "normal"),
+    ("unicodeRange", "unicode-range", "U+0-10FFFF"),
+    ("display", "font-display", "auto"),
+    ("featureSettings", "font-feature-settings", "normal"),
+    ("variationSettings", "font-variation-settings", "normal"),
+    ("ascentOverride", "ascent-override", "normal"),
+    ("descentOverride", "descent-override", "normal"),
+    ("lineGapOverride", "line-gap-override", "normal"),
+    ("sizeAdjust", "size-adjust", "100%"),
 ];
-const DEFAULTS: [&str; 7] = [
-    "",
-    "normal",
-    "normal",
-    "normal",
-    "U+0-10FFFF",
-    "auto",
-    "normal",
-];
+type Descriptors = [String; DESCRIPTORS.len()];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -58,12 +57,14 @@ enum Status {
 
 enum Source {
     Bytes(Vec<u8>),
-    // a css src value: urls in order of preference
-    Urls(String),
+    // a css src value: sources in order of preference
+    Listed(String),
+    // an @font-face rule of the page, whose face is the page's own
+    Sheet,
 }
 
 pub(super) struct FaceState {
-    descriptors: RefCell<[String; 7]>,
+    descriptors: RefCell<Descriptors>,
     source: Source,
     status: Cell<Status>,
     loaded: PromiseHandle,
@@ -128,7 +129,7 @@ pub(super) fn create(
         Some(object_prototype.clone()),
         ObjectClass::Ordinary,
     ));
-    for (index, name) in DESCRIPTORS.iter().enumerate() {
+    for (index, (name, ..)) in DESCRIPTORS.iter().enumerate() {
         accessor(
             &face,
             name,
@@ -191,49 +192,35 @@ fn weights(descriptor: &str) -> Option<(u16, u16)> {
     }
 }
 
-// the urls of a css src value, in order
-fn source_urls(source: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut rest = source;
-    while let Some(start) = rest.find("url(") {
-        let after = &rest[start + 4..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        let url = after[..end].trim().trim_matches(['"', '\'']).to_string();
-        if !url.is_empty() {
-            urls.push(url);
-        }
-        rest = &after[end + 1..];
+// what the metric descriptors make of a face
+fn adjustment(descriptors: &Descriptors) -> crate::font::FaceAdjust {
+    let share = |index: usize| crate::css::font_face_share(&descriptors[index]);
+    crate::font::FaceAdjust {
+        ascent: share(8),
+        descent: share(9),
+        line_gap: share(10),
+        size: share(11),
     }
-    urls
 }
 
-// the family a CSS font shorthand ends with, as document.fonts.load and check take it
-fn shorthand_family(font: &str) -> String {
-    let after_size = font
-        .split_whitespace()
-        .skip_while(|word| {
-            !word
-                .chars()
-                .next()
-                .is_some_and(|first| first.is_ascii_digit())
-        })
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let family = if after_size.is_empty() {
-        font
-    } else {
-        &after_size
-    };
-    family
-        .split(',')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .trim_matches(['"', '\''])
-        .to_ascii_lowercase()
+// the descriptors of an @font-face rule, with its code points written as blink writes them
+fn rule_descriptors(rule: &crate::css::FontFaceRule) -> Descriptors {
+    let mut descriptors = DESCRIPTORS.map(|(_, css, initial)| {
+        let given = rule.descriptors.iter().rev().find(|(name, _)| name == css);
+        given.map_or(initial, |(_, value)| value.trim()).to_string()
+    });
+    descriptors[0] = rule.family.clone();
+    if !rule.ranges.is_empty() {
+        let ranges = rule.ranges.iter().map(|&(first, last)| {
+            if first == last {
+                format!("U+{first:X}")
+            } else {
+                format!("U+{first:X}-{last:X}")
+            }
+        });
+        descriptors[4] = ranges.collect::<Vec<_>>().join(", ");
+    }
+    descriptors
 }
 
 impl ScriptRuntime {
@@ -283,38 +270,137 @@ impl ScriptRuntime {
         self.document.borrow_mut().set_script_fonts(fonts);
     }
 
-    fn load_face(&mut self, state: &Rc<FaceState>) {
+    // the faces of the page's @font-face rules, in the sheet's order; a rule keeps its object
+    // for as long as it stands, and takes the status its face has come to since
+    fn sheet_faces(&mut self) -> Vec<ObjectHandle> {
+        self.refresh_stylesheet();
+        let Some((stylesheet, fonts)) = self.layout_inputs.as_ref().map(|inputs| {
+            let inputs = inputs.borrow();
+            (inputs.stylesheet.clone(), inputs.fonts.clone())
+        }) else {
+            return Vec::new();
+        };
+        let rules = stylesheet.font_faces();
+        if !self
+            .font_sheet_faces
+            .borrow()
+            .iter()
+            .map(|(rule, _)| rule)
+            .eq(rules)
+        {
+            let mut old = self.font_sheet_faces.take();
+            let faces = rules
+                .iter()
+                .map(
+                    |rule| match old.iter().position(|(known, _)| known == rule) {
+                        Some(index) => old.remove(index),
+                        None => {
+                            let prototype = self.intrinsics.font_faces.face.clone();
+                            let face =
+                                Self::new_face(prototype, rule_descriptors(rule), Source::Sheet);
+                            (rule.clone(), face)
+                        }
+                    },
+                )
+                .collect();
+            *self.font_sheet_faces.borrow_mut() = faces;
+        }
+        let faces: Vec<ObjectHandle> = self
+            .font_sheet_faces
+            .borrow()
+            .iter()
+            .map(|(_, face)| face.clone())
+            .collect();
+        for (index, face) in faces.iter().enumerate() {
+            if let Some(loaded) = fonts.sheet_face_loaded(index) {
+                self.settle_face(face, loaded);
+            }
+        }
+        faces
+    }
+
+    fn new_face(prototype: ObjectHandle, descriptors: Descriptors, source: Source) -> ObjectHandle {
+        new_object(JsObject::with_prototype(
+            Some(prototype),
+            ObjectClass::FontFace(Rc::new(FaceState {
+                descriptors: RefCell::new(descriptors),
+                source,
+                status: Cell::new(Status::Unloaded),
+                loaded: Self::pending_promise(),
+                face: RefCell::new(None),
+            })),
+        ))
+    }
+
+    fn settle_face(&mut self, object: &ObjectHandle, loaded: bool) {
+        let face = Value::Object(object.clone());
+        let Some(state) = Self::face_state(&face) else {
+            return;
+        };
+        if matches!(state.status.get(), Status::Loaded | Status::Error) {
+            return;
+        }
+        if loaded {
+            state.status.set(Status::Loaded);
+            self.settle_promise(&state.loaded, PromiseOutcome::Fulfilled(face));
+        } else {
+            state.status.set(Status::Error);
+            state.loaded.borrow_mut().handled = true;
+            let error = dom_exception("NetworkError", "A network error occurred.");
+            self.settle_promise(&state.loaded, PromiseOutcome::Rejected(error));
+        }
+    }
+
+    fn load_face(&mut self, object: &ObjectHandle) {
+        let Some(state) = Self::face_state(&Value::Object(object.clone())) else {
+            return;
+        };
         if state.status.get() != Status::Unloaded {
             return;
         }
         state.status.set(Status::Loading);
         let parsed = match &state.source {
+            Source::Sheet => {
+                let faces = self.sheet_faces();
+                let index = faces
+                    .iter()
+                    .position(|face| ObjectHandle::ptr_eq(face, object));
+                let loaded = index.is_some_and(|index| self.canvas_fonts().load_sheet_face(index));
+                return self.settle_face(object, loaded);
+            }
             Source::Bytes(bytes) => crate::font::FontFace::parse(bytes.clone()).ok(),
-            Source::Urls(source) => {
+            Source::Listed(source) => {
                 let resources = self.resources.clone().unwrap_or_default();
                 let provider = self.resource_provider.clone();
                 let base = self.base_url.clone();
-                source_urls(source).into_iter().find_map(|reference| {
-                    let url = base.as_ref()?.resolve(&reference).ok()?;
-                    let resource =
-                        resolve_runtime_resource(&resources, provider.as_deref(), &url).ok()??;
-                    crate::font::FontFace::parse(resource.body().to_vec()).ok()
-                })
+                let installed = self.canvas_fonts().source();
+                crate::css::parse_font_sources(source)
+                    .into_iter()
+                    .find_map(|source| {
+                        let bytes = match source {
+                            FontFaceSource::Local(name) => {
+                                installed.as_ref()?.local(&name)?.data().to_vec()
+                            }
+                            FontFaceSource::Url(url) => match crate::image::decode_data_url(&url) {
+                                Some((_, bytes)) => bytes,
+                                None => {
+                                    let url = base.as_ref()?.resolve(&url).ok()?;
+                                    resolve_runtime_resource(&resources, provider.as_deref(), &url)
+                                        .ok()??
+                                        .body()
+                                        .to_vec()
+                                }
+                            },
+                        };
+                        crate::font::FontFace::parse(bytes).ok()
+                    })
             }
         };
-        match parsed {
-            Some(face) => {
-                *state.face.borrow_mut() = Some(Rc::new(face));
-                state.status.set(Status::Loaded);
-                self.settle_promise(&state.loaded, PromiseOutcome::Fulfilled(Value::Undefined));
-            }
-            None => {
-                state.status.set(Status::Error);
-                state.loaded.borrow_mut().handled = true;
-                let error = dom_exception("NetworkError", "A network error occurred.");
-                self.settle_promise(&state.loaded, PromiseOutcome::Rejected(error));
-            }
-        }
+        let face =
+            parsed.map(|face| Rc::new(face.adjusted(adjustment(&state.descriptors.borrow()))));
+        let loaded = face.is_some();
+        *state.face.borrow_mut() = face;
+        self.settle_face(object, loaded);
     }
 
     pub(super) fn construct_font_face(
@@ -327,16 +413,16 @@ impl ScriptRuntime {
         let family = self.coerce_string(family)?;
         let source = arguments.next().unwrap_or(Value::Undefined);
         let source = match source {
-            Value::String(text) => Source::Urls(text.to_string()),
+            Value::String(text) => Source::Listed(text.to_string()),
             Value::TypedArray(_) | Value::Bytes(_) => {
                 Source::Bytes(self.buffer_source_bytes(&source)?)
             }
-            other => Source::Urls(self.coerce_string(other)?),
+            other => Source::Listed(self.coerce_string(other)?),
         };
-        let mut descriptors = DEFAULTS.map(str::to_string);
+        let mut descriptors = DESCRIPTORS.map(|(.., initial)| initial.to_string());
         descriptors[0] = family;
         if let Some(given) = arguments.next().filter(|given| !is_primitive(given)) {
-            for (index, name) in DESCRIPTORS.iter().enumerate().skip(1) {
+            for (index, (name, ..)) in DESCRIPTORS.iter().enumerate().skip(1) {
                 let value = self.get_property(&given, name)?;
                 if !matches!(value, Value::Undefined) {
                     descriptors[index] = self.coerce_string(value)?;
@@ -344,25 +430,16 @@ impl ScriptRuntime {
             }
         }
         let bytes = matches!(source, Source::Bytes(_));
-        let state = Rc::new(FaceState {
-            descriptors: RefCell::new(descriptors),
-            source,
-            status: Cell::new(Status::Unloaded),
-            loaded: Self::pending_promise(),
-            face: RefCell::new(None),
-        });
-        // a face given its bytes loads at once
-        if bytes {
-            self.load_face(&state);
-        }
         let prototype = match &new_target {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
             _ => self.intrinsics.font_faces.face.clone(),
         };
-        Ok(Value::Object(new_object(JsObject::with_prototype(
-            Some(prototype),
-            ObjectClass::FontFace(state),
-        ))))
+        let face = Self::new_face(prototype, descriptors, source);
+        // a face given its bytes loads at once
+        if bytes {
+            self.load_face(&face);
+        }
+        Ok(Value::Object(face))
     }
 
     pub(super) fn call_font(
@@ -381,51 +458,60 @@ impl ScriptRuntime {
                 let Some(state) = Self::face_state(&this) else {
                     return Err(self.type_error("Illegal invocation"));
                 };
+                let Value::Object(object) = &this else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                let in_set = self
+                    .font_set_faces
+                    .borrow()
+                    .iter()
+                    .any(|face| ObjectHandle::ptr_eq(object, face));
                 return Ok(match member {
                     M::Descriptor(index) => {
                         Value::String(state.descriptors.borrow()[index].clone().into())
                     }
                     M::SetDescriptor(index) => {
                         state.descriptors.borrow_mut()[index] = self.coerce_string(first)?;
-                        if self.font_set_faces.borrow().iter().any(|face| {
-                            matches!(&this, Value::Object(object) if ObjectHandle::ptr_eq(object, face))
-                        }) {
+                        if in_set {
                             self.publish_fonts();
                         }
                         Value::Undefined
                     }
-                    M::Status => Value::String(
-                        match state.status.get() {
-                            Status::Unloaded => "unloaded",
-                            Status::Loading => "loading",
-                            Status::Loaded => "loaded",
-                            Status::Error => "error",
+                    M::Status => {
+                        self.sheet_faces();
+                        Value::String(
+                            match state.status.get() {
+                                Status::Unloaded => "unloaded",
+                                Status::Loading => "loading",
+                                Status::Loaded => "loaded",
+                                Status::Error => "error",
+                            }
+                            .into(),
+                        )
+                    }
+                    M::Loaded => {
+                        // the page's text loads the faces it needs, and a script that waits for
+                        // one may never read the set again
+                        if matches!(state.source, Source::Sheet) {
+                            drop(self.measure());
+                            self.sheet_faces();
                         }
-                        .into(),
-                    ),
-                    M::Loaded => Value::Promise(state.loaded.clone()),
+                        Value::Promise(state.loaded.clone())
+                    }
                     _ => {
-                        self.load_face(&state);
-                        if self.font_set_faces.borrow().iter().any(|face| {
-                            matches!(&this, Value::Object(object) if ObjectHandle::ptr_eq(object, face))
-                        }) {
+                        let unloaded = state.status.get() == Status::Unloaded;
+                        self.load_face(object);
+                        if in_set && unloaded {
                             self.publish_fonts();
                         }
-                        let face = this.clone();
-                        let promise = state.loaded.clone();
-                        let outcome = promise.borrow().outcome.clone();
-                        match outcome {
-                            PromiseOutcome::Fulfilled(_) => {
-                                Value::Promise(self.fulfilled_promise(face))
-                            }
-                            _ => Value::Promise(promise),
-                        }
+                        Value::Promise(state.loaded.clone())
                     }
                 });
             }
             _ => {}
         }
-        let faces = self.font_set_faces.borrow().clone();
+        let sheet = self.sheet_faces();
+        let added = self.font_set_faces.borrow().clone();
         let position = |faces: &[ObjectHandle], value: &Value| {
             faces.iter().position(
                 |face| matches!(value, Value::Object(object) if ObjectHandle::ptr_eq(object, face)),
@@ -436,18 +522,18 @@ impl ScriptRuntime {
                 let Value::Object(face) = &first else {
                     return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
                 };
-                let Some(state) = Self::face_state(&first) else {
+                if Self::face_state(&first).is_none() {
                     return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
-                };
-                if position(&faces, &first).is_none() {
+                }
+                if position(&sheet, &first).is_none() && position(&added, &first).is_none() {
                     self.font_set_faces.borrow_mut().push(face.clone());
-                    self.load_face(&state);
+                    self.load_face(face);
                     self.publish_fonts();
                 }
                 Ok(this)
             }
             M::Delete => {
-                let Some(index) = position(&faces, &first) else {
+                let Some(index) = position(&added, &first) else {
                     return Ok(Value::Bool(false));
                 };
                 self.font_set_faces.borrow_mut().remove(index);
@@ -459,16 +545,19 @@ impl ScriptRuntime {
                 self.publish_fonts();
                 Ok(Value::Undefined)
             }
-            M::Has => Ok(Value::Bool(position(&faces, &first).is_some())),
-            M::Size => Ok(Value::Number(faces.len() as f64)),
+            M::Has => Ok(Value::Bool(
+                position(&sheet, &first).is_some() || position(&added, &first).is_some(),
+            )),
+            M::Size => Ok(Value::Number((sheet.len() + added.len()) as f64)),
             M::Values => {
-                let list = Self::new_array(faces.into_iter().map(Value::Object).collect());
+                let list =
+                    Self::new_array(sheet.into_iter().chain(added).map(Value::Object).collect());
                 let values = self.get_property(&list, "values")?;
                 self.call_function(values, list, Vec::new())
             }
             M::ForEach => {
                 let receiver = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                for face in faces {
+                for face in sheet.into_iter().chain(added) {
                     let face = Value::Object(face);
                     self.call_function(
                         first.clone(),
@@ -482,38 +571,55 @@ impl ScriptRuntime {
             M::SetStatus => Ok(Value::String("loaded".into())),
             M::SetLoad | M::Check => {
                 let font = self.coerce_string(first)?;
-                let family = shorthand_family(&font);
-                let matching: Vec<ObjectHandle> = faces
-                    .into_iter()
-                    .filter(|face| {
-                        Self::face_state(&Value::Object(face.clone())).is_some_and(|state| {
-                            state.descriptors.borrow()[0].to_ascii_lowercase() == family
-                        })
-                    })
+                let text = match arguments.get(1) {
+                    None | Some(Value::Undefined) => " ".to_string(),
+                    Some(text) => self.coerce_string(text.clone())?,
+                };
+                let Some((_, stack, style)) = crate::css::canvas_font(&font) else {
+                    let error = dom_exception(
+                        "SyntaxError",
+                        &format!("Could not resolve '{font}' as a font."),
+                    );
+                    return if member == M::Check {
+                        Err(self.throw_value(error))
+                    } else {
+                        Ok(Value::Promise(self.rejected_promise_value(error)))
+                    };
+                };
+                let families = crate::font::font_stack_families(stack).unwrap_or_default();
+                let fonts = self.canvas_fonts();
+                let mut matching: Vec<ObjectHandle> = families
+                    .iter()
+                    .flat_map(|family| fonts.faces_for_text(family, style, &text))
+                    .filter_map(|index| sheet.get(index).cloned())
                     .collect();
+                matching.extend(added.into_iter().filter(|face| {
+                    Self::face_state(&Value::Object(face.clone())).is_some_and(|state| {
+                        families.contains(&state.descriptors.borrow()[0].to_lowercase())
+                    })
+                }));
+                let status = |face: &ObjectHandle| {
+                    Self::face_state(&Value::Object(face.clone())).map(|state| state.status.get())
+                };
                 if member == M::Check {
-                    return Ok(Value::Bool(matching.iter().all(|face| {
-                        Self::face_state(&Value::Object(face.clone()))
-                            .is_some_and(|state| state.status.get() == Status::Loaded)
-                    })));
+                    let loaded = |face| status(face) == Some(Status::Loaded);
+                    return Ok(Value::Bool(matching.iter().all(loaded)));
                 }
                 for face in &matching {
-                    if let Some(state) = Self::face_state(&Value::Object(face.clone())) {
-                        self.load_face(&state);
-                    }
+                    self.load_face(face);
                 }
-                self.publish_fonts();
-                let loaded = matching
-                    .into_iter()
-                    .filter(|face| {
-                        Self::face_state(&Value::Object(face.clone()))
-                            .is_some_and(|state| state.status.get() == Status::Loaded)
-                    })
-                    .map(Value::Object)
-                    .collect();
-                Ok(Value::Promise(
-                    self.fulfilled_promise(Self::new_array(loaded)),
-                ))
+                let failed = matching
+                    .iter()
+                    .any(|face| status(face) == Some(Status::Error));
+                Ok(Value::Promise(if failed {
+                    self.rejected_promise_value(dom_exception(
+                        "NetworkError",
+                        "A network error occurred.",
+                    ))
+                } else {
+                    let faces = matching.into_iter().map(Value::Object).collect();
+                    self.fulfilled_promise(Self::new_array(faces))
+                }))
             }
             _ => Err(self.type_error("Illegal invocation")),
         }
@@ -525,18 +631,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptors_and_shorthands_read_as_css_writes_them() {
+    fn weights_read_as_css_writes_them() {
         assert_eq!(weights("bold"), Some((700, 700)));
         assert_eq!(weights("100 900"), Some((100, 900)));
         assert_eq!(weights("normal"), Some((400, 400)));
-        assert_eq!(
-            source_urls("url(\"/a.woff2\") format(\"woff2\"), url(b.ttf)"),
-            ["/a.woff2", "b.ttf"]
-        );
-        assert_eq!(
-            shorthand_family("bold 16px \"Inter Var\", sans-serif"),
-            "inter var"
-        );
-        assert_eq!(shorthand_family("12px serif"), "serif");
     }
 }

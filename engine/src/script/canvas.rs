@@ -2017,7 +2017,7 @@ impl ScriptRuntime {
     }
 
     // the fonts the page lays out with, or the built-in face where there is no page
-    fn canvas_fonts(&self) -> Rc<crate::font::FontSet> {
+    pub(super) fn canvas_fonts(&self) -> Rc<crate::font::FontSet> {
         self.layout_inputs
             .as_ref()
             .map_or_else(crate::font::active_fonts, |inputs| {
