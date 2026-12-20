@@ -1823,6 +1823,7 @@ pub struct ScriptRuntime {
     canvas_pictures: HashMap<NodeId, (std::sync::Arc<crate::image::Image>, canvas::Bitmap)>,
     // each canvas's WebGL context, with the object script holds
     webgl_contexts: HashMap<NodeId, webgl::WebGlHandle>,
+    #[cfg(feature = "webgpu")]
     webgpu_contexts: HashMap<NodeId, webgpu::WebGpuHandle>,
     // the OffscreenCanvas objects standing in front of canvas elements no document holds
     logs: Vec<String>,
@@ -3248,6 +3249,7 @@ impl ScriptRuntime {
             canvas_contexts: HashMap::default(),
             canvas_pictures: HashMap::default(),
             webgl_contexts: HashMap::default(),
+            #[cfg(feature = "webgpu")]
             webgpu_contexts: HashMap::default(),
             logs: Vec::new(),
             console_entries: VecDeque::new(),
@@ -3541,6 +3543,7 @@ impl ScriptRuntime {
         let mut freed = Vec::new();
         loop {
             self.drop_collected_webgl();
+            #[cfg(feature = "webgpu")]
             self.drop_collected_webgpu();
             let mut still_retained = Vec::new();
             {
@@ -20858,7 +20861,8 @@ impl ScriptRuntime {
             canvas_contexts: _,
             canvas_pictures: _,
             webgl_contexts: _,
-            webgpu_contexts: _,
+            #[cfg(feature = "webgpu")]
+                webgpu_contexts: _,
             logs: _,
             console_entries: _,
             host_muted: _,
@@ -21121,6 +21125,7 @@ impl ScriptRuntime {
         }
         self.trace_canvas_contexts(tracer);
         self.trace_webgl_contexts(tracer);
+        #[cfg(feature = "webgpu")]
         self.trace_webgpu_contexts(tracer);
         self.wasm_state.trace(tracer);
         for wait in &self.async_waits {

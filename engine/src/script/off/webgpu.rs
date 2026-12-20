@@ -29,16 +29,6 @@ impl WebGpuMember {
     }
 }
 
-pub(super) enum GpuCanvasContextState {}
-
-impl GpuCanvasContextState {
-    pub(super) fn trace(self: &Rc<Self>, _tracer: &mut super::heap::Tracer) {
-        match **self {}
-    }
-}
-
-pub(super) type WebGpuHandle = (ObjectHandle, Rc<GpuCanvasContextState>);
-
 #[derive(Clone)]
 pub(super) enum WebGpuObject {}
 
