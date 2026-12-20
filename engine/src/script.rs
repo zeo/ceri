@@ -3808,6 +3808,8 @@ impl ScriptRuntime {
         if self.document.borrow().has_iframes {
             self.prepare_frame_trees(&inserted);
         }
+        #[cfg(feature = "media")]
+        self.media_children_inserted(parent, &inserted);
         match old_parent {
             Some(old_parent) => self.refresh_select_state_after_move(old_parent, node),
             None => {
@@ -9961,10 +9963,13 @@ impl ScriptRuntime {
             let inserted = document
                 .append_child(parent, replacement)
                 .expect("a new node always fits under an element");
-            if document.has_iframes {
-                drop(document);
+            let has_iframes = document.has_iframes;
+            drop(document);
+            if has_iframes {
                 self.prepare_frame_trees(&inserted);
             }
+            #[cfg(feature = "media")]
+            self.media_children_inserted(parent, &inserted);
         }
     }
 

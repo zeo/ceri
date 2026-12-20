@@ -312,6 +312,7 @@ struct MediaElement {
     // runs of the load algorithm; a task queued for an older one does nothing
     generation: u64,
     url: Option<String>,
+    candidate: Option<(usize, NodeId)>,
     source: Option<MediaSource>,
     pictures: bool,
     // true when sound decoding was skipped for a muted video and should open if unmuted
@@ -361,6 +362,7 @@ impl MediaElement {
         Self {
             generation: 0,
             url: None,
+            candidate: None,
             source: None,
             pictures: false,
             sound_deferred: false,
@@ -642,6 +644,7 @@ struct Advance {
 #[derive(Clone, Debug)]
 pub(super) enum Cue {
     Event(&'static str),
+    SourceError,
     // fires playing, then fulfills the play() promises waiting on it
     Playing,
     // fulfills the waiting play() promises without an event
@@ -654,21 +657,20 @@ fn is_media(document: &Document, node: NodeId) -> bool {
     })
 }
 
-// the src attribute, or the first source child with one
-fn media_reference(document: &Document, node: NodeId) -> Option<String> {
-    if let Some(source) = document.attribute(node, "src") {
-        return Some(source.to_string());
-    }
+fn is_source(document: &Document, node: NodeId) -> bool {
+    document
+        .element(node)
+        .is_some_and(|el| el.namespace == Namespace::Html && el.name == "source")
+}
+
+fn source_child(document: &Document, node: NodeId, start: usize) -> Option<(usize, NodeId)> {
     document
         .children(node)
         .iter()
-        .find(|&&child| {
-            document
-                .element(child)
-                .is_some_and(|element| element.name == "source")
-                && document.attribute(child, "src").is_some()
-        })
-        .and_then(|&child| document.attribute(child, "src").map(str::to_string))
+        .copied()
+        .enumerate()
+        .skip(start)
+        .find(|&(_, child)| is_source(document, child))
 }
 
 fn abort_error(reason: &str) -> Value {
@@ -832,6 +834,10 @@ impl ScriptRuntime {
         }
         let name = match cue {
             Cue::Event(name) => Some(name),
+            Cue::SourceError => {
+                self.retry_media_source(node, generation)?;
+                return Ok(Value::Undefined);
+            }
             Cue::Playing => Some("playing"),
             Cue::Resolve => None,
         };
@@ -865,10 +871,109 @@ impl ScriptRuntime {
         }
     }
 
+    fn can_play_type(&self, mime: &str) -> &'static str {
+        let essence = mime.split(';').next().unwrap_or_default().trim();
+        if ["audio/wav", "audio/x-wav"]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(essence))
+        {
+            return "maybe";
+        }
+        self.media
+            .decoder
+            .as_ref()
+            .map_or("", |decoder| decoder.can_play(mime.trim()))
+    }
+
+    fn supports_source(&self, node: NodeId, child: NodeId) -> bool {
+        let doc = self.document.borrow();
+        doc.parent(child) == Some(node)
+            && doc
+                .attribute(child, "media")
+                .is_none_or(|s| s.trim().is_empty() || self.media_matches(s))
+            && doc
+                .attribute(child, "type")
+                .is_none_or(|s| s.trim().is_empty() || !self.can_play_type(s).is_empty())
+    }
+
+    fn media_url(&self, node: NodeId) -> Option<String> {
+        let doc = self.document.borrow();
+        let src = doc.attribute(node, "src")?.trim();
+        if src.is_empty() {
+            return None;
+        }
+        images::image_key(&self.document_base()?, src)
+    }
+
+    fn retry_media_source(&mut self, node: NodeId, generation: u64) -> Result<(), ScriptError> {
+        let Some((index, child)) = self.media.elements[&node].candidate else {
+            return Ok(());
+        };
+        if self.document.borrow().parent(child) == Some(node) {
+            let event = self.new_event("Event", "error".into(), false, false, false, true);
+            self.dispatch(&event, events::ListenerTarget::Node(child))?;
+        }
+        // the error handler can replace the source or remove the failed child
+        let Some(element) = self
+            .media
+            .elements
+            .get_mut(&node)
+            .filter(|el| el.generation == generation)
+        else {
+            return Ok(());
+        };
+        let doc = self.document.borrow();
+        let next = if doc.children(node).get(index) == Some(&child) {
+            index + 1
+        } else if doc.parent(child) == Some(node) {
+            doc.index_in_parent(child).map_or(index, |i| i + 1)
+        } else {
+            index
+        };
+        element.candidate = source_child(&doc, node, next);
+        drop(doc);
+        if element.candidate.is_some() {
+            self.schedule_native_task(Native::MediaLoad(node, generation));
+        } else {
+            element.network = NETWORK_NO_SOURCE;
+        }
+        Ok(())
+    }
+
+    pub(super) fn media_children_inserted(&mut self, node: NodeId, inserted: &[NodeId]) {
+        let doc = self.document.borrow();
+        if !is_media(&doc, node) || doc.attribute(node, "src").is_some() {
+            return;
+        }
+        let Some(&child) = inserted.iter().find(|&&id| is_source(&doc, id)) else {
+            return;
+        };
+        let element = self
+            .media
+            .elements
+            .entry(node)
+            .or_insert_with(MediaElement::new);
+        if !matches!(element.network, NETWORK_EMPTY | NETWORK_NO_SOURCE) {
+            return;
+        }
+        let start = element.network == NETWORK_EMPTY;
+        let generation = element.generation;
+        element.connected = doc.is_connected(node);
+        element.candidate = doc.index_in_parent(child).map(|index| (index, child));
+        element.network = NETWORK_LOADING;
+        drop(doc);
+        if start {
+            self.queue_cues(node, vec![Cue::Event("loadstart")]);
+        }
+        self.schedule_native_task(Native::MediaLoad(node, generation));
+    }
+
     pub(super) fn load_media_if_referenced(&mut self, node: NodeId) {
         let should_load = {
             let document = self.document.borrow();
-            is_media(&document, node) && media_reference(&document, node).is_some()
+            is_media(&document, node)
+                && (document.attribute(node, "src").is_some()
+                    || source_child(&document, node, 0).is_some())
         };
         if should_load {
             self.load_media(node);
@@ -880,12 +985,17 @@ impl ScriptRuntime {
         if !self.is_media_element(node) {
             return;
         }
-        let reference = media_reference(&self.document.borrow(), node);
-        let url = reference.as_deref().and_then(|reference| {
-            let base = self.document_base()?;
-            images::image_key(&base, reference).filter(|_| !reference.trim().is_empty())
-        });
-        let connected = self.document.borrow().is_connected(node);
+        let (direct, candidate, connected) = {
+            let doc = self.document.borrow();
+            let direct = doc.attribute(node, "src").is_some();
+            let candidate = if direct {
+                None
+            } else {
+                source_child(&doc, node, 0)
+            };
+            (direct, candidate, doc.is_connected(node))
+        };
+        let url = if direct { self.media_url(node) } else { None };
         let element = self
             .media
             .elements
@@ -898,6 +1008,7 @@ impl ScriptRuntime {
         *element = MediaElement {
             generation,
             url,
+            candidate,
             volume: element.volume,
             muted: element.muted,
             preserves_pitch: element.preserves_pitch,
@@ -921,10 +1032,12 @@ impl ScriptRuntime {
         if network != NETWORK_EMPTY {
             cues.push(Cue::Event("emptied"));
         }
-        self.queue_cues(node, cues);
-        if reference.is_none() {
+        if !direct && candidate.is_none() {
+            self.queue_cues(node, cues);
             return;
         }
+        cues.push(Cue::Event("loadstart"));
+        self.queue_cues(node, cues);
         let element = self.media.elements.get_mut(&node).expect("inserted above");
         element.network = NETWORK_LOADING;
         self.schedule_native_task(Native::MediaLoad(node, generation));
@@ -943,14 +1056,22 @@ impl ScriptRuntime {
         else {
             return Ok(Value::Undefined);
         };
-        let url = element.url.clone();
+        let url = if let Some((_, child)) = element.candidate {
+            let url = self
+                .media_url(child)
+                .filter(|_| self.supports_source(node, child));
+            if url.is_some() {
+                self.media.elements.get_mut(&node).expect("loading").url = url.clone();
+            }
+            url
+        } else {
+            element.url.clone()
+        };
         let pictures = self
             .document
             .borrow()
             .element(node)
             .is_some_and(|element| element.name == "video");
-        let event = self.new_event("Event", "loadstart".into(), false, false, false, true);
-        self.dispatch(&event, events::ListenerTarget::Node(node))?;
         let source = url.and_then(|url| self.media_source(&url));
         let waker = self.media.waker.clone();
         let (connected, muted_attribute) = {
@@ -1092,6 +1213,10 @@ impl ScriptRuntime {
         element.source = None;
         element.sound_deferred = false;
         element.dormant = false;
+        if element.candidate.is_some() {
+            self.queue_cues(node, vec![Cue::SourceError]);
+            return;
+        }
         element.error = Some(MEDIA_ERR_SRC_NOT_SUPPORTED);
         element.network = NETWORK_NO_SOURCE;
         self.reject_waiters(node, unsupported);
@@ -1107,6 +1232,17 @@ impl ScriptRuntime {
         );
         if !self.permits(check) {
             return None;
+        }
+        if url
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("blob:") || s.eq_ignore_ascii_case("data:"))
+        {
+            let (mime_type, bytes) =
+                crate::image::decode_data_url(url).or_else(|| self.object_url(url))?;
+            return Some(MediaSource::Bytes {
+                body: bytes.into(),
+                mime_type,
+            });
         }
         let parsed = self
             .base_url
@@ -1399,17 +1535,7 @@ impl ScriptRuntime {
             }
             ("canPlayType", Call) => {
                 let mime_type = self.coerce_string(first)?;
-                let essence = mime_type.split(';').next().unwrap_or_default().trim();
-                // the engine reads pcm wave files itself
-                let wave = ["audio/wav", "audio/x-wav"]
-                    .iter()
-                    .any(|wave| wave.eq_ignore_ascii_case(essence));
-                let answer = match &self.media.decoder {
-                    _ if wave => "maybe",
-                    Some(decoder) => decoder.can_play(mime_type.trim()),
-                    None => "",
-                };
-                Value::String(answer.into())
+                Value::String(self.can_play_type(&mime_type).into())
             }
             ("load", Call) => {
                 self.load_media(node);
@@ -2296,6 +2422,155 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    fn silent_clip() -> Vec<u8> {
+        let mut wave = MediaSource::wav_muxer(8_000, 1, false).unwrap();
+        wave.write_interleaved_f32(&[0.0; 800]).unwrap();
+        wave.finish().unwrap()
+    }
+
+    fn audio_page(markup: &str) -> ScriptRuntime {
+        let document = Document::parse(markup).expect("audio page");
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/clip.wav", "audio/wav", silent_clip())
+            .unwrap();
+        resources
+            .insert("/bad.wav", "audio/wav", b"broken".to_vec())
+            .unwrap();
+        let base = AppUrl::parse("https://app.ceri.invalid/").unwrap();
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources, base)
+    }
+
+    #[test]
+    fn media_sources_try_compatible_children_until_one_decodes() {
+        let mut runtime = audio_page(
+            r#"<audio id="m" muted>
+                <source id="empty" src="">
+                <source id="format" type="audio/x-unknown" src="/clip.wav">
+                <source id="viewport" media="(min-width: 99999px)" src="/clip.wav">
+                <source id="missing" src="/404">
+                <source id="broken" src="/bad.wav">
+                <source type="audio/wav" src="/clip.wav">
+            </audio>"#,
+        );
+        runtime.execute(r#"
+            const m = document.getElementById('m');
+            const events = [];
+            document.querySelectorAll('source').forEach(s => s.addEventListener('error', () => events.push(s.id)));
+            m.onloadstart = () => events.push('start');
+            m.onerror = () => events.push('failed');
+            m.onloadedmetadata = () => events.push('metadata');
+            m.play().then(() => events.push('playing'), () => events.push('rejected'));
+        "#).unwrap();
+        pump_until(&mut runtime, |rt| {
+            rt.evaluate_script("events.includes('playing') || events.includes('rejected')")
+                .as_deref()
+                == Ok("true")
+        });
+        assert_eq!(
+            runtime
+                .evaluate_script("events.join(',') + '|' + m.currentSrc + '|' + m.error")
+                .as_deref(),
+            Ok(
+                "start,empty,format,viewport,missing,broken,metadata,playing|https://app.ceri.invalid/clip.wav|null"
+            )
+        );
+    }
+
+    #[test]
+    fn media_sources_ignore_old_candidates_after_a_source_error_changes_src() {
+        let mut runtime = audio_page(
+            r#"<audio id="m" muted><source id="bad" src="/404"><source id="later" src="/bad.wav"></audio>"#,
+        );
+        runtime.execute(r#"
+            const m = document.getElementById('m');
+            const events = [];
+            document.getElementById('bad').onerror = () => { events.push('changed'); m.src = '/clip.wav'; };
+            document.getElementById('later').onerror = () => events.push('later');
+            m.onerror = () => events.push('failed');
+            m.onloadedmetadata = () => events.push('metadata');
+            m.load();
+        "#).unwrap();
+        pump_until(&mut runtime, |rt| {
+            rt.evaluate_script("events.includes('metadata') || events.includes('failed')")
+                .as_deref()
+                == Ok("true")
+        });
+        assert_eq!(
+            runtime.evaluate_script("events.join(',')").as_deref(),
+            Ok("changed,metadata")
+        );
+    }
+
+    #[test]
+    fn media_sources_resume_when_a_child_arrives_after_the_last_error() {
+        let mut runtime = audio_page(r#"<audio id="m" muted></audio>"#);
+        runtime
+            .execute(
+                r#"
+            const m = document.getElementById('m');
+            const events = [];
+            m.onloadstart = () => events.push('start');
+            m.innerHTML = '<source id="missing" src="/404">';
+            m.querySelector('source').onerror = () => events.push('missing');
+            m.play().then(() => events.push('playing'), () => events.push('rejected'));
+        "#,
+            )
+            .unwrap();
+        pump_until(&mut runtime, |rt| {
+            rt.evaluate_script("m.networkState === m.NETWORK_NO_SOURCE")
+                .as_deref()
+                == Ok("true")
+        });
+        assert_eq!(
+            runtime
+                .evaluate_script("events.join(',') + '|' + m.error")
+                .as_deref(),
+            Ok("start,missing|null")
+        );
+        runtime
+            .execute(
+                r#"
+            const source = document.createElement('source');
+            source.src = '/clip.wav';
+            m.appendChild(source);
+        "#,
+            )
+            .unwrap();
+        pump_until(&mut runtime, |rt| {
+            rt.evaluate_script("events.includes('playing')").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            runtime.evaluate_script("events.join(',')").as_deref(),
+            Ok("start,missing,playing")
+        );
+    }
+
+    #[test]
+    fn media_sources_read_data_and_live_blob_urls_only() {
+        let mut runtime = audio_page("<body></body>");
+        let data = crate::devtools::encode_base64(&silent_clip());
+        runtime.execute(&format!(r#"
+            const samples = Uint8Array.from(atob('{data}'), c => c.charCodeAt(0));
+            const blob = new Blob([samples], {{type: 'audio/wav'}});
+            const live = URL.createObjectURL(blob);
+            const gone = URL.createObjectURL(blob);
+            URL.revokeObjectURL(gone);
+            const clips = [new Audio('data:audio/wav;base64,{data}'), new Audio(live), new Audio(gone)];
+        "#)).unwrap();
+        pump_until(&mut runtime, |rt| {
+            rt.evaluate_script("clips.every(c => c.readyState > 0 || c.error)")
+                .as_deref()
+                == Ok("true")
+        });
+        assert_eq!(
+            runtime
+                .evaluate_script("clips.map(c => c.error ? 'error' : c.duration).join(',')")
+                .as_deref(),
+            Ok("0.1,0.1,error")
+        );
     }
 
     #[test]
