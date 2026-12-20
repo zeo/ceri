@@ -232,6 +232,7 @@ pub(super) enum Native {
     DisplayNames(super::displaynames::DisplayMember),
     DurationFormat(super::durationformat::DurationMember),
     Offscreen(super::offscreen::OffscreenMember),
+    Canvas(super::canvas::CanvasMember),
     UrlPattern(super::urlpattern::PatternMember),
     XPath(super::xpath::XPathMember),
     StyleOm(super::typed_om::StyleMember),
@@ -668,6 +669,7 @@ const HOST_INTERFACES: &[&str] = &[
     "Lock",
     "LockManager",
     "CanvasRenderingContext2D",
+    "OffscreenCanvasRenderingContext2D",
     "CanvasGradient",
     "CanvasPattern",
     "ImageBitmap",
@@ -2741,6 +2743,12 @@ fn init_intl_and_hosts(
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
     }
+    for name in [
+        "CanvasRenderingContext2D",
+        "OffscreenCanvasRenderingContext2D",
+    ] {
+        super::canvas::define_context_members(build, &hosts[name]);
+    }
     build.getter(
         &hosts["HTMLCollection"],
         "length",
@@ -4734,6 +4742,7 @@ impl ScriptRuntime {
             Native::DisplayNames(member) => self.call_display_names(*member, this, arguments),
             Native::DurationFormat(member) => self.call_duration_format(*member, this, arguments),
             Native::Offscreen(member) => self.call_offscreen(*member, this, arguments),
+            Native::Canvas(member) => self.call_canvas(*member, &this, &arguments),
             Native::UrlPattern(member) => self.call_url_pattern(*member, this, arguments),
             Native::XPath(member) => self.call_xpath(*member, this, arguments),
             Native::StyleOm(member) => self.call_style_om(*member, this, arguments),

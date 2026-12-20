@@ -1018,7 +1018,6 @@ enum Value {
     Blob(BlobHandle),
     File(FileHandle),
     FileList(FileListHandle),
-    CanvasContext(CanvasContextHandle),
     AbortController(AbortControllerHandle),
     AbortSignal(AbortSignalHandle),
     Worker(WorkerHandle),
@@ -1236,7 +1235,6 @@ enum Builtin {
     ElementSetCustomValidity(ElementHandle),
     CanvasGetContext(ElementHandle),
     CanvasCaptureStream(ElementHandle),
-    CanvasMethod(Box<(CanvasContextHandle, &'static str)>),
     StorageClear(StorageHandle),
     StorageGetItem(StorageHandle),
     StorageKey(StorageHandle),
@@ -1826,7 +1824,6 @@ pub struct ScriptRuntime {
     webgl_contexts: HashMap<NodeId, webgl::WebGlHandle>,
     webgpu_contexts: HashMap<NodeId, webgpu::WebGpuHandle>,
     // the OffscreenCanvas objects standing in front of canvas elements no document holds
-    offscreen_canvases: HashMap<NodeId, object::ObjectWeak>,
     logs: Vec<String>,
     console_entries: VecDeque<(String, String)>,
     host_muted: bool,
@@ -3250,7 +3247,6 @@ impl ScriptRuntime {
             canvas_contexts: HashMap::default(),
             webgl_contexts: HashMap::default(),
             webgpu_contexts: HashMap::default(),
-            offscreen_canvases: HashMap::default(),
             logs: Vec::new(),
             console_entries: VecDeque::new(),
             host_muted: false,
@@ -6897,7 +6893,6 @@ impl ScriptRuntime {
                 "stream" => Ok(Value::builtin(Builtin::FileStream(file))),
                 _ => Err(runtime_error(format!("File has no property {property}"))),
             },
-            Value::CanvasContext(context) => self.canvas_context_property(&context, property),
             Value::AbortController(controller) => match property {
                 "signal" => Ok(Value::AbortSignal(controller.borrow().signal.clone())),
                 "abort" => Ok(Value::builtin(Builtin::AbortControllerAbort(controller))),
@@ -7386,26 +7381,6 @@ impl ScriptRuntime {
                     &value_string
                 };
                 self.assign_style(&handle, property, text);
-                true
-            }
-            Value::CanvasContext(context) if property == "imageSmoothingEnabled" => {
-                context.borrow_mut().set_smoothing_enabled(value.truthy());
-                true
-            }
-            Value::CanvasContext(context) if property == "imageSmoothingQuality" => {
-                Self::set_canvas_smoothing_quality(&context, &value_string);
-                true
-            }
-            Value::CanvasContext(context)
-                if self.set_canvas_gradient(&context, property, &value) =>
-            {
-                true
-            }
-            Value::CanvasContext(context) => {
-                let number = self.coerce_number(value.clone()).unwrap_or(f64::NAN) as f32;
-                context
-                    .borrow_mut()
-                    .set_drawing_property(property, &value_string, number);
                 true
             }
             Value::TypedArray(array) => {
@@ -10681,7 +10656,6 @@ impl ScriptRuntime {
             | Builtin::ElementSetCustomValidity(_)
             | Builtin::CanvasGetContext(_)
             | Builtin::CanvasCaptureStream(_)
-            | Builtin::CanvasMethod(_)
             | Builtin::StorageKey(_)
             | Builtin::StorageGetItem(_)
             | Builtin::StorageSetItem(_)
@@ -11595,7 +11569,7 @@ impl ScriptRuntime {
                     .unwrap_or_default();
                 match kind.as_str() {
                     "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
-                        Ok(Value::CanvasContext(self.canvas_context(node)))
+                        Ok(self.canvas_context_object(Value::Element(handle.clone()), node))
                     }
                     "webgl" | "experimental-webgl" | "webgl2" => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
@@ -11616,10 +11590,6 @@ impl ScriptRuntime {
             }
             #[cfg(not(feature = "media"))]
             Builtin::CanvasCaptureStream(_) => Ok(Value::Undefined),
-            Builtin::CanvasMethod(method) => {
-                let (context, name) = *method;
-                self.call_canvas_method(&context, name, &arguments)
-            }
             Builtin::StorageKey(storage) => {
                 let index = arguments
                     .first()
@@ -15583,7 +15553,6 @@ impl Value {
             Self::Blob(blob) => Self::Blob(blob.clone()),
             Self::File(file) => Self::File(file.clone()),
             Self::FileList(list) => Self::FileList(list.clone()),
-            Self::CanvasContext(context) => Self::CanvasContext(context.clone()),
             Self::AbortController(controller) => Self::AbortController(controller.clone()),
             Self::AbortSignal(signal) => Self::AbortSignal(signal.clone()),
             Self::Worker(worker) => Self::Worker(worker.clone()),
@@ -15743,7 +15712,6 @@ impl Value {
             Self::Blob(_) => "[object Blob]".to_string(),
             Self::File(_) => "[object File]".to_string(),
             Self::FileList(_) => "[object FileList]".to_string(),
-            Self::CanvasContext(_) => "[object CanvasRenderingContext2D]".to_string(),
             Self::AbortController(_) => "[object AbortController]".to_string(),
             Self::AbortSignal(_) => "[object AbortSignal]".to_string(),
             Self::Worker(_) => "[object Worker]".to_string(),
@@ -19679,7 +19647,6 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::Blob(_)
         | Value::File(_)
         | Value::FileList(_)
-        | Value::CanvasContext(_)
         | Value::AbortController(_)
         | Value::AbortSignal(_)
         | Value::Worker(_)
@@ -20373,7 +20340,6 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::File(left), Value::File(right)) => Rc::ptr_eq(left, right),
         (Value::FileList(left), Value::FileList(right)) => Rc::ptr_eq(left, right),
         (Value::NodeList(left), Value::NodeList(right)) => Rc::ptr_eq(left, right),
-        (Value::CanvasContext(left), Value::CanvasContext(right)) => Rc::ptr_eq(left, right),
         (Value::AbortController(left), Value::AbortController(right)) => Rc::ptr_eq(left, right),
         (Value::AbortSignal(left), Value::AbortSignal(right)) => Rc::ptr_eq(left, right),
         (Value::Worker(left), Value::Worker(right)) => Rc::ptr_eq(left, right),
@@ -20886,7 +20852,6 @@ impl ScriptRuntime {
             canvas_contexts: _,
             webgl_contexts: _,
             webgpu_contexts: _,
-            offscreen_canvases: _,
             logs: _,
             console_entries: _,
             host_muted: _,
@@ -21147,6 +21112,7 @@ impl ScriptRuntime {
         for value in self.navigator_overrides.values() {
             tracer.trace_value(value);
         }
+        self.trace_canvas_contexts(tracer);
         for (object, gl) in self.webgl_contexts.values() {
             tracer.mark_object(object.clone());
             if tracer.visit_rc(gl) {

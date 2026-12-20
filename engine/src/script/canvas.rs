@@ -2,6 +2,8 @@
 // it on the cpu: rectangles cover pixels by area, and scaled pictures sample as chromium's
 // image smoothing settings choose, measured against its output
 
+use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, Property, Slot, new_object};
+use super::realm::{Builder, Native};
 use super::typed::{ElementKind, new_typed};
 use super::*;
 use crate::dom::Namespace;
@@ -14,49 +16,126 @@ type Rect4 = (f32, f32, f32, f32);
 // a drawImage source's pixels and the width and height script measures it in
 type Measured = (Bitmap, (f32, f32));
 
-const METHODS: &[&str] = &[
-    "save",
-    "restore",
-    "scale",
-    "rotate",
-    "translate",
-    "transform",
-    "setTransform",
-    "resetTransform",
-    "getTransform",
-    "beginPath",
-    "closePath",
-    "moveTo",
-    "lineTo",
-    "bezierCurveTo",
-    "quadraticCurveTo",
-    "arc",
-    "ellipse",
-    "rect",
-    "arcTo",
-    "roundRect",
-    "isPointInPath",
-    "isPointInStroke",
-    "fill",
-    "stroke",
-    "strokeRect",
-    "clip",
-    "setLineDash",
-    "getLineDash",
-    "createLinearGradient",
-    "createRadialGradient",
-    "createConicGradient",
-    "createPattern",
-    "fillText",
-    "strokeText",
-    "measureText",
-    "fillRect",
-    "clearRect",
-    "drawImage",
-    "getImageData",
-    "putImageData",
-    "createImageData",
+// every method with the length its function reports
+const METHODS: &[(&str, u32)] = &[
+    ("save", 0),
+    ("restore", 0),
+    ("scale", 2),
+    ("rotate", 1),
+    ("translate", 2),
+    ("transform", 6),
+    ("setTransform", 0),
+    ("resetTransform", 0),
+    ("getTransform", 0),
+    ("beginPath", 0),
+    ("closePath", 0),
+    ("moveTo", 2),
+    ("lineTo", 2),
+    ("bezierCurveTo", 6),
+    ("quadraticCurveTo", 4),
+    ("arc", 5),
+    ("ellipse", 7),
+    ("rect", 4),
+    ("arcTo", 5),
+    ("roundRect", 4),
+    ("isPointInPath", 2),
+    ("isPointInStroke", 2),
+    ("fill", 0),
+    ("stroke", 0),
+    ("strokeRect", 4),
+    ("clip", 0),
+    ("setLineDash", 1),
+    ("getLineDash", 0),
+    ("createLinearGradient", 4),
+    ("createRadialGradient", 6),
+    ("createConicGradient", 3),
+    ("createPattern", 2),
+    ("fillText", 3),
+    ("strokeText", 3),
+    ("measureText", 1),
+    ("fillRect", 4),
+    ("clearRect", 4),
+    ("drawImage", 3),
+    ("getImageData", 4),
+    ("putImageData", 3),
+    ("createImageData", 1),
 ];
+
+const ATTRIBUTES: &[&str] = &[
+    "fillStyle",
+    "strokeStyle",
+    "lineWidth",
+    "miterLimit",
+    "lineCap",
+    "lineJoin",
+    "lineDashOffset",
+    "globalAlpha",
+    "globalCompositeOperation",
+    "shadowColor",
+    "shadowBlur",
+    "shadowOffsetX",
+    "shadowOffsetY",
+    "font",
+    "textAlign",
+    "textBaseline",
+    "direction",
+    "imageSmoothingEnabled",
+    "imageSmoothingQuality",
+];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CanvasMember {
+    Call(&'static str),
+    Get(&'static str),
+    Set(&'static str),
+}
+
+// what a context object holds: the canvas it draws on and the drawing state
+pub(super) struct Context2d {
+    canvas: Value,
+    data: CanvasContextHandle,
+}
+
+impl Context2d {
+    pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
+        tracer.trace_value(&self.canvas);
+        self.data.borrow().trace(tracer);
+    }
+}
+
+// the members both 2d context interfaces share, on each one's own prototype
+pub(super) fn define_context_members(build: &Builder, prototype: &ObjectHandle) {
+    for &(name, length) in METHODS {
+        let function = build.function(Native::Canvas(CanvasMember::Call(name)), name, length);
+        prototype.borrow_mut().define(
+            name.to_string(),
+            Property {
+                enumerable: true,
+                ..Property::data(Value::Object(function))
+            },
+        );
+    }
+    for &name in ["canvas"].iter().chain(ATTRIBUTES) {
+        let accessor = |member, label: &str, length| {
+            Value::Object(build.function(
+                Native::Canvas(member),
+                &format!("{label} {name}"),
+                length,
+            ))
+        };
+        let get = accessor(CanvasMember::Get(name), "get", 0);
+        let set = (name != "canvas").then(|| accessor(CanvasMember::Set(name), "set", 1));
+        prototype.borrow_mut().define(
+            name.to_string(),
+            Property {
+                slot: Slot::accessor(Some(get), set),
+                enumerable: true,
+                writable: false,
+                configurable: true,
+            },
+        );
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Bitmap {
@@ -602,6 +681,20 @@ pub(super) struct CanvasContextData {
     snapshot: Option<std::sync::Arc<Image>>,
     // pixels of another origin were drawn in without cors, so script may not read any back
     tainted: bool,
+    // the object script holds the context by
+    object: Option<ObjectWeak>,
+}
+
+impl CanvasContextData {
+    pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
+        for state in self.saved.iter().chain([&self.state]) {
+            for paint in [&state.fill_style, &state.stroke_style] {
+                if let Paint::Gradient(_, object) | Paint::Pattern(_, object) = paint {
+                    tracer.trace_value(object);
+                }
+            }
+        }
+    }
 }
 
 fn mul255(a: u32, b: u32) -> u32 {
@@ -670,6 +763,7 @@ impl CanvasContextData {
             bitmap: Bitmap::new(width, height),
             snapshot: None,
             tainted: false,
+            object: None,
         }
     }
 
@@ -1272,7 +1366,7 @@ impl CanvasContextData {
     }
 
     // an attribute of the drawing state; a value outside what the attribute takes is ignored
-    pub(super) fn set_drawing_property(&mut self, property: &str, text: &str, number: f32) {
+    fn set_drawing_property(&mut self, property: &str, text: &str, number: f32) {
         let state = &mut self.state;
         match property {
             "fillStyle" => {
@@ -1346,10 +1440,6 @@ impl CanvasContextData {
             }
             _ => {}
         }
-    }
-
-    pub(super) fn set_smoothing_enabled(&mut self, enabled: bool) {
-        self.smoothing_enabled = enabled;
     }
 
     // chromium's choice: no smoothing is nearest, low the legacy bilinear, and medium or high a
@@ -1795,6 +1885,74 @@ impl ScriptRuntime {
             .clone()
     }
 
+    // getContext("2d"): the same object for as long as script can tell
+    pub(super) fn canvas_context_object(&mut self, canvas: Value, node: NodeId) -> Value {
+        let data = self.canvas_context(node);
+        let known = data.borrow().object.as_ref().and_then(ObjectWeak::upgrade);
+        if let Some(object) = known {
+            return Value::Object(object);
+        }
+        let interface = match canvas {
+            Value::Element(_) => "CanvasRenderingContext2D",
+            _ => "OffscreenCanvasRenderingContext2D",
+        };
+        let object = new_object(JsObject::with_prototype(
+            Some(self.intrinsics.hosts[interface].clone()),
+            ObjectClass::Canvas2d(Rc::new(Context2d {
+                canvas,
+                data: data.clone(),
+            })),
+        ));
+        data.borrow_mut().object = Some(object.downgrade());
+        Value::Object(object)
+    }
+
+    // a context keeps its canvas, so it is a root only while something else holds that canvas:
+    // otherwise neither of a detached pair could ever be freed
+    pub(super) fn trace_canvas_contexts(&self, tracer: &mut heap::Tracer) {
+        let document = self.document.borrow();
+        let handles = self.node_handles.borrow();
+        for (node, context) in &self.canvas_contexts {
+            let context = context.borrow();
+            context.trace(tracer);
+            let held = document.is_connected(*node)
+                || handles
+                    .get(node)
+                    .is_some_and(|handle| Rc::strong_count(handle) > 2);
+            if held && let Some(object) = context.object.as_ref().and_then(ObjectWeak::upgrade) {
+                tracer.mark_object(object);
+            }
+        }
+    }
+
+    pub(super) fn call_canvas(
+        &mut self,
+        member: CanvasMember,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let context = match this {
+            Value::Object(object) => match &object.borrow().class {
+                ObjectClass::Canvas2d(context) => Some(context.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(context) = context else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        match member {
+            CanvasMember::Call(name) => self.call_canvas_method(&context.data, name, arguments),
+            CanvasMember::Get("canvas") => Ok(context.canvas.clone()),
+            CanvasMember::Get(name) => Ok(canvas_attribute(&context.data, name)),
+            CanvasMember::Set(name) => {
+                let value = arguments.first().cloned().unwrap_or(Value::Undefined);
+                self.set_canvas_attribute(&context.data, name, value)?;
+                Ok(Value::Undefined)
+            }
+        }
+    }
+
     // setting width or height, even to the value it had, clears the bitmap and the context
     pub(super) fn reset_canvas(&mut self, node: NodeId) {
         self.resize_webgl(node);
@@ -1805,8 +1963,10 @@ impl ScriptRuntime {
         let (width, height) = canvas_size(&self.document.borrow(), node);
         let mut context = context.borrow_mut();
         let smoothing = (context.smoothing_enabled, context.smoothing_quality);
+        let object = context.object.take();
         *context = CanvasContextData::new(node, width, height);
         (context.smoothing_enabled, context.smoothing_quality) = smoothing;
+        context.object = object;
     }
 
     // a layer for each connected canvas with a bitmap, for paint to place like an img
@@ -1943,77 +2103,6 @@ impl ScriptRuntime {
         });
         self.schedule_callback(callback, vec![blob]);
         Ok(Value::Undefined)
-    }
-
-    pub(super) fn canvas_context_property(
-        &self,
-        context: &CanvasContextHandle,
-        property: &str,
-    ) -> Result<Value, ScriptError> {
-        if let Some(&name) = METHODS.iter().find(|&&name| name == property) {
-            return Ok(Value::builtin(Builtin::CanvasMethod(Box::new((
-                context.clone(),
-                name,
-            )))));
-        }
-        Ok(match property {
-            "canvas" => {
-                let node = context.borrow().node;
-                self.offscreen_object(node)
-                    .unwrap_or_else(|| self.node_value(node))
-            }
-            "fillStyle" | "strokeStyle" => {
-                let context = context.borrow();
-                let paint = match property {
-                    "fillStyle" => &context.state.fill_style,
-                    _ => &context.state.stroke_style,
-                };
-                match paint {
-                    Paint::Color(color) => Value::String(color_css(*color).into()),
-                    Paint::Gradient(_, object) | Paint::Pattern(_, object) => object.clone(),
-                }
-            }
-            "lineDashOffset" => Value::Number(context.borrow().state.dash_offset.into()),
-            "shadowColor" => Value::String(color_css(context.borrow().state.shadow_color).into()),
-            "shadowBlur" => Value::Number(context.borrow().state.shadow_blur.into()),
-            "shadowOffsetX" => Value::Number(context.borrow().state.shadow_offset.0.into()),
-            "shadowOffsetY" => Value::Number(context.borrow().state.shadow_offset.1.into()),
-            "font" => Value::String(context.borrow().state.font.0.to_string().into()),
-            "textAlign" => Value::String(context.borrow().state.text_align.into()),
-            "textBaseline" => Value::String(context.borrow().state.text_baseline.into()),
-            "direction" => Value::String(context.borrow().state.direction.into()),
-            "globalCompositeOperation" => {
-                let composite = context.borrow().state.composite;
-                let name = Composite::NAMES
-                    .iter()
-                    .find(|(_, other)| *other == composite);
-                Value::String(name.map_or("source-over", |(name, _)| name).into())
-            }
-            "lineWidth" => Value::Number(context.borrow().state.line_width.into()),
-            "miterLimit" => Value::Number(context.borrow().state.miter_limit.into()),
-            "globalAlpha" => Value::Number(context.borrow().state.alpha.into()),
-            "lineCap" => Value::String(
-                match context.borrow().state.cap {
-                    LineCap::Butt => "butt",
-                    LineCap::Round => "round",
-                    LineCap::Square => "square",
-                }
-                .into(),
-            ),
-            "lineJoin" => Value::String(
-                match context.borrow().state.join {
-                    LineJoin::Miter => "miter",
-                    LineJoin::Round => "round",
-                    LineJoin::Bevel => "bevel",
-                }
-                .into(),
-            ),
-            "imageSmoothingEnabled" => Value::Bool(context.borrow().smoothing_enabled),
-            "imageSmoothingQuality" => {
-                Value::String(context.borrow().smoothing_quality.name().into())
-            }
-            _ => Value::Undefined,
-        })
     }
 
     // the fonts the page lays out with, or the built-in face where there is no page
@@ -2183,8 +2272,36 @@ impl ScriptRuntime {
         context.paint(coverage, paint);
     }
 
+    fn set_canvas_attribute(
+        &mut self,
+        context: &CanvasContextHandle,
+        name: &str,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        match name {
+            "imageSmoothingEnabled" => context.borrow_mut().smoothing_enabled = value.truthy(),
+            "lineWidth" | "miterLimit" | "lineDashOffset" | "globalAlpha" | "shadowBlur"
+            | "shadowOffsetX" | "shadowOffsetY" => {
+                let number = self.coerce_number(value)? as f32;
+                context.borrow_mut().set_drawing_property(name, "", number);
+            }
+            _ if self.set_canvas_gradient(context, name, &value) => {}
+            _ => {
+                let text = self.coerce_string(value)?;
+                if name == "imageSmoothingQuality" {
+                    Self::set_canvas_smoothing_quality(context, &text);
+                } else {
+                    context
+                        .borrow_mut()
+                        .set_drawing_property(name, &text, f32::NAN);
+                }
+            }
+        }
+        Ok(())
+    }
+
     // a fill or stroke style given as a gradient the context made; anything else is a colour
-    pub(super) fn set_canvas_gradient(
+    fn set_canvas_gradient(
         &mut self,
         context: &CanvasContextHandle,
         property: &str,
@@ -2325,7 +2442,7 @@ impl ScriptRuntime {
     }
 
     // an enum attribute ignores a value outside its set, as webidl has it
-    pub(super) fn set_canvas_smoothing_quality(context: &CanvasContextHandle, value: &str) {
+    fn set_canvas_smoothing_quality(context: &CanvasContextHandle, value: &str) {
         let quality = match value {
             "low" => Smoothing::Low,
             "medium" => Smoothing::Medium,
@@ -2335,7 +2452,7 @@ impl ScriptRuntime {
         context.borrow_mut().smoothing_quality = quality;
     }
 
-    pub(super) fn call_canvas_method(
+    fn call_canvas_method(
         &mut self,
         context: &CanvasContextHandle,
         name: &str,
@@ -3475,6 +3592,60 @@ fn gradient_object(gradient: GradientHandle) -> Value {
     )])
 }
 
+fn canvas_attribute(context: &CanvasContextHandle, name: &str) -> Value {
+    match name {
+        "fillStyle" | "strokeStyle" => {
+            let context = context.borrow();
+            let paint = match name {
+                "fillStyle" => &context.state.fill_style,
+                _ => &context.state.stroke_style,
+            };
+            match paint {
+                Paint::Color(color) => Value::String(color_css(*color).into()),
+                Paint::Gradient(_, object) | Paint::Pattern(_, object) => object.clone(),
+            }
+        }
+        "lineDashOffset" => Value::Number(context.borrow().state.dash_offset.into()),
+        "shadowColor" => Value::String(color_css(context.borrow().state.shadow_color).into()),
+        "shadowBlur" => Value::Number(context.borrow().state.shadow_blur.into()),
+        "shadowOffsetX" => Value::Number(context.borrow().state.shadow_offset.0.into()),
+        "shadowOffsetY" => Value::Number(context.borrow().state.shadow_offset.1.into()),
+        "font" => Value::String(context.borrow().state.font.0.to_string().into()),
+        "textAlign" => Value::String(context.borrow().state.text_align.into()),
+        "textBaseline" => Value::String(context.borrow().state.text_baseline.into()),
+        "direction" => Value::String(context.borrow().state.direction.into()),
+        "globalCompositeOperation" => {
+            let composite = context.borrow().state.composite;
+            let known = Composite::NAMES
+                .iter()
+                .find(|(_, other)| *other == composite);
+            Value::String(known.map_or("source-over", |(name, _)| name).into())
+        }
+        "lineWidth" => Value::Number(context.borrow().state.line_width.into()),
+        "miterLimit" => Value::Number(context.borrow().state.miter_limit.into()),
+        "globalAlpha" => Value::Number(context.borrow().state.alpha.into()),
+        "lineCap" => Value::String(
+            match context.borrow().state.cap {
+                LineCap::Butt => "butt",
+                LineCap::Round => "round",
+                LineCap::Square => "square",
+            }
+            .into(),
+        ),
+        "lineJoin" => Value::String(
+            match context.borrow().state.join {
+                LineJoin::Miter => "miter",
+                LineJoin::Round => "round",
+                LineJoin::Bevel => "bevel",
+            }
+            .into(),
+        ),
+        "imageSmoothingEnabled" => Value::Bool(context.borrow().smoothing_enabled),
+        "imageSmoothingQuality" => Value::String(context.borrow().smoothing_quality.name().into()),
+        _ => Value::Undefined,
+    }
+}
+
 fn image_data_object(width: u32, height: u32, data: Vec<u8>) -> Value {
     let length = data.len();
     plain_object([
@@ -4188,6 +4359,64 @@ mod tests {
         assert_eq!(
             document.text_content(status),
             "10px sans-serif|start|alphabetic|ltr|bold 20px Arial|start|middle|true|true|0|number|true|bold 20px Arial"
+        );
+    }
+
+    #[test]
+    fn a_2d_context_is_an_object_that_keeps_its_canvas_and_frees_with_it() {
+        let document = crate::dom::Document::parse("<html><body></body></html>").unwrap();
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document);
+        runtime
+            .execute(
+                r##"
+                const P = CanvasRenderingContext2D.prototype;
+                const calls = [];
+                const { save } = P;
+                P.save = function () { calls.push("save"); return save.call(this); };
+                const fill = Object.getOwnPropertyDescriptor(P, "fillStyle");
+                Object.defineProperty(P, "fillStyle", {
+                    ...fill,
+                    set(value) { calls.push(value); fill.set.call(this, value); },
+                });
+                globalThis.held = (() => {
+                    const canvas = document.createElement("canvas");
+                    canvas.id = "mine";
+                    const context = canvas.getContext("2d");
+                    context.save();
+                    context.fillStyle = "red";
+                    context.fillStyle = context.createLinearGradient(0, 0, 1, 0);
+                    context.mark = 7;
+                    return context;
+                })();
+                const thrown = [];
+                for (const bad of [() => P.restore.call({}), () => P.lineWidth]) {
+                    try { bad(); } catch (error) { thrown.push(error.name); }
+                }
+                globalThis.seen = [held.constructor.name, calls.slice(0, 2), thrown, Object.keys(held),
+                    new OffscreenCanvas(1, 1).getContext("2d").constructor.name].join(" ");
+                document.createElement("canvas").getContext("2d").canvas.foo = 1;
+                "##,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            runtime.collect_garbage();
+            runtime.collect_detached_nodes();
+        }
+        assert_eq!(runtime.canvas_contexts.len(), 1);
+        runtime
+            .execute(
+                r#"
+                const { canvas } = held;
+                canvas.width = 3;
+                document.body.title = [seen, canvas.id, canvas.getContext("2d") === held, held.mark, held.fillStyle].join("|");
+                "#,
+            )
+            .unwrap();
+        let body = runtime.document.borrow().body().unwrap();
+        assert_eq!(
+            runtime.document.borrow().attribute(body, "title").unwrap(),
+            "CanvasRenderingContext2D save,red TypeError,TypeError mark OffscreenCanvasRenderingContext2D|mine|true|7|#000000"
         );
     }
 

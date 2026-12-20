@@ -317,6 +317,7 @@ pub(super) enum ObjectClass {
     DurationFormat(Rc<super::durationformat::DurationOptions>),
     // an OffscreenCanvas and the canvas element it keeps alive
     Offscreen(super::ElementHandle),
+    Canvas2d(Rc<super::canvas::Context2d>),
     UrlPattern(Rc<super::urlpattern::UrlPattern>),
     // an XPathResult, XPathExpression or XPathEvaluator
     XPath(Rc<super::xpath::XPathObject>),

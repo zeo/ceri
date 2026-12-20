@@ -96,13 +96,6 @@ impl ScriptRuntime {
     }
 
     // the OffscreenCanvas a context's canvas element stands behind, for context.canvas
-    pub(super) fn offscreen_object(&self, node: NodeId) -> Option<Value> {
-        self.offscreen_canvases
-            .get(&node)
-            .and_then(super::object::ObjectWeak::upgrade)
-            .map(Value::Object)
-    }
-
     fn offscreen_size(&mut self, value: Value) -> Result<u32, ScriptError> {
         let number = self.coerce_number(value)?;
         if !number.is_finite() || number < 0.0 || number > f64::from(u32::MAX) {
@@ -138,7 +131,6 @@ impl ScriptRuntime {
             Some(prototype),
             ObjectClass::Offscreen(handle),
         ));
-        self.offscreen_canvases.insert(node, object.downgrade());
         Ok(Value::Object(object))
     }
 
@@ -182,7 +174,7 @@ impl ScriptRuntime {
                 let kind = self.coerce_string(first)?;
                 Ok(match kind.as_str() {
                     "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
-                        Value::CanvasContext(self.canvas_context(node))
+                        self.canvas_context_object(this.clone(), node)
                     }
                     "webgl" | "webgl2" => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);

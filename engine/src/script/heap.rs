@@ -1839,7 +1839,6 @@ impl Tracer {
             | Value::WorkerConstructor
             | Value::CacheStorage(_)
             | Value::Cache(_)
-            | Value::CanvasContext(_)
             | Value::IndexedDbNameList(_) => {}
             Value::IndexedDbFactory(storage) => self.trace_storage(storage),
             Value::Object(handle) => self.mark_object(handle.clone()),
@@ -1978,7 +1977,6 @@ impl Tracer {
             | Builtin::HistoryBack
             | Builtin::HistoryForward
             | Builtin::HistoryGo
-            | Builtin::CanvasMethod(_)
             | Builtin::StorageClear(_)
             | Builtin::StorageGetItem(_)
             | Builtin::StorageKey(_)
@@ -2365,6 +2363,7 @@ impl Tracer {
                 }
             }
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
+            ObjectClass::Canvas2d(context) => context.trace(self),
             ObjectClass::WebGl(gl) => gl.trace(self),
             ObjectClass::Wasm(wasm_obj) => wasm_obj.trace(self),
             ObjectClass::WebGpu(gpu_obj) => gpu_obj.trace(self),
