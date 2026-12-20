@@ -1857,7 +1857,8 @@ impl<'a> Subject<'a> {
     }
 
     fn replaced(self) -> bool {
-        matches!(self.name(), "img" | "canvas" | "video" | "audio") || self.svg_root().is_some()
+        matches!(self.name(), "img" | "canvas" | "video" | "audio" | "iframe")
+            || self.svg_root().is_some()
     }
 
     // the node whose own state, such as a control value or focus, belongs to the box

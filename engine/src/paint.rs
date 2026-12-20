@@ -6000,7 +6000,10 @@ fn fades_without_layer(layout_box: &LayoutBox) -> bool {
             + usize::from(layout_box.background.alpha > 0)
             + layout_box.backgrounds.len()
             <= 1
-        && !matches!(layout_box.tag.as_str(), "img" | "canvas" | "video" | "svg")
+        && !matches!(
+            layout_box.tag.as_str(),
+            "img" | "canvas" | "video" | "svg" | "iframe"
+        )
         && layout_box.overflow == Overflow::Visible
 }
 
@@ -7942,6 +7945,15 @@ pub(crate) fn paint_subtree_image(
     );
     canvas.shift = origin;
     paint_box(&mut canvas, layout_box, &[], &[], None, (0.0, 0.0));
+    canvas_image(&canvas)
+}
+
+pub(crate) fn paint_frame_image(layout: &LayoutDocument, scale: f32) -> Image {
+    let canvas = paint_frame(layout, &[], scale, false, Color::transparent());
+    canvas_image(&canvas)
+}
+
+fn canvas_image(canvas: &Canvas) -> Image {
     let w = canvas.width();
     let h = canvas.height();
     let pixels = canvas
@@ -8192,7 +8204,10 @@ fn can_split_rect_or_text(layout_box: &LayoutBox, depth: usize) -> bool {
         && layout_box.radii == SQUARE_CORNERS
         && !layout_box.overflow.clips()
         && !layout_box.is_document()
-        && !matches!(layout_box.tag.as_str(), "img" | "canvas" | "video")
+        && !matches!(
+            layout_box.tag.as_str(),
+            "img" | "canvas" | "video" | "iframe"
+        )
         && is_plain_square_solid_border(&layout_box.border)
 }
 
@@ -11603,10 +11618,12 @@ fn paint_box_surface_with_runs(
     {
         paint_shadow(canvas, shadow, outer, surface, opacity, clip);
     }
-    if matches!(layout_box.tag.as_str(), "img" | "canvas" | "video")
-        && let Some(layer) = images
-            .iter()
-            .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
+    if matches!(
+        layout_box.tag.as_str(),
+        "img" | "canvas" | "video" | "iframe"
+    ) && let Some(layer) = images
+        .iter()
+        .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
     {
         // the object fits the unsnapped box, as layout places it, before its rect snaps
         let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
@@ -11616,16 +11633,7 @@ fn paint_box_surface_with_runs(
             width: padding_box.width,
             height: padding_box.height,
         };
-        let mut fitted = fitted_placement(
-            content,
-            &layer.image,
-            layout_box.object_fit,
-            layout_box.object_position.as_deref().copied(),
-            layout_box.font_size,
-        );
-        if layout_box.tag == "video" {
-            fitted = whole_sized(fitted, canvas.scale);
-        }
+        let fitted = replaced_placement(layout_box, content, &layer.image, canvas.scale);
         paint_image(
             canvas,
             ImageDraw {
@@ -12227,10 +12235,12 @@ fn paint_box_surface_multi(
         }
         out
     };
-    if matches!(layout_box.tag.as_str(), "img" | "canvas" | "video")
-        && let Some(layer) = images
-            .iter()
-            .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
+    if matches!(
+        layout_box.tag.as_str(),
+        "img" | "canvas" | "video" | "iframe"
+    ) && let Some(layer) = images
+        .iter()
+        .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
     {
         let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
         let content = Rect {
@@ -12239,16 +12249,7 @@ fn paint_box_surface_multi(
             width: padding_box.width,
             height: padding_box.height,
         };
-        let mut fitted = fitted_placement(
-            content,
-            &layer.image,
-            layout_box.object_fit,
-            layout_box.object_position.as_deref().copied(),
-            layout_box.font_size,
-        );
-        if layout_box.tag == "video" {
-            fitted = whole_sized(fitted, canvas.scale);
-        }
+        let fitted = replaced_placement(layout_box, content, &layer.image, canvas.scale);
         let placement = canvas.snap_rect(fitted);
         for &clip in content_clips.as_slice() {
             paint_image(
@@ -13960,6 +13961,24 @@ fn whole_sized(rect: Rect, scale: f32) -> Rect {
         width: (rect.width * scale).round() / scale,
         height: (rect.height * scale).round() / scale,
         ..rect
+    }
+}
+
+fn replaced_placement(layout: &LayoutBox, content: Rect, image: &Image, scale: f32) -> Rect {
+    if layout.tag == "iframe" {
+        return content;
+    }
+    let fitted = fitted_placement(
+        content,
+        image,
+        layout.object_fit,
+        layout.object_position.as_deref().copied(),
+        layout.font_size,
+    );
+    if layout.tag == "video" {
+        whole_sized(fitted, scale)
+    } else {
+        fitted
     }
 }
 

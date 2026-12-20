@@ -4645,7 +4645,19 @@ impl Browser {
             return;
         }
         let mut images = Vec::with_capacity(sources.len());
-        for (node, background) in sources {
+        let mut frame_pixels = crate::image::MAX_RASTER_PIXELS;
+        for (element, background) in sources {
+            let node = element.node;
+            if background.is_none() && element.tag == "iframe" {
+                if let Some(image) = self.frame_image(page, document, element, &mut frame_pixels) {
+                    images.push(ImageLayer {
+                        node,
+                        image: Arc::new(image),
+                        background,
+                    });
+                }
+                continue;
+            }
             let reference = match background {
                 Some(source) => crate::image::image_source_url(source).map(|url| url.to_string()),
                 None if page.runtime.image_deferred(node) => None,
@@ -4670,6 +4682,70 @@ impl Browser {
         if layout.images != images {
             Rc::make_mut(layout).images = images;
         }
+    }
+
+    fn frame_image(
+        &self,
+        page: &Page,
+        parent: &Document,
+        element: &crate::layout::LayoutBox,
+        remaining: &mut usize,
+    ) -> Option<Image> {
+        let border = element.border.widths;
+        let viewport = Size {
+            width: element.rect.width - border.left - border.right,
+            height: element.rect.height - border.top - border.bottom,
+        };
+        if !element.visible || viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return None;
+        }
+        let scale = crate::font::device_scale();
+        let width = (viewport.width.max(1.0) * scale).ceil() as u32;
+        let height = (viewport.height.max(1.0) * scale).ceil() as u32;
+        crate::image::check_dimensions(width, height).ok()?;
+        let available = remaining.checked_sub(width as usize * height as usize)?;
+        let mut document = match page.runtime.frame_paint_root(element.node) {
+            Some(root) => parent.snapshot_document(root),
+            // a sandboxed srcdoc has no document accessible to the parent
+            None => Document::parse(parent.attribute(element.node, "srcdoc")?).ok()?,
+        };
+        let mut policies = parent.content_security_policy().clone();
+        for policy in document.meta_policies() {
+            Rc::make_mut(&mut policies).add(&policy);
+        }
+        document.set_content_security_policy(policies.clone());
+        let mut sheets = Vec::new();
+        for source in sheet_sources(&document) {
+            let text = match &source.1 {
+                StylesheetSource::Cssom(text) => text,
+                StylesheetSource::Inline(text) => {
+                    let element = Initiator {
+                        nonce: source.0.as_deref(),
+                        parser_inserted: true,
+                    };
+                    if !policies.permits(policies.inline(Directive::StyleElem, text, element)) {
+                        continue;
+                    }
+                    text
+                }
+                StylesheetSource::External(_) => continue,
+            };
+            let text = sealed_sheet(text.clone());
+            sheets.push((source, text));
+        }
+        let css = join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
+        let (stylesheet, _) = page_sheet(&css, &sheets);
+        let state = StyleState {
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            color_scheme: self.preferences.color_scheme,
+            reduced_motion: self.preferences.reduced_motion,
+            forced_colors: self.preferences.forced_colors,
+            ..StyleState::default()
+        };
+        let layout = build_layout(&document, &stylesheet, viewport, &state);
+        *remaining = available;
+        Some(crate::paint::paint_frame_image(&layout, scale))
     }
 
     // decodes an image reference once per document, from data: URLs or app-origin resources
@@ -5802,17 +5878,20 @@ fn animated_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
     layers
 }
 
-fn collect_image_sources(
-    layout: &crate::layout::LayoutBox,
-    sources: &mut Vec<(NodeId, Option<crate::image::ImageSource>)>,
+fn collect_image_sources<'a>(
+    layout: &'a crate::layout::LayoutBox,
+    sources: &mut Vec<(
+        &'a crate::layout::LayoutBox,
+        Option<crate::image::ImageSource>,
+    )>,
 ) {
     for layer in layout.backgrounds.iter().chain(&layout.masks) {
         if let crate::css::LayerImage::Url(source) = layer.image {
-            sources.push((layout.node, Some(source)));
+            sources.push((layout, Some(source)));
         }
     }
-    if layout.tag == "img" {
-        sources.push((layout.node, None));
+    if matches!(layout.tag.as_str(), "img" | "iframe") {
+        sources.push((layout, None));
     }
     for child in &layout.children {
         collect_image_sources(child, sources);

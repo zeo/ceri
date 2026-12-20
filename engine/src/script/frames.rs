@@ -24,6 +24,7 @@ pub(super) struct FrameWindow {
     connection: u32,
     target: u32,
     url: &'static str,
+    loaded_at: u64,
     document: Option<ElementHandle>,
 }
 
@@ -252,6 +253,7 @@ impl ScriptRuntime {
                 connection,
                 target: id,
                 url: source.url(),
+                loaded_at: self.document.borrow().change_stamp(),
                 document,
             },
         );
@@ -275,6 +277,20 @@ impl ScriptRuntime {
         } else {
             Value::Object(frame.window.clone())
         })
+    }
+
+    pub(crate) fn frame_paint_root(&self, owner: NodeId) -> Option<NodeId> {
+        let frame = self.frame_windows.get(&owner)?;
+        let root = frame.document.as_ref()?.id;
+        if frame.url == "about:blank"
+            && self
+                .document
+                .borrow()
+                .unwritten_since(root, frame.loaded_at)
+        {
+            return None;
+        }
+        Some(root)
     }
 
     fn frame_owner(&self, root: NodeId) -> Option<NodeId> {

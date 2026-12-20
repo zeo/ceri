@@ -18330,6 +18330,92 @@ mod frame_windows {
     use super::*;
 
     #[test]
+    fn srcdoc_paints_in_its_own_viewport_and_updates_after_dom_edits() {
+        let mut host = open_host(
+            r##"
+            <style>
+              body { margin: 0; background: #eeddcc }
+              iframe { display: block; border: 3px solid #123456; width: 80px; height: 50px }
+              div { background: black !important }
+            </style>
+            <iframe srcdoc="<style>html{overflow:hidden}body{margin:0}div{width:140px;height:40px;background:red}
+              @media(max-width:90px){div{background:#008844}}</style><div></div>"></iframe>
+        "##,
+            VIEWPORT,
+        );
+        let frame = render_frame(&mut host);
+        assert_eq!(pixel_at(&frame, 10, 10), [0, 136, 68, 255]);
+        assert_eq!(pixel_at(&frame, 82, 10), [0, 136, 68, 255]);
+        assert_eq!(pixel_at(&frame, 84, 10), [18, 52, 86, 255]);
+        assert_eq!(pixel_at(&frame, 87, 10), [238, 221, 204, 255]);
+        assert_eq!(pixel_at(&frame, 10, 48), [238, 221, 204, 255]);
+        host.evaluate("document.querySelector('iframe').style.width = '100px'")
+            .unwrap();
+        let resized = render_frame(&mut host);
+        assert_eq!(pixel_at(&resized, 10, 10), [255, 0, 0, 255]);
+        host.evaluate(
+            r##"
+            const f = document.querySelector("iframe");
+            f.contentDocument.querySelector("div").style.background = "#3344bb";
+        "##,
+        )
+        .unwrap();
+        let edited = render_frame(&mut host);
+        assert_eq!(pixel_at(&edited, 10, 10), [51, 68, 187, 255]);
+        host.evaluate("f.srcdoc = '<style>body{background:#ee11cc}</style>'")
+            .unwrap();
+        let navigated = render_frame(&mut host);
+        assert_eq!(pixel_at(&navigated, 10, 10), [238, 17, 204, 255]);
+    }
+
+    #[test]
+    fn sandboxed_srcdoc_paints_without_exposing_its_document() {
+        let mut host = open_host(
+            r##"
+            <style>body{margin:0}iframe{display:block;border:0}</style>
+            <iframe sandbox srcdoc="<style>body{background:#8050c0}</style>"></iframe>
+        "##,
+            VIEWPORT,
+        );
+        let frame = render_frame(&mut host);
+        assert_eq!(pixel_at(&frame, 16, 16), [128, 80, 192, 255]);
+        assert!(host.evaluate("frames[0].frameElement").is_err());
+        assert_eq!(
+            host.evaluate("document.querySelector('iframe').contentDocument === null")
+                .unwrap(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn blank_documents_paint_edits_and_respect_the_parent_style_policy() {
+        let mut host = open_host("<iframe></iframe>", VIEWPORT);
+        host.evaluate(
+            r##"
+            const doc = document.querySelector("iframe").contentDocument;
+            doc.body.style.background = "#4080e0";
+        "##,
+        )
+        .unwrap();
+        assert_eq!(
+            pixel_at(&render_frame(&mut host), 20, 20),
+            [64, 128, 224, 255]
+        );
+
+        let mut restricted = open_host(
+            r##"
+            <meta http-equiv="Content-Security-Policy" content="style-src 'none'">
+            <iframe srcdoc="<style>body{background:blue}</style><body style='background:red'>"></iframe>
+        "##,
+            VIEWPORT,
+        );
+        assert_eq!(
+            pixel_at(&render_frame(&mut restricted), 20, 20),
+            [255, 255, 255, 255]
+        );
+    }
+
+    #[test]
     fn connected_frames_have_their_own_window_and_document() {
         let mut host = open_host(
             r#"<iframe name="child" srcdoc="<title>inside</title><p id='text'>child</p>"></iframe>"#,

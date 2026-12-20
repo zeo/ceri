@@ -1097,6 +1097,37 @@ impl Document {
         Ok(root)
     }
 
+    // layout needs an independent root, without serializing script edits back to markup
+    pub(crate) fn snapshot_document(&self, root: NodeId) -> Self {
+        let mut document = Self::new();
+        let mut pending = vec![(root, document.root)];
+        while let Some((parent, copy)) = pending.pop() {
+            for &child in self.children(parent) {
+                let kind = self
+                    .kind(child)
+                    .expect("an attached child has a node")
+                    .clone();
+                let node = document.allocate_inner(kind, false);
+                document.append_raw(copy, node);
+                if let Some(rules) = self.sheet_rules.get(&child) {
+                    document.sheet_rules.insert(node, rules.clone());
+                }
+                if self.disabled_sheets.contains(&child) {
+                    document.disabled_sheets.insert(node);
+                }
+                if let Some(&shadow) = self.shadow_roots.get(&child)
+                    && let Some(target) = document.attach_shadow(node, self.shadow_hosts[&shadow].1)
+                {
+                    pending.push((shadow, target));
+                }
+                if !self.children(child).is_empty() {
+                    pending.push((child, node));
+                }
+            }
+        }
+        document
+    }
+
     // parses markup into a new fragment of this document
     pub fn parse_fragment(&mut self, source: &str) -> Result<NodeId, ParseError> {
         let fragment = self.create_fragment();

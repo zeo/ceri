@@ -10,7 +10,7 @@ const MAX_IMAGE_DIMENSION: u32 = 2048;
 const MAX_IMAGE_PIXELS: usize = 4_000_000;
 // decoded raster images are larger than rasterized SVG, but still bounded before allocation
 const MAX_RASTER_DIMENSION: u32 = 16_384;
-const MAX_RASTER_PIXELS: usize = 40_000_000;
+pub(crate) const MAX_RASTER_PIXELS: usize = 40_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Image {
