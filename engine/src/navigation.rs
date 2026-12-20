@@ -5634,7 +5634,6 @@ fn load_web_fonts(
             Some(fetcher) => fonts.add_lazy_web_face(
                 &rule.family,
                 rule.used_for,
-                rule.italic,
                 rule.ranges.clone(),
                 Rc::new(move || resolve(&*fetcher)),
             ),
@@ -5643,15 +5642,11 @@ fn load_web_fonts(
                 let (family, ranges) = (&rule.family, rule.ranges.clone());
                 match resolve(&fetch) {
                     Some(face) => {
-                        fonts.add_web_face(family, rule.used_for, rule.italic, ranges, face);
+                        fonts.add_web_face(family, rule.used_for, ranges, face);
                     }
-                    None => fonts.add_lazy_web_face(
-                        family,
-                        rule.used_for,
-                        rule.italic,
-                        ranges,
-                        Rc::new(|| None),
-                    ),
+                    None => {
+                        fonts.add_lazy_web_face(family, rule.used_for, ranges, Rc::new(|| None))
+                    }
                 }
             }
         }
@@ -5667,8 +5662,8 @@ fn add_script_fonts(document: &Document, inputs: &mut LayoutInputs) {
             crate::font::FaceRange {
                 weights: font.weights,
                 stretch: None,
+                italic: font.italic,
             },
-            font.italic,
             Vec::new(),
             font.face.clone(),
         );

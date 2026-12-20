@@ -839,6 +839,68 @@ pub fn rasterize_stroke(
     coverage_bitmap(&segments)
 }
 
+// how far a synthetic bold moves each edge out, as skia thickens text: from a 48th of the size
+// at 9px and below to a 64th at 36px and above
+fn bold_growth(size: f32) -> f32 {
+    let along = ((size - 9.0) / 27.0).clamp(0.0, 1.0);
+    size * (1.0 / 48.0 + along * (1.0 / 64.0 - 1.0 / 48.0))
+}
+
+// the outline with every edge moved outwards, meeting in miters except at the sharpest corners
+fn rasterize_bold(
+    outline: &Outline,
+    scale: f32,
+    subpixel_x: f32,
+    growth: f32,
+) -> Option<GlyphBitmap> {
+    let contours: Vec<Vec<Segment>> = outline
+        .contours
+        .iter()
+        .map(|contour| {
+            let mut path = Vec::new();
+            flatten_contour(contour, scale, subpixel_x, &mut path);
+            path.retain(|(from, to)| from != to);
+            path
+        })
+        .collect();
+    // a hole winds against the contour around it, so one side is outwards for both
+    let area: f32 = contours
+        .iter()
+        .flatten()
+        .map(|(from, to)| from.0 * to.1 - to.0 * from.1)
+        .sum();
+    let growth = growth.copysign(area);
+    let mut segments = Vec::new();
+    for contour in &contours {
+        let normals: Vec<(f32, f32)> = contour
+            .iter()
+            .map(|(from, to)| {
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                let length = dx.hypot(dy);
+                (dy / length, -dx / length)
+            })
+            .collect();
+        let mut points = Vec::with_capacity(contour.len());
+        for (index, &(corner, _)) in contour.iter().enumerate() {
+            let before = normals[(index + normals.len() - 1) % normals.len()];
+            let after = normals[index];
+            let spread = 1.0 + before.0 * after.0 + before.1 * after.1;
+            let moved =
+                |normal: (f32, f32), by: f32| (corner.0 + normal.0 * by, corner.1 + normal.1 * by);
+            // a miter reaches 4 times the growth where the spread is an eighth
+            if spread >= 0.125 {
+                let middle = (before.0 + after.0, before.1 + after.1);
+                points.push(moved(middle, growth / spread));
+            } else {
+                points.extend([moved(before, growth), moved(after, growth)]);
+            }
+        }
+        let next = points.iter().copied().cycle().skip(1);
+        segments.extend(points.iter().copied().zip(next));
+    }
+    coverage_bitmap(&segments)
+}
+
 // winds every polygon the same way, so where they overlap their coverage adds up instead of
 // cancelling
 pub(crate) fn push_polygon(segments: &mut Vec<Segment>, points: &[(f32, f32)]) {
@@ -1545,18 +1607,18 @@ fn range_contains(ranges: &[(u32, u32)], character: char) -> bool {
 
 type PrimaryFace = (Rc<FontFace>, FaceRange);
 
-// the weights and the widths a face is used for, all it can draw where none are given
+// the weights, widths and slant a face is used for, all it can draw where none are given
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FaceRange {
     pub(crate) weights: Option<(u16, u16)>,
     pub(crate) stretch: Option<(u16, u16)>,
+    pub(crate) italic: bool,
 }
 
 // a face loaded from an @font-face rule, for one family, range of weights and widths, and slant
 struct WebFace {
     family: String,
     used_for: FaceRange,
-    italic: bool,
     // code point ranges the face is used for, all of them when empty
     ranges: Rc<[(u32, u32)]>,
     source: FaceSource,
@@ -1589,7 +1651,7 @@ impl WebFace {
         (
             other_side > 0,
             wider.max(narrower),
-            self.italic != style.italic,
+            self.used_for.italic != style.italic,
             light
                 .saturating_sub(style.weight)
                 .max(style.weight.saturating_sub(heavy)),
@@ -1624,12 +1686,15 @@ pub(crate) struct ChosenFace {
 }
 
 impl ChosenFace {
-    // a variable face draws at the instance the style picks within what it is used for
+    // a variable face draws at the instance the style picks within what it is used for, and a
+    // face is taken to be as bold and as slanted as its @font-face rule says it is
     fn new(face: &Rc<FontFace>, style: FontStyle, used_for: FaceRange) -> Self {
         let face = face.instance(style, used_for);
         Self {
-            synthetic_bold: style.weight >= 600 && face.weight() <= 500,
-            synthetic_italic: style.italic && !face.is_italic(),
+            synthetic_bold: style.weight >= 600
+                && face.weight() < 600
+                && used_for.weights.is_none_or(|(_, heaviest)| heaviest < 600),
+            synthetic_italic: style.italic && !face.is_italic() && !used_for.italic,
             face,
         }
     }
@@ -1748,11 +1813,10 @@ impl FontSet {
         &self,
         family: &str,
         used_for: FaceRange,
-        italic: bool,
         ranges: Vec<(u32, u32)>,
         face: Rc<FontFace>,
     ) {
-        self.push_web_face(family, used_for, italic, ranges, FaceSource::Ready(face));
+        self.push_web_face(family, used_for, ranges, FaceSource::Ready(face));
     }
 
     // registers an @font-face rule whose bytes fetch and parse on first matching glyph
@@ -1760,14 +1824,12 @@ impl FontSet {
         &self,
         family: &str,
         used_for: FaceRange,
-        italic: bool,
         ranges: Vec<(u32, u32)>,
         loader: Rc<dyn Fn() -> Option<Rc<FontFace>>>,
     ) {
         self.push_web_face(
             family,
             used_for,
-            italic,
             ranges,
             FaceSource::Lazy(Rc::new(LazyWebFace {
                 loader,
@@ -1780,14 +1842,12 @@ impl FontSet {
         &self,
         family: &str,
         used_for: FaceRange,
-        italic: bool,
         ranges: Vec<(u32, u32)>,
         source: FaceSource,
     ) {
         self.web_faces.borrow_mut().push(WebFace {
             family: family.to_ascii_lowercase(),
             used_for,
-            italic,
             ranges: ranges.into(),
             source,
         });
@@ -2066,15 +2126,11 @@ impl FontSet {
                 let subpixel = f32::from(quarter) / 4.0;
                 if stroke > 0.0 {
                     rasterize_stroke(&outline, scale, subpixel, stroke)
+                } else if chosen.synthetic_bold {
+                    let growth = bold_growth(size * chosen.face.size_adjust);
+                    rasterize_bold(&outline, scale, subpixel, growth)
                 } else {
                     rasterize(&outline, scale, subpixel)
-                }
-            })
-            .map(|bitmap| {
-                if chosen.synthetic_bold && stroke <= 0.0 {
-                    embolden(bitmap, (size / 24.0).round().max(1.0) as usize)
-                } else {
-                    bitmap
                 }
             })
             .map(Rc::new);
@@ -2376,26 +2432,6 @@ fn oblique(mut outline: Outline) -> Outline {
         }
     }
     outline
-}
-
-// thickens a glyph to the right, as a synthetic bold does
-fn embolden(bitmap: GlyphBitmap, strength: usize) -> GlyphBitmap {
-    let width = bitmap.width + strength;
-    let mut coverage = vec![0_u8; width * bitmap.height];
-    for row in 0..bitmap.height {
-        for column in 0..bitmap.width {
-            let value = bitmap.coverage[row * bitmap.width + column];
-            for shift in 0..=strength {
-                let target = &mut coverage[row * width + column + shift];
-                *target = (*target).max(value);
-            }
-        }
-    }
-    GlyphBitmap {
-        width,
-        coverage,
-        ..bitmap
-    }
 }
 
 pub fn builtin_advance(size: f32) -> f32 {
@@ -2935,6 +2971,7 @@ pub(crate) mod tests {
         FaceRange {
             weights: Some((low, high)),
             stretch: None,
+            italic: false,
         }
     }
 
@@ -2999,8 +3036,8 @@ pub(crate) mod tests {
             None,
         );
         let variable = || Rc::new(FontFace::parse(synthetic_variable_font(false)).expect("font"));
-        fonts.add_web_face("Ranged", weights(400, 650), false, Vec::new(), variable());
-        fonts.add_web_face("Open", FaceRange::default(), false, Vec::new(), variable());
+        fonts.add_web_face("Ranged", weights(400, 650), Vec::new(), variable());
+        fonts.add_web_face("Open", FaceRange::default(), Vec::new(), variable());
         let ranged = intern_font_stack("Ranged");
         let open = intern_font_stack("Open");
         // 900 clamps to 650, halfway up the axis, and draws without synthetic bold
@@ -3021,6 +3058,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_face_is_as_bold_and_slanted_as_its_rule_says() {
+        let italic = FontStyle {
+            italic: true,
+            ..weight(700)
+        };
+        let synthetic = |used_for| {
+            let chosen = ChosenFace::new(&Rc::new(fixture("ceri-test.ttf")), italic, used_for);
+            (chosen.synthetic_bold, chosen.synthetic_italic)
+        };
+        assert_eq!(synthetic(FaceRange::default()), (true, true));
+        assert_eq!(synthetic(weights(100, 1000)), (false, true));
+        assert_eq!(synthetic(weights(600, 600)), (false, true));
+        assert_eq!(synthetic(weights(100, 550)), (true, true));
+        let slanted = FaceRange {
+            italic: true,
+            ..FaceRange::default()
+        };
+        assert_eq!(synthetic(slanted), (true, false));
+    }
+
+    #[test]
     fn font_stretch_picks_the_wdth_axis_and_the_nearest_face() {
         let fonts = FontSet::new(
             Rc::new(FontFace::parse(synthetic_font()).expect("font")),
@@ -3030,9 +3088,10 @@ pub(crate) mod tests {
             let used_for = FaceRange {
                 weights: None,
                 stretch,
+                italic: false,
             };
             let face = Rc::new(FontFace::parse(font).expect("font"));
-            fonts.add_web_face(family, used_for, false, Vec::new(), face);
+            fonts.add_web_face(family, used_for, Vec::new(), face);
         };
         let axis = || synthetic_axis_font(b"wdth", [75, 100, 125], false);
         let width = |family, stretch| {
@@ -3157,7 +3216,14 @@ pub(crate) mod tests {
         let thin = fonts
             .glyph_bitmap(&regular, glyph, 20.0, 0.0, 0.0)
             .expect("A");
-        assert_eq!(thick.width, thin.width + 1);
+        // every edge moves out by 0.37 of a pixel, so a pixel row or column joins on each side
+        assert_eq!((thick.left, thick.top), (thin.left - 1, thin.top - 1));
+        assert_eq!(
+            (thick.width, thick.height),
+            (thin.width + 2, thin.height + 2)
+        );
+        let edge = thick.coverage[thick.width * 5];
+        assert!((90..=100).contains(&edge), "{edge}");
     }
 
     #[test]
@@ -3422,7 +3488,6 @@ pub(crate) mod tests {
         fonts.add_lazy_web_face(
             "Lazy Face",
             weights(400, 400),
-            false,
             vec![(0x0400, 0x04ff)],
             Rc::new(move || {
                 cyrillic_count.set(cyrillic_count.get() + 1);
@@ -3432,7 +3497,6 @@ pub(crate) mod tests {
         fonts.add_lazy_web_face(
             "Lazy Face",
             weights(400, 400),
-            false,
             vec![(0x0000, 0x00ff)],
             Rc::new(move || {
                 latin_count.set(latin_count.get() + 1);
@@ -3461,7 +3525,6 @@ pub(crate) mod tests {
         fonts.add_lazy_web_face(
             "Missing Face",
             weights(400, 400),
-            false,
             Vec::new(),
             Rc::new(move || {
                 count.set(count.get() + 1);

@@ -21390,7 +21390,6 @@ pub(crate) struct FontFaceRule {
     // in order of preference, with formats this engine cannot read left out
     pub(crate) sources: Vec<FontFaceSource>,
     pub(crate) used_for: crate::font::FaceRange,
-    pub(crate) italic: bool,
     pub(crate) ranges: Vec<(u32, u32)>,
     pub(crate) adjust: crate::font::FaceAdjust,
     // the other descriptors as written, which document.fonts gives back
@@ -21468,7 +21467,11 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
         });
     let italic = value("font-style").is_some_and(|style| {
         let style = style.trim().to_ascii_lowercase();
-        style.starts_with("italic") || style.starts_with("oblique")
+        // an oblique of less than its default angle is not slanted enough to stand for italic
+        let angle = style.split_whitespace().next_back();
+        let angle = angle.and_then(|angle| angle.strip_suffix("deg")?.parse::<f32>().ok());
+        style.starts_with("italic")
+            || style.starts_with("oblique") && angle.is_none_or(|angle| angle >= 14.0)
     });
     let ranges = value("unicode-range").map_or_else(Vec::new, parse_unicode_ranges);
     let share = |name: &str| value(name).and_then(font_face_share);
@@ -21490,8 +21493,11 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
     Some(FontFaceRule {
         family,
         sources,
-        used_for: crate::font::FaceRange { weights, stretch },
-        italic,
+        used_for: crate::font::FaceRange {
+            weights,
+            stretch,
+            italic,
+        },
         ranges,
         adjust: crate::font::FaceAdjust {
             size: share("size-adjust"),
