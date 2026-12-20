@@ -24,7 +24,7 @@ pub struct Canvas {
     width: u32,
     height: u32,
     scale: f32,
-    background: Color,
+    pub(crate) background: Color,
     // every pixel is opaque, so text can blend per subpixel; skia drops to grayscale in layers
     opaque: bool,
     pixels: Vec<u8>,
@@ -7888,11 +7888,10 @@ pub(crate) fn paint_with_canvases(
     scale: f32,
     planes: bool,
 ) -> Canvas {
-    paint_frame(document, canvases, scale, planes, BASE)
+    paint_frame(document, canvases, scale, planes, document.canvas_base)
 }
 
-// the whole frame over a base of its own: the white a page shows through where it paints
-// nothing, or nothing at all for a window the desktop shows through
+// transparent windows leave the desktop visible in place of the document's canvas colour
 pub(crate) fn paint_frame(
     document: &LayoutDocument,
     canvases: &[ImageLayer],
@@ -7971,7 +7970,8 @@ pub(crate) fn paint_subtree_image(
     }
 }
 
-pub(crate) const BASE: Color = Color::WHITE;
+#[cfg(test)]
+const BASE: Color = Color::WHITE;
 
 // what a frame has to paint again over the one before it
 #[derive(Debug, PartialEq)]
@@ -10511,16 +10511,20 @@ fn paint_non_context_subtree_multi(
     }
 }
 
-// the colour the canvas shows where nothing else paints: the root background's, over white
-pub(crate) fn canvas_color(root: &LayoutBox) -> [u8; 3] {
-    let Some(color) = canvas_background(root).map(|root| root.background) else {
-        return [255, 255, 255];
+pub(crate) fn canvas_color(document: &LayoutDocument) -> [u8; 3] {
+    let base = document.canvas_base;
+    let Some(color) = canvas_background(&document.root).map(|root| root.background) else {
+        return [base.red, base.green, base.blue];
     };
-    let over_white = |channel: u8| {
+    let over = |channel: u8, behind: u8| {
         let alpha = u32::from(color.alpha);
-        ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8
+        ((u32::from(channel) * alpha + u32::from(behind) * (255 - alpha)) / 255) as u8
     };
-    [color.red, color.green, color.blue].map(over_white)
+    [
+        over(color.red, base.red),
+        over(color.green, base.green),
+        over(color.blue, base.blue),
+    ]
 }
 
 fn canvas_background(root: &LayoutBox) -> Option<&LayoutBox> {
@@ -16675,7 +16679,7 @@ mod tests {
     }
 
     #[test]
-    fn the_canvas_color_is_the_root_background_over_white() {
+    fn the_canvas_color_is_the_root_background_over_the_used_scheme() {
         let color = |css: &str| {
             let document = Document::parse_markup("<html><body><p>x</p></body></html>")
                 .expect("document should parse");
@@ -16684,9 +16688,14 @@ mod tests {
                 width: 20.0,
                 height: 20.0,
             };
-            canvas_color(&crate::layout::layout(&document, &stylesheet, size).root)
+            canvas_color(&crate::layout::layout(&document, &stylesheet, size))
         };
         assert_eq!(color(""), [255, 255, 255]);
+        assert_eq!(color("html { color-scheme: dark }"), [18, 18, 18]);
+        assert_eq!(
+            color("html { color-scheme: dark; background: #fff8 }"),
+            [144, 144, 144]
+        );
         assert_eq!(color("html { background-color: #141414 }"), [20, 20, 20]);
         assert_eq!(
             color("body { background-color: rgba(0, 0, 0, 0.5) }"),
@@ -17031,6 +17040,7 @@ mod tests {
     fn prose_selection_highlight_covers_the_selected_glyph_span() {
         let document = LayoutDocument {
             environment: crate::css::layout_environment(),
+            canvas_base: Color::WHITE,
             viewport: Size {
                 width: 64.0,
                 height: 24.0,
@@ -17953,6 +17963,7 @@ mod tests {
     fn painting_changes_pixels_and_writes_a_ppm_header() {
         let document = LayoutDocument {
             environment: crate::css::layout_environment(),
+            canvas_base: Color::WHITE,
             viewport: Size {
                 width: 32.0,
                 height: 24.0,
@@ -18124,6 +18135,7 @@ mod tests {
     fn painting_textarea_selection_and_caret_use_line_offsets() {
         let mut document = LayoutDocument {
             environment: crate::css::layout_environment(),
+            canvas_base: Color::WHITE,
             viewport: Size {
                 width: 40.0,
                 height: 40.0,

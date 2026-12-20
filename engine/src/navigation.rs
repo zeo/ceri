@@ -4382,7 +4382,7 @@ impl Browser {
             .borrow()
             .as_ref()
             .map_or([255, 255, 255], |cached| {
-                crate::paint::canvas_color(&cached.layout.root)
+                crate::paint::canvas_color(&cached.layout)
             })
     }
 
@@ -4412,10 +4412,16 @@ impl Browser {
             .borrow()
             .as_ref()
             .map_or(0, |cached| cached.generation);
+        let base = if self.see_through {
+            crate::css::Color::transparent()
+        } else {
+            layout.canvas_base
+        };
         let mut painted = self.painted.borrow_mut();
         let reusable = |last: &Painted| {
             last.scale == device_pixel_ratio
                 && last.planes == planes
+                && last.canvas.background == base
                 && Rc::ptr_eq(&last.fonts, &self.fonts)
         };
         let scrolled = painted
@@ -4439,11 +4445,6 @@ impl Browser {
                 last.canvas.planes(),
             ),
             _ => crate::paint::Damage::Everything,
-        };
-        let base = if self.see_through {
-            crate::css::Color::transparent()
-        } else {
-            crate::paint::BASE
         };
         let (mut canvas, mut spare, behind) = match (damage, painted.take()) {
             (crate::paint::Damage::Nothing, Some(mut last)) => match scrolled {
@@ -12790,7 +12791,7 @@ bb</pre>
     #[test]
     fn a_see_through_frame_is_clear_where_the_page_paints_nothing() {
         let mut browser = Browser::new(bundle(
-            r##"<style>html, body { margin: 0; background: transparent; }
+            r##"<style>html, body { margin: 0; background: transparent; color-scheme: dark }
             div { position: absolute; left: 20px; top: 20px; width: 40px; height: 40px; background: red; }</style>
             <div id="box"></div>"##,
         ));

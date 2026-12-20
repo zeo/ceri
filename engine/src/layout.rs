@@ -516,6 +516,7 @@ impl PartialEq for LayoutFonts {
 pub struct LayoutDocument {
     pub viewport: Size,
     pub root: LayoutBox,
+    pub(crate) canvas_base: Color,
     pub(crate) images: Vec<ImageLayer>,
     // prose ranges to highlight, keyed by the DOM text node that owns the run
     pub(crate) prose_selections: Vec<ProseSpan>,
@@ -2617,6 +2618,7 @@ pub fn layout_with_state(
     };
     // the root element's scrollbar styles draw the viewport's bars
     let mut root_keeps_gutter = false;
+    let mut canvas_base = Color::WHITE;
     if let Some(html) = document.document_element() {
         let font_size = root_font;
         let style = stylesheet.style_for(Subject::new(document, html).style_context(
@@ -2629,6 +2631,7 @@ pub fn layout_with_state(
             },
             style_state,
         ));
+        canvas_base = style.color_scheme.canvas_colors(style_state).canvas;
         root_keeps_gutter = style.scrollbar_gutter || style.overflow_axes()[1] == Overflow::Scroll;
         // the viewport scrolls whatever the root's own overflow
         let style = Style {
@@ -2762,6 +2765,7 @@ pub fn layout_with_state(
     LayoutDocument {
         viewport,
         root,
+        canvas_base,
         images: Vec::new(),
         prose_selections: Vec::new(),
         fonts: Some(LayoutFonts(crate::font::active_fonts())),
@@ -19819,6 +19823,7 @@ fn paginate_document(
         LayoutDocument {
             viewport: page_box.size,
             root,
+            canvas_base: Color::WHITE,
             images: full.images.clone(),
             prose_selections: Vec::new(),
             fonts: full.fonts.clone(),

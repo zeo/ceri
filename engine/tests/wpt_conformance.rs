@@ -18331,6 +18331,89 @@ mod css_light_dark_and_color_scheme {
     use ceri_engine::{ColorScheme, UserPreferences};
 
     #[test]
+    fn default_text_tracks_the_root_scheme_across_preference_changes() {
+        let html = r#"<html><style>
+            html { color-scheme: light dark; background: light-dark(#eee, #222) }
+            body { margin: 0 }
+            p { margin: 0; width: 20px; height: 20px; background: currentColor }
+        </style><p id="text"></p></html>"#;
+        let mut host = open_host(html, VIEWPORT);
+        for (color_scheme, text, canvas) in [
+            (ColorScheme::Light, 0, 238),
+            (ColorScheme::Dark, 255, 34),
+            (ColorScheme::Light, 0, 238),
+        ] {
+            host.input(InputEvent::PreferencesChanged(UserPreferences {
+                color_scheme,
+                ..UserPreferences::default()
+            }))
+            .unwrap();
+            let frame = render_frame(&mut host);
+            assert_eq!(&pixel_at(&frame, 30, 30)[..3], &[canvas; 3]);
+            assert_eq!(&pixel_at(&frame, 10, 10)[..3], &[text; 3]);
+            let computed = host
+                .evaluate("getComputedStyle(document.getElementById('text')).color")
+                .unwrap();
+            assert_eq!(computed, format!("rgb({text}, {text}, {text})"));
+        }
+    }
+
+    #[test]
+    fn the_default_canvas_and_text_switch_together_only_for_opted_in_pages() {
+        let html = r#"<html><body style="margin: 0">
+            <div style="width: 20px; height: 20px; background: currentColor"></div>
+            </body></html>"#;
+        let mut host = open_host(html, VIEWPORT);
+        host.input(InputEvent::PreferencesChanged(UserPreferences {
+            color_scheme: ColorScheme::Dark,
+            ..UserPreferences::default()
+        }))
+        .unwrap();
+        for (style, text, canvas) in [
+            ("", 0, 255),
+            ("color-scheme: dark", 255, 18),
+            ("color-scheme: dark; color: black", 0, 18),
+            ("all: initial; color-scheme: dark; display: block", 255, 18),
+            ("color-scheme: light", 0, 255),
+        ] {
+            host.evaluate(&format!(
+                "document.documentElement.style.cssText = '{style}'"
+            ))
+            .unwrap();
+            let frame = render_frame(&mut host);
+            assert_eq!(&pixel_at(&frame, 10, 10)[..3], &[text; 3], "{style}");
+            assert_eq!(&pixel_at(&frame, 30, 30)[..3], &[canvas; 3], "{style}");
+        }
+    }
+
+    #[test]
+    fn canvas_text_is_initial_but_children_inherit_the_computed_color() {
+        assert_script_pass(
+            r#"<html><head><meta name="color-scheme" content="dark"></head>
+            <body><p id="child" style="color-scheme: light"></p><output id="out"></output>
+            <script>
+              const root = document.documentElement;
+              const child = document.getElementById("child");
+              const read = () => getComputedStyle(child).color;
+              const results = [read()];
+              child.style.color = "initial";
+              results.push(read());
+              child.style.color = "inherit";
+              root.style.color = "red";
+              results.push(read());
+              root.style.color = "initial";
+              results.push(read());
+              root.style.colorScheme = "light";
+              results.push(read());
+              const white = "rgb(255, 255, 255)", black = "rgb(0, 0, 0)";
+              const expected = [white, black, "rgb(255, 0, 0)", white, black];
+              document.getElementById("out").textContent =
+                results.join() === expected.join() ? "PASS" : results.join(" / ");
+            </script></body></html>"#,
+        );
+    }
+
+    #[test]
     fn light_dark_follows_user_preference_with_light_dark_scheme() {
         let html = r#"<style>
             * { margin: 0; padding: 0; }

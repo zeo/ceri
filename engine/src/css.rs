@@ -12577,6 +12577,10 @@ impl Stylesheet {
         keyword: &str,
         shareable: &mut bool,
     ) {
+        if property == "color" && keyword == "initial" {
+            style.color = style.color_scheme.canvas_colors(context.state).canvas_text;
+            return;
+        }
         let initial = || {
             Style::default_for(
                 "",
@@ -12768,6 +12772,10 @@ impl Stylesheet {
             values.retain(|&(_, other_rank, other_order, _, _)| {
                 (other_rank, other_order) > (rank, order)
             });
+            // resolve canvastext after any color-scheme that outranks the reset
+            if css_wide_keyword(value) == Some("initial") {
+                values.push((1, rank, order, "color", "initial"));
+            }
             sorted = false;
         }
         if !sorted && values.len() > 1 {
@@ -16579,6 +16587,13 @@ impl ColorSchemePref {
             Self::Dark | Self::OnlyDark => ColorScheme::Dark,
             Self::Both | Self::Normal => host,
         }
+    }
+
+    pub(crate) fn canvas_colors(self, state: &StyleState) -> SystemColors {
+        state.forced_colors.unwrap_or_else(|| match self {
+            Self::Normal => SystemColors::LIGHT,
+            _ => SystemColors::for_scheme(self.resolve(state.color_scheme)),
+        })
     }
 }
 
@@ -26479,7 +26494,7 @@ button, select, meter, progress, input[type="button" i], input[type="submit" i],
 [popover]:not(:popover-open):not(dialog[open]) { display: none }
 [popover]:popover-open { overlay: auto }
 :popover-open::backdrop { display: block; position: fixed; inset: 0; pointer-events: none !important; background-color: transparent }
-:root { view-transition-name: root }
+:root { color: initial; view-transition-name: root }
 ::view-transition { display: block; position: fixed; inset: 0; pointer-events: none }
 ::view-transition-group(*) { display: block; position: absolute; top: 0; left: 0; animation-duration: 0.25s; animation-fill-mode: both }
 ::view-transition-image-pair(*) { display: block; position: absolute; inset: 0; isolation: isolate; animation-duration: inherit; animation-fill-mode: inherit }
