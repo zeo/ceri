@@ -10549,22 +10549,24 @@ mod tests {
             r#"
             const a = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
             const active = ms.activeSourceBuffers;
+            let waited = false;
+            v.onwaiting = () => { waited = !v.paused; };
             v.onloadeddata = () => {
                 console.log('audio:' + [active.length, v.videoWidth]);
+                v.play();
                 const b = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
                 b.onupdateend = () => {
                     ms.endOfStream();
                     ms.removeSourceBuffer(a);
                     console.log('video:' + [active.length, active[0] === b, v.buffered.end(0)]);
-                    v.play();
                 };
                 b.appendBuffer(video);
             };
-            v.onended = () => console.log('end:' + [v.videoWidth, v.videoHeight, v.currentTime === ms.duration]);
+            v.onended = () => console.log('end:' + [waited, v.videoWidth, v.videoHeight, v.currentTime === ms.duration]);
             a.appendBuffer(audio);
         "#,
         );
-        assert_eq!(logs, ["audio:1,0", "video:1,true,1", "end:64,48,true"]);
+        assert_eq!(logs, ["audio:1,0", "video:1,true,1", "end:true,64,48,true"]);
     }
 
     #[test]

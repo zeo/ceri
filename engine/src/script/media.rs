@@ -448,6 +448,20 @@ impl MediaElement {
         }
     }
 
+    fn wait_for_data(&mut self, position: f64) -> Vec<Cue> {
+        if self.ready < HAVE_FUTURE_DATA {
+            return Vec::new();
+        }
+        self.ready = HAVE_CURRENT_DATA;
+        self.position = position;
+        self.anchor = None;
+        if self.paused {
+            Vec::new()
+        } else {
+            vec![Cue::Event("timeupdate"), Cue::Event("waiting")]
+        }
+    }
+
     fn begin_seek(&mut self, now: u64, target: f64) -> Vec<Cue> {
         let duration = self.duration();
         let target = match duration.is_finite() {
@@ -597,12 +611,8 @@ impl MediaElement {
             .stream
             .as_ref()
             .is_some_and(|stream| !stream.ended && self.current_time(now) >= stream.buffered().1);
-        if stalled && self.ready >= HAVE_FUTURE_DATA {
-            self.ready = HAVE_CURRENT_DATA;
-            if !self.paused {
-                step.cues
-                    .extend([Cue::Event("timeupdate"), Cue::Event("waiting")]);
-            }
+        if stalled {
+            step.cues.extend(self.wait_for_data(self.current_time(now)));
         }
         if landed && !stalled && self.ready < HAVE_ENOUGH_DATA {
             if self.ready < HAVE_CURRENT_DATA {

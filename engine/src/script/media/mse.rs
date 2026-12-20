@@ -430,7 +430,9 @@ impl ScriptRuntime {
         let Some(&node) = self.media.mse.buffers.get(&buffer) else {
             return;
         };
-        let stream = self.stream_mut(node);
+        let element = self.media.elements.get_mut(&node).unwrap();
+        let position = element.current_time(self.clock);
+        let stream = element.stream.as_mut().unwrap();
         let index = stream.index(buffer);
         let only_buffer = stream.buffers.len() == 1;
         let b = &mut stream.buffers[index];
@@ -463,6 +465,8 @@ impl ScriptRuntime {
             stream.duration = end;
         }
         if activated {
+            let cues = element.wait_for_data(position);
+            self.queue_cues(node, cues);
             self.sync_buffers(node, true, "addsourcebuffer");
         }
         if activated || end > previous {
