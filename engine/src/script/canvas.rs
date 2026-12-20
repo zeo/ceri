@@ -1210,11 +1210,38 @@ impl CanvasContextData {
             self.snapshot = None;
             return;
         }
-        // a gradient is laid out in the user space of the moment it paints
+        let smooth = self.smoothing_enabled;
+        self.lay_pixels(&coverage, |point| match paint {
+            Paint::Color(color) => Some(premultiply([
+                color.red,
+                color.green,
+                color.blue,
+                color.alpha,
+            ])),
+            Paint::Gradient(gradient, _) => gradient
+                .borrow()
+                .color_at(point)
+                .map(|color| premultiply([color.red, color.green, color.blue, color.alpha])),
+            Paint::Pattern(pattern, _) => pattern.pixel_at(point, smooth),
+        });
+    }
+
+    // composites the colour each covered pixel has in the user space of the moment it paints
+    fn lay_pixels(
+        &mut self,
+        coverage: &Coverage,
+        pixel_at: impl Fn((f32, f32)) -> Option<[u8; 4]>,
+    ) {
+        let (left, top, width) = (
+            coverage.left as usize,
+            coverage.top as usize,
+            coverage.width,
+        );
+        let (alpha, composite) = (self.state.alpha, self.state.composite);
+        let stride = self.bitmap.width as usize;
         let Some(back) = inverse(self.state.transform) else {
             return;
         };
-        let smooth = self.smoothing_enabled;
         let clip = self.state.clip.clone();
         for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
             let y = top + row_offset;
@@ -1236,26 +1263,9 @@ impl CanvasContextData {
                 if amount == 0 {
                     continue;
                 }
-                let premultiplied = match paint {
-                    Paint::Color(_) => unreachable!(),
-                    Paint::Gradient(gradient, _) => {
-                        let point = crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5));
-                        match gradient.borrow().color_at(point) {
-                            Some(color) => {
-                                premultiply([color.red, color.green, color.blue, color.alpha])
-                            }
-                            None => continue,
-                        }
-                    }
-                    Paint::Pattern(pattern, _) => {
-                        match pattern.pixel_at(
-                            crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5)),
-                            smooth,
-                        ) {
-                            Some(pixel) => pixel,
-                            None => continue,
-                        }
-                    }
+                let point = crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5));
+                let Some(premultiplied) = pixel_at(point) else {
+                    continue;
                 };
                 let source = scale(premultiplied, amount);
                 let pixel = &mut self.bitmap.pixels[at];
@@ -1269,6 +1279,52 @@ impl CanvasContextData {
             }
         }
         self.snapshot = None;
+    }
+
+    fn draw_picture(&mut self, picture: &Picture) {
+        let state = &self.state;
+        let [a, b, c, d, _, _] = state.transform;
+        let (x, y, width, height) = picture.to;
+        let direct = b == 0.0
+            && c == 0.0
+            && a > 0.0
+            && d > 0.0
+            && state.alpha == 1.0
+            && state.clip.is_none()
+            && state.composite == Composite::SourceOver
+            && !self.casts_shadow();
+        self.snapshot = None;
+        if direct {
+            let (left, top) = self.place((x, y));
+            self.bitmap
+                .draw_image(picture, (left, top, width * a, height * d));
+            return;
+        }
+        let Some(back) = inverse(state.transform) else {
+            return;
+        };
+        let path = self.rect_path(picture.to);
+        let Some(coverage) = crate::svg::path_coverage(&path, IDENTITY, None, false, self.size())
+        else {
+            return;
+        };
+        if self.casts_shadow() && coverage.width > 0 {
+            // the shadow takes the picture's own shape, so its clear pixels cast none
+            let values = coverage
+                .values
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| {
+                    let x = coverage.left as f32 + (index % coverage.width) as f32 + 0.5;
+                    let y = coverage.top as f32 + (index / coverage.width) as f32 + 0.5;
+                    let [_, _, _, alpha] = picture.pixel_at(crate::svg::map(back, (x, y)));
+                    mul255(value.into(), alpha.into()) as u8
+                })
+                .collect();
+            let shape = Coverage { values, ..coverage };
+            self.cast_shadow(&shape, &Paint::Color(Color::BLACK));
+        }
+        self.lay_pixels(&coverage, |point| Some(picture.pixel_at(point)));
     }
 
     // the clip shrinks to where it and the path's inside both reach
@@ -1464,6 +1520,95 @@ impl CanvasContextData {
                 }
             }
         }
+    }
+}
+
+// what one drawImage call places: the part of the source that lies inside it, where that goes
+// in user space, and how it is filtered
+struct Picture {
+    // the source and, for a mipmapped draw, each half size the draw blends
+    levels: Vec<Bitmap>,
+    // the two levels blended and how far toward the second
+    blend: (usize, usize, f32),
+    sampling: Sampling,
+    from: Rect4,
+    to: Rect4,
+}
+
+impl Picture {
+    fn new(source: Bitmap, from: Rect4, to: Rect4, sampling: Sampling) -> Option<Self> {
+        let (sx, sy, sw, sh) = normalized(from);
+        let (dx, dy, dw, dh) = normalized(to);
+        if sw == 0.0 || sh == 0.0 || source.pixels.is_empty() {
+            return None;
+        }
+        // a source rectangle reaching past the picture shrinks, and the destination with it
+        let (ratio_x, ratio_y) = (dw / sw, dh / sh);
+        let (left, right) = (sx.max(0.0), (sx + sw).min(source.width as f32));
+        let (top, bottom) = (sy.max(0.0), (sy + sh).min(source.height as f32));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        let to = (
+            dx + (left - sx) * ratio_x,
+            dy + (top - sy) * ratio_y,
+            (right - left) * ratio_x,
+            (bottom - top) * ratio_y,
+        );
+        let mut levels = vec![source];
+        let mut blend = (0, 0, 0.0);
+        if let Sampling::Mipmapped(level) = sampling {
+            let lower = level.floor() as usize;
+            while levels.len() <= lower + 1
+                && let Some(last) = levels.last()
+                && (last.width > 1 || last.height > 1)
+            {
+                let next = last.halved();
+                levels.push(next);
+            }
+            let upper = levels.len().min(lower + 2) - 1;
+            blend = (lower.min(upper), upper, level - level.floor());
+        }
+        Some(Self {
+            levels,
+            blend,
+            sampling,
+            from: (left, top, right - left, bottom - top),
+            to,
+        })
+    }
+
+    // the filtered colour at a point of the source
+    fn texel(&self, u: f32, v: f32) -> [u8; 4] {
+        let source = &self.levels[0];
+        match self.sampling {
+            Sampling::Nearest => source.nearest(u, v),
+            Sampling::FixedBilinear => source.fixed_bilinear(u, v),
+            Sampling::Mitchell => source.mitchell(u, v),
+            Sampling::Bilinear => source.sample(u, v),
+            Sampling::Mipmapped(_) => {
+                let at = |level: usize| {
+                    let level = &self.levels[level];
+                    let (ratio_x, ratio_y) = (
+                        level.width as f32 / source.width as f32,
+                        level.height as f32 / source.height as f32,
+                    );
+                    level.sample(u * ratio_x, v * ratio_y)
+                };
+                let (lower, upper, blend) = self.blend;
+                let (near, far) = (at(lower), at(upper));
+                std::array::from_fn(|channel| {
+                    let (near, far) = (f32::from(near[channel]), f32::from(far[channel]));
+                    (near + (far - near) * blend).round() as u8
+                })
+            }
+        }
+    }
+
+    // the colour the picture puts at a point of user space
+    fn pixel_at(&self, (x, y): (f32, f32)) -> [u8; 4] {
+        let ((sx, sy, sw, sh), (dx, dy, dw, dh)) = (self.from, self.to);
+        self.texel(sx + (x - dx) * sw / dw, sy + (y - dy) * sh / dh)
     }
 }
 
@@ -1685,69 +1830,14 @@ impl Bitmap {
         }
     }
 
-    fn draw_image(&mut self, source: &Bitmap, from: Rect4, to: Rect4, sampling: Sampling) {
-        let (mut sx, mut sy, mut sw, mut sh) = normalized(from);
-        let (mut dx, mut dy, mut dw, mut dh) = normalized(to);
-        if sw == 0.0 || sh == 0.0 || source.pixels.is_empty() {
-            return;
-        }
-        // a source rectangle reaching past the picture shrinks, and the destination with it
-        let (ratio_x, ratio_y) = (dw / sw, dh / sh);
-        let (left, right) = (sx.max(0.0), (sx + sw).min(source.width as f32));
-        let (top, bottom) = (sy.max(0.0), (sy + sh).min(source.height as f32));
-        if right <= left || bottom <= top {
-            return;
-        }
-        dx += (left - sx) * ratio_x;
-        dy += (top - sy) * ratio_y;
-        (dw, dh) = ((right - left) * ratio_x, (bottom - top) * ratio_y);
-        (sx, sy, sw, sh) = (left, top, right - left, bottom - top);
-        // the levels a mipmapped draw blends, each with its size relative to the source
-        let levels = match sampling {
-            Sampling::Mipmapped(level) => {
-                let lower = level.floor() as usize;
-                let mut chain = vec![source.clone()];
-                while chain.len() <= lower + 1
-                    && chain
-                        .last()
-                        .is_some_and(|last| last.width > 1 || last.height > 1)
-                {
-                    let next = chain
-                        .last()
-                        .expect("the chain starts with the source")
-                        .halved();
-                    chain.push(next);
-                }
-                let upper = chain.len().min(lower + 2) - 1;
-                Some((chain, lower.min(upper), upper, level - level.floor()))
-            }
-            _ => None,
-        };
+    fn draw_image(&mut self, picture: &Picture, to: Rect4) {
+        let (dx, dy, dw, dh) = to;
+        let (sx, sy, sw, sh) = picture.from;
         let (scale_x, scale_y) = (sw / dw, sh / dh);
-        self.cover((dx, dy, dw, dh), |pixel, coverage, column, row| {
+        self.cover(to, |pixel, coverage, column, row| {
             let u = sx + (column as f32 + 0.5 - dx) * scale_x;
             let v = sy + (row as f32 + 0.5 - dy) * scale_y;
-            let sample = match (&levels, sampling) {
-                (_, Sampling::Nearest) => source.nearest(u, v),
-                (_, Sampling::FixedBilinear) => source.fixed_bilinear(u, v),
-                (_, Sampling::Mitchell) => source.mitchell(u, v),
-                (Some((chain, lower, upper, blend)), _) => {
-                    let at = |level: &Bitmap| {
-                        let (ratio_x, ratio_y) = (
-                            level.width as f32 / source.width as f32,
-                            level.height as f32 / source.height as f32,
-                        );
-                        level.sample(u * ratio_x, v * ratio_y)
-                    };
-                    let (near, far) = (at(&chain[*lower]), at(&chain[*upper]));
-                    std::array::from_fn(|channel| {
-                        let (near, far) = (f32::from(near[channel]), f32::from(far[channel]));
-                        (near + (far - near) * blend).round() as u8
-                    })
-                }
-                _ => source.sample(u, v),
-            };
-            source_over(pixel, scale(sample, coverage));
+            source_over(pixel, scale(picture.texel(u, v), coverage));
         });
     }
 
@@ -2530,7 +2620,9 @@ impl ScriptRuntime {
                     let path = context.rect_path((n(0), n(1), n(2), n(3)));
                     context.fill_path(&path, false);
                 }
-                "clearRect" if context.state.transform == IDENTITY => {
+                "clearRect"
+                    if context.state.transform == IDENTITY && context.state.clip.is_none() =>
+                {
                     context.bitmap.clear_rect((n(0), n(1), n(2), n(3)));
                     context.snapshot = None;
                 }
@@ -2541,11 +2633,14 @@ impl ScriptRuntime {
                         crate::svg::path_coverage(&path, IDENTITY, None, false, size)
                     {
                         let stride = size.0 as usize;
+                        let clip = context.state.clip.clone();
                         for (index, &value) in coverage.values.iter().enumerate() {
                             let x = coverage.left as usize + index % coverage.width;
                             let y = coverage.top as usize + index / coverage.width;
-                            let pixel = &mut context.bitmap.pixels[y * stride + x];
-                            *pixel = scale(*pixel, 255 - u32::from(value));
+                            let at = y * stride + x;
+                            let reach = clip.as_ref().map_or(255, |clip| u32::from(clip[at]));
+                            let pixel = &mut context.bitmap.pixels[at];
+                            *pixel = scale(*pixel, 255 - mul255(value.into(), reach));
                         }
                         context.snapshot = None;
                     }
@@ -3358,9 +3453,13 @@ impl ScriptRuntime {
         );
         let from = (from.0 * x, from.1 * y, from.2 * x, from.3 * y);
         let mut context = context.borrow_mut();
-        let sampling = context.sampling(normalized(from), normalized(to));
-        context.bitmap.draw_image(&source, from, to, sampling);
-        context.snapshot = None;
+        let [a, b, c, d, _, _] = context.state.transform;
+        let (_, _, width, height) = normalized(to);
+        let drawn = (0.0, 0.0, width * a.hypot(b), height * c.hypot(d));
+        let sampling = context.sampling(normalized(from), drawn);
+        if let Some(picture) = Picture::new(source, from, to, sampling) {
+            context.draw_picture(&picture);
+        }
         context.tainted |= taints;
         Ok(())
     }
@@ -4513,16 +4612,73 @@ mod tests {
     }
 
     #[test]
+    fn pictures_draw_under_the_transform_clip_alpha_blend_and_shadow_in_force() {
+        let mut source = Bitmap::new(2, 1);
+        source.pixels = vec![[255, 0, 0, 255], [0, 0, 0, 0]];
+        let document = crate::dom::Document::parse("<html><body></body></html>").unwrap();
+        let node = document.root();
+        let draw = |change: &dyn Fn(&mut CanvasContextData)| {
+            let mut context = CanvasContextData::new(node, 4, 2);
+            context.bitmap.pixels.fill([0, 0, 255, 255]);
+            change(&mut context);
+            let size = (0.0, 0.0, 2.0, 1.0);
+            let picture = Picture::new(source.clone(), size, size, Sampling::Nearest).unwrap();
+            context.draw_picture(&picture);
+            let shown = |pixel: &[u8; 4]| match pixel {
+                [255, 0, 0, 255] => 'r',
+                [0, 0, 255, 255] => 'b',
+                [0, 0, 0, 255] => 'k',
+                [0, 0, 0, 0] => '.',
+                [128, 0, 127, 255] => 'h',
+                _ => '?',
+            };
+            context.bitmap.pixels.iter().map(shown).collect::<String>()
+        };
+        assert_eq!(draw(&|_| {}), "rbbbbbbb");
+        assert_eq!(
+            draw(&|context| context.state.transform = [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+            "rrbbrrbb"
+        );
+        assert_eq!(
+            draw(&|context| context.state.transform = [-1.0, 0.0, 0.0, 1.0, 3.0, 1.0]),
+            "bbbbbbrb"
+        );
+        assert_eq!(
+            draw(&|context| context.state.transform = [0.0; 6]),
+            "bbbbbbbb"
+        );
+        assert_eq!(draw(&|context| context.state.alpha = 0.5), "hbbbbbbb");
+        assert_eq!(
+            draw(&|context| context.state.composite = Composite::DestinationOut),
+            ".bbbbbbb"
+        );
+        assert_eq!(
+            draw(&|context| {
+                let left = context.rect_path((0.0, 0.0, 1.0, 2.0));
+                context.clip_to(&left, false);
+                context.state.transform = [2.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+            }),
+            "rbbbrbbb"
+        );
+        assert_eq!(
+            draw(&|context| {
+                context.state.shadow_color = Color::BLACK;
+                context.state.shadow_offset = (2.0, 1.0);
+            }),
+            "rbbbbbkb"
+        );
+    }
+
+    #[test]
     fn images_scale_with_low_quality_bilinear_and_clipped_source_rectangles() {
         let mut source = Bitmap::new(2, 1);
         source.pixels = vec![[0, 0, 0, 255], [255, 255, 255, 255]];
+        let place = |bitmap: &mut Bitmap, from, to| {
+            let picture = Picture::new(source.clone(), from, to, Sampling::FixedBilinear).unwrap();
+            bitmap.draw_image(&picture, picture.to);
+        };
         let mut bitmap = Bitmap::new(4, 1);
-        bitmap.draw_image(
-            &source,
-            (0.0, 0.0, 2.0, 1.0),
-            (0.0, 0.0, 4.0, 1.0),
-            Sampling::FixedBilinear,
-        );
+        place(&mut bitmap, (0.0, 0.0, 2.0, 1.0), (0.0, 0.0, 4.0, 1.0));
         let reds = bitmap
             .pixels
             .iter()
@@ -4531,12 +4687,7 @@ mod tests {
         // chromium's low quality bilinear keeps four bits of subpixel position
         assert_eq!(reds, [0, 63, 191, 255]);
         let mut copy = Bitmap::new(4, 1);
-        copy.draw_image(
-            &source,
-            (-2.0, 0.0, 4.0, 1.0),
-            (0.0, 0.0, 4.0, 1.0),
-            Sampling::FixedBilinear,
-        );
+        place(&mut copy, (-2.0, 0.0, 4.0, 1.0), (0.0, 0.0, 4.0, 1.0));
         let copied = copy.pixels.iter().map(|pixel| pixel[3]).collect::<Vec<_>>();
         assert_eq!(
             copied,
@@ -4545,12 +4696,7 @@ mod tests {
         );
         assert_eq!(copy.pixels[2], [0, 0, 0, 255]);
         let mut exact = Bitmap::new(2, 1);
-        exact.draw_image(
-            &source,
-            (0.0, 0.0, 2.0, 1.0),
-            (0.0, 0.0, 2.0, 1.0),
-            Sampling::FixedBilinear,
-        );
+        place(&mut exact, (0.0, 0.0, 2.0, 1.0), (0.0, 0.0, 2.0, 1.0));
         assert_eq!(exact.pixels, source.pixels);
     }
 
