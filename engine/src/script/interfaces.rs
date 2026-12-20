@@ -1706,8 +1706,23 @@ pub(super) fn create(
         );
         globals.push((name, Value::Object(factory)));
     }
-    let image_data = build.function(Native::DomConstructor("ImageData"), "ImageData", 2);
-    globals.push(("ImageData", Value::Object(image_data)));
+    let image_data = new_object(JsObject::with_prototype(
+        Some(object_prototype.clone()),
+        ObjectClass::Ordinary,
+    ));
+    build.value(
+        &image_data,
+        "@@toStringTag",
+        Value::String("ImageData".into()),
+    );
+    let constructor = build.constructor(
+        Native::DomConstructor("ImageData"),
+        "ImageData",
+        2,
+        &image_data,
+    );
+    globals.push(("ImageData", Value::Object(constructor)));
+    prototypes.insert("ImageData", image_data);
     DomInterfaces { prototypes }
 }
 

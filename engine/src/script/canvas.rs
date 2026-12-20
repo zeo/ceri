@@ -3895,7 +3895,7 @@ impl ScriptRuntime {
             return Err(self.range_error("Out of memory at ImageData creation"));
         }
         let data = context.borrow().bitmap.image_data(x, y, width, height);
-        Ok(image_data_object(width, height, data))
+        Ok(self.image_data_object(width, height, data))
     }
 
     // new ImageData(width, height), or new ImageData(data, width[, height]) over pixels a
@@ -3925,12 +3925,11 @@ impl ScriptRuntime {
                 "Failed to construct 'ImageData': The input data length is not a multiple of (4 * width), or does not match the height.",
             )));
         }
-        Ok(plain_object([
-            ("width".to_string(), Value::Number(width as f64)),
-            ("height".to_string(), Value::Number(height as f64)),
-            ("data".to_string(), Value::TypedArray(array.clone())),
-            ("colorSpace".to_string(), Value::String("srgb".into())),
-        ]))
+        Ok(self.image_data_value(
+            width as u32,
+            height as u32,
+            Value::TypedArray(array.clone()),
+        ))
     }
 
     // transparent black pixels of the size given, or of the size of another ImageData
@@ -3961,7 +3960,47 @@ impl ScriptRuntime {
             return Err(self.range_error("Out of memory at ImageData creation"));
         }
         let data = vec![0; width as usize * height as usize * 4];
-        Ok(image_data_object(width, height, data))
+        Ok(self.image_data_object(width, height, data))
+    }
+
+    fn image_data_object(&self, width: u32, height: u32, data: Vec<u8>) -> Value {
+        let length = data.len();
+        let data = new_typed(
+            ElementKind::Uint8Clamped,
+            Rc::new(RefCell::new(data.into())),
+            0,
+            length,
+        );
+        self.image_data_value(width, height, data)
+    }
+
+    fn image_data_value(&self, width: u32, height: u32, data: Value) -> Value {
+        let mut object = JsObject::with_prototype(
+            Some(self.intrinsics.dom.prototype("ImageData")),
+            ObjectClass::Ordinary,
+        );
+        for (name, value) in [
+            ("width", Value::Number(f64::from(width))),
+            ("height", Value::Number(f64::from(height))),
+            ("data", data),
+            ("colorSpace", Value::String("srgb".into())),
+        ] {
+            object.define(name.to_string(), Property::data(value));
+        }
+        Value::Object(new_object(object))
+    }
+
+    // whether a value is an ImageData, which has its interface's prototype in its chain
+    fn is_image_data(&self, value: &Value) -> bool {
+        let wanted = self.intrinsics.dom.prototype("ImageData");
+        let mut prototype = self.prototype_of(value);
+        while let Some(object) = prototype {
+            if object == wanted {
+                return true;
+            }
+            prototype = self.prototype_of(&Value::Object(object));
+        }
+        false
     }
 
     fn put_image_data(
@@ -3973,6 +4012,11 @@ impl ScriptRuntime {
         let image_data = arguments.first().cloned().unwrap_or(Value::Undefined);
         let coordinates =
             self.canvas_longs("putImageData", arguments.get(1..).unwrap_or(&[]), count - 1)?;
+        if !self.is_image_data(&image_data) {
+            return Err(self.type_error(
+                "Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.",
+            ));
+        }
         let width = self.get_property(&image_data, "width")?;
         let width = self.coerce_uint32(width)?;
         let height = self.get_property(&image_data, "height")?;
@@ -4102,24 +4146,6 @@ fn canvas_attribute(context: &CanvasContextHandle, name: &str) -> Value {
         "imageSmoothingQuality" => Value::String(context.borrow().smoothing_quality.name().into()),
         _ => Value::Undefined,
     }
-}
-
-fn image_data_object(width: u32, height: u32, data: Vec<u8>) -> Value {
-    let length = data.len();
-    plain_object([
-        ("width".to_string(), Value::Number(f64::from(width))),
-        ("height".to_string(), Value::Number(f64::from(height))),
-        (
-            "data".to_string(),
-            new_typed(
-                ElementKind::Uint8Clamped,
-                Rc::new(RefCell::new(data.into())),
-                0,
-                length,
-            ),
-        ),
-        ("colorSpace".to_string(), Value::String("srgb".into())),
-    ])
 }
 
 // x-banded polyline stroke rasterizer matching svg::path_coverage without global edge sorting
@@ -4846,13 +4872,21 @@ mod tests {
                 document.body.title = [spaced, ...kept, context.fillStyle, context.getTransform().e,
                     context.letterSpacing, alpha, willReadFrequently, colorSpace,
                     context.isContextLost()].join(" ");
+                const data = context.createImageData(1, 1);
+                let refused = "accepted";
+                try {
+                    context.putImageData({ width: 1, height: 1, data: data.data }, 0, 0);
+                } catch (error) {
+                    refused = error.name;
+                }
+                document.body.title += ` ${data instanceof ImageData} ${String(data)} ${refused}`;
                 "#,
             )
             .unwrap();
         let body = document.borrow().body().unwrap();
         assert_eq!(
             document.borrow().attribute(body, "title").unwrap(),
-            "9 3px none blur(2px) #000000 0 0px false true srgb false"
+            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError"
         );
     }
 
