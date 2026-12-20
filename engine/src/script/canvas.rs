@@ -141,7 +141,8 @@ pub(super) fn define_context_members(build: &Builder, prototype: &ObjectHandle) 
 pub(super) struct Bitmap {
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) pixels: Vec<[u8; 4]>,
+    // shared with every picture taken of it until either is drawn on
+    pub(super) pixels: Rc<Vec<[u8; 4]>>,
 }
 
 impl Bitmap {
@@ -149,7 +150,7 @@ impl Bitmap {
         Self {
             width,
             height,
-            pixels,
+            pixels: Rc::new(pixels),
         }
     }
 
@@ -201,7 +202,7 @@ impl Bitmap {
             let py = (y0 + i128::from(dy)) as usize;
             let src_row = py * src_w + src_x;
             let dst_row = dy as usize * dst_w + dst_x;
-            out.pixels[dst_row..dst_row + copy_len]
+            Rc::make_mut(&mut out.pixels)[dst_row..dst_row + copy_len]
                 .copy_from_slice(&self.pixels[src_row..src_row + copy_len]);
         }
         Some(out)
@@ -216,7 +217,7 @@ impl Bitmap {
         for y in 0..h / 2 {
             let top = y * w;
             let bot = (h - 1 - y) * w;
-            let (first, second) = self.pixels.split_at_mut(bot);
+            let (first, second) = Rc::make_mut(&mut self.pixels).split_at_mut(bot);
             first[top..top + w].swap_with_slice(&mut second[..w]);
         }
     }
@@ -252,7 +253,7 @@ impl Bitmap {
                 if pixelated {
                     let sx = (fx.round().clamp(0.0, (sw - 1) as f64)) as usize;
                     let sy = (fy.round().clamp(0.0, (sh - 1) as f64)) as usize;
-                    out.pixels[y * dw + x] = self.pixels[sy * sw + sx];
+                    Rc::make_mut(&mut out.pixels)[y * dw + x] = self.pixels[sy * sw + sx];
                 } else {
                     let x0 = fx.floor().clamp(0.0, (sw - 1) as f64) as usize;
                     let y0 = fy.floor().clamp(0.0, (sh - 1) as f64) as usize;
@@ -270,7 +271,7 @@ impl Bitmap {
                         let bot = f64::from(p01[c]) * (1.0 - tx) + f64::from(p11[c]) * tx;
                         px[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
                     }
-                    out.pixels[y * dw + x] = px;
+                    Rc::make_mut(&mut out.pixels)[y * dw + x] = px;
                 }
             }
         }
@@ -526,6 +527,13 @@ fn keyword(value: &str, known: &[&'static str]) -> Option<&'static str> {
     known.iter().copied().find(|name| *name == value)
 }
 
+// how much of each of the bitmap's pixels drawing may reach, and the box outside which it is none
+struct Clip {
+    values: Vec<u8>,
+    columns: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+}
+
 // the drawing state save pushes and restore pops
 #[derive(Clone)]
 struct DrawState {
@@ -547,7 +555,7 @@ struct DrawState {
     text_baseline: &'static str,
     direction: &'static str,
     // how much of each pixel of the bitmap drawing may reach, out of 255; none is all of it
-    clip: Option<Rc<Vec<u8>>>,
+    clip: Option<Rc<Clip>>,
     // the shadow a shape casts: its colour, how far it blurs and where it falls, in pixels of
     // the bitmap whatever the transform
     shadow_color: Color,
@@ -1148,7 +1156,7 @@ impl CanvasContextData {
     // a paint through a coverage onto the bitmap: thinned by the global alpha and the clip,
     // then composited as the state says
     fn lay(&mut self, coverage: Option<Coverage>, paint: &Paint) {
-        let Some(coverage) = coverage else {
+        let Some(coverage) = coverage.and_then(|coverage| self.within_clip(coverage)) else {
             return;
         };
         if coverage.width == 0 || coverage.values.is_empty() {
@@ -1162,10 +1170,12 @@ impl CanvasContextData {
         let width = coverage.width;
         if let Paint::Color(color) = paint {
             let premultiplied = premultiply([color.red, color.green, color.blue, color.alpha]);
-            if alpha == 1.0 && self.state.clip.is_none() && composite == Composite::SourceOver {
+            let clip = self.state.clip.clone();
+            let pixels = Rc::make_mut(&mut self.bitmap.pixels);
+            if alpha == 1.0 && clip.is_none() && composite == Composite::SourceOver {
                 for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
                     let row_start = (top + row_offset) * stride + left;
-                    let dst_row = &mut self.bitmap.pixels[row_start..row_start + width];
+                    let dst_row = &mut pixels[row_start..row_start + width];
                     for (pixel, &value) in dst_row.iter_mut().zip(row_values) {
                         if value != 0 {
                             source_over(pixel, scale(premultiplied, u32::from(value)));
@@ -1175,7 +1185,6 @@ impl CanvasContextData {
                 self.snapshot = None;
                 return;
             }
-            let clip = self.state.clip.clone();
             for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
                 let y = top + row_offset;
                 let row_start = y * stride + left;
@@ -1185,7 +1194,7 @@ impl CanvasContextData {
                     }
                     let at = row_start + col_offset;
                     let amount = if let Some(clip) = &clip {
-                        let reach = f32::from(clip[at]);
+                        let reach = f32::from(clip.values[at]);
                         (f32::from(value) * alpha * reach / 255.0).round() as u32
                     } else if alpha == 1.0 {
                         u32::from(value)
@@ -1196,7 +1205,7 @@ impl CanvasContextData {
                         continue;
                     }
                     let source = scale(premultiplied, amount);
-                    let pixel = &mut self.bitmap.pixels[at];
+                    let pixel = &mut pixels[at];
                     if composite == Composite::SourceOver {
                         source_over(pixel, source);
                     } else {
@@ -1243,6 +1252,7 @@ impl CanvasContextData {
             return;
         };
         let clip = self.state.clip.clone();
+        let pixels = Rc::make_mut(&mut self.bitmap.pixels);
         for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
             let y = top + row_offset;
             let row_start = y * stride + left;
@@ -1253,7 +1263,7 @@ impl CanvasContextData {
                 let x = left + col_offset;
                 let at = row_start + col_offset;
                 let amount = if let Some(clip) = &clip {
-                    let reach = f32::from(clip[at]);
+                    let reach = f32::from(clip.values[at]);
                     (f32::from(value) * alpha * reach / 255.0).round() as u32
                 } else if alpha == 1.0 {
                     u32::from(value)
@@ -1268,7 +1278,7 @@ impl CanvasContextData {
                     continue;
                 };
                 let source = scale(premultiplied, amount);
-                let pixel = &mut self.bitmap.pixels[at];
+                let pixel = &mut pixels[at];
                 if composite == Composite::SourceOver {
                     source_over(pixel, source);
                 } else {
@@ -1304,10 +1314,21 @@ impl CanvasContextData {
             return;
         };
         let path = self.rect_path(picture.to);
-        let Some(coverage) = crate::svg::path_coverage(&path, IDENTITY, None, false, self.size())
-        else {
+        // a shadow can fall inside the clip from a picture that is outside it
+        let (left, top, size) = match &self.state.clip {
+            Some(clip) if !self.casts_shadow() => (
+                clip.columns.start,
+                clip.rows.start,
+                (clip.columns.len() as u32, clip.rows.len() as u32),
+            ),
+            _ => (0, 0, self.size()),
+        };
+        let shift = [1.0, 0.0, 0.0, 1.0, -(left as f32), -(top as f32)];
+        let Some(mut coverage) = crate::svg::path_coverage(&path, shift, None, false, size) else {
             return;
         };
+        coverage.left += left as i32;
+        coverage.top += top as i32;
         if self.casts_shadow() && coverage.width > 0 {
             // the shadow takes the picture's own shape, so its clear pixels cast none
             let values = coverage
@@ -1324,29 +1345,69 @@ impl CanvasContextData {
             let shape = Coverage { values, ..coverage };
             self.cast_shadow(&shape, &Paint::Color(Color::BLACK));
         }
-        self.lay_pixels(&coverage, |point| Some(picture.pixel_at(point)));
+        if let Some(coverage) = self.within_clip(coverage) {
+            self.lay_pixels(&coverage, |point| Some(picture.pixel_at(point)));
+        }
     }
 
     // the clip shrinks to where it and the path's inside both reach
     fn clip_to(&mut self, path: &[Segment], even_odd: bool) {
         let (width, height) = self.size();
-        let mut next = vec![0_u8; width as usize * height as usize];
-        if let Some(coverage) =
-            crate::svg::path_coverage(path, IDENTITY, None, even_odd, self.size())
-        {
+        let mut next = Clip {
+            values: vec![0_u8; width as usize * height as usize],
+            columns: 0..0,
+            rows: 0..0,
+        };
+        let coverage = crate::svg::path_coverage(path, IDENTITY, None, even_odd, self.size())
+            .and_then(|coverage| self.within_clip(coverage));
+        if let Some(coverage) = coverage {
+            let (left, top) = (coverage.left as usize, coverage.top as usize);
+            next.columns = left..left + coverage.width;
+            next.rows = top..top + coverage.values.len() / coverage.width;
             for (index, &value) in coverage.values.iter().enumerate() {
-                let x = coverage.left as usize + index % coverage.width;
-                let y = coverage.top as usize + index / coverage.width;
+                let x = left + index % coverage.width;
+                let y = top + index / coverage.width;
                 let at = y * width as usize + x;
                 let reach = self
                     .state
                     .clip
                     .as_ref()
-                    .map_or(255, |clip| u32::from(clip[at]));
-                next[at] = mul255(value.into(), reach) as u8;
+                    .map_or(255, |clip| u32::from(clip.values[at]));
+                next.values[at] = mul255(value.into(), reach) as u8;
             }
         }
         self.state.clip = Some(Rc::new(next));
+    }
+
+    // the part of a shape inside the box of the clip in force, None when nothing is
+    fn within_clip(&self, coverage: Coverage) -> Option<Coverage> {
+        let Some(clip) = &self.state.clip else {
+            return Some(coverage);
+        };
+        if coverage.width == 0 {
+            return None;
+        }
+        let (left, top) = (coverage.left as usize, coverage.top as usize);
+        let height = coverage.values.len() / coverage.width;
+        let columns = left.max(clip.columns.start)..(left + coverage.width).min(clip.columns.end);
+        let rows = top.max(clip.rows.start)..(top + height).min(clip.rows.end);
+        if columns.is_empty() || rows.is_empty() {
+            return None;
+        }
+        let values = rows
+            .clone()
+            .flat_map(|row| {
+                let start = (row - top) * coverage.width;
+                &coverage.values[start + columns.start - left..start + columns.end - left]
+            })
+            .copied()
+            .collect();
+        Some(Coverage {
+            left: columns.start as i32,
+            top: rows.start as i32,
+            width: columns.len(),
+            values,
+        })
     }
 
     fn size(&self) -> (u32, u32) {
@@ -1621,20 +1682,17 @@ impl Bitmap {
         Self {
             width,
             height,
-            pixels: vec![[0; 4]; width as usize * height as usize],
+            pixels: Rc::new(vec![[0; 4]; width as usize * height as usize]),
         }
     }
 
     fn from_image(image: &Image) -> Self {
-        Self {
-            width: image.width,
-            height: image.height,
-            pixels: image
-                .pixels
-                .iter()
-                .map(|color| premultiply([color.red, color.green, color.blue, color.alpha]))
-                .collect(),
-        }
+        let pixels = image
+            .pixels
+            .iter()
+            .map(|color| premultiply([color.red, color.green, color.blue, color.alpha]))
+            .collect();
+        Self::from_raw(image.width, image.height, pixels)
     }
 
     fn to_image(&self) -> Image {
@@ -1665,13 +1723,14 @@ impl Bitmap {
         let (right, bottom) = (left + width, top + height);
         let columns = left.floor().max(0.0) as i64..right.ceil().min(self.width as f32) as i64;
         let rows = top.floor().max(0.0) as i64..bottom.ceil().min(self.height as f32) as i64;
+        let pixels = Rc::make_mut(&mut self.pixels);
         for row in rows {
             let vertical = overlap(top, bottom, row);
             for column in columns.clone() {
                 let coverage = (overlap(left, right, column) * vertical * 255.0).round() as u32;
                 if coverage > 0 {
                     let index = row as usize * self.width as usize + column as usize;
-                    paint(&mut self.pixels[index], coverage, column, row);
+                    paint(&mut pixels[index], coverage, column, row);
                 }
             }
         }
@@ -1823,11 +1882,7 @@ impl Bitmap {
                 })
             })
             .collect();
-        Self {
-            width,
-            height,
-            pixels,
-        }
+        Self::from_raw(width, height, pixels)
     }
 
     fn draw_image(&mut self, picture: &Picture, to: Rect4) {
@@ -1895,6 +1950,7 @@ impl Bitmap {
         let (left, top) = (x.max(0.0) as i64, y.max(0.0) as i64);
         let right = ((x + width) as i64).min(i64::from(size.0));
         let bottom = ((y + height) as i64).min(i64::from(size.1));
+        let pixels = Rc::make_mut(&mut self.pixels);
         for row in top..bottom {
             let target_row = at.1 + row;
             if !(0..i64::from(self.height)).contains(&target_row) {
@@ -1907,7 +1963,7 @@ impl Bitmap {
                 }
                 let from = (row as usize * size.0 as usize + column as usize) * 4;
                 let pixel = [data[from], data[from + 1], data[from + 2], data[from + 3]];
-                self.pixels[target_row as usize * self.width as usize + target_column as usize] =
+                pixels[target_row as usize * self.width as usize + target_column as usize] =
                     premultiply(pixel);
             }
         }
@@ -2634,12 +2690,14 @@ impl ScriptRuntime {
                     {
                         let stride = size.0 as usize;
                         let clip = context.state.clip.clone();
+                        let pixels = Rc::make_mut(&mut context.bitmap.pixels);
                         for (index, &value) in coverage.values.iter().enumerate() {
                             let x = coverage.left as usize + index % coverage.width;
                             let y = coverage.top as usize + index / coverage.width;
                             let at = y * stride + x;
-                            let reach = clip.as_ref().map_or(255, |clip| u32::from(clip[at]));
-                            let pixel = &mut context.bitmap.pixels[at];
+                            let reach =
+                                clip.as_ref().map_or(255, |clip| u32::from(clip.values[at]));
+                            let pixel = &mut pixels[at];
                             *pixel = scale(*pixel, 255 - mul255(value.into(), reach));
                         }
                         context.snapshot = None;
@@ -3334,6 +3392,19 @@ impl ScriptRuntime {
         }))
     }
 
+    // an img's pixels premultiplied, kept for its next draw
+    fn canvas_picture(&mut self, node: NodeId, image: &Arc<Image>) -> Bitmap {
+        if let Some((known, bitmap)) = self.canvas_pictures.get(&node)
+            && Arc::ptr_eq(known, image)
+        {
+            return bitmap.clone();
+        }
+        let bitmap = Bitmap::from_image(image);
+        self.canvas_pictures
+            .insert(node, (image.clone(), bitmap.clone()));
+        bitmap
+    }
+
     fn canvas_source(&mut self, source: &Value) -> Result<Option<Measured>, ScriptError> {
         // an OffscreenCanvas draws as the canvas element behind it
         let behind = Self::offscreen_element(source).map(Value::Element);
@@ -3386,7 +3457,7 @@ impl ScriptRuntime {
         };
         let bitmap = match kind {
             "img" => match self.image_content(node) {
-                Ok(image) => Ok(image.map(|image| Bitmap::from_image(&image))),
+                Ok(image) => Ok(image.map(|image| self.canvas_picture(node, &image))),
                 Err(()) => Err(self.throw_value(dom_exception(
                     "InvalidStateError",
                     "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.",
@@ -4614,12 +4685,12 @@ mod tests {
     #[test]
     fn pictures_draw_under_the_transform_clip_alpha_blend_and_shadow_in_force() {
         let mut source = Bitmap::new(2, 1);
-        source.pixels = vec![[255, 0, 0, 255], [0, 0, 0, 0]];
+        source.pixels = Rc::new(vec![[255, 0, 0, 255], [0, 0, 0, 0]]);
         let document = crate::dom::Document::parse("<html><body></body></html>").unwrap();
         let node = document.root();
         let draw = |change: &dyn Fn(&mut CanvasContextData)| {
             let mut context = CanvasContextData::new(node, 4, 2);
-            context.bitmap.pixels.fill([0, 0, 255, 255]);
+            Rc::make_mut(&mut context.bitmap.pixels).fill([0, 0, 255, 255]);
             change(&mut context);
             let size = (0.0, 0.0, 2.0, 1.0);
             let picture = Picture::new(source.clone(), size, size, Sampling::Nearest).unwrap();
@@ -4672,7 +4743,7 @@ mod tests {
     #[test]
     fn images_scale_with_low_quality_bilinear_and_clipped_source_rectangles() {
         let mut source = Bitmap::new(2, 1);
-        source.pixels = vec![[0, 0, 0, 255], [255, 255, 255, 255]];
+        source.pixels = Rc::new(vec![[0, 0, 0, 255], [255, 255, 255, 255]]);
         let place = |bitmap: &mut Bitmap, from, to| {
             let picture = Picture::new(source.clone(), from, to, Sampling::FixedBilinear).unwrap();
             bitmap.draw_image(&picture, picture.to);

@@ -1820,6 +1820,7 @@ pub struct ScriptRuntime {
     cookies: Vec<(String, String, Option<f64>)>,
     viewport: ViewportMetrics,
     canvas_contexts: HashMap<NodeId, CanvasContextHandle>,
+    canvas_pictures: HashMap<NodeId, (std::sync::Arc<crate::image::Image>, canvas::Bitmap)>,
     // each canvas's WebGL context, with the object script holds
     webgl_contexts: HashMap<NodeId, webgl::WebGlHandle>,
     webgpu_contexts: HashMap<NodeId, webgpu::WebGpuHandle>,
@@ -3245,6 +3246,7 @@ impl ScriptRuntime {
             scrolled: Vec::new(),
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
+            canvas_pictures: HashMap::default(),
             webgl_contexts: HashMap::default(),
             webgpu_contexts: HashMap::default(),
             logs: Vec::new(),
@@ -3651,6 +3653,7 @@ impl ScriptRuntime {
         self.scroll_offsets.retain(|node, _| !gone(*node));
         self.scrolled.retain(|node| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
+        self.canvas_pictures.retain(|node, _| !gone(*node));
         self.forget_webgl(&gone);
         self.forget_webgpu(&gone);
         self.image_loads.retain(|node, _| !gone(*node));
@@ -16134,7 +16137,7 @@ fn clone_object_class(
             CloneValue::ImageBitmap {
                 width: bitmap.width,
                 height: bitmap.height,
-                pixels: bitmap.pixels.clone(),
+                pixels: bitmap.pixels.to_vec(),
             }
         }
         ObjectClass::Wasm(wasm) => match wasm_api::clone_wasm_object(&wasm) {
@@ -20850,6 +20853,7 @@ impl ScriptRuntime {
             cookies: _,
             viewport: _,
             canvas_contexts: _,
+            canvas_pictures: _,
             webgl_contexts: _,
             webgpu_contexts: _,
             logs: _,
