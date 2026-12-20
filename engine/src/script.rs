@@ -3540,6 +3540,7 @@ impl ScriptRuntime {
         let mut gc_retried = false;
         let mut freed = Vec::new();
         loop {
+            self.drop_collected_webgl();
             let mut still_retained = Vec::new();
             {
                 let mut document = self.document.borrow_mut();
@@ -21118,12 +21119,7 @@ impl ScriptRuntime {
             tracer.trace_value(value);
         }
         self.trace_canvas_contexts(tracer);
-        for (object, gl) in self.webgl_contexts.values() {
-            tracer.mark_object(object.clone());
-            if tracer.visit_rc(gl) {
-                gl.borrow().trace(tracer);
-            }
-        }
+        self.trace_webgl_contexts(tracer);
         for (object, gpu_ctx) in self.webgpu_contexts.values() {
             tracer.mark_object(object.clone());
             gpu_ctx.trace(tracer);

@@ -9,7 +9,7 @@ pub(crate) mod glsl;
 mod raster;
 mod texture;
 
-use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, Property, Slot, new_object};
 use super::realm::{Builder, Native};
 use super::*;
 use constants::*;
@@ -138,7 +138,8 @@ impl GlObject {
     }
 }
 
-pub(super) type WebGlHandle = (ObjectHandle, Rc<RefCell<GlContext>>);
+// the context's object is weak, so a context whose canvas and object script dropped frees
+pub(super) type WebGlHandle = (ObjectWeak, Rc<RefCell<GlContext>>);
 
 pub(super) struct WebGlInterfaces {
     prototypes: HashMap<&'static str, ObjectHandle>,
@@ -822,9 +823,11 @@ impl ScriptRuntime {
         options: &Value,
     ) -> Result<Value, ScriptError> {
         let webgl2 = kind == "webgl2";
-        if let Some((object, context)) = self.webgl_contexts.get(&node) {
+        if let Some((object, context)) = self.webgl_contexts.get(&node)
+            && let Some(object) = object.upgrade()
+        {
             return Ok(if context.borrow().gl.webgl2 == webgl2 {
-                Value::Object(object.clone())
+                Value::Object(object)
             } else {
                 Value::Null
             });
@@ -861,7 +864,8 @@ impl ScriptRuntime {
             "WebGLRenderingContext"
         };
         let object = self.webgl_object(prototype, GlObject::Context(context.clone()));
-        self.webgl_contexts.insert(node, (object.clone(), context));
+        self.webgl_contexts
+            .insert(node, (object.downgrade(), context));
         Ok(Value::Object(object))
     }
 
@@ -917,6 +921,28 @@ impl ScriptRuntime {
 
     pub(super) fn forget_webgl(&mut self, gone: &dyn Fn(NodeId) -> bool) {
         self.webgl_contexts.retain(|node, _| !gone(*node));
+    }
+
+    // a context whose object was collected lets its canvas go
+    pub(super) fn drop_collected_webgl(&mut self) {
+        self.webgl_contexts
+            .retain(|_, (object, _)| object.upgrade().is_some());
+    }
+
+    // a context lives as long as its object, which script reaches through the canvas while
+    // the canvas is in the document or held by more than its handle and the context
+    pub(super) fn trace_webgl_contexts(&self, tracer: &mut heap::Tracer) {
+        let document = self.document.borrow();
+        let handles = self.node_handles.borrow();
+        for (node, (object, _)) in &self.webgl_contexts {
+            let held = document.is_connected(*node)
+                || handles
+                    .get(node)
+                    .is_some_and(|handle| Rc::strong_count(handle) > 2);
+            if held && let Some(object) = object.upgrade() {
+                tracer.mark_object(object);
+            }
+        }
     }
 
     // the script object for a GL object, the same one each time
@@ -1101,6 +1127,43 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_webgl_context_frees_with_a_detached_canvas_and_lives_while_either_is_held() {
+        let document = crate::dom::Document::parse("<html><body></body></html>").unwrap();
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                for (let i = 0; i < 3; i++) document.createElement("canvas").getContext("webgl");
+                globalThis.context = document.createElement("canvas").getContext("webgl");
+                context.mark = 1;
+                globalThis.canvas = document.createElement("canvas");
+                canvas.getContext("webgl2").mark = 2;
+                const shown = document.createElement("canvas");
+                document.body.append(shown);
+                shown.getContext("webgl").mark = 3;
+                "#,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            runtime.collect_garbage();
+            runtime.collect_detached_nodes();
+        }
+        assert_eq!(runtime.webgl_contexts.len(), 3);
+        runtime
+            .execute(
+                r#"
+                document.body.title = [context.canvas.getContext("webgl").mark,
+                    canvas.getContext("webgl2").mark,
+                    document.querySelector("canvas").getContext("webgl").mark].join(" ");
+                "#,
+            )
+            .unwrap();
+        let body = document.borrow().body().unwrap();
+        assert_eq!(document.borrow().attribute(body, "title").unwrap(), "1 2 3");
+    }
 
     #[test]
     fn script_draws_reads_back_and_shares_webgl_pixels() {
