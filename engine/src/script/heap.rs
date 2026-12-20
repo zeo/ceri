@@ -2340,6 +2340,7 @@ impl Tracer {
             | ObjectClass::Intl(_)
             | ObjectClass::UrlSearchParams(_)
             | ObjectClass::Promise
+            | ObjectClass::ImageData
             | ObjectClass::Path(_)
             | ObjectClass::Matrix(_)
             | ObjectClass::Segmenter(_)

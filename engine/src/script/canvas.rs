@@ -1154,24 +1154,28 @@ impl CanvasContextData {
 
     // a shape and the shadow it casts beneath it
     fn paint(&mut self, coverage: Option<Coverage>, paint: &Paint) {
-        let filtered = self.begin_filter();
         if let Some(coverage) = &coverage {
             self.cast_shadow(coverage, paint);
         }
         self.lay(coverage, paint);
-        self.end_filter(filtered);
     }
 
     // with a filter in force, drawing goes to a clear layer of its own in the plain state,
     // which the filter runs over before it composites with the state's alpha, mode, clip and
-    // shadow; None without one
+    // shadow; the layer reaches past the canvas as far as the filter reads, so what is drawn
+    // beyond the edge still blurs in, and the transform moves to match. A drawing works out
+    // its coverage after this. None without a filter
     fn begin_filter(&mut self) -> Option<(Bitmap, DrawState)> {
         if self.state.filter.1.is_empty() {
             return None;
         }
+        let reach = crate::filter::reach(&self.state.filter.1).ceil() as u32;
         let (width, height) = self.size();
+        let (width, height) = (width + 2 * reach, height + 2 * reach);
         let saved = self.state.clone();
         let state = &mut self.state;
+        state.transform[4] += reach as f32;
+        state.transform[5] += reach as f32;
         state.alpha = 1.0;
         state.composite = Composite::SourceOver;
         state.clip = None;
@@ -1191,9 +1195,11 @@ impl CanvasContextData {
         let size = (layer.width as usize, layer.height as usize);
         let pixels = Rc::make_mut(&mut layer.pixels).as_flattened_mut();
         crate::filter::apply(&filters, pixels, size, 1.0, false);
+        let reach = -(crate::filter::reach(&filters).ceil());
         let whole = (0.0, 0.0, size.0 as f32, size.1 as f32);
+        let placed = (reach, reach, size.0 as f32, size.1 as f32);
         let transform = std::mem::replace(&mut self.state.transform, IDENTITY);
-        if let Some(picture) = Picture::new(layer, whole, whole, Sampling::Nearest) {
+        if let Some(picture) = Picture::new(layer, whole, placed, Sampling::Nearest) {
             self.draw_unfiltered_picture(&picture);
         }
         self.state.transform = transform;
@@ -1598,10 +1604,16 @@ impl CanvasContextData {
         (self.bitmap.width, self.bitmap.height)
     }
 
+    // the path is in the bitmap's pixels already, so only the filter layer's offset moves it
     fn fill_path(&mut self, path: &[Segment], even_odd: bool) {
-        let coverage = crate::svg::path_coverage(path, IDENTITY, None, even_odd, self.size());
+        let before = self.state.transform;
+        let filtered = self.begin_filter();
+        let [_, _, _, _, e, f] = self.state.transform;
+        let offset = [1.0, 0.0, 0.0, 1.0, e - before[4], f - before[5]];
+        let coverage = crate::svg::path_coverage(path, offset, None, even_odd, self.size());
         let paint = self.state.fill_style.clone();
         self.paint(coverage, &paint);
+        self.end_filter(filtered);
     }
 
     // the pen is as wide as the transform in force now makes it, so the path goes back to
@@ -1610,6 +1622,7 @@ impl CanvasContextData {
         let Some(back) = inverse(self.state.transform) else {
             return;
         };
+        let filtered = self.begin_filter();
         let pen = Pen {
             width: self.state.line_width,
             cap: self.state.cap,
@@ -1634,6 +1647,7 @@ impl CanvasContextData {
         };
         let paint = self.state.stroke_style.clone();
         self.paint(coverage, &paint);
+        self.end_filter(filtered);
     }
 
     // a rectangle of user space as a path in the bitmap's pixels, the current path untouched
@@ -2357,20 +2371,59 @@ impl ScriptRuntime {
 
     // a context keeps its canvas, so it is a root only while something else holds that canvas:
     // otherwise neither of a detached pair could ever be freed
-    pub(super) fn trace_canvas_contexts(&self, tracer: &mut heap::Tracer) {
-        let document = self.document.borrow();
-        let handles = self.node_handles.borrow();
+    pub(super) fn trace_canvas_contexts(
+        &self,
+        tracer: &mut heap::Tracer,
+        trees: &mut HashMap<NodeId, bool>,
+    ) {
         for (node, context) in &self.canvas_contexts {
             let context = context.borrow();
             context.trace(tracer);
-            let held = document.is_connected(*node)
-                || handles
-                    .get(node)
-                    .is_some_and(|handle| Rc::strong_count(handle) > 2);
-            if held && let Some(object) = context.object.as_ref().and_then(ObjectWeak::upgrade) {
+            if let Some(object) = context.object.as_ref().and_then(ObjectWeak::upgrade)
+                && self.canvas_held(*node, trees)
+            {
                 tracer.mark_object(object);
             }
         }
+    }
+
+    // whether anything but its contexts reaches a canvas: it is in the document, or something
+    // besides its handle and a context holds a node of its detached tree, which keeps the
+    // whole tree; `trees` keeps the answer for each tree's root through one collection
+    pub(super) fn canvas_held(&self, node: NodeId, trees: &mut HashMap<NodeId, bool>) -> bool {
+        let document = self.document.borrow();
+        if document.is_connected(node) {
+            return true;
+        }
+        let mut root = node;
+        while let Some(parent) = document.parent(root) {
+            root = parent;
+        }
+        if let Some(&held) = trees.get(&root) {
+            return held;
+        }
+        let handles = self.node_handles.borrow();
+        let held = document.subtree(root).into_iter().any(|member| {
+            handles.get(&member).is_some_and(|handle| {
+                Rc::strong_count(handle) > 1 + usize::from(self.context_holds_canvas(member))
+            })
+        });
+        trees.insert(root, held);
+        held
+    }
+
+    // whether a context of the canvas holds a reference to its handle, through the element
+    // or the OffscreenCanvas standing in front of it
+    fn context_holds_canvas(&self, node: NodeId) -> bool {
+        let two_d = self.canvas_contexts.get(&node).is_some_and(|context| {
+            context
+                .borrow()
+                .object
+                .as_ref()
+                .and_then(ObjectWeak::upgrade)
+                .is_some()
+        });
+        two_d || self.webgl_contexts.contains_key(&node) || self.has_webgpu_context(node)
     }
 
     pub(super) fn call_canvas(
@@ -2606,9 +2659,9 @@ impl ScriptRuntime {
         let _active = crate::font::use_fonts(fonts.clone(), 1.0);
         if upright && !fonts.is_builtin() {
             let device_size = size * a;
+            let filtered = context.begin_filter();
             let origin = context.place((x, y));
             let shaped = fonts.shape(text, stack, device_size, style, true);
-            let filtered = context.begin_filter();
             let (canvas_width, canvas_height) = context.size();
             // the line casts one shadow, so the glyphs gather before any of them is laid
             let mut glyphs = Vec::new();
@@ -2722,14 +2775,17 @@ impl ScriptRuntime {
             dash: &state.dash,
             dash_offset: state.dash_offset,
         });
+        let filtered = context.begin_filter();
         let size = context.size();
-        let coverage = crate::svg::path_coverage(&path, state.transform, pen, false, size);
+        let transform = context.state.transform;
+        let coverage = crate::svg::path_coverage(&path, transform, pen, false, size);
         let paint = if stroke {
             &state.stroke_style
         } else {
             &state.fill_style
         };
         context.paint(coverage, paint);
+        context.end_filter(filtered);
     }
 
     fn set_canvas_attribute(
@@ -4060,10 +4116,7 @@ impl ScriptRuntime {
     }
 
     fn image_data_value(&self, width: u32, height: u32, data: Value) -> Value {
-        let mut object = JsObject::with_prototype(
-            Some(self.intrinsics.dom.prototype("ImageData")),
-            ObjectClass::Ordinary,
-        );
+        let mut object = JsObject::with_class(ObjectClass::ImageData);
         for (name, value) in [
             ("width", Value::Number(f64::from(width))),
             ("height", Value::Number(f64::from(height))),
@@ -4075,17 +4128,8 @@ impl ScriptRuntime {
         Value::Object(new_object(object))
     }
 
-    // whether a value is an ImageData, which has its interface's prototype in its chain
-    fn is_image_data(&self, value: &Value) -> bool {
-        let wanted = self.intrinsics.dom.prototype("ImageData");
-        let mut prototype = self.prototype_of(value);
-        while let Some(object) = prototype {
-            if object == wanted {
-                return true;
-            }
-            prototype = self.prototype_of(&Value::Object(object));
-        }
-        false
+    fn is_image_data(value: &Value) -> bool {
+        matches!(value, Value::Object(object) if matches!(object.borrow().class, ObjectClass::ImageData))
     }
 
     fn put_image_data(
@@ -4097,7 +4141,7 @@ impl ScriptRuntime {
         let image_data = arguments.first().cloned().unwrap_or(Value::Undefined);
         let coordinates =
             self.canvas_longs("putImageData", arguments.get(1..).unwrap_or(&[]), count - 1)?;
-        if !self.is_image_data(&image_data) {
+        if !Self::is_image_data(&image_data) {
             return Err(self.type_error(
                 "Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.",
             ));
@@ -4964,7 +5008,17 @@ mod tests {
                 } catch (error) {
                     refused = error.name;
                 }
+                const copy = structuredClone(data);
+                context.putImageData(copy, 0, 0);
                 document.body.title += ` ${data instanceof ImageData} ${String(data)} ${refused}`;
+                document.body.title += ` ${copy instanceof ImageData}`;
+                const edge = document.createElement("canvas");
+                edge.width = 4;
+                edge.height = 1;
+                const blurred = edge.getContext("2d");
+                blurred.filter = "blur(2px)";
+                blurred.fillRect(-20, -20, 44, 41);
+                document.body.title += ` ${blurred.getImageData(0, 0, 1, 1).data[3]}`;
                 const small = document.createElement("canvas");
                 small.width = small.height = 2;
                 const gray = small.getContext("2d");
@@ -4981,7 +5035,7 @@ mod tests {
         let body = document.borrow().body().unwrap();
         assert_eq!(
             document.borrow().attribute(body, "title").unwrap(),
-            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError 54,54,54,255 128,0,0,255"
+            "9 3px none blur(2px) #000000 0 0px false true srgb false true [object ImageData] TypeError true 255 54,54,54,255 128,0,0,255"
         );
     }
 

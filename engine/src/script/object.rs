@@ -368,6 +368,8 @@ pub(super) enum ObjectClass {
     Walk(Rc<RefCell<super::traversal::WalkState>>),
     // the object of a promise value, which keeps its expandos and its prototype
     Promise,
+    // an ImageData, whose width, height and pixels are its own properties
+    ImageData,
     Registry(Rc<RefCell<super::collections::Registry>>),
     // a Path2D and the calls that made it
     Path(super::path2d::PathHandle),
@@ -3261,6 +3263,7 @@ impl JsObject {
                 ObjectClass::String(_) => intrinsics.string_prototype.clone(),
                 ObjectClass::BigInt(_) => intrinsics.bigint_prototype.clone(),
                 ObjectClass::Promise => intrinsics.promise_prototype.clone(),
+                ObjectClass::ImageData => intrinsics.dom.prototype("ImageData"),
                 ObjectClass::ImageBitmap(_) => intrinsics.hosts["ImageBitmap"].clone(),
                 ObjectClass::Wasm(object) => match object.as_ref() {
                     super::wasm_api::WasmObject::Module(_) => intrinsics.wasm.module.clone(),

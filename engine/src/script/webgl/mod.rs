@@ -931,18 +931,25 @@ impl ScriptRuntime {
 
     // a context lives as long as its object, which script reaches through the canvas while
     // the canvas is in the document or held by more than its handle and the context
-    pub(super) fn trace_webgl_contexts(&self, tracer: &mut heap::Tracer) {
-        let document = self.document.borrow();
-        let handles = self.node_handles.borrow();
+    // an OffscreenCanvas's context stays, as nothing tells when script lets go of the canvas
+    pub(super) fn trace_webgl_contexts(
+        &self,
+        tracer: &mut heap::Tracer,
+        trees: &mut HashMap<NodeId, bool>,
+    ) {
         for (node, (object, _)) in &self.webgl_contexts {
-            let held = document.is_connected(*node)
-                || handles
-                    .get(node)
-                    .is_some_and(|handle| Rc::strong_count(handle) > 2);
-            if held && let Some(object) = object.upgrade() {
+            if let Some(object) = object.upgrade()
+                && (!self.webgl_holds_element(*node) || self.canvas_held(*node, trees))
+            {
                 tracer.mark_object(object);
             }
         }
+    }
+
+    pub(super) fn webgl_holds_element(&self, node: NodeId) -> bool {
+        self.webgl_contexts
+            .get(&node)
+            .is_some_and(|(_, context)| matches!(context.borrow().canvas, Value::Element(_)))
     }
 
     // the script object for a GL object, the same one each time
@@ -1136,7 +1143,19 @@ mod tests {
         runtime
             .execute(
                 r#"
-                for (let i = 0; i < 3; i++) document.createElement("canvas").getContext("webgl");
+                for (let i = 0; i < 3; i++) {
+                    const gl = document.createElement("canvas").getContext("webgl");
+                    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+                    gl.getExtension("OES_texture_float");
+                }
+                globalThis.box = document.createElement("div");
+                const inner = document.createElement("canvas");
+                inner.width = inner.height = 1;
+                box.append(inner);
+                const drawn = inner.getContext("webgl", { preserveDrawingBuffer: true });
+                drawn.clearColor(0, 1, 0, 1);
+                drawn.clear(drawn.COLOR_BUFFER_BIT);
+                drawn.mark = 4;
                 globalThis.context = document.createElement("canvas").getContext("webgl");
                 context.mark = 1;
                 globalThis.canvas = document.createElement("canvas");
@@ -1151,18 +1170,26 @@ mod tests {
             runtime.collect_garbage();
             runtime.collect_detached_nodes();
         }
-        assert_eq!(runtime.webgl_contexts.len(), 3);
+        assert_eq!(runtime.webgl_contexts.len(), 4);
         runtime
             .execute(
                 r#"
+                const first = document.querySelector("canvas");
+                document.body.append(box);
+                const held = box.firstChild.getContext("webgl");
+                const pixel = new Uint8Array(4);
+                held.readPixels(0, 0, 1, 1, held.RGBA, held.UNSIGNED_BYTE, pixel);
                 document.body.title = [context.canvas.getContext("webgl").mark,
-                    canvas.getContext("webgl2").mark,
-                    document.querySelector("canvas").getContext("webgl").mark].join(" ");
+                    canvas.getContext("webgl2").mark, first.getContext("webgl").mark,
+                    held.mark, pixel.join()].join(" ");
                 "#,
             )
             .unwrap();
         let body = document.borrow().body().unwrap();
-        assert_eq!(document.borrow().attribute(body, "title").unwrap(), "1 2 3");
+        assert_eq!(
+            document.borrow().attribute(body, "title").unwrap(),
+            "1 2 3 4 0,255,0,255"
+        );
     }
 
     #[test]

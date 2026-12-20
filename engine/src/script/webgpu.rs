@@ -2836,18 +2836,25 @@ impl ScriptRuntime {
 
     // a context lives as long as its object, which script reaches through the canvas while
     // the canvas is in the document or held by more than its handle and the context
-    pub(super) fn trace_webgpu_contexts(&self, tracer: &mut super::heap::Tracer) {
-        let document = self.document.borrow();
-        let handles = self.node_handles.borrow();
+    // an OffscreenCanvas's context stays, as nothing tells when script lets go of the canvas
+    pub(super) fn trace_webgpu_contexts(
+        &self,
+        tracer: &mut super::heap::Tracer,
+        trees: &mut HashMap<NodeId, bool>,
+    ) {
         for (node, (object, _)) in &self.webgpu_contexts {
-            let held = document.is_connected(*node)
-                || handles
-                    .get(node)
-                    .is_some_and(|handle| Rc::strong_count(handle) > 2);
-            if held && let Some(object) = object.upgrade() {
+            if let Some(object) = object.upgrade()
+                && (!self.webgpu_holds_element(*node) || self.canvas_held(*node, trees))
+            {
                 tracer.mark_object(object);
             }
         }
+    }
+
+    pub(super) fn webgpu_holds_element(&self, node: NodeId) -> bool {
+        self.webgpu_contexts
+            .get(&node)
+            .is_some_and(|(_, state)| matches!(state.canvas, Value::Element(_)))
     }
 
     #[cfg_attr(debug_assertions, inline(never))]

@@ -1072,6 +1072,7 @@ enum CloneValue {
     String(String),
     Array(Vec<CloneValue>),
     Object(Vec<(String, CloneValue)>),
+    ImageData(Vec<(String, CloneValue)>),
     Map(Vec<(CloneValue, CloneValue)>),
     Date(f64),
     Set(Vec<CloneValue>),
@@ -15836,6 +15837,12 @@ fn unwrap_acyclic_clone(table: &mut [CloneValue], value: CloneValue) -> CloneVal
                 .map(|(k, v)| (k, unwrap_acyclic_clone(table, v)))
                 .collect(),
         ),
+        CloneValue::ImageData(entries) => CloneValue::ImageData(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, unwrap_acyclic_clone(table, v)))
+                .collect(),
+        ),
         CloneValue::Map(entries) => CloneValue::Map(
             entries
                 .into_iter()
@@ -16037,7 +16044,8 @@ fn clone_object_value(
         Err(existing) => return Ok(CloneValue::Ref(existing)),
     };
     let node = match class {
-        ObjectClass::Ordinary => {
+        ObjectClass::Ordinary | ObjectClass::ImageData => {
+            let branded = matches!(class, ObjectClass::ImageData);
             let properties: Vec<(String, Value)> = object
                 .borrow()
                 .iter()
@@ -16052,7 +16060,11 @@ fn clone_object_value(
                     ))
                 })
                 .collect::<Result<Vec<_>, ScriptError>>()
-                .map(CloneValue::Object)?
+                .map(if branded {
+                    CloneValue::ImageData
+                } else {
+                    CloneValue::Object
+                })?
         }
         other => clone_object_class(object, other, context, depth)?,
     };
@@ -16367,6 +16379,9 @@ fn clone_regexp_value(source: &str, flags: &str) -> Result<Value, ScriptError> {
 fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
     Ok(match node {
         CloneValue::Object(_) => Value::Object(new_object(JsObject::new())),
+        CloneValue::ImageData(_) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::ImageData)))
+        }
         CloneValue::Array(_) => Value::Array(heap::alloc_array(Vec::new().into())),
         CloneValue::Map(_) => Value::Object(new_object(JsObject::with_class(ObjectClass::Map(
             Rc::new(RefCell::new(collections::Collection::new(false))),
@@ -16507,7 +16522,7 @@ fn populate_clone_containers(
 ) -> Result<(), ScriptError> {
     for (id, node) in nodes.into_iter().enumerate() {
         match node {
-            CloneValue::Object(properties) => {
+            CloneValue::Object(properties) | CloneValue::ImageData(properties) => {
                 if let Value::Object(obj) = &graph_shells[id] {
                     for (key, value) in properties {
                         let resolved = value.into_value_with(graph_shells)?;
@@ -16712,6 +16727,14 @@ impl CloneValue {
                     .map(|(key, value)| Ok((key, value.into_value_with(shells)?)))
                     .collect::<Result<Vec<_>, ScriptError>>()?,
             ),
+            Self::ImageData(properties) => {
+                let object = new_object(JsObject::with_class(ObjectClass::ImageData));
+                for (key, value) in properties {
+                    let value = value.into_value_with(shells)?;
+                    object.borrow_mut().insert(key, value);
+                }
+                Value::Object(object)
+            }
             Self::Map(entries) => {
                 let mut collection = collections::Collection::new(false);
                 for (key, value) in entries {
@@ -16973,8 +16996,12 @@ fn write_clone_value(
                 write_clone_value(writer, value, depth + 1)?;
             }
         }
-        CloneValue::Object(properties) => {
-            writer.write_u8(7);
+        CloneValue::Object(properties) | CloneValue::ImageData(properties) => {
+            writer.write_u8(if matches!(value, CloneValue::ImageData(_)) {
+                28
+            } else {
+                7
+            });
             writer.write_count(properties.len(), MAX_CLONE_NODES, "structured clone object")?;
             for (key, value) in properties {
                 writer.write_string(key, MAX_CLONE_STRING_BYTES, "structured clone object key")?;
@@ -17242,7 +17269,8 @@ fn read_clone_value(
     depth: usize,
 ) -> io::Result<CloneValue> {
     context.visit(depth)?;
-    match reader.read_u8()? {
+    let tag = reader.read_u8()?;
+    match tag {
         0 => Ok(CloneValue::Undefined),
         1 => Ok(CloneValue::Null),
         2 => Ok(CloneValue::Bool(false)),
@@ -17261,7 +17289,7 @@ fn read_clone_value(
             }
             Ok(CloneValue::Array(values))
         }
-        7 => {
+        7 | 28 => {
             let count = reader.read_count(MAX_CLONE_NODES, "structured clone object")?;
             let mut properties: Vec<(String, CloneValue)> = Vec::with_capacity(count);
             for _ in 0..count {
@@ -17272,7 +17300,11 @@ fn read_clone_value(
                 }
                 properties.push((key, value));
             }
-            Ok(CloneValue::Object(properties))
+            Ok(if tag == 28 {
+                CloneValue::ImageData(properties)
+            } else {
+                CloneValue::Object(properties)
+            })
         }
         8 => {
             let count = reader.read_count(MAX_CLONE_NODES, "structured clone map")?;
@@ -21123,10 +21155,11 @@ impl ScriptRuntime {
         for value in self.navigator_overrides.values() {
             tracer.trace_value(value);
         }
-        self.trace_canvas_contexts(tracer);
-        self.trace_webgl_contexts(tracer);
+        let mut trees = HashMap::default();
+        self.trace_canvas_contexts(tracer, &mut trees);
+        self.trace_webgl_contexts(tracer, &mut trees);
         #[cfg(feature = "webgpu")]
-        self.trace_webgpu_contexts(tracer);
+        self.trace_webgpu_contexts(tracer, &mut trees);
         self.wasm_state.trace(tracer);
         for wait in &self.async_waits {
             tracer.trace_promise(wait.promise());
