@@ -2344,10 +2344,11 @@ impl ScriptRuntime {
             id
         });
         if let Some(data) = id.and_then(|id| self.media.tracks.get_mut(&id)) {
+            // a fetch still queued reads the new src when it runs
+            data.loading &= data.ready == 0;
             data.cues.clear();
             data.active.clear();
             data.ready = 0;
-            data.loading = false;
             data.checked_at = f64::NAN;
             sync_indexed_properties(&data.cue_list, &data.cues);
         }

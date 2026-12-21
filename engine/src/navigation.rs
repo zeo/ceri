@@ -6690,8 +6690,10 @@ mod tests {
       attempt("refused", "https://cdn.test/none.vtt", "anonymous");
       attempt("uncredited", "https://cdn.test/echo.vtt", "use-credentials");
       attempt("credited", "https://cdn.test/credentials.vtt", "use-credentials");
+      attempt("moved", "/same.vtt", null);
+      document.querySelectorAll("track")[6].src = "/again.vtt";
       setTimeout(() => {
-        globalThis.noted = ["same", "plain", "cors", "refused", "uncredited", "credited"]
+        globalThis.noted = ["same", "plain", "cors", "refused", "uncredited", "credited", "moved"]
           .map((name) => name + ":" + results[name]).join("|");
       }, 50);
     </script>"#;
@@ -20769,7 +20771,7 @@ c</pre>
         }
         assert_eq!(
             browser.evaluate_script("globalThis.noted").unwrap(),
-            "same:1secret,1secret|plain:error|cors:1secret|refused:error|uncredited:error|credited:1secret"
+            "same:1secret,1secret|plain:error|cors:1secret|refused:error|uncredited:error|credited:1secret|moved:1secret"
         );
     }
 

@@ -10919,10 +10919,10 @@ mod tests {
             return;
         }
         let mut resources = ceri_engine::ResourceBundle::default();
-        let page = br#"<style>body{margin:0;background:#fff}video{width:480px;height:270px;background:#08f;display:block;margin:20px}</style><video id="v" src="/clip.mp4"><track kind="captions" src="/c.vtt" default></video><video id="w" src="/clip.mp4" style="width:960px;height:360px"><track kind="captions" src="/c.vtt" default></video><script>
+        let page = br#"<style>body{margin:0;background:#fff}video{width:480px;height:270px;background:#08f;display:block;margin:20px}</style><video id="v" src="/clip.mp4"><track kind="captions" src="/c.vtt" default></video><video id="w" src="/clip.mp4" style="width:960px;height:360px"><track kind="captions" src="/c.vtt" default></video><video controls src="/clip.mp4" style="position:absolute;left:700px;top:0"><track kind="captions" src="/c.vtt" default></video><video src="/clip.mp4" style="position:absolute;left:1000px;top:290px;width:180px;height:320px"><track kind="captions" src="/c.vtt" default></video><script>
             let seeked = 0;
             for (const v of document.querySelectorAll('video')) {
-                v.onseeked = () => { if (++seeked == 2) console.log('ready'); };
+                v.onseeked = () => { if (++seeked == 4) console.log('ready'); };
                 v.onloadeddata = () => { v.currentTime = 0.5; };
             }
         </script>"#;
@@ -10981,6 +10981,9 @@ mod tests {
         };
         assert_eq!(band(446..555, 600..672), (648, 669));
         assert_eq!(band(222..300, 240..292), (273, 289));
+        // above ceri's control bar, and at 5% of a portrait box's width
+        assert_eq!(band(900..980, 150..236), (215, 231));
+        assert_eq!(band(1080..1100, 560..632), (619, 629));
         assert!(white(658, 446, 555) && white(282, 222, 300));
         assert!(!dark(430, 658) && !dark(570, 658));
     }

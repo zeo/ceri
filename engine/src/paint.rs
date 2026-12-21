@@ -11867,7 +11867,8 @@ fn paint_box_surface_with_runs(
             },
         );
         if let Some(captions) = &layer.captions {
-            paint_captions(canvas, content, captions, opacity, content_clip);
+            let floor = caption_floor(layout_box, content);
+            paint_captions(canvas, content, floor, captions, opacity, content_clip);
         }
     }
     #[cfg(feature = "media")]
@@ -12482,7 +12483,8 @@ fn paint_box_surface_multi(
                 },
             );
             if let Some(captions) = &layer.captions {
-                paint_captions(canvas, content, captions, opacity, Some(clip));
+                let floor = caption_floor(layout_box, content);
+                paint_captions(canvas, content, floor, captions, opacity, Some(clip));
             }
         }
     }
@@ -14053,22 +14055,36 @@ fn paint_media_controls(
     }
 }
 
-// caption lines stack up from the bottom of a video's content box, each centered on a dark band,
-// at a font size of 5% of the box height as chromium draws them
+// captions sit on the bottom of the box, or above the control bar while it shows
+fn caption_floor(layout_box: &LayoutBox, content: Rect) -> f32 {
+    #[cfg(feature = "media")]
+    if let Some(ControlPaint::Media(state)) = layout_box.control
+        && state.visible
+        && state.kind != crate::media_controls::Kind::Audio
+    {
+        return crate::media_controls::Bar::new(content, state.kind).rect.y - 8.0;
+    }
+    let _ = layout_box;
+    content.y + content.height
+}
+
+// caption lines stack up from a floor in a video's content box, each centered on a dark band,
+// at a font size of 5% of the box's smaller side as chromium draws them
 fn paint_captions(
     canvas: &mut Canvas,
     content: Rect,
+    floor: f32,
     lines: &[String],
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    let size = content.height * 0.05;
+    let size = content.width.min(content.height) * 0.05;
     let stack = crate::font::intern_font_stack("sans-serif");
     let fonts = crate::font::active_fonts();
     let ascent = fonts.ascent(stack, size);
     let descent = fonts.descent(stack, size);
     let band = (size * 1.2).ceil();
-    let mut bottom = content.y + content.height;
+    let mut bottom = floor;
     // text over the translucent band takes grayscale antialiasing, as chromium gives it
     let opaque = std::mem::replace(&mut canvas.opaque, false);
     for line in lines.iter().rev() {
