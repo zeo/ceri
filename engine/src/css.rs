@@ -11316,7 +11316,8 @@ impl Stylesheet {
         let mut any = false;
         for token in tokens {
             if let Some(s) = parse_css_string(token) {
-                out.push_str(&s);
+                // text, which attr() may have read from the page, cannot name a picture
+                out.push_str(&s.replace(CONTENT_PICTURE, ""));
                 any = true;
             } else if token.eq_ignore_ascii_case("open-quote") {
                 if let Some(q) = quote_fn(QuoteKind::Open, pseudo_quotes) {
@@ -11358,7 +11359,9 @@ impl Stylesheet {
                 let args = split_top_level(inner);
                 if args.len() >= 2 {
                     let name = args[0].trim();
-                    let sep = parse_css_string(args[1].trim()).unwrap_or_default();
+                    let sep = parse_css_string(args[1].trim())
+                        .unwrap_or_default()
+                        .replace(CONTENT_PICTURE, "");
                     let style = args
                         .get(2)
                         .map(|s| s.trim())

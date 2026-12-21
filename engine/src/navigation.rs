@@ -21538,6 +21538,17 @@ c</pre>
     }
 
     #[test]
+    fn text_in_content_cannot_name_a_picture() {
+        let (_, layout, _) = image_page(
+            "<style>p::before { content: attr(title) '\\1fffe url(/rgb8.png)\\1fffe ' }</style>\
+             <p title='\u{1FFFE}url(/rgb8.png)\u{1FFFE}'>one",
+            400.0,
+            60.0,
+        );
+        assert!(find_box(&layout.root, "::picture").is_none());
+    }
+
+    #[test]
     fn an_image_in_content_takes_its_natural_size_among_the_text() {
         let (_, layout, canvas) = image_page(
             "<style>body, p { margin: 0 } p { font: 16px/20px sans-serif } \
