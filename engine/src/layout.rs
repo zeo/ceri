@@ -10,9 +10,9 @@ use crate::css::{
     UnicodeBidi, inherited_text,
 };
 use crate::css::{
-    BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentResult, ContentSize,
-    ContentVisibility, Cursor, Float, LayerImage, LayerList, MarkerRender, OverflowWrap, Resize,
-    ScrollbarWidth, SpaceCollapse, VerticalAlign, Visibility,
+    BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentPiece, ContentResult,
+    ContentSize, ContentVisibility, Cursor, Float, LayerImage, LayerList, MarkerRender,
+    OverflowWrap, Resize, ScrollbarWidth, SpaceCollapse, VerticalAlign, Visibility, content_pieces,
 };
 use crate::dom::{Document, Element, Namespace, NodeId, NodeKind};
 use crate::font::{FontStack, FontStyle};
@@ -1937,6 +1937,20 @@ impl<'a> Subject<'a> {
         stylesheet.generated_content_pair(self.document, self.node, state)
     }
 
+    fn content_children(
+        self,
+        text_node: Option<NodeId>,
+        content: &'a str,
+    ) -> impl Iterator<Item = Child<'a>> {
+        content_pieces(content).map(move |piece| match piece {
+            ContentPiece::Text(text) => Child::Text(text_node, text),
+            ContentPiece::Picture(image) => Child::Element(Subject {
+                generated: Some((PseudoElement::Picture(image), "")),
+                ..self
+            }),
+        })
+    }
+
     // text and element children in order, with generated boxes first and last
     // a details element without open shows its first summary child and nothing else
     fn closed_details_summary(self) -> Option<Option<NodeId>> {
@@ -1969,9 +1983,7 @@ impl<'a> Subject<'a> {
     ) -> Vec<Child<'a>> {
         let mut items = Vec::new();
         if let Some((_, content)) = self.generated {
-            if !content.is_empty() {
-                items.push(Child::Text(None, content));
-            }
+            items.extend(self.content_children(None, content));
             return items;
         }
         // canvas, video and audio children are fallback content for agents that cannot show them
@@ -2046,9 +2058,7 @@ impl<'a> Subject<'a> {
                         .find(|&child| matches!(self.document.kind(child), Some(NodeKind::Text(_))))
                 })
                 .flatten();
-            if !content.is_empty() {
-                visit(Child::Text(node, content));
-            }
+            self.content_children(node, content).for_each(visit);
             return;
         }
         if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video" | "audio") {
@@ -11308,7 +11318,14 @@ fn layout_element_with_clamp(
         }
         marker_render = match explicit_content {
             ContentResult::None => None,
-            ContentResult::Text(label) => Some(MarkerRender::Text(label)),
+            ContentResult::Text(label) => Some(MarkerRender::Text(
+                content_pieces(&label)
+                    .filter_map(|piece| match piece {
+                        ContentPiece::Text(text) => Some(text),
+                        ContentPiece::Picture(_) => None,
+                    })
+                    .collect(),
+            )),
             ContentResult::Normal => {
                 let font = marker_style_owned.as_deref().unwrap_or(style).font_family;
                 marker_image(style, style_state, (font, marker_font_size))

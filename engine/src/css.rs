@@ -4862,7 +4862,7 @@ pub(crate) struct StyleState {
     pub(crate) root: Option<NodeId>,
     // what decoded images, canvases and videos tell layout, keyed by their element
     pub(crate) image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
-    // the pictures list markers have asked for, none for one that failed to load
+    // the pictures list markers and content have asked for, none for one that failed to load
     pub(crate) marker_images:
         Shared<BTreeMap<crate::image::ImageSource, Option<crate::image::Natural>>>,
     // when each element's current animation began, on the page clock
@@ -11334,6 +11334,14 @@ impl Stylesheet {
             } else if token.eq_ignore_ascii_case("no-close-quote") {
                 let _ = quote_fn(QuoteKind::NoClose, pseudo_quotes);
                 any = true;
+            } else if ["url", "image-set", "-webkit-image-set"]
+                .iter()
+                .any(|name| strip_ci_fn(token, name).is_some())
+            {
+                out.push(CONTENT_PICTURE);
+                out.push_str(token);
+                out.push(CONTENT_PICTURE);
+                any = true;
             } else if let Some(inner) = strip_ci_fn(token, "counter") {
                 let args = split_top_level(inner);
                 if let Some(name) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -12508,6 +12516,14 @@ impl Stylesheet {
     }
 
     pub(crate) fn style_for_rc(&self, context: StyleContext<'_>) -> Rc<Style> {
+        if let Some(PseudoElement::Picture(image)) = context.pseudo {
+            let state = context.state;
+            let inherited = self.style_for_rc(StyleContext {
+                pseudo: Some(PseudoElement::Unstyled),
+                ..context
+            });
+            return Rc::new(picture_style(&inherited, image, state));
+        }
         // a remembered style has no record of the animated values that made it, which a script
         // reading this element's computed style needs
         if context.pseudo.is_none() && is_asked_moving(context.node) {
@@ -17374,6 +17390,8 @@ pub(crate) enum PseudoElement {
     Marker,
     // the first letter of a block's first line, with the punctuation around it
     FirstLetter,
+    // a picture among the content of another pseudo-element, which no selector names
+    Picture(LayerList),
     // the parts of an input type=range, which draw only under appearance: none
     SliderTrack,
     SliderThumb,
@@ -17438,6 +17456,7 @@ impl PseudoElement {
             Self::HorizontalScrollbarThumb => 21,
             Self::Unstyled => 22,
             Self::FirstLetter => 23,
+            Self::Picture(image) => (19 << 27) | image.0,
         }
     }
 }
@@ -17468,6 +17487,7 @@ impl PseudoElement {
             Self::Selection => "::selection",
             Self::Marker => "::marker",
             Self::FirstLetter => "::first-letter",
+            Self::Picture(_) => "::picture",
             Self::SliderTrack => "::-webkit-slider-runnable-track",
             Self::SliderThumb => "::-webkit-slider-thumb",
             Self::Scrollbar | Self::HorizontalScrollbar => "::-webkit-scrollbar",
@@ -20834,6 +20854,83 @@ fn apply_all_reset(
         }
         None => {}
     }
+}
+
+// a single image that fills the box it is given
+fn whole_image(property: &str, value: &str) -> Option<Option<LayerList>> {
+    let (image, resolution) = parse_layer_image_with_res(value)?;
+    Some(image.map(|image| {
+        let layers = Layers {
+            images: vec![Some(image)],
+            resolutions: vec![resolution],
+            sizes: vec![BackgroundSize::Explicit(
+                Length::Percent(100.0),
+                Length::Percent(100.0),
+            )],
+            repeats: vec![BackgroundRepeat { x: false, y: false }],
+            ..Layers::default()
+        };
+        intern_layers(None, property, value, layers)
+    }))
+}
+
+// stands before and after the image function of a picture within content. a noncharacter, which
+// no text has a use for
+const CONTENT_PICTURE: char = '\u{1FFFE}';
+
+pub(crate) enum ContentPiece<'a> {
+    Text(&'a str),
+    Picture(LayerList),
+}
+
+// the text and pictures of some content in order
+pub(crate) fn content_pieces(content: &str) -> impl Iterator<Item = ContentPiece<'_>> {
+    content
+        .split(CONTENT_PICTURE)
+        .enumerate()
+        .filter(|(_, piece)| !piece.is_empty())
+        .filter_map(|(index, piece)| {
+            if index % 2 == 0 {
+                Some(ContentPiece::Text(piece))
+            } else {
+                whole_image("content", piece)
+                    .flatten()
+                    .map(ContentPiece::Picture)
+            }
+        })
+}
+
+// a picture in content is a box of its own size, or one it takes as a replaced element would
+fn picture_style(inherited: &Style, image: LayerList, state: &StyleState) -> Style {
+    let mut style = *inherited;
+    style.display = Display::InlineBlock;
+    style.backgrounds = Some(image);
+    let layers = image.layers();
+    let Some(layer) = layers.first() else {
+        return style;
+    };
+    let LayerImage::Url(source) = layer.image else {
+        return style;
+    };
+    let (width, height) = match state.marker_images.get(&source) {
+        None => (0.0, 0.0),
+        Some(None) => {
+            style.display = Display::None;
+            return style;
+        }
+        Some(Some(natural)) => match (natural.size, natural.ratio) {
+            (Some((width, height)), _) => (width / layer.resolution, height / layer.resolution),
+            (None, Some(ratio)) => {
+                style.width = Length::Percent(100.0);
+                style.aspect_ratio = Some(ratio);
+                return style;
+            }
+            (None, None) => (300.0, 150.0),
+        },
+    };
+    style.width = Length::Px(width);
+    style.height = Length::Px(height);
+    style
 }
 
 fn strip_content_alt_text(value: &str) -> &str {
@@ -27551,20 +27648,8 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 ListStyleType::parse(value.trim()).unwrap_or(style.list_style_type);
         }
         "list-style-image" => {
-            if let Some((image, resolution)) = parse_layer_image_with_res(value) {
-                style.list_style_image = image.map(|image| {
-                    let layers = Layers {
-                        images: vec![Some(image)],
-                        resolutions: vec![resolution],
-                        sizes: vec![BackgroundSize::Explicit(
-                            Length::Percent(100.0),
-                            Length::Percent(100.0),
-                        )],
-                        repeats: vec![BackgroundRepeat { x: false, y: false }],
-                        ..Layers::default()
-                    };
-                    intern_layers(None, property, value, layers)
-                });
+            if let Some(image) = whole_image(property, value) {
+                style.list_style_image = image;
             }
         }
         "list-style-position" => style.list_inside = value.trim().eq_ignore_ascii_case("inside"),

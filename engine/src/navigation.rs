@@ -6096,7 +6096,7 @@ fn animated_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
     layers
 }
 
-// the pictures of list markers laid out before their sizes were known
+// the pictures of list markers and content laid out before their sizes were known
 fn unsized_markers(
     layout: &crate::layout::LayoutBox,
     state: &StyleState,
@@ -6104,7 +6104,7 @@ fn unsized_markers(
     let mut sources = Vec::new();
     let mut stack = vec![layout];
     while let Some(layout) = stack.pop() {
-        if layout.tag == "::marker"
+        if matches!(layout.tag.as_str(), "::marker" | "::picture")
             && let Some(crate::css::LayerImage::Url(source)) =
                 layout.backgrounds.first().map(|layer| &layer.image)
             && !state.marker_images.contains_key(source)
@@ -21535,6 +21535,34 @@ c</pre>
         assert_eq!(marker.rect.height, 40.0);
         assert!(lists[0].rect.height > 40.0);
         assert_eq!(lists[1].rect.height, 20.0);
+    }
+
+    #[test]
+    fn an_image_in_content_takes_its_natural_size_among_the_text() {
+        let (_, layout, canvas) = image_page(
+            "<style>body, p { margin: 0 } p { font: 16px/20px sans-serif } \
+             p::before { content: 'a' url(/rgb8.png) 'b' / 'alt'; width: 90px } \
+             .gone::before { content: url(/missing.png) }</style><p>one<p class=gone>two",
+            200.0,
+            60.0,
+        );
+        let picture = find_box(&layout.root, "::picture").expect("a picture").rect;
+        assert_eq!((picture.width, picture.height), (13.0, 7.0));
+        assert!(picture.x > 0.0, "the picture follows the text before it");
+        let (x, y) = (picture.x.round() as u32, picture.y.round() as u32);
+        assert_eq!(pixel_at(&canvas, x + 2, y + 3), fixture_color(2, 3));
+        let mut runs = Vec::new();
+        let mut stack = vec![&layout.root];
+        while let Some(layout_box) = stack.pop() {
+            runs.extend(layout_box.text.iter().map(|run| (run.text.trim(), run.x)));
+            stack.extend(layout_box.children.iter().map(|child| &**child));
+        }
+        let x_of = |text| {
+            let found = runs.iter().find(|(run, _)| *run == text);
+            found.unwrap_or_else(|| panic!("{text} in {runs:?}")).1
+        };
+        assert!(x_of("a") < picture.x && x_of("b") >= picture.right());
+        assert_eq!(x_of("two"), 0.0, "a picture that failed takes no room");
     }
 
     #[test]
