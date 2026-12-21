@@ -13649,7 +13649,11 @@ fn paint_media_controls(
         }
     };
     if let Some(rail) = bar.seek {
-        slider(canvas, rail, (state.duration > 0).then_some(state.progress));
+        slider(
+            canvas,
+            rail,
+            (state.duration > 0.0).then_some(state.progress),
+        );
     }
     if let Some(x) = bar.mute {
         block(canvas, x - 10.0, cy - 3.5, 6.0, 7.0, ink);
@@ -13716,11 +13720,19 @@ fn paint_media_controls(
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             }
         };
-        let mut text = stamp(state.elapsed);
-        if state.duration > 0 {
-            text.push_str(" / ");
-            text.push_str(&stamp(state.duration));
-        }
+        let text = if state.duration.is_infinite() && state.elapsed == 0 {
+            "LIVE".to_owned()
+        } else if state.duration.is_infinite() {
+            format!("-{} / LIVE", stamp(state.elapsed))
+        } else if state.duration > 0.0 {
+            format!(
+                "{} / {}",
+                stamp(state.elapsed),
+                stamp(state.duration as u32)
+            )
+        } else {
+            stamp(state.elapsed)
+        };
         let run = TextRun {
             text,
             x,

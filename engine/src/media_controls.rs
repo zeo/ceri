@@ -45,7 +45,7 @@ pub(crate) struct Display {
     pub playing: bool,
     pub volume: f32,
     pub elapsed: u32,
-    pub duration: u32,
+    pub duration: f32,
     pub progress: f32,
     pub kind: Kind,
     pub visible: bool,

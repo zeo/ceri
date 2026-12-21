@@ -1877,10 +1877,8 @@ impl Browser {
     pub fn next_wake(&self) -> Option<u64> {
         let page = self.page.as_ref()?;
         // a hidden page shows no transition or animation, but its workers and media go on
-        let motion = ((self.visible && self.in_transition())
-            || page.runtime.has_live_workers()
-            || page.runtime.media_playing())
-        .then_some(self.frame_interval);
+        let motion = ((self.visible && self.in_transition()) || page.runtime.has_live_workers())
+            .then_some(self.frame_interval);
         // a stepped animation sleeps until its next step; a continuous one needs every frame
         let animation = page
             .animation_wake
@@ -1902,6 +1900,7 @@ impl Browser {
         motion
             .into_iter()
             .chain(animation)
+            .chain(page.runtime.media_wake(self.frame_interval))
             .chain(task)
             .chain(images)
             .min()

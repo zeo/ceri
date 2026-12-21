@@ -432,6 +432,9 @@ impl ScriptRuntime {
         let Some(el) = self.media.elements.get(&node) else {
             return self.ranges(&[]);
         };
+        if seekable && let Some(player) = &el.hls {
+            return self.ranges(&[player.seekable()]);
+        }
         if let Some(stream) = el.window()
             && !(seekable && stream.duration.is_finite())
         {

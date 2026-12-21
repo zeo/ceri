@@ -63,8 +63,8 @@ impl ScriptRuntime {
         false
     }
 
-    pub(crate) fn media_playing(&self) -> bool {
-        false
+    pub(crate) fn media_wake(&self, _: u64) -> Option<u64> {
+        None
     }
 
     pub(super) fn media_has_active_audio(&self) -> bool {

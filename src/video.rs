@@ -10874,6 +10874,105 @@ mod tests {
     }
 
     #[test]
+    fn desktop_live_hls_resumes_after_an_unchanged_playlist_and_stops_polling() {
+        use ceri_engine::{
+            AppUrl, Browser, NavigationError, Resource, ResourceBundle, ResourceProvider,
+        };
+        use std::{cell::Cell, rc::Rc};
+
+        if host_lacks_codecs() {
+            return;
+        }
+        #[derive(Default)]
+        struct Stream(Cell<usize>);
+        impl ResourceProvider for Stream {
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let clip = include_bytes!("../tests/fixtures/fragmented.mp4");
+                let resource = match url.path() {
+                    "/live.m3u8" => {
+                        let count = self.0.get() + 1;
+                        self.0.set(count);
+                        let mut text = String::from(
+                            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:33\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:0.4,\nfirst.m4s\n",
+                        );
+                        if count >= 3 {
+                            text.push_str("#EXTINF:0.6,\nlast.m4s\n#EXT-X-ENDLIST\n");
+                        }
+                        Resource::new("application/vnd.apple.mpegurl", text.into_bytes())
+                    }
+                    "/init.mp4" => Resource::new("video/mp4", clip[..742].to_vec()),
+                    "/first.m4s" => Resource::new("video/mp4", clip[742..1857].to_vec()),
+                    "/last.m4s" => Resource::new("video/mp4", clip[1857..2775].to_vec()),
+                    _ => return Ok(None),
+                };
+                Ok(Some(resource))
+            }
+        }
+
+        let mut resources = ResourceBundle::default();
+        let html = br#"<video id="v" muted></video><script>
+            const v = document.getElementById('v');
+            const ctx = document.createElement('canvas').getContext('2d');
+            v.onerror = () => console.log('failed:' + v.error.code);
+            v.onloadedmetadata = () => console.log('start:' + [v.duration, v.seekable.end(0)]);
+            v.onloadeddata = () => v.play();
+            v.onwaiting = () => { if (v.currentTime > 0) console.log('wait:' + v.currentTime); };
+            v.ondurationchange = () => { if (Number.isFinite(v.duration)) console.log('duration:' + v.duration); };
+            v.onended = () => {
+                ctx.drawImage(v, 0, 0);
+                console.log('end:' + [v.currentTime, v.seekable.end(0), ctx.getImageData(12, 41, 1, 1).data[0] < 45]);
+            };
+            v.src = '/live.m3u8';
+        </script>"#;
+        resources
+            .insert("/index.html", "text/html", html.to_vec())
+            .unwrap();
+        let stream = Rc::new(Stream::default());
+        let mut browser =
+            crate::with_desktop_media(Browser::with_resource_provider(resources, stream.clone()));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(0).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let mut loads = Vec::new();
+        let mut elapsed = 0u64;
+        loop {
+            browser.pump().unwrap();
+            if loads.len() < stream.0.get() {
+                loads.push(elapsed);
+            }
+            let logs = browser.console_logs();
+            if logs.iter().any(|s| s.starts_with("end:")) {
+                assert_eq!(
+                    logs,
+                    [
+                        "start:Infinity,0.4",
+                        "wait:0.4",
+                        "duration:1",
+                        "end:1,1,true"
+                    ]
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline
+                    && !logs
+                        .iter()
+                        .any(|s| s.starts_with("failed:") || s.starts_with("Uncaught")),
+                "{logs:?}"
+            );
+            elapsed += 16;
+            browser.advance_time(16).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        assert_eq!(loads.len(), 3);
+        assert!((1000..=1016).contains(&loads[1]), "{loads:?}");
+        assert!((500..=532).contains(&(loads[2] - loads[1])), "{loads:?}");
+        browser.advance_time(3000).unwrap();
+        browser.pump().unwrap();
+        assert_eq!(stream.0.get(), 3);
+    }
+
+    #[test]
     fn desktop_hls_plays_the_default_audio_group_on_the_video_clock() {
         if host_lacks_codecs() {
             return;

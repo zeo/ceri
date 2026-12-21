@@ -288,6 +288,16 @@ impl Segments {
         keep > 0 && self.remove(0.0, keep as f64 / 1e6)
     }
 
+    pub(crate) fn start(&self) -> f64 {
+        self.video
+            .ranges
+            .first()
+            .into_iter()
+            .chain(self.audio.ranges.first())
+            .map(|r| r.0)
+            .fold(f64::INFINITY, f64::min)
+    }
+
     pub(crate) fn end(&self) -> f64 {
         self.video.end().max(self.audio.end())
     }

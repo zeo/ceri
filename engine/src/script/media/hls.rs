@@ -46,7 +46,44 @@ struct Segment {
 
 enum Playlist {
     Master { primary: Part, audio: Option<Part> },
-    Media(Part, Vec<Segment>),
+    Media(MediaPlaylist),
+}
+
+struct MediaPlaylist {
+    map: Part,
+    segments: Vec<Segment>,
+    sequence: u64,
+    target_ms: u64,
+    complete: bool,
+    event: bool,
+}
+
+impl MediaPlaylist {
+    fn start(&self, index: usize) -> f64 {
+        if index == 0 {
+            0.0
+        } else {
+            self.segments[index - 1].end
+        }
+    }
+
+    fn duration(&self) -> f64 {
+        self.segments.last().unwrap().end
+    }
+
+    fn index_at(&self, time: f64) -> usize {
+        self.segments
+            .partition_point(|s| s.end <= time)
+            .min(self.segments.len() - 1)
+    }
+
+    fn first_index(&self, delay: f64) -> usize {
+        if self.complete {
+            0
+        } else {
+            self.index_at(self.duration() - delay)
+        }
+    }
 }
 
 fn audio_groups<'a>(
@@ -113,6 +150,9 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
     let mut duration = None;
     let mut range = None;
     let mut complete = false;
+    let mut sequence = None;
+    let mut target_ms = None;
+    let mut kind = None;
     let mut variant = None;
     let mut master = false;
     for line in lines.map(str::trim).filter(|s| !s.is_empty()) {
@@ -127,6 +167,19 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                 && attribute(attrs, "VIDEO").is_none()
                 && supported(attribute(attrs, "CODECS"));
             variant = Some((playable, group));
+        } else if let Some(number) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if !segments.is_empty() || sequence.replace(number.parse::<u64>().ok()?).is_some() {
+                return None;
+            }
+        } else if let Some(number) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            let ms = number.parse::<u64>().ok()?.checked_mul(1000)?;
+            if target_ms.replace(ms).is_some() {
+                return None;
+            }
+        } else if let Some(value) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
+            if !matches!(value, "VOD" | "EVENT") || kind.replace(value).is_some() {
+                return None;
+            }
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             let map = Part {
                 uri: attribute(attrs, "URI")?.to_owned(),
@@ -197,11 +250,25 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
             segments.push(Segment { part, end });
         }
     }
-    if !complete || segments.is_empty() || duration.is_some() || range.is_some() || !end.is_finite()
+    let target_ms = target_ms.unwrap_or(0);
+    if (!complete && (target_ms == 0 || kind == Some("VOD")))
+        || segments.is_empty()
+        || duration.is_some()
+        || range.is_some()
+        || !end.is_finite()
     {
         return None;
     }
-    Some(Playlist::Media(init?, segments))
+    let sequence = sequence.unwrap_or(0);
+    sequence.checked_add(segments.len() as u64)?;
+    Some(Playlist::Media(MediaPlaylist {
+        map: init?,
+        segments,
+        sequence,
+        target_ms,
+        complete,
+        event: kind == Some("EVENT"),
+    }))
 }
 
 enum Change {
@@ -217,6 +284,43 @@ pub(super) struct Player {
 }
 
 impl Player {
+    pub(super) fn reload_at(&self) -> Option<u64> {
+        self.renditions
+            .iter()
+            .filter(|r| !r.playlist.complete)
+            .map(|r| r.reload_at)
+            .min()
+    }
+
+    pub(super) fn seekable(&self) -> (f64, f64) {
+        let start = self.renditions.iter().map(|r| r.origin).fold(0.0, f64::max);
+        let end = if self.reload_at().is_some() {
+            self.renditions
+                .iter()
+                .map(|r| {
+                    let end = r.origin + r.playlist.duration();
+                    if r.next == r.playlist.segments.len() {
+                        end.min(r.buffered[0].1)
+                    } else {
+                        end
+                    }
+                })
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            self.window().duration
+        };
+        (start, end.max(start))
+    }
+
+    fn live_delay(&self) -> f64 {
+        self.renditions
+            .iter()
+            .map(|r| r.playlist.target_ms)
+            .max()
+            .unwrap_or(0) as f64
+            * 0.003
+    }
+
     pub(super) fn window(&self) -> StreamWindow<'_> {
         StreamWindow {
             duration: self
@@ -236,6 +340,11 @@ impl Player {
             [video, audio] => intersect(&video.buffered, &audio.buffered, ended),
             _ => return None,
         };
+        let (start, _) = self.seekable();
+        self.buffered.retain_mut(|range| {
+            range.0 = range.0.max(start);
+            range.1 > range.0
+        });
         (!self.buffered.is_empty()).then_some(())
     }
 
@@ -249,7 +358,10 @@ impl Player {
 struct Rendition {
     base: Url,
     init: MediaBytes,
-    playlist: Vec<Segment>,
+    playlist: MediaPlaylist,
+    origin: f64,
+    reload_at: u64,
+    failures: u8,
     next: usize,
     selection: Option<Tracks>,
     appended: bool,
@@ -257,23 +369,70 @@ struct Rendition {
     buffered: Ranges,
 }
 
+#[derive(Debug, PartialEq)]
+enum Reload {
+    Unchanged,
+    Updated,
+    Missed,
+}
+
 impl Rendition {
     fn window(&self) -> StreamWindow<'_> {
         StreamWindow {
-            duration: self.playlist.last().unwrap().end,
-            ended: self.next == self.playlist.len(),
+            duration: if self.playlist.complete {
+                self.origin + self.playlist.duration()
+            } else {
+                f64::INFINITY
+            },
+            ended: self.playlist.complete && self.next == self.playlist.segments.len(),
             buffered: &self.buffered,
         }
     }
 
+    fn merge(&mut self, fresh: MediaPlaylist, now: u64) -> Result<Reload, u16> {
+        let old = &self.playlist;
+        self.failures = 0;
+        self.reload_at = now.saturating_add(old.target_ms / 2);
+        if fresh.sequence < old.sequence {
+            return Ok(Reload::Unchanged);
+        }
+        let dropped = usize::try_from(fresh.sequence - old.sequence).unwrap_or(usize::MAX);
+        if fresh.map != old.map || fresh.target_ms != old.target_ms || (old.event && dropped != 0) {
+            return Err(MEDIA_ERR_DECODE);
+        }
+        let overlap = old.segments.get(dropped..).unwrap_or_default();
+        if fresh.segments.len() < overlap.len()
+            || overlap
+                .iter()
+                .zip(&fresh.segments)
+                .any(|(a, b)| a.part != b.part)
+        {
+            return Err(MEDIA_ERR_DECODE);
+        }
+        if dropped == 0 && fresh.segments.len() == old.segments.len() && !fresh.complete {
+            return Ok(Reload::Unchanged);
+        }
+        self.reload_at = now.saturating_add(old.target_ms);
+        let missed = dropped > self.next;
+        if !missed {
+            self.origin += old.start(dropped);
+            self.next -= dropped;
+        }
+        self.playlist = fresh;
+        if missed {
+            return Ok(Reload::Missed);
+        }
+        if self.window().ended {
+            self.buffered = self.segments.buffered(true);
+        }
+        Ok(Reload::Updated)
+    }
+
     fn next_index(&self, position: f64, seeking: bool) -> Option<usize> {
         let (start, end) = self.buffered[0];
-        let ended = self.next == self.playlist.len();
+        let ended = self.next == self.playlist.segments.len();
         if seeking && (position < start || (!ended && position > end)) {
-            let index = self
-                .playlist
-                .partition_point(|s| s.end <= position)
-                .min(self.playlist.len() - 1);
+            let index = self.playlist.index_at(position - self.origin);
             return Some(if position < start {
                 index
             } else {
@@ -320,7 +479,7 @@ impl ScriptRuntime {
             return None;
         }
         let (url, MediaSource::Bytes { body, .. }) =
-            self.media_source(&url, part.range.as_ref())?
+            self.media_source(&url, part.range.as_ref(), false)?
         else {
             return None;
         };
@@ -355,7 +514,11 @@ impl ScriptRuntime {
             renditions,
             buffered: Vec::new(),
         };
-        player.refresh_ranges()?;
+        let delay = player.live_delay();
+        for rendition in &mut player.renditions {
+            self.prime_rendition(rendition, delay).ok()?;
+        }
+        self.align_playlist(&mut player).ok()?;
         Some(player)
     }
 
@@ -379,27 +542,90 @@ impl ScriptRuntime {
         playlist: Playlist,
         selection: Option<Tracks>,
     ) -> Option<Rendition> {
-        let Playlist::Media(map, playlist) = playlist else {
+        let Playlist::Media(playlist) = playlist else {
             return None;
         };
-        let (_, init) = self.playlist_part(&base, &map)?;
+        let (_, init) = self.playlist_part(&base, &playlist.map)?;
         if init.len() > 4 * 1024 * 1024 {
             return None;
         }
-        let mut rendition = Rendition {
+        Some(Rendition {
             base,
             init,
+            reload_at: self.clock.saturating_add(playlist.target_ms),
+            failures: 0,
+            origin: 0.0,
             playlist,
             next: 0,
             selection,
             appended: false,
             segments: Segments::default(),
             buffered: Vec::new(),
+        })
+    }
+
+    fn append_segment(&mut self, rendition: &mut Rendition, position: f64) -> Result<bool, u16> {
+        let (_, data) = self
+            .playlist_part(
+                &rendition.base,
+                &rendition.playlist.segments[rendition.next].part,
+            )
+            .ok_or(MEDIA_ERR_NETWORK)?;
+        rendition.append(&data, position).ok_or(MEDIA_ERR_DECODE)
+    }
+
+    fn prime_rendition(&mut self, rendition: &mut Rendition, delay: f64) -> Result<(), u16> {
+        let index = rendition.playlist.first_index(delay);
+        rendition.start(index).ok_or(MEDIA_ERR_DECODE)?;
+        self.append_segment(rendition, 0.0)?;
+        if !rendition.playlist.complete || rendition.playlist.sequence != 0 {
+            rendition.origin =
+                (rendition.segments.start() - rendition.playlist.start(index)).max(0.0);
+        }
+        Ok(())
+    }
+
+    fn align_playlist(&mut self, player: &mut Player) -> Result<bool, u16> {
+        if player.refresh_ranges().is_some() {
+            return Ok(false);
+        }
+        // separate live playlists can publish their latest segments at different times
+        let (start, end) = player.seekable();
+        if end <= start || player.reload_at().is_none() {
+            return Err(MEDIA_ERR_DECODE);
+        }
+        let time = (end - player.live_delay()).max(start);
+        for rendition in &mut player.renditions {
+            let (first, last) = rendition.buffered[0];
+            if time < first || time >= last {
+                let index = rendition.playlist.index_at(time - rendition.origin);
+                rendition.start(index).ok_or(MEDIA_ERR_DECODE)?;
+                self.append_segment(rendition, time)?;
+            }
+        }
+        player.refresh_ranges().ok_or(MEDIA_ERR_DECODE)?;
+        Ok(true)
+    }
+
+    fn reload_rendition(&mut self, rendition: &mut Rendition) -> Result<Reload, u16> {
+        let url = rendition.base.to_string();
+        if !self.permits_media(&url) {
+            return Err(MEDIA_ERR_NETWORK);
+        }
+        let Some((url, MediaSource::Bytes { body, .. })) = self.media_source(&url, None, true)
+        else {
+            rendition.failures += 1;
+            if rendition.failures > 3 {
+                return Err(MEDIA_ERR_NETWORK);
+            }
+            rendition.reload_at = self.clock.saturating_add(rendition.playlist.target_ms);
+            return Ok(Reload::Unchanged);
         };
-        rendition.start(0)?;
-        let (_, first) = self.playlist_part(&rendition.base, &rendition.playlist[0].part)?;
-        rendition.append(&first, 0.0)?;
-        Some(rendition)
+        let Some(Playlist::Media(fresh)) = parse(&body, |_| false) else {
+            return Err(MEDIA_ERR_DECODE);
+        };
+        rendition.base = Url::parse(&url, None).ok_or(MEDIA_ERR_NETWORK)?;
+        rendition.merge(fresh, self.clock)
     }
 
     pub(super) fn open_playlist(&mut self, node: NodeId, base: &str, body: &[u8], pictures: bool) {
@@ -421,10 +647,12 @@ impl ScriptRuntime {
         }
         let position = element.current_time(self.clock);
         let seeking = element.seeking;
+        let previous_duration = element.duration();
         let mut player = element.hls.take().unwrap();
         let update = self.advance_playlist(&mut player, position, seeking);
         let element = self.media.elements.get_mut(&node).unwrap();
         element.hls = Some(player);
+        let mut cues = Vec::new();
         match update {
             Err(code) => {
                 if element.info.is_some() {
@@ -438,13 +666,29 @@ impl ScriptRuntime {
             Ok(Change::Restart(start)) => {
                 element.track = None;
                 element.sound = None;
-                element.position = position.max(start);
+                if position < start && !seeking {
+                    cues.extend(element.begin_seek(self.clock, start));
+                } else {
+                    element.position = position.max(start);
+                    if element.anchor.is_some() {
+                        element.anchor = Some(self.clock);
+                    }
+                }
             }
             Ok(Change::Reindexed) => element.reset_stream_readers(position, self.clock),
-            Ok(Change::Appended) => {}
+            Ok(Change::Appended) => {
+                if element.position < element.seek_window().0 && element.anchor.is_some() {
+                    element.position = position;
+                    element.anchor = Some(self.clock);
+                }
+            }
+        }
+        if element.info.is_some() && previous_duration != element.duration() {
+            cues.push(Cue::Event("durationchange"));
         }
         self.refresh_stream(node, None);
-        self.queue_cues(node, vec![Cue::Event("progress")]);
+        cues.push(Cue::Event("progress"));
+        self.queue_cues(node, cues);
     }
 
     fn advance_playlist(
@@ -455,26 +699,37 @@ impl ScriptRuntime {
     ) -> Result<Change, u16> {
         let mut restart = false;
         let mut reindexed = false;
+        let mut refreshed = false;
+        let delay = player.live_delay();
         for rendition in &mut player.renditions {
             rendition.appended = false;
+            if !rendition.playlist.complete && self.clock >= rendition.reload_at {
+                match self.reload_rendition(rendition)? {
+                    Reload::Unchanged => {}
+                    Reload::Updated => refreshed = true,
+                    Reload::Missed => {
+                        self.prime_rendition(rendition, delay)?;
+                        restart = true;
+                        rendition.appended = true;
+                        continue;
+                    }
+                }
+            }
             let Some(index) = rendition.next_index(position, seeking) else {
                 continue;
             };
-            let (_, data) = self
-                .playlist_part(&rendition.base, &rendition.playlist[index].part)
-                .ok_or(MEDIA_ERR_NETWORK)?;
             if index != rendition.next {
                 restart = true;
                 rendition.start(index).ok_or(MEDIA_ERR_DECODE)?;
             }
-            reindexed |= rendition.append(&data, position).ok_or(MEDIA_ERR_DECODE)?;
+            reindexed |= self.append_segment(rendition, position)?;
             rendition.appended = true;
         }
-        if !player.renditions.iter().any(|r| r.appended) {
+        if !refreshed && !player.renditions.iter().any(|r| r.appended) {
             return Ok(Change::Idle);
         }
-        player.refresh_ranges().ok_or(MEDIA_ERR_DECODE)?;
-        Ok(if restart {
+        restart |= self.align_playlist(player)?;
+        Ok(if restart || position < player.seekable().0 {
             Change::Restart(player.buffered[0].0)
         } else if reindexed {
             Change::Reindexed
@@ -538,7 +793,9 @@ video.m3u8
     #[test]
     fn map_and_implicit_ranges_are_relative_to_the_same_resource() {
         let playlist = "#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"80@0\",URI=\"a,b.mp4\"\n#EXTINF:2,\n#EXT-X-BYTERANGE:20@80\na,b.mp4\n#EXTINF:1.75,\n#EXT-X-BYTERANGE:30\na,b.mp4\n#EXT-X-ENDLIST";
-        let Some(Playlist::Media(map, segments)) = parse(playlist.as_bytes(), |_| true) else {
+        let Some(Playlist::Media(MediaPlaylist { map, segments, .. })) =
+            parse(playlist.as_bytes(), |_| true)
+        else {
             panic!("expected media playlist");
         };
         assert_eq!(map.uri, "a,b.mp4");
@@ -563,23 +820,73 @@ video.m3u8
         }
     }
 
-    #[test]
-    fn complete_fragments_extend_playback_and_truncated_fragments_fail() {
+    fn rendition(playlist: &[u8]) -> Rendition {
         let bytes = include_bytes!("../../../../tests/fixtures/fragmented.mp4");
-        let playlist = b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:0.4,\none.m4s\n#EXTINF:0.4,\ntwo.m4s\n#EXTINF:0.2,\nthree.m4s\n#EXT-X-ENDLIST";
-        let Some(Playlist::Media(_, playlist)) = parse(playlist, |_| true) else {
+        let Some(Playlist::Media(playlist)) = parse(playlist, |_| true) else {
             panic!("expected media playlist")
         };
-        let mut player = Rendition {
+        Rendition {
             base: Url::parse("https://media.example/clip/index.m3u8", None).unwrap(),
             selection: None,
             appended: false,
             playlist,
+            failures: 0,
+            origin: 0.0,
+            reload_at: 0,
             init: MediaBytes::Static(&bytes[..742]),
             next: 0,
             segments: Segments::default(),
             buffered: Vec::new(),
-        };
+        }
+    }
+
+    fn live(sequence: u64) -> Rendition {
+        let mut list = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+        );
+        for id in sequence..sequence + 5 {
+            list.push_str(&format!("#EXTINF:2,\n{id}.m4s\n"));
+        }
+        rendition(list.as_bytes())
+    }
+
+    #[test]
+    fn sliding_playlists_preserve_time_and_resume_after_the_last_download() {
+        let mut stream = live(75);
+        assert_eq!(stream.playlist.first_index(6.0), 2);
+        stream.next = 5;
+        stream.origin = 150.0;
+        stream.buffered = vec![(154.0, 160.0)];
+        assert_eq!(stream.next_index(160.0, false), None);
+        assert!(!stream.window().ended);
+        assert_eq!(stream.merge(live(76).playlist, 2000), Ok(Reload::Updated));
+        assert_eq!(stream.reload_at, 4000);
+        assert_eq!(stream.origin, 152.0);
+        assert_eq!(stream.next_index(160.0, false), Some(4));
+        assert_eq!(stream.next_index(152.0, true), Some(0));
+        assert_eq!(stream.merge(live(75).playlist, 4000), Ok(Reload::Unchanged));
+        assert_eq!(stream.reload_at, 5000);
+        assert_eq!(stream.merge(live(85).playlist, 5000), Ok(Reload::Missed));
+    }
+
+    #[test]
+    fn live_updates_validate_overlap_and_accept_an_end_tag_without_new_media() {
+        let mut stream = live(10);
+        stream.next = 5;
+        let mut changed = live(11).playlist;
+        changed.segments[0].part.range = Some(0..10);
+        assert_eq!(stream.merge(changed, 0), Err(MEDIA_ERR_DECODE));
+        let mut final_list = live(10).playlist;
+        final_list.complete = true;
+        assert_eq!(stream.merge(final_list, 0), Ok(Reload::Updated));
+        assert_eq!(stream.window().duration, 10.0);
+        assert!(stream.window().ended);
+    }
+
+    #[test]
+    fn complete_fragments_extend_playback_and_truncated_fragments_fail() {
+        let bytes = include_bytes!("../../../../tests/fixtures/fragmented.mp4");
+        let mut player = rendition(b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:0.4,\none.m4s\n#EXTINF:0.4,\ntwo.m4s\n#EXTINF:0.2,\nthree.m4s\n#EXT-X-ENDLIST");
         player.start(0).unwrap();
         player.append(&bytes[742..1857], 0.0).unwrap();
         assert_eq!(player.window().limit(0.0), 0.4);

@@ -507,14 +507,20 @@ impl MediaElement {
         }
     }
 
+    fn seek_window(&self) -> (f64, f64) {
+        self.hls
+            .as_ref()
+            .map_or_else(|| (0.0, self.duration()), |player| player.seekable())
+    }
+
     fn begin_seek(&mut self, now: u64, target: f64) -> Vec<Cue> {
-        let duration = self.duration();
-        let target = match duration.is_finite() {
-            true => target.min(duration),
-            false => target,
-        };
+        let (start, mut end) = self.seek_window();
+        if self.hls.as_ref().is_some_and(|p| p.reload_at().is_some()) {
+            // the next sample at the live edge has not arrived yet
+            end -= 0.001;
+        }
         self.anchor = None;
-        self.position = target.max(0.0);
+        self.position = target.min(end).max(start);
         self.seeking = true;
         self.ended = false;
         self.shown = false;
@@ -855,12 +861,23 @@ impl ScriptRuntime {
         is_media(&self.document.borrow(), node)
     }
 
-    // whether some element's clock runs, which wants a frame at every interval
-    pub(crate) fn media_playing(&self) -> bool {
+    pub(crate) fn media_wake(&self, frame_interval: u64) -> Option<u64> {
         self.media
             .elements
             .values()
-            .any(|element| element.anchor.is_some())
+            .filter(|element| !element.dormant && element.error.is_none())
+            .filter_map(|element| {
+                if element.anchor.is_some() {
+                    Some(frame_interval)
+                } else {
+                    element
+                        .hls
+                        .as_ref()?
+                        .reload_at()
+                        .map(|at| at.saturating_sub(self.clock))
+                }
+            })
+            .min()
     }
 
     pub(super) fn media_has_active_audio(&self) -> bool {
@@ -921,7 +938,12 @@ impl ScriptRuntime {
                     ));
                 }
                 let time = element.current_time(self.clock);
-                let duration = element.duration();
+                let (start, end) = element.seek_window();
+                let duration = end - start;
+                let live = element
+                    .hls
+                    .as_ref()
+                    .is_some_and(|p| p.reload_at().is_some());
                 let seekable = duration.is_finite() && duration > 0.0;
                 let muted = element.muted.unwrap_or_else(|| tag.attr("muted").is_some());
                 Some((
@@ -932,14 +954,16 @@ impl ScriptRuntime {
                         enabled: element.error.is_none() && element.network != NETWORK_EMPTY,
                         playing: !element.paused,
                         volume: if muted { 0.0 } else { element.volume as f32 },
-                        elapsed: time as u32,
-                        duration: if seekable {
-                            duration.max(1.0) as u32
+                        elapsed: if live { end - time } else { time - start } as u32,
+                        duration: if live {
+                            f32::INFINITY
+                        } else if seekable {
+                            duration.max(1.0).floor() as f32
                         } else {
-                            0
+                            0.0
                         },
                         progress: if seekable {
-                            ((time / duration * 1000.0).round() / 1000.0) as f32
+                            (((time - start) / duration * 1000.0).round() / 1000.0) as f32
                         } else {
                             0.0
                         },
@@ -963,7 +987,8 @@ impl ScriptRuntime {
             "End" => Action::Seek(1.0),
             "ArrowLeft" | "ArrowRight" => {
                 let delta = if key == "ArrowRight" { 5.0 } else { -5.0 };
-                Action::Seek((element.current_time(self.clock) + delta) / element.duration())
+                let (start, end) = element.seek_window();
+                Action::Seek((element.current_time(self.clock) + delta - start) / (end - start))
             }
             _ => return Ok(false),
         };
@@ -1035,13 +1060,14 @@ impl ScriptRuntime {
                 }
             }
             Action::Seek(fraction) => {
-                let duration = element.duration();
+                let (start, end) = element.seek_window();
+                let duration = end - start;
                 if duration.is_finite() && duration > 0.0 {
                     self.media_member(
                         node,
                         "currentTime",
                         Set,
-                        &[Value::Number(duration * fraction.clamp(0.0, 1.0))],
+                        &[Value::Number(start + duration * fraction.clamp(0.0, 1.0))],
                     )?;
                 }
             }
@@ -1374,7 +1400,7 @@ impl ScriptRuntime {
         {
             return Ok(Value::Undefined);
         }
-        let source = url.and_then(|url| self.media_source(&url, None));
+        let source = url.and_then(|url| self.media_source(&url, None, false));
         if let Some((base, MediaSource::Bytes { body, mime_type })) = &source
             && (body.starts_with(b"#EXTM3U") || hls::is_playlist_type(mime_type))
         {
@@ -1564,6 +1590,7 @@ impl ScriptRuntime {
         &mut self,
         url: &str,
         range: Option<&std::ops::Range<usize>>,
+        reload: bool,
     ) -> Option<(String, MediaSource)> {
         if url
             .get(..5)
@@ -1603,6 +1630,10 @@ impl ScriptRuntime {
             let headers =
                 self.object_from_entries(vec![("range".into(), Value::String(value.into()))]);
             args.push(self.object_from_entries(vec![("headers".into(), headers)]));
+        } else if reload {
+            args.push(
+                self.object_from_entries(vec![("cache".into(), Value::String("reload".into()))]),
+            );
         }
         let promise = self.fetch(&args, crate::csp::Directive::Media, "Media", false);
         let response = match &promise.borrow().outcome {
