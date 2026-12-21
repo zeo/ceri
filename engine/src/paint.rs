@@ -5600,9 +5600,9 @@ fn text_run_ink(run: &TextRun, offset: (f32, f32)) -> Rect {
         let thick = match l4.thickness {
             crate::css::DecorationThickness::Length(len) => len
                 .resolve(run.font_size, run.font_size)
-                .unwrap_or((run.font_size / 14.0).max(1.0))
+                .unwrap_or_else(|| auto_decoration_thickness(run.font_size))
                 .max(0.0),
-            _ => (run.font_size / 14.0).max(1.0),
+            _ => auto_decoration_thickness(run.font_size),
         };
         let u_off = match l4.underline_offset {
             crate::css::UnderlineOffset::Auto => (run.font_size * 0.1).max(1.0),
@@ -15404,7 +15404,7 @@ fn resolve_decoration_thickness(
     run: &TextRun,
     l4: &crate::css::TextDecorationL4Data,
 ) -> f32 {
-    let default_t = (run.font_size / 14.0).max(1.0);
+    let default_t = auto_decoration_thickness(run.font_size);
     match l4.thickness {
         crate::css::DecorationThickness::Auto => default_t,
         crate::css::DecorationThickness::FromFont => {
@@ -15417,6 +15417,11 @@ fn resolve_decoration_thickness(
     }
 }
 
+// a tenth of the font size in whole pixels and never under one, as chromium draws auto lines
+fn auto_decoration_thickness(font_size: f32) -> f32 {
+    (font_size / 10.0).floor().max(1.0)
+}
+
 // an underline under the text hangs from the font's descent, and its offset counts from there
 fn resolve_underline_y(
     baseline: f32,
@@ -15427,7 +15432,8 @@ fn resolve_underline_y(
     let (from, auto) = if l4.underline_under {
         (baseline + descent, 0.0)
     } else {
-        (baseline, (size * 0.1).max(1.0))
+        // blink's gap of half a tenth of the font size, rounded up to whole pixels
+        (baseline, (size / 20.0).ceil().max(1.0))
     };
     match l4.underline_offset {
         crate::css::UnderlineOffset::Auto => from + auto,
@@ -17622,7 +17628,13 @@ mod tests {
     #[test]
     fn an_underline_under_the_text_hangs_from_the_descent() {
         let mut l4 = crate::css::TextDecorationL4Data::default();
-        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 32.0);
+        // edge's auto lines at 20 and 22px: two pixels thick, one and two below the baseline
+        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 31.0);
+        assert_eq!(resolve_underline_y(30.0, 22.0, 5.0, &l4), 32.0);
+        assert_eq!(
+            [15.0, 20.0, 29.0, 48.0].map(auto_decoration_thickness),
+            [1.0, 2.0, 2.0, 4.0]
+        );
         l4.underline_under = true;
         assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 35.0);
         l4.underline_offset = crate::css::UnderlineOffset::Length(crate::css::Length::px(4.0));
