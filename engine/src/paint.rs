@@ -7633,17 +7633,26 @@ fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot)
                 .max((phase - period + 0.5).clamp(0.0, 1.0));
             (color, coverage)
         }
-        // chromium squares the dots of a border under 4px and starts each on a whole pixel
+        // chromium squares the dots of a border under 4px: one in each corner, and between them one
+        // every two widths, with what is left over shared by the gaps next to the corners
         BorderStyle::Dotted if (2.0..4.0).contains(&width) => {
             if length <= width * 2.0 {
                 return (color, 1.0);
             }
-            let period = width + fitted_gap(length, width, width);
-            let dot = (along / period).floor();
-            let covered = [dot - 1.0, dot, dot + 1.0].iter().any(|&dot| {
-                let start = (dot * period).floor();
-                along >= start && along < start + width
-            });
+            let period = width * 2.0;
+            let over = (length - width).rem_euclid(period);
+            let (corner, shift) = if over == 3.0 && width == 3.0 {
+                (4.0, 1.0)
+            } else if over < width {
+                (width, (over / 2.0).ceil())
+            } else {
+                (width, -((period - over) / 2.0).ceil())
+            };
+            let first = period + shift;
+            let start = first + ((along - first) / period).floor() * period;
+            let between =
+                start >= first && along < start + width && start + width <= length - width;
+            let covered = along < corner || along >= length - corner || between;
             (color, if covered { 1.0 } else { 0.0 })
         }
         BorderStyle::Dotted if width >= 4.0 => {
@@ -17051,26 +17060,33 @@ mod tests {
             border_pixel(BorderStyle::Dotted, Color::BLACK, 0, spot).1
         };
         assert_eq!([5.0, 12.5, 20.0, 35.0].map(dotted), [1.0, 0.0, 1.0, 1.0]);
-        // 2px squares on a 45px side, twelve of them starting on whole pixels as edge draws them
-        let square = |along: f32| {
-            let spot = BorderSpot {
-                along,
-                across: 1.0,
-                width: 2.0,
-                length: 45.0,
-            };
-            border_pixel(BorderStyle::Dotted, Color::BLACK, 0, spot).1
-        };
-        let row: String = (0..45)
-            .map(|x| {
-                if square(x as f32 + 0.5) > 0.0 {
-                    '#'
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        assert_eq!(row, "##.##..##..##..##..##..##..##..##..##..##..##");
+        // rows of 2px and 3px dots read from edge, one for each leftover length
+        for (width, row) in [
+            (2.0, "##..##..##..##..##"),
+            (2.0, "##...##..##..##..##"),
+            (2.0, "##.##..##..##..##.##"),
+            (2.0, "##.##..##..##..##..##"),
+            (3.0, "###...###...###...###"),
+            (3.0, "###....###...###...###"),
+            (3.0, "###....###...###....###"),
+            (3.0, "####...###...###....####"),
+            (3.0, "###..###...###...###..###"),
+            (3.0, "###..###...###...###...###"),
+        ] {
+            let drawn: String = (0..row.len())
+                .map(|x| {
+                    let spot = BorderSpot {
+                        along: x as f32 + 0.5,
+                        across: 1.0,
+                        width,
+                        length: row.len() as f32,
+                    };
+                    let coverage = border_pixel(BorderStyle::Dotted, Color::BLACK, 0, spot).1;
+                    if coverage > 0.0 { '#' } else { '.' }
+                })
+                .collect();
+            assert_eq!(drawn, row);
+        }
     }
     #[test]
     fn shadows_fill_by_rows_as_they_do_pixel_by_pixel() {
