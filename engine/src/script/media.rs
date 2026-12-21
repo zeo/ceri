@@ -16,6 +16,7 @@ use crate::video::{
     VideoReader, VideoSurface,
 };
 
+mod hls;
 pub(super) mod mse;
 
 const NETWORK_EMPTY: u8 = 0;
@@ -317,6 +318,25 @@ fn metadata_decoder_for(source: &MediaSource) -> Option<Arc<dyn MediaDecoder>> {
     Some(Arc::new(ContainerMetadataDecoder(info)))
 }
 
+struct StreamWindow<'a> {
+    duration: f64,
+    ended: bool,
+    buffered: &'a [(f64, f64)],
+}
+
+impl StreamWindow<'_> {
+    fn limit(&self, position: f64) -> f64 {
+        let next = self.buffered.partition_point(|r| r.0 <= position);
+        if next == 0 {
+            return position;
+        }
+        if self.ended && next == self.buffered.len() {
+            return self.duration;
+        }
+        self.buffered[next - 1].1.max(position)
+    }
+}
+
 struct MediaElement {
     // runs of the load algorithm; a task queued for an older one does nothing
     generation: u64,
@@ -324,6 +344,7 @@ struct MediaElement {
     candidate: Option<(usize, NodeId)>,
     source: Option<MediaSource>,
     stream: Option<Box<mse::Playback>>,
+    hls: Option<Box<hls::Player>>,
     pictures: bool,
     // true when sound decoding was skipped for a muted video and should open if unmuted
     sound_deferred: bool,
@@ -376,6 +397,7 @@ impl MediaElement {
             candidate: None,
             source: None,
             stream: None,
+            hls: None,
             pictures: false,
             sound_deferred: false,
             dormant: false,
@@ -412,8 +434,15 @@ impl MediaElement {
         }
     }
 
+    fn window(&self) -> Option<StreamWindow<'_>> {
+        self.stream
+            .as_ref()
+            .map(|s| s.window())
+            .or_else(|| self.hls.as_ref().map(|p| p.window()))
+    }
+
     fn duration(&self) -> f64 {
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = self.window() {
             return stream.duration;
         }
         self.info.map_or(f64::NAN, |info| info.duration)
@@ -424,7 +453,7 @@ impl MediaElement {
             now.saturating_sub(anchor) as f64 / 1000.0 * self.rate
         });
         let time = self.position + running;
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = self.window() {
             return time.min(stream.limit(self.position));
         }
         match self.duration() {
@@ -511,7 +540,7 @@ impl MediaElement {
             if self.track.is_some() || self.sound.is_some() {
                 self.track = None;
                 self.sound = None;
-                self.dormant = self.source.is_some() || self.stream.is_some();
+                self.dormant = self.source.is_some() || self.window().is_some();
             }
             if !self.paused {
                 self.paused = true;
@@ -577,7 +606,7 @@ impl MediaElement {
                 .extend([Cue::Event("durationchange"), Cue::Event("loadedmetadata")]);
         }
         let time = self.current_time(now);
-        let stalled = self.stream.as_ref().is_some_and(|stream| {
+        let stalled = self.window().is_some_and(|stream| {
             time >= stream.limit(self.position) && !(stream.ended && time >= stream.duration)
         });
         let (mut exhausted, mut landed) = (true, true);
@@ -633,7 +662,7 @@ impl MediaElement {
             self.sound = None;
         }
         // the output queues may drain long after the last sample's presentation time
-        if self.stream.is_none()
+        if self.window().is_none()
             && let Some(info) = &mut self.info
             && !info.duration.is_finite()
             && let (Some(video), Some(audio)) = (video_end, audio_end)
@@ -674,7 +703,7 @@ impl MediaElement {
         if self.anchor.is_some() {
             let time = self.current_time(now);
             let duration = self.duration();
-            let at_end = if let Some(stream) = &self.stream {
+            let at_end = if let Some(stream) = self.window() {
                 stream.ended && time >= duration
             } else if duration.is_finite() && duration > 0.0 {
                 time >= duration
@@ -1137,10 +1166,18 @@ impl ScriptRuntime {
         {
             return "maybe";
         }
-        self.media
-            .decoder
-            .as_ref()
-            .map_or("", |decoder| decoder.can_play(mime.trim()))
+        let Some(decoder) = &self.media.decoder else {
+            return "";
+        };
+        if hls::is_playlist_type(essence) {
+            let codecs = crate::video::mime_codecs(mime);
+            return if hls::can_decode(decoder.as_ref(), codecs) {
+                "maybe"
+            } else {
+                ""
+            };
+        }
+        decoder.can_play(mime.trim())
     }
 
     fn supports_source(&self, node: NodeId, child: NodeId) -> bool {
@@ -1337,7 +1374,13 @@ impl ScriptRuntime {
         {
             return Ok(Value::Undefined);
         }
-        let source = url.and_then(|url| self.media_source(&url));
+        let source = url.and_then(|url| self.media_source(&url, None));
+        if let Some((base, MediaSource::Bytes { body, mime_type })) = &source
+            && (body.starts_with(b"#EXTM3U") || hls::is_playlist_type(mime_type))
+        {
+            self.open_playlist(node, base, body, pictures);
+            return Ok(Value::Undefined);
+        }
         let waker = self.media.waker.clone();
         let (connected, muted_attribute) = {
             let document = self.document.borrow();
@@ -1354,7 +1397,7 @@ impl ScriptRuntime {
         else {
             return Ok(Value::Undefined);
         };
-        let Some(source) = source else {
+        let Some((_, source)) = source else {
             self.fail_media(node);
             return Ok(Value::Undefined);
         };
@@ -1427,7 +1470,7 @@ impl ScriptRuntime {
             return;
         }
         element.dormant = false;
-        if element.stream.is_some() {
+        if element.window().is_some() {
             self.refresh_stream(node, None);
             return;
         }
@@ -1473,6 +1516,20 @@ impl ScriptRuntime {
         }
     }
 
+    fn fail_stream(&mut self, node: NodeId, code: u16) {
+        let el = self.media.elements.get_mut(&node).unwrap();
+        el.track = None;
+        el.sound = None;
+        el.error = Some(code);
+        el.network = NETWORK_IDLE;
+        el.paused = true;
+        el.settle_clock(self.clock);
+        self.reject_waiters(node, || {
+            dom_exception("NotSupportedError", "The stream failed.")
+        });
+        self.queue_cues(node, vec![Cue::Event("error")]);
+    }
+
     fn fail_media(&mut self, node: NodeId) {
         let Some(element) = self.media.elements.get_mut(&node) else {
             return;
@@ -1480,6 +1537,7 @@ impl ScriptRuntime {
         element.track = None;
         element.sound = None;
         element.source = None;
+        element.hls = None;
         element.sound_deferred = false;
         element.dormant = false;
         if element.candidate.is_some() {
@@ -1502,17 +1560,24 @@ impl ScriptRuntime {
     }
 
     // what the embedder holds is read where it is; anything else is fetched whole
-    fn media_source(&mut self, url: &str) -> Option<MediaSource> {
+    fn media_source(
+        &mut self,
+        url: &str,
+        range: Option<&std::ops::Range<usize>>,
+    ) -> Option<(String, MediaSource)> {
         if url
             .get(..5)
             .is_some_and(|s| s.eq_ignore_ascii_case("blob:") || s.eq_ignore_ascii_case("data:"))
         {
             let (mime_type, bytes) =
                 crate::image::decode_data_url(url).or_else(|| self.object_url(url))?;
-            return Some(MediaSource::Bytes {
-                body: bytes.into(),
-                mime_type,
-            });
+            return Some((
+                url.to_owned(),
+                MediaSource::Bytes {
+                    body: hls::slice(bytes.into(), range)?,
+                    mime_type,
+                },
+            ));
         }
         let parsed = self
             .base_url
@@ -1523,14 +1588,23 @@ impl ScriptRuntime {
         if let (Some(parsed), Some(provider)) = (&parsed, &self.resource_provider)
             && let Some(source) = provider.media(parsed)
         {
-            return Some(source);
+            let source = match source {
+                MediaSource::Bytes { body, mime_type } => MediaSource::Bytes {
+                    body: hls::slice(body, range)?,
+                    mime_type,
+                },
+                file => file,
+            };
+            return Some((url.to_owned(), source));
         }
-        let promise = self.fetch(
-            &[Value::String(url.to_string().into())],
-            crate::csp::Directive::Media,
-            "Media",
-            false,
-        );
+        let mut args = vec![Value::String(url.to_string().into())];
+        if let Some(range) = range {
+            let value = format!("bytes={}-{}", range.start, range.end - 1);
+            let headers =
+                self.object_from_entries(vec![("range".into(), Value::String(value.into()))]);
+            args.push(self.object_from_entries(vec![("headers".into(), headers)]));
+        }
+        let promise = self.fetch(&args, crate::csp::Directive::Media, "Media", false);
         let response = match &promise.borrow().outcome {
             PromiseOutcome::Fulfilled(Value::Response(response))
                 if (200..300).contains(&response.status) =>
@@ -1539,11 +1613,28 @@ impl ScriptRuntime {
             }
             _ => None,
         }?;
-        let body = Arc::from(response.body.borrow().bytes.as_slice());
-        Some(MediaSource::Bytes {
-            body: MediaBytes::Shared(body),
-            mime_type: response.mime_type.clone(),
-        })
+        let body = response.body.borrow();
+        let mut bytes = body.bytes.as_slice();
+        if let Some(range) = range {
+            if response.status == 206 {
+                let expected = format!("bytes {}-{}/", range.start, range.end - 1);
+                let headers = response.headers.borrow();
+                if bytes.len() != range.len()
+                    || !headers.values.get("content-range")?.starts_with(&expected)
+                {
+                    return None;
+                }
+            } else {
+                bytes = bytes.get(range.clone())?;
+            }
+        }
+        Some((
+            response.url.clone(),
+            MediaSource::Bytes {
+                body: MediaBytes::Shared(Arc::from(bytes)),
+                mime_type: response.mime_type.clone(),
+            },
+        ))
     }
 
     // takes up what the decoder threads did; the count is of frames that changed what shows
@@ -1577,6 +1668,9 @@ impl ScriptRuntime {
                     .is_some_and(|element| element.dormant)
             {
                 self.wake_media(node);
+            }
+            if self.media.elements[&node].hls.is_some() {
+                self.pump_playlist(node, connected);
             }
             let element = self.media.elements.get_mut(&node).expect("listed above");
             let step = element.advance(now, connected, autoplay, looped);

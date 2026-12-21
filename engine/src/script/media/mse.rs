@@ -125,8 +125,8 @@ impl Sources {
 
 pub(super) struct Playback {
     source: ObjectHandle,
-    pub(super) ended: bool,
-    pub(super) duration: f64,
+    ended: bool,
+    duration: f64,
     buffers: Vec<Buffer>,
     buffered: Ranges,
 }
@@ -186,15 +186,12 @@ impl Playback {
             .unwrap_or_default();
     }
 
-    pub(super) fn limit(&self, position: f64) -> f64 {
-        let next = self.buffered.partition_point(|r| r.0 <= position);
-        if next == 0 {
-            return position;
+    pub(super) fn window(&self) -> StreamWindow<'_> {
+        StreamWindow {
+            duration: self.duration,
+            ended: self.ended,
+            buffered: &self.buffered,
         }
-        if self.ended && next == self.buffered.len() {
-            return self.duration;
-        }
-        self.buffered[next - 1].1.max(position)
     }
 }
 
@@ -359,22 +356,29 @@ impl ScriptRuntime {
 
     pub(super) fn refresh_stream(&mut self, node: NodeId, appended: Option<u32>) {
         let element = self.media.elements.get_mut(&node).unwrap();
-        let stream = element.stream.as_ref().unwrap();
-        if element.dormant || element.error.is_some() || !stream.initialized() {
+        if element.dormant
+            || element.error.is_some()
+            || element.stream.as_ref().is_some_and(|s| !s.initialized())
+        {
             return;
         }
         let Some(decoder) = &self.media.decoder else {
             return;
         };
         if !element.loaded_data && !element.seeking && element.start_at.is_none() {
-            element.position = stream.buffered.first().map_or(0.0, |r| r.0);
+            element.position = element
+                .window()
+                .unwrap()
+                .buffered
+                .first()
+                .map_or(0.0, |r| r.0);
         }
         let pos = element.current_time(self.clock);
-        for b in &stream.buffers {
-            let video = b.tracks != Tracks::Audio && element.pictures;
-            let audio = b.tracks != Tracks::Video;
+        let mut attach = |segments: &Segments, tracks: Tracks, changed: bool| {
+            let video = tracks != Tracks::Audio && element.pictures;
+            let audio = tracks != Tracks::Video;
             if (video && element.track.is_some()) || (audio && element.sound.is_some()) {
-                if appended == Some(id(&b.object)) {
+                if changed {
                     if video && let Some(track) = &element.track {
                         track.appended();
                     }
@@ -382,11 +386,9 @@ impl ScriptRuntime {
                         sound.appended();
                     }
                 }
-                continue;
+                return;
             }
-            let (track, sound) =
-                b.segments
-                    .readers(decoder.clone(), video, self.media.waker.clone());
+            let (track, sound) = segments.readers(decoder.clone(), video, self.media.waker.clone());
             if let Some(track) = track {
                 if pos > 0.0 || element.seek != 0 {
                     track.seek(element.seek, pos);
@@ -399,6 +401,15 @@ impl ScriptRuntime {
                 }
                 element.sound = Some(sound);
             }
+        };
+        if let Some(stream) = &element.stream {
+            for b in &stream.buffers {
+                attach(&b.segments, b.tracks, appended == Some(id(&b.object)));
+            }
+        } else if let Some(player) = &element.hls
+            && let Some(tracks) = player.segments.tracks()
+        {
+            attach(&player.segments, tracks, true);
         }
     }
 
@@ -421,10 +432,10 @@ impl ScriptRuntime {
         let Some(el) = self.media.elements.get(&node) else {
             return self.ranges(&[]);
         };
-        if let Some(stream) = &el.stream
+        if let Some(stream) = el.window()
             && !(seekable && stream.duration.is_finite())
         {
-            return self.ranges(&stream.buffered);
+            return self.ranges(stream.buffered);
         }
         let duration = el.duration();
         if duration > 0.0 {
@@ -493,7 +504,7 @@ impl ScriptRuntime {
             stream.duration = end;
         }
         stream.refresh_ranges();
-        let lost_position = reindexed && stream.limit(position) <= position;
+        let lost_position = reindexed && stream.window().limit(position) <= position;
         if reindexed {
             element.reset_stream_readers(position, self.clock);
         }
@@ -544,17 +555,7 @@ impl ScriptRuntime {
         }
         self.stream_event(key, "sourceended");
         if let Some(code) = error {
-            let el = self.media.elements.get_mut(&node).unwrap();
-            el.track = None;
-            el.sound = None;
-            el.error = Some(code);
-            el.network = NETWORK_IDLE;
-            el.paused = true;
-            el.settle_clock(self.clock);
-            self.reject_waiters(node, || {
-                dom_exception("NotSupportedError", "The stream failed.")
-            });
-            self.queue_cues(node, vec![Cue::Event("error")]);
+            self.fail_stream(node, code);
         } else if changed {
             self.queue_cues(node, vec![Cue::Event("durationchange")]);
         }

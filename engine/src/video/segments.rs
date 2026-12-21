@@ -374,6 +374,14 @@ impl Segments {
         Ok(())
     }
 
+    pub(crate) fn append_complete(&mut self, data: &[u8]) -> Result<bool, String> {
+        let changed = self.append(data)?;
+        if !self.pending.is_empty() || self.ftyp {
+            return Err("incomplete mp4 segment".into());
+        }
+        Ok(changed)
+    }
+
     pub(crate) fn append(&mut self, data: &[u8]) -> Result<bool, String> {
         self.pending.extend_from_slice(data);
         let mut reindexed = false;
