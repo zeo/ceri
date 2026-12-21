@@ -2355,6 +2355,15 @@ pub(crate) fn build_with_foreign(
     if let Some(element) = document.element(root)
         && let Some(view) = viewport_transform(element, (viewport.2, viewport.3))
     {
+        // a viewBox takes the zoom in with the size it is fitted to
+        let zoom = root_style.0.zoom;
+        let (view, size) = match view_box(element) {
+            Some(area) => (view, (area.2, area.3)),
+            None => (
+                [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+                (viewport.2 / zoom, viewport.3 / zoom),
+            ),
+        };
         let mut walk = Walk {
             document,
             style_of,
@@ -2371,7 +2380,7 @@ pub(crate) fn build_with_foreign(
         };
         let frame = Frame {
             transform: multiply(translation(viewport.0, viewport.1), view),
-            size: view_box(element).map_or((viewport.2, viewport.3), |view| (view.2, view.3)),
+            size,
             depth: 0,
         };
         walk.frames.push((root, frame.transform));

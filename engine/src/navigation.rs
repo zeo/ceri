@@ -14305,6 +14305,50 @@ bb</pre>
         );
     }
 
+    // the expected figures are what edge reports for the same page
+    #[test]
+    fn zoom_scales_lengths_and_script_measures_without_it() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+            body { margin: 10px; font: 16px/20px sans-serif }
+            .z { zoom: 2 }
+            .b { width: 50px; height: 20px; padding: 3px; border: 1px solid; margin: 4px }
+            </style>
+            <div id="z" class="z"><div id="kept" class="b" style="zoom: normal"></div><div id="twice" class="b z"></div><div id="half" class="b" style="zoom: 50%"></div>
+            <div id="em" style="width: 5em; height: 1rem"></div><div id="share" style="width: 50%; height: 10px"></div>
+            <div id="sum" style="width: calc(10px + 1em); height: min(10px, 2em)"></div>
+            <div id="moved" style="width: 10px; height: 10px; transform: translate(10px, 5%)"></div>
+            <div id="scroller" style="width: 50px; height: 30px; overflow: hidden"><div id="tall" style="height: 100px"></div></div></div>
+            <div id="ignored" class="b" style="zoom: 0"></div><span id="word" class="z">word</span>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const $ = (id) => document.getElementById(id);
+                    $('scroller').scrollTop = 15;
+                    const row = (id) => {
+                        const e = $(id), r = e.getBoundingClientRect(), s = getComputedStyle(e);
+                        return [id, r.width, r.height, s.zoom, s.width, s.height, s.fontSize, s.paddingLeft, s.borderLeftWidth,
+                            e.offsetLeft, e.offsetTop, e.offsetWidth, e.offsetHeight, e.clientWidth, e.currentCSSZoom].join(' ');
+                    };
+                    const gap = $('tall').getBoundingClientRect().y - $('scroller').getBoundingClientRect().y;
+                    const word = $('word');
+                    [...['kept', 'twice', 'half', 'em', 'share', 'sum', 'ignored'].map(row),
+                     $('moved').getBoundingClientRect().x + ' ' + getComputedStyle($('moved')).transform,
+                     gap + ' ' + $('scroller').scrollTop + ' ' + $('scroller').scrollHeight,
+                     word.offsetWidth === Math.round(word.getBoundingClientRect().width / 2)].join('\n')"#
+                )
+                .expect("the page should be measured"),
+            "kept 116 56 1 50px 20px 16px 3px 1px 9 5 58 28 56 2\ntwice 232 112 2 50px 20px 16px 3px 1px 4 18 58 28 56 4\n\
+             half 58 28 0.5 50px 20px 16px 3px 1px 4 200 58 28 56 1\nem 160 32 1 80px 16px 16px 0px 0px 5 121 80 16 80 2\n\
+             share 390 20 1 195px 10px 16px 0px 0px 5 137 195 10 195 2\nsum 52 20 1 26px 10px 16px 0px 0px 5 147 26 10 26 2\n\
+             ignored 58 28 1 50px 20px 16px 3px 1px 14 398 58 28 56 1\n30 matrix(1, 0, 0, 1, 10, 0.5)\n-30 15 100\ntrue"
+        );
+    }
+
     #[test]
     fn computed_style_of_a_pseudo_element_comes_from_its_own_rules() {
         let mut browser = Browser::new(bundle(

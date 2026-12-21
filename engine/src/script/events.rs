@@ -1768,7 +1768,9 @@ impl ScriptRuntime {
                 let scale = if scale.is_finite() { scale } else { 1.0 };
                 let position = event.field(client).and_then(|value| value.number().ok());
                 let local = (position.unwrap_or(0.0) - f64::from(start)) * f64::from(scale);
-                return Ok(Value::Number(local - f64::from(border)));
+                return Ok(Value::Number(
+                    (local - f64::from(border)) / f64::from(geometry.zoom),
+                ));
             }
         }
         match (name, member.access) {

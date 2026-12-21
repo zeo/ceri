@@ -1340,6 +1340,24 @@ fn svg_length(property: &str, value: &str) -> Option<String> {
     .map(|number| format!("{number}px"))
 }
 
+// a page reads its own zoom back as a number
+fn zoom_factor(property: &str, value: &str) -> Option<String> {
+    (property == "zoom").then(|| {
+        let factor = crate::zoom::parse_factor(value).unwrap_or(1.0);
+        css_number(f64::from(factor))
+    })
+}
+
+// a style in the element's own pixels, which is how getComputedStyle reports a zoomed one
+fn unzoomed_style(compute: impl Fn() -> Option<(Style, f32)>) -> Option<(Style, f32)> {
+    let computed = compute()?;
+    if computed.0.zoom == 1.0 {
+        return Some(computed);
+    }
+    let _zoom = crate::css::use_zoom(1.0);
+    compute()
+}
+
 fn insert_logical_values(values: &mut BTreeMap<String, String>, style: &Style) {
     for &logical in LOGICAL {
         if let Some(value) = crate::css::physical_longhand(logical, style.writing_mode, style.rtl)
@@ -1655,7 +1673,7 @@ fn transform_matrix(value: &str, width: f32, height: f32, font_size: f32) -> Opt
 }
 
 // a laid out grid's tracks in pixels, with the line names the template gave between them
-fn grid_track_text(tracks: &crate::layout::GridTracks, axis: usize) -> Option<String> {
+fn grid_track_text(tracks: &crate::layout::GridTracks, axis: usize, zoom: f32) -> Option<String> {
     let sizes = &tracks.sizes[axis];
     if sizes.is_empty() {
         return None;
@@ -1671,7 +1689,7 @@ fn grid_track_text(tracks: &crate::layout::GridTracks, axis: usize) -> Option<St
             parts.push(format!("[{}]", names.join(" ")));
         }
         if let Some(&size) = sizes.get(line) {
-            parts.push(px(size));
+            parts.push(px(size / zoom));
         }
     }
     Some(parts.join(" "))
@@ -2210,6 +2228,7 @@ impl ScriptRuntime {
                     moved: part.moved,
                     contains_absolute: false,
                     inline: true,
+                    zoom: part.zoom,
                 }),
             }
         }
@@ -2618,23 +2637,23 @@ impl ScriptRuntime {
         let (style, font_size) = inputs.stylesheet.computed_style(&document, node, &state)?;
         let _unit_font = use_unit_font(&style, font_size);
         let padding = resolve_edges(style.padding, parent_width, font_size);
-        let rect = geometry.rect;
-        let border = geometry.border;
+        let zoom = geometry.zoom;
+        let BoxGeometry { rect, border, .. } = geometry.unzoomed();
+        let (left, top) = (padding.left / zoom, padding.top / zoom);
+        let (right, bottom) = (padding.right / zoom, padding.bottom / zoom);
         Some((
             rect,
             Rect {
-                x: padding.left,
-                y: padding.top,
-                width: (rect.width - border.left - border.right - padding.left - padding.right)
-                    .max(0.0),
-                height: (rect.height - border.top - border.bottom - padding.top - padding.bottom)
-                    .max(0.0),
+                x: left,
+                y: top,
+                width: (rect.width - border.left - border.right - left - right).max(0.0),
+                height: (rect.height - border.top - border.bottom - top - bottom).max(0.0),
             },
         ))
     }
 
-    // the nearest ancestor that places absolute boxes, or the body, that offsetTop and
-    // offsetLeft measure from
+    // the nearest ancestor that places absolute boxes or is zoomed apart from the element, or the
+    // body, that offsetTop and offsetLeft measure from
     fn offset_parent(&self, node: NodeId) -> Option<NodeId> {
         let own = *self.node_boxes(node).first()?;
         let document = self.document.borrow();
@@ -2652,7 +2671,7 @@ impl ScriptRuntime {
             let positioned = self
                 .node_boxes(ancestor)
                 .first()
-                .is_some_and(|geometry| geometry.contains_absolute);
+                .is_some_and(|geometry| geometry.contains_absolute || geometry.zoom != own.zoom);
             // a table and its cells are only offset parents of a box that is not positioned
             if positioned
                 || own.position == Position::Static
@@ -2765,6 +2784,7 @@ impl ScriptRuntime {
                 let Some(geometry) = boxes().first().copied().filter(|found| !found.inline) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
+                let geometry = geometry.unzoomed();
                 let (border, (left, right)) = (geometry.border, geometry.client_insets);
                 number(match name {
                     "clientWidth" => (geometry.scrollport.width - left - right).max(0.0),
@@ -2779,6 +2799,7 @@ impl ScriptRuntime {
                 let Some(geometry) = boxes().first().copied().filter(|found| !found.inline) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
+                let geometry = geometry.unzoomed();
                 let (border, (left, right)) = (geometry.border, geometry.client_insets);
                 // the scroll size and scrollport both span the borders, which scrollWidth leaves out
                 number(
@@ -2794,7 +2815,7 @@ impl ScriptRuntime {
             }
             "offsetWidth" | "offsetHeight" => {
                 let rect = self
-                    .box_union(node, |geometry| geometry.rect)
+                    .box_union(node, |geometry| geometry.unzoomed().rect)
                     .unwrap_or_default();
                 number(if name == "offsetWidth" {
                     rect.width
@@ -2812,9 +2833,10 @@ impl ScriptRuntime {
                     (self.document.borrow().element(node))
                         .is_some_and(|element| element.name == "body")
                 };
-                let Some(own) = boxes().first().filter(|_| !is_body(node)).map(placed) else {
+                let Some(geometry) = boxes().first().copied().filter(|_| !is_body(node)) else {
                     return Ok(Some(Value::Number(0.0)));
                 };
+                let own = placed(&geometry);
                 // a body no absolute box is placed against measures from the page's corner
                 let origin = self
                     .offset_parent(node)
@@ -2826,15 +2848,23 @@ impl ScriptRuntime {
                         let (x, y) = placed(&parent);
                         (x + parent.border.left, y + parent.border.top)
                     });
-                number(if name == "offsetTop" {
+                let distance = if name == "offsetTop" {
                     own.1 - origin.1
                 } else {
                     own.0 - origin.0
-                })
+                };
+                number(distance / geometry.zoom)
             }
             "offsetParent" => self
                 .offset_parent(node)
                 .map_or(Value::Null, |parent| self.node_value(parent)),
+            "currentCSSZoom" => {
+                let zoom = self.with_computed_styles(Some(node), |stylesheet, document, state| {
+                    let (style, _) = stylesheet.computed_style(document, node, state)?;
+                    Some(style.zoom)
+                });
+                Value::Number(f64::from(zoom.unwrap_or(1.0)))
+            }
             _ => return Ok(None),
         }))
     }
@@ -2889,6 +2919,7 @@ impl ScriptRuntime {
             },
             root_font_size,
             root_line_height,
+            zoom: None,
         })
     }
 
@@ -3078,10 +3109,10 @@ impl ScriptRuntime {
             return values;
         };
         let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
-            let (style, font_size) = match pseudo {
-                Some(pseudo) => stylesheet.computed_pseudo_style(document, node, pseudo, state)?,
-                None => stylesheet.computed_style(document, node, state)?,
-            };
+            let (style, font_size) = unzoomed_style(|| match pseudo {
+                Some(pseudo) => stylesheet.computed_pseudo_style(document, node, pseudo, state),
+                None => stylesheet.computed_style(document, node, state),
+            })?;
             let declared_as = |target: NodeId, pseudo| {
                 stylesheet.current_values(crate::css::StyleContext {
                     document,
@@ -3150,13 +3181,16 @@ impl ScriptRuntime {
                 .and_then(|measured| measured.layout.find_pseudo_box(node, pseudo.tag())),
             None => self.node_boxes(node).first().copied(),
         };
+        let zoom = geometry.map_or(1.0, |geometry| geometry.zoom);
+        let geometry = geometry.map(BoxGeometry::unzoomed);
         let parent = match pseudo {
             Some(_) => Some(node),
             None => self.document.borrow().parent_element(node),
         };
         let parent_width = parent
             .and_then(|parent| self.node_boxes(parent).first().copied())
-            .map_or(self.viewport.width, |parent| parent.rect.width);
+            .map_or(self.viewport.width, |parent| parent.rect.width)
+            / zoom;
         let _environment = self.use_viewport_environment(self.kept_root());
         let _containers = self.use_container_environment(node);
         let _unit_font = use_unit_font(&style, font_size);
@@ -3214,6 +3248,7 @@ impl ScriptRuntime {
         for (property, value) in values.iter_mut() {
             if let Some(resolved) = resolved_color(property, value, style.color)
                 .or_else(|| svg_length(property, value))
+                .or_else(|| zoom_factor(property, value))
                 .or_else(|| crate::css::keyword_case(property, value))
                 .or_else(|| resolved_colors_in(property, value, style.color))
                 .or_else(|| resolved_lengths(property, value, font_size))
@@ -3318,7 +3353,7 @@ impl ScriptRuntime {
                 .into_iter()
                 .enumerate()
             {
-                if let Some(text) = grid_track_text(&tracks, axis) {
+                if let Some(text) = grid_track_text(&tracks, axis, zoom) {
                     values.insert(property.to_string(), text);
                 }
             }
@@ -3444,8 +3479,7 @@ impl ScriptRuntime {
             };
             let root = document.document_element() == Some(node);
             if is_computed {
-                let computed = stylesheet
-                    .computed_style(document, node, state)
+                let computed = unzoomed_style(|| stylesheet.computed_style(document, node, state))
                     .map(Box::new)?;
                 // a flex or grid item is blockified, which gives it a size and an origin within it
                 let sizes = matches!(
@@ -3506,6 +3540,8 @@ impl ScriptRuntime {
             let geometry = needs_geometry
                 .then(|| self.node_boxes(node).first().copied())
                 .flatten();
+            let zoom = geometry.map_or(1.0, |geometry| geometry.zoom);
+            let geometry = geometry.map(BoxGeometry::unzoomed);
             let (padding, margin) = if needs_edges {
                 let _environment = self.use_viewport_environment(self.kept_root());
                 let _containers = self.use_container_environment(node);
@@ -3515,7 +3551,8 @@ impl ScriptRuntime {
                     .borrow()
                     .parent_element(node)
                     .and_then(|parent| self.node_boxes(parent).first().copied())
-                    .map_or(self.viewport.width, |parent| parent.rect.width);
+                    .map_or(self.viewport.width, |parent| parent.rect.width)
+                    / zoom;
                 (
                     resolve_edges(style.padding, parent_width, font_size),
                     resolve_margins(style.margin, parent_width, font_size),
@@ -3592,7 +3629,8 @@ impl ScriptRuntime {
                 value = resolved;
             }
         }
-        if let Some(pixels) = svg_length(property, &value) {
+        if let Some(pixels) = svg_length(property, &value).or_else(|| zoom_factor(property, &value))
+        {
             value = pixels;
         }
         if let Some(lower) = crate::css::keyword_case(property, &value) {
@@ -3646,12 +3684,18 @@ impl ScriptRuntime {
             && let Some(text) = self
                 .measure()
                 .and_then(|measured| measured.layout.grid_tracks(node))
-                .and_then(|tracks| grid_track_text(&tracks, axis))
+                .and_then(|tracks| {
+                    let zoom = self
+                        .node_boxes(node)
+                        .first()
+                        .map_or(1.0, |found| found.zoom);
+                    grid_track_text(&tracks, axis, zoom)
+                })
         {
             value = text;
         }
         if property == "transform" && value != "none" {
-            let geometry = self.node_boxes(node).first().copied();
+            let geometry = self.node_boxes(node).first().map(|found| found.unzoomed());
             let font_size = self
                 .computed_single_property(node, "font-size")
                 .and_then(|size| size.strip_suffix("px")?.parse::<f32>().ok())

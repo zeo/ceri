@@ -267,7 +267,7 @@ fn collect_layout(
             entry.rect = union_rect(entry.rect, rect);
             entry.focused |= layout.control_focused;
             if entry.control_value.is_none() {
-                entry.control_value = layout.control_value.clone();
+                entry.control_value = layout.control_value.clone().map(String::from);
             }
             if entry.toggle.is_none() {
                 entry.toggle = toggle;
@@ -279,7 +279,7 @@ fn collect_layout(
         .or_insert_with(|| LayoutMeta {
             rect,
             focused: layout.control_focused,
-            control_value: layout.control_value.clone(),
+            control_value: layout.control_value.clone().map(String::from),
             toggle,
             range_fraction,
         });

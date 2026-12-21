@@ -171,16 +171,22 @@ pub(crate) fn unit_font() -> f32 {
     UNIT_FONT.get()
 }
 
-fn parse_width(word: &str) -> Option<f32> {
+pub(crate) fn named_width(word: &str) -> Option<f32> {
     match word.to_ascii_lowercase().as_str() {
         "thin" => Some(1.0),
         "medium" => Some(3.0),
         "thick" => Some(5.0),
-        _ => parse_length(word)
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_width(word: &str) -> Option<f32> {
+    named_width(word).or_else(|| {
+        parse_length(word)
             .filter(|length| !length.has_percent())
             .and_then(|length| length.resolve(0.0, unit_font()))
-            .filter(|width| *width >= 0.0),
-    }
+            .filter(|width| *width >= 0.0)
+    })
 }
 
 // width, style and color in any order; what is left out goes back to its initial value

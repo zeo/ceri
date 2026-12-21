@@ -636,6 +636,7 @@ impl ScriptRuntime {
             viewport,
             root_font_size: 16.0,
             root_line_height: crate::css::INITIAL_LINE_HEIGHT,
+            zoom: None,
         });
         let length = |text: &str| {
             crate::css::parse_length(text)?

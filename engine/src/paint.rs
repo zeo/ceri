@@ -17995,6 +17995,7 @@ mod tests {
                 masks: Vec::new(),
                 background_clip_text: false,
                 object_fit: crate::css::ObjectFit::Fill,
+                zoom: 1.0,
                 pixelated: false,
                 object_position: None,
                 top_layer: false,
@@ -18960,6 +18961,7 @@ mod tests {
                 masks: Vec::new(),
                 background_clip_text: false,
                 object_fit: crate::css::ObjectFit::Fill,
+                zoom: 1.0,
                 pixelated: false,
                 object_position: None,
                 top_layer: false,
@@ -19056,7 +19058,7 @@ mod tests {
 
         let mut focused = document.clone();
         focused.root.text[0].source_len = 1;
-        focused.root.control_value = Some("A".to_string());
+        focused.root.control_value = Some("A".into());
         focused.root.control_selection = Some(Box::new((0, 1, false)));
         focused.root.control_focused = true;
         focused.root.control_insets = Some(Box::new((0.0, 0.0, Color::BLACK)));
@@ -19145,6 +19147,7 @@ mod tests {
                 masks: Vec::new(),
                 background_clip_text: false,
                 object_fit: crate::css::ObjectFit::Fill,
+                zoom: 1.0,
                 pixelated: false,
                 object_position: None,
                 top_layer: false,
@@ -19201,7 +19204,7 @@ mod tests {
                         relative_y: 0.0,
                     },
                 ],
-                control_value: Some("ABCD".to_string()),
+                control_value: Some("ABCD".into()),
                 control_selection: Some(Box::new((2, 3, false))),
                 control_focused: true,
                 resize: crate::css::Resize::None,

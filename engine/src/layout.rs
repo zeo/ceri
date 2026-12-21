@@ -207,6 +207,7 @@ pub struct LayoutBox {
     // the backgrounds show only through the glyphs of the box and its subtree
     pub(crate) background_clip_text: bool,
     pub(crate) object_fit: crate::css::ObjectFit,
+    pub(crate) zoom: f32,
     // a picture it draws, scaled, takes the nearest texel
     pub(crate) pixelated: bool,
     pub(crate) object_position: Option<Box<(crate::css::Length, crate::css::Length)>>,
@@ -229,7 +230,7 @@ pub struct LayoutBox {
     pub(crate) border: BoxBorder,
     pub(crate) outline: Option<Box<BoxOutline>>,
     pub text: Vec<TextRun>,
-    pub(crate) control_value: Option<String>,
+    pub(crate) control_value: Option<Box<str>>,
     pub(crate) control_selection: Option<Box<(usize, usize, bool)>>,
     pub(crate) control_focused: bool,
     // the axes its grip resizes, none where it shows all its overflow
@@ -362,6 +363,7 @@ impl Clone for LayoutBox {
             masks: clone_vec_fast(&self.masks),
             background_clip_text: self.background_clip_text,
             object_fit: self.object_fit,
+            zoom: self.zoom,
             pixelated: self.pixelated,
             object_position: self.object_position.clone(),
             top_layer: self.top_layer,
@@ -2563,6 +2565,7 @@ pub fn layout_with_state(
         viewport,
         root_font_size: 16.0,
         root_line_height: crate::css::INITIAL_LINE_HEIGHT,
+        zoom: None,
     });
     let mut computed_state = style_state.clone();
     // a caller may hand over a state whose custom properties it resolved already
@@ -2577,6 +2580,7 @@ pub fn layout_with_state(
         viewport,
         root_font_size: root_font,
         root_line_height,
+        zoom: None,
     });
     let _counters = (stylesheet.has_css_counters() || document.has_quote_element())
         .then(|| CounterSnapshotGuard::install(document, stylesheet, style_state, root_font));
@@ -2595,6 +2599,7 @@ pub fn layout_with_state(
         masks: Vec::new(),
         background_clip_text: false,
         object_fit: crate::css::ObjectFit::Fill,
+        zoom: 1.0,
         pixelated: false,
         object_position: None,
         top_layer: false,
@@ -2727,6 +2732,7 @@ pub fn layout_with_state(
                 viewport: scrollport,
                 root_font_size: root_font,
                 root_line_height,
+                zoom: None,
             })
         });
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
@@ -5260,6 +5266,7 @@ fn make_vt_box(
         backgrounds: style.layers(),
         masks: style.mask_layers(),
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         radii,
@@ -6421,11 +6428,12 @@ pub(crate) struct BoxGeometry {
     pub(crate) contains_absolute: bool,
     // part of a line, which has no client or scroll size
     pub(crate) inline: bool,
+    pub(crate) zoom: f32,
 }
 
 impl BoxGeometry {
     // what is drawn at a rectangle without a box of its own, such as a run of text
-    fn drawn(rect: Rect, place: &Place) -> Self {
+    fn drawn(rect: Rect, place: &Place, zoom: f32) -> Self {
         Self {
             rect,
             client: transformed_client_rect(rect, place.transform),
@@ -6442,6 +6450,43 @@ impl BoxGeometry {
             moved: place.moved,
             contains_absolute: false,
             inline: true,
+            zoom,
+        }
+    }
+
+    // the box in the element's own pixels, as script reads sizes and offsets
+    pub(crate) fn unzoomed(self) -> Self {
+        let zoom = self.zoom;
+        if zoom == 1.0 {
+            return self;
+        }
+        let rect = |rect: Rect| Rect {
+            x: rect.x / zoom,
+            y: rect.y / zoom,
+            width: rect.width / zoom,
+            height: rect.height / zoom,
+        };
+        let edges = |edges: ResolvedEdges| ResolvedEdges {
+            top: edges.top / zoom,
+            right: edges.right / zoom,
+            bottom: edges.bottom / zoom,
+            left: edges.left / zoom,
+        };
+        Self {
+            rect: rect(self.rect),
+            client: rect(self.client),
+            border: edges(self.border),
+            client_insets: (self.client_insets.0 / zoom, self.client_insets.1 / zoom),
+            scrollport: rect(self.scrollport),
+            scroll_size: Size {
+                width: self.scroll_size.width / zoom,
+                height: self.scroll_size.height / zoom,
+            },
+            margin: edges(self.margin),
+            inset: edges(self.inset),
+            moved: (self.moved.0 / zoom, self.moved.1 / zoom),
+            zoom: 1.0,
+            ..self
         }
     }
 }
@@ -8079,6 +8124,7 @@ fn walk_boxes(
                 moved: place.moved,
                 contains_absolute,
                 inline: layout.inline,
+                zoom: layout.zoom,
             },
         );
     }
@@ -8093,7 +8139,7 @@ fn walk_boxes(
                     width: right - left,
                     height: bottom - top,
                 };
-                found(*node, BoxGeometry::drawn(rect, &place));
+                found(*node, BoxGeometry::drawn(rect, &place, layout.zoom));
             }
         }
         for fo in scene.foreign_objects() {
@@ -8104,7 +8150,7 @@ fn walk_boxes(
                 transform,
                 ..place
             };
-            walk_text(&fo.layout.text, &place, wanted, found);
+            walk_text(&fo.layout, &place, wanted, found);
             for child in &fo.layout.children {
                 walk_boxes(child, place, wanted, found);
             }
@@ -8123,7 +8169,7 @@ fn walk_boxes(
         blocks: inner_blocks(layout, place.blocks),
         ..place
     };
-    walk_text(&layout.text, &inside, wanted, found);
+    walk_text(layout, &inside, wanted, found);
     for child in &layout.children {
         walk_boxes(child, inside, wanted, found);
     }
@@ -8131,12 +8177,12 @@ fn walk_boxes(
 
 // text nodes are measured by the runs they produced
 fn walk_text(
-    runs: &[TextRun],
+    layout: &LayoutBox,
     place: &Place,
     wanted: &impl Fn(NodeId) -> bool,
     found: &mut impl FnMut(NodeId, BoxGeometry),
 ) {
-    for run in runs {
+    for run in &layout.text {
         let Some(node) = run.node.filter(|node| wanted(*node)) else {
             continue;
         };
@@ -8146,7 +8192,7 @@ fn walk_text(
             width: run.width,
             height: run.font_size * 1.25,
         };
-        found(node, BoxGeometry::drawn(rect, place));
+        found(node, BoxGeometry::drawn(rect, place, layout.zoom));
     }
 }
 
@@ -8180,6 +8226,7 @@ fn find_pseudo_box(
             moved: (0.0, 0.0),
             contains_absolute: layout.position != Position::Static,
             inline: layout.inline,
+            zoom: layout.zoom,
         });
     }
     layout
@@ -11484,10 +11531,11 @@ fn layout_element_with_clamp(
                 0.0,
             )
         };
-        let button = file_button_width(&measure);
+        let zoom = style.zoom;
+        let button = file_button_width(&measure, zoom);
         for (label, x) in [
-            (FILE_BUTTON_LABEL, 8.0),
-            (chosen.unwrap_or(FILE_EMPTY_LABEL), button + 4.0),
+            (FILE_BUTTON_LABEL, 8.0 * zoom),
+            (chosen.unwrap_or(FILE_EMPTY_LABEL), button + 4.0 * zoom),
         ] {
             let laid = layout_text_item(
                 &[(None, label)],
@@ -11498,18 +11546,18 @@ fn layout_element_with_clamp(
             );
             text.extend(laid.text.into_iter().map(|run| TextRun {
                 x: run.x + content_x + x,
-                y: run.y + content_y + 3.0,
+                y: run.y + content_y + 3.0 * zoom,
                 ..run
             }));
         }
-        line.y = content_y + line_height + 6.0;
+        line.y = content_y + line_height + 6.0 * zoom;
     }
     if let Some(label) = control.as_ref().and_then(control_label) {
         at_top_edge = false;
         has_in_flow_content = true;
         let mut label_context = inline_context;
         if matches!(control, Some(ControlType::Select(_))) && !style.appearance_none {
-            let (start, end) = SELECT_INSETS;
+            let (start, end) = SELECT_INSETS.map(|inset| inset * style.zoom).into();
             label_context.content_x += if style.rtl { end } else { start };
             label_context.content_width -= start + end;
         }
@@ -12059,6 +12107,7 @@ fn layout_skipped_element_box(
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -12434,6 +12483,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -12472,7 +12522,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         },
         control_insets: control_insets
             .map(|(left, right)| Box::new((left, right, style.caret_color.unwrap_or(style.color)))),
-        control_value,
+        control_value: control_value.map(String::into_boxed_str),
         children,
         position: style.position,
         visual_offset: (0.0, 0.0),
@@ -12685,6 +12735,7 @@ fn anonymous_box(
         masks: Vec::new(),
         background_clip_text: false,
         object_fit: crate::css::ObjectFit::Fill,
+        zoom: 1.0,
         pixelated: false,
         object_position: None,
         top_layer: false,
@@ -12764,6 +12815,7 @@ pub(crate) fn part_box(
     let has_blend_subtree = style.mix_blend_mode != crate::css::BlendMode::Normal;
     LayoutBox {
         tag: pseudo.tag().to_string(),
+        zoom: style.zoom,
         background: style.background,
         backgrounds: style.layers(),
         radii: box_radii(style, rect, font_size),
@@ -12817,7 +12869,7 @@ fn slider_parts(
     let native_thumb = !thumb_style.appearance_none;
     let thumb_size = |length: Length, containing: f32, inner: f32| {
         if native_thumb {
-            16.0
+            16.0 * thumb_style.zoom
         } else {
             border_box(&thumb_style, length, containing, inner).unwrap_or(inner)
         }
@@ -14422,6 +14474,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -15592,6 +15645,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -16860,6 +16914,7 @@ fn layout_vertical_block_element(
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -17943,6 +17998,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -19889,6 +19945,7 @@ fn layout_multicol_element(
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -20796,6 +20853,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -22652,6 +22710,7 @@ fn finalize_subgrid(
         ),
         background_clip_text: sub.style.background_clip_text,
         object_fit: sub.style.object_fit,
+        zoom: sub.style.zoom,
         pixelated: sub.style.pixelated,
         object_position: sub.style.object_position.map(Box::new),
         top_layer: false,
@@ -24547,6 +24606,7 @@ impl TableRowLayoutCtx<'_> {
             self.box_opacity * section_style.opacity,
         );
         section.tag = subject.name().to_string();
+        section.zoom = section_style.zoom;
         section.background = section_style.background;
         section.backgrounds = section_style.layers();
         section.masks = section_style.mask_layers();
@@ -25533,6 +25593,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        zoom: style.zoom,
         pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
@@ -25758,7 +25819,7 @@ const FILE_BUTTON_LABEL: &str = "Choose File";
 const FILE_EMPTY_LABEL: &str = "No file chosen";
 const FILE_CHARACTERS: f32 = 34.0;
 // what a closed select keeps free at the start of its label and, for its arrow, at the end
-const SELECT_INSETS: (f32, f32) = (4.0, 16.0);
+const SELECT_INSETS: [f32; 2] = [4.0, 16.0];
 
 // the content width a grid area stretches a control or a table to, which as a block would keep
 // a width of its own
@@ -25799,6 +25860,7 @@ fn control_content_size(
     let Some(control) = control_type(node, style_state) else {
         return (None, None);
     };
+    let zoom = style.zoom;
     let line_height = control_line_height(node, style, font_size);
     let element = node.element();
     let measure = |text: &str| {
@@ -25890,7 +25952,7 @@ fn control_content_size(
             // chromium rounds the widest option up to a whole device pixel
             let (across, down) = match style.appearance_none {
                 true => (0.0, 0.0),
-                false => (SELECT_INSETS.0 + SELECT_INSETS.1, 2.0),
+                false => (SELECT_INSETS.iter().sum::<f32>() * zoom, 2.0 * zoom),
             };
             (
                 Some(whole(widest_option(0.0, 0.0).unwrap_or(0.0)) + across),
@@ -25899,16 +25961,19 @@ fn control_content_size(
         }
         // each option is padded by 2px at its sides, 20px inside a group, and 1px below
         ControlType::List(rows) => {
-            let widest = widest_option(4.0, 22.0);
+            let widest = widest_option(4.0 * zoom, 22.0 * zoom);
             let line = match widest {
                 Some(_) => used_line_height(style, font_size).max(font_size * 1.2),
                 None => line_height,
             };
-            (Some(widest.unwrap_or(0.0) + bar), Some(rows * (line + 1.0)))
+            (
+                Some(widest.unwrap_or(0.0) + bar),
+                Some(rows * (line + zoom)),
+            )
         }
         ControlType::File => (
             Some(whole(measure("0") * FILE_CHARACTERS)),
-            Some(line_height + 6.0),
+            Some(line_height + 6.0 * zoom),
         ),
         // the platform draws a 13px box whatever the padding, border and box-sizing, and
         // nothing at all without its appearance
@@ -25919,11 +25984,17 @@ fn control_content_size(
             let padding = resolve_edges(style.padding, 0.0, font_size);
             let border = used_border(style);
             (
-                Some((13.0 - padding.left - padding.right - border.left - border.right).max(0.0)),
-                Some((13.0 - padding.top - padding.bottom - border.top - border.bottom).max(0.0)),
+                Some(
+                    (13.0 * zoom - padding.left - padding.right - border.left - border.right)
+                        .max(0.0),
+                ),
+                Some(
+                    (13.0 * zoom - padding.top - padding.bottom - border.top - border.bottom)
+                        .max(0.0),
+                ),
             )
         }
-        ControlType::Range => (Some(129.0), Some(16.0)),
+        ControlType::Range => (Some(129.0 * zoom), Some(16.0 * zoom)),
         _ => (None, None),
     }
 }
@@ -25948,12 +26019,12 @@ fn control_baseline(
     let height = layout.rect.height;
     let own = match element.name.as_str() {
         "textarea" => height + layout.margin.bottom,
-        "select" if list_rows(element).is_some() => height - 3.0,
+        "select" if list_rows(element).is_some() => height - 3.0 * style.zoom,
         "input" => match input_type(element).as_str() {
             "checkbox" | "radio" | "range" if style.appearance_none => return None,
             "checkbox" | "radio" | "range" => height,
             // the bottom of the swatch
-            "color" => height - 6.0,
+            "color" => height - 6.0 * style.zoom,
             _ if last_baseline(layout).is_some() => return None,
             _ => line_baseline(height, style, font_size),
         },
@@ -25975,8 +26046,8 @@ fn line_baseline(height: f32, style: &Style, font_size: f32) -> f32 {
     (height - text) / 2.0 + fonts.ascent(style.font_family, font_size)
 }
 
-fn file_button_width(measure: &dyn Fn(&str) -> f32) -> f32 {
-    measure(FILE_BUTTON_LABEL) + 16.0
+fn file_button_width(measure: &dyn Fn(&str) -> f32, zoom: f32) -> f32 {
+    measure(FILE_BUTTON_LABEL) + 16.0 * zoom
 }
 
 // the text a button-like control shows inside its box
@@ -26097,9 +26168,10 @@ fn control_paint(
             ControlPaint::Meter { fraction, color }
         }
         ControlType::File => {
-            let width = file_button_width(&|text: &str| {
+            let measure = |text: &str| {
                 measure_text(text, style.font_family, font_size, FontStyle::NORMAL, 0.0)
-            });
+            };
+            let width = file_button_width(&measure, style.zoom);
             ControlPaint::FileButton { width }
         }
         ControlType::Color => ControlPaint::Swatch(
@@ -32338,6 +32410,7 @@ fn inline_fragment_box(
         decoration.opacity,
     );
     fragment.tag = tag.clone();
+    fragment.zoom = style.zoom;
     fragment.inline = true;
     fragment.background_clip_text = style.background_clip_text;
     fragment.visible = style.visibility == Visibility::Visible;
@@ -32480,7 +32553,10 @@ fn marker_image(
     let ascent = crate::font::active_fonts().ascent(font, font_size).round();
     let side = ascent / 2.0;
     let size = match (natural.size, natural.ratio) {
-        (Some((width, height)), _) => (width / layer.resolution, height / layer.resolution),
+        (Some((width, height)), _) => {
+            let scale = style.zoom / layer.resolution;
+            (width * scale, height * scale)
+        }
         (None, Some(ratio)) => (side.min(side * ratio), side.min(side / ratio)),
         (None, None) => (side, side),
     };
@@ -33534,6 +33610,7 @@ pub(crate) fn repaint_motion(
         viewport,
         root_font_size: 16.0,
         root_line_height: crate::css::INITIAL_LINE_HEIGHT,
+        zoom: None,
     });
     let (root_font, root_line_height) = {
         let _styles = crate::css::memoize_styles();
@@ -33543,6 +33620,7 @@ pub(crate) fn repaint_motion(
         viewport,
         root_font_size: root_font,
         root_line_height,
+        zoom: None,
     });
     let mut styles: HashMap<NodeId, Box<Style>> = HashMap::default();
     {
@@ -33705,7 +33783,9 @@ pub(crate) fn root_metrics(
         .resolve(INITIAL_FONT_SIZE, INITIAL_FONT_SIZE)
         .filter(|size| size.is_finite() && *size > 0.0)
         .unwrap_or(INITIAL_FONT_SIZE);
-    (font_size, used_line_height(&style, font_size))
+    // what rem and rlh measure is zoomed where they are used
+    let zoom = style.zoom;
+    (font_size / zoom, used_line_height(&style, font_size) / zoom)
 }
 
 // chromium keeps line heights in 1/64 px units: a number scales the snapped font
@@ -34043,6 +34123,7 @@ impl LayoutBox {
             anchoring,
             cached_extent: _,
             grid_tracks: _,
+            zoom: _,
         } = self;
         let style_same = *node == other.node
             && *tag == other.tag

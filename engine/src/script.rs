@@ -5345,6 +5345,25 @@ impl ScriptRuntime {
         })
     }
 
+    // script scrolls an element in its own pixels, and the page in the viewport's
+    pub(super) fn scroll_zoom(&self, node: NodeId) -> f32 {
+        if self.scroller_of(node) != node {
+            return 1.0;
+        }
+        self.node_boxes(node)
+            .first()
+            .map_or(1.0, |found| found.zoom)
+    }
+
+    pub(super) fn unzoomed_scroll_position(&self, node: NodeId) -> (f32, f32) {
+        let (left, top) = self.scroll_position(node);
+        if (left, top) == (0.0, 0.0) {
+            return (left, top);
+        }
+        let zoom = self.scroll_zoom(node);
+        (left / zoom, top / zoom)
+    }
+
     // scrolls as far as the content goes, to a whole device pixel; smooth says how, and
     // without it the scroller's scroll-behavior does
     pub(super) fn scroll_element(
@@ -5531,8 +5550,8 @@ impl ScriptRuntime {
     fn set_scroll_offset_property(&mut self, node: NodeId, axis: usize, value: f64) {
         let mut offset = self.scroll_position(node);
         match axis {
-            0 => offset.0 = value as f32,
-            _ => offset.1 = value as f32,
+            0 => offset.0 = value as f32 * self.scroll_zoom(node),
+            _ => offset.1 = value as f32 * self.scroll_zoom(node),
         }
         self.scroll_element(node, offset, None);
     }
@@ -6530,8 +6549,8 @@ impl ScriptRuntime {
             "defaultChecked" => Value::Bool(self.element_default_checked(&handle)),
             "disabled" => Value::Bool(self.element_attribute(&handle, "disabled").is_some()),
             "readOnly" => Value::Bool(self.element_attribute(&handle, "readonly").is_some()),
-            "scrollLeft" => Value::Number(self.scroll_position(node).0 as f64),
-            "scrollTop" => Value::Number(self.scroll_position(node).1 as f64),
+            "scrollLeft" => Value::Number(self.unzoomed_scroll_position(node).0 as f64),
+            "scrollTop" => Value::Number(self.unzoomed_scroll_position(node).1 as f64),
             "dataset" => Value::Dataset(handle.clone()),
             "style" => Value::Style(handle),
             "classList" => Value::ClassList(handle),

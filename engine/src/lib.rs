@@ -372,6 +372,7 @@ mod weburl;
 #[cfg(feature = "windowed")]
 mod window;
 mod woff;
+mod zoom;
 
 pub use audio::{
     AnalyserTap, AudioDevice, AudioGraph, AudioGraphNode, AudioOutput, AudioRender, BiquadFilter,

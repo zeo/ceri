@@ -2502,6 +2502,8 @@ pub(crate) struct LayoutEnvironment {
     pub(crate) viewport: crate::layout::Size,
     pub(crate) root_font_size: f32,
     pub(crate) root_line_height: f32,
+    // the zoom elements compute at whatever their own and their ancestors' says
+    pub(crate) zoom: Option<f32>,
 }
 
 impl Default for LayoutEnvironment {
@@ -2513,6 +2515,7 @@ impl Default for LayoutEnvironment {
             },
             root_font_size: 16.0,
             root_line_height: INITIAL_LINE_HEIGHT,
+            zoom: None,
         }
     }
 }
@@ -3521,6 +3524,7 @@ thread_local! {
             viewport: crate::layout::Size { width: 800.0, height: 600.0 },
             root_font_size: 16.0,
             root_line_height: INITIAL_LINE_HEIGHT,
+            zoom: None,
         }) };
 }
 
@@ -3592,6 +3596,13 @@ fn line_height() -> f32 {
 pub(crate) fn use_layout_environment(environment: LayoutEnvironment) -> ActiveEnvironment {
     let previous = LAYOUT_ENVIRONMENT.with(|current| current.replace(environment));
     ActiveEnvironment { previous }
+}
+
+pub(crate) fn use_zoom(zoom: f32) -> ActiveEnvironment {
+    use_layout_environment(LayoutEnvironment {
+        zoom: Some(zoom),
+        ..layout_environment()
+    })
 }
 
 // the font the ch unit measures with where the caller is
@@ -3782,7 +3793,8 @@ fn settle_font_size(style: &mut Style, parent_font_size: f32, parent: &Inherited
     let mono = generic_monospace(style.font_family);
     match style.font_size_basis {
         FontSizeBasis::Keyword(index) => {
-            style.font_size = Length::px(KEYWORD_FONT_SIZES[usize::from(mono)][usize::from(index)]);
+            let size = KEYWORD_FONT_SIZES[usize::from(mono)][usize::from(index)];
+            style.font_size = Length::px(size * style.zoom);
         }
         FontSizeBasis::Relative if mono != generic_monospace(parent.family) => {
             let size = style
@@ -3798,6 +3810,8 @@ fn settle_font_size(style: &mut Style, parent_font_size: f32, parent: &Inherited
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InheritedText {
+    // the product of the element's zoom and its ancestors'
+    pub(crate) zoom: f32,
     pub(crate) font_size_basis: FontSizeBasis,
     pub(crate) transform: TextTransform,
     pub(crate) letter_spacing: Length,
@@ -3859,6 +3873,7 @@ impl Default for InheritedText {
     fn default() -> Self {
         Self {
             font_size_basis: MEDIUM_FONT_SIZE,
+            zoom: 1.0,
             transform: TextTransform::None,
             letter_spacing: Length::px(0.0),
             word_spacing: Length::px(0.0),
@@ -3963,6 +3978,7 @@ impl Default for SharedText {
 impl InheritedText {
     fn matches_style(&self, style: &Style) -> bool {
         let Self {
+            zoom,
             font_size_basis,
             transform,
             letter_spacing,
@@ -4037,6 +4053,7 @@ impl InheritedText {
             && *list_style_image == style.list_style_image
             && *list_inside == style.list_inside
             && *page_name == style.page_name
+            && *zoom == style.zoom
             && *orphans == style.orphans
             && *widows == style.widows
             && *border_collapse == style.border_collapse
@@ -4070,11 +4087,60 @@ impl InheritedText {
 }
 
 impl InheritedText {
+    // the pixels an ancestor computed, at another zoom
+    fn rescaled(mut self, zoom: f32) -> Self {
+        let ratio = zoom / self.zoom;
+        self.zoom = zoom;
+        let scale = |length: &mut Length| {
+            if let Length::Px(pixels) = length {
+                *pixels *= ratio;
+            }
+        };
+        scale(&mut self.letter_spacing);
+        scale(&mut self.word_spacing);
+        scale(&mut self.text_indent);
+        scale(&mut self.line_height);
+        if let TabSize::Length(length) = &mut self.tab_size {
+            scale(length);
+        }
+        self.border_spacing.0 *= ratio;
+        self.border_spacing.1 *= ratio;
+        self.decoration.stroke.width *= ratio;
+        if self.decoration.l4 != TextDecorationL4::default() {
+            self.decoration.mutate_l4(|data| {
+                if let DecorationThickness::Length(length) = &mut data.thickness {
+                    scale(length);
+                }
+                if let UnderlineOffset::Length(length) = &mut data.underline_offset {
+                    scale(length);
+                }
+            });
+        }
+        if !self.decoration.shadows.is_empty() {
+            let shadows = self.decoration.shadows.list();
+            self.decoration.shadows = TextShadowList::intern(
+                shadows
+                    .iter()
+                    .map(|shadow| TextShadow {
+                        x: shadow.x * ratio,
+                        y: shadow.y * ratio,
+                        blur: shadow.blur * ratio,
+                        ..*shadow
+                    })
+                    .collect(),
+            );
+        }
+        self
+    }
+
     fn fast_hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = crate::hashing::Fast::default();
         self.family.hash(&mut h);
         self.font_size_basis.hash(&mut h);
+        if self.zoom != 1.0 {
+            self.zoom.to_bits().hash(&mut h);
+        }
         if self.font_stretch != crate::font::NORMAL_STRETCH {
             self.font_stretch.hash(&mut h);
         }
@@ -4266,6 +4332,7 @@ impl SharedText {
 
 pub(crate) fn inherited_text(style: &Style) -> InheritedText {
     InheritedText {
+        zoom: style.zoom,
         font_size_basis: style.font_size_basis,
         transform: style.text_transform,
         letter_spacing: style.letter_spacing,
@@ -7473,6 +7540,8 @@ fn parse_shape_margin(value: &str) -> Option<Length> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
+    // every length here is already multiplied by it
+    pub(crate) zoom: f32,
     pub display: Display,
     pub position: Position,
     pub z_index: Option<i32>,
@@ -7741,12 +7810,22 @@ impl Style {
             };
             layers.insert(0, picture);
         }
+        self.zoomed_layers(layers)
+    }
+
+    // a picture is drawn larger by the zoom, as one with fewer pixels to the inch would be
+    fn zoomed_layers(&self, mut layers: Vec<BackgroundLayer>) -> Vec<BackgroundLayer> {
+        if self.zoom != 1.0 {
+            for layer in &mut layers {
+                layer.resolution /= self.zoom;
+            }
+        }
         layers
     }
 
     pub(crate) fn mask_layers(&self) -> Vec<BackgroundLayer> {
         if let Some(list) = self.masks {
-            return list.mask_layers();
+            return self.zoomed_layers(list.mask_layers());
         }
         let url = self.svg.mask_url();
         if url != 0 {
@@ -7881,6 +7960,7 @@ impl Style {
             inherited => inherited,
         };
         let mut style = Self {
+            zoom: parent_text.zoom,
             display: default_display(name),
             position: Position::Static,
             z_index: None,
@@ -8049,6 +8129,12 @@ impl Style {
         if name == "table" {
             style.border_spacing = (0.0, 0.0);
             style.border_collapse = false;
+        }
+        if style.zoom != 1.0 {
+            for side in &mut style.border {
+                side.width *= style.zoom;
+            }
+            style.outline.side.width *= style.zoom;
         }
         style
     }
@@ -11461,18 +11547,18 @@ impl Stylesheet {
             if let Some(physical) =
                 map_logical_single(&declaration.property, style.writing_mode, rtl)
             {
-                apply_declaration(style, physical, value);
+                apply_zoomed(style, physical, value);
             } else if let Some([first, second]) =
                 map_logical_pair(&declaration.property, style.writing_mode, rtl)
             {
                 let words = split_words(value);
                 if let Some(&one) = words.first() {
                     let two = words.get(1).copied().unwrap_or(one);
-                    apply_declaration(style, first, one);
-                    apply_declaration(style, second, two);
+                    apply_zoomed(style, first, one);
+                    apply_zoomed(style, second, two);
                 }
             } else {
-                apply_declaration(style, &declaration.property, value);
+                apply_zoomed(style, &declaration.property, value);
             }
         }
         true
@@ -12144,13 +12230,13 @@ impl Stylesheet {
                     attr_fs
                 };
                 let Some(attr_resolved) =
-                    resolve_attr_cold(resolved, element, fs, &mut dummy_shareable)
+                    resolve_attr_cold(resolved, element, fs / style.zoom, &mut dummy_shareable)
                 else {
                     continue;
                 };
                 resolved = attr_resolved;
             }
-            apply_declaration(style, property, &resolved);
+            apply_zoomed(style, property, &resolved);
             if property == "color-scheme" {
                 scheme_scope.sync(style.color_scheme.resolve(host_scheme));
             }
@@ -12882,15 +12968,8 @@ impl Stylesheet {
             style.color = style.color_scheme.canvas_colors(context.state).canvas_text;
             return;
         }
-        let initial = || {
-            Style::default_for(
-                "",
-                16.0,
-                Color::BLACK,
-                FontWeight::NORMAL,
-                Default::default(),
-            )
-        };
+        let zoom = style.zoom;
+        let initial = || initial_style(zoom);
         let inherited = || {
             let mut base = Style::default_for(
                 name,
@@ -12948,9 +13027,12 @@ impl Stylesheet {
             let Some(resolved_var) = resolve_custom_value(raw_val, custom_properties) else {
                 continue;
             };
-            let Some(resolved) =
-                resolve_attr_cold(resolved_var, element, parent_font_size, shareable)
-            else {
+            let Some(resolved) = resolve_attr_cold(
+                resolved_var,
+                element,
+                parent_font_size / base.zoom,
+                shareable,
+            ) else {
                 continue;
             };
             if let Some(keyword) = css_wide_keyword(&resolved) {
@@ -12958,7 +13040,7 @@ impl Stylesheet {
                     &mut probe, "", false, context, prop, keyword, shareable,
                 );
             } else {
-                apply_declaration(&mut probe, prop, &resolved);
+                apply_zoomed(&mut probe, prop, &resolved);
             }
         }
         probe
@@ -12978,6 +13060,13 @@ impl Stylesheet {
         shareable: &mut bool,
     ) -> Style {
         let _profile = crate::profile::scope("style: compute");
+        let zoom = effective_zoom(context, cascaded, custom_properties, shareable);
+        let rezoomed = (zoom != context.parent_text.zoom).then(|| StyleContext {
+            parent_font_size: context.parent_font_size * (zoom / context.parent_text.zoom),
+            parent_text: SharedText::of(&context.parent_text.rescaled(zoom)),
+            ..context.clone()
+        });
+        let context = rezoomed.as_ref().unwrap_or(context);
         let StyleContext {
             document,
             node,
@@ -13163,7 +13252,8 @@ impl Stylesheet {
                 } else {
                     attr_font_size
                 };
-                let Some(resolved) = resolve_attr_cold(value, element, resolve_fs, shareable)
+                let Some(resolved) =
+                    resolve_attr_cold(value, element, resolve_fs / style.zoom, shareable)
                 else {
                     continue;
                 };
@@ -13203,7 +13293,7 @@ impl Stylesheet {
                 own.overline = drawn.overline;
                 own.line_through = drawn.line_through;
             }
-            apply_declaration(&mut style, property, &value);
+            apply_zoomed(&mut style, property, &value);
             if property == "color-scheme" {
                 scheme_scope.sync(style.color_scheme.resolve(state.color_scheme));
             }
@@ -13249,7 +13339,7 @@ impl Stylesheet {
                         .get_or_insert_with(BTreeMap::new)
                         .insert(property.name().to_string(), value);
                 } else {
-                    apply_declaration(&mut style, property.name(), &value);
+                    apply_zoomed(&mut style, property.name(), &value);
                     note_moving_value(own, property.name(), &value);
                 }
             }
@@ -13349,14 +13439,14 @@ impl Stylesheet {
                 if important.iter().any(|name| name == property) {
                     continue;
                 }
-                apply_declaration(&mut style, property, &value);
+                apply_zoomed(&mut style, property, &value);
                 note_moving_value(own, property, &value);
                 base_values.insert(property.to_string(), value);
             }
         }
         // an audio element shows its controls at chromium's size, which a width stretches alone
         if own.is_some() && name == "audio" {
-            style.natural = Some((300.0, 54.0));
+            style.natural = Some((300.0 * zoom, 54.0 * zoom));
         }
         // a picture with a ratio alone takes its width from the room there is, one with neither a
         // size nor a ratio is 300 by 150, and one that has not loaded is empty
@@ -13371,7 +13461,10 @@ impl Stylesheet {
                 style.aspect_ratio = Some(ratio);
             }
             let default = natural.ratio.is_none().then_some((300.0, 150.0));
-            style.natural = natural.size.or(default);
+            style.natural = natural
+                .size
+                .or(default)
+                .map(|(width, height)| (width * zoom, height * zoom));
         }
         if let Some(node) = own
             && self.may_replace_content(document, node)
@@ -13389,7 +13482,8 @@ impl Stylesheet {
             let size = natural.size;
             style.natural = size
                 .map(|(width, height)| (width / resolution, height / resolution))
-                .or(default);
+                .or(default)
+                .map(|(width, height)| (width * zoom, height * zoom));
             style.replaced_by = Some(image);
         }
         // an outer svg takes its natural ratio from the viewBox, and without one an auto side
@@ -13405,10 +13499,10 @@ impl Stylesheet {
                 style.aspect_ratio.get_or_insert(ratio);
             } else {
                 if style.width == Length::Auto {
-                    style.width = Length::px(300.0);
+                    style.width = Length::px(300.0 * zoom);
                 }
                 if style.height == Length::Auto {
-                    style.height = Length::px(150.0);
+                    style.height = Length::px(150.0 * zoom);
                 }
             }
         }
@@ -13465,6 +13559,11 @@ impl Stylesheet {
             }
         }
         settle_font_size(&mut style, parent_font_size, &parent_text_value);
+        // the caller knows the parent's font size at the parent's zoom alone
+        if rezoomed.is_some() {
+            let size = style.font_size.resolve(parent_font_size, parent_font_size);
+            style.font_size = Length::px(size.unwrap_or(parent_font_size));
+        }
         // a line height with units is computed here, so descendants inherit the pixels
         if style.line_height_absolute {
             let font_size = style
@@ -13584,6 +13683,8 @@ impl Stylesheet {
                 .filter(|&parent| context.document.element(parent).is_some())?,
         };
         let _preserve = ColorSchemePassGuard::preserve();
+        let zoom = context.parent_text.zoom;
+        let _zoom = (zoom != 1.0).then(|| use_zoom(zoom));
         Some(self.style_for(StyleContext {
             node,
             pseudo: None,
@@ -20935,6 +21036,61 @@ fn rules_use_css_counters(rules: &[Rule]) -> bool {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+fn initial_style(zoom: f32) -> Style {
+    Style::default_for(
+        "",
+        16.0 * zoom,
+        Color::BLACK,
+        FontWeight::NORMAL,
+        InheritedText {
+            zoom,
+            ..InheritedText::default()
+        },
+    )
+}
+
+// the zoom an element computes at. a drawing scales as a whole, so what is in one doesn't
+fn effective_zoom(
+    context: &StyleContext<'_>,
+    cascaded: &Cascade,
+    custom_properties: Option<&BTreeMap<String, String>>,
+    shareable: &mut bool,
+) -> f32 {
+    if let Some(zoom) = layout_environment().zoom {
+        return zoom;
+    }
+    let inherited = context.parent_text.zoom;
+    let declared = cascaded.get("zoom");
+    if inherited == 1.0 && declared.is_none() {
+        return 1.0;
+    }
+    let drawn = |node: NodeId| {
+        context
+            .document
+            .element(node)
+            .filter(|element| element.namespace == Namespace::Svg)
+    };
+    if context.pseudo.is_none() && drawn(context.node).is_some() {
+        *shareable = false;
+        let parent = context.document.parent(context.node).and_then(drawn);
+        if parent.is_some_and(|parent| parent.name != "foreignObject") {
+            return 1.0;
+        }
+    }
+    let own = declared
+        .filter(|(rank, order, _)| {
+            cascaded
+                .get("all")
+                .is_none_or(|(all_rank, all_order, _)| (rank, order) > (all_rank, all_order))
+        })
+        .and_then(|(_, _, value)| {
+            let empty = BTreeMap::new();
+            let value = resolve_custom_value(value, custom_properties.unwrap_or(&empty))?;
+            crate::zoom::parse_factor(&value)
+        });
+    inherited * own.unwrap_or(1.0)
+}
+
 fn apply_all_reset(
     style: &mut Style,
     value: &str,
@@ -20945,13 +21101,7 @@ fn apply_all_reset(
 ) {
     match css_wide_keyword(value) {
         Some("initial") => {
-            *style = Style::default_for(
-                "",
-                16.0,
-                Color::BLACK,
-                FontWeight::NORMAL,
-                Default::default(),
-            );
+            *style = initial_style(style.zoom);
             style.appearance_none = true;
         }
         Some(keyword) => {
@@ -21064,8 +21214,8 @@ fn picture_style(inherited: &Style, image: LayerList, state: &StyleState) -> Sty
             (None, None) => (300.0, 150.0),
         },
     };
-    style.width = Length::Px(width);
-    style.height = Length::Px(height);
+    style.width = Length::Px(width * style.zoom);
+    style.height = Length::Px(height * style.zoom);
     style
 }
 
@@ -25931,6 +26081,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "view-transition-name",
     "width",
     "z-index",
+    "zoom",
 ];
 
 pub(crate) fn is_supported_property(property: &str) -> bool {
@@ -26631,6 +26782,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         }
         "font-feature-settings" => crate::font::parse_feature_settings(value).is_some(),
         "text-shadow" => parse_text_shadows(value).is_some(),
+        "zoom" => crate::zoom::parse_factor(value).is_some(),
         "clip-path" => {
             lower == "none"
                 || crate::svg::parse_url_ref(value).is_some()
@@ -27439,6 +27591,11 @@ fn apply_scroll_snap_declaration(style: &mut Style, property: &str, value: &str)
         _ => return false,
     }
     true
+}
+
+fn apply_zoomed(style: &mut Style, property: &str, value: &str) {
+    let value = crate::zoom::zoomed(property, value, style.zoom);
+    apply_declaration(style, property, &value);
 }
 
 fn apply_declaration(style: &mut Style, property: &str, value: &str) {
@@ -30324,7 +30481,7 @@ fn parse_line_height(value: &str) -> Option<(Length, bool)> {
     parse_length(value).map(|length| (length, true))
 }
 
-fn parse_number(value: &str) -> Option<f32> {
+pub(crate) fn parse_number(value: &str) -> Option<f32> {
     math::eval_number(value)
 }
 
@@ -38497,6 +38654,7 @@ mod tests {
             },
             root_font_size: 20.0,
             root_line_height: INITIAL_LINE_HEIGHT,
+            zoom: None,
         });
         let resolve = |source: &str| {
             parse_length(source)

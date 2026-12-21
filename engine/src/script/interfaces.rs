@@ -398,6 +398,7 @@ static INTERFACES: &[Interface] = &[
             ("attributes", ReadOnly),
             ("attributeStyleMap", ReadOnly),
             ("computedStyleMap", Method(0)),
+            ("currentCSSZoom", ReadOnly),
             ("innerHTML", ReadWrite),
             ("outerHTML", ReadWrite),
             ("children", ReadOnly),
@@ -3940,12 +3941,13 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("scroll" | "scrollTo" | "scrollBy", Access::Call) => {
-                let (offset, smooth) = Self::scroll_target(
-                    self.scroll_position(node),
+                let ((left, top), smooth) = Self::scroll_target(
+                    self.unzoomed_scroll_position(node),
                     arguments,
                     member.name() == "scrollBy",
                 )?;
-                self.scroll_element(node, offset, smooth);
+                let zoom = self.scroll_zoom(node);
+                self.scroll_element(node, (left * zoom, top * zoom), smooth);
                 Value::Undefined
             }
             ("elementFromPoint", Access::Call) if on_document => {
