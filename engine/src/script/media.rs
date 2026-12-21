@@ -2671,12 +2671,12 @@ mod tests {
             const v = document.getElementById('v');
             const ms = new MediaSource();
             const events = [ms.readyState, MediaSource.isTypeSupported('video/mp4'),
-                MediaSource.isTypeSupported('video/webm')];
+                MediaSource.isTypeSupported('video/webm'), MediaSource.isTypeSupported('video/unknown')];
             function check(f) { try { f(); } catch (e) { events.push(e.name); } }
             check(() => ms.addSourceBuffer('video/mp4'));
             ms.onsourceopen = () => {
                 events.push(ms.readyState);
-                check(() => ms.addSourceBuffer('video/webm'));
+                check(() => ms.addSourceBuffer('video/unknown'));
                 const list = ms.sourceBuffers;
                 const b = ms.addSourceBuffer('video/mp4');
                 events.push(list.length, b === list[0], b instanceof SourceBuffer);
@@ -2707,7 +2707,7 @@ mod tests {
         assert_eq!(
             rt.evaluate_script("events.join(',')").as_deref(),
             Ok(
-                "closed,true,false,InvalidStateError,closed,open,NotSupportedError,1,true,true,true,InvalidStateError,InvalidStateError,false,start,abort,end,start,update,end"
+                "closed,true,true,false,InvalidStateError,closed,open,NotSupportedError,1,true,true,true,InvalidStateError,InvalidStateError,false,start,abort,end,start,update,end"
             )
         );
         rt.execute(

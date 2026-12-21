@@ -10405,6 +10405,14 @@ mod tests {
     }
 
     fn play_split_stream(script: &str) -> (Vec<String>, f32) {
+        play_tracks(
+            script,
+            include_bytes!("../tests/fixtures/fragmented.mp4"),
+            include_bytes!("../tests/fixtures/fragmented-audio.mp4"),
+        )
+    }
+
+    fn play_tracks(script: &str, video: &[u8], audio: &[u8]) -> (Vec<String>, f32) {
         use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser, ResourceBundle};
         use std::{cell::RefCell, rc::Rc};
 
@@ -10439,17 +10447,8 @@ mod tests {
                 v.src = URL.createObjectURL(ms);
             </script>"#
             .replace("START_STREAM", script)
-            .replace(
-                "VIDEO_BYTES",
-                &format!("{:?}", include_bytes!("../tests/fixtures/fragmented.mp4")),
-            )
-            .replace(
-                "AUDIO_BYTES",
-                &format!(
-                    "{:?}",
-                    include_bytes!("../tests/fixtures/fragmented-audio.mp4")
-                ),
-            );
+            .replace("VIDEO_BYTES", &format!("{video:?}"))
+            .replace("AUDIO_BYTES", &format!("{audio:?}"));
         let mut resources = ResourceBundle::default();
         resources
             .insert("/index.html", "text/html", page.into_bytes())
@@ -10483,6 +10482,62 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
+    }
+
+    #[test]
+    fn desktop_media_source_streams_webm_across_a_video_gap() {
+        let caps = DesktopVideo.codec_capabilities();
+        if !caps.vp9 || !caps.opus {
+            assert_eq!(
+                DesktopVideo.can_play("video/webm; codecs=\"vp9, opus\""),
+                ""
+            );
+            return;
+        }
+        let (logs, peak) = play_tracks(
+            r#"
+            const a = ms.addSourceBuffer('audio/webm; codecs="opus"');
+            const b = ms.addSourceBuffer('video/webm; codecs="vp9"');
+            a.onerror = () => console.log('failed:opus');
+            b.onerror = () => console.log('failed:vp9');
+            const ctx = document.createElement('canvas').getContext('2d');
+            const red = () => {
+                ctx.drawImage(v, 0, 0);
+                return ctx.getImageData(12, 41, 1, 1).data[0];
+            };
+            let part = 0;
+            b.onupdateend = () => {
+                if (++part === 1) b.appendBuffer(video.subarray(556, 1993));
+                else if (part === 3) ms.endOfStream();
+            };
+            v.onloadeddata = () => {
+                console.log('first:' + [v.videoWidth, v.buffered.end(0), red() > 180]);
+                v.play();
+            };
+            v.onwaiting = () => {
+                if (part !== 2 || v.currentTime < 0.39) return;
+                console.log('gap:' + [v.currentTime, v.ended, v.paused]);
+                b.appendBuffer(video.subarray(1993));
+            };
+            v.onended = () => console.log('end:' + [
+                ms.activeSourceBuffers.length, b.buffered.end(0), Math.abs(a.buffered.end(0) - 1) < 0.002,
+                red() < 55, v.currentTime === ms.duration
+            ]);
+            a.appendBuffer(audio);
+            b.appendBuffer(video.subarray(0, 556));
+        "#,
+            include_bytes!("../tests/fixtures/stream-video.webm"),
+            include_bytes!("../tests/fixtures/stream-audio.webm"),
+        );
+        assert_eq!(
+            logs,
+            [
+                "first:64,0.4,true",
+                "gap:0.4,false,false",
+                "end:2,1,true,true,true"
+            ]
+        );
+        assert!(peak > 0.1, "no decoded Opus after the gap: {peak}");
     }
 
     #[test]

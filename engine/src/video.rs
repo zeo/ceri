@@ -6992,6 +6992,220 @@ fn iter_ebml_elements(slice: &[u8]) -> Result<Vec<EbmlElement<'_>>, String> {
     Ok(out)
 }
 
+struct WebmHeader {
+    scale_ns: u64,
+    duration_ticks: f64,
+    video_track_num: Option<u64>,
+    audio_track_num: Option<u64>,
+    video_config: Option<VideoDecoderConfig>,
+    audio_config: Option<AudioDecoderConfig>,
+    frame_us: Option<u64>,
+    delay_us: i64,
+}
+
+impl Default for WebmHeader {
+    fn default() -> Self {
+        Self {
+            scale_ns: 1_000_000,
+            duration_ticks: 0.0,
+            video_track_num: None,
+            audio_track_num: None,
+            video_config: None,
+            audio_config: None,
+            frame_us: None,
+            delay_us: 0,
+        }
+    }
+}
+
+impl WebmHeader {
+    fn info(&mut self, body: &[u8]) -> Result<(), String> {
+        for sub in iter_ebml_elements(body)? {
+            match sub.id {
+                0x2AD7B1 => self.scale_ns = read_ebml_uint_val(sub.body)?.max(1),
+                0x4489 => self.duration_ticks = read_ebml_float_val(sub.body)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn duration_us(&self) -> u64 {
+        if self.duration_ticks.is_finite() && self.duration_ticks > 0.0 {
+            (self.duration_ticks * self.scale_ns as f64 / 1000.0).round() as u64
+        } else {
+            0
+        }
+    }
+
+    fn tracks(&mut self, body: &[u8]) -> Result<(), String> {
+        for track_el in iter_ebml_elements(body)? {
+            if track_el.id != 0xAE {
+                continue;
+            }
+            let mut track_num = 0u64;
+            let mut track_type = 0u64;
+            let mut codec_id = String::new();
+            let mut codec_priv: Option<Vec<u8>> = None;
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut sample_rate = 48_000u32;
+            let mut channels = 2u32;
+            let mut duration_us = None;
+            let mut delay_us = 0;
+            for field in iter_ebml_elements(track_el.body)? {
+                match field.id {
+                    0x23E383 => duration_us = Some(read_ebml_uint_val(field.body)? / 1000),
+                    0x56AA => delay_us = read_ebml_uint_val(field.body)? / 1000,
+                    0xD7 => track_num = read_ebml_uint_val(field.body)?,
+                    0x83 => track_type = read_ebml_uint_val(field.body)?,
+                    0x86 => codec_id = String::from_utf8_lossy(field.body).into_owned(),
+                    0x63A2 => codec_priv = Some(field.body.to_vec()),
+                    0xE0 => {
+                        for vf in iter_ebml_elements(field.body)? {
+                            if vf.id == 0xB0 {
+                                width = read_ebml_uint_val(vf.body)? as u32;
+                            } else if vf.id == 0xBA {
+                                height = read_ebml_uint_val(vf.body)? as u32;
+                            }
+                        }
+                    }
+                    0xE1 => {
+                        for af in iter_ebml_elements(field.body)? {
+                            if af.id == 0xB5 {
+                                let sr = read_ebml_float_val(af.body)?;
+                                if sr.is_finite() && sr >= 1.0 {
+                                    sample_rate = sr.round() as u32;
+                                }
+                            } else if af.id == 0x9F {
+                                channels = (read_ebml_uint_val(af.body)? as u32).max(1);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if track_type == 1 && self.video_config.is_none() {
+                let codec_str = match codec_id.as_str() {
+                    "V_VP9" => Some("vp09.00.10.08"),
+                    "V_AV1" => Some("av01.0.04M.08"),
+                    _ => None,
+                };
+                if let Some(codec_str) = codec_str {
+                    let mut cfg = VideoDecoderConfig::new(codec_str);
+                    cfg.coded_width = (width > 0).then_some(width);
+                    cfg.coded_height = (height > 0).then_some(height);
+                    cfg.description = codec_priv.map(MediaBytes::from);
+                    self.video_config = Some(cfg);
+                    self.frame_us = duration_us.filter(|&d| d > 0);
+                    self.video_track_num = Some(track_num);
+                }
+            } else if track_type == 2 && self.audio_config.is_none() && codec_id == "A_OPUS" {
+                let mut cfg = AudioDecoderConfig::new("opus", sample_rate, channels);
+                cfg.description = codec_priv.map(MediaBytes::from);
+                self.audio_config = Some(cfg);
+                self.delay_us = delay_us as i64;
+                self.audio_track_num = Some(track_num);
+            }
+        }
+        Ok(())
+    }
+
+    fn media(&self) -> Result<DemuxedMedia, String> {
+        if self.video_config.is_none() && self.audio_config.is_none() {
+            return Err("webm container contains no supported video or audio tracks".into());
+        }
+        Ok(DemuxedMedia {
+            container: ContainerKind::Webm,
+            mime_type: if self.video_config.is_some() {
+                "video/webm"
+            } else {
+                "audio/webm"
+            }
+            .into(),
+            duration_us: self.duration_us(),
+            video_config: self.video_config.clone(),
+            audio_config: self.audio_config.clone(),
+            video_chunks: Vec::new(),
+            audio_chunks: Vec::new(),
+            pcm_audio: None,
+        })
+    }
+}
+
+struct WebmBlock<'a> {
+    track: u64,
+    timestamp_us: i64,
+    duration_us: Option<u64>,
+    kind: EncodedChunkKind,
+    padding_us: i64,
+    payload: &'a [u8],
+}
+
+fn webm_block<'a>(
+    element: &EbmlElement<'a>,
+    cluster_ts: i64,
+    scale_ns: u64,
+) -> Result<WebmBlock<'a>, String> {
+    let mut duration_us = None;
+    let mut padding_us = 0;
+    let mut key = true;
+    let simple = element.id == 0xA3;
+    let body = if simple {
+        element.body
+    } else {
+        let mut block = None;
+        for field in iter_ebml_elements(element.body)? {
+            match field.id {
+                0xA1 => block = Some(field.body),
+                0xFB => key = false,
+                0x9B => {
+                    let ticks = read_ebml_uint_val(field.body)?;
+                    duration_us = Some(
+                        ((u128::from(ticks) * u128::from(scale_ns)) / 1000)
+                            .min(u128::from(u64::MAX)) as u64,
+                    );
+                }
+                0x75A2 if !field.body.is_empty() => {
+                    let raw = read_ebml_uint_val(field.body)?;
+                    let shift = 64 - field.body.len() * 8;
+                    padding_us = (((raw << shift) as i64) >> shift) / 1000;
+                }
+                _ => {}
+            }
+        }
+        block.ok_or("webm block group missing block")?
+    };
+    let mut pos = 0;
+    let (track, _) = read_ebml_vint(body, &mut pos)?;
+    if pos + 3 > body.len() {
+        return Err("truncated webm block".into());
+    }
+    let relative = i16::from_be_bytes([body[pos], body[pos + 1]]);
+    let flags = body[pos + 2];
+    if flags & 6 != 0 {
+        return Err("laced webm blocks are not supported".into());
+    }
+    if simple {
+        key = flags & 0x80 != 0;
+    }
+    let ticks = cluster_ts.saturating_add(i64::from(relative));
+    let timestamp_us = ((i128::from(ticks) * i128::from(scale_ns)) / 1000)
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    Ok(WebmBlock {
+        track,
+        timestamp_us,
+        duration_us,
+        kind: if key {
+            EncodedChunkKind::Key
+        } else {
+            EncodedChunkKind::Delta
+        },
+        padding_us,
+        payload: &body[pos + 3..],
+    })
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 fn demux_webm(bytes: &[u8]) -> Result<DemuxedMedia, String> {
     let top = iter_ebml_elements(bytes)?;
@@ -7013,226 +7227,28 @@ fn demux_webm(bytes: &[u8]) -> Result<DemuxedMedia, String> {
         .find(|e| e.id == 0x18538067)
         .ok_or_else(|| "webm missing segment element".to_string())?;
 
-    let mut ts_scale_ns = 1_000_000u64;
-    let mut info_duration_ticks = 0.0f64;
-    let mut video_track_num: Option<u64> = None;
-    let mut audio_track_num: Option<u64> = None;
-    let mut video_config: Option<VideoDecoderConfig> = None;
-    let mut audio_config: Option<AudioDecoderConfig> = None;
-    let mut video_chunks = Vec::new();
-    let mut audio_chunks = Vec::new();
-
-    for el in iter_ebml_elements(segment.body)? {
-        match el.id {
-            0x1549A966 => {
-                for sub in iter_ebml_elements(el.body)? {
-                    match sub.id {
-                        0x2AD7B1 => ts_scale_ns = read_ebml_uint_val(sub.body)?.max(1),
-                        0x4489 => info_duration_ticks = read_ebml_float_val(sub.body)?,
-                        _ => {}
-                    }
-                }
-            }
-            0x1654AE6B => {
-                for track_el in iter_ebml_elements(el.body)? {
-                    if track_el.id != 0xAE {
-                        continue;
-                    }
-                    let mut track_num = 0u64;
-                    let mut track_type = 0u64;
-                    let mut codec_id = String::new();
-                    let mut codec_priv: Option<Vec<u8>> = None;
-                    let mut width = 0u32;
-                    let mut height = 0u32;
-                    let mut sample_rate = 48_000u32;
-                    let mut channels = 2u32;
-                    for field in iter_ebml_elements(track_el.body)? {
-                        match field.id {
-                            0xD7 => track_num = read_ebml_uint_val(field.body)?,
-                            0x83 => track_type = read_ebml_uint_val(field.body)?,
-                            0x86 => codec_id = String::from_utf8_lossy(field.body).into_owned(),
-                            0x63A2 => codec_priv = Some(field.body.to_vec()),
-                            0xE0 => {
-                                for vf in iter_ebml_elements(field.body)? {
-                                    if vf.id == 0xB0 {
-                                        width = read_ebml_uint_val(vf.body)? as u32;
-                                    } else if vf.id == 0xBA {
-                                        height = read_ebml_uint_val(vf.body)? as u32;
-                                    }
-                                }
-                            }
-                            0xE1 => {
-                                for af in iter_ebml_elements(field.body)? {
-                                    if af.id == 0xB5 {
-                                        let sr = read_ebml_float_val(af.body)?;
-                                        if sr.is_finite() && sr >= 1.0 {
-                                            sample_rate = sr.round() as u32;
-                                        }
-                                    } else if af.id == 0x9F {
-                                        channels = (read_ebml_uint_val(af.body)? as u32).max(1);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if track_type == 1 && video_config.is_none() {
-                        let codec_str = match codec_id.as_str() {
-                            "V_VP9" => Some("vp09.00.10.08"),
-                            "V_AV1" => Some("av01.0.04M.08"),
-                            _ => None,
-                        };
-                        if let Some(codec_str) = codec_str {
-                            let mut cfg = VideoDecoderConfig::new(codec_str);
-                            cfg.coded_width = (width > 0).then_some(width);
-                            cfg.coded_height = (height > 0).then_some(height);
-                            cfg.description = codec_priv.map(MediaBytes::from);
-                            video_config = Some(cfg);
-                            video_track_num = Some(track_num);
-                        }
-                    } else if track_type == 2 && audio_config.is_none() && codec_id == "A_OPUS" {
-                        let mut cfg = AudioDecoderConfig::new("opus", sample_rate, channels);
-                        cfg.description = codec_priv.map(MediaBytes::from);
-                        audio_config = Some(cfg);
-                        audio_track_num = Some(track_num);
-                    }
-                }
-            }
-            0x1F43B675 => {
-                let mut cluster_ts = 0i64;
-                for sub in iter_ebml_elements(el.body)? {
-                    match sub.id {
-                        0xE7 => cluster_ts = read_ebml_uint_val(sub.body)? as i64,
-                        0xA3 => {
-                            let mut pos = 0usize;
-                            let (trk, _) = read_ebml_vint(sub.body, &mut pos)?;
-                            if pos + 3 > sub.body.len() {
-                                return Err("truncated webm simple block".to_string());
-                            }
-                            let rel_ts = i16::from_be_bytes([sub.body[pos], sub.body[pos + 1]]);
-                            let flags = sub.body[pos + 2];
-                            pos += 3;
-                            let payload = &sub.body[pos..];
-                            let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
-                            let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns)) / 1_000)
-                                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                                as i64;
-                            let kind = if (flags & 0x80) != 0 {
-                                EncodedChunkKind::Key
-                            } else {
-                                EncodedChunkKind::Delta
-                            };
-                            if video_chunks.len().saturating_add(audio_chunks.len())
-                                >= MAX_DEMUX_SAMPLES
-                            {
-                                return Err("webm sample count exceeds demux limit".to_string());
-                            }
-                            if Some(trk) == video_track_num {
-                                video_chunks.push(EncodedVideoChunk {
-                                    kind,
-                                    timestamp_us: ts_us,
-                                    duration_us: None,
-                                    data: MediaBytes::from(payload.to_vec()),
-                                });
-                            } else if Some(trk) == audio_track_num {
-                                audio_chunks.push(EncodedAudioChunk {
-                                    kind: EncodedChunkKind::Key,
-                                    timestamp_us: ts_us,
-                                    duration_us: None,
-                                    data: MediaBytes::from(payload.to_vec()),
-                                });
-                            }
-                        }
-                        0xA0 => {
-                            let mut block_bytes: Option<&[u8]> = None;
-                            let mut dur_ticks: Option<u64> = None;
-                            let mut has_ref = false;
-                            for gf in iter_ebml_elements(sub.body)? {
-                                match gf.id {
-                                    0xA1 => block_bytes = Some(gf.body),
-                                    0x9B => dur_ticks = Some(read_ebml_uint_val(gf.body)?),
-                                    0xFB => has_ref = true,
-                                    _ => {}
-                                }
-                            }
-                            if let Some(block) = block_bytes {
-                                let mut pos = 0usize;
-                                let (trk, _) = read_ebml_vint(block, &mut pos)?;
-                                if pos + 3 <= block.len() {
-                                    if video_chunks.len().saturating_add(audio_chunks.len())
-                                        >= MAX_DEMUX_SAMPLES
-                                    {
-                                        return Err(
-                                            "webm sample count exceeds demux limit".to_string()
-                                        );
-                                    }
-                                    let rel_ts = i16::from_be_bytes([block[pos], block[pos + 1]]);
-                                    pos += 3;
-                                    let payload = &block[pos..];
-                                    let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
-                                    let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns))
-                                        / 1_000)
-                                        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                                        as i64;
-                                    let dur_us = dur_ticks.map(|d| {
-                                        ((u128::from(d) * u128::from(ts_scale_ns)) / 1_000)
-                                            .min(u128::from(u64::MAX))
-                                            as u64
-                                    });
-                                    let kind = if has_ref {
-                                        EncodedChunkKind::Delta
-                                    } else {
-                                        EncodedChunkKind::Key
-                                    };
-                                    if Some(trk) == video_track_num {
-                                        video_chunks.push(EncodedVideoChunk {
-                                            kind,
-                                            timestamp_us: ts_us,
-                                            duration_us: dur_us,
-                                            data: MediaBytes::from(payload.to_vec()),
-                                        });
-                                    } else if Some(trk) == audio_track_num {
-                                        audio_chunks.push(EncodedAudioChunk {
-                                            kind: EncodedChunkKind::Key,
-                                            timestamp_us: ts_us,
-                                            duration_us: dur_us,
-                                            data: MediaBytes::from(payload.to_vec()),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+    let mut header = WebmHeader::default();
+    let mut video = VecDeque::new();
+    let mut audio = VecDeque::new();
+    for element in iter_ebml_elements(segment.body)? {
+        match element.id {
+            0x1549A966 => header.info(element.body)?,
+            0x1654AE6B => header.tracks(element.body)?,
+            0x1F43B675 => decode_webm_cluster_into(
+                element.body,
+                header.scale_ns,
+                header.video_track_num,
+                header.audio_track_num,
+                &mut video,
+                &mut audio,
+            )?,
             _ => {}
         }
     }
-
-    if video_config.is_none() && audio_config.is_none() {
-        return Err("webm container contains no supported video or audio tracks".to_string());
-    }
-    let duration_us = if info_duration_ticks.is_finite() && info_duration_ticks > 0.0 {
-        (info_duration_ticks * (ts_scale_ns as f64) / 1_000.0).round() as u64
-    } else {
-        0
-    };
-    let mime_type = if video_config.is_some() {
-        "video/webm".to_string()
-    } else {
-        "audio/webm".to_string()
-    };
-    Ok(DemuxedMedia {
-        container: ContainerKind::Webm,
-        mime_type,
-        duration_us,
-        video_config,
-        video_chunks,
-        audio_config,
-        audio_chunks,
-        pcm_audio: None,
-    })
+    let mut media = header.media()?;
+    media.video_chunks = video.into();
+    media.audio_chunks = audio.into();
+    Ok(media)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -8416,12 +8432,7 @@ fn parse_progressive_webm(
         seg_body_start.saturating_add(seg_size)
     };
 
-    let mut ts_scale_ns = 1_000_000u64;
-    let mut info_duration_ticks = 0.0f64;
-    let mut video_track_num = None;
-    let mut audio_track_num = None;
-    let mut video_config = None;
-    let mut audio_config = None;
+    let mut header = WebmHeader::default();
     let mut clusters = Vec::new();
 
     let mut pos = seg_body_start;
@@ -8451,13 +8462,7 @@ fn parse_progressive_webm(
                     .filter(|&n| n <= 1024 * 1024)
                     .ok_or_else(|| "webm info element too large".to_string())?;
                 let body = stream.read_exact_at(body_off, len, true)?;
-                for sub in iter_ebml_elements(&body)? {
-                    match sub.id {
-                        0x2AD7B1 => ts_scale_ns = read_ebml_uint_val(sub.body)?.max(1),
-                        0x4489 => info_duration_ticks = read_ebml_float_val(sub.body)?,
-                        _ => {}
-                    }
-                }
+                header.info(&body)?;
             }
             0x1654AE6B => {
                 let len = usize::try_from(body_len)
@@ -8465,69 +8470,7 @@ fn parse_progressive_webm(
                     .filter(|&n| n <= 4 * 1024 * 1024)
                     .ok_or_else(|| "webm tracks element too large".to_string())?;
                 let body = stream.read_exact_at(body_off, len, true)?;
-                for track_el in iter_ebml_elements(&body)? {
-                    if track_el.id != 0xAE {
-                        continue;
-                    }
-                    let mut track_num = 0u64;
-                    let mut track_type = 0u64;
-                    let mut codec_id = String::new();
-                    let mut codec_priv = None;
-                    let mut width = 0u32;
-                    let mut height = 0u32;
-                    let mut sample_rate = 48_000u32;
-                    let mut channels = 2u32;
-                    for field in iter_ebml_elements(track_el.body)? {
-                        match field.id {
-                            0xD7 => track_num = read_ebml_uint_val(field.body)?,
-                            0x83 => track_type = read_ebml_uint_val(field.body)?,
-                            0x86 => codec_id = String::from_utf8_lossy(field.body).into_owned(),
-                            0x63A2 => codec_priv = Some(field.body.to_vec()),
-                            0xE0 => {
-                                for vf in iter_ebml_elements(field.body)? {
-                                    if vf.id == 0xB0 {
-                                        width = read_ebml_uint_val(vf.body)? as u32;
-                                    } else if vf.id == 0xBA {
-                                        height = read_ebml_uint_val(vf.body)? as u32;
-                                    }
-                                }
-                            }
-                            0xE1 => {
-                                for af in iter_ebml_elements(field.body)? {
-                                    if af.id == 0xB5 {
-                                        let sr = read_ebml_float_val(af.body)?;
-                                        if sr.is_finite() && sr >= 1.0 {
-                                            sample_rate = sr.round() as u32;
-                                        }
-                                    } else if af.id == 0x9F {
-                                        channels = (read_ebml_uint_val(af.body)? as u32).max(1);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if track_type == 1 && video_config.is_none() {
-                        let codec_str = match codec_id.as_str() {
-                            "V_VP9" => Some("vp09.00.10.08"),
-                            "V_AV1" => Some("av01.0.04M.08"),
-                            _ => None,
-                        };
-                        if let Some(codec_str) = codec_str {
-                            let mut cfg = VideoDecoderConfig::new(codec_str);
-                            cfg.coded_width = (width > 0).then_some(width);
-                            cfg.coded_height = (height > 0).then_some(height);
-                            cfg.description = codec_priv.map(MediaBytes::from);
-                            video_config = Some(cfg);
-                            video_track_num = Some(track_num);
-                        }
-                    } else if track_type == 2 && audio_config.is_none() && codec_id == "A_OPUS" {
-                        let mut cfg = AudioDecoderConfig::new("opus", sample_rate, channels);
-                        cfg.description = codec_priv.map(MediaBytes::from);
-                        audio_config = Some(cfg);
-                        audio_track_num = Some(track_num);
-                    }
-                }
+                header.tracks(&body)?;
             }
             0x1F43B675 => {
                 // probe only the leading 20 bytes of each cluster to read its Timecode (0xE7)
@@ -8547,7 +8490,7 @@ fn parse_progressive_webm(
                         cluster_ts = raw_ts as i64;
                     }
                 }
-                let timecode_us = ((i128::from(cluster_ts) * i128::from(ts_scale_ns)) / 1_000)
+                let timecode_us = ((i128::from(cluster_ts) * i128::from(header.scale_ns)) / 1_000)
                     .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
                     as i64;
                 let clen = usize::try_from(body_len)
@@ -8568,22 +8511,21 @@ fn parse_progressive_webm(
         pos = body_off.saturating_add(body_len);
     }
 
-    let duration_us = if info_duration_ticks.is_finite() && info_duration_ticks > 0.0 {
-        (info_duration_ticks * (ts_scale_ns as f64) / 1_000.0).round() as u64
-    } else {
-        clusters
+    let duration_us = match header.duration_us() {
+        0 => clusters
             .last()
             .map(|c| c.timecode_us.max(0) as u64)
-            .unwrap_or(0)
+            .unwrap_or(0),
+        duration => duration,
     };
     Ok((
         duration_us,
-        video_config,
-        audio_config,
+        header.video_config,
+        header.audio_config,
         ProgressiveIndex::Webm {
-            ts_scale_ns,
-            video_track_num,
-            audio_track_num,
+            ts_scale_ns: header.scale_ns,
+            video_track_num: header.video_track_num,
+            audio_track_num: header.audio_track_num,
             clusters,
             cluster_cursor: 0,
             buffered_video: VecDeque::new(),
@@ -8605,38 +8547,24 @@ fn decode_webm_cluster_into(
     for sub in iter_ebml_elements(body)? {
         match sub.id {
             0xE7 => cluster_ts = read_ebml_uint_val(sub.body)? as i64,
-            0xA3 => {
-                let mut pos = 0usize;
-                let (trk, _) = read_ebml_vint(sub.body, &mut pos)?;
-                if pos + 3 > sub.body.len() {
-                    return Err("truncated webm simple block".to_string());
+            0xA3 | 0xA0 => {
+                let b = webm_block(&sub, cluster_ts, ts_scale_ns)?;
+                if video_out.len() + audio_out.len() >= MAX_DEMUX_SAMPLES {
+                    return Err("webm sample count exceeds demux limit".into());
                 }
-                let rel_ts = i16::from_be_bytes([sub.body[pos], sub.body[pos + 1]]);
-                let flags = sub.body[pos + 2];
-                pos += 3;
-                let payload = &sub.body[pos..];
-                let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
-                let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns)) / 1_000)
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                    as i64;
-                let kind = if (flags & 0x80) != 0 {
-                    EncodedChunkKind::Key
-                } else {
-                    EncodedChunkKind::Delta
-                };
-                if Some(trk) == video_track_num {
+                if Some(b.track) == video_track_num {
                     video_out.push_back(EncodedVideoChunk {
-                        kind,
-                        timestamp_us: ts_us,
-                        duration_us: None,
-                        data: MediaBytes::from(payload.to_vec()),
+                        kind: b.kind,
+                        timestamp_us: b.timestamp_us,
+                        duration_us: b.duration_us,
+                        data: MediaBytes::from(b.payload.to_vec()),
                     });
-                } else if Some(trk) == audio_track_num {
+                } else if Some(b.track) == audio_track_num {
                     audio_out.push_back(EncodedAudioChunk {
                         kind: EncodedChunkKind::Key,
-                        timestamp_us: ts_us,
-                        duration_us: None,
-                        data: MediaBytes::from(payload.to_vec()),
+                        timestamp_us: b.timestamp_us,
+                        duration_us: b.duration_us,
+                        data: MediaBytes::from(b.payload.to_vec()),
                     });
                 }
             }

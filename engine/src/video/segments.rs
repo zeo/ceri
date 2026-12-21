@@ -2,6 +2,8 @@ use super::*;
 use crate::sound::{AudioInfo, Sound};
 use std::collections::HashMap;
 
+mod webm;
+
 const LIMIT: usize = 64 * 1024 * 1024;
 // timestamps and durations round independently to microseconds before conversion to seconds
 const TICK: f64 = 1.5 / 1e6;
@@ -203,6 +205,8 @@ impl Tracks {
 #[derive(Default)]
 pub(crate) struct Segments {
     pending: Vec<u8>,
+    webm: Option<Box<webm::Stream>>,
+    layout: Option<Tracks>,
     ftyp: bool,
     tracks: HashMap<u32, Mp4FragmentTrackState>,
     media: Option<Arc<Mutex<DemuxedMedia>>>,
@@ -232,19 +236,22 @@ fn next_box(bytes: &[u8]) -> Result<Option<([u8; 4], usize, usize)>, String> {
 }
 
 impl Segments {
+    pub(crate) fn for_mime(mime: &str) -> Self {
+        let essence = mime.split(';').next().unwrap_or_default().trim();
+        let webm = essence.eq_ignore_ascii_case("video/webm")
+            || essence.eq_ignore_ascii_case("audio/webm");
+        Self {
+            webm: webm.then(Box::default),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn initialized(&self) -> bool {
         self.media.is_some()
     }
 
     pub(crate) fn tracks(&self) -> Option<Tracks> {
-        let video = self.tracks.values().any(|t| t.is_video);
-        let audio = self.tracks.values().any(|t| !t.is_video);
-        match (video, audio) {
-            (true, true) => Some(Tracks::Both),
-            (true, false) => Some(Tracks::Video),
-            (false, true) => Some(Tracks::Audio),
-            _ => None,
-        }
+        self.layout
     }
 
     pub(crate) fn fits(&self, len: usize) -> bool {
@@ -276,6 +283,10 @@ impl Segments {
         self.video.end().max(self.audio.end())
     }
 
+    pub(crate) fn track_ends(&self) -> (f64, f64) {
+        (self.video.end(), self.audio.end())
+    }
+
     pub(crate) fn buffered(&self, ended: bool) -> Ranges {
         match self.tracks() {
             Some(Tracks::Video) => self.video.ranges.clone(),
@@ -302,13 +313,81 @@ impl Segments {
     pub(crate) fn abort(&mut self) {
         self.pending.clear();
         self.ftyp = false;
+        if let Some(webm) = &mut self.webm {
+            webm.abort();
+        }
+    }
+
+    fn configure(&mut self, media: DemuxedMedia) -> Result<(), String> {
+        let layout = match (media.video_config.is_some(), media.audio_config.is_some()) {
+            (true, true) => Tracks::Both,
+            (true, false) => Tracks::Video,
+            (false, true) => Tracks::Audio,
+            (false, false) => {
+                return Err("no supported tracks in initialization segment".into());
+            }
+        };
+        if let Some(old) = &self.media {
+            let old = old.lock().unwrap_or_else(PoisonError::into_inner);
+            if old.video_config != media.video_config || old.audio_config != media.audio_config {
+                return Err("segment changed decoder configuration".into());
+            }
+        } else {
+            self.layout = Some(layout);
+            self.media = Some(Arc::new(Mutex::new(media)));
+        }
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        video: Vec<EncodedVideoChunk>,
+        audio: Vec<EncodedAudioChunk>,
+    ) -> Result<bool, String> {
+        let media = self
+            .media
+            .as_ref()
+            .ok_or("media before initialization segment")?;
+        let mut media = media.lock().unwrap_or_else(PoisonError::into_inner);
+        if media.video_chunks.len() + media.audio_chunks.len() + video.len() + audio.len()
+            > MAX_DEMUX_SAMPLES
+        {
+            return Err("too many buffered samples".into());
+        }
+        let picture = self
+            .video
+            .insert(&mut media.video_chunks, video, video_sample);
+        let sound = self
+            .audio
+            .insert(&mut media.audio_chunks, audio, audio_sample);
+        if self.video.bytes + self.audio.bytes > LIMIT {
+            return Err("too much buffered media".into());
+        }
+        Ok(picture || sound)
     }
 
     pub(crate) fn append(&mut self, data: &[u8]) -> Result<bool, String> {
         self.pending.extend_from_slice(data);
         let mut reindexed = false;
         let mut pos = 0;
-        while let Some((tag, header, size)) = next_box(&self.pending[pos..])? {
+        while pos < self.pending.len() {
+            if let Some(webm) = &mut self.webm {
+                let part = webm.read(&self.pending[pos..])?;
+                if part.consumed == 0 {
+                    break;
+                }
+                pos += part.consumed;
+                if let Some(init) = part.init {
+                    self.configure(init)?;
+                }
+                if !part.video.is_empty() || !part.audio.is_empty() {
+                    reindexed |= self.insert(part.video, part.audio)?;
+                }
+                continue;
+            }
+            let Some((tag, header, size)) = next_box(&self.pending[pos..])? else {
+                break;
+            };
             let bytes = &self.pending[pos..];
             let body = &bytes[header..size];
             match &tag {
@@ -320,23 +399,14 @@ impl Segments {
                     }
                     let mut tracks = HashMap::new();
                     let media = mp4_header(body, &[], &mut tracks)?;
-                    if let Some(old) = &self.media {
-                        let old = old.lock().unwrap_or_else(PoisonError::into_inner);
-                        if old.video_config != media.video_config
-                            || old.audio_config != media.audio_config
-                        {
-                            return Err("segment changed decoder configuration".into());
-                        }
-                    } else {
-                        self.media = Some(Arc::new(Mutex::new(media)));
-                    }
+                    self.configure(media)?;
                     self.tracks = tracks;
                     self.ftyp = false;
                 }
                 b"moof" if !self.ftyp => {
-                    let Some(media) = &self.media else {
+                    if self.media.is_none() {
                         return Err("fragment before initialization segment".into());
-                    };
+                    }
                     let Some((payload, _, len)) = next_box(&bytes[size..])? else {
                         break;
                     };
@@ -375,24 +445,7 @@ impl Segments {
                     if end <= start.max(0) as u64 {
                         return Err("invalid fragment duration".into());
                     }
-                    let mut media = media.lock().unwrap_or_else(PoisonError::into_inner);
-                    if media.video_chunks.len()
-                        + media.audio_chunks.len()
-                        + video.len()
-                        + audio.len()
-                        > MAX_DEMUX_SAMPLES
-                    {
-                        return Err("too many buffered samples".into());
-                    }
-                    reindexed |= self
-                        .video
-                        .insert(&mut media.video_chunks, video, video_sample);
-                    reindexed |= self
-                        .audio
-                        .insert(&mut media.audio_chunks, audio, audio_sample);
-                    if self.video.bytes + self.audio.bytes > LIMIT {
-                        return Err("too much buffered media".into());
-                    }
+                    reindexed |= self.insert(video, audio)?;
                     pos += len;
                 }
                 _ => return Err("unexpected segment box".into()),

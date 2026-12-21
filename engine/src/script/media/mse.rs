@@ -436,7 +436,9 @@ impl ScriptRuntime {
 
     fn stream_type_supported(&self, mime: &str) -> bool {
         let essence = mime.split(';').next().unwrap_or_default().trim();
-        (essence.eq_ignore_ascii_case("video/mp4") || essence.eq_ignore_ascii_case("audio/mp4"))
+        ["video/mp4", "audio/mp4", "video/webm", "audio/webm"]
+            .iter()
+            .any(|t| essence.eq_ignore_ascii_case(t))
             && !self.can_play_type(mime).is_empty()
     }
 
@@ -463,7 +465,7 @@ impl ScriptRuntime {
         let Some(update) = b.pending.take() else {
             return;
         };
-        let previous = b.segments.end();
+        let previous = b.segments.track_ends();
         let was_active = b.active();
         let parsed = match update {
             Update::Append(bytes) => b.segments.append(&bytes),
@@ -483,6 +485,7 @@ impl ScriptRuntime {
         }
         let end = b.segments.end();
         let reindexed = parsed.unwrap();
+        let appended = !reindexed && b.segments.track_ends() != previous;
         let extended = end > stream.duration;
         if activated && stream.duration.is_nan() {
             stream.duration = f64::INFINITY;
@@ -504,8 +507,8 @@ impl ScriptRuntime {
         if activated {
             self.sync_buffers(node, true, "addsourcebuffer");
         }
-        if activated || end > previous || reindexed {
-            self.refresh_stream(node, (end > previous).then_some(buffer));
+        if activated || appended || reindexed {
+            self.refresh_stream(node, appended.then_some(buffer));
         }
         if extended {
             self.queue_cues(node, vec![Cue::Event("durationchange")]);
@@ -696,7 +699,7 @@ impl ScriptRuntime {
             if !self.stream_type_supported(&mime) {
                 return Err(self.stream_error("NotSupportedError"));
             }
-            Some(Tracks::declared(&mime))
+            Some((Tracks::declared(&mime), mime))
         } else {
             None
         };
@@ -729,7 +732,7 @@ impl ScriptRuntime {
         }
         match member {
             Add => {
-                let tracks = requested_tracks.unwrap();
+                let (tracks, mime) = requested_tracks.unwrap();
                 if stream.buffers.iter().any(|b| b.tracks.overlaps(tracks)) {
                     return Err(self.stream_error("QuotaExceededError"));
                 }
@@ -739,7 +742,7 @@ impl ScriptRuntime {
                 self.stream_mut(node).buffers.push(Buffer {
                     object: obj.clone(),
                     tracks,
-                    segments: Segments::default(),
+                    segments: Segments::for_mime(&mime),
                     pending: None,
                     revision: 0,
                 });
