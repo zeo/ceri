@@ -5119,8 +5119,18 @@ struct MaskLayerLists {
     composites: Vec<MaskComposite>,
     clips: Vec<MaskBox>,
     origins: Vec<MaskBox>,
-    // background-attachment: fixed, per layer
-    fixed: Vec<bool>,
+    attachments: Vec<Attachment>,
+}
+
+// background-attachment: what a layer's place moves with
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Attachment {
+    #[default]
+    Scroll,
+    // the viewport
+    Fixed,
+    // the scrolled content of its own scroll container
+    Local,
 }
 
 // the background or mask longhand lists; the others cycle to the length of the image list
@@ -5175,8 +5185,7 @@ pub(crate) struct BackgroundLayer {
     // insets [top, right, bottom, left] to a content-box or fill-box mask from the border box, or to a
     // content-box background from the padding box
     pub(crate) mask_insets: Option<Box<[f32; 4]>>,
-    // placed in the viewport rather than the box, for background-attachment: fixed
-    pub(crate) fixed: bool,
+    pub(crate) attachment: Attachment,
 }
 
 // layer lists kept outside the copyable computed style
@@ -5243,7 +5252,9 @@ impl LayerList {
                         cycled_layer(&boxes.origins, index, MaskBox::PaddingBox)
                     }),
                     mask_insets: None,
-                    fixed: boxes.is_some_and(|boxes| cycled_layer(&boxes.fixed, index, false)),
+                    attachment: boxes.map_or(Attachment::Scroll, |boxes| {
+                        cycled_layer(&boxes.attachments, index, Attachment::Scroll)
+                    }),
                 })
             })
             .collect()
@@ -5289,7 +5300,7 @@ impl LayerList {
                     cycled_layer(&ml.origins, index, MaskBox::BorderBox)
                 }),
                 mask_insets: None,
-                fixed: false,
+                attachment: Attachment::Scroll,
             })
             .collect()
     }
@@ -7704,7 +7715,7 @@ impl Style {
                 clip: MaskBox::BorderBox,
                 origin: MaskBox::BorderBox,
                 mask_insets: None,
-                fixed: false,
+                attachment: Attachment::Scroll,
             }];
         }
         Vec::new()
@@ -29884,7 +29895,7 @@ fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<L
             layers.mask_mut().origins = parts.map(parse_background_box).collect::<Option<_>>()?
         }
         "attachment" => {
-            layers.mask_mut().fixed = parts.map(parse_attachment).collect::<Option<_>>()?;
+            layers.mask_mut().attachments = parts.map(parse_attachment).collect::<Option<_>>()?;
             layers.normalize_mask();
         }
         _ => return None,
@@ -29892,10 +29903,11 @@ fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<L
     Some(intern_layers(list, property, value, layers))
 }
 
-fn parse_attachment(value: &str) -> Option<bool> {
+fn parse_attachment(value: &str) -> Option<Attachment> {
     match value.to_ascii_lowercase().as_str() {
-        "fixed" => Some(true),
-        "scroll" | "local" => Some(false),
+        "scroll" => Some(Attachment::Scroll),
+        "fixed" => Some(Attachment::Fixed),
+        "local" => Some(Attachment::Local),
         _ => None,
     }
 }
@@ -33656,7 +33668,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
     let mut layers = Layers::default();
     let mut background = Color::transparent();
     let mut background_boxes = Vec::new();
-    let mut background_fixed = Vec::new();
+    let mut background_attachments = Vec::new();
     let parts = split_top_level(value);
     for (index, layer) in parts.iter().enumerate() {
         // the size follows a slash outside parentheses, so a slash inside url() stays put
@@ -33696,7 +33708,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
         let mut composite: Option<MaskComposite> = None;
         let mut origin: Option<MaskBox> = None;
         let mut clip: Option<MaskBox> = None;
-        let mut fixed = false;
+        let mut attachment = Attachment::Scroll;
         for word in split_words(place).into_iter().chain(trailing) {
             let parsed_image = if image.is_none() {
                 if mask {
@@ -33755,7 +33767,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
             {
                 background = color;
             } else if let Some(attached) = parse_attachment(word).filter(|_| !mask) {
-                fixed |= attached;
+                attachment = attached;
             } else {
                 positions.push(word);
             }
@@ -33795,11 +33807,14 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
             ml.clips.push(resolved_clip);
         } else {
             background_boxes.push((origin, clip.or(origin)));
-            background_fixed.push(fixed);
+            background_attachments.push(attachment);
         }
     }
-    if background_fixed.contains(&true) {
-        layers.mask_mut().fixed = background_fixed;
+    if background_attachments
+        .iter()
+        .any(|&attached| attached != Attachment::Scroll)
+    {
+        layers.mask_mut().attachments = background_attachments;
     }
     // a background keeps box lists only when some layer names a box
     if background_boxes.iter().any(|boxes| *boxes != (None, None)) {

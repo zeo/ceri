@@ -19173,6 +19173,47 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_local_background_scrolls_with_its_scrollers_content() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body{margin:0}.s{position:absolute;top:0;width:50px;height:100px;overflow:auto;scrollbar-width:none}.s>div{height:400px}#local{left:0;background:linear-gradient(#f00,#00f) local}#still{left:60px;background:linear-gradient(#f00,#00f)}</style><div class="s" id="local"><div></div></div><div class="s" id="still"><div></div></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        let before = browser.paint(viewport).expect("the page should paint");
+        for x in [25.0, 85.0] {
+            assert!(
+                browser
+                    .scroll_at(viewport, x, 50.0, 0.0, 150.0)
+                    .expect("the wheel should dispatch")
+            );
+        }
+        let scrolled = browser
+            .paint(viewport)
+            .expect("the scrolled page should paint");
+        browser.painted.take();
+        let whole = browser
+            .paint(viewport)
+            .expect("the page should paint whole");
+        assert!(
+            scrolled
+                .rgba_pixels()
+                .iter()
+                .zip(whole.rgba_pixels())
+                .all(|(a, b)| a.abs_diff(*b) <= 1),
+            "moving pixels differs from a whole frame"
+        );
+        // the local gradient spans the 400px content, so its top row is now well past red
+        let [red, ..] = pixel_at(&whole, 25, 0);
+        assert!(red < 200, "the local layer moved with the content: {red}");
+        assert_eq!(pixel_at(&whole, 85, 0), pixel_at(&before, 85, 0));
+    }
+
+    #[test]
     fn a_fixed_background_holds_still_in_the_viewport_while_the_page_scrolls() {
         let mut browser = Browser::new(bundle(
             r##"<style>body{margin:0;height:900px}#fixed{margin-top:40px;height:300px;background:linear-gradient(#f00,#00f) fixed}</style><div id="fixed"></div>"##,

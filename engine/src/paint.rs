@@ -9126,7 +9126,10 @@ pub(crate) fn scroll_repaint(
     }
     // a fixed background shows a different part of itself once its box moves
     fn has_fixed(layout_box: &LayoutBox) -> bool {
-        layout_box.backgrounds.iter().any(|layer| layer.fixed)
+        layout_box
+            .backgrounds
+            .iter()
+            .any(|layer| layer.attachment == crate::css::Attachment::Fixed)
             || layout_box.children.iter().any(|child| has_fixed(child))
     }
     if !canvas.planes().is_empty()
@@ -12878,7 +12881,7 @@ fn paint_layers_multi(
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface);
-        let origin = fixed_origin(canvas, layer).unwrap_or(origin);
+        let origin = attached_origin(canvas, layout_box, layer).unwrap_or(origin);
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
@@ -12917,16 +12920,33 @@ fn paint_layers_multi(
 }
 
 // a fixed layer is placed in the viewport, which a layer canvas for a transform does not see, so
-// there it stays with its box as chromium has it
-fn fixed_origin(canvas: &Canvas, layer: &BackgroundLayer) -> Option<Shape> {
-    (layer.fixed && canvas.shift == (0.0, 0.0)).then(|| {
-        Shape::square(Rect {
+// there it stays with its box as chromium has it; a local one on a scroller is placed over the
+// whole scrolled content of its padding box
+fn attached_origin(
+    canvas: &Canvas,
+    layout_box: &LayoutBox,
+    layer: &BackgroundLayer,
+) -> Option<Shape> {
+    match layer.attachment {
+        crate::css::Attachment::Fixed if canvas.shift == (0.0, 0.0) => Some(Shape::square(Rect {
             x: 0.0,
             y: 0.0,
             width: canvas.width as f32 / canvas.scale,
             height: canvas.height as f32 / canvas.scale,
-        })
-    })
+        })),
+        crate::css::Attachment::Local if layout_box.scroll_content.width > 0.0 => {
+            let padding = shape_rect(
+                Shape::from_rect(layout_box.rect, layout_box.radii).inset(layout_box.border.widths),
+            );
+            Some(Shape::square(Rect {
+                x: padding.x - layout_box.scroll_offset.0,
+                y: padding.y - layout_box.scroll_offset.1,
+                width: padding.width.max(layout_box.scroll_content.width),
+                height: padding.height.max(layout_box.scroll_content.height),
+            }))
+        }
+        _ => None,
+    }
 }
 
 // a background layer is placed in its origin box and painted across its clip box, of the border
@@ -12977,7 +12997,7 @@ fn paint_layers(
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface);
-        let origin = fixed_origin(canvas, layer).unwrap_or(origin);
+        let origin = attached_origin(canvas, layout_box, layer).unwrap_or(origin);
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
@@ -16823,7 +16843,7 @@ mod tests {
             clip: crate::css::MaskBox::BorderBox,
             origin: crate::css::MaskBox::BorderBox,
             mask_insets: None,
-            fixed: false,
+            attachment: crate::css::Attachment::Scroll,
         };
         let ratio = crate::image::parse_svg(r#"<svg viewBox="0 0 40 20"></svg>"#).expect("svg");
         let sized = Image::new(40, 20);
