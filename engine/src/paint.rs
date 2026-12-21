@@ -2246,6 +2246,11 @@ impl Canvas {
             return;
         }
         let _profile = crate::profile::scope("paint: border");
+        let dashed_loop = (sides.widths.iter().all(|&width| width == sides.widths[0])
+            && sides.styles.iter().all(|&style| style == sides.styles[0])
+            && sides.colors.iter().all(|&color| color == sides.colors[0]))
+        .then(|| DashedLoop::new(&outer, widths[0], sides.styles[0]))
+        .flatten();
         let unmasked_all = self.masks_cover_rect(left, top, right, bottom);
         let stride = self.width as usize * 4;
         let (inner_st, inner_sb, straight_inner_whole) = if hollow {
@@ -2373,6 +2378,14 @@ impl Canvas {
                     coverage *= 1.0 - inner.coverage(center);
                 }
                 if coverage <= 0.0 {
+                    continue;
+                }
+                if let Some(dashed_loop) = &dashed_loop {
+                    let coverage = coverage * dashed_loop.coverage(center);
+                    if coverage > 0.0 {
+                        let color = sides.colors[0].scale_alpha(coverage.min(1.0));
+                        self.blend_pixel(pixel_x, pixel_y, color);
+                    }
                     continue;
                 }
                 let distances = [
@@ -7415,6 +7428,176 @@ fn fitted_gap(length: f32, dash: f32, usual: f32) -> f32 {
         gap(fewer)
     } else {
         more
+    }
+}
+
+// a dashed or dotted border the same all round with round corners, which chromium strokes as one
+// loop along its center line, starting where the top edge leaves the top left corner and fitting
+// whole dashes with even gaps all the way round
+struct DashedLoop {
+    // center line edges: left, top, right, bottom
+    edges: [f32; 4],
+    // center line corner radii from the top left, clockwise
+    radii: [f32; 4],
+    // where each part starts along the loop: top, top right, right, bottom right, bottom, bottom
+    // left, left, top left, and the whole length
+    starts: [f32; 9],
+    width: f32,
+    dash: f32,
+    period: f32,
+    round_dots: bool,
+}
+
+impl DashedLoop {
+    fn new(outer: &Shape, width: f32, style: BorderStyle) -> Option<Self> {
+        let (dash, gap) = match style {
+            BorderStyle::Dashed if width >= 3.0 => (width * 2.0, width),
+            BorderStyle::Dashed => ((width * 3.0).max(1.0), width * 2.0),
+            BorderStyle::Dotted => (width.max(1.0), width.max(1.0)),
+            _ => return None,
+        };
+        // a square corner gets a dash through it, as when sides are dashed one by one
+        if outer
+            .radii
+            .iter()
+            .any(|&(x, y)| x <= 0.0 || (x - y).abs() > 0.01)
+        {
+            return None;
+        }
+        let half = width / 2.0;
+        let edges = [
+            outer.x + half,
+            outer.y + half,
+            outer.x + outer.width - half,
+            outer.y + outer.height - half,
+        ];
+        let radii = outer.radii.map(|(radius, _)| (radius - half).max(0.0));
+        let [left, top, right, bottom] = edges;
+        let arc = |radius: f32| radius * std::f32::consts::FRAC_PI_2;
+        let parts = [
+            right - radii[1] - left - radii[0],
+            arc(radii[1]),
+            bottom - radii[2] - top - radii[1],
+            arc(radii[2]),
+            right - radii[2] - left - radii[3],
+            arc(radii[3]),
+            bottom - radii[3] - top - radii[0],
+            arc(radii[0]),
+        ];
+        let mut starts = [0.0; 9];
+        for (index, part) in parts.iter().enumerate() {
+            starts[index + 1] = starts[index] + part.max(0.0);
+        }
+        let length = starts[8];
+        let fewer = (length / (dash + gap)).floor().max(1.0);
+        let more = fewer + 1.0;
+        let dashes = if (length / fewer - dash - gap).abs() <= (length / more - dash - gap).abs() {
+            fewer
+        } else {
+            more
+        };
+        Some(Self {
+            edges,
+            radii,
+            starts,
+            width,
+            dash,
+            period: length / dashes,
+            round_dots: style == BorderStyle::Dotted && width >= 2.0,
+        })
+    }
+
+    fn corner(&self, corner: usize) -> (f32, f32) {
+        let [left, top, right, bottom] = self.edges;
+        let radius = self.radii[corner];
+        match corner {
+            0 => (left + radius, top + radius),
+            1 => (right - radius, top + radius),
+            2 => (right - radius, bottom - radius),
+            _ => (left + radius, bottom - radius),
+        }
+    }
+
+    // how far along the loop the center line point nearest a pixel is
+    fn along(&self, (x, y): (f32, f32)) -> f32 {
+        for corner in 0..4 {
+            let radius = self.radii[corner];
+            let (cx, cy) = self.corner(corner);
+            let (dx, dy) = (x - cx, y - cy);
+            let outside = match corner {
+                0 => dx < 0.0 && dy < 0.0,
+                1 => dx > 0.0 && dy < 0.0,
+                2 => dx > 0.0 && dy > 0.0,
+                _ => dx < 0.0 && dy > 0.0,
+            };
+            if radius > 0.0 && outside {
+                // the angle swept clockwise from where this corner's arc begins
+                let swept = match corner {
+                    0 => (-dy).atan2(-dx),
+                    1 => dx.atan2(-dy),
+                    2 => dy.atan2(dx),
+                    _ => (-dx).atan2(dy),
+                };
+                return self.starts[[7, 1, 3, 5][corner]] + radius * swept;
+            }
+        }
+        let [left, top, right, bottom] = self.edges;
+        let nearest = [y - top, right - x, bottom - y, x - left]
+            .iter()
+            .enumerate()
+            .min_by(|first, second| first.1.abs().total_cmp(&second.1.abs()))
+            .map_or(0, |(side, _)| side);
+        let run = |from: f32, part: usize| {
+            self.starts[part] + from.clamp(0.0, self.starts[part + 1] - self.starts[part])
+        };
+        match nearest {
+            0 => run(x - left - self.radii[0], 0),
+            1 => run(y - top - self.radii[1], 2),
+            2 => run(right - self.radii[2] - x, 4),
+            _ => run(bottom - self.radii[3] - y, 6),
+        }
+    }
+
+    // the center line point a distance along the loop
+    fn point(&self, along: f32) -> (f32, f32) {
+        let along = along.rem_euclid(self.starts[8]);
+        let part = (0..8)
+            .find(|&part| along < self.starts[part + 1])
+            .unwrap_or(7);
+        let into = along - self.starts[part];
+        let [left, top, right, bottom] = self.edges;
+        if part % 2 == 0 {
+            return match part {
+                0 => (left + self.radii[0] + into, top),
+                2 => (right, top + self.radii[1] + into),
+                4 => (right - self.radii[2] - into, bottom),
+                _ => (left, bottom - self.radii[3] - into),
+            };
+        }
+        let corner = (part / 2 + 1) % 4;
+        let radius = self.radii[corner];
+        let (cx, cy) = self.corner(corner);
+        let swept = into / radius.max(f32::EPSILON);
+        let (sin, cos) = swept.sin_cos();
+        match corner {
+            0 => (cx - cos * radius, cy - sin * radius),
+            1 => (cx + sin * radius, cy - cos * radius),
+            2 => (cx + cos * radius, cy + sin * radius),
+            _ => (cx - sin * radius, cy + cos * radius),
+        }
+    }
+
+    fn coverage(&self, center: (f32, f32)) -> f32 {
+        let along = self.along(center);
+        if self.round_dots {
+            // round caps on a dash of no length, so each dot is centered where its dash starts
+            let dot = self.point((along / self.period).round() * self.period);
+            let distance = ((center.0 - dot.0).powi(2) + (center.1 - dot.1).powi(2)).sqrt();
+            return (self.width / 2.0 - distance + 0.5).clamp(0.0, 1.0);
+        }
+        let phase = along.rem_euclid(self.period);
+        ((self.dash - phase + 0.5).clamp(0.0, 1.0) * (phase + 0.5).clamp(0.0, 1.0))
+            .max((phase - self.period + 0.5).clamp(0.0, 1.0))
     }
 }
 
@@ -16521,6 +16704,42 @@ mod tests {
 
     // a shadow filled a row at a time must come out as it does asking every pixel for the
     // blurred coverage on its own
+
+    #[test]
+    fn round_cornered_dashes_run_one_loop_with_the_counts_edge_draws() {
+        let rounded = |width: f32, radius: f32, style| {
+            let outer = Shape {
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 50.0,
+                radii: [(radius, radius); 4],
+            };
+            DashedLoop::new(&outer, width, style).expect("loop")
+        };
+        for (width, radius, style, count) in [
+            (4.0, 12.0, BorderStyle::Dashed, 19.0),
+            (6.0, 20.0, BorderStyle::Dotted, 17.0),
+            (2.0, 25.0, BorderStyle::Dashed, 21.0),
+        ] {
+            let path = rounded(width, radius, style);
+            assert!((path.starts[8] / path.period - count).abs() < 1e-3);
+            for along in [3.0, 40.0, 75.0, 130.0, 190.0] {
+                assert!(
+                    (path.along(path.point(along)) - along).abs() < 0.01,
+                    "{along}"
+                );
+            }
+        }
+        let square = Shape {
+            x: 0.0,
+            y: 0.0,
+            width: 80.0,
+            height: 50.0,
+            radii: [(0.0, 0.0), (30.0, 30.0), (0.0, 0.0), (0.0, 0.0)],
+        };
+        assert!(DashedLoop::new(&square, 5.0, BorderStyle::Dashed).is_none());
+    }
 
     #[test]
     fn dashes_take_chromium_lengths_and_fit_whole_along_a_side() {
