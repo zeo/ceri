@@ -32116,17 +32116,20 @@ fn with_own_custom_properties(
     if own.is_empty() {
         return None;
     }
-    // the pseudo-elements of one rule add the same few properties to the thousands their
-    // elements share, so each merged map is kept for the next of them while the state's maps
-    // stay; a kept base pins its address
+    // an element's pseudo-elements add the same few properties to the thousands it passes down,
+    // so a merged map is kept for the next of them while the state's maps stay
     OWN_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.0 != generation {
-            *kept = (generation, HashMap::default());
+            *kept = (generation, Vec::new());
         }
-        let key = inherited.map_or(std::ptr::null(), Rc::as_ptr);
-        let same = |entry: &&OwnCustomMap| {
-            entry.own.len() == own.len()
+        let same = |entry: &OwnCustomMap| {
+            let base = match (&entry.base, inherited) {
+                (Some(base), Some(map)) => Rc::ptr_eq(base, map),
+                (None, None) => true,
+                _ => false,
+            };
+            base && entry.own.len() == own.len()
                 && entry
                     .own
                     .iter()
@@ -32135,9 +32138,11 @@ fn with_own_custom_properties(
                         property == *other && value == *given
                     })
         };
-        let entries = kept.1.entry(key).or_default();
-        if let Some(entry) = entries.iter().find(same) {
-            return Some(entry.merged.clone());
+        if let Some(index) = kept.1.iter().rposition(same) {
+            let entry = kept.1.remove(index);
+            let merged = entry.merged.clone();
+            kept.1.push(entry);
+            return Some(merged);
         }
         let mut properties = inherited.map(|map| (**map).clone()).unwrap_or_default();
         for &(property, value) in &own {
@@ -32152,8 +32157,13 @@ fn with_own_custom_properties(
             }
         }
         let merged = Rc::new(properties);
-        entries.push(OwnCustomMap {
-            _base: inherited.cloned(),
+        // each kept map is a whole copy of what its element inherits, and the hits are an
+        // element's ::after following its ::before, so two are enough
+        if kept.1.len() == OWN_CUSTOM_MAPS_KEPT {
+            kept.1.remove(0);
+        }
+        kept.1.push(OwnCustomMap {
+            base: inherited.cloned(),
             own: own
                 .iter()
                 .map(|&(property, value)| (property.clone(), value.clone()))
@@ -32164,20 +32174,17 @@ fn with_own_custom_properties(
     })
 }
 
+// the base is held so that no other map takes its address while the entry is kept
 struct OwnCustomMap {
-    // held only so that no other map takes its address while the entry is kept
-    _base: Option<CustomMap>,
+    base: Option<CustomMap>,
     own: Vec<(String, String)>,
     merged: CustomMap,
 }
 
-type OwnCustomMaps = (
-    u64,
-    HashMap<*const BTreeMap<String, String>, Vec<OwnCustomMap>>,
-);
+const OWN_CUSTOM_MAPS_KEPT: usize = 2;
 
 thread_local! {
-    static OWN_CUSTOM_MAPS: RefCell<OwnCustomMaps> = RefCell::new((0, HashMap::default()));
+    static OWN_CUSTOM_MAPS: RefCell<(u64, Vec<OwnCustomMap>)> = const { RefCell::new((0, Vec::new())) };
 }
 
 pub(crate) fn inherited_custom_properties<'a>(
