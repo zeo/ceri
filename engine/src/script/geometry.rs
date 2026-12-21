@@ -3231,6 +3231,7 @@ impl ScriptRuntime {
                 "border-image-source",
                 "mask-image",
                 "content",
+                "cursor",
             ] {
                 if let Some(value) = values.get_mut(property) {
                     *value = absolute_urls(value, &base);
@@ -3623,6 +3624,7 @@ impl ScriptRuntime {
                 | "border-image-source"
                 | "mask-image"
                 | "content"
+                | "cursor"
         ) && let Some(base) = self.base_url.clone()
         {
             value = absolute_urls(&value, &base);

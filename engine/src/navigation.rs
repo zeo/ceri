@@ -10206,10 +10206,10 @@ r.join('|')"#
     #[test]
     fn computed_style_resolves_times_urls_and_transforms_as_chrome_does() {
         let mut browser = Browser::new(bundle(
-            r#"<style>#box { width: 100px; height: 40px; transition-duration: 1s, 250ms; animation-delay: 1500ms; background-image: url("a.png"), none; transform: translate(10px, 50%) rotate(45deg); } #flat { transform: none } #deep { transform: translateZ(5px) }</style><div id="box"></div><div id="flat"></div><div id="deep"></div><p id="status">idle</p><script>
+            r#"<style>#box { width: 100px; height: 40px; transition-duration: 1s, 250ms; animation-delay: 1500ms; background-image: url("a.png"), none; cursor: url(c.cur) 2 3, pointer; transform: translate(10px, 50%) rotate(45deg); } #flat { transform: none } #deep { transform: translateZ(5px) }</style><div id="box"></div><div id="flat"></div><div id="deep"></div><p id="status">idle</p><script>
                 const style = (id) => getComputedStyle(document.getElementById(id));
                 document.getElementById("status").textContent = [
-                    style("box").transitionDuration, style("box").animationDelay, style("box").backgroundImage,
+                    style("box").transitionDuration, style("box").animationDelay, style("box").backgroundImage, style("box").cursor,
                     style("box").transform, style("flat").transform, style("deep").transform,
                 ].join("|");
             </script>"#,
@@ -10219,7 +10219,7 @@ r.join('|')"#
             .expect("computed style page should load");
         assert_eq!(
             element_text(&browser, "status"),
-            "1s, 0.25s|1.5s|url(\"https://app.ceri.invalid/a.png\"), none|matrix(0.707107, 0.707107, -0.707107, 0.707107, 10, 20)|none|matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 5, 1)"
+            "1s, 0.25s|1.5s|url(\"https://app.ceri.invalid/a.png\"), none|url(\"https://app.ceri.invalid/c.cur\") 2 3, pointer|matrix(0.707107, 0.707107, -0.707107, 0.707107, 10, 20)|none|matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 5, 1)"
         );
     }
 
