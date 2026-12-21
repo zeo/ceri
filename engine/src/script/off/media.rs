@@ -104,6 +104,12 @@ impl ScriptRuntime {
 
     pub(super) fn load_media(&mut self, _node: NodeId) {}
 
+    pub(super) fn start_track_load(&mut self, _node: NodeId) {}
+
+    pub(super) fn deliver_track_load(&mut self, _node: NodeId) -> Result<Value, ScriptError> {
+        Ok(Value::Undefined)
+    }
+
     pub(super) fn deliver_media_load(
         &mut self,
         _node: NodeId,

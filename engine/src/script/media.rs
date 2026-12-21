@@ -18,6 +18,7 @@ use crate::video::{
 
 mod hls;
 pub(super) mod mse;
+mod vtt;
 
 const NETWORK_EMPTY: u8 = 0;
 const NETWORK_IDLE: u8 = 1;
@@ -71,6 +72,11 @@ pub(super) struct TextTrackInterfaces {
 
 struct TextTrackData {
     mode: String,
+    // a track element's readyState, and whether its load has started
+    ready: u8,
+    loading: bool,
+    // the cues active when the playback position was last checked
+    active: Vec<ObjectHandle>,
     cue_list: ObjectHandle,
     active_cue_list: ObjectHandle,
     cues: Vec<ObjectHandle>,
@@ -785,6 +791,8 @@ pub(super) enum Cue {
     Playing,
     // fulfills the waiting play() promises without an event
     Resolve,
+    // fires enter, exit and cuechange where the playback position crossed text track cues
+    TextCues,
 }
 
 fn is_media(document: &Document, node: NodeId) -> bool {
@@ -1165,6 +1173,10 @@ impl ScriptRuntime {
             }
             Cue::Playing => Some("playing"),
             Cue::Resolve => None,
+            Cue::TextCues => {
+                self.update_text_cues(node)?;
+                return Ok(Value::Undefined);
+            }
         };
         if let Some(name) = name {
             let event = self.new_event("Event", name.to_string(), false, false, false, true);
@@ -1748,8 +1760,84 @@ impl ScriptRuntime {
                 });
             }
             self.queue_cues(node, step.cues);
+            if self.media.tracks.values().any(|track| {
+                track.media_node == Some(node)
+                    && (!track.active.is_empty()
+                        || (track.mode != "disabled" && !track.cues.is_empty()))
+            }) {
+                self.queue_cues(node, vec![Cue::TextCues]);
+            }
         }
         frames
+    }
+
+    fn update_text_cues(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        let Some(time) = self
+            .media
+            .elements
+            .get(&node)
+            .map(|element| element.current_time(self.clock))
+        else {
+            return Ok(());
+        };
+        let tracks = self
+            .media
+            .tracks
+            .iter()
+            .filter(|(_, track)| track.media_node == Some(node))
+            .map(|(&id, track)| (id, track.mode != "disabled", track.cues.clone()))
+            .collect::<Vec<_>>();
+        for (id, enabled, cues) in tracks {
+            let mut active = Vec::new();
+            for cue in cues.into_iter().filter(|_| enabled) {
+                let start = self.get_property(&Value::Object(cue.clone()), "startTime")?;
+                let end = self.get_property(&Value::Object(cue.clone()), "endTime")?;
+                if let (Value::Number(start), Value::Number(end)) = (start, end)
+                    && start <= time
+                    && time < end
+                {
+                    active.push(cue);
+                }
+            }
+            let Some(track) = self.media.tracks.get_mut(&id) else {
+                continue;
+            };
+            let previous = std::mem::replace(&mut track.active, active.clone());
+            let holds = |list: &[ObjectHandle], cue: &ObjectHandle| {
+                list.iter().any(|other| ObjectHandle::ptr_eq(other, cue))
+            };
+            let exits = previous
+                .iter()
+                .filter(|cue| !holds(&active, cue))
+                .map(|cue| (cue.clone(), "exit"));
+            let enters = active
+                .iter()
+                .filter(|cue| !holds(&previous, cue))
+                .map(|cue| (cue.clone(), "enter"));
+            let changes = exits.chain(enters).collect::<Vec<_>>();
+            if changes.is_empty() {
+                continue;
+            }
+            for (cue, name) in changes {
+                let ObjectClass::EventTarget(cue_id) = cue.borrow().class else {
+                    continue;
+                };
+                let event = self.new_event("Event", name.to_string(), false, false, false, true);
+                self.dispatch(&event, events::ListenerTarget::Object(cue_id))?;
+            }
+            let event = self.new_event("Event", "cuechange".to_string(), false, false, false, true);
+            self.dispatch(&event, events::ListenerTarget::Object(id))?;
+            let element = self.media.track_elements.iter().find_map(|(&element, track)| {
+                matches!(track.borrow().class, ObjectClass::EventTarget(track_id) if track_id == id)
+                    .then_some(element)
+            });
+            if let Some(element) = element {
+                let event =
+                    self.new_event("Event", "cuechange".to_string(), false, false, false, true);
+                self.dispatch(&event, events::ListenerTarget::Node(element))?;
+            }
+        }
+        Ok(())
     }
 
     // the HTMLMediaElement, HTMLVideoElement and HTMLTrackElement members, None for any other
@@ -1770,7 +1858,13 @@ impl ScriptRuntime {
         if is_track {
             let value = match (name, access) {
                 ("track", Get) => Value::Object(self.ensure_track_element_track(node)),
-                ("readyState", Get) => Value::Number(0.0),
+                ("readyState", Get) => {
+                    let track = self.ensure_track_element_track(node);
+                    let ObjectClass::EventTarget(id) = track.borrow().class else {
+                        unreachable!("text tracks are event targets");
+                    };
+                    Value::Number(f64::from(self.media.tracks[&id].ready))
+                }
                 _ => return Ok(None),
             };
             return Ok(Some(value));
@@ -2126,10 +2220,156 @@ impl ScriptRuntime {
             let parent = doc.parent(track_node).filter(|&p| self.is_media_element(p));
             (kind, label, language, id, default_flag, parent)
         };
-        let mode = if default_flag { "showing" } else { "disabled" };
+        // the first default track of each group shows, and default chapters and metadata hide
+        let mode = if !default_flag {
+            "disabled"
+        } else if matches!(kind.as_str(), "chapters" | "metadata") {
+            "hidden"
+        } else if parent
+            .is_some_and(|media| self.earlier_default_in_group(media, track_node, &kind))
+        {
+            "disabled"
+        } else {
+            "showing"
+        };
         let track = self.create_text_track(&kind, &label, &language, &id, mode, parent);
         self.media.track_elements.insert(track_node, track.clone());
         track
+    }
+
+    fn earlier_default_in_group(&self, media: NodeId, track_node: NodeId, kind: &str) -> bool {
+        let group = |kind: &str| kind == "descriptions";
+        let doc = self.document.borrow();
+        doc.children(media)
+            .iter()
+            .take_while(|&&child| child != track_node)
+            .filter(|&&child| {
+                doc.element(child)
+                    .is_some_and(|el| el.name == "track" && el.namespace == Namespace::Html)
+                    && doc.attribute(child, "default").is_some()
+            })
+            .any(|&child| {
+                let other = doc
+                    .attribute(child, "kind")
+                    .unwrap_or("subtitles")
+                    .to_ascii_lowercase();
+                let other = match other.as_str() {
+                    "captions" | "descriptions" | "chapters" | "metadata" => other.as_str(),
+                    _ => "subtitles",
+                };
+                !matches!(other, "chapters" | "metadata") && group(other) == group(kind)
+            })
+    }
+
+    // starts the fetch of a track element whose track is shown or hidden
+    pub(super) fn start_track_load(&mut self, track_node: NodeId) {
+        let has_media_parent = {
+            let doc = self.document.borrow();
+            doc.parent(track_node)
+                .is_some_and(|parent| is_media(&doc, parent))
+        };
+        if !has_media_parent {
+            return;
+        }
+        let track = self.ensure_track_element_track(track_node);
+        let ObjectClass::EventTarget(id) = track.borrow().class else {
+            unreachable!("text tracks are event targets");
+        };
+        let data = self.media.tracks.get_mut(&id).expect("made above");
+        if data.mode == "disabled" || data.loading {
+            return;
+        }
+        data.loading = true;
+        self.schedule_native_task(Native::TrackLoad(track_node));
+    }
+
+    pub(super) fn deliver_track_load(&mut self, track_node: NodeId) -> Result<Value, ScriptError> {
+        let Some(track) = self.media.track_elements.get(&track_node).cloned() else {
+            return Ok(Value::Undefined);
+        };
+        let ObjectClass::EventTarget(id) = track.borrow().class else {
+            unreachable!("text tracks are event targets");
+        };
+        let src = self
+            .document
+            .borrow()
+            .attribute(track_node, "src")
+            .map(str::to_owned)
+            .filter(|src| !src.trim().is_empty());
+        let cues = src
+            .and_then(|src| {
+                let url = self
+                    .base_url
+                    .as_ref()
+                    .and_then(|base| base.resolve(src.trim()).ok())
+                    .map_or(src, |url| url.to_string());
+                self.permits_media(&url)
+                    .then(|| self.media_source(&url, None, false))
+                    .flatten()
+            })
+            .and_then(|(_, source)| match source {
+                MediaSource::Bytes { body, .. } => vtt::parse(&body),
+                _ => None,
+            });
+        let loaded = cues.is_some();
+        let mut cues = cues.unwrap_or_default();
+        // cues sort by start time, then with later end times first
+        cues.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.end.total_cmp(&a.end)));
+        let objects = cues
+            .into_iter()
+            .map(|cue| self.vtt_cue_object(cue))
+            .collect::<Vec<_>>();
+        let data = self
+            .media
+            .tracks
+            .get_mut(&id)
+            .expect("tracks outlive their elements");
+        data.ready = if loaded { 2 } else { 3 };
+        data.cues.extend(objects);
+        sync_indexed_properties(&data.cue_list, &data.cues);
+        let event_type = if loaded { "load" } else { "error" };
+        let event = self.new_event("Event", event_type.to_string(), false, false, false, true);
+        self.dispatch(&event, events::ListenerTarget::Node(track_node))?;
+        Ok(Value::Undefined)
+    }
+
+    fn vtt_cue_object(&mut self, cue: vtt::Cue) -> ObjectHandle {
+        let object = self.new_vtt_cue(
+            self.intrinsics.text_tracks.vtt_cue.clone(),
+            cue.start,
+            cue.end,
+            &cue.text,
+        );
+        {
+            let mut obj = object.borrow_mut();
+            obj.define(
+                "id".to_string(),
+                Property::data(Value::String(cue.id.into())),
+            );
+            let (line, snap) = match cue.line {
+                vtt::Line::Auto => (Value::String("auto".into()), true),
+                vtt::Line::Lines(n) => (Value::Number(n), true),
+                vtt::Line::Percent(n) => (Value::Number(n), false),
+            };
+            obj.define("line".to_string(), Property::data(line));
+            obj.define("snapToLines".to_string(), Property::data(Value::Bool(snap)));
+            if let Some(position) = cue.position {
+                obj.define(
+                    "position".to_string(),
+                    Property::data(Value::Number(position)),
+                );
+            }
+            obj.define("size".to_string(), Property::data(Value::Number(cue.size)));
+            obj.define(
+                "align".to_string(),
+                Property::data(Value::String(cue.align.into())),
+            );
+            obj.define(
+                "vertical".to_string(),
+                Property::data(Value::String(cue.vertical.into())),
+            );
+        }
+        object
     }
 
     fn create_text_track(
@@ -2178,6 +2418,9 @@ impl ScriptRuntime {
             track_id,
             TextTrackData {
                 mode: mode.to_string(),
+                ready: 0,
+                loading: false,
+                active: Vec::new(),
                 cue_list,
                 active_cue_list,
                 cues: Vec::new(),
@@ -2276,6 +2519,18 @@ impl ScriptRuntime {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
             _ => self.intrinsics.text_tracks.vtt_cue.clone(),
         };
+        Ok(Value::Object(
+            self.new_vtt_cue(prototype, start, end, &text),
+        ))
+    }
+
+    fn new_vtt_cue(
+        &mut self,
+        prototype: ObjectHandle,
+        start: f64,
+        end: f64,
+        text: &str,
+    ) -> ObjectHandle {
         let cue = self.new_event_target(prototype);
         {
             let mut obj = cue.borrow_mut();
@@ -2322,7 +2577,7 @@ impl ScriptRuntime {
             obj.define("onenter".to_string(), Property::data(Value::Null));
             obj.define("onexit".to_string(), Property::data(Value::Null));
         }
-        Ok(Value::Object(cue))
+        cue
     }
 
     pub(super) fn call_text_track(
@@ -2393,6 +2648,15 @@ impl ScriptRuntime {
                             && let Some(data) = self.media.tracks.get_mut(&track_id)
                         {
                             data.mode = mode;
+                            let element = self
+                                .media
+                                .track_elements
+                                .iter()
+                                .find(|(_, track)| ObjectHandle::ptr_eq(track, obj))
+                                .map(|(&node, _)| node);
+                            if let Some(node) = element {
+                                self.start_track_load(node);
+                            }
                         }
                         Ok(Value::Undefined)
                     }
@@ -3323,6 +3587,49 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(result, "captions:en,subtitles:fr");
+    }
+
+    #[test]
+    fn track_elements_load_webvtt_cues_for_shown_and_hidden_tracks() {
+        let vtt = "data:text/vtt;base64,V0VCVlRUCgppbnRybwowMDowMC41MDAgLS0+IDAwOjAyLjAwMCBsaW5lOjgwJSBhbGlnbjpzdGFydApIZWxsbyA8Yj50aGVyZTwvYj4KCjAwOjAwOjAzLjAwMCAtLT4gMDA6MDA6MDQuMDAwCmxhdGVyCgowMDowMDowMC4yNTAgLS0+IDAwOjAwOjA5LjAwMApmaXJzdAo=";
+        let html = format!(
+            "<video id=v><track id=s kind=subtitles src='{vtt}' default><track id=m kind=metadata src='{vtt}' default><track id=h kind=captions src='{vtt}'><track id=x src='{vtt}' default><track id=bad src='data:text/vtt,nope' kind=chapters default></video><p id=out></p>"
+        );
+        let document = Document::parse(&html).expect("parse");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .evaluate_script(
+                "window.events = [];
+                 for (const t of document.querySelectorAll('track')) {
+                     t.onload = () => events.push('load ' + t.id);
+                     t.onerror = () => events.push('error ' + t.id);
+                 }
+                 window.state = () => [...document.querySelectorAll('track')]
+                     .map((t) => t.id + ':' + t.track.mode + ':' + t.readyState + ':' + (t.track.cues ? t.track.cues.length : 'null'))
+                     .join(' ');
+                 window.before = state();",
+            )
+            .expect("listeners");
+        runtime.load_document_images();
+        pump_until(&mut runtime, |runtime| {
+            runtime
+                .evaluate_script("events.length")
+                .is_ok_and(|n| n == "3")
+        });
+        let result = runtime
+            .evaluate_script(
+                "const c = document.getElementById('s').track.cues;
+                 [before, state(), events.sort().join(','),
+                  [...c].map((q) => [q.id, q.startTime, q.endTime, q.text, q.line, q.snapToLines, q.align].join('|')).join(' / ')].join('\\n')",
+            )
+            .expect("state");
+        assert_eq!(
+            result,
+            "s:showing:0:0 m:hidden:0:0 h:disabled:0:null x:disabled:0:null bad:hidden:0:0\n\
+             s:showing:2:3 m:hidden:2:3 h:disabled:0:null x:disabled:0:null bad:hidden:3:0\n\
+             error bad,load m,load s\n\
+             |0.25|9|first|auto|true|center / intro|0.5|2|Hello <b>there</b>|80|false|start / |3|4|later|auto|true|center"
+        );
     }
 
     #[test]

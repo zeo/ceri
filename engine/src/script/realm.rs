@@ -271,6 +271,8 @@ pub(super) enum Native {
     HashChange(Box<(String, String)>),
     // a media element's source selection and its events, for one run of its load algorithm
     MediaLoad(crate::dom::NodeId, u64),
+    // a track element's fetch of its webvtt file
+    TrackLoad(crate::dom::NodeId),
     MediaCue(Box<(crate::dom::NodeId, u64, super::media::Cue)>),
     #[cfg(feature = "media")]
     MediaSource(Box<super::media::mse::Member>),
@@ -4818,6 +4820,7 @@ impl ScriptRuntime {
             Native::Toggle(node) => self.deliver_toggle(*node),
             Native::HashChange(change) => self.deliver_hashchange(change),
             Native::MediaLoad(node, generation) => self.deliver_media_load(*node, *generation),
+            Native::TrackLoad(node) => self.deliver_track_load(*node),
             #[cfg_attr(not(feature = "media"), allow(unreachable_code))]
             Native::MediaCue(cue) => {
                 let (node, generation, cue) = (**cue).clone();

@@ -10795,6 +10795,57 @@ mod tests {
         play_media_page(resources)
     }
 
+    #[test]
+    fn desktop_text_track_cues_enter_and_exit_as_a_video_plays() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = br#"<video id="v" muted src="/clip.mp4"><track id="t" kind="captions" src="/captions.vtt" default></video><script>
+            const v = document.getElementById('v');
+            const t = document.getElementById('t');
+            t.onload = () => {
+                for (const cue of t.track.cues) {
+                    cue.onenter = () => console.log('enter ' + cue.id + ' ' + (v.currentTime >= cue.startTime));
+                    cue.onexit = () => console.log('exit ' + cue.id + ' ' + (v.currentTime >= cue.endTime));
+                }
+                v.play();
+            };
+            t.addEventListener('cuechange', () => console.log('change ' + [...t.track.activeCues].map((c) => c.text)));
+            v.onended = () => console.log('end:' + v.currentTime);
+        </script>"#;
+        let captions =
+            "WEBVTT\n\na\n00:00.200 --> 00:00.500\nfirst\n\nb\n00:00.600 --> 00:00.800\nsecond\n";
+        resources
+            .insert("/index.html", "text/html", page.to_vec())
+            .unwrap();
+        resources
+            .insert("/captions.vtt", "text/vtt", captions.as_bytes().to_vec())
+            .unwrap();
+        resources
+            .insert(
+                "/clip.mp4",
+                "video/mp4",
+                include_bytes!("../tests/fixtures/fragmented.mp4").to_vec(),
+            )
+            .unwrap();
+        let (logs, _) = play_media_page(resources);
+        assert_eq!(
+            logs,
+            [
+                "enter a true",
+                "change first",
+                "exit a true",
+                "change ",
+                "enter b true",
+                "change second",
+                "exit b true",
+                "change ",
+                "end:1"
+            ]
+        );
+    }
+
     fn play_media_page(resources: ceri_engine::ResourceBundle) -> (Vec<String>, f32) {
         use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser};
         use std::{cell::RefCell, rc::Rc};

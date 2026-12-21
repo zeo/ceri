@@ -70,10 +70,11 @@ impl ScriptRuntime {
     // starts a load for every img, audio and video with a source in a tree that just came
     // into being
     pub(super) fn load_images_in(&mut self, root: NodeId) {
-        let (image_nodes, media_nodes) = {
+        let (image_nodes, media_nodes, track_nodes) = {
             let document = self.document.borrow();
             let mut image_nodes = Vec::new();
             let mut media_nodes = Vec::new();
+            let mut track_nodes = Vec::new();
             let mut visit = |node: NodeId| {
                 if let Some(el) = document.element(node)
                     && el.namespace == Namespace::Html
@@ -82,6 +83,8 @@ impl ScriptRuntime {
                         image_nodes.push(node);
                     } else if matches!(el.name.as_str(), "audio" | "video") {
                         media_nodes.push(node);
+                    } else if el.name == "track" {
+                        track_nodes.push(node);
                     }
                 }
             };
@@ -102,13 +105,16 @@ impl ScriptRuntime {
                     }
                 }
             }
-            (image_nodes, media_nodes)
+            (image_nodes, media_nodes, track_nodes)
         };
         for node in image_nodes {
             self.update_image(node);
         }
         for node in media_nodes {
             self.load_media_if_referenced(node);
+        }
+        for node in track_nodes {
+            self.start_track_load(node);
         }
     }
 

@@ -3586,6 +3586,7 @@ impl ScriptRuntime {
                         match &**native {
                             Native::ImageDeliver(node, _)
                             | Native::MediaLoad(node, _)
+                            | Native::TrackLoad(node)
                             | Native::DialogClose(node)
                             | Native::Toggle(node)
                             | Native::ScriptElement(node) => {
