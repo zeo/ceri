@@ -1465,6 +1465,10 @@ impl LayoutKey {
                 "frame: layout key moved by image sizes",
             ),
             (
+                last.marker_images != next.marker_images,
+                "frame: layout key moved by marker images",
+            ),
+            (
                 last.container_sizes != next.container_sizes,
                 "frame: layout key moved by container sizes",
             ),
@@ -4269,6 +4273,7 @@ impl Browser {
             let extras = &page.layout_inputs.borrow().extras;
             style_state.transitions = extras.transitions.clone();
             style_state.animation_clocks = extras.animation_clocks.clone();
+            style_state.marker_images = extras.marker_images.clone();
         }
         let _fonts = crate::font::use_fonts(self.fonts.clone(), eff_dpr);
         // found once per change to the document's elements, not walked for on every frame
@@ -4410,7 +4415,10 @@ impl Browser {
         }
         // a script that read a box since the document last changed has made this layout already
         let sheet_id = SheetIdentity::of(stylesheet);
-        let measured = page.runtime.measured_layout(sheet_id.clone(), &style_state);
+        let measured = page
+            .runtime
+            .measured_layout(sheet_id.clone(), &style_state)
+            .filter(|(layout, ..)| unsized_markers(&layout.root, &style_state).is_empty());
         let reused = measured.is_some();
         let (mut layout, motion, wake_at, timeless) = match measured {
             Some((layout, wake_at, motion)) => {
@@ -4434,6 +4442,17 @@ impl Browser {
                         }
                     }
                 }
+                // a marker's picture is known by the layout that draws it, and sizes the next
+                let load = |url: &str| {
+                    let image = self
+                        .current_url
+                        .as_ref()
+                        .and_then(|base| self.image_for(page, base, url));
+                    Some(image.map(|image| image.natural(1.0)))
+                };
+                if size_markers(&layout, &mut style_state, load) {
+                    layout = build_layout(&document, stylesheet, viewport, &style_state);
+                }
                 let motion = crate::css::take_motion();
                 let wake_at = crate::css::take_animation_wake()
                     .map(|delay| style_state.clock.saturating_add(delay));
@@ -4454,6 +4473,7 @@ impl Browser {
                 style_state.clock
             };
         key.state.container_sizes = style_state.container_sizes.clone();
+        key.state.marker_images = style_state.marker_images.clone();
         page.layout_inputs.borrow_mut().extras = StyleState {
             hovered: self.hovered_node,
             hovered_part: style_state.hovered_part,
@@ -4463,6 +4483,7 @@ impl Browser {
             transitions: style_state.transitions.clone(),
             animation_clocks: style_state.animation_clocks.clone(),
             image_sizes: style_state.image_sizes.clone(),
+            marker_images: style_state.marker_images.clone(),
             container_sizes: style_state.container_sizes.clone(),
             ..StyleState::default()
         };
@@ -4922,7 +4943,7 @@ impl Browser {
         }
         let css = join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
         let (stylesheet, _) = page_sheet(&css, &sheets);
-        let state = StyleState {
+        let mut state = StyleState {
             viewport_width: viewport.width,
             viewport_height: viewport.height,
             color_scheme: self.preferences.color_scheme,
@@ -4930,7 +4951,16 @@ impl Browser {
             forced_colors: self.preferences.forced_colors,
             ..StyleState::default()
         };
-        let layout = build_layout(&document, &stylesheet, viewport, &state);
+        let mut layout = build_layout(&document, &stylesheet, viewport, &state);
+        // a frame's picture paints from data urls alone
+        let load = |url: &str| {
+            let image = crate::image::decode_data_url(url)
+                .and_then(|(mime_type, bytes)| crate::image::decode_image(&bytes, &mime_type).ok());
+            Some(image.map(|image| image.natural(1.0)))
+        };
+        if size_markers(&layout, &mut state, load) {
+            layout = build_layout(&document, &stylesheet, viewport, &state);
+        }
         *remaining = available;
         Some(crate::paint::paint_frame_image(&layout, scale))
     }
@@ -6064,6 +6094,44 @@ fn animated_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
         }
     }
     layers
+}
+
+// the pictures of list markers laid out before their sizes were known
+fn unsized_markers(
+    layout: &crate::layout::LayoutBox,
+    state: &StyleState,
+) -> Vec<crate::image::ImageSource> {
+    let mut sources = Vec::new();
+    let mut stack = vec![layout];
+    while let Some(layout) = stack.pop() {
+        if layout.tag == "::marker"
+            && let Some(crate::css::LayerImage::Url(source)) =
+                layout.backgrounds.first().map(|layer| &layer.image)
+            && !state.marker_images.contains_key(source)
+        {
+            sources.push(*source);
+        }
+        stack.extend(layout.children.iter().map(|child| &**child));
+    }
+    sources
+}
+
+// asks for the size of each picture not yet sized, none where it is not known yet, and answers
+// whether any came, which changes the layout they are drawn in
+pub(crate) fn size_markers(
+    layout: &LayoutDocument,
+    state: &mut StyleState,
+    load: impl Fn(&str) -> Option<Option<Natural>>,
+) -> bool {
+    let mut sized = false;
+    for source in unsized_markers(&layout.root, state) {
+        let natural = crate::image::image_source_url(source).map_or(Some(None), |url| load(&url));
+        if let Some(natural) = natural {
+            state.marker_images.make_mut().insert(source, natural);
+            sized = true;
+        }
+    }
+    sized
 }
 
 fn collect_image_sources<'a>(
@@ -21402,6 +21470,71 @@ c</pre>
             ((x * 11 + y * 13 + 40) % 256) as u8,
             255,
         ]
+    }
+
+    #[test]
+    fn a_list_item_draws_its_image_as_the_marker() {
+        let (_, layout, canvas) = image_page(
+            "<style>body, ul { margin: 0 } ul { padding: 0 0 0 40px; font: 16px/20px sans-serif } li { list-style: square url(/rgb8.png) }</style><ul><li>one</ul><ul dir=rtl style='padding: 0 40px 0 0'><li>two</ul><ul><li style='list-style-position: inside'>three</ul><ul><li style='list-style-image: url(/gone.png)'>four</ul>",
+            200.0,
+            120.0,
+        );
+        let mut markers = Vec::new();
+        let mut words = Vec::new();
+        let mut stack = vec![&layout.root];
+        while let Some(layout_box) = stack.pop() {
+            if layout_box.tag == "::marker" {
+                markers.push(layout_box);
+            }
+            words.extend(layout_box.text.iter().map(|run| (run.text.trim(), run.x)));
+            stack.extend(layout_box.children.iter().rev().map(|child| &**child));
+        }
+        let [outside, rtl, inside, missing] = markers[..] else {
+            panic!("four markers, not {}", markers.len());
+        };
+        for marker in [outside, rtl, inside] {
+            assert_eq!((marker.rect.width, marker.rect.height), (13.0, 7.0));
+        }
+        assert_eq!(outside.rect.x, 20.0);
+        assert_eq!(rtl.rect.x, 167.0);
+        assert_eq!(inside.rect.x, 40.0);
+        let three = words.iter().find(|(word, _)| *word == "three");
+        assert_eq!(three.map(|(_, x)| *x), Some(60.0));
+        assert_eq!(inside.rect.y - outside.rect.y, 40.0);
+        assert!(
+            missing.backgrounds.is_empty(),
+            "a missing image is a square"
+        );
+        let (x, y) = (outside.rect.x as u32, outside.rect.y as u32);
+        assert_eq!(pixel_at(&canvas, x + 2, y + 3), fixture_color(2, 3));
+    }
+
+    #[test]
+    fn a_marker_image_taller_than_the_line_moves_the_text_down() {
+        let tall = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='40'/%3E";
+        let (_, layout, _) = image_page(
+            &format!(
+                "<style>body, ul {{ margin: 0 }} ul {{ font: 16px/20px sans-serif; list-style: url(\"{tall}\") }}</style><ul><li id=a>one</ul><ul style='list-style-image: none'><li>two</ul>"
+            ),
+            200.0,
+            120.0,
+        );
+        let lists: Vec<_> = {
+            let mut lists = Vec::new();
+            let mut stack = vec![&layout.root];
+            while let Some(layout_box) = stack.pop() {
+                if layout_box.tag == "li" {
+                    lists.push(layout_box);
+                }
+                stack.extend(layout_box.children.iter().rev().map(|child| &**child));
+            }
+            lists
+        };
+        let marker = find_box(lists[0], "::marker").expect("a marker");
+        assert_eq!(marker.rect.y, lists[0].rect.y);
+        assert_eq!(marker.rect.height, 40.0);
+        assert!(lists[0].rect.height > 40.0);
+        assert_eq!(lists[1].rect.height, 20.0);
     }
 
     #[test]

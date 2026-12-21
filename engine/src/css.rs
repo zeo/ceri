@@ -3343,6 +3343,7 @@ impl CustomPropertyPass {
             animation_clocks: Shared::default(),
             custom_properties: Shared::default(),
             image_sizes: Shared::default(),
+            marker_images: Shared::default(),
             root: None,
             ..state.clone()
         }
@@ -3813,6 +3814,7 @@ pub(crate) struct InheritedText {
     pub(crate) keep_colors: bool,
     pub(crate) pixelated: bool,
     pub(crate) list_style_type: ListStyleType,
+    pub(crate) list_style_image: Option<LayerList>,
     pub(crate) list_inside: bool,
     pub(crate) page_name: u32,
     pub(crate) orphans: u16,
@@ -3871,6 +3873,7 @@ impl Default for InheritedText {
             keep_colors: false,
             pixelated: false,
             list_style_type: ListStyleType::Disc,
+            list_style_image: None,
             list_inside: false,
             page_name: 0,
             orphans: 2,
@@ -3975,6 +3978,7 @@ impl InheritedText {
             keep_colors,
             pixelated,
             list_style_type,
+            list_style_image,
             list_inside,
             page_name,
             orphans,
@@ -4030,6 +4034,7 @@ impl InheritedText {
             && *keep_colors == style.keep_colors
             && *pixelated == style.pixelated
             && *list_style_type == style.list_style_type
+            && *list_style_image == style.list_style_image
             && *list_inside == style.list_inside
             && *page_name == style.page_name
             && *orphans == style.orphans
@@ -4116,6 +4121,9 @@ impl InheritedText {
             ListStyleType::Custom(_) | ListStyleType::Literal(_)
         ) {
             self.list_style_type.hash_key().hash(&mut h);
+        }
+        if let Some(image) = self.list_style_image {
+            image.hash(&mut h);
         }
         if self.page_name != 0 {
             self.page_name.hash(&mut h);
@@ -4273,6 +4281,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         keep_colors: style.keep_colors,
         pixelated: style.pixelated,
         list_style_type: style.list_style_type,
+        list_style_image: style.list_style_image,
         list_inside: style.list_inside,
         page_name: style.page_name,
         orphans: style.orphans,
@@ -4792,6 +4801,7 @@ macro_rules! impl_empty_shared {
 }
 
 impl_empty_shared!(
+    BTreeMap<crate::image::ImageSource, Option<crate::image::Natural>>,
     BTreeSet<NodeId>,
     BTreeMap<NodeId, (f32, f32)>,
     BTreeMap<NodeId, String>,
@@ -4852,6 +4862,9 @@ pub(crate) struct StyleState {
     pub(crate) root: Option<NodeId>,
     // what decoded images, canvases and videos tell layout, keyed by their element
     pub(crate) image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
+    // the pictures list markers have asked for, none for one that failed to load
+    pub(crate) marker_images:
+        Shared<BTreeMap<crate::image::ImageSource, Option<crate::image::Natural>>>,
     // when each element's current animation began, on the page clock
     pub(crate) animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
     // the animations script made with Element.animate, oldest first, on each element
@@ -4934,6 +4947,7 @@ impl StyleState {
             && self.custom_properties == other.custom_properties
             && self.root == other.root
             && self.image_sizes == other.image_sizes
+            && self.marker_images == other.marker_images
             && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
@@ -4970,6 +4984,7 @@ impl StyleState {
             && self.custom_properties == other.custom_properties
             && self.root == other.root
             && self.image_sizes == other.image_sizes
+            && self.marker_images == other.marker_images
             && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
@@ -5005,6 +5020,7 @@ impl StyleState {
             && self.reduced_motion == other.reduced_motion
             && self.transitions == other.transitions
             && self.image_sizes == other.image_sizes
+            && self.marker_images == other.marker_images
             && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
@@ -6890,9 +6906,10 @@ pub(crate) enum BulletKind {
     DisclosureClosed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MarkerRender {
     Bullet(BulletKind),
+    Image(LayerList, (f32, f32)),
     Text(String),
 }
 
@@ -7480,6 +7497,7 @@ pub(crate) struct Style {
     pub float: Float,
     pub clear: Clear,
     pub list_style_type: ListStyleType,
+    pub(crate) list_style_image: Option<LayerList>,
     pub list_inside: bool,
     pub(crate) page_name: u32,
     pub(crate) orphans: u16,
@@ -7854,6 +7872,7 @@ impl Style {
             float: Float::None,
             clear: Clear::None,
             list_style_type: parent_text.list_style_type,
+            list_style_image: parent_text.list_style_image,
             list_inside: parent_text.list_inside,
             page_name: parent_text.page_name,
             orphans: parent_text.orphans,
@@ -24577,8 +24596,10 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "image-rendering" => style.pixelated = from.pixelated,
         "list-style" => {
             style.list_style_type = from.list_style_type;
+            style.list_style_image = from.list_style_image;
             style.list_inside = from.list_inside;
         }
+        "list-style-image" => style.list_style_image = from.list_style_image,
         "list-style-type" => style.list_style_type = from.list_style_type,
         "list-style-position" => style.list_inside = from.list_inside,
         "border-collapse" => style.border_collapse = from.border_collapse,
@@ -25474,6 +25495,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "letter-spacing",
     "line-height",
     "list-style",
+    "list-style-image",
     "list-style-position",
     "list-style-type",
     "margin",
@@ -26513,36 +26535,44 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         "offset-anchor" => crate::transform::parse_offset_anchor(value).is_some(),
         "offset-position" => crate::transform::parse_offset_position(value).is_some(),
         "aspect-ratio" => parse_aspect_ratio(value).is_some(),
-        "background-image" | "mask-image" => split_top_level(value).into_iter().all(|part| {
-            let trimmed = part.trim();
-            let p = trimmed.to_ascii_lowercase();
-            if p.starts_with("image-set(") || p.starts_with("-webkit-image-set(") {
-                parse_image_set(trimmed).is_some()
-            } else if p.starts_with("linear-gradient(")
-                || p.starts_with("repeating-linear-gradient(")
-                || p.starts_with("radial-gradient(")
-                || p.starts_with("repeating-radial-gradient(")
-                || p.starts_with("conic-gradient(")
-                || p.starts_with("repeating-conic-gradient(")
-            {
-                parse_gradient(trimmed).is_some()
-            } else {
-                p == "none"
-                    || [
-                        "url(",
-                        "cross-fade(",
-                        "-webkit-cross-fade(",
-                        "-webkit-gradient(",
-                        "-webkit-linear-gradient(",
-                        "-webkit-repeating-linear-gradient(",
-                        "-webkit-radial-gradient(",
-                        "-webkit-repeating-radial-gradient(",
-                        "paint(",
-                    ]
-                    .iter()
-                    .any(|function| p.starts_with(function))
-            }
+        "list-style" => declared_longhands(property, value).is_some_and(|longhands| {
+            longhands
+                .iter()
+                .all(|(longhand, value)| takes_value(longhand, value, lenient))
         }),
+        "list-style-image" if split_top_level(value).len() > 1 => false,
+        "background-image" | "mask-image" | "list-style-image" => {
+            split_top_level(value).into_iter().all(|part| {
+                let trimmed = part.trim();
+                let p = trimmed.to_ascii_lowercase();
+                if p.starts_with("image-set(") || p.starts_with("-webkit-image-set(") {
+                    parse_image_set(trimmed).is_some()
+                } else if p.starts_with("linear-gradient(")
+                    || p.starts_with("repeating-linear-gradient(")
+                    || p.starts_with("radial-gradient(")
+                    || p.starts_with("repeating-radial-gradient(")
+                    || p.starts_with("conic-gradient(")
+                    || p.starts_with("repeating-conic-gradient(")
+                {
+                    parse_gradient(trimmed).is_some()
+                } else {
+                    p == "none"
+                        || [
+                            "url(",
+                            "cross-fade(",
+                            "-webkit-cross-fade(",
+                            "-webkit-gradient(",
+                            "-webkit-linear-gradient(",
+                            "-webkit-repeating-linear-gradient(",
+                            "-webkit-radial-gradient(",
+                            "-webkit-repeating-radial-gradient(",
+                            "paint(",
+                        ]
+                        .iter()
+                        .any(|function| p.starts_with(function))
+                }
+            })
+        }
         "list-style-type" => !lower.starts_with(|first: char| first.is_ascii_digit()),
         "font-weight" => {
             matches!(lower.as_str(), "normal" | "bold" | "bolder" | "lighter")
@@ -27520,6 +27550,23 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             style.list_style_type =
                 ListStyleType::parse(value.trim()).unwrap_or(style.list_style_type);
         }
+        "list-style-image" => {
+            if let Some((image, resolution)) = parse_layer_image_with_res(value) {
+                style.list_style_image = image.map(|image| {
+                    let layers = Layers {
+                        images: vec![Some(image)],
+                        resolutions: vec![resolution],
+                        sizes: vec![BackgroundSize::Explicit(
+                            Length::Percent(100.0),
+                            Length::Percent(100.0),
+                        )],
+                        repeats: vec![BackgroundRepeat { x: false, y: false }],
+                        ..Layers::default()
+                    };
+                    intern_layers(None, property, value, layers)
+                });
+            }
+        }
         "list-style-position" => style.list_inside = value.trim().eq_ignore_ascii_case("inside"),
         "border-collapse" => style.border_collapse = value.trim().eq_ignore_ascii_case("collapse"),
         "text-decoration"
@@ -27834,22 +27881,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "list-style" => {
-            // images are not loaded, so the type stands in for them
-            let mut list_type = None;
-            let mut inside = false;
-            for word in split_css_tokens(value) {
-                if word.eq_ignore_ascii_case("inside") {
-                    inside = true;
-                } else if word.eq_ignore_ascii_case("outside") {
-                    inside = false;
-                } else if word.len() >= 4 && word[..4].eq_ignore_ascii_case("url(") {
-                    continue;
-                } else if let Some(parsed) = ListStyleType::parse(word) {
-                    list_type = Some(parsed);
-                }
+            for (longhand, value) in declared_longhands(property, value).unwrap_or_default() {
+                apply_declaration(style, longhand, &value);
             }
-            style.list_style_type = list_type.unwrap_or(ListStyleType::Disc);
-            style.list_inside = inside;
         }
         "column-count" => {
             if let Some(count) = parse_column_count(value) {
@@ -30526,17 +30560,24 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
             let mut position = None;
             let mut image = None;
             let mut nones = 0;
-            for word in split_words(value) {
+            for word in split_css_tokens(value) {
                 let lower = word.to_ascii_lowercase();
-                if lower == "inside" || lower == "outside" {
-                    position = Some(lower);
+                let repeated = if lower == "inside" || lower == "outside" {
+                    position.replace(lower).is_some()
                 } else if lower == "none" {
                     nones += 1;
-                } else if lower.contains('(') {
-                    image = Some(word.to_string());
+                    false
+                } else if lower.contains('(') && !lower.starts_with(['"', '\'']) {
+                    image.replace(word.to_string()).is_some()
                 } else {
-                    kind = Some(word.to_string());
+                    kind.replace(word.to_string()).is_some()
+                };
+                if repeated {
+                    return None;
                 }
+            }
+            if nones + usize::from(kind.is_some()) + usize::from(image.is_some()) > 2 {
+                return None;
             }
             // a none names no marker type when no other word does; the image is none unless given
             let kind = kind.unwrap_or_else(|| if nones > 0 { "none" } else { "disc" }.into());
@@ -37555,6 +37596,37 @@ mod tests {
         ] {
             assert_eq!(font(spaced), joined, "{spaced}");
         }
+    }
+
+    #[test]
+    fn a_list_style_takes_one_image_and_at_most_two_nones() {
+        for value in [
+            "none",
+            "none none",
+            "url(a.png)",
+            "square inside url(a.png)",
+            "none url(a.png)",
+            "linear-gradient(red, blue)",
+            "\"(\" outside",
+        ] {
+            assert!(supports_declaration("list-style", value), "{value}");
+        }
+        for value in [
+            "none none none",
+            "none none square",
+            "none square url(a.png)",
+            "url(a.png) url(b.png)",
+            "inside outside",
+            "square circle",
+        ] {
+            assert!(!supports_declaration("list-style", value), "{value}");
+        }
+        assert!(supports_declaration("list-style-image", "url(a.png)"));
+        assert!(!supports_declaration("list-style-image", "red"));
+        assert!(!supports_declaration(
+            "list-style-image",
+            "url(a.png), url(b.png)"
+        ));
     }
 
     #[test]

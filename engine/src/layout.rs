@@ -11,14 +11,14 @@ use crate::css::{
 };
 use crate::css::{
     BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentResult, ContentSize,
-    ContentVisibility, Cursor, Float, MarkerRender, OverflowWrap, Resize, ScrollbarWidth,
-    SpaceCollapse, VerticalAlign, Visibility,
+    ContentVisibility, Cursor, Float, LayerImage, LayerList, MarkerRender, OverflowWrap, Resize,
+    ScrollbarWidth, SpaceCollapse, VerticalAlign, Visibility,
 };
 use crate::dom::{Document, Element, Namespace, NodeId, NodeKind};
 use crate::font::{FontStack, FontStyle};
 use crate::grid::{Breadth, GridLine, GridPlacement, TrackList, TrackSize, Tracks};
 use crate::hashing::HashMap;
-use crate::image::Image;
+use crate::image::{Image, Natural};
 use crate::keyframes::EffectClock;
 use crate::linebreak::{
     WordBreak, break_opportunities, grapheme_boundaries, hyphenation_points, strip_soft_hyphens,
@@ -11310,7 +11310,9 @@ fn layout_element_with_clamp(
             ContentResult::None => None,
             ContentResult::Text(label) => Some(MarkerRender::Text(label)),
             ContentResult::Normal => {
-                stylesheet.format_list_marker(style.list_style_type, list_ordinal)
+                let font = marker_style_owned.as_deref().unwrap_or(style).font_family;
+                marker_image(style, style_state, (font, marker_font_size))
+                    .or_else(|| stylesheet.format_list_marker(style.list_style_type, list_ordinal))
             }
         };
     }
@@ -11337,6 +11339,46 @@ fn layout_element_with_clamp(
                     &mut text,
                     &mut line,
                 );
+            }
+            Some(MarkerRender::Image(image, (width, height))) => {
+                let rect = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: *width,
+                    height: *height,
+                };
+                let mut picture =
+                    image_marker(marker_style, *image, node.node, rect, marker_font_size);
+                if marker_style.rtl {
+                    picture.margin.left = IMAGE_MARKER_GAP;
+                } else {
+                    picture.margin.right = IMAGE_MARKER_GAP;
+                }
+                let advance = width + IMAGE_MARKER_GAP;
+                line.used += advance;
+                line.height = line.height.max(line_height);
+                line.fragments.push(InlineFragment {
+                    text: String::new(),
+                    width: advance,
+                    font_size: marker_font_size,
+                    letter_spacing: 0.0,
+                    font_stack: marker_style.font_family,
+                    color: Color::transparent(),
+                    font: FontStyle::NORMAL,
+                    node: None,
+                    node_offset: 0,
+                    source_len: 0,
+                    rtl: false,
+                    decoration: Default::default(),
+                    line_height: *height,
+                    atomic: Some(Box::new(picture)),
+                    edge: None,
+                    level: line.base_level(),
+                    leading: 0.0,
+                    baseline: *height,
+                    shift: LineShift::Raise(0.0),
+                    carried: (0.0, 0.0),
+                });
             }
             Some(MarkerRender::Bullet(kind)) => {
                 let (rect, advance, _) =
@@ -11383,6 +11425,14 @@ fn layout_element_with_clamp(
             }
             None => {}
         }
+    }
+    // an outside picture stands on the first line's baseline, and one taller than the line
+    // makes room for itself above it
+    if !style.list_inside
+        && let Some(MarkerRender::Image(_, (_, height))) = marker_render
+    {
+        let baseline = line_extent(line_height, style.font_family, font_size).0;
+        line.y += (height - baseline).max(0.0);
     }
     if style.display == Display::ListItem && style.list_inside && marker_render.is_some() {
         at_top_edge = false;
@@ -11709,6 +11759,23 @@ fn layout_element_with_clamp(
         style.text_align.last_line(style.text_align_last),
     );
     children.extend(line.placed.drain(..).map(Rc::new));
+    // an item without a line of its own is still as tall as its marker
+    if style.display == Display::ListItem
+        && !style.list_inside
+        && let Some(render) = &marker_render
+        && text.is_empty()
+        && !children
+            .iter()
+            .any(|child| !child.position.is_out_of_flow() && first_baseline(child).is_some())
+    {
+        let (above, below) = line_extent(line_height, style.font_family, font_size);
+        let height = match render {
+            MarkerRender::Image(_, (_, height)) => height.max(above) + below,
+            _ => line_height,
+        };
+        line.y = line.y.max(content_y + height);
+        has_in_flow_content = true;
+    }
     let self_collapsing = in_block_flow
         && !has_in_flow_content
         && margins_pass_through(node, style)
@@ -32319,6 +32386,22 @@ fn outside_marker(
             marker.tag = "::marker".to_string();
             marker
         }
+        MarkerRender::Image(image, (width, height)) => {
+            let baseline = line_extent(line_height, style.font_family, font_size).0;
+            let x = if rtl {
+                content_x + content_width + IMAGE_MARKER_GAP
+            } else {
+                content_x - IMAGE_MARKER_GAP - width
+            };
+            let y = content_y + (baseline - height).max(0.0);
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            image_marker(style, image, node, rect, font_size)
+        }
         MarkerRender::Bullet(kind) => {
             let (rect, _, reach) = bullet_place(kind, style, font_size, line_height);
             let x = if rtl {
@@ -32339,6 +32422,49 @@ fn outside_marker(
             )
         }
     }
+}
+
+// the room chromium leaves between a picture marker and the content
+const IMAGE_MARKER_GAP: f32 = 7.0;
+
+// the item's list-style-image at the size it is drawn, unless it is known to have failed. one
+// with no size of its own fits a square of half the font's ascent
+fn marker_image(
+    style: &Style,
+    state: &StyleState,
+    (font, font_size): (FontStack, f32),
+) -> Option<MarkerRender> {
+    let image = style.list_style_image?;
+    let layers = image.layers();
+    let layer = layers.first()?;
+    let natural = match layer.image {
+        LayerImage::Url(source) => match state.marker_images.get(&source) {
+            Some(loaded) => (*loaded)?,
+            None => Natural::default(),
+        },
+        _ => Natural::default(),
+    };
+    let ascent = crate::font::active_fonts().ascent(font, font_size).round();
+    let side = ascent / 2.0;
+    let size = match (natural.size, natural.ratio) {
+        (Some((width, height)), _) => (width / layer.resolution, height / layer.resolution),
+        (None, Some(ratio)) => (side.min(side * ratio), side.min(side / ratio)),
+        (None, None) => (side, side),
+    };
+    Some(MarkerRender::Image(image, size))
+}
+
+fn image_marker(
+    style: &Style,
+    image: LayerList,
+    node: NodeId,
+    rect: Rect,
+    font_size: f32,
+) -> LayoutBox {
+    let mut marker = anonymous_box(node, rect, Vec::new(), (font_size, style.cursor), 1.0);
+    marker.tag = "::marker".to_string();
+    marker.backgrounds = image.layers();
+    marker
 }
 
 // where a bullet sits on a line of this height as it reads left to right, how far it moves
@@ -35462,6 +35588,25 @@ mod tests {
                 "{paragraph} {own} {text}: {held:?} around {left} to {right}"
             );
         }
+    }
+
+    #[test]
+    fn an_empty_list_item_is_as_tall_as_its_marker() {
+        let document = Document::parse_markup(
+            "<html><body><ul><li></li><li style='list-style: none'></li>\
+             <li><div style='height: 5px'></div></li></ul></body></html>",
+        )
+        .expect("document should parse");
+        let stylesheet =
+            Stylesheet::parse("li { line-height: 20px }").expect("stylesheet should parse");
+        let size = Size {
+            width: 400.0,
+            height: 200.0,
+        };
+        let layout = layout(&document, &stylesheet, size);
+        let list = find_box(&layout.root, "ul").expect("a list");
+        let heights: Vec<f32> = list.children.iter().map(|item| item.rect.height).collect();
+        assert_eq!(heights, [20.0, 0.0, 20.0]);
     }
 
     fn find_box<'a>(layout_box: &'a LayoutBox, tag: &str) -> Option<&'a LayoutBox> {

@@ -327,7 +327,7 @@ fn percent_decode(payload: &str) -> Vec<u8> {
 }
 
 // a copyable handle for an image URL written in a stylesheet, so computed styles stay Copy
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ImageSource(u32);
 
 const MAX_IMAGE_SOURCES: usize = 4096;

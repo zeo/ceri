@@ -172,6 +172,28 @@ impl ScriptRuntime {
         };
     }
 
+    // the size of a picture that needs no fetch: one decoded already, or held in its own url.
+    // none when that is not known yet
+    pub(super) fn held_image(&self, url: &str) -> Option<Option<Natural>> {
+        let key = image_key(&self.document_base()?, url)?;
+        if let Some(image) = self.images.borrow().get(&key) {
+            return Some(image.as_ref().map(|image| image.natural(1.0)));
+        }
+        let (mime_type, bytes) =
+            crate::image::decode_data_url(&key).or_else(|| self.object_url(&key))?;
+        let policies = self.content_security_policy();
+        let check = policies.url(
+            crate::csp::Directive::Img,
+            &key,
+            crate::csp::Initiator::default(),
+        );
+        let image = policies
+            .permits(check)
+            .then(|| crate::image::decode_image(&bytes, &mime_type).ok())
+            .flatten();
+        Some(image.map(|image| image.natural(1.0)))
+    }
+
     pub(crate) fn image_deferred(&self, node: NodeId) -> bool {
         self.image_loads
             .get(&node)

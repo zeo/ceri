@@ -1846,6 +1846,7 @@ impl ScriptRuntime {
         state.transitions = extras.transitions.clone();
         state.animation_clocks = extras.animation_clocks.clone();
         state.image_sizes = extras.image_sizes.clone();
+        state.marker_images = extras.marker_images.clone();
         // a canvas and a video know their own sizes before the page has first laid out
         let lists = self.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() {
@@ -1958,12 +1959,17 @@ impl ScriptRuntime {
         if stale {
             drop(inputs);
             self.settle_motion_for_read();
+            let mut marker_images = None;
             let inputs = inputs_cell.borrow();
             let mut state = self.layout_state(&inputs);
             let reported = crate::css::clock_reads();
             let outer_wake = crate::css::take_animation_wake();
             let outer_motion = crate::css::push_motion();
             let mut layout = self.run_layout(&inputs, &state);
+            if crate::navigation::size_markers(&layout, &mut state, |url| self.held_image(url)) {
+                layout = self.run_layout(&inputs, &state);
+                marker_images = Some(state.marker_images.clone());
+            }
             // container queries read sizes from a layout, so a change in them lays out again
             if inputs.stylesheet.reads_container_sizes() {
                 let measured =
@@ -1994,6 +2000,10 @@ impl ScriptRuntime {
                 boxes: RefCell::new(BoxCache::default()),
                 layout: Rc::new(layout),
             });
+            drop(inputs);
+            if let Some(marker_images) = marker_images {
+                inputs_cell.borrow_mut().extras.marker_images = marker_images;
+            }
         }
         std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok()
     }
