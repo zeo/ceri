@@ -10972,6 +10972,67 @@ mod tests {
     }
 
     #[test]
+    fn desktop_hls_decrypts_aes_128_segments_with_given_and_sequence_ivs() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = br#"<video id="v"></video><script>
+            const v = document.getElementById('v');
+            const ctx = document.createElement('canvas').getContext('2d');
+            v.onerror = () => console.log('failed:' + v.error.code);
+            v.onloadeddata = () => {
+                console.log('start:' + v.buffered.end(0));
+                v.currentTime = 0.7;
+            };
+            v.onseeked = () => {
+                ctx.drawImage(v, 0, 0);
+                console.log('landed:' + [v.currentTime, ctx.getImageData(20, 20, 1, 1).data[2] > 180]);
+                v.play();
+            };
+            v.onended = () => console.log('end:' + v.currentTime);
+            v.src = '/index.m3u8';
+        </script>"#;
+        // the first segment carries its iv and the second takes media sequence number 8
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"clip.key\",IV=0xabcd\n#EXTINF:0.5,\na.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"clip.key\"\n#EXTINF:0.5,\nb.ts\n#EXT-X-ENDLIST";
+        resources
+            .insert("/index.html", "text/html", page.to_vec())
+            .unwrap();
+        resources
+            .insert(
+                "/index.m3u8",
+                "application/vnd.apple.mpegurl",
+                list.as_bytes().to_vec(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/clip.key",
+                "application/octet-stream",
+                (0..16).collect::<Vec<u8>>(),
+            )
+            .unwrap();
+        for (path, bytes) in [
+            (
+                "/a.ts",
+                &include_bytes!("../tests/fixtures/transport-aes-0.ts")[..],
+            ),
+            (
+                "/b.ts",
+                &include_bytes!("../tests/fixtures/transport-aes-1.ts")[..],
+            ),
+        ] {
+            resources
+                .insert(path, "video/mp2t", bytes.to_vec())
+                .unwrap();
+        }
+        let (logs, peak) = play_media_page(resources);
+        assert!(logs[0].starts_with("start:"), "{logs:?}");
+        assert_eq!(logs[1..], ["landed:0.7,true", "end:1"]);
+        assert!(peak > 0.06, "missing AAC tone from decrypted audio: {peak}");
+    }
+
+    #[test]
     fn desktop_hls_restarts_the_transport_clock_and_sound_at_a_discontinuity() {
         if host_lacks_codecs() {
             return;

@@ -38,6 +38,39 @@ pub(super) fn slice(body: MediaBytes, range: Option<&Range<usize>>) -> Option<Me
 struct Part {
     uri: String,
     range: Option<Range<usize>>,
+    key: Option<Arc<Key>>,
+}
+
+// an aes-128 key from #EXT-X-KEY: the whole resource is cbc encrypted with pkcs7 padding
+#[derive(PartialEq)]
+struct Key {
+    uri: String,
+    iv: Option<[u8; 16]>,
+}
+
+fn key(attrs: &str) -> Option<Option<Arc<Key>>> {
+    match attribute(attrs, "METHOD")? {
+        "NONE" => return Some(None),
+        "AES-128" => {}
+        _ => return None,
+    }
+    if attribute(attrs, "KEYFORMAT").is_some_and(|format| format != "identity") {
+        return None;
+    }
+    let iv = match attribute(attrs, "IV") {
+        Some(text) => {
+            let hex = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))?;
+            let value = u128::from_str_radix(hex, 16).ok()?;
+            (hex.len() <= 32).then_some(Some(value.to_be_bytes()))?
+        }
+        None => None,
+    };
+    Some(Some(Arc::new(Key {
+        uri: attribute(attrs, "URI")?.to_owned(),
+        iv,
+    })))
 }
 
 struct Segment {
@@ -173,6 +206,7 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
     }
     let groups = audio_groups(lines.clone());
     let mut period = Period::default();
+    let mut current_key = None;
     let mut numbered = false;
     let mut segments: Vec<Segment> = Vec::new();
     let mut end = 0.0;
@@ -231,15 +265,17 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                     Some(r) => Some(byte_range(r, None)?),
                     None => None,
                 },
+                key: current_key.clone(),
             };
             if master {
                 return None;
             }
             period.map = Some(Arc::new(map));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
-            if attribute(attrs, "METHOD")? != "NONE" {
+            if master {
                 return None;
             }
+            current_key = key(attrs)?;
         } else if let Some(info) = line.strip_prefix("#EXTINF:") {
             let seconds = info.split_once(',')?.0.parse::<f64>().ok()?;
             if !seconds.is_finite()
@@ -263,6 +299,7 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                     let part = |uri: &str| Part {
                         uri: uri.to_owned(),
                         range: None,
+                        key: None,
                     };
                     let audio = group.and_then(|id| groups[id].1).map(part);
                     let entry = Variant {
@@ -292,6 +329,7 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                     Some(r) => Some(byte_range(r, previous)?),
                     None => None,
                 },
+                key: current_key.clone(),
             };
             end += duration.take()?;
             if segments
@@ -613,6 +651,27 @@ impl ScriptRuntime {
         Some((url, body))
     }
 
+    // fetches a segment or map and decrypts it with its key; without an iv the media sequence
+    // number of the segment is the iv
+    fn media_part(&mut self, base: &Url, part: &Part, number: u64) -> Option<MediaBytes> {
+        let (_, body) = self.playlist_part(base, part)?;
+        let Some(key) = &part.key else {
+            return Some(body);
+        };
+        let key_part = Part {
+            uri: key.uri.clone(),
+            range: None,
+            key: None,
+        };
+        let (_, secret) = self.playlist_part(base, &key_part)?;
+        if secret.len() != 16 {
+            return None;
+        }
+        let iv = key.iv.unwrap_or(u128::from(number).to_be_bytes());
+        let clear = crate::script::subtle::aes_cbc_decrypt(&secret, &iv, &body).ok()?;
+        Some(MediaBytes::Shared(Arc::from(clear)))
+    }
+
     fn load_playlist(&mut self, base: &str, body: &[u8], pictures: bool) -> Option<Player> {
         let decoder = self.media.decoder.clone()?;
         let supported = |codecs: Option<&str>| can_decode(decoder.as_ref(), codecs);
@@ -782,8 +841,9 @@ impl ScriptRuntime {
         if !rendition.same_period(index) {
             let period = &rendition.playlist.segments[index].period;
             let init = if let Some(map) = &period.map {
-                let (_, bytes) = self
-                    .playlist_part(&rendition.base, map)
+                let number = rendition.playlist.sequence + index as u64;
+                let bytes = self
+                    .media_part(&rendition.base, map, number)
                     .ok_or(MEDIA_ERR_NETWORK)?;
                 if bytes.len() > 4 * 1024 * 1024 {
                     return Err(MEDIA_ERR_DECODE);
@@ -802,10 +862,12 @@ impl ScriptRuntime {
     }
 
     fn append_segment(&mut self, rendition: &mut Rendition, position: f64) -> Result<bool, u16> {
-        let (_, data) = self
-            .playlist_part(
+        let number = rendition.playlist.sequence + rendition.next as u64;
+        let data = self
+            .media_part(
                 &rendition.base,
                 &rendition.playlist.segments[rendition.next].part,
+                number,
             )
             .ok_or(MEDIA_ERR_NETWORK)?;
         rendition.append(&data, position).ok_or(MEDIA_ERR_DECODE)
@@ -1100,8 +1162,14 @@ video.m3u8
             playlist.replace("#EXT-X-ENDLIST", ""),
             playlist.replace(
                 "#EXT-X-MAP",
-                "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXT-X-MAP",
+                "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\"\n#EXT-X-MAP",
             ),
+            playlist
+                .replace(
+                    "#EXT-X-MAP",
+                    "#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0x123\n#EXT-X-MAP",
+                )
+                .replace("IV=0x123", &format!("IV=0x{}", "1".repeat(33))),
             playlist.replace("#EXT-X-MAP", "#EXT-X-GAP\n#EXT-X-MAP"),
         ] {
             assert!(parse(invalid.as_bytes(), |_| true).is_none(), "{invalid}");
