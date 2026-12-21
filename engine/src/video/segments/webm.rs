@@ -79,25 +79,6 @@ fn tag(bytes: &[u8]) -> Result<Option<Tag>, String> {
     }))
 }
 
-fn opus_duration_us(packet: &[u8]) -> Result<u64, String> {
-    let &toc = packet.first().ok_or("empty opus packet")?;
-    let frame = match toc >> 3 {
-        config @ 0..=11 => [10_000, 20_000, 40_000, 60_000][usize::from(config % 4)],
-        config @ 12..=15 => [10_000, 20_000][usize::from(config % 2)],
-        config => 2_500 << (config % 4),
-    };
-    let count = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => u64::from(packet.get(1).ok_or("missing opus frame count")? & 63),
-    };
-    let duration = frame * count;
-    if !(1..=120_000).contains(&duration) {
-        return Err("invalid opus packet duration".into());
-    }
-    Ok(duration)
-}
-
 fn align(time: i64, previous_end: Option<i64>, scale_ns: u64) -> i64 {
     // webm rounds adjacent frame timestamps to whole timecode ticks
     previous_end

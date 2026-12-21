@@ -11,6 +11,8 @@ use crate::audio::{AudioGraph, AudioOutput, AudioRender, WaveFormat, wave_format
 use crate::bridge::Waker;
 use crate::video::{MediaDecoder, MediaSource};
 
+mod ogg;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioInfo {
     // frames a second
@@ -380,18 +382,25 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum::<f32>() + tail
 }
 
+pub(crate) fn open_reader(
+    source: &MediaSource,
+    decoder: Option<&dyn MediaDecoder>,
+) -> Result<Box<dyn AudioReader>, String> {
+    if let Some(reader) = WaveReader::open(source) {
+        return Ok(Box::new(reader));
+    }
+    decoder
+        .ok_or("nothing here decodes the media's sound")?
+        .open_audio(source)
+}
+
 impl Sound {
     pub(crate) fn open(
         decoder: Option<Arc<dyn MediaDecoder>>,
         source: MediaSource,
         waker: Option<Waker>,
     ) -> Self {
-        Self::from_reader(waker, move || match WaveReader::open(&source) {
-            Some(reader) => Ok(Box::new(reader) as Box<dyn AudioReader>),
-            None => decoder
-                .ok_or_else(|| "nothing here decodes the media's sound".to_string())
-                .and_then(|decoder| decoder.open_audio(&source)),
-        })
+        Self::from_reader(waker, move || open_reader(&source, decoder.as_deref()))
     }
 
     pub(crate) fn from_reader(
@@ -644,6 +653,13 @@ trait Source: Read + Seek + Send {}
 
 impl<T: Read + Seek + Send> Source for T {}
 
+fn input(source: &MediaSource) -> std::io::Result<Box<dyn Source>> {
+    Ok(match source {
+        MediaSource::File(path) => Box::new(BufReader::new(File::open(path)?)),
+        MediaSource::Bytes { body, .. } => Box::new(Cursor::new(body.clone())),
+    })
+}
+
 // a RIFF WAVE file read a chunk at a time, so a long recording is never held whole
 struct WaveReader {
     input: Box<dyn Source>,
@@ -660,10 +676,7 @@ const CHUNK: u64 = 4096;
 impl WaveReader {
     // none for anything but PCM a WAVE file holds, which goes to the decoder instead
     fn open(source: &MediaSource) -> Option<Self> {
-        let mut input: Box<dyn Source> = match source {
-            MediaSource::File(path) => Box::new(BufReader::new(File::open(path).ok()?)),
-            MediaSource::Bytes { body, .. } => Box::new(Cursor::new(body.clone())),
-        };
+        let mut input = input(source).ok()?;
         let mut riff = [0; 12];
         input.read_exact(&mut riff).ok()?;
         if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {

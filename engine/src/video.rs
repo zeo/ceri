@@ -675,7 +675,9 @@ fn codec_allowed_in_container(essence: &str, codec: MediaCodec) -> bool {
         "video/mp4" | "video/x-matroska" => true,
         "audio/mp4" => matches!(codec, MediaCodec::Aac | MediaCodec::Opus),
         "video/webm" => matches!(codec, MediaCodec::Vp9 | MediaCodec::Av1 | MediaCodec::Opus),
-        "audio/webm" | "video/ogg" | "audio/ogg" => matches!(codec, MediaCodec::Opus),
+        "audio/webm" | "video/ogg" | "audio/ogg" | "application/ogg" => {
+            matches!(codec, MediaCodec::Opus)
+        }
         "audio/aac" => matches!(codec, MediaCodec::Aac),
         _ => false,
     }
@@ -3868,6 +3870,25 @@ fn strip_aac_adts_if_present(data: &[u8]) -> (&[u8], Option<Vec<u8>>) {
         }
     }
     (data, None)
+}
+
+pub(crate) fn opus_duration_us(packet: &[u8]) -> Result<u64, String> {
+    let &toc = packet.first().ok_or("empty opus packet")?;
+    let frame = match toc >> 3 {
+        config @ 0..=11 => [10_000, 20_000, 40_000, 60_000][usize::from(config % 4)],
+        config @ 12..=15 => [10_000, 20_000][usize::from(config % 2)],
+        config => 2_500 << (config % 4),
+    };
+    let count = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => u64::from(packet.get(1).ok_or("missing opus frame count")? & 63),
+    };
+    let duration = frame * count;
+    if !(1..=120_000).contains(&duration) {
+        return Err("invalid opus packet duration".into());
+    }
+    Ok(duration)
 }
 
 fn synthesize_opus_head(sample_rate: u32, channels: u32, existing: Option<&[u8]>) -> Vec<u8> {
@@ -10698,7 +10719,8 @@ mod tests {
         let w32_bytes = wav32.finish().expect("finish wav32");
         let d32 = MediaSource::demux_bytes(&w32_bytes).expect("demux wav32");
         assert_eq!(d32.pcm_audio.expect("wav32 pcm").samples, stereo);
-        let decoded_audio = crate::audio::decode(&w32_bytes, 48_000).expect("audio::decode wav32");
+        let decoded_audio =
+            crate::audio::decode(w32_bytes, 48_000, None).expect("audio::decode wav32");
         assert_eq!(decoded_audio.len(), 2);
         assert_eq!(decoded_audio[0], vec![0.0, -0.5, 0.75]);
     }

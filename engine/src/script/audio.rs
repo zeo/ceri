@@ -3593,7 +3593,24 @@ impl ScriptRuntime {
             );
             return Value::Promise(self.rejected_promise_value(error));
         };
-        let bytes = bytes.borrow().to_vec();
+        if self.is_shared_buffer(&bytes) {
+            let error = self.make_error("TypeError", "decodeAudioData requires an ArrayBuffer");
+            return Value::Promise(self.rejected_promise_value(error));
+        }
+        if bytes.borrow().detached || self.is_immutable_buffer(&bytes) {
+            let error = dom_exception("DataCloneError", "Cannot detach the audio buffer");
+            let failure = argument(2);
+            if is_callable(&failure) {
+                self.schedule_callback(failure, vec![error.clone()]);
+            }
+            return Value::Promise(self.rejected_promise_value(error));
+        }
+        let bytes = {
+            let mut buffer = bytes.borrow_mut();
+            buffer.detached = true;
+            std::mem::take(&mut buffer.bytes)
+        };
+        let decoder = self.media.decoder.clone();
         let rate = self.audio.context(id).rate;
         self.audio.next_decode += 1;
         let key = self.audio.next_decode;
@@ -3603,7 +3620,7 @@ impl ScriptRuntime {
         let spawned = std::thread::Builder::new()
             .name("ceri-audio-decode".to_string())
             .spawn(move || {
-                let _ = sender.send((key, decode(&bytes, rate)));
+                let _ = sender.send((key, decode(bytes, rate, decoder.as_deref())));
                 if let Some(waker) = waker {
                     waker();
                 }
@@ -5340,6 +5357,45 @@ mod tests {
             *self.0.borrow_mut() = Some(render);
             Ok(Box::new(Opened(sample_rate.unwrap_or(48_000))))
         }
+    }
+
+    #[test]
+    fn decoding_detaches_the_buffer_and_reuse_rejects_both_ways() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse_markup("<p>audio</p>").unwrap(),
+        )));
+        runtime.set_audio(Some(Rc::new(Pulled::default())), None);
+        runtime
+            .execute(
+                r#"
+            const ac = new AudioContext();
+            const data = new Uint8Array([0, 1, 2, 3]);
+            ac.decodeAudioData(data.buffer).catch(e => console.log('decode ' + e.name));
+            console.log('length ' + data.byteLength);
+            ac.decodeAudioData(data.buffer, null, e => console.log('callback ' + e.name))
+              .catch(e => console.log('reuse ' + e.name));
+        "#,
+            )
+            .unwrap();
+        for _ in 0..1000 {
+            runtime.pump().unwrap();
+            runtime.advance_time(0).unwrap();
+            if runtime.logs().len() >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut logs = runtime.logs().to_vec();
+        logs.sort();
+        assert_eq!(
+            logs,
+            [
+                "callback DataCloneError",
+                "decode EncodingError",
+                "length 0",
+                "reuse DataCloneError",
+            ]
+        );
     }
 
     #[test]

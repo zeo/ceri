@@ -352,42 +352,60 @@ pub(crate) fn wave_format(format: &[u8]) -> Option<WaveFormat> {
     })
 }
 
-// reads a RIFF WAVE file of integer or float PCM into one sample list per channel at rate
-pub(crate) fn decode(bytes: &[u8], rate: u32) -> Option<Vec<Vec<f32>>> {
-    let body = bytes
-        .strip_prefix(b"RIFF")?
-        .get(4..)?
-        .strip_prefix(b"WAVE")?;
-    let mut chunks = body;
-    let mut format = None;
-    let mut data = None;
-    while let Some((id, rest)) = chunks.split_first_chunk::<4>() {
-        let (size, rest) = rest.split_first_chunk::<4>()?;
-        let size = u32::from_le_bytes(*size) as usize;
-        // a writer that never came back to fill in the size leaves the data running to the end
-        let content = rest.get(..size).unwrap_or(rest);
-        match id {
-            b"fmt " => format = Some(content),
-            b"data" => data = Some(content),
-            _ => {}
-        }
-        chunks = rest.get(size + (size & 1)..).unwrap_or_default();
+pub(crate) fn decode(
+    bytes: Vec<u8>,
+    rate: u32,
+    decoder: Option<&dyn crate::video::MediaDecoder>,
+) -> Option<Vec<Vec<f32>>> {
+    use crate::video::{ContainerDemuxer, ContainerKind, MediaSource};
+
+    let mime = match ContainerDemuxer::detect(&bytes) {
+        Some(ContainerKind::Wav) => "audio/wav",
+        Some(ContainerKind::Mp4) => "audio/mp4",
+        Some(ContainerKind::Webm) => "audio/webm",
+        None if bytes.starts_with(b"OggS") => "audio/ogg",
+        None if bytes.starts_with(b"ID3") => "audio/mpeg",
+        None => match bytes.as_slice() {
+            [0xff, b, ..] if b & 0xf6 == 0xf0 => "audio/aac",
+            [0xff, b, ..] if b & 0xe0 == 0xe0 => "audio/mpeg",
+            _ => return None,
+        },
+    };
+    let source = MediaSource::Bytes {
+        body: bytes.into(),
+        mime_type: mime.into(),
+    };
+    let mut reader = crate::sound::open_reader(&source, decoder).ok()?;
+    let info = reader.info();
+    let channels = usize::from(info.channels);
+    if !(1..=32).contains(&channels) || info.rate == 0 || rate == 0 {
+        return None;
     }
-    let WaveFormat {
-        channels,
-        rate: source_rate,
-        width,
-        sample,
-    } = wave_format(format?)?;
+    // bound both the decoded recording and its resampled size before allocating
+    let frames = (64 * 1024 * 1024) / channels;
+    let limit = (frames as u64 * u64::from(info.rate) / u64::from(info.rate.max(rate))) as usize;
     let mut decoded = vec![Vec::new(); channels];
-    for frame in data?.chunks_exact(width * channels) {
-        for (channel, bytes) in decoded.iter_mut().zip(frame.chunks_exact(width)) {
-            channel.push(sample(bytes));
+    while let Some(chunk) = reader.read().ok()? {
+        if chunk.samples.is_empty() || !chunk.samples.len().is_multiple_of(channels) {
+            return None;
+        }
+        let count = chunk.samples.len() / channels;
+        let first = ((-chunk.time * f64::from(info.rate)).round() as usize).min(count);
+        if count - first > limit - decoded[0].len() {
+            return None;
+        }
+        for frame in chunk.samples[first * channels..].chunks_exact(channels) {
+            for (channel, &sample) in decoded.iter_mut().zip(frame) {
+                channel.push(sample);
+            }
         }
     }
-    if source_rate != rate {
+    if decoded[0].is_empty() {
+        return None;
+    }
+    if info.rate != rate {
         for channel in &mut decoded {
-            *channel = resample(channel, source_rate, rate);
+            *channel = resample(channel, info.rate, rate);
         }
     }
     Some(decoded)
@@ -3309,27 +3327,28 @@ mod tests {
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
             .collect();
-        let decoded = decode(&wav(1, 16, 2, 48_000, &pcm), 48_000).expect("pcm should decode");
+        let decoded = decode(wav(1, 16, 2, 48_000, &pcm), 48_000, None).expect("pcm should decode");
         assert_eq!(decoded, [vec![0.0, 0.5], vec![-1.0, 32767.0 / 32768.0]]);
         let float: Vec<u8> = [0.25f32, -0.75]
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect();
-        let decoded = decode(&wav(3, 32, 1, 8_000, &float), 8_000).expect("float should decode");
+        let decoded =
+            decode(wav(3, 32, 1, 8_000, &float), 8_000, None).expect("float should decode");
         assert_eq!(decoded, [vec![0.25, -0.75]]);
         let one_second: Vec<u8> = (0..44_100)
             .flat_map(|n| {
                 ((n as f32 * 440.0 * std::f32::consts::TAU / 44_100.0).sin() * 0.5).to_le_bytes()
             })
             .collect();
-        let decoded =
-            decode(&wav(3, 32, 1, 44_100, &one_second), 48_000).expect("resampled should decode");
+        let decoded = decode(wav(3, 32, 1, 44_100, &one_second), 48_000, None)
+            .expect("resampled should decode");
         let channel = &decoded[0];
         assert_eq!(channel.len(), 48_000);
         let expected = |n: usize| (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
         assert!((1000..47_000).all(|n| (channel[n] - expected(n)).abs() < 0.002));
-        assert!(decode(b"RIFF\0\0\0\0WAVEdata\0\0\0\0", 48_000).is_none());
-        assert!(decode(b"ID3\x04 not a wave file", 48_000).is_none());
+        assert!(decode(b"RIFF\0\0\0\0WAVEdata\0\0\0\0".to_vec(), 48_000, None).is_none());
+        assert!(decode(b"ID3\x04 not a wave file".to_vec(), 48_000, None).is_none());
     }
 
     #[test]

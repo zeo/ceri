@@ -24,6 +24,10 @@ impl MediaDecoder for DesktopVideo {
     }
 
     fn open_audio(&self, source: &MediaSource) -> Result<Box<dyn AudioReader>, String> {
+        #[cfg(target_os = "windows")]
+        if let Some(reader) = source.open_ogg_opus(self)? {
+            return Ok(reader);
+        }
         Ok(Box::new(platform::Sound::open(source)?))
     }
 
@@ -1322,6 +1326,8 @@ mod platform {
         "audio/mpeg",
         "audio/aac",
         "audio/webm",
+        "audio/ogg",
+        "application/ogg",
     ];
 
     pub(super) fn codec_capability_matrix() -> CodecCapabilityMatrix {
@@ -10194,6 +10200,83 @@ mod tests {
             "start={start} len={} tone={sought_tone}",
             after.len()
         );
+    }
+
+    #[test]
+    fn ogg_opus_trims_both_ends_and_seeks_to_the_tone() {
+        let mime = "audio/ogg; codecs=\"opus\"";
+        if !DesktopVideo.codec_capabilities().opus {
+            assert_eq!(DesktopVideo.can_play(mime), "");
+            return;
+        }
+        let bytes = include_bytes!("../tests/fixtures/voiced.ogg");
+        let file = fixture("voiced").with_extension("ogg");
+        for source in [
+            MediaSource::File(file),
+            MediaSource::Bytes {
+                body: ceri_engine::MediaBytes::Static(bytes),
+                mime_type: "audio/ogg".into(),
+            },
+        ] {
+            let mut reader = DesktopVideo.open_audio(&source).expect("open Ogg Opus");
+            let info = reader.info();
+            assert_eq!((info.rate, info.channels), (48_000, 1));
+            let whole = timed(&mut *reader);
+            let onset = whole.iter().find(|(_, s)| s.abs() > 0.25).unwrap().0;
+            assert!((onset - 0.5002).abs() < 0.002, "onset {onset}");
+            assert!(loudness(&whole, 0.0, 0.45) < 0.02);
+            assert!((loudness(&whole, 0.55, 0.95) - 0.354).abs() < 0.06);
+            assert!((info.duration - 1.0).abs() < 0.01, "{info:?}");
+            if cfg!(target_os = "windows") {
+                assert_eq!(whole.len(), 48_024);
+                assert_eq!(info.duration, 1.0005);
+            }
+            reader.seek(0.7).unwrap();
+            let after = timed(&mut *reader);
+            assert!((loudness(&after, 0.7, 0.9) - 0.354).abs() < 0.06);
+            reader.seek(0.15).unwrap();
+            let before = timed(&mut *reader);
+            assert!(loudness(&before, 0.15, 0.45) < 0.02);
+        }
+        assert_eq!(DesktopVideo.can_play(mime), "probably");
+        assert_eq!(DesktopVideo.can_play("audio/ogg; codecs=vorbis"), "");
+    }
+
+    #[test]
+    fn web_audio_decodes_ogg_opus_at_the_context_rate() {
+        if !DesktopVideo.codec_capabilities().opus {
+            return;
+        }
+        let bytes = include_bytes!("../tests/fixtures/voiced.ogg");
+        let page = format!(
+            r#"<script>
+            const context = new AudioContext({{ sampleRate: 24000 }});
+            const data = new Uint8Array({bytes:?});
+            context.decodeAudioData(data.buffer).then(audio => {{
+                const channel = audio.getChannelData(0);
+                const peak = start => {{
+                    let value = 0;
+                    for (let i = start; i < start + 1200; i++) value = Math.max(value, Math.abs(channel[i]));
+                    return value;
+                }};
+                console.log([data.byteLength, audio.sampleRate, audio.numberOfChannels,
+                    Math.abs(audio.duration - 1) < 0.01, peak(2400) < 0.02, peak(15600) > 0.4].join());
+                context.close();
+            }}, e => console.log(e.name));
+        </script>"#
+        );
+        let mut resources = ceri_engine::ResourceBundle::default();
+        resources
+            .insert("/index.html", "text/html", page.into_bytes())
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while browser.console_logs().is_empty() && std::time::Instant::now() < deadline {
+            browser.pump().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(browser.console_logs(), ["0,24000,1,true,true,true"]);
     }
 
     #[test]
