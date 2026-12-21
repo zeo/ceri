@@ -24421,7 +24421,10 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
             style.font_stretch = from.font_stretch;
             style.font_variations = from.font_variations;
             style.optical_sizing = from.optical_sizing;
-            style.font_features = from.font_features;
+            style.font_features = crate::font::FontFeatures {
+                no_synthesis: style.font_features.no_synthesis,
+                ..from.font_features
+            };
             style.line_height = from.line_height;
             style.line_height_absolute = from.line_height_absolute;
         }
@@ -37375,7 +37378,8 @@ mod tests {
     fn font_feature_properties_inherit_one_by_one_and_the_font_shorthand_resets_them() {
         let stylesheet = Stylesheet::parse_recovering(
             "p { font-variant-numeric: tabular-nums; font-variant-ligatures: none;
-                 font-kerning: none; font-feature-settings: 'ss01' }
+                 font-kerning: none; font-feature-settings: 'ss01'; font-synthesis: style }
+             s { font: initial; font-synthesis-weight: auto }
              em { font-variant-numeric: initial; font-feature-settings: 'tnum' 0, 'zero' }
              b { font: 12px mono; font-variant-numeric: oldstyle-nums }
              i { font-variant-numeric: tabular-nums tabular-nums; font-kerning: sideways }",
@@ -37397,7 +37401,7 @@ mod tests {
             numeric: crate::font::parse_variant_numeric("tabular-nums").expect("numeric"),
             no_kerning: true,
             settings: crate::font::parse_feature_settings("\"ss01\" 1").expect("settings"),
-            no_synthesis: 0,
+            no_synthesis: 0b101,
         };
         assert_eq!(paragraph.font_features, expected);
         let emphasis = style("em", Some(&paragraph));
@@ -37415,8 +37419,14 @@ mod tests {
             bold.font_features,
             crate::font::FontFeatures {
                 numeric: crate::font::parse_variant_numeric("oldstyle-nums").expect("numeric"),
+                no_synthesis: 0b101,
                 ..crate::font::FontFeatures::default()
             }
+        );
+        // font-synthesis is no font longhand, so the shorthand and its keywords keep it
+        assert_eq!(
+            style("s", Some(&paragraph)).font_features.no_synthesis,
+            0b100
         );
         // invalid values leave the inherited ones
         assert_eq!(style("i", Some(&paragraph)).font_features, expected);
