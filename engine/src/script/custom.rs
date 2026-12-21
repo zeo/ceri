@@ -24,6 +24,8 @@ pub(super) struct Definition {
     attribute_changed: Value,
     construction_stack: Vec<Option<NodeId>>,
     form_associated: bool,
+    // formAssociatedCallback, formDisabledCallback and formResetCallback
+    form_callbacks: [Value; 3],
     // disabledFeatures names internals, so attachInternals refuses
     internals_disabled: bool,
 }
@@ -34,6 +36,9 @@ impl Definition {
         tracer.trace_value(&self.connected);
         tracer.trace_value(&self.disconnected);
         tracer.trace_value(&self.attribute_changed);
+        for callback in &self.form_callbacks {
+            tracer.trace_value(callback);
+        }
     }
 }
 
@@ -86,6 +91,20 @@ impl ScriptRuntime {
         self.custom_definitions
             .iter()
             .any(|definition| definition.form_associated)
+    }
+
+    // calls formAssociatedCallback (0), formDisabledCallback (1) or formResetCallback (2)
+    pub(super) fn form_callback(
+        &mut self,
+        node: NodeId,
+        which: usize,
+        arguments: Vec<Value>,
+    ) -> Result<(), ScriptError> {
+        self.lifecycle(
+            node,
+            |definition| definition.form_callbacks[which].clone(),
+            arguments,
+        )
     }
 
     pub(super) fn is_form_associated(&self, node: NodeId) -> bool {
@@ -241,6 +260,15 @@ impl ScriptRuntime {
             })?;
         }
         let form_associated = self.get_property(&constructor, "formAssociated")?.truthy();
+        let form_callbacks = if form_associated {
+            [
+                callback(self, "formAssociatedCallback")?,
+                callback(self, "formDisabledCallback")?,
+                callback(self, "formResetCallback")?,
+            ]
+        } else {
+            [Value::Undefined, Value::Undefined, Value::Undefined]
+        };
         self.custom_definitions.push(Definition {
             name: name.clone(),
             constructor: constructor.clone(),
@@ -250,6 +278,7 @@ impl ScriptRuntime {
             attribute_changed,
             construction_stack: Vec::new(),
             form_associated,
+            form_callbacks,
             internals_disabled,
         });
         self.document.borrow_mut().record_element_changes(true);
@@ -267,6 +296,7 @@ impl ScriptRuntime {
         for node in candidates {
             self.try_upgrade(node)?;
         }
+        self.report_form_associated()?;
         if let Some(promise) = self.when_defined.remove(&name) {
             self.resolve_promise(&promise, constructor)?;
         }
@@ -456,6 +486,7 @@ impl ScriptRuntime {
                         let root = self.document.borrow().root();
                         let was_connected = entry.target == root || entry.ancestors.contains(&root);
                         for node in removed {
+                            self.report_form_removal(node)?;
                             if !was_connected || self.document.borrow().is_connected(node) {
                                 continue;
                             }
@@ -504,10 +535,11 @@ impl ScriptRuntime {
                     Mutation::CharacterData { .. } => {}
                 }
             }
+            self.report_form_associated()?;
         }
     }
 
-    fn custom_subtree(&self, node: NodeId) -> Vec<NodeId> {
+    pub(super) fn custom_subtree(&self, node: NodeId) -> Vec<NodeId> {
         let document = self.document.borrow();
         if !document.contains(node) {
             return Vec::new();

@@ -262,6 +262,87 @@ impl ScriptRuntime {
         )
     }
 
+    // form-associated custom elements, those in the document first
+    fn form_associated_elements(&self) -> Vec<NodeId> {
+        let document = self.document.borrow();
+        let mut nodes = self
+            .custom_states
+            .keys()
+            .copied()
+            .filter(|&node| self.is_form_associated(node))
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|&node| (!document.is_connected(node), node));
+        nodes
+    }
+
+    // the form owner or disabled state of a form-associated custom element that moved since
+    // it was last told, to its formAssociatedCallback and formDisabledCallback
+    pub(super) fn report_form_associated(&mut self) -> Result<(), ScriptError> {
+        if !self.has_form_associated() {
+            return Ok(());
+        }
+        for node in self.form_associated_elements() {
+            let now = (self.listed_form_owner(node), self.is_disabled(node));
+            let before = self.form_reported.insert(node, now).unwrap_or_default();
+            if now.0 != before.0 {
+                let form = now.0.map_or(Value::Null, |form| self.node_value(form));
+                self.form_callback(node, 0, vec![form])?;
+            }
+            if now.1 != before.1 {
+                self.form_callback(node, 1, vec![Value::Bool(now.1)])?;
+            }
+        }
+        Ok(())
+    }
+
+    // a removal takes the form owner from every form-associated custom element it carried away
+    // from its form, even one put back elsewhere before its reactions run
+    pub(super) fn report_form_removal(&mut self, removed: NodeId) -> Result<(), ScriptError> {
+        if !self.has_form_associated() {
+            return Ok(());
+        }
+        let lost = {
+            let document = self.document.borrow();
+            self.custom_subtree(removed)
+                .into_iter()
+                .filter(|&node| {
+                    self.form_reported
+                        .get(&node)
+                        .and_then(|reported| reported.0)
+                        .is_some_and(|form| {
+                            form != removed
+                                && !document.ancestors(form).any(|above| above == removed)
+                                && document.attribute(node, "form").is_none()
+                        })
+                })
+                .collect::<Vec<_>>()
+        };
+        for node in lost {
+            if let Some(reported) = self.form_reported.get_mut(&node) {
+                reported.0 = None;
+            }
+            self.form_callback(node, 0, vec![Value::Null])?;
+        }
+        Ok(())
+    }
+
+    // what :disabled, :valid and :invalid read of form-associated custom elements
+    pub(super) fn add_form_associated_state(&self, state: &mut crate::css::StyleState) {
+        let mut validity = BTreeMap::new();
+        for node in self.form_associated_elements() {
+            if self.is_disabled(node) {
+                if !state.disabled.contains(&node) {
+                    state.disabled.make_mut().insert(node);
+                }
+            } else if self.is_validation_candidate(node) {
+                validity.insert(node, self.constraint_flags(node).valid());
+            }
+        }
+        if !validity.is_empty() {
+            state.custom_validity = crate::css::Shared::new(validity);
+        }
+    }
+
     // the custom states of every element that has any, for :state()
     pub(super) fn custom_state_map(&self) -> BTreeMap<NodeId, Vec<String>> {
         self.internals
@@ -599,6 +680,52 @@ mod tests {
         assert_eq!(
             read,
             "a,one|b,two|n,v 4 true a,one|n,v false k,v|b,two|n,v false bad false false 2 TypeError true NotSupportedError"
+        );
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    #[test]
+    fn form_associated_elements_hear_of_their_form_disabling_and_reset() {
+        let document = Document::parse(
+            r#"<form id="f"><fieldset id="fs"><x-c id="a"></x-c></fieldset></form><form id="g"></form>"#,
+        )
+        .unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let read = runtime
+            .evaluate_script(
+                r#"const log = [];
+                customElements.define("x-c", class extends HTMLElement {
+                    static formAssociated = true;
+                    constructor() { super(); this.inner = this.attachInternals(); }
+                    formAssociatedCallback(form) { log.push("form " + (form && form.id)); }
+                    formDisabledCallback(disabled) { log.push("disabled " + disabled); }
+                    formResetCallback() { log.push("reset"); }
+                });
+                const a = document.getElementById("a");
+                const seen = [log.splice(0).join()];
+                document.getElementById("fs").disabled = true;
+                seen.push(log.splice(0).join(), a.matches(":disabled"));
+                document.getElementById("fs").disabled = false;
+                a.inner.setValidity({ customError: true }, "no");
+                seen.push(log.splice(0).join(), a.matches(":invalid"), document.getElementById("f").matches(":invalid"));
+                a.inner.setValidity({});
+                seen.push(a.matches(":valid"));
+                document.getElementById("f").reset();
+                seen.push(log.splice(0).join());
+                document.getElementById("g").append(a);
+                seen.push(log.splice(0).join());
+                a.remove();
+                seen.push(log.splice(0).join());
+                seen.join(" | ")"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "form f | disabled true | true | disabled false | true | true | true | reset | form null,form g | form null"
         );
     }
 }

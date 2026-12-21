@@ -2822,6 +2822,7 @@ struct Matching {
     disabled: Shared<BTreeSet<NodeId>>,
     indeterminate: Shared<BTreeSet<NodeId>>,
     custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
+    custom_validity: Shared<BTreeMap<NodeId, bool>>,
     control_values: Shared<BTreeMap<NodeId, String>>,
     // what each of the sheets' media query lists answers, which is all of the viewport a
     // cascade reads
@@ -2898,7 +2899,8 @@ impl Matching {
                 "kept: cascades dropped by indeterminate",
             ),
             (
-                self.custom_states != other.custom_states,
+                self.custom_states != other.custom_states
+                    || self.custom_validity != other.custom_validity,
                 "kept: cascades dropped by custom states",
             ),
             (
@@ -2954,6 +2956,7 @@ impl Matching {
             disabled: state.disabled.clone(),
             indeterminate: state.indeterminate.clone(),
             custom_states: state.custom_states.clone(),
+            custom_validity: state.custom_validity.clone(),
             control_values: state.control_values.clone(),
             media: with_user_agent_sheet(|ua| {
                 sheet
@@ -4749,6 +4752,7 @@ impl_empty_shared!(
     Vec<NodeId>,
     BTreeMap<NodeId, BTreeSet<&'static str>>,
     BTreeMap<NodeId, Vec<String>>,
+    BTreeMap<NodeId, bool>,
 );
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4770,6 +4774,8 @@ pub(crate) struct StyleState {
     pub(crate) indeterminate: Shared<BTreeSet<NodeId>>,
     // the custom states script gave custom elements, which :state() matches
     pub(crate) custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
+    // whether each form-associated custom element barred from nothing is valid
+    pub(crate) custom_validity: Shared<BTreeMap<NodeId, bool>>,
     // popovers on show, which sit in the top layer too
     pub(crate) popovers: Shared<BTreeSet<NodeId>>,
     pub(crate) disabled: Shared<BTreeSet<NodeId>>,
@@ -4854,6 +4860,7 @@ impl StyleState {
             && self.unchecked == other.unchecked
             && self.indeterminate == other.indeterminate
             && self.custom_states == other.custom_states
+            && self.custom_validity == other.custom_validity
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.scroll_offsets == other.scroll_offsets
@@ -4888,6 +4895,7 @@ impl StyleState {
             && self.unchecked == other.unchecked
             && self.indeterminate == other.indeterminate
             && self.custom_states == other.custom_states
+            && self.custom_validity == other.custom_validity
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.control_values == other.control_values
@@ -4923,6 +4931,7 @@ impl StyleState {
             && self.unchecked == other.unchecked
             && self.indeterminate == other.indeterminate
             && self.custom_states == other.custom_states
+            && self.custom_validity == other.custom_validity
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.scroll_offsets == other.scroll_offsets
@@ -18999,6 +19008,9 @@ fn control_constraint_valid(
     node: NodeId,
     state: &StyleState,
 ) -> Option<bool> {
+    if let Some(&valid) = state.custom_validity.get(&node) {
+        return Some(valid);
+    }
     if !matches!(element.name.as_str(), "input" | "select" | "textarea") {
         return None;
     }

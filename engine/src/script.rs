@@ -1783,6 +1783,8 @@ pub struct ScriptRuntime {
     custom_states: HashMap<NodeId, usize>,
     // what attachInternals gave each custom element
     internals: HashMap<NodeId, internals::Internals>,
+    // the form owner and disabled state last told to each form-associated custom element
+    form_reported: HashMap<NodeId, (Option<NodeId>, bool)>,
     when_defined: HashMap<String, PromiseHandle>,
     custom_registry: Value,
     import_map: import_map::ImportMap,
@@ -3222,6 +3224,7 @@ impl ScriptRuntime {
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
             internals: HashMap::default(),
+            form_reported: HashMap::default(),
             when_defined: HashMap::default(),
             custom_registry: Value::Undefined,
             import_map: import_map::ImportMap::default(),
@@ -3638,6 +3641,7 @@ impl ScriptRuntime {
         }
         self.custom_states.retain(|node, _| !gone(*node));
         self.internals.retain(|node, _| !gone(*node));
+        self.form_reported.retain(|node, _| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
         self.control_values.retain(|node, _| !gone(*node));
         let checked_before = self.control_checked.len();
@@ -5116,6 +5120,9 @@ impl ScriptRuntime {
             (checked, unchecked)
         });
         state.disabled = self.disabled_controls(&controls[1]);
+        if self.has_form_associated() {
+            self.add_form_associated_state(&mut state);
+        }
         state
     }
 
@@ -5548,6 +5555,13 @@ impl ScriptRuntime {
         }
         for control in controls {
             self.reset_form_control(control);
+        }
+        if self.has_form_associated() {
+            for control in self.form_listed(node, false).unwrap_or_default() {
+                if self.is_form_associated(control) {
+                    self.form_callback(control, 2, Vec::new())?;
+                }
+            }
         }
         Ok(())
     }
@@ -20943,6 +20957,7 @@ impl ScriptRuntime {
             custom_definitions: _,
             custom_states: _,
             internals: _,
+            form_reported: _,
             when_defined: _,
             custom_registry: _,
             import_map: _,
