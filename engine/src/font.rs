@@ -1234,6 +1234,7 @@ impl FontStyle {
             numeric: 0,
             no_kerning: false,
             settings: FontFeatureSettings(0),
+            no_synthesis: 0,
         },
     };
 
@@ -1405,6 +1406,27 @@ pub struct FontFeatures {
     // font-kerning none
     pub no_kerning: bool,
     pub settings: FontFeatureSettings,
+    // a bit per SYNTHESIS_KEYWORDS entry that font-synthesis turns off
+    pub no_synthesis: u8,
+}
+
+pub(crate) const SYNTHESIS_KEYWORDS: [&str; 3] = ["weight", "style", "small-caps"];
+
+// the font-synthesis kinds turned off, or none for an invalid value
+pub(crate) fn parse_font_synthesis(value: &str) -> Option<u8> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == "none" {
+        return Some(0b111);
+    }
+    let mut on = 0u8;
+    for word in value.split_ascii_whitespace() {
+        let bit = 1 << SYNTHESIS_KEYWORDS.iter().position(|&kind| kind == word)?;
+        if on & bit != 0 {
+            return None;
+        }
+        on |= bit;
+    }
+    (on != 0).then_some(0b111 & !on)
 }
 
 // a font-feature-settings list, interned with the variation settings; the default is normal
@@ -1693,8 +1715,12 @@ impl ChosenFace {
         Self {
             synthetic_bold: style.weight >= 600
                 && face.weight() < 600
-                && used_for.weights.is_none_or(|(_, heaviest)| heaviest < 600),
-            synthetic_italic: style.italic && !face.is_italic() && !used_for.italic,
+                && used_for.weights.is_none_or(|(_, heaviest)| heaviest < 600)
+                && style.features.no_synthesis & 1 == 0,
+            synthetic_italic: style.italic
+                && !face.is_italic()
+                && !used_for.italic
+                && style.features.no_synthesis & 2 == 0,
             face,
         }
     }
@@ -3076,6 +3102,25 @@ pub(crate) mod tests {
             ..FaceRange::default()
         };
         assert_eq!(synthetic(slanted), (true, false));
+        let unsynthesized = FontStyle {
+            features: FontFeatures {
+                no_synthesis: parse_font_synthesis("small-caps").expect("synthesis"),
+                ..FontFeatures::default()
+            },
+            ..italic
+        };
+        let chosen = ChosenFace::new(
+            &Rc::new(fixture("ceri-test.ttf")),
+            unsynthesized,
+            FaceRange::default(),
+        );
+        assert_eq!(
+            (chosen.synthetic_bold, chosen.synthetic_italic),
+            (false, false)
+        );
+        assert_eq!(parse_font_synthesis("style  weight"), Some(0b100));
+        assert_eq!(parse_font_synthesis("weight weight"), None);
+        assert_eq!(parse_font_synthesis("position"), None);
     }
 
     #[test]
@@ -3282,6 +3327,7 @@ pub(crate) mod tests {
                 numeric: parse_variant_numeric(numeric).expect("numeric"),
                 no_kerning: false,
                 settings: parse_feature_settings(settings).expect("settings"),
+                no_synthesis: 0,
             },
             ..FontStyle::NORMAL
         }

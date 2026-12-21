@@ -24442,6 +24442,12 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "font-variant-ligatures" => style.font_features.ligatures = from.font_features.ligatures,
         "font-variant-numeric" => style.font_features.numeric = from.font_features.numeric,
         "font-kerning" => style.font_features.no_kerning = from.font_features.no_kerning,
+        "font-synthesis" => style.font_features.no_synthesis = from.font_features.no_synthesis,
+        "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" => {
+            let bit = synthesis_bit(property);
+            style.font_features.no_synthesis =
+                (style.font_features.no_synthesis & !bit) | (from.font_features.no_synthesis & bit);
+        }
         "font-feature-settings" => style.font_features.settings = from.font_features.settings,
         "line-height" => {
             style.line_height = from.line_height;
@@ -25102,7 +25108,11 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     style.font_stretch = crate::font::NORMAL_STRETCH;
     style.font_variations = crate::font::FontVariations::default();
     style.optical_sizing = true;
-    style.font_features = crate::font::FontFeatures::default();
+    // font-synthesis stays, as it is not one of the font longhands
+    style.font_features = crate::font::FontFeatures {
+        no_synthesis: style.font_features.no_synthesis,
+        ..crate::font::FontFeatures::default()
+    };
     style.line_height = Length::Auto;
     style.line_height_absolute = false;
     for word in &words[..size_index] {
@@ -25241,6 +25251,10 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "font-variant-ligatures",
     "font-variant-numeric",
     "font-kerning",
+    "font-synthesis",
+    "font-synthesis-weight",
+    "font-synthesis-style",
+    "font-synthesis-small-caps",
     "font-feature-settings",
     "marker",
     "marker-start",
@@ -26271,6 +26285,10 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         "font-variant-ligatures" => crate::font::parse_variant_ligatures(value).is_some(),
         "font-variant-numeric" => crate::font::parse_variant_numeric(value).is_some(),
         "font-kerning" => matches!(lower.as_str(), "auto" | "normal" | "none"),
+        "font-synthesis" => crate::font::parse_font_synthesis(value).is_some(),
+        "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" => {
+            matches!(lower.as_str(), "auto" | "none")
+        }
         "font-feature-settings" => crate::font::parse_feature_settings(value).is_some(),
         "text-shadow" => parse_text_shadows(value).is_some(),
         "clip-path" => {
@@ -28305,6 +28323,19 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "none" => style.font_features.no_kerning = true,
             _ => {}
         },
+        "font-synthesis" => {
+            if let Some(off) = crate::font::parse_font_synthesis(value) {
+                style.font_features.no_synthesis = off;
+            }
+        }
+        "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" => {
+            let bit = synthesis_bit(property);
+            match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => style.font_features.no_synthesis &= !bit,
+                "none" => style.font_features.no_synthesis |= bit,
+                _ => {}
+            }
+        }
         "font-feature-settings" => {
             if let Some(settings) = crate::font::parse_feature_settings(value) {
                 style.font_features.settings = settings;
@@ -30169,6 +30200,14 @@ fn extract_background_parts(value: &str) -> Option<(String, String, String, Stri
 }
 
 // the longhands a shorthand declares, as computed style reports them
+fn synthesis_bit(longhand: &str) -> u8 {
+    let kind = longhand.trim_start_matches("font-synthesis-");
+    crate::font::SYNTHESIS_KEYWORDS
+        .iter()
+        .position(|&keyword| keyword == kind)
+        .map_or(0, |index| 1 << index)
+}
+
 fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
     let pair = |first: &'static str, second: &'static str| {
         let words = split_words(value);
@@ -30278,6 +30317,28 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                 ("text-emphasis-style", style),
                 ("text-emphasis-color", color),
             ])
+        }
+        "font-synthesis" => {
+            let off = crate::font::parse_font_synthesis(value)?;
+            let longhands = [
+                "font-synthesis-weight",
+                "font-synthesis-style",
+                "font-synthesis-small-caps",
+            ];
+            Some(
+                longhands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, longhand)| {
+                        let value = if off & (1 << index) != 0 {
+                            "none"
+                        } else {
+                            "auto"
+                        };
+                        (longhand, value.to_string())
+                    })
+                    .collect(),
+            )
         }
         "place-items" => pair("align-items", "justify-items"),
         "place-content" => pair("align-content", "justify-content"),
@@ -37336,6 +37397,7 @@ mod tests {
             numeric: crate::font::parse_variant_numeric("tabular-nums").expect("numeric"),
             no_kerning: true,
             settings: crate::font::parse_feature_settings("\"ss01\" 1").expect("settings"),
+            no_synthesis: 0,
         };
         assert_eq!(paragraph.font_features, expected);
         let emphasis = style("em", Some(&paragraph));

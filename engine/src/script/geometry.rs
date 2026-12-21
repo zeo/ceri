@@ -383,6 +383,14 @@ const DECLARED_WHEN_TYPED: &[&str] = &[
 const DERIVED_SHORTHANDS: &[(&str, &[&str])] = &[
     ("overflow", &["overflow-x", "overflow-y"]),
     ("gap", &["row-gap", "column-gap"]),
+    (
+        "font-synthesis",
+        &[
+            "font-synthesis-weight",
+            "font-synthesis-style",
+            "font-synthesis-small-caps",
+        ],
+    ),
     ("inset", &["top", "right", "bottom", "left"]),
     (
         "margin",
@@ -761,6 +769,18 @@ fn derived_shorthand(shorthand: &str, parts: Vec<String>) -> String {
             &["all", "0s", "ease", "0s", "normal"],
             "all",
         ),
+        "font-synthesis" => {
+            let on = crate::font::SYNTHESIS_KEYWORDS
+                .iter()
+                .zip(&parts)
+                .filter(|(_, part)| *part == "auto")
+                .map(|(&kind, _)| kind)
+                .collect::<Vec<_>>();
+            match on.is_empty() {
+                true => "none".to_string(),
+                false => on.join(" "),
+            }
+        }
         "border-top"
         | "border-right"
         | "border-bottom"
