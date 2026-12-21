@@ -24516,6 +24516,28 @@ impl TableRowLayoutCtx<'_> {
                 }
             }
         }
+        // a cell with nothing in it paints no borders or backgrounds under empty-cells: hide,
+        // which collapsed borders ignore
+        if !self.use_collapsed_grid
+            && cell.style.empty_cells_hide
+            && cell.style.display == Display::TableCell
+            && let Some(ref mut cell_box) = laid_out
+            && cell_box.children.is_empty()
+            && cell_box.text.is_empty()
+            // an element in it counts, even one that makes no box
+            && cell.node.document.children(cell.node.node).iter().all(|&child| {
+                cell.node.document.element(child).is_none()
+                    && cell.node.document.text(child).is_none_or(|text| {
+                        text.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                    })
+            })
+        {
+            let laid = Rc::make_mut(cell_box);
+            laid.background = Color::transparent();
+            laid.backgrounds.clear();
+            laid.shadows.clear();
+            laid.border.styles = [BorderStyle::None; 4];
+        }
         laid_out
     }
 
@@ -37983,6 +38005,38 @@ mod tests {
         visible_b.overflow = Overflow::Visible;
         visible_b.scroll_content.height += 12.0;
         assert_eq!(visible_a.paint_diff(&visible_b), PaintDiff::Same);
+    }
+
+    #[test]
+    fn hidden_empty_cells_paint_no_border_or_background() {
+        let document = Document::parse_markup(
+            "<style>td { border: 2px solid red; background: blue }</style>\
+             <table style='empty-cells: hide'><tr><td id=a> </td><td id=b><span></span></td>\
+             <td id=c>x</td></tr></table>\
+             <table style='empty-cells: hide; border-collapse: collapse'><tr><td id=d></td></tr></table>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        let result = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        let painted = |id: &str| {
+            let node = document.find_element_by_id(id).expect("element");
+            let found = find_box_by_node(&result.root, node).expect("box");
+            let drawn = found
+                .border
+                .styles
+                .iter()
+                .any(|&style| style != BorderStyle::None);
+            (found.background.alpha != 0, drawn)
+        };
+        assert_eq!(painted("a"), (false, false));
+        assert_eq!(painted("b"), (true, true));
+        assert_eq!(painted("c"), (true, true));
+        // collapsed borders paint their own strips, and the cell keeps its background
+        assert!(painted("d").0);
     }
 
     #[test]

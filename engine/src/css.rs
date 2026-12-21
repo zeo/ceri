@@ -3807,6 +3807,7 @@ pub(crate) struct InheritedText {
     pub(crate) border_collapse: bool,
     pub(crate) border_spacing: (f32, f32),
     pub(crate) caption_bottom: bool,
+    pub(crate) empty_cells_hide: bool,
     pub(crate) accent_color: Option<Color>,
     pub(crate) caret_color: Option<Color>,
     pub(crate) scrollbar_color: Option<(Color, Color)>,
@@ -3864,6 +3865,7 @@ impl Default for InheritedText {
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
+            empty_cells_hide: false,
             accent_color: None,
             caret_color: None,
             scrollbar_color: None,
@@ -3967,6 +3969,7 @@ impl InheritedText {
             border_collapse,
             border_spacing,
             caption_bottom,
+            empty_cells_hide,
             accent_color,
             caret_color,
             scrollbar_color,
@@ -4021,6 +4024,7 @@ impl InheritedText {
             && *border_collapse == style.border_collapse
             && *border_spacing == style.border_spacing
             && *caption_bottom == style.caption_bottom
+            && *empty_cells_hide == style.empty_cells_hide
             && *accent_color == style.accent_color
             && *caret_color == style.caret_color
             && *scrollbar_color == style.scrollbar_color
@@ -4093,6 +4097,7 @@ impl InheritedText {
             | ((self.ruby_align as u64) << 62);
         (packed ^ ((self.color_scheme as u64) << 15)).hash(&mut h);
         self.pixelated.hash(&mut h);
+        self.empty_cells_hide.hash(&mut h);
         if matches!(
             self.list_style_type,
             ListStyleType::Custom(_) | ListStyleType::Literal(_)
@@ -4262,6 +4267,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         border_collapse: style.border_collapse,
         border_spacing: style.border_spacing,
         caption_bottom: style.caption_bottom,
+        empty_cells_hide: style.empty_cells_hide,
         accent_color: style.accent_color,
         caret_color: style.caret_color,
         scrollbar_color: style.scrollbar_color,
@@ -7476,6 +7482,7 @@ pub(crate) struct Style {
     // horizontal and vertical
     pub border_spacing: (f32, f32),
     pub caption_bottom: bool,
+    pub empty_cells_hide: bool,
     pub table_fixed: bool,
     pub vertical_align: VerticalAlign,
     pub width: Length,
@@ -7840,6 +7847,7 @@ impl Style {
             backdrop_filter: None,
             border_spacing: parent_text.border_spacing,
             caption_bottom: parent_text.caption_bottom,
+            empty_cells_hide: parent_text.empty_cells_hide,
             table_fixed: false,
             vertical_align: VerticalAlign::Baseline,
             width: Length::Auto,
@@ -24539,6 +24547,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "border-collapse" => style.border_collapse = from.border_collapse,
         "border-spacing" => style.border_spacing = from.border_spacing,
         "caption-side" => style.caption_bottom = from.caption_bottom,
+        "empty-cells" => style.empty_cells_hide = from.empty_cells_hide,
         "accent-color" => style.accent_color = from.accent_color,
         "caret-color" => style.caret_color = from.caret_color,
         "scrollbar-color" => style.scrollbar_color = from.scrollbar_color,
@@ -25359,6 +25368,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "caption-side",
     "clear",
     "clip-path",
+    "empty-cells",
     "shape-outside",
     "shape-margin",
     "color",
@@ -26106,6 +26116,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "border-collapse" => (1, "collapse separate"),
         "box-sizing" => (1, "border-box content-box"),
         "caption-side" => (1, "bottom top"),
+        "empty-cells" => (1, "hide show"),
         "clear" => (1, "both inline-end inline-start left none right"),
         "flex-direction" => (1, "column column-reverse row row-reverse"),
         "flex-wrap" => (1, "balance nowrap wrap wrap-reverse"),
@@ -27737,6 +27748,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "caption-side" => style.caption_bottom = value.trim().eq_ignore_ascii_case("bottom"),
+        "empty-cells" => style.empty_cells_hide = value.trim().eq_ignore_ascii_case("hide"),
         "table-layout" => style.table_fixed = value.trim().eq_ignore_ascii_case("fixed"),
         "vertical-align" => {
             let value = value.trim().to_ascii_lowercase();
