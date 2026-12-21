@@ -4116,7 +4116,10 @@ impl ScriptRuntime {
     }
 
     fn image_data_value(&self, width: u32, height: u32, data: Value) -> Value {
-        let mut object = JsObject::with_class(ObjectClass::ImageData);
+        let mut object = JsObject::with_prototype(
+            Some(self.intrinsics.dom.prototype("ImageData")),
+            ObjectClass::ImageData,
+        );
         for (name, value) in [
             ("width", Value::Number(f64::from(width))),
             ("height", Value::Number(f64::from(height))),

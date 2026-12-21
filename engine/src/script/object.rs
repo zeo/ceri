@@ -1666,6 +1666,8 @@ pub(super) const JIT_FLAG_NO_PROTO_IC: u8 = 4;
 fn class_jit_flags(class: &ObjectClass) -> u8 {
     match class {
         ObjectClass::Ordinary => JIT_FLAG_ORDINARY,
+        // an ImageData keeps its fields as plain own properties
+        ObjectClass::ImageData => JIT_FLAG_ORDINARY,
         ObjectClass::Proxy(_) => JIT_FLAG_PROXY | JIT_FLAG_NO_PROTO_IC,
         ObjectClass::String(_)
         | ObjectClass::ArrayProto(_)
