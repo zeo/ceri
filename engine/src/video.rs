@@ -7344,8 +7344,7 @@ fn webm_block<'a>(
 }
 
 impl MediaSource {
-    // seconds of codec delay and the unshifted end of the last audio packet after discard padding
-    pub fn webm_audio_timing(&self) -> Option<(f64, f64)> {
+    fn webm_elements(&self) -> Option<Vec<EbmlElement<'_>>> {
         let Self::Bytes { body: bytes, .. } = self else {
             return None;
         };
@@ -7354,7 +7353,25 @@ impl MediaSource {
         }
         let top = iter_ebml_elements(bytes).ok()?;
         let segment = top.iter().find(|e| e.id == 0x18538067)?;
-        let elements = iter_ebml_elements(segment.body).ok()?;
+        iter_ebml_elements(segment.body).ok()
+    }
+
+    // a webm file with no declared duration needs the end of the decoded tracks
+    pub fn webm_duration(&self) -> Option<f64> {
+        let elements = self.webm_elements()?;
+        let mut header = WebmHeader::default();
+        header
+            .info(elements.iter().find(|e| e.id == 0x1549A966)?.body)
+            .ok()?;
+        Some(match header.duration_us() {
+            0 => f64::NAN,
+            us => us as f64 / 1e6,
+        })
+    }
+
+    // seconds of codec delay and the unshifted end of the last audio packet after discard padding
+    pub fn webm_audio_timing(&self) -> Option<(f64, f64)> {
+        let elements = self.webm_elements()?;
         let mut header = WebmHeader::default();
         header
             .info(elements.iter().find(|e| e.id == 0x1549A966)?.body)

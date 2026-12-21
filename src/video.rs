@@ -5683,6 +5683,8 @@ mod platform {
         object: MiniObject,
         pool: *mut c_void,
         pts: u64,
+        dts: u64,
+        duration: u64,
     }
 
     #[repr(C)]
@@ -5951,7 +5953,11 @@ mod platform {
             }
         }
 
-        fn duration(&self) -> f64 {
+        fn duration(&self, source: &MediaSource) -> f64 {
+            // during preroll gstreamer may only know the end of the packets queued so far
+            if let Some(duration) = source.webm_duration() {
+                return duration;
+            }
             let mut duration = 0;
             // SAFETY: the pipeline is alive until Drop
             let known = unsafe {
@@ -6012,10 +6018,10 @@ mod platform {
             Ok(())
         }
 
-        // the next sample's caps, time and bytes, none at the end
+        // the next sample's caps, time, duration and bytes, none at the end
         fn pull<T>(
             &self,
-            take: impl FnOnce(Object, Option<f64>, &[u8]) -> Result<T, String>,
+            take: impl FnOnce(Object, Option<f64>, Option<f64>, &[u8]) -> Result<T, String>,
         ) -> Result<Option<T>, String> {
             let gst = self.gst;
             let started = Instant::now();
@@ -6034,11 +6040,15 @@ mod platform {
                         } else {
                             let pts = (*buffer).pts;
                             let time = (pts != CLOCK_TIME_NONE).then(|| pts as f64 / NANOSECONDS);
+                            let duration = (*buffer).duration;
+                            let duration = (duration != CLOCK_TIME_NONE && duration > 0)
+                                .then(|| duration as f64 / NANOSECONDS);
                             let bytes = match map.size {
                                 0 => &[][..],
                                 size => std::slice::from_raw_parts(map.data, size),
                             };
-                            let taken = take((gst.gst_sample_get_caps)(sample), time, bytes);
+                            let taken =
+                                take((gst.gst_sample_get_caps)(sample), time, duration, bytes);
                             (gst.gst_buffer_unmap)(buffer, &mut map);
                             taken
                         };
@@ -6113,6 +6123,7 @@ mod platform {
         pipeline: Pipeline,
         info: MediaInfo,
         last: f64,
+        frame_duration: Option<f64>,
     }
 
     impl GstReader {
@@ -6122,7 +6133,7 @@ mod platform {
                 .negotiated(SIZE)
                 .ok_or("the media has no video stream gstreamer can decode")?;
             let info = MediaInfo {
-                duration: pipeline.duration(),
+                duration: pipeline.duration(source),
                 width,
                 height,
             };
@@ -6131,6 +6142,7 @@ mod platform {
                 pipeline,
                 info,
                 last: 0.0,
+                frame_duration: None,
             })
         }
     }
@@ -6140,6 +6152,10 @@ mod platform {
             self.info
         }
 
+        fn last_frame_duration(&self) -> Option<f64> {
+            self.frame_duration
+        }
+
         fn seek(&mut self, seconds: f64) -> Result<(), String> {
             self.pipeline.seek(seconds)
         }
@@ -6147,7 +6163,8 @@ mod platform {
         fn read(&mut self) -> Result<Option<VideoFrame>, String> {
             let gst = self.pipeline.gst;
             let last = &mut self.last;
-            self.pipeline.pull(|caps, time, bytes| {
+            self.pipeline.pull(|caps, time, duration, bytes| {
+                self.frame_duration = duration;
                 // SAFETY: the caps belong to the sample pull still holds
                 let (width, height) = unsafe { caps_fields(gst, caps, SIZE) }
                     .ok_or("gstreamer gave a frame without a size")?;
@@ -6178,6 +6195,32 @@ mod platform {
         }
     }
 
+    #[test]
+    fn gstreamer_uses_the_declared_duration_or_waits_for_the_last_sample() {
+        let source = |bytes: &'static [u8]| MediaSource::Bytes {
+            body: MediaBytes::Static(bytes),
+            mime_type: "video/webm".into(),
+        };
+        let declared = source(include_bytes!("../tests/fixtures/reel.webm"));
+        assert_eq!(GstReader::open(&declared).unwrap().info().duration, 1.0);
+        let stream = source(include_bytes!("../tests/fixtures/stream-av.webm"));
+        let mut video = GstReader::open(&stream).unwrap();
+        let mut audio = GstSound::open(&stream).unwrap();
+        assert!(video.info().duration.is_nan());
+        assert!(audio.info().duration.is_nan());
+        let mut end = 0.0;
+        while let Some(frame) = video.read().unwrap() {
+            end = frame.time + video.last_frame_duration().unwrap();
+        }
+        assert!((end - 0.3).abs() < 1e-6);
+        let mut frames = 0;
+        while let Some(chunk) = audio.read().unwrap() {
+            assert!((chunk.time - frames as f64 / 48_000.0).abs() < 1e-6);
+            frames += chunk.samples.len();
+        }
+        assert_eq!(frames, 15_048);
+    }
+
     pub(super) struct GstSound {
         pipeline: Pipeline,
         info: AudioInfo,
@@ -6195,7 +6238,7 @@ mod platform {
                 rate,
                 channels: u16::try_from(channels)
                     .map_err(|_| format!("the media's sound has {channels} channels"))?,
-                duration: pipeline.duration(),
+                duration: pipeline.duration(source),
             };
             pipeline.play()?;
             Ok(Self {
@@ -6219,13 +6262,15 @@ mod platform {
             let gst = self.pipeline.gst;
             let info = self.info;
             let next = &mut self.next;
-            self.pipeline.pull(|caps, time, bytes| {
+            self.pipeline.pull(|caps, time, _, bytes| {
                 // SAFETY: the caps belong to the sample pull still holds
                 let layout = unsafe { caps_fields(gst, caps, LAYOUT) };
                 if layout != Some((info.rate, u32::from(info.channels))) {
                     return Err("the media's sound changed its rate or channels".to_string());
                 }
-                let time = time.unwrap_or(*next);
+                let time = time
+                    .filter(|t| (*t - *next).abs() > 0.001_001)
+                    .unwrap_or(*next);
                 let samples: Vec<f32> = bytes
                     .as_chunks::<4>()
                     .0
@@ -10092,6 +10137,14 @@ mod platform {
                 #[cfg(target_pointer_width = "64")]
                 ReaderKind::Ffmpeg(video) => video.info(),
                 ReaderKind::Gstreamer(video) => video.info(),
+            }
+        }
+
+        fn last_frame_duration(&self) -> Option<f64> {
+            match &self.0 {
+                #[cfg(target_pointer_width = "64")]
+                ReaderKind::Ffmpeg(video) => video.last_frame_duration(),
+                ReaderKind::Gstreamer(video) => video.last_frame_duration(),
             }
         }
 
