@@ -37,6 +37,8 @@ pub(super) enum CssomMember {
     RuleMedia,
     RuleName,
     LayerNames,
+    ScopeStart,
+    ScopeEnd,
 }
 
 type RuleList = (ArrayHandle, Vec<(Rc<RuleState>, Value)>);
@@ -103,6 +105,8 @@ const RULE_KINDS: &[(&str, u16, &str)] = &[
     ("@supports", 12, "CSSSupportsRule"),
     ("@layer", 0, "CSSLayerBlockRule"),
     ("@container", 0, "CSSContainerRule"),
+    ("@scope", 0, "CSSScopeRule"),
+    ("@starting-style", 0, "CSSStartingStyleRule"),
     // never a rule's name, which stops at a semicolon; rule_kind picks it for a bare @layer list
     ("@layer;", 0, "CSSLayerStatementRule"),
 ];
@@ -132,6 +136,36 @@ fn rule_prelude(text: &str) -> String {
         .split_once(char::is_whitespace)
         .map_or("", |(_, rest)| rest);
     after.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// the scoping root and limit of an @scope prelude such as "(.card) to (.content)"
+fn scope_limits(prelude: &str) -> (Option<String>, Option<String>) {
+    let bracketed = |text: &str| -> Option<(String, String)> {
+        let inner = text.trim_start().strip_prefix('(')?;
+        let mut depth = 1;
+        let close = inner.char_indices().find_map(|(index, character)| {
+            match character {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(index)
+        })?;
+        Some((
+            inner[..close].trim().to_string(),
+            inner[close + 1..].to_string(),
+        ))
+    };
+    let (start, rest) = match bracketed(prelude) {
+        Some((start, rest)) => (Some(start), rest),
+        None => (None, prelude.to_string()),
+    };
+    let end = rest
+        .trim_start()
+        .strip_prefix("to")
+        .and_then(bracketed)
+        .map(|(end, _)| end);
+    (start, end)
 }
 
 // the top-level rules of a sheet's text: comments dropped, each rule through its closing
@@ -369,6 +403,18 @@ pub(super) fn create(
         }
     }
     globals.push(("CSSRule", Value::Object(rule_constructor)));
+    let grouping = plain(&rule);
+    accessor(&grouping, "cssRules", M::GroupRules, None);
+    let condition = plain(&grouping);
+    accessor(&condition, "conditionText", M::ConditionText, None);
+    for (interface, prototype) in [
+        ("CSSGroupingRule", &grouping),
+        ("CSSConditionRule", &condition),
+    ] {
+        tag(prototype, interface);
+        let constructor = build.constructor(native(M::RuleConstructor), interface, 0, prototype);
+        globals.push((interface, Value::Object(constructor)));
+    }
     let mut rules = Vec::new();
     let mut made: Vec<&str> = Vec::new();
     for &(_, _, interface) in RULE_KINDS {
@@ -376,19 +422,16 @@ pub(super) fn create(
             continue;
         }
         made.push(interface);
-        let prototype = plain(&rule);
+        let prototype = plain(match interface {
+            "CSSMediaRule" | "CSSSupportsRule" | "CSSContainerRule" => &condition,
+            "CSSLayerBlockRule" | "CSSScopeRule" | "CSSStartingStyleRule" => &grouping,
+            _ => &rule,
+        });
         let members: &[(&str, M)] = match interface {
             "CSSStyleRule" => &[("selectorText", M::RuleSelector), ("style", M::RuleStyle)],
-            "CSSMediaRule" => &[
-                ("cssRules", M::GroupRules),
-                ("conditionText", M::ConditionText),
-                ("media", M::RuleMedia),
-            ],
-            "CSSSupportsRule" | "CSSContainerRule" => &[
-                ("cssRules", M::GroupRules),
-                ("conditionText", M::ConditionText),
-            ],
-            "CSSLayerBlockRule" => &[("cssRules", M::GroupRules), ("name", M::RuleName)],
+            "CSSMediaRule" => &[("media", M::RuleMedia)],
+            "CSSLayerBlockRule" => &[("name", M::RuleName)],
+            "CSSScopeRule" => &[("start", M::ScopeStart), ("end", M::ScopeEnd)],
             "CSSKeyframesRule" => &[("name", M::RuleName)],
             "CSSLayerStatementRule" => &[("nameList", M::LayerNames)],
             _ => &[],
@@ -749,6 +792,8 @@ impl ScriptRuntime {
                 | M::RuleMedia
                 | M::RuleName
                 | M::LayerNames
+                | M::ScopeStart
+                | M::ScopeEnd
         ) {
             let rule = match &this {
                 Value::Object(object) => match &object.borrow().class {
@@ -781,6 +826,15 @@ impl ScriptRuntime {
                     })
                     .clone(),
                 M::ConditionText | M::RuleName => Value::String(rule_prelude(rule.text()).into()),
+                M::ScopeStart | M::ScopeEnd => {
+                    let (start, end) = scope_limits(&rule_prelude(rule.text()));
+                    let limit = if matches!(member, M::ScopeStart) {
+                        start
+                    } else {
+                        end
+                    };
+                    limit.map_or(Value::Null, |limit| Value::String(limit.into()))
+                }
                 M::RuleMedia => {
                     let text = rule_prelude(rule.text());
                     let length = text
@@ -1108,6 +1162,36 @@ mod tests {
             Some(
                 "5|true|base+theme|true|base|2|.a|true|(min-width: 1px)|(min-width: 1px)|1|.b|true|(display: grid)|.c|true|false|1|true|spin"
             )
+        );
+    }
+
+    #[test]
+    fn scope_and_starting_style_rules_reflect_their_limits_and_rules() {
+        let document = Document::parse_markup(
+            r#"<html><head><style id="s">@scope (.s) to (.e > p) { .t { height: 1px } } @scope to (.x) { i { color: red } } @starting-style { .u { height: 1px } .v { height: 2px } } @media print { .w { color: red } }</style></head><body><p id="out"></p></body></html>"#,
+        )
+        .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const r = document.getElementById("s").sheet.cssRules;
+                document.getElementById("out").textContent = [
+                    r[0] instanceof CSSScopeRule, r[0].start, r[0].end, r[0].cssRules[0].selectorText,
+                    r[1].start === null ? "" : "start", r[1].end,
+                    r[2] instanceof CSSStartingStyleRule, r[2].cssRules.length,
+                    [r[0], r[2], r[3]].every((rule) => rule instanceof CSSGroupingRule),
+                    r[3] instanceof CSSConditionRule, r[0] instanceof CSSConditionRule,
+                    Object.getOwnPropertyNames(CSSMediaRule.prototype).includes("cssRules"),
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("true|.s|.e > p|.t||.x|true|2|true|true|false|false")
         );
     }
 

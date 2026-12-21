@@ -583,7 +583,7 @@ pub(crate) fn supports(text: &str) -> bool {
             .strip_prefix("selector(")
             .and_then(|rest| rest.strip_suffix(')'))
         {
-            return Some(crate::css::Selector::parse_list(selector).is_ok());
+            return Some(crate::css::parses_complex_selector(selector));
         }
         let (property, value) = leaf.split_once(':')?;
         Some(crate::css::supports_declaration(
@@ -632,6 +632,10 @@ mod tests {
         assert!(supports("(display: contents)"));
         assert!(!supports("(colour: red)"));
         assert!(supports("selector(a > b) or (display: nonsense)"));
+        assert!(
+            supports("selector(&)") && supports("selector(.a &)") && supports("selector(& .b)")
+        );
+        assert!(!supports("selector(.a, .b)") && supports("selector(:is(.a, .b))"));
         assert!(supports(
             "(font-variant-numeric: tabular-nums slashed-zero) and (font-kerning: none)"
         ));

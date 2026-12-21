@@ -24160,6 +24160,13 @@ fn parse_scope_body(
     Ok(())
 }
 
+// whether one complex selector parses as a style rule's would, where a top-level & stands for
+// :scope; @supports selector() takes no list
+pub(crate) fn parses_complex_selector(text: &str) -> bool {
+    split_selector_list(text).is_ok_and(|parts| parts.len() == 1)
+        && Selector::parse_list(&nest_selector(text, None)).is_ok()
+}
+
 // a nested selector refers to its parent through &, or is a descendant of it; top-level & means :where(:scope)
 fn nest_selector(header: &str, parent: Option<&str>) -> String {
     let Ok(parts) = split_selector_list(header) else {
