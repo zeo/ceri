@@ -10740,6 +10740,35 @@ r.join('|')"#
     }
 
     #[test]
+    fn defined_matches_built_in_and_constructed_elements_and_restyles_on_upgrade() {
+        let resources = bundle(
+            r#"<style>body { margin: 0 } :not(:defined) { display: block; height: 7px }</style><x-a id="a"></x-a><x-b id="b"></x-b><div id="d"></div><x-e id="e"></x-e><script>
+            customElements.define("x-b", class extends HTMLElement {});
+            customElements.define("x-e", class extends HTMLElement { constructor() { super(); throw new Error("no"); } });
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser
+            .evaluate_script(
+                r#"const $ = (id) => document.getElementById(id);
+                const defined = (element) => element.matches(":defined");
+                const seen = [defined($("a")), defined($("b")), defined($("d")), defined($("e")), $("a").offsetHeight];
+                const early = document.createElement("x-c");
+                seen.push(defined(early));
+                customElements.define("x-c", class extends HTMLElement {});
+                customElements.upgrade(early);
+                customElements.define("x-a", class extends HTMLElement {});
+                seen.push(defined(early), defined($("a")), $("a").offsetHeight, $("e").offsetHeight);
+                seen.join(" ")"#,
+            )
+            .expect("script should run");
+        assert_eq!(read, "false true true false 7 false true true 0 7");
+    }
+
+    #[test]
     fn a_custom_state_added_by_a_timer_or_a_click_repaints_its_element() {
         let resources = bundle(
             r#"<style>body { margin: 0 } x-s { display: block; width: 20px; height: 20px; background: rgb(255, 0, 0) } x-s:state(on) { background: rgb(0, 200, 0) } x-s:state(off) { background: rgb(0, 0, 255) }</style><x-s id="s"></x-s><script>

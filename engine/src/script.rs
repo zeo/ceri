@@ -138,6 +138,7 @@ use realm::{Intrinsics, Native, create_intrinsics};
 
 pub use bridge::HostBridge;
 pub(crate) use canvas::{base64, canvas_size};
+pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
 pub(crate) use geometry::LayoutInputs;
@@ -1781,6 +1782,9 @@ pub struct ScriptRuntime {
     custom_definitions: Vec<custom::Definition>,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
+    // counts changes to custom_states, which keys the set :defined reads
+    custom_version: u64,
+    custom_elements: RefCell<Option<(u64, Shared<BTreeSet<NodeId>>)>>,
     // what attachInternals gave each custom element
     internals: HashMap<NodeId, internals::Internals>,
     // the form owner and disabled state last told to each form-associated custom element
@@ -3223,6 +3227,8 @@ impl ScriptRuntime {
             observing_mutations: false,
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
+            custom_version: 0,
+            custom_elements: RefCell::new(None),
             internals: HashMap::default(),
             form_reported: HashMap::default(),
             when_defined: HashMap::default(),
@@ -3640,6 +3646,7 @@ impl ScriptRuntime {
             self.held_targets.remove(&animation);
         }
         self.custom_states.retain(|node, _| !gone(*node));
+        self.custom_version += 1;
         self.internals.retain(|node, _| !gone(*node));
         self.form_reported.retain(|node, _| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
@@ -4992,6 +4999,22 @@ impl ScriptRuntime {
         }
     }
 
+    fn constructed_custom_elements(&self) -> Shared<BTreeSet<NodeId>> {
+        if self.custom_states.is_empty() {
+            return Shared::default();
+        }
+        let mut cached = self.custom_elements.borrow_mut();
+        match cached.as_ref() {
+            Some((version, elements)) if *version == self.custom_version => elements.clone(),
+            _ => {
+                let elements =
+                    Shared::from_value(self.custom_states.keys().copied().collect::<BTreeSet<_>>());
+                *cached = Some((self.custom_version, elements.clone()));
+                elements
+            }
+        }
+    }
+
     pub(crate) fn style_state(&self, hovered_path: Option<NodeId>) -> StyleState {
         let scroll_offsets = if self.scroll_offsets.is_empty() {
             Shared::default()
@@ -5120,6 +5143,7 @@ impl ScriptRuntime {
             (checked, unchecked)
         });
         state.disabled = self.disabled_controls(&controls[1]);
+        state.custom_elements = self.constructed_custom_elements();
         if self.has_form_associated() {
             self.add_form_associated_state(&mut state);
         }
@@ -20956,6 +20980,8 @@ impl ScriptRuntime {
             observing_mutations: _,
             custom_definitions: _,
             custom_states: _,
+            custom_version: _,
+            custom_elements: _,
             internals: _,
             form_reported: _,
             when_defined: _,

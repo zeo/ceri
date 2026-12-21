@@ -2823,6 +2823,7 @@ struct Matching {
     indeterminate: Shared<BTreeSet<NodeId>>,
     custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
     custom_validity: Shared<BTreeMap<NodeId, bool>>,
+    custom_elements: Shared<BTreeSet<NodeId>>,
     control_values: Shared<BTreeMap<NodeId, String>>,
     // what each of the sheets' media query lists answers, which is all of the viewport a
     // cascade reads
@@ -2900,7 +2901,8 @@ impl Matching {
             ),
             (
                 self.custom_states != other.custom_states
-                    || self.custom_validity != other.custom_validity,
+                    || self.custom_validity != other.custom_validity
+                    || self.custom_elements != other.custom_elements,
                 "kept: cascades dropped by custom states",
             ),
             (
@@ -2957,6 +2959,11 @@ impl Matching {
             indeterminate: state.indeterminate.clone(),
             custom_states: state.custom_states.clone(),
             custom_validity: state.custom_validity.clone(),
+            custom_elements: if sheet.reads_defined {
+                state.custom_elements.clone()
+            } else {
+                Shared::default()
+            },
             control_values: state.control_values.clone(),
             media: with_user_agent_sheet(|ua| {
                 sheet
@@ -4774,6 +4781,9 @@ pub(crate) struct StyleState {
     pub(crate) indeterminate: Shared<BTreeSet<NodeId>>,
     // the custom states script gave custom elements, which :state() matches
     pub(crate) custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
+    // custom elements that were constructed, which :defined matches among those with a custom
+    // element name
+    pub(crate) custom_elements: Shared<BTreeSet<NodeId>>,
     // whether each form-associated custom element barred from nothing is valid
     pub(crate) custom_validity: Shared<BTreeMap<NodeId, bool>>,
     // popovers on show, which sit in the top layer too
@@ -4861,6 +4871,7 @@ impl StyleState {
             && self.indeterminate == other.indeterminate
             && self.custom_states == other.custom_states
             && self.custom_validity == other.custom_validity
+            && self.custom_elements == other.custom_elements
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.scroll_offsets == other.scroll_offsets
@@ -4896,6 +4907,7 @@ impl StyleState {
             && self.indeterminate == other.indeterminate
             && self.custom_states == other.custom_states
             && self.custom_validity == other.custom_validity
+            && self.custom_elements == other.custom_elements
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.control_values == other.control_values
@@ -4932,6 +4944,7 @@ impl StyleState {
             && self.indeterminate == other.indeterminate
             && self.custom_states == other.custom_states
             && self.custom_validity == other.custom_validity
+            && self.custom_elements == other.custom_elements
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.scroll_offsets == other.scroll_offsets
@@ -8001,6 +8014,8 @@ pub struct Stylesheet {
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
+    // whether a selector reads :defined, which a custom element's upgrade changes
+    reads_defined: bool,
     // whether any rule declaring a custom property reads text nodes or the style attribute
     custom_props_read_unversioned: bool,
     // how far a write can move which elements the rules declaring custom properties match
@@ -8378,6 +8393,10 @@ fn next_identity() -> u64 {
 
 fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
     all_rule_selectors(rules, scope_chains).any(Selector::reads_unversioned)
+}
+
+fn reads_defined(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
+    all_rule_selectors(rules, scope_chains).any(Selector::mentions_defined)
 }
 
 // how far past an element's own subtree a change to its attributes can restyle, so a layout
@@ -10577,6 +10596,7 @@ impl Stylesheet {
             has_anchors: has_anchors(&rules, &scope_chains),
             media: media_lists(&rules),
             reads_unversioned: reads_unversioned(&rules, &scope_chains),
+            reads_defined: reads_defined(&rules, &scope_chains),
             custom_props_read_unversioned,
             custom_props_reach,
             reach: selector_reach(&rules, &scope_chains),
@@ -18230,6 +18250,15 @@ impl Selector {
         })
     }
 
+    fn mentions_defined(&self) -> bool {
+        self.parts.iter().any(|part| {
+            part.compound.pseudo_classes.iter().any(|class| {
+                matches!(class, PseudoClass::Defined)
+                    || class.inner().into_iter().any(Selector::mentions_defined)
+            })
+        })
+    }
+
     fn mentions_hover(&self) -> bool {
         self.parts.iter().any(|part| {
             part.compound.pseudo_classes.iter().any(|class| {
@@ -18578,7 +18607,11 @@ impl PseudoClass {
                         && control_constraint_valid(element, document, node, state)
                             == Some(want_valid))
             }
-            Self::Defined => true,
+            Self::Defined => {
+                element.namespace != crate::dom::Namespace::Html
+                    || !crate::script::valid_custom_element_name(&element.name)
+                    || state.custom_elements.contains(&node)
+            }
             Self::Modal => {
                 state.top_layer.contains(&node)
                     && !state.popovers.contains(&node)

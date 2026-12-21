@@ -54,7 +54,7 @@ const RESERVED: &[&str] = &[
     "missing-glyph",
 ];
 
-fn valid_custom_element_name(name: &str) -> bool {
+pub(crate) fn valid_custom_element_name(name: &str) -> bool {
     name.starts_with(|first: char| first.is_ascii_lowercase())
         && name.contains('-')
         && !name.chars().any(|character| character.is_ascii_uppercase())
@@ -342,6 +342,7 @@ impl ScriptRuntime {
             .borrow_mut()
             .set_prototype(Some(prototype));
         self.custom_states.insert(node, index);
+        self.custom_version += 1;
         Ok(self.node_value(node))
     }
 
@@ -392,10 +393,12 @@ impl ScriptRuntime {
         self.custom_definitions[index].construction_stack.pop();
         if let Err(error) = constructed {
             self.custom_states.remove(&node);
+            self.custom_version += 1;
             self.report_exception(error);
             return Ok(());
         }
         self.custom_states.insert(node, index);
+        self.custom_version += 1;
         let attributes = self
             .document
             .borrow()
