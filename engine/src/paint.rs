@@ -7405,6 +7405,19 @@ fn edge_colors(color: Color) -> (Color, Color) {
     (lit, scaled(color, (brightest - 0.33).max(0.0) / brightest))
 }
 
+// the gap that fits whole dashes along a side with one at each end, of the two dash counts
+// around the usual gap the one whose gap is nearest it, as chromium picks
+fn fitted_gap(length: f32, dash: f32, usual: f32) -> f32 {
+    let fewer = ((length + usual) / (dash + usual)).floor();
+    let gap = |dashes: f32| (length - dashes * dash) / (dashes - 1.0);
+    let more = gap(fewer + 1.0);
+    if fewer >= 2.0 && (more <= 0.0 || (gap(fewer) - usual).abs() < (more - usual).abs()) {
+        gap(fewer)
+    } else {
+        more
+    }
+}
+
 // the color and pattern coverage a border style gives one pixel of a side
 fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot) -> (Color, f32) {
     let BorderSpot {
@@ -7431,29 +7444,18 @@ fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot)
             if length <= dash * 2.0 {
                 return (color, 1.0);
             }
-            // whole dashes fit the side, with one at each end, and the count whose gap is
-            // nearest the usual one wins
-            let usual = width * gap_ratio;
-            let fewer = ((length + usual) / (dash + usual)).floor();
-            let gap = |dashes: f32| (length - dashes * dash) / (dashes - 1.0);
-            let more = gap(fewer + 1.0);
-            let gap = if fewer >= 2.0
-                && (more <= 0.0 || (gap(fewer) - usual).abs() < (more - usual).abs())
-            {
-                gap(fewer)
-            } else {
-                more
-            };
-            let period = dash + gap;
+            let period = dash + fitted_gap(length, dash, width * gap_ratio);
             let phase = along.rem_euclid(period);
             let coverage = ((dash - phase + 0.5).clamp(0.0, 1.0) * (phase + 0.5).clamp(0.0, 1.0))
                 .max((phase - period + 0.5).clamp(0.0, 1.0));
             (color, coverage)
         }
         BorderStyle::Dotted if width >= 2.0 => {
-            let dots = (length / (width * 2.0)).round().max(1.0);
-            let period = length / dots;
-            let dot = (along / period).floor() * period + period / 2.0;
+            if length <= width * 2.0 {
+                return (color, 1.0);
+            }
+            let period = width + fitted_gap(length, width, width);
+            let dot = (along / period).floor() * period + width / 2.0;
             let distance = ((along - dot).powi(2) + (across - width / 2.0).powi(2)).sqrt();
             (color, (width / 2.0 - distance + 0.5).clamp(0.0, 1.0))
         }
@@ -16543,6 +16545,17 @@ mod tests {
             [1.0, 4.0, 6.5].map(|along| covered(1.0, 40.0, along)),
             [1.0, 0.0, 1.0]
         );
+        // three 10px dots 5px apart fill a 40px side, where rounding to two would leave 20
+        let dotted = |along: f32| {
+            let spot = BorderSpot {
+                along,
+                across: 5.0,
+                width: 10.0,
+                length: 40.0,
+            };
+            border_pixel(BorderStyle::Dotted, Color::BLACK, 0, spot).1
+        };
+        assert_eq!([5.0, 12.5, 20.0, 35.0].map(dotted), [1.0, 0.0, 1.0, 1.0]);
     }
     #[test]
     fn shadows_fill_by_rows_as_they_do_pixel_by_pixel() {
