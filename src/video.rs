@@ -10918,6 +10918,60 @@ mod tests {
     }
 
     #[test]
+    fn desktop_hls_keeps_the_seek_target_and_sound_when_a_variant_breaks() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = br#"<video id="v"></video><script>
+            const v = document.getElementById('v');
+            const ctx = document.createElement('canvas').getContext('2d');
+            v.onerror = () => console.log('failed:' + v.error.code);
+            v.onloadeddata = () => {
+                console.log('start:' + v.buffered.end(0));
+                v.currentTime = 0.7;
+            };
+            v.onseeking = () => console.log('seek');
+            v.onseeked = () => {
+                ctx.drawImage(v, 0, 0);
+                console.log('landed:' + [v.currentTime, ctx.getImageData(20, 20, 1, 1).data[2] > 180]);
+                v.play();
+            };
+            v.onended = () => console.log('end:' + v.currentTime);
+            v.src = '/main.m3u8';
+        </script>"#;
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000\nfirst.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nbackup.m3u8";
+        let first = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\n#EXT-X-BYTERANGE:3948@0\nclip.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:0.5,\nmissing.ts\n#EXT-X-ENDLIST";
+        let backup = first.replace("missing.ts", "#EXT-X-BYTERANGE:4700@3948\nclip.ts");
+        resources
+            .insert("/index.html", "text/html", page.to_vec())
+            .unwrap();
+        for (path, list) in [
+            ("/main.m3u8", master),
+            ("/first.m3u8", first),
+            ("/backup.m3u8", &backup),
+        ] {
+            resources
+                .insert(
+                    path,
+                    "application/vnd.apple.mpegurl",
+                    list.as_bytes().to_vec(),
+                )
+                .unwrap();
+        }
+        resources
+            .insert(
+                "/clip.ts",
+                "video/mp2t",
+                include_bytes!("../tests/fixtures/transport.ts").to_vec(),
+            )
+            .unwrap();
+        let (logs, peak) = play_media_page(resources);
+        assert_eq!(logs, ["start:0.5", "seek", "landed:0.7,true", "end:1"]);
+        assert!(peak > 0.06, "missing AAC tone after switching: {peak}");
+    }
+
+    #[test]
     fn desktop_hls_restarts_the_transport_clock_and_sound_at_a_discontinuity() {
         if host_lacks_codecs() {
             return;

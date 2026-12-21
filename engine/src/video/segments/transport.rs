@@ -325,6 +325,10 @@ fn dimensions(sps: &[u8]) -> Option<(u32, u32)> {
 }
 
 impl Transport {
+    pub(crate) fn sync_clock(&mut self, other: &Self) {
+        self.zero = other.zero;
+    }
+
     pub(crate) fn with_tables(data: &[u8]) -> Option<Self> {
         let data = packets(data)?;
         Some(Self {
@@ -574,6 +578,9 @@ mod tests {
         assert_eq!(transport.time(WRAP - 45_000, 0), 0);
         assert_eq!(transport.time(0, 500_000), 500_000);
         assert_eq!(transport.time(WRAP - 9_000, 0), 400_000);
+        let mut alternate = Transport::default();
+        alternate.sync_clock(&transport);
+        assert_eq!(alternate.time(0, 0), 500_000);
     }
 
     #[test]
