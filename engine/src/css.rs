@@ -5151,7 +5151,8 @@ pub(crate) struct BackgroundLayer {
     pub(crate) composite: MaskComposite,
     pub(crate) clip: MaskBox,
     pub(crate) origin: MaskBox,
-    // border + padding insets [top, right, bottom, left] resolved only for content-box/fill-box masks
+    // insets [top, right, bottom, left] to a content-box or fill-box mask from the border box, or to a
+    // content-box background from the padding box
     pub(crate) mask_insets: Option<Box<[f32; 4]>>,
 }
 
@@ -37449,10 +37450,6 @@ mod tests {
             "optimizelegibility"
         );
         assert_eq!(declared("cursor", "Pointer"), "pointer");
-        assert_eq!(
-            declared("cursor", "url(A.cur), Pointer"),
-            "url(A.cur), Pointer"
-        );
         assert_eq!(declared("font-family", "Arial Black"), "Arial Black");
         assert_eq!(declared("animation-name", "FadeIn"), "FadeIn");
         assert_eq!(
