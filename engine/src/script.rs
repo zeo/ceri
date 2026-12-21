@@ -1827,6 +1827,8 @@ pub struct ScriptRuntime {
     // scrolled by script since the last frame, to be told of it once
     scrolled: Vec<NodeId>,
     smooth_scrolls: HashMap<NodeId, SmoothScroll>,
+    // scrolled by script to where it was going, told of it after the frame's scroll events
+    scroll_ended: Vec<NodeId>,
     // document.cookie's name, value and expiry time, kept for the page's lifetime
     cookies: Vec<(String, String, Option<f64>)>,
     viewport: ViewportMetrics,
@@ -3270,6 +3272,7 @@ impl ScriptRuntime {
             scroll_offsets: BTreeMap::new(),
             scrolled: Vec::new(),
             smooth_scrolls: HashMap::default(),
+            scroll_ended: Vec::new(),
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
             canvas_pictures: HashMap::default(),
@@ -5370,20 +5373,33 @@ impl ScriptRuntime {
             self.start_smooth_scroll(node, offset);
         } else if self.set_scroll_offset(node, offset) {
             self.report_scroll(node);
+            self.report_scroll_end(node);
         } else {
             self.smooth_scrolls.remove(&node);
         }
     }
 
-    // the page's scroll-behavior is its root element's
+    // the page's scroll-behavior is its root element's; most pages never set it, and asking
+    // for a computed style after each scroll would cost those pages a style pass
     fn scrolls_smoothly(&mut self, scroller: NodeId) -> bool {
+        let Some(inputs) = self.layout_inputs.clone() else {
+            return false;
+        };
+        self.refresh_stylesheet();
         let element = {
             let document = self.document.borrow();
-            if scroller == document.root() {
+            let element = if scroller == document.root() {
                 document.document_element()
             } else {
                 Some(scroller)
-            }
+            };
+            element.filter(|&element| {
+                inputs.borrow().stylesheet.declares_scroll_behavior()
+                    || (document.element(element))
+                        .and_then(|element| element.attr("style"))
+                        .is_some_and(|style| style.contains("scroll-behavior"))
+                    || crate::css::is_shadow_participant(&document, element)
+            })
         };
         element.is_some_and(|element| {
             self.with_computed_styles(Some(element), |stylesheet, document, state| {
@@ -5429,12 +5445,14 @@ impl ScriptRuntime {
             let progress = (elapsed / scroll.duration.max(1) as f32).min(1.0);
             // ease in and out
             let eased = progress * progress * (3.0 - 2.0 * progress);
+            let scale = self.viewport.device_pixel_ratio;
+            let along = |from: f32, to: f32| ((from + (to - from) * eased) * scale).round() / scale;
             let at = if progress >= 1.0 {
                 scroll.to
             } else {
                 (
-                    scroll.from.0 + (scroll.to.0 - scroll.from.0) * eased,
-                    scroll.from.1 + (scroll.to.1 - scroll.from.1) * eased,
+                    along(scroll.from.0, scroll.to.0),
+                    along(scroll.from.1, scroll.to.1),
                 )
             };
             if self.set_scroll_offset(node, at) {
@@ -5442,6 +5460,8 @@ impl ScriptRuntime {
             }
             if progress < 1.0 {
                 self.smooth_scrolls.insert(node, scroll);
+            } else {
+                self.report_scroll_end(node);
             }
         }
         if !self.smooth_scrolls.is_empty() {
@@ -5471,6 +5491,12 @@ impl ScriptRuntime {
         }
     }
 
+    fn report_scroll_end(&mut self, node: NodeId) {
+        if !self.scroll_ended.contains(&node) {
+            self.scroll_ended.push(node);
+        }
+    }
+
     fn report_scroll(&mut self, node: NodeId) {
         if self.scrolled.contains(&node) {
             return;
@@ -5489,10 +5515,14 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn dispatch_scroll(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        self.dispatch_scroll_event(node, "scroll")
+    }
+
+    fn dispatch_scroll_event(&mut self, node: NodeId, kind: &str) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         // the page's own scrolling goes on from the document to the window
         let bubbles = node == self.document.borrow().root();
-        let event = self.new_event("Event", "scroll".to_string(), bubbles, false, false, true);
+        let event = self.new_event("Event", kind.to_string(), bubbles, false, false, true);
         self.dispatch(&event, ListenerTarget::Node(node))?;
         self.drain_microtasks()
     }
@@ -6066,6 +6096,9 @@ impl ScriptRuntime {
             if let TaskKind::Scroll = task.kind {
                 for node in std::mem::take(&mut self.scrolled) {
                     self.dispatch_scroll(node)?;
+                }
+                for node in std::mem::take(&mut self.scroll_ended) {
+                    self.dispatch_scroll_event(node, "scrollend")?;
                 }
                 executed += 1;
                 continue;
@@ -21133,6 +21166,7 @@ impl ScriptRuntime {
             scroll_offsets: _,
             scrolled: _,
             smooth_scrolls: _,
+            scroll_ended: _,
             cookies: _,
             viewport: _,
             canvas_contexts: _,

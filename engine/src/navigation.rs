@@ -9265,18 +9265,22 @@ r.join('|')"#
         assert_eq!(
             read(
                 &mut browser,
-                "window.events = 0; addEventListener('scroll', () => events++); scrollTo({top: 1000, behavior: 'smooth'}); scrollY"
+                "window.events = 0; window.ends = 0; addEventListener('scroll', () => events++); addEventListener('scrollend', () => ends++); scrollTo({top: 1000, behavior: 'smooth'}); scrollY"
             ),
             "0"
         );
         browser.advance_time(100).expect("time should pass");
         let partway: f64 = read(&mut browser, "scrollY").parse().unwrap();
         assert!(partway > 0.0 && partway < 1000.0, "{partway}");
+        assert_eq!(read(&mut browser, "ends"), "0");
         browser.advance_time(1000).expect("time should pass");
         assert_eq!(
-            read(&mut browser, "scrollY + ',' + (events > 5)"),
-            "1000,true"
+            read(&mut browser, "scrollY + ',' + (events > 5) + ',' + ends"),
+            "1000,true,1"
         );
+        read(&mut browser, "scrollTo(0, 1000); scrollTo(0, 400)");
+        browser.advance_time(100).expect("time should pass");
+        assert_eq!(read(&mut browser, "ends"), "2");
         assert_eq!(
             read(
                 &mut browser,
@@ -9300,8 +9304,28 @@ r.join('|')"#
             ),
             "10"
         );
+        assert_eq!(
+            read(
+                &mut browser,
+                "const host = document.body.appendChild(document.createElement('div')); host.attachShadow({mode: 'open'}).innerHTML = '<style>#s { height: 100px; overflow: auto; scroll-behavior: smooth } #s div { height: 1000px }</style><div id=s><div></div></div>'; const s = host.shadowRoot.getElementById('s'); s.scrollTop = 300; window.shadowScroller = s; s.scrollTop"
+            ),
+            "0"
+        );
+        assert_eq!(
+            read(
+                &mut browser,
+                "const outer = document.body.appendChild(document.createElement('div')); outer.attachShadow({mode: 'open'}).innerHTML = '<style>:host { display: block; height: 100px; overflow: auto; scroll-behavior: smooth }</style><slot></slot>'; outer.innerHTML = '<div style=\"height: 1000px\"></div>'; outer.scrollTop = 300; window.hostScroller = outer; outer.scrollTop"
+            ),
+            "0"
+        );
         browser.advance_time(1000).expect("time should pass");
-        assert_eq!(read(&mut browser, "scrollY"), "10");
+        assert_eq!(
+            read(
+                &mut browser,
+                "[scrollY, shadowScroller.scrollTop, hostScroller.scrollTop].join()"
+            ),
+            "10,300,300"
+        );
     }
 
     #[test]

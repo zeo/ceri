@@ -8005,6 +8005,7 @@ pub struct Stylesheet {
     has_container_units: bool,
     has_style_container_queries: bool,
     has_auto_content_visibility: bool,
+    declares_scroll_behavior: bool,
     has_logical_properties: bool,
     has_bidi_properties: bool,
     has_generated_content: bool,
@@ -10562,6 +10563,9 @@ impl Stylesheet {
                 .iter()
                 .any(|declaration| declaration.property == "content-visibility")
         });
+        let declares_scroll_behavior = rules.iter().any(|rule| {
+            (rule.declarations.iter()).any(|declaration| declaration.property == "scroll-behavior")
+        });
         let writing_rules: Vec<usize> = rules
             .iter()
             .enumerate()
@@ -10630,6 +10634,7 @@ impl Stylesheet {
             has_container_units,
             has_style_container_queries,
             has_auto_content_visibility,
+            declares_scroll_behavior,
             has_logical_properties,
             has_bidi_properties,
             has_generated_content,
@@ -12407,6 +12412,10 @@ impl Stylesheet {
 
     pub(crate) fn has_auto_content_visibility(&self) -> bool {
         self.has_auto_content_visibility
+    }
+
+    pub(crate) fn declares_scroll_behavior(&self) -> bool {
+        self.declares_scroll_behavior
     }
 
     pub(crate) fn style_for(&self, context: StyleContext<'_>) -> Style {
@@ -16035,7 +16044,7 @@ fn push_rule_declarations<'a>(
 
 // compares declarations across shadow encapsulation contexts per css cascading 4
 #[inline]
-fn is_shadow_participant(document: &Document, node: NodeId) -> bool {
+pub(crate) fn is_shadow_participant(document: &Document, node: NodeId) -> bool {
     document.has_shadow_roots()
         && (document.shadow_root(node).is_some()
             || document.assigned_slot(node).is_some()
