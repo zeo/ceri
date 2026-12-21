@@ -207,6 +207,8 @@ pub struct LayoutBox {
     // the backgrounds show only through the glyphs of the box and its subtree
     pub(crate) background_clip_text: bool,
     pub(crate) object_fit: crate::css::ObjectFit,
+    // a picture it draws, scaled, takes the nearest texel
+    pub(crate) pixelated: bool,
     pub(crate) object_position: Option<Box<(crate::css::Length, crate::css::Length)>>,
     // in the top layer, as a modal dialog and its backdrop are
     pub(crate) top_layer: bool,
@@ -357,6 +359,7 @@ impl Clone for LayoutBox {
             masks: clone_vec_fast(&self.masks),
             background_clip_text: self.background_clip_text,
             object_fit: self.object_fit,
+            pixelated: self.pixelated,
             object_position: self.object_position.clone(),
             top_layer: self.top_layer,
             transform: self.transform.clone(),
@@ -2552,6 +2555,7 @@ pub fn layout_with_state(
         masks: Vec::new(),
         background_clip_text: false,
         object_fit: crate::css::ObjectFit::Fill,
+        pixelated: false,
         object_position: None,
         top_layer: false,
         transform: None,
@@ -5207,6 +5211,7 @@ fn make_vt_box(
         backgrounds: style.layers(),
         masks: style.mask_layers(),
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         radii,
         opacity,
@@ -11800,6 +11805,7 @@ fn layout_skipped_element_box(
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -12173,6 +12179,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -12417,6 +12424,7 @@ fn anonymous_box(
         masks: Vec::new(),
         background_clip_text: false,
         object_fit: crate::css::ObjectFit::Fill,
+        pixelated: false,
         object_position: None,
         top_layer: false,
         transform: None,
@@ -14149,6 +14157,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -15317,6 +15326,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -16583,6 +16593,7 @@ fn layout_vertical_block_element(
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -17664,6 +17675,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -19608,6 +19620,7 @@ fn layout_multicol_element(
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -20513,6 +20526,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -22367,6 +22381,7 @@ fn finalize_subgrid(
         ),
         background_clip_text: sub.style.background_clip_text,
         object_fit: sub.style.object_fit,
+        pixelated: sub.style.pixelated,
         object_position: sub.style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -25223,6 +25238,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
+        pixelated: style.pixelated,
         object_position: style.object_position.map(Box::new),
         top_layer: false,
         transform: None,
@@ -33473,6 +33489,7 @@ impl LayoutBox {
             masks,
             background_clip_text,
             object_fit,
+            pixelated,
             object_position,
             top_layer,
             transform,
@@ -33541,6 +33558,7 @@ impl LayoutBox {
             && *masks == other.masks
             && *background_clip_text == other.background_clip_text
             && *object_fit == other.object_fit
+            && *pixelated == other.pixelated
             && *object_position == other.object_position
             && *top_layer == other.top_layer
             && *transform == other.transform

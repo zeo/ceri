@@ -3755,6 +3755,7 @@ pub(crate) struct InheritedText {
     pub(crate) selectable: bool,
     // forced-color-adjust: none, under which forced colours leave the author's standing
     pub(crate) keep_colors: bool,
+    pub(crate) pixelated: bool,
     pub(crate) list_style_type: ListStyleType,
     pub(crate) list_inside: bool,
     pub(crate) page_name: u32,
@@ -3810,6 +3811,7 @@ impl Default for InheritedText {
             pointer_events: true,
             selectable: true,
             keep_colors: false,
+            pixelated: false,
             list_style_type: ListStyleType::Disc,
             list_inside: false,
             page_name: 0,
@@ -3911,6 +3913,7 @@ impl InheritedText {
             pointer_events,
             selectable,
             keep_colors,
+            pixelated,
             list_style_type,
             list_inside,
             page_name,
@@ -3963,6 +3966,7 @@ impl InheritedText {
             && *pointer_events == style.pointer_events
             && *selectable == style.selectable
             && *keep_colors == style.keep_colors
+            && *pixelated == style.pixelated
             && *list_style_type == style.list_style_type
             && *list_inside == style.list_inside
             && *page_name == style.page_name
@@ -4041,6 +4045,7 @@ impl InheritedText {
             | ((self.ruby_position as u64) << 59)
             | ((self.ruby_align as u64) << 62);
         (packed ^ ((self.color_scheme as u64) << 15)).hash(&mut h);
+        self.pixelated.hash(&mut h);
         if matches!(
             self.list_style_type,
             ListStyleType::Custom(_) | ListStyleType::Literal(_)
@@ -4198,6 +4203,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         pointer_events: style.pointer_events,
         selectable: style.selectable,
         keep_colors: style.keep_colors,
+        pixelated: style.pixelated,
         list_style_type: style.list_style_type,
         list_inside: style.list_inside,
         page_name: style.page_name,
@@ -7363,6 +7369,8 @@ pub(crate) struct Style {
     pub(crate) pointer_events: bool,
     pub(crate) selectable: bool,
     pub(crate) keep_colors: bool,
+    // image-rendering: pixelated or crisp-edges, which scale a picture from its nearest texel
+    pub(crate) pixelated: bool,
     pub float: Float,
     pub clear: Clear,
     pub list_style_type: ListStyleType,
@@ -7728,6 +7736,7 @@ impl Style {
             pointer_events: parent_text.pointer_events,
             selectable: parent_text.selectable,
             keep_colors: parent_text.keep_colors,
+            pixelated: parent_text.pixelated,
             float: Float::None,
             clear: Clear::None,
             list_style_type: parent_text.list_style_type,
@@ -24353,6 +24362,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "pointer-events" => style.pointer_events = from.pointer_events,
         "user-select" => style.selectable = from.selectable,
         "forced-color-adjust" => style.keep_colors = from.keep_colors,
+        "image-rendering" => style.pixelated = from.pixelated,
         "list-style" => {
             style.list_style_type = from.list_style_type;
             style.list_inside = from.list_inside;
@@ -25198,6 +25208,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "forced-color-adjust",
     "float",
     "font-family",
+    "image-rendering",
     "font-size",
     "font-weight",
     "gap",
@@ -25904,6 +25915,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "flex-wrap" => (1, "balance nowrap wrap wrap-reverse"),
         "float" => (1, "inline-end inline-start left none right"),
         "forced-color-adjust" => (1, "auto none preserve-parent-color"),
+        "image-rendering" => (1, "auto crisp-edges pixelated -webkit-optimize-contrast"),
         "list-style-position" => (1, "inside outside"),
         "outline-style" => (
             1,
@@ -27173,6 +27185,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "forced-color-adjust" => {
             style.keep_colors = !value.trim().eq_ignore_ascii_case("auto");
+        }
+        "image-rendering" => {
+            style.pixelated = matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "pixelated" | "crisp-edges"
+            );
         }
         "list-style-type" => {
             style.list_style_type =

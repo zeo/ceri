@@ -1354,6 +1354,7 @@ const INHERITED: &[(&str, &str)] = &[
     ("font-variant-position", "normal"),
     ("font-variation-settings", "normal"),
     ("forced-color-adjust", "auto"),
+    ("image-rendering", "auto"),
     ("hyphenate-character", "auto"),
     ("hyphenate-limit-chars", "auto"),
     ("image-orientation", "from-image"),

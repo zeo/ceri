@@ -11650,6 +11650,7 @@ fn paint_box_surface_with_runs(
                 opacity,
                 repeat: (false, false),
                 video: (layout_box.tag == "video").then_some(layout_box.node),
+                nearest: layout_box.pixelated,
             },
         );
     }
@@ -12080,6 +12081,7 @@ fn paint_svg(
                     opacity,
                     repeat: (false, false),
                     video: None,
+                    nearest: false,
                 },
             );
         };
@@ -12267,6 +12269,7 @@ fn paint_box_surface_multi(
                     opacity,
                     repeat: (false, false),
                     video: (layout_box.tag == "video").then_some(layout_box.node),
+                    nearest: layout_box.pixelated,
                 },
             );
         }
@@ -12617,6 +12620,7 @@ fn paint_layers_multi(
                             opacity,
                             repeat,
                             video: None,
+                            nearest: layout_box.pixelated,
                         },
                     );
                 }
@@ -12694,6 +12698,7 @@ fn paint_layers(
                         opacity,
                         repeat,
                         video: None,
+                        nearest: layout_box.pixelated,
                     },
                 );
             }
@@ -12831,6 +12836,7 @@ fn paint_single_mask_layer(
                     opacity: 1.0,
                     repeat,
                     video: None,
+                    nearest: false,
                 },
             );
         }
@@ -12906,6 +12912,7 @@ pub(crate) fn rasterize_css_mask_layer_for_svg(
                             opacity: 1.0,
                             repeat,
                             video: None,
+                            nearest: false,
                         },
                     );
                 }
@@ -13591,6 +13598,7 @@ struct ImageDraw<'a> {
     opacity: f32,
     repeat: (bool, bool),
     video: Option<crate::dom::NodeId>,
+    nearest: bool,
 }
 
 fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
@@ -13611,6 +13619,7 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
         opacity,
         repeat,
         video,
+        nearest,
     } = draw;
     if placement.width <= 0.0
         || placement.height <= 0.0
@@ -13733,18 +13742,29 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
                 fraction: 0.0,
             })
         } else {
-            Some(Tap::at(
-                (pixel as f32 + 0.5 - origin) * step - 0.5,
-                size,
-                repeat,
-            ))
+            let tap = Tap::at((pixel as f32 + 0.5 - origin) * step - 0.5, size, repeat);
+            // a sample halfway between two texels takes the lower one, as chromium does
+            Some(if nearest {
+                let at = if tap.fraction > 0.5 {
+                    tap.far
+                } else {
+                    tap.near
+                };
+                Tap {
+                    near: at,
+                    far: at,
+                    fraction: 0.0,
+                }
+            } else {
+                tap
+            })
         }
     };
     let shape = rounded.then_some(&area_device);
     // a picture shrunk to half or less is drawn from the smallest mip level still as large as
     // the draw, bilinear from there, as chromium's image decode cache uploads it
     let level = step.0.min(step.1).log2().floor();
-    if !aligned && video.is_none() && level >= 1.0 {
+    if !aligned && !nearest && video.is_none() && level >= 1.0 {
         let mip = image.level(level as usize);
         let ratio = (
             mip.width as f32 / image.width as f32,
@@ -13811,7 +13831,7 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
             let Some(column) = *column else {
                 continue;
             };
-            let color = if aligned {
+            let color = if aligned || nearest {
                 image.pixel(column.near, row.near)
             } else {
                 blend_taps(image, column, row)
@@ -17092,6 +17112,7 @@ mod tests {
                 masks: Vec::new(),
                 background_clip_text: false,
                 object_fit: crate::css::ObjectFit::Fill,
+                pixelated: false,
                 object_position: None,
                 top_layer: false,
                 transform: None,
@@ -17505,6 +17526,45 @@ mod tests {
     }
 
     #[test]
+    fn nearest_sampling_takes_the_lower_texel_halfway_between_two() {
+        let mut quad = Image::new(2, 2);
+        quad.pixels = vec![
+            Color::opaque(255, 0, 0),
+            Color::opaque(0, 0, 255),
+            Color::opaque(0, 255, 0),
+            Color::opaque(0, 0, 0),
+        ];
+        let mut canvas = Canvas::new(23, 17, Color::opaque(255, 255, 255));
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 23.0,
+            height: 17.0,
+        };
+        paint_image(
+            &mut canvas,
+            ImageDraw {
+                image: &quad,
+                placement: rect,
+                area: Shape::from_rect(rect, CornerRadii::default()),
+                clip: None,
+                opacity: 1.0,
+                repeat: (false, false),
+                video: None,
+                nearest: true,
+            },
+        );
+        // column 11 and row 8 sample exactly between the two texels
+        let at = |x: usize, y: usize| {
+            canvas.rgba_pixels()[(y * 23 + x) * 4..(y * 23 + x) * 4 + 3].to_vec()
+        };
+        assert_eq!(at(11, 8), [255, 0, 0]);
+        assert_eq!(at(12, 8), [0, 0, 255]);
+        assert_eq!(at(11, 9), [0, 255, 0]);
+        assert_eq!(at(12, 9), [0, 0, 0]);
+    }
+
+    #[test]
     fn images_shrunk_past_half_sample_their_mipmaps() {
         // every fourth column white, four times smaller, is a quarter grey; bilinear taps
         // at the texel centres would only find the black columns
@@ -17530,6 +17590,7 @@ mod tests {
                 opacity: 1.0,
                 repeat: (false, false),
                 video: None,
+                nearest: false,
             },
         );
         for pixel in canvas.rgba_pixels().as_chunks::<4>().0 {
@@ -18015,6 +18076,7 @@ mod tests {
                 masks: Vec::new(),
                 background_clip_text: false,
                 object_fit: crate::css::ObjectFit::Fill,
+                pixelated: false,
                 object_position: None,
                 top_layer: false,
                 transform: None,
@@ -18192,6 +18254,7 @@ mod tests {
                 masks: Vec::new(),
                 background_clip_text: false,
                 object_fit: crate::css::ObjectFit::Fill,
+                pixelated: false,
                 object_position: None,
                 top_layer: false,
                 transform: None,

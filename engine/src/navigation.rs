@@ -20638,6 +20638,34 @@ c</pre>
     }
 
     #[test]
+    fn pixelated_images_inherit_and_scale_from_the_nearest_texel() {
+        let (_, _, canvas) = image_page(
+            "<style>body { margin: 0; } img { display: block; width: 23px; height: 17px; }</style><div style=\"image-rendering: pixelated\"><img src=\"/rgb8.png\"></div>",
+            40.0,
+            40.0,
+        );
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/rgb8.png",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture");
+        let image = crate::image::decode_image(&bytes, "image/png").expect("a picture");
+        let texel = |pixel: u32, size: u32, drawn: u32| {
+            let position = (pixel as f32 + 0.5) * size as f32 / drawn as f32;
+            (position - 1.0).ceil().clamp(0.0, size as f32 - 1.0) as u32
+        };
+        for y in 0..17 {
+            for x in 0..23 {
+                assert_eq!(
+                    pixel_at(&canvas, x, y),
+                    fixture_color(texel(x, image.width, 23), texel(y, image.height, 17)),
+                    "at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn object_fit_contain_letterboxes_and_cover_crops() {
         let (_, _, canvas) = image_page(
             "<style>body { margin: 0; } img { display: block; width: 26px; height: 26px; }</style><img src=\"/rgb8.png\" style=\"object-fit: contain\"><img src=\"/rgb8.png\" style=\"object-fit: cover\">",
