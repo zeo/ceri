@@ -10740,6 +10740,35 @@ r.join('|')"#
     }
 
     #[test]
+    fn field_sizing_content_fits_text_controls_to_their_text() {
+        let resources = bundle(
+            r#"<style>input, textarea { field-sizing: content; font: 16px sans-serif }</style><input id="hello" value="hello"><input id="sized" value="hello" size="50"><input id="empty"><input id="hint" placeholder="hello"><textarea id="none"></textarea><textarea id="one" cols="40" rows="9">hello</textarea><textarea id="two">hello
+hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fixed" style="field-sizing: fixed" value="hello">"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser
+            .evaluate_script(
+                r#"const box = (id) => document.getElementById(id);
+                const [hello, sized, empty, hint, fixed] = ["hello", "sized", "empty", "hint", "fixed"].map((id) => box(id).offsetWidth);
+                box("narrow").style.width = hello - 8 + 2 + "px";
+                const [none, one, two, narrow] = ["none", "one", "two", "narrow"].map((id) => box(id).offsetHeight);
+                const line = two - one;
+                box("hello").value = "hello hello";
+                [hello === sized, hello === hint, empty, box("none").offsetWidth, hello > empty, fixed > hello,
+                    one === none, line > 0, narrow === none + 2 * line, box("hello").offsetWidth > hello,
+                    getComputedStyle(box("hello")).fieldSizing, getComputedStyle(box("fixed")).fieldSizing].join(" ")"#,
+            )
+            .expect("script should run");
+        assert_eq!(
+            read,
+            "true true 9 7 true true true true true true content fixed"
+        );
+    }
+
+    #[test]
     fn defined_matches_built_in_and_constructed_elements_and_restyles_on_upgrade() {
         let resources = bundle(
             r#"<style>body { margin: 0 } :not(:defined) { display: block; height: 7px }</style><x-a id="a"></x-a><x-b id="b"></x-b><div id="d"></div><x-e id="e"></x-e><script>

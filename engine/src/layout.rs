@@ -25603,6 +25603,24 @@ fn control_content_size(
         Overflow::Auto | Overflow::Scroll => crate::font::round_to_device(SCROLLBAR_THICKNESS),
         _ => 0.0,
     };
+    // the widest line of the value, or of the placeholder while it is empty, with room for
+    // the caret when there is neither; a textarea is then as tall as its wrapped lines, and
+    // keeps no room for a scrollbar it does not need
+    if style.field_sizing_content && matches!(control, ControlType::Text | ControlType::Textarea) {
+        let value = text_control_value(node, style_state).unwrap_or_default();
+        let shown = match element {
+            Some(element) if value.is_empty() => {
+                text_control_placeholder(element).unwrap_or_default()
+            }
+            Some(element) => text_control_display_value(element, &value),
+            None => value,
+        };
+        let widest = shown.split('\n').map(measure).fold(1.0, f32::max);
+        return match control {
+            ControlType::Textarea => (Some(widest), None),
+            _ => (Some(widest), Some(line_height)),
+        };
+    }
     let document = node.document;
     let named = |node: NodeId, name: &str| {
         document

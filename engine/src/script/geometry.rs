@@ -284,6 +284,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("text-overflow", "clip"),
     ("resize", "none"),
     ("appearance", "none"),
+    ("field-sizing", "fixed"),
     ("clip-path", "none"),
     ("mask-image", "none"),
     ("mask-size", "auto"),

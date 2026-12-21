@@ -7429,6 +7429,8 @@ pub(crate) struct Style {
     pub accent_color: Option<Color>,
     // appearance: none, which draws a control as a plain box
     pub appearance_none: bool,
+    // field-sizing: content, which sizes a text control to the text it holds
+    pub field_sizing_content: bool,
     // the thumb and track colors, none for the platform's
     pub scrollbar_color: Option<(Color, Color)>,
     pub(crate) text_fill: Option<Color>,
@@ -7792,6 +7794,7 @@ impl Style {
             border_collapse: parent_text.border_collapse,
             accent_color: parent_text.accent_color,
             appearance_none: false,
+            field_sizing_content: false,
             scrollbar_color: parent_text.scrollbar_color,
             text_fill: parent_text.text_fill,
             scrollbar_width: ScrollbarWidth::Auto,
@@ -25195,6 +25198,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "white-space",
     "align-content",
     "appearance",
+    "field-sizing",
     "align-items",
     "align-self",
     "animation",
@@ -25959,6 +25963,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "fill-rule" | "clip-rule" => (1, "evenodd nonzero"),
         "stroke-linecap" => (1, "butt round square"),
         "resize" => (1, "auto block both horizontal inline none vertical"),
+        "field-sizing" => (1, "content fixed"),
         "scroll-behavior" => (1, "auto smooth"),
         "stroke-linejoin" => (1, "bevel miter round"),
         "mask-type" => (1, "alpha luminance"),
@@ -27455,6 +27460,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "appearance" => {
             style.appearance_none = value.trim().eq_ignore_ascii_case("none");
+        }
+        "field-sizing" => {
+            style.field_sizing_content = value.trim().eq_ignore_ascii_case("content");
         }
         "accent-color" => {
             style.accent_color = if value.trim().eq_ignore_ascii_case("auto") {
