@@ -26717,7 +26717,38 @@ fn specified_text(property: &str, value: &str) -> String {
         }
     }
     text.truncate(text.trim_end().len());
-    text
+    keyword_case(property, &text).unwrap_or(text)
+}
+
+// a value made only of its property's keywords, lowercased as cssom gives keywords back; a value
+// with anything an author names, as a url() or a font family, keeps its case
+pub(crate) fn keyword_case(property: &str, value: &str) -> Option<String> {
+    let keywords = match property {
+        "display" | "position" => {
+            "absolute block contents fixed flex flow flow-root grid inline inline-block \
+             inline-flex inline-grid inline-table list-item none relative ruby static sticky \
+             table table-caption table-cell table-column table-column-group table-footer-group \
+             table-header-group table-row table-row-group -webkit-box -webkit-inline-box"
+        }
+        "transition-timing-function" | "animation-timing-function" => {
+            "ease ease-in ease-in-out ease-out linear step-end step-start"
+        }
+        // a named color is a keyword too
+        _ if (property.ends_with("color") || matches!(property, "fill" | "stroke"))
+            && value.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && parse_color(value).is_some() =>
+        {
+            return Some(value.to_ascii_lowercase()).filter(|lower| lower != value);
+        }
+        _ => keyword_grammar(property)?.1,
+    };
+    let lower = value.to_ascii_lowercase();
+    lower
+        .split([',', ' '])
+        .filter(|word| !word.is_empty())
+        .all(|word| keywords.split(' ').any(|keyword| keyword == word))
+        .then_some(lower)
+        .filter(|lower| lower != value)
 }
 
 // a declaration as script makes it, none where its value says more than one value
@@ -37401,6 +37432,33 @@ mod tests {
         ] {
             assert_eq!(font(spaced), joined, "{spaced}");
         }
+    }
+
+    #[test]
+    fn keyword_values_come_back_lowercased_and_named_ones_keep_their_case() {
+        let declared = |name: &str, value: &str| {
+            style_declaration(name, value, false)
+                .map(|declaration| declaration.value)
+                .expect("declaration")
+        };
+        assert_eq!(declared("display", "Inline-Block"), "inline-block");
+        assert_eq!(declared("color", "RED"), "red");
+        assert_eq!(declared("background-color", "CurrentColor"), "currentcolor");
+        assert_eq!(
+            declared("text-rendering", "optimizeLegibility"),
+            "optimizelegibility"
+        );
+        assert_eq!(declared("cursor", "Pointer"), "pointer");
+        assert_eq!(
+            declared("cursor", "url(A.cur), Pointer"),
+            "url(A.cur), Pointer"
+        );
+        assert_eq!(declared("font-family", "Arial Black"), "Arial Black");
+        assert_eq!(declared("animation-name", "FadeIn"), "FadeIn");
+        assert_eq!(
+            declared("transition-timing-function", "Ease-In, Linear"),
+            "ease-in, linear"
+        );
     }
 
     #[test]

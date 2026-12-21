@@ -3214,6 +3214,7 @@ impl ScriptRuntime {
         for (property, value) in values.iter_mut() {
             if let Some(resolved) = resolved_color(property, value, style.color)
                 .or_else(|| svg_length(property, value))
+                .or_else(|| crate::css::keyword_case(property, value))
                 .or_else(|| resolved_colors_in(property, value, style.color))
                 .or_else(|| resolved_lengths(property, value, font_size))
             {
@@ -3592,6 +3593,9 @@ impl ScriptRuntime {
         }
         if let Some(pixels) = svg_length(property, &value) {
             value = pixels;
+        }
+        if let Some(lower) = crate::css::keyword_case(property, &value) {
+            value = lower;
         }
         if property == "aspect-ratio" {
             value = aspect_ratio_text(&value);
