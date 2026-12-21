@@ -1127,6 +1127,7 @@ const RESOLVED_COLORS: &[&str] = &[
     "lighting-color",
     "-webkit-text-fill-color",
     "-webkit-text-stroke-color",
+    "-webkit-tap-highlight-color",
 ];
 
 fn resolved_color(property: &str, value: &str, color: crate::Color) -> Option<String> {
@@ -1388,6 +1389,8 @@ const INHERITED: &[(&str, &str)] = &[
     ("math-shift", "normal"),
     ("math-style", "normal"),
     ("print-color-adjust", "economy"),
+    ("-webkit-font-smoothing", "auto"),
+    ("-webkit-tap-highlight-color", "rgba(0, 0, 0, 0.18)"),
     ("ruby-align", "space-around"),
     ("ruby-overhang", "auto"),
     ("shape-rendering", "auto"),

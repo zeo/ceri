@@ -641,6 +641,15 @@ mod tests {
                 "(word-spacing: 1em) and (text-align-last: end) and (clip: rect(0 1px 1px 0))"
             ) && !supports("(word-spacing: red)")
         );
+        assert!(
+            supports("(text-rendering: optimizeLegibility) and (-webkit-text-size-adjust: 100%)")
+                && supports(
+                    "(-webkit-font-smoothing: antialiased) and (print-color-adjust: exact)"
+                )
+                && supports("(-webkit-tap-highlight-color: transparent)")
+                && !supports("(text-size-adjust: -1%)")
+                && !supports("(-webkit-font-smoothing: grayscale)")
+        );
         assert!(supports(
             "(font-variant-numeric: tabular-nums slashed-zero) and (font-kerning: none)"
         ));

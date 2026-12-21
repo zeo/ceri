@@ -25283,6 +25283,11 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "clip",
     "text-align-last",
     "word-spacing",
+    "text-rendering",
+    "text-size-adjust",
+    "print-color-adjust",
+    "-webkit-font-smoothing",
+    "-webkit-tap-highlight-color",
     "scroll-behavior",
     "align-items",
     "align-self",
@@ -26050,6 +26055,12 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "resize" => (1, "auto block both horizontal inline none vertical"),
         "field-sizing" => (1, "content fixed"),
         "scroll-behavior" => (1, "auto smooth"),
+        "text-rendering" => (
+            1,
+            "auto geometricprecision optimizelegibility optimizespeed",
+        ),
+        "print-color-adjust" => (1, "economy exact"),
+        "-webkit-font-smoothing" => (1, "antialiased auto none subpixel-antialiased"),
         "stroke-linejoin" => (1, "bevel miter round"),
         "mask-type" => (1, "alpha luminance"),
         "text-decoration-style" => (1, "dashed dotted double solid wavy"),
@@ -26289,6 +26300,11 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         "font-variant-numeric" => crate::font::parse_variant_numeric(value).is_some(),
         "font-kerning" => matches!(lower.as_str(), "auto" | "normal" | "none"),
         "font-synthesis" => crate::font::parse_font_synthesis(value).is_some(),
+        "text-size-adjust" => {
+            matches!(lower.as_str(), "auto" | "none")
+                || math::eval_percentage(value).is_some_and(|percent| percent >= 0.0)
+        }
+        "-webkit-tap-highlight-color" => parse_color_with_current(value, Color::BLACK).is_some(),
         "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" => {
             matches!(lower.as_str(), "auto" | "none")
         }
