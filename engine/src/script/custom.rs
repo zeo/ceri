@@ -23,6 +23,9 @@ pub(super) struct Definition {
     disconnected: Value,
     attribute_changed: Value,
     construction_stack: Vec<Option<NodeId>>,
+    form_associated: bool,
+    // disabledFeatures names internals, so attachInternals refuses
+    internals_disabled: bool,
 }
 
 impl Definition {
@@ -68,6 +71,26 @@ impl ScriptRuntime {
                 self.native_function(Native::CustomElements(method), name, length),
             )
         }))
+    }
+
+    // the definition of a custom element that is being constructed or has been
+    pub(super) fn custom_definition_of(&self, node: NodeId) -> Option<usize> {
+        self.custom_states.get(&node).copied()
+    }
+
+    pub(super) fn internals_disabled(&self, definition: usize) -> bool {
+        self.custom_definitions[definition].internals_disabled
+    }
+
+    pub(super) fn has_form_associated(&self) -> bool {
+        self.custom_definitions
+            .iter()
+            .any(|definition| definition.form_associated)
+    }
+
+    pub(super) fn is_form_associated(&self, node: NodeId) -> bool {
+        self.custom_definition_of(node)
+            .is_some_and(|definition| self.custom_definitions[definition].form_associated)
     }
 
     fn definition_index(&self, name: &str) -> Option<usize> {
@@ -209,6 +232,15 @@ impl ScriptRuntime {
                 observed = names;
             }
         }
+        let mut internals_disabled = false;
+        let disabled = self.get_property(&constructor, "disabledFeatures")?;
+        if !matches!(disabled, Value::Undefined) {
+            self.for_each_iterated(disabled, |runtime, value| {
+                internals_disabled |= runtime.coerce_string(value)? == "internals";
+                Ok(())
+            })?;
+        }
+        let form_associated = self.get_property(&constructor, "formAssociated")?.truthy();
         self.custom_definitions.push(Definition {
             name: name.clone(),
             constructor: constructor.clone(),
@@ -217,6 +249,8 @@ impl ScriptRuntime {
             disconnected,
             attribute_changed,
             construction_stack: Vec::new(),
+            form_associated,
+            internals_disabled,
         });
         self.document.borrow_mut().record_element_changes(true);
         let candidates = {

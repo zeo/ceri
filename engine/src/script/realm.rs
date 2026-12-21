@@ -233,6 +233,8 @@ pub(super) enum Native {
     DurationFormat(super::durationformat::DurationMember),
     Offscreen(super::offscreen::OffscreenMember),
     Canvas(super::canvas::CanvasMember),
+    Internals(super::internals::InternalsMember),
+    States(super::internals::StatesMember),
     UrlPattern(super::urlpattern::PatternMember),
     XPath(super::xpath::XPathMember),
     StyleOm(super::typed_om::StyleMember),
@@ -676,6 +678,8 @@ const HOST_INTERFACES: &[&str] = &[
     "LockManager",
     "CanvasRenderingContext2D",
     "OffscreenCanvasRenderingContext2D",
+    "ElementInternals",
+    "CustomStateSet",
     "CanvasGradient",
     "CanvasPattern",
     "ImageBitmap",
@@ -2765,6 +2769,7 @@ fn init_intl_and_hosts(
     ] {
         super::canvas::define_context_members(build, &hosts[name]);
     }
+    super::internals::define_members(build, &hosts["ElementInternals"], &hosts["CustomStateSet"]);
     build.getter(
         &hosts["HTMLCollection"],
         "length",
@@ -4765,6 +4770,8 @@ impl ScriptRuntime {
             Native::DurationFormat(member) => self.call_duration_format(*member, this, arguments),
             Native::Offscreen(member) => self.call_offscreen(*member, this, arguments),
             Native::Canvas(member) => self.call_canvas(*member, &this, &arguments),
+            Native::Internals(member) => self.call_internals(*member, &this, &arguments),
+            Native::States(member) => self.call_states(*member, &this, &arguments),
             Native::UrlPattern(member) => self.call_url_pattern(*member, this, arguments),
             Native::XPath(member) => self.call_xpath(*member, this, arguments),
             Native::StyleOm(member) => self.call_style_om(*member, this, arguments),

@@ -318,6 +318,10 @@ pub(super) enum ObjectClass {
     // an OffscreenCanvas and the canvas element it keeps alive
     Offscreen(super::ElementHandle),
     Canvas2d(Rc<super::canvas::Context2d>),
+    // an ElementInternals or CustomStateSet and the custom element it belongs to, held weakly
+    // as the element usually keeps its internals in a property of its own
+    Internals(std::rc::Weak<super::NodeHandle>),
+    CustomStates(std::rc::Weak<super::NodeHandle>),
     UrlPattern(Rc<super::urlpattern::UrlPattern>),
     // an XPathResult, XPathExpression or XPathEvaluator
     XPath(Rc<super::xpath::XPathObject>),

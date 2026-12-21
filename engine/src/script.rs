@@ -39,6 +39,7 @@ mod import_map;
 mod input_time;
 mod inspector;
 mod interfaces;
+mod internals;
 mod intl;
 mod iterator_helpers;
 mod json;
@@ -1780,6 +1781,8 @@ pub struct ScriptRuntime {
     custom_definitions: Vec<custom::Definition>,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
+    // what attachInternals gave each custom element
+    internals: HashMap<NodeId, internals::Internals>,
     when_defined: HashMap<String, PromiseHandle>,
     custom_registry: Value,
     import_map: import_map::ImportMap,
@@ -3218,6 +3221,7 @@ impl ScriptRuntime {
             observing_mutations: false,
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
+            internals: HashMap::default(),
             when_defined: HashMap::default(),
             custom_registry: Value::Undefined,
             import_map: import_map::ImportMap::default(),
@@ -3633,6 +3637,7 @@ impl ScriptRuntime {
             self.held_targets.remove(&animation);
         }
         self.custom_states.retain(|node, _| !gone(*node));
+        self.internals.retain(|node, _| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
         self.control_values.retain(|node, _| !gone(*node));
         let checked_before = self.control_checked.len();
@@ -5070,6 +5075,11 @@ impl ScriptRuntime {
                 Shared::default()
             } else {
                 Shared::new(self.indeterminate.clone())
+            },
+            custom_states: if self.internals.is_empty() {
+                Shared::default()
+            } else {
+                Shared::new(self.custom_state_map())
             },
             ..StyleState::default()
         };
@@ -8092,6 +8102,26 @@ impl ScriptRuntime {
 
     // a form's control by its id or name, which reads as a member of the form, or every one
     // that shares it
+    // a form's controls take in the form-associated custom elements it owns
+    fn query_nodes(&self, query: &LiveQuery) -> Vec<NodeId> {
+        if let LiveQuery::FormControls(form) | LiveQuery::FormNamed(form, _) = query
+            && let Some(all) = self.form_listed(*form, true)
+        {
+            let document = self.document.borrow();
+            return match query {
+                LiveQuery::FormNamed(_, name) => all
+                    .into_iter()
+                    .filter(|&control| {
+                        document.attribute(control, "id") == Some(name)
+                            || document.attribute(control, "name") == Some(name)
+                    })
+                    .collect(),
+                _ => all,
+            };
+        }
+        query.nodes(&self.document.borrow())
+    }
+
     fn form_named_control(&self, form: NodeId, name: &str) -> Option<Value> {
         if name.is_empty()
             || self
@@ -8103,7 +8133,7 @@ impl ScriptRuntime {
             return None;
         }
         let query = LiveQuery::FormNamed(form, name.to_string());
-        let found = query.nodes(&self.document.borrow());
+        let found = self.query_nodes(&query);
         match found.as_slice() {
             [] => None,
             [only] => Some(self.node_value(*only)),
@@ -8191,7 +8221,7 @@ impl ScriptRuntime {
         if let Some(query) = &list.live {
             let version = self.document.borrow().version();
             if list.version.get() != version {
-                let found = query.nodes(&self.document.borrow());
+                let found = self.query_nodes(query);
                 *list.nodes.borrow_mut() = found
                     .into_iter()
                     .map(|node| self.node_handle(node))
@@ -8366,7 +8396,8 @@ impl ScriptRuntime {
         if !matches!(
             element.name.as_str(),
             "button" | "input" | "select" | "textarea"
-        ) {
+        ) && !self.is_form_associated(node)
+        {
             return element.attr("disabled").is_some();
         }
         if element.attr("disabled").is_some() {
@@ -8418,6 +8449,9 @@ impl ScriptRuntime {
         if self.is_disabled(node) {
             return false;
         }
+        if self.is_form_associated(node) {
+            return element.attr("readonly").is_none();
+        }
         match element.name.as_str() {
             "textarea" => !self.is_readonly(node),
             "select" => true,
@@ -8438,6 +8472,13 @@ impl ScriptRuntime {
     fn constraint_flags(&self, node: NodeId) -> ConstraintFlags {
         if !self.is_validation_candidate(node) {
             return ConstraintFlags::default();
+        }
+        if self.is_form_associated(node) {
+            return self
+                .internals
+                .get(&node)
+                .map(|internals| internals.flags)
+                .unwrap_or_default();
         }
         let document = self.document.borrow();
         let Some(element) = document.element(node) else {
@@ -8543,6 +8584,12 @@ impl ScriptRuntime {
 
     fn validation_message(&self, node: NodeId) -> String {
         let flags = self.constraint_flags(node);
+        if self.is_form_associated(node) {
+            return match self.internals.get(&node) {
+                Some(internals) if !flags.valid() => internals.message.clone(),
+                _ => String::new(),
+            };
+        }
         if flags.custom_error {
             let message = self
                 .custom_validity
@@ -8585,11 +8632,7 @@ impl ScriptRuntime {
             return Ok(true);
         };
         if is_form {
-            let controls = self
-                .document
-                .borrow()
-                .form_controls(node)
-                .unwrap_or_default();
+            let controls = self.form_listed(node, false).unwrap_or_default();
             let mut valid = true;
             for control in controls {
                 if !self.check_validity(control)? {
@@ -10129,12 +10172,36 @@ impl ScriptRuntime {
 
     fn form_data(&self, form: NodeId, submitter: Option<NodeId>) -> Result<Value, ScriptError> {
         let controls = self
-            .document
-            .borrow()
-            .form_controls(form)
+            .form_listed(form, false)
             .ok_or_else(|| runtime_error("FormData constructor requires a form element"))?;
         let mut pairs = Vec::new();
         for node in controls {
+            if self.is_form_associated(node) {
+                if self.is_disabled(node) {
+                    continue;
+                }
+                let name = self
+                    .document
+                    .borrow()
+                    .attribute(node, "name")
+                    .unwrap_or_default()
+                    .to_string();
+                match self
+                    .internals
+                    .get(&node)
+                    .and_then(|internals| internals.value.clone())
+                {
+                    Some(internals::FormValue::Entries(entries)) => pairs.extend(entries),
+                    Some(internals::FormValue::Text(text)) if !name.is_empty() => {
+                        pairs.push((name, FormDataEntry::Text(text)));
+                    }
+                    Some(internals::FormValue::File(file)) if !name.is_empty() => {
+                        pairs.push((name, FormDataEntry::File(file)));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let document = self.document.borrow();
             let element = document
                 .element(node)
@@ -20875,6 +20942,7 @@ impl ScriptRuntime {
             observing_mutations: _,
             custom_definitions: _,
             custom_states: _,
+            internals: _,
             when_defined: _,
             custom_registry: _,
             import_map: _,
@@ -24652,7 +24720,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("3|true|true|false|true|1|e|external-form|true|false|true|0|legend")
+            Some("4|true|true|false|true|1|e|external-form|true|false|true|0|legend")
         );
         let blocked_path = document
             .borrow()

@@ -308,6 +308,11 @@ static ARIA: &[(&str, Kind)] = &[
     ("ariaValueText", Nullable("aria-valuetext")),
 ];
 
+// role and the aria string properties, which ElementInternals carries too
+pub(super) fn aria_properties() -> impl Iterator<Item = &'static str> {
+    ARIA.iter().map(|&(name, _)| name)
+}
+
 static TEXT_SELECTION: &[(&str, Kind)] = &[
     ("selectionStart", ReadWrite),
     ("selectionEnd", ReadWrite),
@@ -700,6 +705,7 @@ static INTERFACES: &[Interface] = &[
             ("showPopover", Method(0)),
             ("hidePopover", Method(0)),
             ("togglePopover", Method(0)),
+            ("attachInternals", Method(0)),
             ("draggable", ReadWrite),
             ("spellcheck", ReadWrite),
             ("translate", ReadWrite),
@@ -2618,6 +2624,47 @@ impl ScriptRuntime {
         }))
     }
 
+    // the labels naming a labelable element: those whose for is its id, and those with no for
+    // whose first labelable descendant it is
+    pub(super) fn labels_of(&self, node: NodeId) -> Vec<NodeId> {
+        let document = self.document.borrow();
+        let id = document.attribute(node, "id").map(String::from);
+        document
+            .descendants(document.root())
+            .filter(|&label| {
+                let Some(element) = document.element(label) else {
+                    return false;
+                };
+                if element.name != "label" {
+                    return false;
+                }
+                match element.attr("for") {
+                    Some(target) => id.as_deref() == Some(target),
+                    // a label without for names the first labelable control in it
+                    None => {
+                        document.descendants(label).find(|&inside| {
+                            document.element(inside).is_some_and(|inner| {
+                                matches!(
+                                    inner.name.as_str(),
+                                    "input"
+                                        | "button"
+                                        | "select"
+                                        | "textarea"
+                                        | "meter"
+                                        | "output"
+                                        | "progress"
+                                ) && !(inner.name == "input"
+                                    && inner
+                                        .attr("type")
+                                        .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")))
+                            }) || self.is_form_associated(inside)
+                        }) == Some(node)
+                    }
+                }
+            })
+            .collect()
+    }
+
     fn selector_list(&mut self, source: &str) -> Result<Vec<crate::css::Selector>, ScriptError> {
         crate::css::Selector::parse_list(source).map_err(|_| {
             self.throw_value(dom_exception(
@@ -2833,13 +2880,7 @@ impl ScriptRuntime {
                 )
             }
             ("length", Access::Get) if self.document.borrow().form_controls(node).is_some() => {
-                Value::Number(
-                    self.document
-                        .borrow()
-                        .form_controls(node)
-                        .unwrap_or_default()
-                        .len() as f64,
-                )
+                Value::Number(self.form_listed(node, true).unwrap_or_default().len() as f64)
             }
             ("length", Access::Get) => Value::Number(super::strings::utf16_length(
                 self.document
@@ -3878,47 +3919,7 @@ impl ScriptRuntime {
             ("textLength", Access::Get) => Value::Number(super::strings::utf16_length(
                 &self.submitted_value(node).unwrap_or_default(),
             ) as f64),
-            ("labels", Access::Get) => {
-                let found = {
-                    let document = self.document.borrow();
-                    let id = document.attribute(node, "id").map(String::from);
-                    document
-                        .descendants(document.root())
-                        .filter(|&label| {
-                            let Some(element) = document.element(label) else {
-                                return false;
-                            };
-                            if element.name != "label" {
-                                return false;
-                            }
-                            match element.attr("for") {
-                                Some(target) => id.as_deref() == Some(target),
-                                // a label without for names the first labelable control in it
-                                None => {
-                                    document.descendants(label).find(|&inside| {
-                                        document.element(inside).is_some_and(|inner| {
-                                            matches!(
-                                                inner.name.as_str(),
-                                                "input"
-                                                    | "button"
-                                                    | "select"
-                                                    | "textarea"
-                                                    | "meter"
-                                                    | "output"
-                                                    | "progress"
-                                            ) && !(inner.name == "input"
-                                                && inner.attr("type").is_some_and(|kind| {
-                                                    kind.eq_ignore_ascii_case("hidden")
-                                                }))
-                                        })
-                                    }) == Some(node)
-                                }
-                            }
-                        })
-                        .collect()
-                };
-                self.node_list(found)
-            }
+            ("labels", Access::Get) => self.node_list(self.labels_of(node)),
             ("stepUp" | "stepDown", Access::Call) => {
                 let steps = match first {
                     Value::Undefined => 1.0,
@@ -4053,6 +4054,7 @@ impl ScriptRuntime {
                     }
                 }
             }
+            ("attachInternals", Access::Call) => self.attach_internals(handle)?,
             ("shadowRoot", Access::Get) => {
                 let document = self.document.borrow();
                 let open = document

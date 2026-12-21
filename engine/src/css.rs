@@ -2820,6 +2820,8 @@ struct Matching {
     checked: Shared<BTreeSet<NodeId>>,
     unchecked: Shared<BTreeSet<NodeId>>,
     disabled: Shared<BTreeSet<NodeId>>,
+    indeterminate: Shared<BTreeSet<NodeId>>,
+    custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
     control_values: Shared<BTreeMap<NodeId, String>>,
     // what each of the sheets' media query lists answers, which is all of the viewport a
     // cascade reads
@@ -2892,6 +2894,14 @@ impl Matching {
                 "kept: cascades dropped by disabled",
             ),
             (
+                self.indeterminate != other.indeterminate,
+                "kept: cascades dropped by indeterminate",
+            ),
+            (
+                self.custom_states != other.custom_states,
+                "kept: cascades dropped by custom states",
+            ),
+            (
                 self.control_values != other.control_values,
                 "kept: cascades dropped by control values",
             ),
@@ -2942,6 +2952,8 @@ impl Matching {
             checked: state.checked.clone(),
             unchecked: state.unchecked.clone(),
             disabled: state.disabled.clone(),
+            indeterminate: state.indeterminate.clone(),
+            custom_states: state.custom_states.clone(),
             control_values: state.control_values.clone(),
             media: with_user_agent_sheet(|ua| {
                 sheet
@@ -4736,6 +4748,7 @@ impl_empty_shared!(
     BTreeMap<NodeId, crate::media::ContainerSize>,
     Vec<NodeId>,
     BTreeMap<NodeId, BTreeSet<&'static str>>,
+    BTreeMap<NodeId, Vec<String>>,
 );
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4755,6 +4768,8 @@ pub(crate) struct StyleState {
     pub(crate) unchecked: Shared<BTreeSet<NodeId>>,
     // checkboxes script set indeterminate, which show a dash whatever their checkedness
     pub(crate) indeterminate: Shared<BTreeSet<NodeId>>,
+    // the custom states script gave custom elements, which :state() matches
+    pub(crate) custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
     // popovers on show, which sit in the top layer too
     pub(crate) popovers: Shared<BTreeSet<NodeId>>,
     pub(crate) disabled: Shared<BTreeSet<NodeId>>,
@@ -4838,6 +4853,7 @@ impl StyleState {
             && self.checked == other.checked
             && self.unchecked == other.unchecked
             && self.indeterminate == other.indeterminate
+            && self.custom_states == other.custom_states
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.scroll_offsets == other.scroll_offsets
@@ -4871,6 +4887,7 @@ impl StyleState {
             && self.checked == other.checked
             && self.unchecked == other.unchecked
             && self.indeterminate == other.indeterminate
+            && self.custom_states == other.custom_states
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.control_values == other.control_values
@@ -4905,6 +4922,7 @@ impl StyleState {
             && self.checked == other.checked
             && self.unchecked == other.unchecked
             && self.indeterminate == other.indeterminate
+            && self.custom_states == other.custom_states
             && self.popovers == other.popovers
             && self.disabled == other.disabled
             && self.scroll_offsets == other.scroll_offsets
@@ -17528,6 +17546,7 @@ enum PseudoClass {
     Fullscreen,
     // the lowercased language of :lang(), which a longer tag matches by its leading subtags
     Lang(String),
+    State(String),
     // :dir(rtl) for true and :dir(ltr) for false; any other direction parses and never matches
     Dir(Option<bool>),
     // :in-range for true and :out-of-range for false
@@ -18415,6 +18434,10 @@ impl PseudoClass {
                     && state.is_checked(element, node)
             }
             Self::PopoverOpen => state.popovers.contains(&node),
+            Self::State(name) => state
+                .custom_states
+                .get(&node)
+                .is_some_and(|states| states.iter().any(|state| state == name)),
             // a checkbox script made indeterminate, or a progress bar without a value
             Self::Indeterminate => {
                 (element.name == "input" && state.indeterminate.contains(&node))
@@ -19675,6 +19698,13 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         return Err(format!("invalid :lang() argument: {source}"));
                     }
                     PseudoClass::Lang(range.to_ascii_lowercase())
+                } else if functional && name == "state" {
+                    let argument = parse_function_argument(source, cursor)?;
+                    let state = argument.trim();
+                    if !is_identifier(state) {
+                        return Err(format!("invalid :state() argument: {source}"));
+                    }
+                    PseudoClass::State(state.to_string())
                 } else if functional && name == "dir" {
                     let argument = parse_function_argument(source, cursor)?;
                     let direction = argument.trim();

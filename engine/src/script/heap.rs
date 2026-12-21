@@ -2364,6 +2364,11 @@ impl Tracer {
                 }
             }
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
+            ObjectClass::Internals(handle) | ObjectClass::CustomStates(handle) => {
+                if let Some(handle) = handle.upgrade() {
+                    self.trace_element(&handle);
+                }
+            }
             ObjectClass::Canvas2d(context) => context.trace(self),
             ObjectClass::WebGl(gl) => gl.trace(self),
             ObjectClass::Wasm(wasm_obj) => wasm_obj.trace(self),

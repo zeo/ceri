@@ -10740,6 +10740,36 @@ r.join('|')"#
     }
 
     #[test]
+    fn a_custom_state_added_by_a_timer_or_a_click_repaints_its_element() {
+        let resources = bundle(
+            r#"<style>body { margin: 0 } x-s { display: block; width: 20px; height: 20px; background: rgb(255, 0, 0) } x-s:state(on) { background: rgb(0, 200, 0) } x-s:state(off) { background: rgb(0, 0, 255) }</style><x-s id="s"></x-s><script>
+            customElements.define("x-s", class extends HTMLElement {
+                constructor() { super(); this.inner = this.attachInternals(); }
+            });
+            const s = document.getElementById("s");
+            setTimeout(() => s.inner.states.add("on"), 10);
+            s.addEventListener("click", () => { s.inner.states.delete("on"); s.inner.states.add("off"); });
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let size = Size {
+            width: 40.0,
+            height: 40.0,
+        };
+        let canvas = browser.paint(size).expect("page should paint");
+        assert_eq!(pixel_at(&canvas, 10, 10), [255, 0, 0, 255]);
+        browser.advance_time(20).expect("the timer should run");
+        let canvas = browser.paint(size).expect("page should paint");
+        assert_eq!(pixel_at(&canvas, 10, 10), [0, 200, 0, 255]);
+        browser.click_id("s").expect("click should run");
+        let canvas = browser.paint(size).expect("page should paint");
+        assert_eq!(pixel_at(&canvas, 10, 10), [0, 0, 255, 255]);
+    }
+
+    #[test]
     fn an_indeterminate_checkbox_paints_a_dash_until_it_is_clicked() {
         let resources = bundle(
             r#"<style>body { margin: 0 } input { margin: 0; width: 20px; height: 20px; display: block } input:indeterminate { accent-color: rgb(0, 200, 0) }</style><input id="box" type="checkbox"><script>document.getElementById("box").indeterminate = true;</script>"#,
