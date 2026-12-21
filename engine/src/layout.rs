@@ -29928,6 +29928,13 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     let decoration = line.decorations.len();
     let inline_opacity = style.opacity * parent.opacity;
     let carried = line.carried();
+    let mut side_widths = (
+        margin.left + border.left + padding.left,
+        padding.right + border.right + margin.right,
+    );
+    if style.rtl {
+        side_widths = (side_widths.1, side_widths.0);
+    }
     let own = if style.position == Position::Relative {
         relative_inset(
             &style,
@@ -29949,7 +29956,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         opacity: inline_opacity,
         carried: (carried.0 + own.0, carried.1 + own.1),
     });
-    line.push_edge(decoration, true, margin.left + border.left + padding.left);
+    line.push_edge(decoration, true, side_widths.0);
     line.nesting.push(decoration);
     let generated = node.generated_content(stylesheet, style_state);
     node.for_each_child(
@@ -29980,11 +29987,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         },
     );
     line.nesting.pop();
-    line.push_edge(
-        decoration,
-        false,
-        padding.right + border.right + margin.right,
-    );
+    line.push_edge(decoration, false, side_widths.1);
 }
 
 // where text taken from a text node sits in it, in UTF-16 units: a first letter and the rest
@@ -32066,8 +32069,8 @@ fn flush_line_inner(
     let height = (above + below).max(pinned);
     let baseline_y = line.y + above;
     let mut active = line.open_inlines.clone();
-    let mut open_edges: HashMap<usize, (f32, f32)> = HashMap::default();
-    let mut close_edges: HashMap<usize, (f32, f32)> = HashMap::default();
+    let mut sides: [HashMap<usize, (f32, f32)>; 2] = Default::default();
+    let mut closed = Vec::new();
     let mut fragments = std::mem::take(&mut line.fragments);
     // what a relatively positioned inline element holds moves with it: in the order of the
     // text the innermost element open is the latest one made
@@ -32090,15 +32093,27 @@ fn flush_line_inner(
             }
         }
     }
-    if line.rtl || fragments.iter().any(|fragment| fragment.level > 0) {
-        fragments = visual_fragments(fragments, line.base_level());
+    let reordered = line.rtl
+        || fragments.iter().any(|fragment| {
+            fragment.level > 0
+                || fragment
+                    .edge
+                    .is_some_and(|(decoration, _)| line.decorations[decoration].style.rtl)
+        });
+    let mut extents = HashMap::default();
+    if reordered {
+        (fragments, extents) = visual_fragments(fragments, line);
     }
+    let mut places = Vec::new();
     for fragment in fragments {
+        if reordered {
+            places.push(x);
+        }
         if let Some((decoration, opening)) = fragment.edge {
-            if opening {
-                open_edges.insert(decoration, (x, x + fragment.width));
-            } else {
-                close_edges.insert(decoration, (x, x + fragment.width));
+            let rtl = line.decorations[decoration].style.rtl;
+            sides[usize::from(opening == rtl)].insert(decoration, (x, x + fragment.width));
+            if !opening {
+                closed.push(decoration);
             }
             if !active.contains(&decoration) {
                 active.push(decoration);
@@ -32143,33 +32158,18 @@ fn flush_line_inner(
         });
         x += fragment.width;
     }
+    places.push(x);
+    // an element is made before those in it and paints beneath them
+    active.sort_unstable();
     for &decoration in &active {
         let margin = line.decorations[decoration].margin;
-        let (start, end, first, last) =
-            match (open_edges.get(&decoration), close_edges.get(&decoration)) {
-                (Some(&(open_x, open_end)), Some(&(close_x, close_end))) => {
-                    if open_x <= close_x {
-                        (open_x + margin.left, close_end - margin.right, true, true)
-                    } else {
-                        (close_x + margin.left, open_end - margin.right, true, true)
-                    }
-                }
-                (Some(&(open_x, open_end)), None) => {
-                    if line.rtl {
-                        (line_start, open_end - margin.right, false, true)
-                    } else {
-                        (open_x + margin.left, x, true, false)
-                    }
-                }
-                (None, Some(&(close_x, close_end))) => {
-                    if line.rtl {
-                        (close_x + margin.left, x, true, false)
-                    } else {
-                        (line_start, close_end - margin.right, false, true)
-                    }
-                }
-                (None, None) => (line_start, x, false, false),
-            };
+        let (left, right) = (sides[0].get(&decoration), sides[1].get(&decoration));
+        let (from, to) = extents
+            .get(&decoration)
+            .map_or((line_start, x), |&(from, to)| (places[from], places[to]));
+        let start = left.map_or(from, |side| side.0 + margin.left);
+        let end = right.map_or(to, |side| side.1 - margin.right);
+        let (first, last) = (left.is_some(), right.is_some());
         let mut fragment = inline_fragment_box(
             &line.decorations[decoration],
             (start, end),
@@ -32187,7 +32187,7 @@ fn flush_line_inner(
     }
     line.open_inlines = active
         .into_iter()
-        .filter(|decoration| !close_edges.contains_key(decoration))
+        .filter(|decoration| !closed.contains(decoration))
         .collect();
     line.y += height.max(0.0);
     if let Some(clamp) = clamp {
@@ -32455,28 +32455,91 @@ fn bullet_marker(
 }
 
 // L2 of the bidi algorithm over a line's fragments: runs reverse by level, and right-to-left
-// text reads backwards, with mirrored brackets
-fn visual_fragments(fragments: Vec<InlineFragment>, base: u8) -> Vec<InlineFragment> {
-    // trailing spaces and flanking edges go back to the paragraph level, as l1 asks
-    let mut levels = fragments
+// text reads backwards, with mirrored brackets. the left edge of an inline element goes before
+// the leftmost thing in it and the right edge after the rightmost, and what comes back with the
+// fragments is where each element's part of the line begins and ends among them
+fn visual_fragments(
+    fragments: Vec<InlineFragment>,
+    line: &InlineLine,
+) -> (Vec<InlineFragment>, HashMap<usize, (usize, usize)>) {
+    struct Span {
+        decoration: usize,
+        from: usize,
+        to: Option<usize>,
+        sides: [Option<InlineFragment>; 2],
+    }
+    let span_from = |decoration, from| Span {
+        decoration,
+        from,
+        to: None,
+        sides: [None, None],
+    };
+    let base = line.base_level();
+    // an inline element with nothing in it stands in the order as an empty unit
+    let mut units: Vec<(u8, Option<InlineFragment>)> = Vec::with_capacity(fragments.len());
+    let mut spans: Vec<Span> = line
+        .open_inlines
         .iter()
-        .map(|fragment| fragment.level)
-        .collect::<Vec<_>>();
-    for (index, fragment) in fragments.iter().enumerate().rev() {
-        if fragment.edge.is_some() || (fragment.atomic.is_none() && fragment.text.trim().is_empty())
+        .map(|&decoration| span_from(decoration, 0))
+        .collect();
+    for fragment in fragments {
+        let Some((decoration, opening)) = fragment.edge else {
+            units.push((fragment.level, Some(fragment)));
+            continue;
+        };
+        let at = spans
+            .iter()
+            .position(|span| span.decoration == decoration)
+            .unwrap_or_else(|| {
+                spans.push(span_from(decoration, units.len()));
+                spans.len() - 1
+            });
+        let span = &mut spans[at];
+        if !opening {
+            if span.from == units.len() {
+                units.push((fragment.level, None));
+            }
+            span.to = Some(units.len());
+        }
+        let rtl = line.decorations[decoration].style.rtl;
+        span.sides[usize::from(opening == rtl)] = Some(fragment);
+    }
+    // trailing spaces go back to the paragraph level, as l1 asks
+    for (level, fragment) in units.iter_mut().rev() {
+        if fragment
+            .as_ref()
+            .is_some_and(|it| it.atomic.is_some() || !it.text.trim().is_empty())
         {
-            levels[index] = base;
-        } else {
             break;
         }
+        *level = base;
     }
+    if spans.iter().any(|span| span.from == units.len()) {
+        units.push((base, None));
+    }
+    let levels = units.iter().map(|&(level, _)| level).collect::<Vec<_>>();
     let order = visual_order(&levels);
-    let mut slots = fragments.into_iter().map(Some).collect::<Vec<_>>();
-    order
-        .into_iter()
-        .filter_map(|index| {
-            let mut fragment = slots[index].take()?;
-            if levels[index] % 2 == 1 && fragment.atomic.is_none() && fragment.edge.is_none() {
+    let mut places = vec![0; order.len()];
+    for (place, &unit) in order.iter().enumerate() {
+        places[unit] = place;
+    }
+    let reach = spans
+        .iter()
+        .map(|span| {
+            let held = &places[span.from..span.to.unwrap_or(units.len())];
+            let first = held.iter().copied().min().unwrap_or(0);
+            (first, held.iter().copied().max().unwrap_or(0))
+        })
+        .collect::<Vec<_>>();
+    let mut shown = Vec::with_capacity(units.len() + 2 * spans.len());
+    let mut extents: HashMap<usize, (usize, usize)> = HashMap::default();
+    for (place, unit) in order.into_iter().enumerate() {
+        for (span, _) in spans.iter_mut().zip(&reach).filter(|(_, it)| it.0 == place) {
+            extents.insert(span.decoration, (shown.len(), 0));
+            shown.extend(span.sides[0].take());
+        }
+        if let Some(mut fragment) = units[unit].1.take() {
+            if levels[unit] % 2 == 1 && fragment.atomic.is_none() {
                 if crate::font::active_fonts().is_builtin() {
                     fragment.text = reversed_for_display(&fragment.text);
                 } else {
@@ -32491,9 +32554,21 @@ fn visual_fragments(fragments: Vec<InlineFragment>, base: u8) -> Vec<InlineFragm
                     fragment.rtl = true;
                 }
             }
-            Some(fragment)
-        })
-        .collect()
+            shown.push(fragment);
+        }
+        for (span, _) in spans
+            .iter_mut()
+            .zip(&reach)
+            .rev()
+            .filter(|(_, it)| it.1 == place)
+        {
+            shown.extend(span.sides[1].take());
+            if let Some(extent) = extents.get_mut(&span.decoration) {
+                extent.1 = shown.len();
+            }
+        }
+    }
+    (shown, extents)
 }
 
 // characters in reverse with each base kept before its marks, brackets mirrored; a space
@@ -35342,6 +35417,51 @@ mod tests {
             first.text.trim_end().ends_with('\u{5D0}'),
             "its letters are drawn in reverse"
         );
+    }
+
+    #[test]
+    fn an_inline_box_surrounds_its_text_whatever_way_it_reads() {
+        let sheet = "body, p { margin: 0; width: 300px } \
+                     b { padding-left: 5px; padding-right: 9px; margin: 0 7px 0 3px }";
+        for (paragraph, element, text) in [
+            ("rtl", "", "abc"),
+            ("rtl", "", "\u{5D0}\u{5D1}"),
+            ("rtl", "", "\u{5D0}\u{5D1} cd"),
+            ("rtl", "ltr", "\u{5D0}\u{5D1}"),
+            ("ltr", "", "\u{5D0}\u{5D1}"),
+            ("ltr", "", "cd \u{5D0}\u{5D1}"),
+            ("ltr", "rtl", "cd"),
+        ] {
+            let own = if element.is_empty() {
+                paragraph
+            } else {
+                element
+            };
+            let document = Document::parse_markup(&format!(
+                "<html><body><p dir='{paragraph}'>x <b dir='{own}'>{text}</b></p></body></html>"
+            ))
+            .expect("document should parse");
+            let stylesheet = Stylesheet::parse(sheet).expect("stylesheet should parse");
+            let size = Size {
+                width: 400.0,
+                height: 200.0,
+            };
+            let layout = layout(&document, &stylesheet, size);
+            let held = find_box(&layout.root, "b")
+                .expect("the element has a box")
+                .rect;
+            let runs = collect_text_runs(&layout.root);
+            let runs = runs
+                .iter()
+                .filter(|run| !run.text.contains('x') && !run.text.trim().is_empty());
+            let (left, right) = runs.fold((f32::MAX, f32::MIN), |(left, right), run| {
+                (left.min(run.x), right.max(run.x + run.width))
+            });
+            assert!(
+                (held.x + 5.0 - left).abs() < 0.1 && (held.right() - 9.0 - right).abs() < 0.1,
+                "{paragraph} {own} {text}: {held:?} around {left} to {right}"
+            );
+        }
     }
 
     fn find_box<'a>(layout_box: &'a LayoutBox, tag: &str) -> Option<&'a LayoutBox> {
