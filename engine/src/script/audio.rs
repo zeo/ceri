@@ -16,7 +16,7 @@ use crate::audio::{
     AudioWorkletNode as HostWorkletNode, AudioWorkletProcessor as HostWorkletProcessor,
     BiquadFilter, BiquadFilterType, BiquadParams, Clock, ConvolverNode as HostConvolverNode,
     DelayNode as HostDelayNode, DynamicsCompressorNode as HostCompressorNode,
-    DynamicsCompressorParams, GainStage, StereoPannerNode as HostPannerNode, Voice,
+    DynamicsCompressorParams, Route, StereoPannerNode as HostPannerNode, Voice,
     WaveShaperNode as HostWaveShaperNode, WaveShaperOversample, decode,
 };
 use crate::bridge::Waker;
@@ -40,6 +40,7 @@ pub(crate) enum AudioClass {
     Convolver,
     WaveShaper,
     MediaStreamDestination,
+    MediaElementSource,
     Worklet,
     WorkletNode,
     WorkletPort,
@@ -120,6 +121,12 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
         Some(AudioClass::Node),
         1,
     ),
+    (
+        AudioClass::MediaElementSource,
+        "MediaElementAudioSourceNode",
+        Some(AudioClass::Node),
+        2,
+    ),
     (AudioClass::Worklet, "AudioWorklet", None, 0),
     (
         AudioClass::WorkletNode,
@@ -153,6 +160,7 @@ pub(crate) enum AudioMember {
     CreateConvolver,
     CreateWaveShaper,
     CreateMediaStreamDestination,
+    CreateMediaElementSource,
     CreateBuffer,
     DecodeAudioData,
     Resume,
@@ -215,6 +223,7 @@ pub(crate) enum AudioMember {
     WaveShaperOversample,
     SetWaveShaperOversample,
     MediaStreamDestStream,
+    MediaElement,
     WorkletAddModule,
     WorkletParameters,
     WorkletPort,
@@ -364,6 +373,12 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             "createMediaStreamDestination",
             M::CreateMediaStreamDestination,
             Method(0),
+        ),
+        (
+            C::Context,
+            "createMediaElementSource",
+            M::CreateMediaElementSource,
+            Method(1),
         ),
         (C::BaseContext, "createBuffer", M::CreateBuffer, Method(3)),
         (
@@ -636,6 +651,12 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             C::MediaStreamDestination,
             "stream",
             M::MediaStreamDestStream,
+            Accessor(None),
+        ),
+        (
+            C::MediaElementSource,
+            "mediaElement",
+            M::MediaElement,
             Accessor(None),
         ),
         (C::Listener, "positionX", M::ListenerPosX, Accessor(None)),
@@ -1429,7 +1450,9 @@ impl AudioState {
                         tracer.mark_object(out.clone());
                     }
                     match &node.kind {
-                        NodeKind::Destination | NodeKind::Analyser(_) => {}
+                        NodeKind::Destination
+                        | NodeKind::Analyser(_)
+                        | NodeKind::MediaElement(_) => {}
                         NodeKind::Gain(param) => tracer.mark_object(param.clone()),
                         NodeKind::Source(src) => {
                             if let Some(buf) = &src.buffer {
@@ -1801,6 +1824,53 @@ struct ContextState {
     worklet_host: Option<WorkletHost>,
 }
 
+// a media element's sound taken into a context, in place of speakers of its own
+#[derive(Clone)]
+pub(super) struct Capture {
+    id: u32,
+    // keeps the node while its element is around, until the context closes
+    node: Option<ObjectHandle>,
+    render: AudioRender,
+    rate: u32,
+}
+
+impl Capture {
+    fn new(id: u32, node: ObjectHandle, render: AudioRender, rate: u32) -> Self {
+        Self {
+            id,
+            node: Some(node),
+            render,
+            rate,
+        }
+    }
+
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let Some(node) = &self.node {
+            tracer.mark_object(node.clone());
+        }
+    }
+
+    pub(super) fn release(&mut self, context: &AudioRender) {
+        if self.render.same(context) {
+            self.node = None;
+        }
+    }
+}
+
+struct Captured(Capture);
+
+impl AudioOutput for Captured {
+    fn sample_rate(&self) -> u32 {
+        self.0.rate
+    }
+}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        self.0.render.detach(self.0.id);
+    }
+}
+
 struct NodeState {
     context: u32,
     kind: NodeKind,
@@ -1878,6 +1948,7 @@ enum NodeKind {
     Convolver(ConvolverNodeState),
     WaveShaper(WaveShaperNodeState),
     MediaStreamDestination(ObjectHandle),
+    MediaElement(ElementHandle),
     Worklet(WorkletNodeState),
 }
 
@@ -1930,6 +2001,7 @@ impl AudioObject {
                 NodeKind::Convolver(_) => AudioClass::Convolver,
                 NodeKind::WaveShaper(_) => AudioClass::WaveShaper,
                 NodeKind::MediaStreamDestination(_) => AudioClass::MediaStreamDestination,
+                NodeKind::MediaElement(_) => AudioClass::MediaElementSource,
                 NodeKind::Worklet(_) => AudioClass::WorkletNode,
             },
             Self::Worklet(_) => AudioClass::Worklet,
@@ -2155,42 +2227,58 @@ impl AudioState {
         }
     }
 
-    // how loud a node reaches the speakers: every path's gains multiplied, the paths summed
-    fn route_gain(&self, node: u32, mounted_gains: &[u32], depth: usize) -> f32 {
-        let Some(AudioObject::Node(state)) = self.get(node) else {
-            return 0.0;
-        };
-        let own = match &state.kind {
-            NodeKind::Destination | NodeKind::MediaStreamDestination(_) => return 1.0,
-            NodeKind::Gain(param) => {
-                if mounted_gains.contains(&node) {
-                    1.0
-                } else {
-                    self.param_value(param)
-                }
-            }
-            NodeKind::Source(_)
-            | NodeKind::Biquad(_)
-            | NodeKind::Compressor(_)
-            | NodeKind::Delay(_)
-            | NodeKind::Panner(_)
-            | NodeKind::SpatialPanner(_)
-            | NodeKind::Analyser(_)
-            | NodeKind::Convolver(_)
-            | NodeKind::WaveShaper(_)
-            | NodeKind::Worklet(_) => 1.0,
-        };
-        if depth == 64 {
-            return 0.0;
-        }
-        own * state
-            .outputs
-            .iter()
-            .map(|(output, _)| self.route_gain(*output, mounted_gains, depth + 1))
-            .sum::<f32>()
+    // where a node's output goes: graph nodes by slot or the speakers, with the gains on the way
+    fn routes(&self, node: u32, slots: &[u32]) -> Vec<Route> {
+        let mut found = Vec::new();
+        self.follow_outputs(node, 1.0, slots, 0, &mut found);
+        // a cycle's way back is cut, since nodes only feed the ones after them
+        let own = slots.iter().position(|&slot| slot == node);
+        found
+            .into_iter()
+            .filter(|&(target, _)| target.is_none() || target > own)
+            .map(|(target, gain)| Route::new(target, gain))
+            .collect()
     }
 
-    fn can_reach_destination(&self, node: u32, depth: usize) -> bool {
+    fn follow_outputs(
+        &self,
+        node: u32,
+        gain: f32,
+        slots: &[u32],
+        depth: usize,
+        found: &mut Vec<(Option<usize>, f32)>,
+    ) {
+        let Some(AudioObject::Node(state)) = self.get(node) else {
+            return;
+        };
+        if depth == 64 {
+            return;
+        }
+        for &(output, _) in &state.outputs {
+            let Some(AudioObject::Node(next)) = self.get(output) else {
+                continue;
+            };
+            let target = match &next.kind {
+                NodeKind::Gain(param) => {
+                    let gain = gain * self.param_value(param);
+                    self.follow_outputs(output, gain, slots, depth + 1, found);
+                    continue;
+                }
+                NodeKind::Destination | NodeKind::MediaStreamDestination(_) => None,
+                _ => match slots.iter().position(|&slot| slot == output) {
+                    Some(slot) => Some(slot),
+                    None => continue,
+                },
+            };
+            match found.iter_mut().find(|(known, _)| *known == target) {
+                Some((_, sum)) => *sum += gain,
+                None => found.push((target, gain)),
+            }
+        }
+    }
+
+    // whether anything hears a node, an analyser on a side path included
+    fn is_heard(&self, node: u32, depth: usize) -> bool {
         if depth >= 64 {
             return false;
         }
@@ -2199,118 +2287,33 @@ impl AudioState {
         };
         if matches!(
             state.kind,
-            NodeKind::Destination | NodeKind::MediaStreamDestination(_)
+            NodeKind::Destination | NodeKind::MediaStreamDestination(_) | NodeKind::Analyser(_)
         ) {
             return true;
         }
         state
             .outputs
             .iter()
-            .any(|(out, _)| self.can_reach_destination(*out, depth + 1))
+            .any(|(out, _)| self.is_heard(*out, depth + 1))
     }
 
     fn collect_active_dsp_order(&self, context: u32) -> Vec<u32> {
-        // collect nodes reachable from sources/worklets to destination or side-tap analysers
-        let mut nodes_in_ctx: Vec<u32> = self
+        let mut active_set: Vec<u32> = self
             .objects
             .iter()
-            .filter_map(|(&id, obj)| match obj {
-                AudioObject::Node(n) if n.context == context => Some(id),
+            .filter_map(|(&id, object)| match object {
+                AudioObject::Node(node) if node.context == context => match node.kind {
+                    NodeKind::Destination
+                    | NodeKind::MediaStreamDestination(_)
+                    | NodeKind::MediaElement(_)
+                    | NodeKind::Source(_)
+                    | NodeKind::Gain(_) => None,
+                    _ => self.is_heard(id, 0).then_some(id),
+                },
                 _ => None,
             })
             .collect();
-        nodes_in_ctx.sort_unstable();
-        let mut reaches_dest: HashMap<u32, bool> = HashMap::default();
-        for &id in &nodes_in_ctx {
-            reaches_dest.insert(id, self.can_reach_destination(id, 0));
-        }
-        // find nodes downstream of any nonlinear node (compressor, waveshaper, or worklet)
-        let mut after_nonlinear: Vec<u32> = Vec::new();
-        let mut stack: Vec<u32> = nodes_in_ctx
-            .iter()
-            .copied()
-            .filter(|&id| {
-                matches!(
-                    self.get(id),
-                    Some(AudioObject::Node(NodeState {
-                        kind: NodeKind::Compressor(_)
-                            | NodeKind::WaveShaper(_)
-                            | NodeKind::Worklet(_),
-                        ..
-                    }))
-                ) && reaches_dest.get(&id).copied().unwrap_or(false)
-            })
-            .collect();
-        while let Some(cur) = stack.pop() {
-            if let Some(AudioObject::Node(n)) = self.get(cur) {
-                for &(out, _) in &n.outputs {
-                    if !after_nonlinear.contains(&out) {
-                        after_nonlinear.push(out);
-                        stack.push(out);
-                    }
-                }
-            }
-        }
-        // collect side-tap analysers fed by any source or worklet
-        let mut fed_analysers: Vec<u32> = Vec::new();
-        let mut astack: Vec<u32> = nodes_in_ctx
-            .iter()
-            .copied()
-            .filter(|&id| {
-                matches!(
-                    self.get(id),
-                    Some(AudioObject::Node(NodeState {
-                        kind: NodeKind::Source(_) | NodeKind::Worklet(_),
-                        ..
-                    }))
-                )
-            })
-            .collect();
-        let mut visited_fed: Vec<u32> = astack.clone();
-        while let Some(cur) = astack.pop() {
-            if let Some(AudioObject::Node(n)) = self.get(cur) {
-                if matches!(n.kind, NodeKind::Analyser(_)) && !fed_analysers.contains(&cur) {
-                    fed_analysers.push(cur);
-                }
-                for &(out, _) in &n.outputs {
-                    if !visited_fed.contains(&out) {
-                        visited_fed.push(out);
-                        astack.push(out);
-                    }
-                }
-            }
-        }
-        let mut active_set: Vec<u32> = Vec::new();
-        for &id in &nodes_in_ctx {
-            let Some(AudioObject::Node(n)) = self.get(id) else {
-                continue;
-            };
-            let include = match &n.kind {
-                NodeKind::Biquad(_)
-                | NodeKind::Compressor(_)
-                | NodeKind::Delay(_)
-                | NodeKind::Panner(_)
-                | NodeKind::SpatialPanner(_)
-                | NodeKind::Convolver(_)
-                | NodeKind::WaveShaper(_)
-                | NodeKind::Worklet(_) => reaches_dest.get(&id).copied().unwrap_or(false),
-                NodeKind::Analyser(_) => {
-                    reaches_dest.get(&id).copied().unwrap_or(false) || fed_analysers.contains(&id)
-                }
-                NodeKind::Gain(_) => {
-                    reaches_dest.get(&id).copied().unwrap_or(false) && after_nonlinear.contains(&id)
-                }
-                NodeKind::Destination
-                | NodeKind::MediaStreamDestination(_)
-                | NodeKind::Source(_) => false,
-            };
-            if include {
-                active_set.push(id);
-            }
-        }
-        if active_set.is_empty() {
-            return Vec::new();
-        }
+        active_set.sort_unstable();
         // topological sort of active_set following output edges
         let mut post: Vec<u32> = Vec::new();
         let mut state: HashMap<u32, u8> = HashMap::default();
@@ -2327,13 +2330,13 @@ impl AudioState {
             state.insert(id, 1);
             if let Some(AudioObject::Node(n)) = audio.get(id) {
                 for &(out, _) in &n.outputs {
-                    if active.contains(&out) {
-                        dfs(audio, out, active, state, post);
-                    }
+                    dfs(audio, out, active, state, post);
                 }
             }
             state.insert(id, 2);
-            post.push(id);
+            if active.contains(&id) {
+                post.push(id);
+            }
         }
         for &id in &active_set {
             dfs(self, id, &active_set, &mut state, &mut post);
@@ -2385,6 +2388,31 @@ impl AudioState {
             .as_ref()
             .and_then(|device| device.open(rate, render.clone()).ok())
             .unwrap_or_else(|| Box::new(Clock::start(rate.unwrap_or(48_000), render.clone())))
+    }
+
+    // a media element's way out: the node that captured it or the speakers
+    pub(super) fn open_media(
+        &self,
+        capture: Option<Capture>,
+        rate: u32,
+        render: &AudioRender,
+    ) -> Box<dyn AudioOutput> {
+        let Some(capture) = capture else {
+            return self.open(Some(rate), render);
+        };
+        let sends = self.source_routes(capture.id);
+        capture.render.attach(capture.id, render.clone(), sends);
+        Box::new(Captured(capture))
+    }
+
+    fn source_routes(&self, id: u32) -> Vec<Route> {
+        let Some(AudioObject::Node(node)) = self.get(id) else {
+            return Vec::new();
+        };
+        match self.get(node.context) {
+            Some(AudioObject::Context(context)) => self.routes(id, &context.graph_slots),
+            _ => Vec::new(),
+        }
     }
 
     pub(super) fn set_host_muted(&mut self, muted: bool) {
@@ -3002,6 +3030,20 @@ impl ScriptRuntime {
                     self.new_media_stream_destination_node(context, prototype),
                 ))
             }
+            AudioClass::MediaElementSource => {
+                let context = audio_id(&argument(0)).filter(|id| {
+                    self.audio
+                        .get(*id)
+                        .is_some_and(|object| inherits(object.class(), AudioClass::Context))
+                });
+                let Some(context) = context else {
+                    return Err(self.type_error(
+                        "Failed to construct 'MediaElementAudioSourceNode': parameter 1 is not of type 'AudioContext'.",
+                    ));
+                };
+                let element = self.option(&argument(1), "mediaElement")?;
+                self.new_media_element_source(context, prototype, element)
+            }
             AudioClass::WorkletNode => {
                 let context = audio_id(&argument(0)).filter(|id| {
                     self.audio
@@ -3125,6 +3167,9 @@ impl ScriptRuntime {
                 "running" => Some(self.audio.open(Some(rate), &render)),
                 _ => None,
             };
+            if next == "closed" {
+                self.release_captures(&render);
+            }
             let context = self.audio.context(id);
             context.output = output;
             context.state = next;
@@ -3152,12 +3197,12 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn sync_audio_graph(&mut self, context: u32) -> Vec<u32> {
+    fn sync_audio_graph(&mut self, context: u32) {
         let active_order = self.audio.collect_active_dsp_order(context);
         let listener = self.audio.listener_snapshot(context);
         self.audio.refresh_spatial_panners(&active_order, listener);
         let Some(AudioObject::Context(ctx)) = self.audio.get(context) else {
-            return Vec::new();
+            return;
         };
         let (render, rate, existing_slots, existing_graph) = (
             ctx.render.clone(),
@@ -3166,22 +3211,13 @@ impl ScriptRuntime {
             ctx.graph.clone(),
         );
         if active_order.is_empty() {
-            render.set_graph(None);
+            render.rewire(None, |id| self.audio.routes(id, &[]));
             self.audio.context(context).graph_slots.clear();
-            return Vec::new();
+            return;
         }
-        let mounted_gains: Vec<u32> = active_order
+        let routes = active_order
             .iter()
-            .copied()
-            .filter(|&id| {
-                matches!(
-                    self.audio.get(id),
-                    Some(AudioObject::Node(NodeState {
-                        kind: NodeKind::Gain(_),
-                        ..
-                    }))
-                )
-            })
+            .map(|&id| self.audio.routes(id, &active_order))
             .collect();
         if existing_slots == active_order {
             let mut graph = existing_graph
@@ -3192,15 +3228,6 @@ impl ScriptRuntime {
                     continue;
                 };
                 match (slot, self.audio.get(node_id)) {
-                    (
-                        AudioGraphNode::Gain(stage),
-                        Some(AudioObject::Node(NodeState {
-                            kind: NodeKind::Gain(param),
-                            ..
-                        })),
-                    ) => {
-                        stage.set_gain(self.audio.param_value(param));
-                    }
                     (AudioGraphNode::Biquad(filter), _) => {
                         if let Some(params) = self.audio.biquad_params(node_id) {
                             filter.set_params(params);
@@ -3272,7 +3299,11 @@ impl ScriptRuntime {
                     _ => {}
                 }
             }
+            graph.set_sends(routes);
             drop(graph);
+            render.rewire(Some(existing_graph), |id| {
+                self.audio.routes(id, &active_order)
+            });
             for &node_id in &active_order {
                 if let Some(AudioObject::Node(n)) = self.audio.objects.get_mut(&node_id) {
                     match &mut n.kind {
@@ -3282,7 +3313,7 @@ impl ScriptRuntime {
                     }
                 }
             }
-            return mounted_gains;
+            return;
         }
         // topology changed: build a fresh graph in topological order
         let mut graph = AudioGraph::new();
@@ -3291,9 +3322,6 @@ impl ScriptRuntime {
                 continue;
             };
             match &n.kind {
-                NodeKind::Gain(param) => {
-                    graph.push_gain(GainStage::new(self.audio.param_value(param)));
-                }
                 NodeKind::Biquad(_) => {
                     if let Some(params) = self.audio.biquad_params(node_id) {
                         graph.push_biquad(BiquadFilter::new(params, rate));
@@ -3346,6 +3374,8 @@ impl ScriptRuntime {
                 }
                 NodeKind::Destination
                 | NodeKind::MediaStreamDestination(_)
+                | NodeKind::MediaElement(_)
+                | NodeKind::Gain(_)
                 | NodeKind::Source(_) => {}
             }
         }
@@ -3358,27 +3388,27 @@ impl ScriptRuntime {
                 }
             }
         }
+        graph.set_sends(routes);
         let shared = Arc::new(Mutex::new(graph));
-        render.set_graph(Some(shared.clone()));
+        render.rewire(Some(shared.clone()), |id| {
+            self.audio.routes(id, &active_order)
+        });
         let ctx = self.audio.context(context);
         ctx.graph = shared;
         ctx.graph_slots = active_order;
-        mounted_gains
     }
 
     fn refresh_voices(&mut self, context: u32) {
-        let mounted_gains = self.sync_audio_graph(context);
+        self.sync_audio_graph(context);
         let Some(AudioObject::Context(state)) = self.audio.get(context) else {
             return;
         };
         let (render, rate) = (state.render.clone(), state.rate);
         for source in state.playing.clone() {
-            let gain = self.audio.route_gain(source, &mounted_gains, 0);
             let Some((step, looped)) = self.audio.voice_shape(source, rate) else {
                 continue;
             };
             render.update(source, |voice| {
-                voice.gain = gain;
                 voice.step = step;
                 voice.looped = looped;
             });
@@ -3388,7 +3418,7 @@ impl ScriptRuntime {
     // hands a started source to the mixer once it has a buffer to play
     fn launch(&mut self, id: u32) {
         let context = self.audio.node(id).context;
-        let mounted_gains = self.sync_audio_graph(context);
+        self.sync_audio_graph(context);
         let source = self.audio.source(id);
         let (Some((when, offset, duration)), false, Some(buffer)) =
             (source.start, source.playing, source.buffer.clone())
@@ -3420,6 +3450,7 @@ impl ScriptRuntime {
             .into_iter()
             .chain(stop.map(|stop| (stop * rate).round() as u64))
             .min();
+        let sends = self.audio.source_routes(id);
         render.play(Voice {
             id,
             channels,
@@ -3429,7 +3460,7 @@ impl ScriptRuntime {
             end: length as f64,
             looped,
             step,
-            gain: self.audio.route_gain(id, &mounted_gains, 0),
+            sends,
         });
         self.audio.source(id).playing = true;
         self.audio.context(context).playing.push(id);
@@ -3789,6 +3820,42 @@ impl ScriptRuntime {
         Ok(start as usize)
     }
 
+    fn new_media_element_source(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+        element: Value,
+    ) -> Result<Value, ScriptError> {
+        let element = match element {
+            Value::Element(element) if self.is_media_element(element.id) => element,
+            _ => {
+                return Err(self.type_error(
+                    "Failed to create a 'MediaElementAudioSourceNode': the element is not of type 'HTMLMediaElement'.",
+                ));
+            }
+        };
+        let node = element.id;
+        if self.is_captured(node) {
+            return Err(self.audio_error(
+                "InvalidStateError",
+                "The media element is already connected to a different MediaElementAudioSourceNode.",
+            ));
+        }
+        let state = self.audio.context(context);
+        let (render, rate) = (state.render.clone(), state.rate);
+        let object = self.new_audio_object_with(
+            prototype,
+            AudioObject::Node(NodeState {
+                context,
+                kind: NodeKind::MediaElement(element),
+                outputs: Vec::new(),
+            }),
+        );
+        let id = object_id(&object).expect("audio nodes are event targets");
+        self.capture_media(node, Capture::new(id, object.clone(), render, rate));
+        Ok(Value::Object(object))
+    }
+
     fn new_media_stream_destination_node(
         &mut self,
         context: u32,
@@ -4016,6 +4083,12 @@ impl ScriptRuntime {
                     unreachable!("checked against interface");
                 };
                 Ok(Value::Object(stream.clone()))
+            }
+            AudioMember::MediaElement => {
+                let NodeKind::MediaElement(element) = &self.audio.node(id).kind else {
+                    unreachable!("checked against interface");
+                };
+                Ok(Value::Element(element.clone()))
             }
             _ => unreachable!(),
         }
@@ -5020,6 +5093,13 @@ impl ScriptRuntime {
                     self.new_media_stream_destination_node(id, prototype),
                 ))
             }
+            AudioMember::CreateMediaElementSource => {
+                let prototype = self
+                    .intrinsics
+                    .audio
+                    .prototype(AudioClass::MediaElementSource);
+                self.new_media_element_source(id, prototype, argument(0))
+            }
             AudioMember::CreateDelay => {
                 let max_delay = self.optional_finite(argument(0), 1.0)?;
                 let prototype = self.intrinsics.audio.prototype(AudioClass::Delay);
@@ -5052,7 +5132,7 @@ impl ScriptRuntime {
                     .map_or(Value::Null, Value::Object))
             }
             AudioMember::NumberOfInputs => number(match self.audio.node(id).kind {
-                NodeKind::Source(_) => 0.0,
+                NodeKind::Source(_) | NodeKind::MediaElement(_) => 0.0,
                 _ => 1.0,
             }),
             AudioMember::NumberOfOutputs => number(f64::from(self.node_outputs(id))),
@@ -5099,9 +5179,8 @@ impl ScriptRuntime {
             | AudioMember::SetWaveShaperCurve
             | AudioMember::WaveShaperOversample
             | AudioMember::SetWaveShaperOversample
-            | AudioMember::MediaStreamDestStream => {
-                self.call_audio_convolver_shaper(id, member, &arguments)
-            }
+            | AudioMember::MediaStreamDestStream
+            | AudioMember::MediaElement => self.call_audio_convolver_shaper(id, member, &arguments),
             AudioMember::WorkletAddModule
             | AudioMember::WorkletParameters
             | AudioMember::WorkletPort
@@ -5396,6 +5475,113 @@ mod tests {
                 "reuse DataCloneError",
             ]
         );
+    }
+
+    #[test]
+    fn analysers_on_parallel_lanes_each_hear_their_own_lane() {
+        let device = Rc::new(Pulled::default());
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse_markup("<p>audio</p>").unwrap(),
+        )));
+        runtime.set_audio(Some(device.clone()), None);
+        runtime
+            .execute(
+                r#"
+                const context = new AudioContext();
+                const master = context.createGain();
+                master.gain.value = 0.5;
+                master.connect(context.destination);
+                const lanes = [0.25, 0.75].map(level => {
+                    const buffer = context.createBuffer(1, 48000, 48000);
+                    buffer.getChannelData(0).fill(level);
+                    const source = context.createBufferSource();
+                    source.buffer = buffer;
+                    const gain = context.createGain();
+                    const analyser = context.createAnalyser();
+                    analyser.fftSize = 32;
+                    source.connect(gain).connect(analyser).connect(master);
+                    source.start();
+                    return { gain, analyser };
+                });
+                const heard = () => lanes.map(({ analyser }) => {
+                    const samples = new Float32Array(32);
+                    analyser.getFloatTimeDomainData(samples);
+                    return samples[31];
+                }).join();
+                "#,
+            )
+            .unwrap();
+        let render = device.0.borrow().clone().unwrap();
+        let mut out = vec![0.0; 256];
+        render.render(&mut out, 2);
+        assert!(out.iter().all(|sample| *sample == 0.5), "{out:?}");
+        runtime
+            .execute("console.log(heard()); lanes[1].gain.gain.value = 0;")
+            .unwrap();
+        // the change glides over one block and holds after it
+        render.render(&mut out, 2);
+        assert!(out[0] > 0.4 && out[254] < 0.13, "{out:?}");
+        render.render(&mut out, 2);
+        assert!(out.iter().all(|sample| *sample == 0.125), "{out:?}");
+        runtime.execute("console.log(heard());").unwrap();
+        assert_eq!(runtime.logs(), ["0.25,0.75", "0.25,0"]);
+    }
+
+    #[test]
+    fn captured_media_elements_play_through_the_graph() {
+        let samples = 48_000u32;
+        let mut wav =
+            b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data"
+                .to_vec();
+        wav.extend((samples * 2).to_le_bytes());
+        for _ in 0..samples {
+            wav.extend(16384i16.to_le_bytes());
+        }
+        let mut resources = ResourceBundle::default();
+        resources.insert("/tone.wav", "audio/wav", wav).unwrap();
+        let document = Rc::new(RefCell::new(
+            Document::parse_markup("<p>audio</p>").unwrap(),
+        ));
+        let base = AppUrl::parse("https://app.ceri.invalid/").unwrap();
+        let mut runtime = ScriptRuntime::with_resources(document, resources, base);
+        let device = Rc::new(Pulled::default());
+        runtime.set_audio(Some(device.clone()), None);
+        runtime
+            .execute(
+                r#"
+                const context = new AudioContext();
+                const element = new Audio("/tone.wav");
+                const node = context.createMediaElementSource(element);
+                const gain = context.createGain();
+                gain.gain.value = 0.5;
+                node.connect(gain).connect(context.destination);
+                console.log([node.numberOfInputs, node.mediaElement === element,
+                    node instanceof MediaElementAudioSourceNode].join());
+                try { context.createMediaElementSource(element); } catch (error) { console.log(error.name); }
+                try { context.createMediaElementSource({}); } catch (error) { console.log(error.name); }
+                element.play();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.logs(),
+            ["0,true,true", "InvalidStateError", "TypeError"]
+        );
+        let heard = |runtime: &mut ScriptRuntime, wanted: f32| {
+            (0..2000).any(|_| {
+                runtime.pump().unwrap();
+                runtime.advance_time(1).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                // the element never opens speakers of its own, so this stays the context
+                let render = device.0.borrow().clone().unwrap();
+                let mut out = vec![0.0; 64];
+                render.render(&mut out, 2);
+                out.iter().all(|sample| (sample - wanted).abs() < 0.001)
+            })
+        };
+        assert!(heard(&mut runtime, 0.25));
+        runtime.execute("element.pause();").unwrap();
+        assert!(heard(&mut runtime, 0.0));
     }
 
     #[test]

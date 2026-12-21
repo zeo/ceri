@@ -474,6 +474,11 @@ impl Sound {
         self.render.graph()
     }
 
+    // the next follow opens another, on a different way out
+    pub(crate) fn close_output(&mut self) {
+        self.output = None;
+    }
+
     // speakers open while the element plays and follow its clock while that runs; the clock
     // is its position, the clock time it started from and its rate, and time where it is now
     pub(crate) fn follow(

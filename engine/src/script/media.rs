@@ -2,10 +2,11 @@
 // sound, and the element keeps the playback clock, ready state, promises and events of
 // HTMLMediaElement around what those threads hand back
 
+use super::audio::{AudioState, Capture};
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
 use super::*;
-use crate::audio::{AudioOutput, AudioRender};
+use crate::audio::AudioRender;
 use crate::dom::Namespace;
 use crate::image::Image;
 use crate::layout::ImageLayer;
@@ -92,6 +93,9 @@ impl MediaState {
         for element in self.elements.values() {
             if let Some(stream) = &element.stream {
                 stream.trace(tracer);
+            }
+            if let Some(capture) = &element.capture {
+                capture.trace(tracer);
             }
             for waiter in &element.waiters {
                 tracer.trace_promise(waiter);
@@ -361,6 +365,8 @@ struct MediaElement {
     dormant: bool,
     track: Option<Track>,
     sound: Option<Sound>,
+    // the audio context its sound plays through in place of the speakers
+    capture: Option<Capture>,
     info: Option<MediaInfo>,
     network: u8,
     ready: u8,
@@ -412,6 +418,7 @@ impl MediaElement {
             dormant: false,
             track: None,
             sound: None,
+            capture: None,
             info: None,
             network: NETWORK_EMPTY,
             ready: HAVE_NOTHING,
@@ -758,17 +765,20 @@ impl MediaElement {
     }
 
     // the speakers open while it plays and follow its clock while that runs
-    fn follow_sound(
-        &mut self,
-        now: u64,
-        muted: bool,
-        open: impl FnOnce(u32, &AudioRender) -> Box<dyn AudioOutput>,
-    ) {
+    fn follow_sound(&mut self, now: u64, muted: bool, audio: &AudioState) {
         let time = self.current_time(now);
         let clock = self.anchor.map(|anchor| (self.position, anchor, self.rate));
         let gain = if muted { 0.0 } else { self.volume as f32 };
         if let Some(sound) = &mut self.sound {
-            sound.follow(!self.paused, clock, time, gain, self.preserves_pitch, open);
+            let capture = &self.capture;
+            sound.follow(
+                !self.paused,
+                clock,
+                time,
+                gain,
+                self.preserves_pitch,
+                |rate, render| audio.open_media(capture.clone(), rate, render),
+            );
         }
     }
 }
@@ -890,6 +900,33 @@ impl ScriptRuntime {
         self.media.elements.retain(|node, _| !gone(*node));
     }
 
+    pub(super) fn is_captured(&self, node: NodeId) -> bool {
+        self.media
+            .elements
+            .get(&node)
+            .is_some_and(|element| element.capture.is_some())
+    }
+
+    pub(super) fn capture_media(&mut self, node: NodeId, capture: Capture) {
+        let element = self
+            .media
+            .elements
+            .entry(node)
+            .or_insert_with(MediaElement::new);
+        element.capture = Some(capture);
+        if let Some(sound) = &mut element.sound {
+            sound.close_output();
+        }
+    }
+
+    pub(super) fn release_captures(&mut self, context: &AudioRender) {
+        for element in self.media.elements.values_mut() {
+            if let Some(capture) = &mut element.capture {
+                capture.release(context);
+            }
+        }
+    }
+
     pub(crate) fn is_media_element(&self, node: NodeId) -> bool {
         is_media(&self.document.borrow(), node)
     }
@@ -932,9 +969,7 @@ impl ScriptRuntime {
             let audio = &self.audio;
             if let Some(element) = self.media.elements.get_mut(&node) {
                 let effective_muted = self.host_muted || element.muted.unwrap_or(muted_attr);
-                element.follow_sound(now, effective_muted, |rate, render| {
-                    audio.open(Some(rate), render)
-                });
+                element.follow_sound(now, effective_muted, audio);
             }
         }
     }
@@ -1814,9 +1849,7 @@ impl ScriptRuntime {
             let element = self.media.elements.get_mut(&node).expect("listed above");
             let audio = &self.audio;
             let effective_muted = self.host_muted || muted;
-            element.follow_sound(now, effective_muted, |rate, render| {
-                audio.open(Some(rate), render)
-            });
+            element.follow_sound(now, effective_muted, audio);
             frames += step.frames;
             if step.frames > 0 && !element.frame_callbacks.is_empty() {
                 self.run_video_frame_callbacks(node);

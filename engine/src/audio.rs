@@ -32,11 +32,15 @@ struct Mix {
     running: bool,
     muted: bool,
     voices: Vec<Voice>,
+    // sounds with a mixer of their own, as captured media elements have
+    inputs: Vec<Input>,
     ended: Vec<u32>,
     waker: Option<Waker>,
+    scratch: Vec<f32>,
     // a media element's sound, which fills the frames in place of the voices
     feed: Option<Feed>,
-    // optional post-mix dsp chain for gain, biquad filtering, and spectrum analysis
+    // dsp nodes that voices reach through their sends; one without sends of its own runs
+    // over the whole mix
     graph: Option<Arc<Mutex<AudioGraph>>>,
 }
 
@@ -48,8 +52,10 @@ impl Default for Mix {
             running: false,
             muted: false,
             voices: Vec::new(),
+            inputs: Vec::new(),
             ended: Vec::new(),
             waker: None,
+            scratch: Vec::new(),
             feed: None,
             graph: None,
         }
@@ -58,7 +64,56 @@ impl Default for Mix {
 
 pub(crate) type Feed = Arc<dyn Fn(&mut [f32], usize) + Send + Sync>;
 
-// a buffer source playing: where it reads, how fast, and how loud it reaches the speakers
+// one path a signal takes: into a graph node's input or, with none, the speakers
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Route {
+    pub(crate) node: Option<usize>,
+    pub(crate) gain: f32,
+    // what the last block ended at, so a change glides over one block
+    reached: f32,
+}
+
+impl Route {
+    pub(crate) fn new(node: Option<usize>, gain: f32) -> Self {
+        Self {
+            node,
+            gain,
+            reached: gain,
+        }
+    }
+
+    fn add(&mut self, block: &[f32], out: &mut [f32], channels: usize) {
+        let step = (self.gain - self.reached) / (block.len() / channels).max(1) as f32;
+        for (out, block) in out
+            .chunks_exact_mut(channels)
+            .zip(block.chunks_exact(channels))
+        {
+            self.reached += step;
+            for (out, sample) in out.iter_mut().zip(block) {
+                *out += sample * self.reached;
+            }
+        }
+        self.reached = self.gain;
+    }
+}
+
+// swaps a signal's paths, gliding when only their gains changed
+fn redirect(sends: &mut Vec<Route>, mut next: Vec<Route>) {
+    if sends.len() == next.len() && sends.iter().zip(&next).all(|(a, b)| a.node == b.node) {
+        for (next, last) in next.iter_mut().zip(&*sends) {
+            next.reached = last.reached;
+        }
+    }
+    *sends = next;
+}
+
+struct Input {
+    id: u32,
+    render: AudioRender,
+    sends: Vec<Route>,
+}
+
+// a buffer source playing: where it reads, how fast, and where it goes
 pub(crate) struct Voice {
     pub(crate) id: u32,
     pub(crate) channels: Vec<Arc<[f32]>>,
@@ -71,7 +126,7 @@ pub(crate) struct Voice {
     pub(crate) looped: Option<(f64, f64)>,
     // buffer frames per context frame
     pub(crate) step: f64,
-    pub(crate) gain: f32,
+    pub(crate) sends: Vec<Route>,
 }
 
 impl AudioRender {
@@ -109,24 +164,53 @@ impl AudioRender {
         let base = mix.frames;
         let sample_rate = mix.sample_rate;
         let graph = mix.graph.clone();
-        let Mix { voices, ended, .. } = &mut *mix;
+        let mut graph = graph
+            .as_ref()
+            .map(|graph| graph.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(graph) = &mut graph {
+            graph.clear(out.len());
+        }
+        let Mix {
+            voices,
+            inputs,
+            ended,
+            scratch,
+            ..
+        } = &mut *mix;
+        scratch.resize(out.len(), 0.0);
+        let mut deliver = |block: &[f32], sends: &mut [Route]| {
+            for send in sends {
+                match (send.node, &mut graph) {
+                    (None, _) => send.add(block, out, channels),
+                    (Some(node), Some(graph)) => {
+                        if let Some(input) = graph.inputs.get_mut(node) {
+                            send.add(block, input, channels);
+                        }
+                    }
+                    (Some(_), None) => {}
+                }
+            }
+        };
         let before = ended.len();
         voices.retain_mut(|voice| {
-            let sounding = voice.play(out, channels, base);
+            scratch.fill(0.0);
+            let sounding = voice.play(scratch, channels, base);
+            deliver(scratch, &mut voice.sends);
             if !sounding {
                 ended.push(voice.id);
             }
             sounding
         });
+        for input in inputs {
+            input.render.render(scratch, channels);
+            deliver(scratch, &mut input.sends);
+        }
         let finished = ended.len() > before;
         mix.frames += (out.len() / channels) as u64;
         let waker = if finished { mix.waker.clone() } else { None };
         drop(mix);
-        if let Some(graph) = graph {
-            graph
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .process(out, channels, sample_rate);
+        if let Some(graph) = &mut graph {
+            graph.process(out, channels, sample_rate);
         }
         if muted {
             out.fill(0.0);
@@ -176,6 +260,37 @@ impl AudioRender {
         let mut mix = self.mix();
         mix.voices.retain(|playing| playing.id != voice.id);
         mix.voices.push(voice);
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    // sounds another mixer here until it is detached
+    pub(crate) fn attach(&self, id: u32, render: AudioRender, sends: Vec<Route>) {
+        let mut mix = self.mix();
+        mix.inputs.retain(|input| input.id != id);
+        mix.inputs.push(Input { id, render, sends });
+    }
+
+    pub(crate) fn detach(&self, id: u32) {
+        self.mix().inputs.retain(|input| input.id != id);
+    }
+
+    // swaps the graph together with the paths into it, which name its nodes by position
+    pub(crate) fn rewire(
+        &self,
+        graph: Option<Arc<Mutex<AudioGraph>>>,
+        mut sends: impl FnMut(u32) -> Vec<Route>,
+    ) {
+        let mut mix = self.mix();
+        mix.graph = graph;
+        let Mix { voices, inputs, .. } = &mut *mix;
+        let voices = voices.iter_mut().map(|voice| (voice.id, &mut voice.sends));
+        let inputs = inputs.iter_mut().map(|input| (input.id, &mut input.sends));
+        for (id, paths) in voices.chain(inputs) {
+            redirect(paths, sends(id));
+        }
     }
 
     pub(crate) fn update(&self, id: u32, change: impl FnOnce(&mut Voice)) {
@@ -237,7 +352,7 @@ impl Voice {
                     _ if channel < sources => read(&self.channels[channel]),
                     _ => 0.0,
                 };
-                *sample += value * self.gain;
+                *sample += value;
             }
             self.position += self.step;
         }
@@ -365,6 +480,7 @@ pub(crate) fn decode(
         Some(ContainerKind::Webm) => "audio/webm",
         None if bytes.starts_with(b"OggS") => "audio/ogg",
         None if bytes.starts_with(b"ID3") => "audio/mpeg",
+        None if bytes.starts_with(b"fLaC") => "audio/flac",
         None => match bytes.as_slice() {
             [0xff, b, ..] if b & 0xf6 == 0xf0 => "audio/aac",
             [0xff, b, ..] if b & 0xe0 == 0xe0 => "audio/mpeg",
@@ -411,37 +527,55 @@ pub(crate) fn decode(
     Some(decoded)
 }
 
-// band-limited resampling with a Blackman-windowed sinc
+// band-limited resampling with a Blackman-windowed sinc, whose weights repeat
+// once the two rates line up again
 fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    use std::f64::consts::PI;
     const ZEROS: f64 = 16.0;
-    let ratio = f64::from(to) / f64::from(from);
+    let (from, to) = (u64::from(from), u64::from(to));
+    let ratio = to as f64 / from as f64;
     let cutoff = ratio.min(1.0);
     let reach = ZEROS / cutoff;
+    let side = reach.ceil() as usize;
     let length = (input.len() as f64 * ratio).round() as usize;
+    let (mut a, mut b) = (from, to);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let kernels: Vec<Vec<f32>> = (0..(to / a).min(length as u64))
+        .map(|phase| {
+            let fraction = (phase * from % to) as f64 / to as f64;
+            (0..=2 * side)
+                .map(|tap| {
+                    let x = tap as f64 - side as f64 - fraction;
+                    if x.abs() > reach {
+                        return 0.0;
+                    }
+                    let phase = PI * x * cutoff;
+                    let sinc = if phase == 0.0 {
+                        1.0
+                    } else {
+                        phase.sin() / phase
+                    };
+                    let w = PI * (x / reach + 1.0);
+                    let window = 0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
+                    (sinc * window * cutoff) as f32
+                })
+                .collect()
+        })
+        .collect();
     (0..length)
         .map(|index| {
-            let center = index as f64 / ratio;
-            let first = (center - reach).ceil().max(0.0) as usize;
-            let last = ((center + reach).floor() as usize).min(input.len().saturating_sub(1));
-            let mut sum = 0.0;
-            for (offset, &sample) in input
-                .get(first..=last)
+            let kernel = &kernels[index % kernels.len()];
+            let center = (index as u64 * from / to) as usize;
+            let skip = side.saturating_sub(center);
+            input
+                .get((center + skip).saturating_sub(side)..)
                 .unwrap_or_default()
                 .iter()
-                .enumerate()
-            {
-                let x = (first + offset) as f64 - center;
-                let phase = std::f64::consts::PI * x * cutoff;
-                let sinc = if phase == 0.0 {
-                    1.0
-                } else {
-                    phase.sin() / phase
-                };
-                let w = std::f64::consts::PI * (x / reach + 1.0);
-                let window = 0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
-                sum += f64::from(sample) * sinc * window * cutoff;
-            }
-            sum as f32
+                .zip(&kernel[skip..])
+                .map(|(&sample, &weight)| f64::from(sample) * f64::from(weight))
+                .sum::<f64>() as f32
         })
         .collect()
 }
@@ -3153,9 +3287,44 @@ pub enum AudioGraphNode {
     ResampledWorkletBridge(ResampledWorkletBridge),
 }
 
+impl AudioGraphNode {
+    fn process(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
+        match self {
+            AudioGraphNode::Gain(stage) => stage.process_interleaved(buffer, channels),
+            AudioGraphNode::Biquad(filter) => {
+                filter.process_interleaved(buffer, channels, sample_rate)
+            }
+            AudioGraphNode::Analyser(tap) => {
+                tap.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_interleaved(buffer, channels);
+            }
+            AudioGraphNode::Delay(delay) => {
+                delay.process_interleaved(buffer, channels, sample_rate)
+            }
+            AudioGraphNode::StereoPanner(panner) => panner.process_interleaved(buffer, channels),
+            AudioGraphNode::DynamicsCompressor(comp) => {
+                comp.process_interleaved(buffer, channels, sample_rate)
+            }
+            AudioGraphNode::Convolver(conv) => conv.process_interleaved(buffer, channels),
+            AudioGraphNode::WaveShaper(shaper) => shaper.process_interleaved(buffer, channels),
+            AudioGraphNode::Worklet(worklet) => {
+                worklet.process_interleaved(buffer, channels, sample_rate)
+            }
+            AudioGraphNode::WorkletMixer(mixer) => mixer.mix_interleaved(buffer, channels),
+            AudioGraphNode::ResampledWorkletBridge(bridge) => {
+                bridge.process_interleaved(buffer, channels, sample_rate)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AudioGraph {
     nodes: Vec<AudioGraphNode>,
+    // where each node's output goes, always to later nodes; without any the nodes are a chain
+    sends: Vec<Vec<Route>>,
+    inputs: Vec<Vec<f32>>,
     master_gain: GainStage,
 }
 
@@ -3262,38 +3431,49 @@ impl AudioGraph {
         &mut self.nodes
     }
 
+    pub(crate) fn set_sends(&mut self, sends: Vec<Vec<Route>>) {
+        self.sends.resize_with(sends.len(), Vec::new);
+        for (paths, next) in self.sends.iter_mut().zip(sends) {
+            redirect(paths, next);
+        }
+    }
+
+    // silences the nodes' inputs for the next block
+    fn clear(&mut self, samples: usize) {
+        self.inputs.resize_with(self.sends.len(), Vec::new);
+        for input in &mut self.inputs {
+            input.clear();
+            input.resize(samples, 0.0);
+        }
+    }
+
     pub fn process(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
         if channels == 0 || buffer.is_empty() {
             return;
         }
-        for node in &mut self.nodes {
-            match node {
-                AudioGraphNode::Gain(stage) => stage.process_interleaved(buffer, channels),
-                AudioGraphNode::Biquad(filter) => {
-                    filter.process_interleaved(buffer, channels, sample_rate)
-                }
-                AudioGraphNode::Analyser(tap) => {
-                    tap.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push_interleaved(buffer, channels);
-                }
-                AudioGraphNode::Delay(delay) => {
-                    delay.process_interleaved(buffer, channels, sample_rate)
-                }
-                AudioGraphNode::StereoPanner(panner) => {
-                    panner.process_interleaved(buffer, channels)
-                }
-                AudioGraphNode::DynamicsCompressor(comp) => {
-                    comp.process_interleaved(buffer, channels, sample_rate)
-                }
-                AudioGraphNode::Convolver(conv) => conv.process_interleaved(buffer, channels),
-                AudioGraphNode::WaveShaper(shaper) => shaper.process_interleaved(buffer, channels),
-                AudioGraphNode::Worklet(worklet) => {
-                    worklet.process_interleaved(buffer, channels, sample_rate)
-                }
-                AudioGraphNode::WorkletMixer(mixer) => mixer.mix_interleaved(buffer, channels),
-                AudioGraphNode::ResampledWorkletBridge(bridge) => {
-                    bridge.process_interleaved(buffer, channels, sample_rate)
+        if self.sends.is_empty() {
+            for node in &mut self.nodes {
+                node.process(buffer, channels, sample_rate);
+            }
+        } else {
+            for (index, (node, sends)) in self.nodes.iter_mut().zip(&mut self.sends).enumerate() {
+                let (inputs, later) = self.inputs.split_at_mut(index + 1);
+                let Some(input) = inputs.last_mut() else {
+                    continue;
+                };
+                node.process(input, channels, sample_rate);
+                for send in sends {
+                    match send.node {
+                        None => send.add(input, buffer, channels),
+                        Some(next) => {
+                            if let Some(next) = next
+                                .checked_sub(index + 1)
+                                .and_then(|next| later.get_mut(next))
+                            {
+                                send.add(input, next, channels);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3365,7 +3545,7 @@ mod tests {
             end: 8.0,
             looped: None,
             step: 1.5,
-            gain: 0.5,
+            sends: vec![Route::new(None, 0.5)],
         });
         let mut out = vec![0.0; 12];
         render.render(&mut out, 2);
@@ -3602,7 +3782,7 @@ mod tests {
             end: frames as f64,
             looped: None,
             step: 1.0,
-            gain: 1.0,
+            sends: vec![Route::new(None, 1.0)],
         });
         render.play(Voice {
             id: 2,
@@ -3613,7 +3793,7 @@ mod tests {
             end: frames as f64,
             looped: None,
             step: 1.0,
-            gain: 1.0,
+            sends: vec![Route::new(None, 1.0)],
         });
 
         let analyser = Arc::new(Mutex::new(AnalyserTap::new(1024)));
@@ -3934,7 +4114,7 @@ mod tests {
             end: frames as f64,
             looped: None,
             step: 1.0,
-            gain: 1.0,
+            sends: vec![Route::new(None, 1.0)],
         });
 
         let (mut worklet_tx, worklet_rx) = AudioGraph::ring_buffer(frames * 2);
