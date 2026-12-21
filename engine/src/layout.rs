@@ -452,6 +452,16 @@ impl Anchoring {
     const PINNED_Y: u8 = 2;
     const CONTAINS_ABSOLUTE: u8 = 4;
     const POSITIONED_INLINE: u8 = 8;
+    // a table row or row group, whose background shows only under its cells
+    const UNDER_CELLS: u8 = 16;
+
+    fn under_cells_box() -> Self {
+        Self(Self::UNDER_CELLS)
+    }
+
+    pub(crate) fn under_cells(self) -> bool {
+        self.0 & Self::UNDER_CELLS != 0
+    }
 
     fn positioned_inline() -> Self {
         Self(Self::CONTAINS_ABSOLUTE | Self::POSITIONED_INLINE)
@@ -24446,6 +24456,7 @@ impl TableRowLayoutCtx<'_> {
             creates_stacking_context(section_style) || section.opacity < 1.0;
         section.has_anchor_data = section_style.anchor.is_some();
         section.has_motion_path = section_style.has_motion_path();
+        section.anchoring = Anchoring::under_cells_box();
         section
     }
 
@@ -33791,7 +33802,7 @@ impl LayoutBox {
             has_auto_visibility: _,
             has_anchor_data: _,
             has_motion_path: _,
-            anchoring: _,
+            anchoring,
             cached_extent: _,
             grid_tracks: _,
         } = self;
@@ -33801,6 +33812,7 @@ impl LayoutBox {
             && *backgrounds == other.backgrounds
             && *masks == other.masks
             && *background_clip_text == other.background_clip_text
+            && anchoring.under_cells() == other.anchoring.under_cells()
             && *object_fit == other.object_fit
             && *pixelated == other.pixelated
             && *object_position == other.object_position

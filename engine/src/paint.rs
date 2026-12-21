@@ -9203,6 +9203,10 @@ pub(crate) fn scroll_repaint(
             }
         }
         if layout_box.background.alpha == 255 {
+            // a row's color leaves the spacing between its cells
+            if layout_box.anchoring.under_cells() {
+                return None;
+            }
             flat = true;
             break;
         }
@@ -9569,6 +9573,10 @@ fn can_use_occlusion(canvas: &Canvas, document: &LayoutDocument) -> bool {
 }
 
 fn box_has_opaque_background(layout_box: &LayoutBox, surface: Shape) -> bool {
+    // a table row's background leaves the spacing between its cells
+    if layout_box.anchoring.under_cells() {
+        return false;
+    }
     if layout_box.background.alpha == 255 {
         return true;
     }
@@ -12498,6 +12506,31 @@ fn paint_box_surface_multi(
     }
 }
 
+// the cells of a table row or row group, where its background shows, and the shape it paints across
+// to reach a cell that spans rows below it
+fn cell_areas(canvas: &Canvas, layout_box: &LayoutBox, outer: Shape) -> (Vec<Rect>, Shape) {
+    let offset = (outer.x - layout_box.rect.x, outer.y - layout_box.rect.y);
+    let mut areas = Vec::new();
+    let mut boxes = layout_box.children.iter().collect::<Vec<_>>();
+    while let Some(child) = boxes.pop() {
+        if child.anchoring.under_cells() {
+            boxes.extend(child.children.iter());
+        } else {
+            areas.push(canvas.snap_rect(translate_rect(child.rect, offset)));
+        }
+    }
+    let own = Rect {
+        x: outer.x,
+        y: outer.y,
+        width: outer.width,
+        height: outer.height,
+    };
+    let reach = areas
+        .iter()
+        .fold(own, |reach, &area| union_rect(reach, area));
+    (areas, Shape::from_rect(reach, outer.radii))
+}
+
 fn paint_backgrounds(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
@@ -12507,6 +12540,18 @@ fn paint_backgrounds(
     opacity: f32,
     clip: Option<Rect>,
 ) {
+    if layout_box.background.alpha == 0 && layout_box.backgrounds.is_empty() {
+        return;
+    }
+    if layout_box.anchoring.under_cells() {
+        let (areas, reach) = cell_areas(canvas, layout_box, outer);
+        let clips = areas
+            .into_iter()
+            .filter_map(|area| intersect_clip(clip, area))
+            .collect::<Vec<_>>();
+        paint_backgrounds_clipped(canvas, layout_box, images, reach, reach, opacity, &clips);
+        return;
+    }
     let backdrop_clip =
         is_likely_opaque_gradient_box(layout_box).then(|| clip.unwrap_or_else(|| canvas.extent()));
     if let Some(clip) = backdrop_clip
@@ -12543,6 +12588,37 @@ fn paint_backgrounds_multi(
     opacity: f32,
     clips: &[Rect],
 ) {
+    if layout_box.background.alpha == 0 && layout_box.backgrounds.is_empty() {
+        return;
+    }
+    if layout_box.anchoring.under_cells() {
+        let (areas, reach) = cell_areas(canvas, layout_box, outer);
+        let clips = clips
+            .iter()
+            .flat_map(|&clip| {
+                areas
+                    .iter()
+                    .filter_map(move |&area| intersect_clip(Some(clip), area))
+            })
+            .collect::<Vec<_>>();
+        paint_backgrounds_clipped(canvas, layout_box, images, reach, reach, opacity, &clips);
+        return;
+    }
+    paint_backgrounds_clipped(canvas, layout_box, images, outer, surface, opacity, clips);
+}
+
+fn paint_backgrounds_clipped(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    outer: Shape,
+    surface: Shape,
+    opacity: f32,
+    clips: &[Rect],
+) {
+    if clips.is_empty() {
+        return;
+    }
     if is_likely_opaque_gradient_box(layout_box)
         && paint_cached_backdrop_multi(canvas, layout_box, (outer, surface), opacity, clips)
     {
@@ -17531,6 +17607,35 @@ mod tests {
                 .any(|pixel| pixel[0] > 200 && pixel[1] < 100),
             "the shadow should show in the viewport"
         );
+    }
+
+    #[test]
+    fn a_row_background_shows_under_its_cells_and_not_in_the_spacing() {
+        let document = Document::parse_markup("<table><tr><td></td><td></td></tr></table>")
+            .expect("document should parse");
+        let stylesheet = Stylesheet::parse(concat!(
+            "html, body { margin: 0; background: #ffffff }",
+            "table { border-spacing: 10px 0; background: #0000ff }",
+            "tr { background: #ff0000 } td { width: 20px; height: 10px; padding: 0 }",
+        ))
+        .expect("stylesheet should parse");
+        let canvas = paint(&crate::layout::layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 80.0,
+                height: 20.0,
+            },
+        ));
+        let at = |x: usize| {
+            let pixels = canvas.rgba_pixels();
+            let start = (5 * canvas.width as usize + x) * 4;
+            [pixels[start], pixels[start + 1], pixels[start + 2]]
+        };
+        // cells at 10 and 40, with the spacing between them showing the table
+        assert_eq!(at(15), [255, 0, 0]);
+        assert_eq!(at(35), [0, 0, 255]);
+        assert_eq!(at(45), [255, 0, 0]);
     }
 
     #[test]
