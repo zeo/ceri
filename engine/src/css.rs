@@ -26706,16 +26706,28 @@ fn specified_text(property: &str, value: &str) -> String {
                 text.push(c);
                 text.extend(chars.next());
             }
+            // a url comes back as a quoted string, as chrome serializes it
             '(' if text.len() >= 3
                 && text.as_bytes()[text.len() - 3..].eq_ignore_ascii_case(b"url") =>
             {
-                text.push(c);
-                for inner in chars.by_ref() {
-                    text.push(inner);
-                    if inner == ')' {
-                        break;
+                let mut address = String::new();
+                let mut quote = None;
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '\\' => address.extend(chars.next()),
+                        '"' | '\'' if quote.is_none() && address.trim().is_empty() => {
+                            address.clear();
+                            quote = Some(inner);
+                        }
+                        _ if Some(inner) == quote => quote = None,
+                        ')' if quote.is_none() => break,
+                        _ => address.push(inner),
                     }
                 }
+                text.truncate(text.len() - 3);
+                text.push_str("url(\"");
+                text.push_str(&address.trim().replace('\\', "\\\\").replace('"', "\\\""));
+                text.push_str("\")");
             }
             '.' if chars.peek().is_some_and(char::is_ascii_digit)
                 && !text
@@ -26736,6 +26748,12 @@ fn specified_text(property: &str, value: &str) -> String {
 // with anything an author names, as a url() or a font family, keeps its case
 pub(crate) fn keyword_case(property: &str, value: &str) -> Option<String> {
     let keywords = match property {
+        // the keyword after a cursor's images
+        "cursor" if value.contains(',') => {
+            let (images, keyword) = value.rsplit_once(',')?;
+            let lower = keyword_case(property, keyword.trim())?;
+            return Some(format!("{images}, {lower}"));
+        }
         "display" | "position" => {
             "absolute block contents fixed flex flow flow-root grid inline inline-block \
              inline-flex inline-grid inline-table list-item none relative ruby static sticky \
@@ -37478,6 +37496,11 @@ mod tests {
             "optimizelegibility"
         );
         assert_eq!(declared("cursor", "Pointer"), "pointer");
+        assert_eq!(
+            declared("cursor", "URL( 'A.cur' ) 1 2, Pointer"),
+            "url(\"A.cur\") 1 2, pointer"
+        );
+        assert_eq!(declared("background-image", "url(a.png)"), "url(\"a.png\")");
         assert_eq!(
             declared(
                 "font-family",
