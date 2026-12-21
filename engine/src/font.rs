@@ -1266,17 +1266,123 @@ struct FontStackTable {
     ids: HashMap<String, FontStack>,
 }
 
+const GENERIC_FAMILIES: [&str; 13] = [
+    "serif",
+    "sans-serif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "system-ui",
+    "math",
+    "emoji",
+    "fangsong",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+];
+
+// the next character of a name, with a css escape read as the character it stands for
+fn unescaped(first: char, rest: &mut std::iter::Peekable<std::str::Chars>) -> Option<char> {
+    if first != '\\' {
+        return Some(first);
+    }
+    let mut code = 0u32;
+    let mut digits = 0;
+    while digits < 6
+        && let Some(digit) = rest.peek().and_then(|c| c.to_digit(16))
+    {
+        code = code * 16 + digit;
+        digits += 1;
+        rest.next();
+    }
+    if digits == 0 {
+        return rest.next();
+    }
+    rest.next_if(|c| c.is_whitespace());
+    Some(
+        char::from_u32(code)
+            .filter(|&c| c != '\0')
+            .unwrap_or('\u{FFFD}'),
+    )
+}
+
+// each family of a font-family list, unescaped, with the text chrome serializes it as: a generic
+// family bare and lowercase, any other name bare when it reads back as one identifier that is not a
+// generic or css-wide keyword, and quoted otherwise
+fn font_families(source: &str) -> Vec<(String, String)> {
+    let mut families = Vec::new();
+    let mut chars = source.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(&first) = chars.peek() else {
+            break;
+        };
+        let mut name = String::new();
+        let quote = matches!(first, '"' | '\'').then_some(first);
+        if quote.is_some() {
+            chars.next();
+        }
+        let mut space = false;
+        while let Some(c) = chars.next() {
+            match quote {
+                Some(quote) if c == quote => break,
+                None if c == ',' => break,
+                None if c.is_whitespace() => space = !name.is_empty(),
+                _ => {
+                    if space {
+                        name.push(' ');
+                        space = false;
+                    }
+                    name.extend(unescaped(c, &mut chars));
+                }
+            }
+        }
+        if quote.is_some() {
+            while chars.next().is_some_and(|c| c != ',') {}
+        }
+        let lower = name.to_ascii_lowercase();
+        if quote.is_none() && GENERIC_FAMILIES.contains(&lower.as_str()) {
+            families.push((lower.clone(), lower));
+            continue;
+        }
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
+        let body = name.strip_prefix('-').unwrap_or(&name);
+        let bare = body.starts_with(|c: char| ident(c) && !c.is_ascii_digit())
+            && name.chars().all(ident)
+            && !GENERIC_FAMILIES.contains(&lower.as_str())
+            && !matches!(
+                lower.as_str(),
+                "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
+            );
+        if bare {
+            families.push((name.clone(), name));
+        } else if !name.is_empty() {
+            let text = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+            families.push((name, text));
+        }
+    }
+    families
+}
+
+// a font-family list as chrome serializes it, for the value script reads back
+pub fn font_family_text(source: &str) -> String {
+    font_families(source)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn intern_font_stack(source: &str) -> FontStack {
-    let names: Vec<String> = source
-        .split(',')
-        .map(|family| family.trim().trim_matches(['"', '\'']).trim().to_string())
-        .filter(|family| !family.is_empty())
-        .collect();
-    let families: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let (families, names): (Vec<String>, Vec<String>) = font_families(source)
+        .into_iter()
+        .map(|(name, text)| (name.to_ascii_lowercase(), text))
+        .unzip();
     if families.is_empty() {
         return FontStack::default();
     }
-    let key = families.join(",");
+    let key = names.join(",").to_ascii_lowercase();
     FONT_STACKS.with(|table| {
         let mut table = table.borrow_mut();
         if let Some(stack) = table.ids.get(&key) {
@@ -1300,7 +1406,7 @@ pub fn font_stack_families(stack: FontStack) -> Option<Rc<[String]>> {
     FONT_STACKS.with(|table| table.borrow().families.get(stack.0 as usize - 1).cloned())
 }
 
-// the family names as first authored, for getComputedStyle, which keeps their case
+// the family names as first authored and serialized, for getComputedStyle, which keeps their case
 pub fn font_stack_names(stack: FontStack) -> Option<Rc<[String]>> {
     if stack.0 == 0 {
         return None;

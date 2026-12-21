@@ -26734,6 +26734,9 @@ pub(crate) fn keyword_case(property: &str, value: &str) -> Option<String> {
         "transition-timing-function" | "animation-timing-function" => {
             "ease ease-in ease-in-out ease-out linear step-end step-start"
         }
+        "font-family" if css_wide_keyword(value).is_none() => {
+            return Some(crate::font::font_family_text(value)).filter(|text| text != value);
+        }
         // predefined counter styles are keywords, a page's own @counter-style names are not
         "list-style-type" => {
             let builtin = !matches!(
@@ -37462,7 +37465,14 @@ mod tests {
             "optimizelegibility"
         );
         assert_eq!(declared("cursor", "Pointer"), "pointer");
-        assert_eq!(declared("font-family", "Arial Black"), "Arial Black");
+        assert_eq!(
+            declared(
+                "font-family",
+                "Arial   Black, 'Foo', SANS-SERIF, \"serif\", mono\\ space"
+            ),
+            "\"Arial Black\", Foo, sans-serif, \"serif\", \"mono space\""
+        );
+        assert_eq!(declared("font-family", "inherit"), "inherit");
         assert_eq!(declared("animation-name", "FadeIn"), "FadeIn");
         assert_eq!(
             declared("transition-timing-function", "Ease-In, Linear"),

@@ -1680,17 +1680,6 @@ fn px(value: f32) -> String {
     format!("{}px", css_number(f64::from(value)))
 }
 
-// a family stays bare when it is one css identifier and is quoted otherwise, as chrome serializes it
-fn family_text(name: &str) -> String {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
-    let body = name.strip_prefix('-').unwrap_or(name);
-    if body.starts_with(|c: char| ident(c) && !c.is_ascii_digit()) && name.chars().all(ident) {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
-    }
-}
-
 fn color_text(color: crate::Color) -> String {
     if color.alpha == 255 {
         format!("rgb({}, {}, {})", color.red, color.green, color.blue)
@@ -4853,16 +4842,8 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             let percent = css_number(f64::from(style.font_stretch) / 100.0);
             format!("{percent}%")
         }
-        "font-family" => crate::font::font_stack_names(style.font_family).map_or_else(
-            || "sans-serif".to_string(),
-            |names| {
-                names
-                    .iter()
-                    .map(|name| family_text(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        ),
+        "font-family" => crate::font::font_stack_names(style.font_family)
+            .map_or_else(|| "sans-serif".to_string(), |names| names.join(", ")),
         // each shadow as its colour, offsets, blur and spread, inset last
         "box-shadow" => style.shadows.map_or_else(
             || "none".to_string(),
