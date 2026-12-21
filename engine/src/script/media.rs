@@ -622,7 +622,7 @@ impl MediaElement {
         if let Some(track) = &self.track {
             let mut state = track.lock();
             if let (Some(info), Some(Ok(video))) = (&mut self.info, state.opened.as_ref())
-                && info.width == 0
+                && (info.width, info.height) != (video.width, video.height)
                 && video.width != 0
             {
                 info.width = video.width;

@@ -216,6 +216,7 @@ struct SampleBuffer {
 #[derive(Default)]
 pub(crate) struct Segments {
     pending: Vec<u8>,
+    timestamps: Timestamps,
     webm: Option<Box<webm::Stream>>,
     selection: Option<Tracks>,
     layout: Option<Tracks>,
@@ -224,6 +225,14 @@ pub(crate) struct Segments {
     media: Option<Arc<Mutex<SampleBuffer>>>,
     video: Timeline,
     audio: Timeline,
+}
+
+#[derive(Default)]
+enum Timestamps {
+    #[default]
+    Original,
+    Align(i64),
+    Offset(i64),
 }
 
 fn next_box(bytes: &[u8]) -> Result<Option<([u8; 4], usize, usize)>, String> {
@@ -409,6 +418,10 @@ impl Segments {
         Ok(())
     }
 
+    pub(crate) fn align_to(&mut self, time: f64) {
+        self.timestamps = Timestamps::Align((time * 1e6).round() as i64);
+    }
+
     pub(crate) fn append_complete(&mut self, data: &[u8]) -> Result<bool, String> {
         let changed = self.append(data)?;
         if !self.pending.is_empty() || self.ftyp {
@@ -502,10 +515,26 @@ impl Segments {
                     if end <= start.max(0) as u64 {
                         return Err("invalid fragment duration".into());
                     }
+                    if let Timestamps::Align(at) = self.timestamps {
+                        self.timestamps = Timestamps::Offset(
+                            at.checked_sub(start).ok_or("invalid fragment offset")?,
+                        );
+                    }
                     match self.selection {
                         Some(Tracks::Video) => audio.clear(),
                         Some(Tracks::Audio) => video.clear(),
                         _ => {}
+                    }
+                    if let Timestamps::Offset(offset) = self.timestamps {
+                        for time in video
+                            .iter_mut()
+                            .map(|c| &mut c.timestamp_us)
+                            .chain(audio.iter_mut().map(|c| &mut c.timestamp_us))
+                        {
+                            *time = time
+                                .checked_add(offset)
+                                .ok_or("invalid fragment timestamp")?;
+                        }
                     }
                     reindexed |= self.insert(video, audio)?;
                     pos += len;

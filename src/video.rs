@@ -10918,6 +10918,52 @@ mod tests {
     }
 
     #[test]
+    fn desktop_hls_restarts_the_transport_clock_and_sound_at_a_discontinuity() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let html = br#"<video id="v" muted></video><script>
+            const v = document.getElementById('v');
+            const ctx = document.createElement('canvas').getContext('2d');
+            v.onerror = () => console.log('failed:' + v.error.code);
+            v.onseeking = () => console.log('failed:unexpected seek');
+            v.onloadeddata = () => v.play();
+            v.ontimeupdate = () => { if (v.currentTime >= 1) v.muted = false; };
+            v.onended = () => {
+                ctx.drawImage(v, 0, 0);
+                const blue = ctx.getImageData(20, 20, 1, 1).data[2];
+                console.log('end:' + [v.duration, v.currentTime, blue > 180, v.buffered.start(0)]);
+            };
+            v.src = '/playlist.m3u8';
+        </script>"#;
+        let clip = "#EXTINF:0.5,\n#EXT-X-BYTERANGE:3948@0\nclip.ts\n#EXTINF:0.5,\n#EXT-X-BYTERANGE:4700\nclip.ts\n";
+        let list = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n{clip}#EXT-X-DISCONTINUITY\n{clip}#EXT-X-ENDLIST"
+        );
+        resources
+            .insert("/index.html", "text/html", html.to_vec())
+            .unwrap();
+        resources
+            .insert(
+                "/playlist.m3u8",
+                "application/vnd.apple.mpegurl",
+                list.into_bytes(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/clip.ts",
+                "video/mp2t",
+                include_bytes!("../tests/fixtures/transport.ts").to_vec(),
+            )
+            .unwrap();
+        let (logs, peak) = play_media_page(resources);
+        assert_eq!(logs, ["end:2,2,true,1"]);
+        assert!(peak > 0.06, "missing second clip's AAC tone: {peak}");
+    }
+
+    #[test]
     fn desktop_live_hls_resumes_after_an_unchanged_playlist_and_stops_polling() {
         use ceri_engine::{
             AppUrl, Browser, NavigationError, Resource, ResourceBundle, ResourceProvider,
