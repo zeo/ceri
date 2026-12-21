@@ -7424,14 +7424,27 @@ fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot)
     let inner_half = across > width / 2.0;
     match style {
         BorderStyle::Dashed => {
-            let dash = (width * 3.0).max(1.0);
-            // whole dashes fit the side, with one at each end
-            let pairs = ((length - dash) / (dash * 2.0)).round().max(0.0);
-            let period = if pairs > 0.0 {
-                (length - dash) / pairs
+            // chromium's dashes: twice the width and a gap of one width from 3px up, three and
+            // two widths below, and a side too short for two dashes stays solid
+            let (dash_ratio, gap_ratio) = if width >= 3.0 { (2.0, 1.0) } else { (3.0, 2.0) };
+            let dash = (width * dash_ratio).max(1.0);
+            if length <= dash * 2.0 {
+                return (color, 1.0);
+            }
+            // whole dashes fit the side, with one at each end, and the count whose gap is
+            // nearest the usual one wins
+            let usual = width * gap_ratio;
+            let fewer = ((length + usual) / (dash + usual)).floor();
+            let gap = |dashes: f32| (length - dashes * dash) / (dashes - 1.0);
+            let more = gap(fewer + 1.0);
+            let gap = if fewer >= 2.0
+                && (more <= 0.0 || (gap(fewer) - usual).abs() < (more - usual).abs())
+            {
+                gap(fewer)
             } else {
-                length.max(dash) * 2.0
+                more
             };
+            let period = dash + gap;
             let phase = along.rem_euclid(period);
             let coverage = ((dash - phase + 0.5).clamp(0.0, 1.0) * (phase + 0.5).clamp(0.0, 1.0))
                 .max((phase - period + 0.5).clamp(0.0, 1.0));
@@ -16506,6 +16519,31 @@ mod tests {
 
     // a shadow filled a row at a time must come out as it does asking every pixel for the
     // blurred coverage on its own
+
+    #[test]
+    fn dashes_take_chromium_lengths_and_fit_whole_along_a_side() {
+        let covered = |width: f32, length: f32, along: f32| {
+            let spot = BorderSpot {
+                along,
+                across: 0.0,
+                width,
+                length,
+            };
+            border_pixel(BorderStyle::Dashed, Color::BLACK, 0, spot).1
+        };
+        // 20px dashes and gaps of a third over 8 on a 105px side of a 10px border
+        assert_eq!(
+            [10.0, 24.0, 30.0, 104.0].map(|along| covered(10.0, 105.0, along)),
+            [1.0, 0.0, 1.0, 1.0]
+        );
+        // a side with no room for two dashes stays solid
+        assert_eq!(covered(10.0, 40.0, 25.0), 1.0);
+        // 3px dashes on a 1px border, with gaps of 16/7
+        assert_eq!(
+            [1.0, 4.0, 6.5].map(|along| covered(1.0, 40.0, along)),
+            [1.0, 0.0, 1.0]
+        );
+    }
     #[test]
     fn shadows_fill_by_rows_as_they_do_pixel_by_pixel() {
         fn fill_each_pixel(canvas: &mut Canvas, shadow: &ShadowFill, clip: Option<Rect>) {
