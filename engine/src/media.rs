@@ -636,6 +636,11 @@ mod tests {
             supports("selector(&)") && supports("selector(.a &)") && supports("selector(& .b)")
         );
         assert!(!supports("selector(.a, .b)") && supports("selector(:is(.a, .b))"));
+        assert!(
+            supports(
+                "(word-spacing: 1em) and (text-align-last: end) and (clip: rect(0 1px 1px 0))"
+            ) && !supports("(word-spacing: red)")
+        );
         assert!(supports(
             "(font-variant-numeric: tabular-nums slashed-zero) and (font-kerning: none)"
         ));
