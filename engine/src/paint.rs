@@ -9124,7 +9124,15 @@ pub(crate) fn scroll_repaint(
             .zip(&new.children)
             .all(|(old, new)| settle((old, new), inner, (clip, delta), repairs))
     }
-    if !canvas.planes().is_empty() || after.root.has_backdrop_filter || after.root.has_blend_subtree
+    // a fixed background shows a different part of itself once its box moves
+    fn has_fixed(layout_box: &LayoutBox) -> bool {
+        layout_box.backgrounds.iter().any(|layer| layer.fixed)
+            || layout_box.children.iter().any(|child| has_fixed(child))
+    }
+    if !canvas.planes().is_empty()
+        || after.root.has_backdrop_filter
+        || after.root.has_blend_subtree
+        || has_fixed(&after.root)
     {
         return None;
     }
@@ -12870,6 +12878,7 @@ fn paint_layers_multi(
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface);
+        let origin = fixed_origin(canvas, layer).unwrap_or(origin);
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
@@ -12905,6 +12914,19 @@ fn paint_layers_multi(
             LayerImage::None | LayerImage::SvgMask(_) | LayerImage::SvgMaskScene(_) => {}
         }
     }
+}
+
+// a fixed layer is placed in the viewport, which a layer canvas for a transform does not see, so
+// there it stays with its box as chromium has it
+fn fixed_origin(canvas: &Canvas, layer: &BackgroundLayer) -> Option<Shape> {
+    (layer.fixed && canvas.shift == (0.0, 0.0)).then(|| {
+        Shape::square(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: canvas.width as f32 / canvas.scale,
+            height: canvas.height as f32 / canvas.scale,
+        })
+    })
 }
 
 // a background layer is placed in its origin box and painted across its clip box, of the border
@@ -12955,6 +12977,7 @@ fn paint_layers(
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface);
+        let origin = fixed_origin(canvas, layer).unwrap_or(origin);
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
@@ -16760,6 +16783,7 @@ mod tests {
             clip: crate::css::MaskBox::BorderBox,
             origin: crate::css::MaskBox::BorderBox,
             mask_insets: None,
+            fixed: false,
         };
         let ratio = crate::image::parse_svg(r#"<svg viewBox="0 0 40 20"></svg>"#).expect("svg");
         let sized = Image::new(40, 20);

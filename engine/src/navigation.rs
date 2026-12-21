@@ -19172,6 +19172,53 @@ rustup</i></span></p>
         }
     }
 
+    #[test]
+    fn a_fixed_background_holds_still_in_the_viewport_while_the_page_scrolls() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body{margin:0;height:900px}#fixed{margin-top:40px;height:300px;background:linear-gradient(#f00,#00f) fixed}</style><div id="fixed"></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        let before = browser.paint(viewport).expect("the page should paint");
+        let layout = browser
+            .painted
+            .borrow()
+            .as_ref()
+            .map(|last| (last.layout.clone(), last.canvas.clone()))
+            .expect("a frame was painted");
+        assert!(
+            browser
+                .scroll_at(viewport, 60.0, 60.0, 0.0, 30.0)
+                .expect("the wheel should dispatch")
+        );
+        let after = browser
+            .paint(viewport)
+            .expect("the scrolled page should paint");
+        let scrolled = browser.painted.take().expect("the frame was kept");
+        assert!(crate::paint::scroll_repaint(&layout.1, &layout.0, &scrolled.layout).is_none());
+        // the gradient spans the 100px viewport, so a row the box covers keeps its colour
+        assert_eq!(pixel_at(&before, 60, 80), pixel_at(&after, 60, 80));
+        let [red, _, blue, _] = pixel_at(&after, 60, 20);
+        assert!(
+            red > 190 && blue < 65,
+            "the top of the viewport is red: {red} {blue}"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const f = document.getElementById('fixed'); f.style.background = 'red local, url(x.png) fixed'; \
+                     [getComputedStyle(f).backgroundAttachment, f.style.backgroundAttachment, CSS.supports('background-attachment', 'fixed')].join('|')"
+                )
+                .unwrap(),
+            "local, fixed|local, fixed|true"
+        );
+    }
+
     fn scrolling_page(body: &str) -> Browser {
         let mut browser = Browser::new(bundle(&format!(
             "<style>body {{ margin: 8px; font: 16px/20px Arial }} .s {{ width: 120px; height: 60px; border: 2px solid; overflow: hidden }}</style>{body}<script>const $ = (id) => document.getElementById(id), sizes = (...ids) => ids.map((id) => $(id).scrollWidth + 'x' + $(id).scrollHeight).join();</script>"

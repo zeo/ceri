@@ -5119,6 +5119,8 @@ struct MaskLayerLists {
     composites: Vec<MaskComposite>,
     clips: Vec<MaskBox>,
     origins: Vec<MaskBox>,
+    // background-attachment: fixed, per layer
+    fixed: Vec<bool>,
 }
 
 // the background or mask longhand lists; the others cycle to the length of the image list
@@ -5173,6 +5175,8 @@ pub(crate) struct BackgroundLayer {
     // insets [top, right, bottom, left] to a content-box or fill-box mask from the border box, or to a
     // content-box background from the padding box
     pub(crate) mask_insets: Option<Box<[f32; 4]>>,
+    // placed in the viewport rather than the box, for background-attachment: fixed
+    pub(crate) fixed: bool,
 }
 
 // layer lists kept outside the copyable computed style
@@ -5239,6 +5243,7 @@ impl LayerList {
                         cycled_layer(&boxes.origins, index, MaskBox::PaddingBox)
                     }),
                     mask_insets: None,
+                    fixed: boxes.is_some_and(|boxes| cycled_layer(&boxes.fixed, index, false)),
                 })
             })
             .collect()
@@ -5284,6 +5289,7 @@ impl LayerList {
                     cycled_layer(&ml.origins, index, MaskBox::BorderBox)
                 }),
                 mask_insets: None,
+                fixed: false,
             })
             .collect()
     }
@@ -7698,6 +7704,7 @@ impl Style {
                 clip: MaskBox::BorderBox,
                 origin: MaskBox::BorderBox,
                 mask_insets: None,
+                fixed: false,
             }];
         }
         Vec::new()
@@ -25330,6 +25337,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "-webkit-font-smoothing",
     "-webkit-tap-highlight-color",
     "background-origin",
+    "background-attachment",
     "scroll-behavior",
     "align-items",
     "align-self",
@@ -26176,6 +26184,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "animation-play-state" => (usize::MAX, "paused running"),
         "background-clip" => (usize::MAX, "border-box content-box padding-box text"),
         "background-origin" => (usize::MAX, "border-box content-box padding-box"),
+        "background-attachment" => (usize::MAX, "fixed local scroll"),
         "mask-clip" => (
             usize::MAX,
             "border-box content-box fill-box no-clip padding-box stroke-box view-box",
@@ -28158,7 +28167,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.backgrounds = Some(list);
             }
         }
-        "background-origin" => {
+        "background-origin" | "background-attachment" => {
             if let Some(list) = edit_layers(style.backgrounds, property, value) {
                 style.backgrounds = Some(list);
             }
@@ -29874,9 +29883,21 @@ fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<L
         "origin" => {
             layers.mask_mut().origins = parts.map(parse_background_box).collect::<Option<_>>()?
         }
+        "attachment" => {
+            layers.mask_mut().fixed = parts.map(parse_attachment).collect::<Option<_>>()?;
+            layers.normalize_mask();
+        }
         _ => return None,
     }
     Some(intern_layers(list, property, value, layers))
+}
+
+fn parse_attachment(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "fixed" => Some(true),
+        "scroll" | "local" => Some(false),
+        _ => None,
+    }
 }
 
 fn edit_mask_layers(
@@ -30259,9 +30280,11 @@ fn extract_flex_parts(value: &str) -> Option<(String, String, String)> {
     ))
 }
 
-fn extract_background_parts(value: &str) -> Option<(String, String, String, String)> {
+// the color, image, position, size and attachment longhands of a background shorthand
+fn extract_background_parts(value: &str) -> Option<[String; 5]> {
     let parts = split_top_level(value);
     let mut images = Vec::with_capacity(parts.len());
+    let mut attachments = Vec::with_capacity(parts.len());
     let mut positions = Vec::with_capacity(parts.len());
     let mut sizes = Vec::with_capacity(parts.len());
     let mut color = "transparent".to_string();
@@ -30295,6 +30318,7 @@ fn extract_background_parts(value: &str) -> Option<(String, String, String, Stri
         }
         let mut image_word: Option<&str> = None;
         let mut pos_words = Vec::new();
+        let mut attachment = "scroll";
         for word in split_words(place).into_iter().chain(trailing) {
             let lower = word.to_ascii_lowercase();
             if image_word.is_none() && parse_layer_image(word).is_some() {
@@ -30308,14 +30332,18 @@ fn extract_background_parts(value: &str) -> Option<(String, String, String, Stri
                 && (word.eq_ignore_ascii_case("currentcolor") || Color::parse(word).is_some())
             {
                 color = word.to_string();
-            } else if !matches!(
-                lower.as_str(),
-                "border-box" | "padding-box" | "content-box" | "scroll" | "fixed" | "local"
-            ) {
+            } else if matches!(lower.as_str(), "scroll" | "fixed" | "local") {
+                attachment = match lower.as_str() {
+                    "fixed" => "fixed",
+                    "local" => "local",
+                    _ => "scroll",
+                };
+            } else if !matches!(lower.as_str(), "border-box" | "padding-box" | "content-box") {
                 pos_words.push(word);
             }
         }
         images.push(image_word.unwrap_or("none").to_string());
+        attachments.push(attachment);
         positions.push(if pos_words.is_empty() {
             "0% 0%".to_string()
         } else {
@@ -30327,12 +30355,13 @@ fn extract_background_parts(value: &str) -> Option<(String, String, String, Stri
             size_words.join(" ")
         });
     }
-    Some((
+    Some([
         color,
         images.join(", "),
         positions.join(", "),
         sizes.join(", "),
-    ))
+        attachments.join(", "),
+    ])
 }
 
 // the longhands a shorthand declares, as computed style reports them
@@ -30813,12 +30842,13 @@ fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static
             ])
         }
         "background" => {
-            let (color, image, position, size) = extract_background_parts(value)?;
+            let [color, image, position, size, attachment] = extract_background_parts(value)?;
             Some(vec![
                 ("background-color", color),
                 ("background-image", image),
                 ("background-position", position),
                 ("background-size", size),
+                ("background-attachment", attachment),
             ])
         }
         "offset" => {
@@ -30970,12 +31000,13 @@ fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str)
             }
         }
         "background" => {
-            let (color, image, position, size) = extract_background_parts(value)?;
+            let [color, image, position, size, attachment] = extract_background_parts(value)?;
             match longhand {
                 "background-color" => Some(color),
                 "background-image" => Some(image),
                 "background-position" => Some(position),
                 "background-size" => Some(size),
+                "background-attachment" => Some(attachment),
                 _ => None,
             }
         }
@@ -33625,6 +33656,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
     let mut layers = Layers::default();
     let mut background = Color::transparent();
     let mut background_boxes = Vec::new();
+    let mut background_fixed = Vec::new();
     let parts = split_top_level(value);
     for (index, layer) in parts.iter().enumerate() {
         // the size follows a slash outside parentheses, so a slash inside url() stays put
@@ -33664,6 +33696,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
         let mut composite: Option<MaskComposite> = None;
         let mut origin: Option<MaskBox> = None;
         let mut clip: Option<MaskBox> = None;
+        let mut fixed = false;
         for word in split_words(place).into_iter().chain(trailing) {
             let parsed_image = if image.is_none() {
                 if mask {
@@ -33721,11 +33754,9 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
                 && let Some(color) = parse_color(word)
             {
                 background = color;
-            } else if mask
-                || !["scroll", "fixed", "local"]
-                    .iter()
-                    .any(|kw| word.eq_ignore_ascii_case(kw))
-            {
+            } else if let Some(attached) = parse_attachment(word).filter(|_| !mask) {
+                fixed |= attached;
+            } else {
                 positions.push(word);
             }
         }
@@ -33764,7 +33795,11 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
             ml.clips.push(resolved_clip);
         } else {
             background_boxes.push((origin, clip.or(origin)));
+            background_fixed.push(fixed);
         }
+    }
+    if background_fixed.contains(&true) {
+        layers.mask_mut().fixed = background_fixed;
     }
     // a background keeps box lists only when some layer names a box
     if background_boxes.iter().any(|boxes| *boxes != (None, None)) {
