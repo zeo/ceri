@@ -16349,6 +16349,17 @@ fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hi
                 hint(&mut hints, "vertical-align", value.to_string());
             }
         }
+        "br" => {
+            const CLEAR: &[(&str, &str)] = &[
+                ("left", "left"),
+                ("right", "right"),
+                ("all", "both"),
+                ("both", "both"),
+            ];
+            if let Some(value) = keyword("clear", CLEAR) {
+                hint(&mut hints, "clear", value.to_string());
+            }
+        }
         "col" | "colgroup" => {
             if let Some(value) = dimension("width", false) {
                 hint(&mut hints, "width", value);
@@ -25288,6 +25299,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "print-color-adjust",
     "-webkit-font-smoothing",
     "-webkit-tap-highlight-color",
+    "background-origin",
     "scroll-behavior",
     "align-items",
     "align-self",
@@ -26131,6 +26143,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "animation-fill-mode" => (usize::MAX, "backwards both forwards none"),
         "animation-play-state" => (usize::MAX, "paused running"),
         "background-clip" => (usize::MAX, "border-box content-box padding-box text"),
+        "background-origin" => (usize::MAX, "border-box content-box padding-box"),
         "mask-clip" => (
             usize::MAX,
             "border-box content-box fill-box no-clip padding-box stroke-box view-box",

@@ -4648,7 +4648,17 @@ fn patch_scroll_target_box(
     layout.set_translated((next_dx, next_dy));
     layout.opacity = next_style.opacity * parent_opacity;
     layout.background = next_style.background;
+    // the padding is as it was, so the content box layers keep the insets they had
+    let insets = layout
+        .backgrounds
+        .iter()
+        .find_map(|layer| layer.mask_insets.clone());
     layout.backgrounds = next_style.layers();
+    for layer in &mut layout.backgrounds {
+        if reaches_content_box(layer) {
+            layer.mask_insets = insets.clone();
+        }
+    }
     layout.border = BoxBorder {
         widths,
         ..BoxBorder::of(next_style)
@@ -11926,7 +11936,7 @@ fn layout_skipped_element_box(
         tag: name.to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -12301,7 +12311,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         tag: name.to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -14286,7 +14296,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         tag: node.name().to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -15456,7 +15466,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         tag: node.name().to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -16724,7 +16734,7 @@ fn layout_vertical_block_element(
         tag: node.name().to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -17807,7 +17817,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         tag: node.name().to_string(),
         rect: final_rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -19753,7 +19763,7 @@ fn layout_multicol_element(
         tag: node.name().to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -20660,7 +20670,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         tag: node.name().to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -25374,7 +25384,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         tag: node.name().to_string(),
         rect,
         background: style.background,
-        backgrounds: style.layers(),
+        backgrounds: box_backgrounds(style, padding),
         masks: box_masks(
             node.document,
             style,
@@ -27772,6 +27782,27 @@ fn creates_stacking_context(style: &Style) -> bool {
         || (style.position != Position::Static && style.z_index.is_some())
 }
 
+// background layers placed or clipped to the content box carry its insets from the padding box
+fn box_backgrounds(style: &Style, padding: ResolvedEdges) -> Vec<crate::css::BackgroundLayer> {
+    let mut layers = style.layers();
+    for layer in &mut layers {
+        if reaches_content_box(layer) {
+            let ResolvedEdges {
+                top,
+                right,
+                bottom,
+                left,
+            } = padding;
+            layer.mask_insets = Some(Box::new([top, right, bottom, left]));
+        }
+    }
+    layers
+}
+
+fn reaches_content_box(layer: &crate::css::BackgroundLayer) -> bool {
+    [layer.origin, layer.clip].contains(&crate::css::MaskBox::ContentBox)
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn box_masks(
@@ -29736,8 +29767,19 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         return;
     }
     if input.node.name() == "br" {
+        let clear = style.clear;
         place_break(input.node.node, style, &input.context, line);
         break_line(line, text, &input.context);
+        // a clearing break starts the next line below the floats it clears
+        if let Some(below) = line
+            .floats
+            .as_ref()
+            .and_then(|floats| floats.clearance(clear))
+            && below > line.y
+        {
+            line.y = below;
+            line.fit_to_floats(input.context.content_x, input.context.content_width);
+        }
         return;
     }
     if style.position.is_out_of_flow() {
@@ -37941,6 +37983,54 @@ mod tests {
         visible_b.overflow = Overflow::Visible;
         visible_b.scroll_content.height += 12.0;
         assert_eq!(visible_a.paint_diff(&visible_b), PaintDiff::Same);
+    }
+
+    #[test]
+    fn a_clearing_break_starts_its_next_line_below_the_floats() {
+        let document = Document::parse_markup(
+            "<style>body { margin: 0 } .f { float: left; width: 50px; height: 30px }</style>\
+             <div class=f id=a></div><br style='clear: both'><div class=f id=b></div><br clear=all>\
+             <div class=f id=c></div><br><div class=f id=d></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        let result = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        let at = |id: &str| {
+            let node = document.find_element_by_id(id).expect("element");
+            let found = find_box_by_node(&result.root, node).expect("box");
+            (found.rect.x, found.rect.y)
+        };
+        assert_eq!(at("a"), (0.0, 0.0));
+        assert_eq!(at("b"), (0.0, 30.0));
+        assert_eq!(at("c"), (0.0, 60.0));
+        // a plain break leaves the float beside the one before it
+        assert_eq!(at("d").0, 50.0);
+    }
+
+    #[test]
+    fn content_box_background_layers_keep_their_padding() {
+        let document = Document::parse_markup(
+            "<div id=a style='padding: 20px 10px 5px 15px; background: linear-gradient(red, red); background-origin: content-box'></div>\
+             <div id=b style='padding: 20px; background: linear-gradient(red, red)'></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        let result = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        let insets = |id: &str| {
+            let node = document.find_element_by_id(id).expect("element");
+            let found = find_box_by_node(&result.root, node).expect("box");
+            found.backgrounds[0].mask_insets.as_deref().copied()
+        };
+        assert_eq!(insets("a"), Some([20.0, 10.0, 5.0, 15.0]));
+        assert_eq!(insets("b"), None);
     }
 
     #[test]

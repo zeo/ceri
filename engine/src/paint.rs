@@ -12623,11 +12623,16 @@ fn paint_layers_multi(
 }
 
 // a background layer is placed in its origin box and painted across its clip box, of the border
-// box `outer` and the padding box `surface`; a content box, which a box does not keep, is taken
-// as its padding box
+// box `outer`, the padding box `surface`, and the content box inset from it by the layer's insets
 fn layer_areas(layer: &BackgroundLayer, outer: Shape, surface: Shape) -> (Shape, Shape) {
-    let area = |which: MaskBox| match which {
-        MaskBox::PaddingBox | MaskBox::ContentBox => surface,
+    let area = |which: MaskBox| match (which, layer.mask_insets.as_deref()) {
+        (MaskBox::ContentBox, Some(&[top, right, bottom, left])) => surface.inset(ResolvedEdges {
+            top,
+            right,
+            bottom,
+            left,
+        }),
+        (MaskBox::PaddingBox | MaskBox::ContentBox, _) => surface,
         _ => outer,
     };
     (area(layer.origin), area(layer.clip))

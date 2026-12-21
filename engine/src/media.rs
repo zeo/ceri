@@ -649,6 +649,8 @@ mod tests {
                 && supports("(-webkit-tap-highlight-color: transparent)")
                 && !supports("(text-size-adjust: -1%)")
                 && !supports("(-webkit-font-smoothing: grayscale)")
+                && supports("(background-origin: content-box, border-box)")
+                && !supports("(background-origin: text)")
         );
         assert!(supports(
             "(font-variant-numeric: tabular-nums slashed-zero) and (font-kerning: none)"
