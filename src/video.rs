@@ -3247,6 +3247,7 @@ mod platform {
         cpu_unpack: Option<CpuUnpack>,
         // the first frame, decoded while open checked that the gpu path works
         pending: Option<VideoFrame>,
+        frame_duration: Option<f64>,
         // seconds the mp4 edit list moves pictures by
         shift: f64,
     }
@@ -4940,6 +4941,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     converter: None,
                     cpu_unpack: None,
                     pending: None,
+                    frame_duration: None,
                     shift,
                 };
                 opened.take_format()?;
@@ -4998,6 +5000,13 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             };
             // SAFETY: the sample came from the read above and is still held
             let (bgra, surface) = unsafe {
+                if !self.info.duration.is_finite() {
+                    self.frame_duration = sample
+                        .GetSampleDuration()
+                        .ok()
+                        .filter(|&ticks| ticks > 0)
+                        .map(|ticks| ticks as f64 / TICKS);
+                }
                 match (self.gpu, self.converter.as_mut()) {
                     (Some(gpu), Some(converter)) => {
                         let picture: Arc<dyn VideoSurface> = converter.convert(gpu, &sample)?;
@@ -5132,6 +5141,10 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             self.stream.info
         }
 
+        fn last_frame_duration(&self) -> Option<f64> {
+            self.stream.frame_duration
+        }
+
         fn seek(&mut self, seconds: f64) -> Result<(), String> {
             let target = if seconds.is_finite() {
                 seconds.max(0.0)
@@ -5188,6 +5201,8 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
     pub(super) struct Sound {
         reader: IMFSourceReader,
         info: AudioInfo,
+        webm: Option<(f64, f64)>,
+        next_time: f64,
         // seconds the mp4 edit list moves the sound by
         shift: f64,
         // declared last so the reader is released before the apartment closes
@@ -5244,13 +5259,16 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                 let (rate, channels) = layout(&reader)?;
                 let headers = headers(source);
                 let shift = edit_shift(&headers, b"soun").unwrap_or(0.0);
+                let duration = fragmented_end(&headers, b"soun")
+                    .map_or_else(|| duration(&reader), |end| end + shift);
                 Ok(Self {
                     info: AudioInfo {
                         rate,
                         channels,
-                        duration: fragmented_end(&headers, b"soun")
-                            .map_or_else(|| duration(&reader), |end| end + shift),
+                        duration,
                     },
+                    webm: source.webm_audio_timing(),
+                    next_time: 0.0,
                     reader,
                     shift,
                     _apartment: apartment,
@@ -5265,6 +5283,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
         }
 
         fn seek(&mut self, seconds: f64) -> Result<(), String> {
+            self.next_time = 0.0;
             seek(&self.reader, AUDIO, seconds - self.shift)
         }
 
@@ -5296,10 +5315,23 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                 );
                 buffer.Unlock().map_err(text)?;
             }
-            Ok(Some(AudioChunk {
-                time: time + self.shift,
-                samples,
-            }))
+            let mut time = time + self.shift;
+            if let Some((delay, end)) = self.webm {
+                // media foundation drops the priming samples but keeps the block timestamps
+                let rate = f64::from(self.info.rate);
+                let channels = usize::from(self.info.channels);
+                let frames = ((end - time) * rate).round() as usize;
+                if frames == 0 {
+                    return Ok(None);
+                }
+                samples.truncate(frames.saturating_mul(channels));
+                time = (time - delay).max(0.0);
+                if (time - self.next_time).abs() <= 0.001_001 {
+                    time = self.next_time;
+                }
+                self.next_time = time + (samples.len() / channels) as f64 / rate;
+            }
+            Ok(Some(AudioChunk { time, samples }))
         }
     }
 }
@@ -10355,6 +10387,98 @@ mod tests {
             assert!((time - index as f64 / 10.0).abs() < 0.01, "{frames:?}");
             let expected = index as f64 * 11.6;
             assert!((f64::from(*level) - expected).abs() < 8.0, "{frames:?}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn webm_preserves_the_unpadded_audio_samples_with_or_without_duration() {
+        let vorbis = include_bytes!("../tests/fixtures/vp8-vorbis.webm").to_vec();
+        let mut untimed = vorbis.clone();
+        // replace duration with a void of the same size
+        untimed[235..238].copy_from_slice(&[0xec, 0x40, 8]);
+        let opus = include_bytes!("../tests/fixtures/stream-audio.webm").to_vec();
+        for bytes in [opus, vorbis, untimed] {
+            let source = MediaSource::Bytes {
+                body: bytes.into(),
+                mime_type: "video/webm".into(),
+            };
+            let mut reader = DesktopVideo.open_audio(&source).unwrap();
+            let mut frames = 0;
+            while let Some(chunk) = reader.read().unwrap() {
+                assert!((chunk.time - frames as f64 / 48_000.0).abs() < 0.00001);
+                frames += chunk.samples.len();
+            }
+            assert_eq!(frames, 48_000);
+        }
+    }
+
+    #[test]
+    fn webm_without_duration_ends_at_the_decoded_track_boundary() {
+        let mut resources = ceri_engine::ResourceBundle::default();
+        for (path, mime, bytes) in [
+            (
+                "/picture",
+                "video/webm",
+                &include_bytes!("../tests/fixtures/stream-video.webm")[..],
+            ),
+            (
+                "/sound",
+                "audio/webm",
+                &include_bytes!("../tests/fixtures/stream-audio.webm")[..],
+            ),
+            (
+                "/both",
+                "video/webm",
+                &include_bytes!("../tests/fixtures/stream-av.webm")[..],
+            ),
+        ] {
+            resources.insert(path, mime, bytes.to_vec()).unwrap();
+        }
+        resources
+            .insert(
+                "/index.html",
+                "text/html",
+                br#"
+            <video muted id="picture" src="/picture"></video>
+            <audio muted id="sound" src="/sound"></audio>
+            <video muted id="both" src="/both"></video>
+            <script>
+            for (const id of ['picture', 'sound', 'both']) {
+                const v = document.getElementById(id);
+                let last, plays = 0;
+                v.ondurationchange = () => { last = v.duration; };
+                v.onloadedmetadata = () => { if (isNaN(v.duration)) console.log('missing:' + id); };
+                v.onerror = () => console.log('error:' + id);
+                v.onended = () => {
+                    const expected = id === 'both' ? 0.3135 : 1;
+                    if (Math.abs(v.duration - expected) < 0.002 && v.currentTime === v.duration &&
+                        last === v.duration && v.paused) {
+                        console.log('ok:' + id);
+                        if (++plays === 1) v.play();
+                    } else console.log('wrong:' + [id, v.duration, v.currentTime, last]);
+                };
+                v.play();
+            }
+            </script>"#
+                    .to_vec(),
+            )
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            browser.pump().unwrap();
+            browser.advance_time(47).unwrap();
+            let logs = browser.console_logs();
+            assert!(
+                std::time::Instant::now() < deadline && logs.iter().all(|l| l.starts_with("ok:")),
+                "{logs:?}"
+            );
+            if logs.len() == 6 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
         }
     }
 

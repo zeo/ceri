@@ -61,6 +61,7 @@ pub(crate) struct SoundState {
     revision: u64,
     pub(crate) opened: Option<Result<AudioInfo, String>>,
     queue: VecDeque<f32>,
+    end_time: f64,
     // the media time of the queue's first frame, and how far past it the speakers have read
     head: f64,
     fraction: f64,
@@ -143,6 +144,10 @@ impl SoundState {
     // the queue answers the element's latest seek with sound or the end
     pub(crate) fn ready(&self, seek: u64) -> bool {
         self.reached == seek && self.wanted.is_none() && (self.ended || !self.queue.is_empty())
+    }
+
+    pub(crate) fn decoded_end(&self) -> Option<f64> {
+        (self.wanted.is_none() && self.ended).then_some(self.end_time)
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -599,6 +604,8 @@ fn read(opened: Result<Box<dyn AudioReader>, String>, shared: &Shared, waker: &O
                 fresh = false;
                 news = true;
             }
+            let frames = chunk.samples.len() / usize::from(info.channels);
+            state.end_time = chunk.time + frames as f64 / f64::from(info.rate);
             state.queue.extend(chunk.samples);
         }
         state.ended = ended;

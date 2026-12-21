@@ -3169,6 +3169,10 @@ fn fail_audio_encoder_queue(inner: &mut AudioEncoderQueueInner, error: String) {
 
 pub trait VideoReader: Send {
     fn info(&self) -> MediaInfo;
+    // presentation duration in seconds of the most recent frame, when the decoder supplies it
+    fn last_frame_duration(&self) -> Option<f64> {
+        None
+    }
     // moves to the key frame at or before seconds
     fn seek(&mut self, seconds: f64) -> Result<(), String>;
     // none at the end of the stream
@@ -3202,6 +3206,7 @@ pub(crate) struct TrackState {
     revision: u64,
     pub(crate) opened: Option<Result<MediaInfo, String>>,
     frames: VecDeque<(f64, Picture)>,
+    pub(crate) end_time: f64,
     // the seek the frames answer, and a newer one not reached yet
     pub(crate) reached: u64,
     wanted: Option<Seek>,
@@ -3349,7 +3354,10 @@ fn decode(opened: Result<Box<dyn VideoReader>, String>, shared: &Shared, waker: 
             return;
         }
     };
-    shared.lock().opened = Some(Ok(reader.info()));
+    let info = reader.info();
+    let mut previous_time = None;
+    let mut end_time = 0.0;
+    shared.lock().opened = Some(Ok(info));
     wake();
     loop {
         let (wanted, planed, revision) = {
@@ -3382,12 +3390,26 @@ fn decode(opened: Result<Box<dyn VideoReader>, String>, shared: &Shared, waker: 
             .into_iter()
             .filter_map(|frame| Some((frame.time, to_picture(frame, planed)?)))
             .collect::<Vec<_>>();
+        if !info.duration.is_finite() {
+            if wanted.is_some_and(|seek| !seek.forward) {
+                previous_time = None;
+            }
+            for &(at, _) in &frames {
+                let interval = at - previous_time.unwrap_or(at);
+                let duration = reader.last_frame_duration().unwrap_or(interval);
+                end_time = at + duration.max(0.0);
+                previous_time = Some(at);
+            }
+        }
         let mut state = shared.lock();
         if state.closed {
             return;
         }
         // an append racing an empty read already supplied more work
         let ended = ended && state.revision == revision;
+        if ended {
+            state.end_time = end_time;
+        }
         if wanted.is_none()
             && let Some(Seek {
                 id,
@@ -7319,6 +7341,50 @@ fn webm_block<'a>(
         padding_us,
         payload: &body[pos + 3..],
     })
+}
+
+impl MediaSource {
+    // seconds of codec delay and the unshifted end of the last audio packet after discard padding
+    pub fn webm_audio_timing(&self) -> Option<(f64, f64)> {
+        let Self::Bytes { body: bytes, .. } = self else {
+            return None;
+        };
+        if !bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            return None;
+        }
+        let top = iter_ebml_elements(bytes).ok()?;
+        let segment = top.iter().find(|e| e.id == 0x18538067)?;
+        let elements = iter_ebml_elements(segment.body).ok()?;
+        let mut header = WebmHeader::default();
+        header
+            .info(elements.iter().find(|e| e.id == 0x1549A966)?.body)
+            .ok()?;
+        header
+            .tracks(elements.iter().find(|e| e.id == 0x1654AE6B)?.body)
+            .ok()?;
+        let track = header.audio_track_num?;
+        let last = elements.iter().rfind(|e| e.id == 0x1F43B675)?;
+        let blocks = iter_ebml_elements(last.body).ok()?;
+        let start = read_ebml_uint_val(blocks.iter().find(|e| e.id == 0xE7)?.body).ok()?;
+        for element in blocks.iter().rev().filter(|e| matches!(e.id, 0xA3 | 0xA0)) {
+            let block = webm_block(element, start.try_into().ok()?, header.scale_ns).ok()?;
+            if block.track != track {
+                continue;
+            }
+            let duration = match header.vorbis_max_us {
+                Some(max) if block.padding_us > 0 => max,
+                Some(_) => return None,
+                None => opus_duration_us(block.payload).ok()?,
+            };
+            let end = block
+                .timestamp_us
+                .checked_add_unsigned(duration)?
+                .checked_sub(block.padding_us.max(0))?;
+            return (end > header.delay_us)
+                .then_some((header.delay_us as f64 / 1e6, end as f64 / 1e6));
+        }
+        None
+    }
 }
 
 #[cfg_attr(debug_assertions, inline(never))]

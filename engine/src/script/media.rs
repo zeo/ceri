@@ -525,7 +525,8 @@ impl MediaElement {
         if self.track.is_none() && self.sound.is_none() {
             return step;
         }
-        if self.info.is_none() {
+        let new_metadata = self.info.is_none();
+        if new_metadata {
             let pictures = self.track.as_ref().map(|track| track.lock().opened.clone());
             let sound = self.sound.as_ref().map(|sound| sound.lock().opened.clone());
             if matches!(pictures, Some(None)) || matches!(sound, Some(None)) {
@@ -550,7 +551,7 @@ impl MediaElement {
             if sound.is_none() {
                 self.sound = None;
             }
-            let info = match (pictures, sound) {
+            let mut info = match (pictures, sound) {
                 (Some(info), sound) if info.duration.is_nan() => MediaInfo {
                     duration: sound.map_or(f64::NAN, |sound| sound.duration),
                     ..info
@@ -566,6 +567,9 @@ impl MediaElement {
                     return step;
                 }
             };
+            if info.duration.is_nan() {
+                info.duration = f64::INFINITY;
+            }
             self.info = Some(info);
             self.ready = HAVE_METADATA;
             self.network = NETWORK_IDLE;
@@ -577,6 +581,8 @@ impl MediaElement {
             time >= stream.limit(self.position) && !(stream.ended && time >= stream.duration)
         });
         let (mut exhausted, mut landed) = (true, true);
+        let mut video_end = Some(0.0_f64);
+        let mut audio_end = Some(0.0_f64);
         let mut drop_track = false;
         if let Some(track) = &self.track {
             let mut state = track.lock();
@@ -592,6 +598,7 @@ impl MediaElement {
                 drop_track = true;
             } else {
                 let mut done = false;
+                video_end = (state.reached == self.seek && state.ended).then_some(state.end_time);
                 if state.reached == self.seek {
                     if (!stalled || self.shown)
                         && let Some((at, picture)) = state.take_frame(time, !self.shown)
@@ -618,11 +625,23 @@ impl MediaElement {
                 drop_sound = true;
             } else {
                 exhausted &= state.exhausted();
+                audio_end = state.decoded_end();
                 landed &= state.ready(self.seek);
             }
         }
         if drop_sound {
             self.sound = None;
+        }
+        // the output queues may drain long after the last sample's presentation time
+        if self.stream.is_none()
+            && let Some(info) = &mut self.info
+            && !info.duration.is_finite()
+            && let (Some(video), Some(audio)) = (video_end, audio_end)
+        {
+            info.duration = video.max(audio);
+            if !new_metadata {
+                step.cues.push(Cue::Event("durationchange"));
+            }
         }
         if let Some(start) = self.start_at.take() {
             step.cues.extend(self.begin_seek(now, start));
