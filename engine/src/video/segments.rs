@@ -2,7 +2,10 @@ use super::*;
 use crate::sound::{AudioInfo, Sound};
 use std::collections::HashMap;
 
+mod transport;
 mod webm;
+
+pub(crate) use transport::Transport;
 
 const LIMIT: usize = 64 * 1024 * 1024;
 // timestamps and durations round independently to microseconds before conversion to seconds
@@ -203,6 +206,14 @@ impl Tracks {
 }
 
 #[derive(Default)]
+struct SampleBuffer {
+    video_config: Option<VideoDecoderConfig>,
+    video_chunks: Vec<EncodedVideoChunk>,
+    audio_config: Option<AudioDecoderConfig>,
+    audio_chunks: Vec<EncodedAudioChunk>,
+}
+
+#[derive(Default)]
 pub(crate) struct Segments {
     pending: Vec<u8>,
     webm: Option<Box<webm::Stream>>,
@@ -210,7 +221,7 @@ pub(crate) struct Segments {
     layout: Option<Tracks>,
     ftyp: bool,
     tracks: HashMap<u32, Mp4FragmentTrackState>,
-    media: Option<Arc<Mutex<DemuxedMedia>>>,
+    media: Option<Arc<Mutex<SampleBuffer>>>,
     video: Timeline,
     audio: Timeline,
 }
@@ -277,11 +288,9 @@ impl Segments {
         let media = media.lock().unwrap_or_else(PoisonError::into_inner);
         // keep the current video keyframe and the audio packet covering the playhead
         let time = (position * 1e6) as i64;
-        let video = media
-            .seek_video_keyframe_index(time)
+        let video = video_keyframe_index(&media.video_chunks, time)
             .map(|i| media.video_chunks[i].timestamp_us);
-        let audio = media
-            .seek_audio_chunk_index(time)
+        let audio = audio_chunk_index(&media.audio_chunks, time)
             .map(|i| media.audio_chunks[i].timestamp_us);
         let keep = video.into_iter().chain(audio).fold(time, i64::min);
         drop(media);
@@ -337,8 +346,12 @@ impl Segments {
         }
     }
 
-    fn configure(&mut self, media: DemuxedMedia) -> Result<(), String> {
-        let layout = match (media.video_config.is_some(), media.audio_config.is_some()) {
+    fn configure(
+        &mut self,
+        video: Option<VideoDecoderConfig>,
+        audio: Option<AudioDecoderConfig>,
+    ) -> Result<(), String> {
+        let layout = match (video.is_some(), audio.is_some()) {
             (true, true) => Tracks::Both,
             (true, false) => Tracks::Video,
             (false, true) => Tracks::Audio,
@@ -348,12 +361,16 @@ impl Segments {
         };
         if let Some(old) = &self.media {
             let old = old.lock().unwrap_or_else(PoisonError::into_inner);
-            if old.video_config != media.video_config || old.audio_config != media.audio_config {
+            if old.video_config != video || old.audio_config != audio {
                 return Err("segment changed decoder configuration".into());
             }
         } else {
             self.layout = Some(layout);
-            self.media = Some(Arc::new(Mutex::new(media)));
+            self.media = Some(Arc::new(Mutex::new(SampleBuffer {
+                video_config: video,
+                audio_config: audio,
+                ..SampleBuffer::default()
+            })));
         }
         Ok(())
     }
@@ -412,7 +429,7 @@ impl Segments {
                 }
                 pos += part.consumed;
                 if let Some(init) = part.init {
-                    self.configure(init)?;
+                    self.configure(init.video_config, init.audio_config)?;
                 }
                 if !part.video.is_empty() || !part.audio.is_empty() {
                     reindexed |= self.insert(part.video, part.audio)?;
@@ -438,7 +455,7 @@ impl Segments {
                         Some(Tracks::Audio) => media.video_config = None,
                         _ => {}
                     }
-                    self.configure(media)?;
+                    self.configure(media.video_config, media.audio_config)?;
                     self.tracks = tracks;
                     self.ftyp = false;
                 }
@@ -551,7 +568,7 @@ impl Segments {
 }
 
 struct Packets<I, D: ?Sized, F> {
-    media: Arc<Mutex<DemuxedMedia>>,
+    media: Arc<Mutex<SampleBuffer>>,
     info: I,
     decoder: Box<D>,
     next: usize,
@@ -560,7 +577,7 @@ struct Packets<I, D: ?Sized, F> {
 }
 
 impl<I, D: ?Sized, F> Packets<I, D, F> {
-    fn new(media: Arc<Mutex<DemuxedMedia>>, info: I, decoder: Box<D>) -> Self {
+    fn new(media: Arc<Mutex<SampleBuffer>>, info: I, decoder: Box<D>) -> Self {
         Self {
             media,
             info,
@@ -571,7 +588,7 @@ impl<I, D: ?Sized, F> Packets<I, D, F> {
         }
     }
 
-    fn media(&self) -> MutexGuard<'_, DemuxedMedia> {
+    fn media(&self) -> MutexGuard<'_, SampleBuffer> {
         self.media.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -582,9 +599,7 @@ impl VideoReader for Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFram
     }
 
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
-        let index = self
-            .media()
-            .seek_video_keyframe_index((seconds * 1e6) as i64);
+        let index = video_keyframe_index(&self.media().video_chunks, (seconds * 1e6) as i64);
         self.next = index.unwrap_or(0);
         self.output.clear();
         self.decoder.reset()
@@ -615,9 +630,7 @@ impl AudioReader for Packets<AudioInfo, dyn AudioPacketDecoder, DecodedAudioData
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
         self.next = {
             let media = self.media();
-            let index = media
-                .seek_audio_chunk_index((seconds * 1e6) as i64)
-                .unwrap_or(0);
+            let index = audio_chunk_index(&media.audio_chunks, (seconds * 1e6) as i64).unwrap_or(0);
             // a vorbis decoder needs the preceding window for overlap-add after a seek
             if media
                 .audio_config

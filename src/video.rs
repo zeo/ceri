@@ -10874,6 +10874,50 @@ mod tests {
     }
 
     #[test]
+    fn desktop_hls_transport_stream_decodes_video_and_sound_across_byte_ranges() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let html = br#"<video id="v"></video><script>
+            const v = document.getElementById('v');
+            const ctx = document.createElement('canvas').getContext('2d');
+            function red() {
+                ctx.drawImage(v, 0, 0);
+                return ctx.getImageData(20, 20, 1, 1).data[0];
+            }
+            v.onerror = () => console.log('failed:' + v.error.code);
+            v.onloadeddata = () => {
+                console.log('start:' + [v.videoWidth, v.videoHeight, red() > 180]);
+                v.play();
+            };
+            v.onended = () => console.log('end:' + [v.duration, v.currentTime, red() < 45, v.buffered.length]);
+            v.src = '/playlist.m3u8';
+        </script>"#;
+        let list = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\n#EXT-X-BYTERANGE:3948@0\nclip.ts\n#EXTINF:0.5,\n#EXT-X-BYTERANGE:4700\nclip.ts\n#EXT-X-ENDLIST";
+        resources
+            .insert("/index.html", "text/html", html.to_vec())
+            .unwrap();
+        resources
+            .insert(
+                "/playlist.m3u8",
+                "application/vnd.apple.mpegurl",
+                list.to_vec(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/clip.ts",
+                "video/mp2t",
+                include_bytes!("../tests/fixtures/transport.ts").to_vec(),
+            )
+            .unwrap();
+        let (logs, peak) = play_media_page(resources);
+        assert_eq!(logs, ["start:64,48,true", "end:1,1,true,1"]);
+        assert!(peak > 0.06, "missing AAC tone: {peak}");
+    }
+
+    #[test]
     fn desktop_live_hls_resumes_after_an_unchanged_playlist_and_stops_polling() {
         use ceri_engine::{
             AppUrl, Browser, NavigationError, Resource, ResourceBundle, ResourceProvider,

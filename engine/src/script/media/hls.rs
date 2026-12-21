@@ -1,5 +1,5 @@
 use super::*;
-use crate::video::segments::{Ranges, Segments, Tracks, intersect};
+use crate::video::segments::{Ranges, Segments, Tracks, Transport, intersect};
 use crate::weburl::Url;
 use std::ops::Range;
 
@@ -50,7 +50,7 @@ enum Playlist {
 }
 
 struct MediaPlaylist {
-    map: Part,
+    map: Option<Part>,
     segments: Vec<Segment>,
     sequence: u64,
     target_ms: u64,
@@ -188,7 +188,10 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                     None => None,
                 },
             };
-            if master || init.as_ref().is_some_and(|prev| prev != &map) {
+            if master
+                || (init.is_none() && !segments.is_empty())
+                || init.as_ref().is_some_and(|prev| prev != &map)
+            {
                 return None;
             }
             init = Some(map);
@@ -231,7 +234,7 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                 }
                 continue;
             }
-            if init.is_none() || segments.len() >= 65536 {
+            if master || segments.len() >= 65536 {
                 return None;
             }
             let previous = segments
@@ -262,7 +265,7 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
     let sequence = sequence.unwrap_or(0);
     sequence.checked_add(segments.len() as u64)?;
     Some(Playlist::Media(MediaPlaylist {
-        map: init?,
+        map: init,
         segments,
         sequence,
         target_ms,
@@ -355,9 +358,14 @@ impl Player {
     }
 }
 
+enum Init {
+    Mp4(MediaBytes),
+    Transport(Transport),
+}
+
 struct Rendition {
     base: Url,
-    init: MediaBytes,
+    init: Init,
     playlist: MediaPlaylist,
     origin: f64,
     reload_at: u64,
@@ -444,10 +452,13 @@ impl Rendition {
 
     fn start(&mut self, index: usize) -> Option<()> {
         self.segments = Segments::for_tracks(self.selection);
-        self.segments.append_complete(&self.init).ok()?;
+        if let Init::Mp4(data) = &self.init {
+            self.segments.append_complete(data).ok()?;
+            self.segments.initialized().then_some(())?;
+        }
         self.next = index;
         self.buffered.clear();
-        self.segments.initialized().then_some(())
+        Some(())
     }
 
     fn append(&mut self, data: &[u8], position: f64) -> Option<bool> {
@@ -456,7 +467,14 @@ impl Rendition {
             return None;
         }
         let end = self.segments.end();
-        let reindexed = self.segments.append_complete(data).ok()?;
+        let reindexed = match &mut self.init {
+            Init::Mp4(_) => self.segments.append_complete(data).ok()?,
+            Init::Transport(transport) => {
+                let at = self.playlist.start(self.next);
+                let duration = self.playlist.segments[self.next].end - at;
+                transport.append(&mut self.segments, data, self.origin + at, duration)?
+            }
+        };
         if self.segments.end() <= end {
             return None;
         }
@@ -545,10 +563,19 @@ impl ScriptRuntime {
         let Playlist::Media(playlist) = playlist else {
             return None;
         };
-        let (_, init) = self.playlist_part(&base, &playlist.map)?;
-        if init.len() > 4 * 1024 * 1024 {
-            return None;
-        }
+        let init = if let Some(map) = &playlist.map {
+            let (_, bytes) = self.playlist_part(&base, map)?;
+            if bytes.len() > 4 * 1024 * 1024 {
+                return None;
+            }
+            if bytes.first() == Some(&0x47) {
+                Init::Transport(Transport::with_tables(&bytes)?)
+            } else {
+                Init::Mp4(bytes)
+            }
+        } else {
+            Init::Transport(Transport::default())
+        };
         Some(Rendition {
             base,
             init,
@@ -793,8 +820,11 @@ video.m3u8
     #[test]
     fn map_and_implicit_ranges_are_relative_to_the_same_resource() {
         let playlist = "#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"80@0\",URI=\"a,b.mp4\"\n#EXTINF:2,\n#EXT-X-BYTERANGE:20@80\na,b.mp4\n#EXTINF:1.75,\n#EXT-X-BYTERANGE:30\na,b.mp4\n#EXT-X-ENDLIST";
-        let Some(Playlist::Media(MediaPlaylist { map, segments, .. })) =
-            parse(playlist.as_bytes(), |_| true)
+        let Some(Playlist::Media(MediaPlaylist {
+            map: Some(map),
+            segments,
+            ..
+        })) = parse(playlist.as_bytes(), |_| true)
         else {
             panic!("expected media playlist");
         };
@@ -833,7 +863,7 @@ video.m3u8
             failures: 0,
             origin: 0.0,
             reload_at: 0,
-            init: MediaBytes::Static(&bytes[..742]),
+            init: Init::Mp4(MediaBytes::Static(&bytes[..742])),
             next: 0,
             segments: Segments::default(),
             buffered: Vec::new(),

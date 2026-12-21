@@ -3608,44 +3608,52 @@ pub struct DemuxedMedia {
 }
 
 impl DemuxedMedia {
-    // locates the latest video keyframe in decode order whose pts is <= target_pts_us,
-    // handling b-frame reordered timestamps without assuming monotonic chunk pts
     pub fn seek_video_keyframe_index(&self, target_pts_us: i64) -> Option<usize> {
-        if self.video_chunks.is_empty() {
-            return None;
-        }
-        let mut best: Option<(i64, usize)> = None;
-        let mut first_key: Option<usize> = None;
-        for (idx, chunk) in self.video_chunks.iter().enumerate() {
-            if chunk.kind != EncodedChunkKind::Key {
-                continue;
-            }
-            if first_key.is_none() {
-                first_key = Some(idx);
-            }
-            if chunk.timestamp_us <= target_pts_us
-                && best.is_none_or(|(best_pts, _)| chunk.timestamp_us >= best_pts)
-            {
-                best = Some((chunk.timestamp_us, idx));
-            }
-        }
-        best.map(|(_, idx)| idx).or(first_key).or(Some(0))
+        video_keyframe_index(&self.video_chunks, target_pts_us)
     }
 
     pub fn seek_audio_chunk_index(&self, target_pts_us: i64) -> Option<usize> {
-        if self.audio_chunks.is_empty() {
-            return None;
-        }
-        let mut best: Option<(i64, usize)> = None;
-        for (idx, chunk) in self.audio_chunks.iter().enumerate() {
-            if chunk.timestamp_us <= target_pts_us
-                && best.is_none_or(|(best_pts, _)| chunk.timestamp_us >= best_pts)
-            {
-                best = Some((chunk.timestamp_us, idx));
-            }
-        }
-        best.map(|(_, idx)| idx).or(Some(0))
+        audio_chunk_index(&self.audio_chunks, target_pts_us)
     }
+}
+
+// locates the latest video keyframe in decode order whose pts is <= target_pts_us,
+// handling b-frame reordered timestamps without assuming monotonic chunk pts
+fn video_keyframe_index(chunks: &[EncodedVideoChunk], target_pts_us: i64) -> Option<usize> {
+    if chunks.is_empty() {
+        return None;
+    }
+    let mut best: Option<(i64, usize)> = None;
+    let mut first_key: Option<usize> = None;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if chunk.kind != EncodedChunkKind::Key {
+            continue;
+        }
+        if first_key.is_none() {
+            first_key = Some(idx);
+        }
+        if chunk.timestamp_us <= target_pts_us
+            && best.is_none_or(|(best_pts, _)| chunk.timestamp_us >= best_pts)
+        {
+            best = Some((chunk.timestamp_us, idx));
+        }
+    }
+    best.map(|(_, idx)| idx).or(first_key).or(Some(0))
+}
+
+fn audio_chunk_index(chunks: &[EncodedAudioChunk], target_pts_us: i64) -> Option<usize> {
+    if chunks.is_empty() {
+        return None;
+    }
+    let mut best: Option<(i64, usize)> = None;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if chunk.timestamp_us <= target_pts_us
+            && best.is_none_or(|(best_pts, _)| chunk.timestamp_us >= best_pts)
+        {
+            best = Some((chunk.timestamp_us, idx));
+        }
+    }
+    best.map(|(_, idx)| idx).or(Some(0))
 }
 
 impl MediaSource {
