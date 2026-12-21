@@ -17547,6 +17547,8 @@ enum PseudoClass {
     Checked,
     Indeterminate,
     PopoverOpen,
+    // an open details or dialog element
+    Open,
     Disabled,
     Enabled,
     FirstChild,
@@ -18475,6 +18477,11 @@ impl PseudoClass {
                     && state.is_checked(element, node)
             }
             Self::PopoverOpen => state.popovers.contains(&node),
+            Self::Open => {
+                matches!(element.name.as_str(), "details" | "dialog")
+                    && element.namespace == crate::dom::Namespace::Html
+                    && element.attrs.contains_key("open")
+            }
             Self::State(name) => state
                 .custom_states
                 .get(&node)
@@ -19806,6 +19813,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "checked" => PseudoClass::Checked,
                         "indeterminate" => PseudoClass::Indeterminate,
                         "popover-open" => PseudoClass::PopoverOpen,
+                        "open" => PseudoClass::Open,
                         "disabled" => PseudoClass::Disabled,
                         "enabled" => PseudoClass::Enabled,
                         "first-child" => PseudoClass::FirstChild,

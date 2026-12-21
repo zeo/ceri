@@ -10740,6 +10740,29 @@ r.join('|')"#
     }
 
     #[test]
+    fn open_matches_open_details_and_dialogs() {
+        let resources = bundle(
+            r#"<style>:open { outline: 1px solid }</style><details id="d" open><summary>s</summary>x</details><details id="e"><summary>s</summary>y</details><dialog id="g" open>g</dialog><dialog id="h">h</dialog><div id="v" open></div><div id="p" popover>p</div>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser
+            .evaluate_script(
+                r#"const open = (id) => document.getElementById(id).matches(":open");
+                const seen = ["d", "e", "g", "h", "v"].map(open);
+                document.getElementById("p").showPopover();
+                document.getElementById("h").showModal();
+                document.getElementById("e").open = true;
+                seen.push(open("p"), open("h"), open("e"), CSS.supports("selector(:open)"));
+                seen.join(" ")"#,
+            )
+            .expect("script should run");
+        assert_eq!(read, "true false true false false false true true true");
+    }
+
+    #[test]
     fn field_sizing_content_fits_text_controls_to_their_text() {
         let resources = bundle(
             r#"<style>input, textarea { field-sizing: content; font: 16px sans-serif }</style><input id="hello" value="hello"><input id="sized" value="hello" size="50"><input id="empty"><input id="hint" placeholder="hello"><textarea id="none"></textarea><textarea id="one" cols="40" rows="9">hello</textarea><textarea id="two">hello
