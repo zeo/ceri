@@ -7503,7 +7503,7 @@ impl DashedLoop {
             width,
             dash,
             period: length / dashes,
-            round_dots: style == BorderStyle::Dotted && width >= 2.0,
+            round_dots: style == BorderStyle::Dotted && width >= 4.0,
         })
     }
 
@@ -7633,7 +7633,20 @@ fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot)
                 .max((phase - period + 0.5).clamp(0.0, 1.0));
             (color, coverage)
         }
-        BorderStyle::Dotted if width >= 2.0 => {
+        // chromium squares the dots of a border under 4px and starts each on a whole pixel
+        BorderStyle::Dotted if (2.0..4.0).contains(&width) => {
+            if length <= width * 2.0 {
+                return (color, 1.0);
+            }
+            let period = width + fitted_gap(length, width, width);
+            let dot = (along / period).floor();
+            let covered = [dot - 1.0, dot, dot + 1.0].iter().any(|&dot| {
+                let start = (dot * period).floor();
+                along >= start && along < start + width
+            });
+            (color, if covered { 1.0 } else { 0.0 })
+        }
+        BorderStyle::Dotted if width >= 4.0 => {
             if length <= width * 2.0 {
                 return (color, 1.0);
             }
@@ -17038,6 +17051,26 @@ mod tests {
             border_pixel(BorderStyle::Dotted, Color::BLACK, 0, spot).1
         };
         assert_eq!([5.0, 12.5, 20.0, 35.0].map(dotted), [1.0, 0.0, 1.0, 1.0]);
+        // 2px squares on a 45px side, twelve of them starting on whole pixels as edge draws them
+        let square = |along: f32| {
+            let spot = BorderSpot {
+                along,
+                across: 1.0,
+                width: 2.0,
+                length: 45.0,
+            };
+            border_pixel(BorderStyle::Dotted, Color::BLACK, 0, spot).1
+        };
+        let row: String = (0..45)
+            .map(|x| {
+                if square(x as f32 + 0.5) > 0.0 {
+                    '#'
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        assert_eq!(row, "##.##..##..##..##..##..##..##..##..##..##..##");
     }
     #[test]
     fn shadows_fill_by_rows_as_they_do_pixel_by_pixel() {
