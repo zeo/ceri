@@ -112,7 +112,7 @@ impl MediaState {
         for data in self.tracks.values() {
             tracer.trace_value(&Value::Object(data.cue_list.clone()));
             tracer.trace_value(&Value::Object(data.active_cue_list.clone()));
-            for cue in &data.cues {
+            for cue in data.cues.iter().chain(&data.active) {
                 tracer.trace_value(&Value::Object(cue.clone()));
             }
         }

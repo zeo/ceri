@@ -63,6 +63,8 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn load_document_images(&mut self) {
+        // a track element's text track is a script object made here
+        let _heap = heap::enter(self.heap_id);
         let root = self.document_node();
         self.load_images_in(root);
     }

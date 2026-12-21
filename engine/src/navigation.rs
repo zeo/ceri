@@ -11286,6 +11286,64 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
 
     #[cfg(feature = "media")]
     #[test]
+    fn captions_over_a_video_plane_paint_into_the_canvas_and_leave_with_their_track() {
+        let mut resources = bundle(
+            r#"<video id="v" src="/reel.mp4" muted style="display: block; width: 400px; height: 200px"><track id="t" kind="captions" default src="data:text/vtt,WEBVTT%0A%0A00:00.000 --> 01:00.000%0AHello there%0A"></video><p id="status"></p><script>
+                const v = document.getElementById("v");
+                const t = document.getElementById("t");
+                t.track.oncuechange = () => document.getElementById("status").textContent = "cue";
+                t.onload = () => { t.track.cues[0].onenter = () => { globalThis.entered = true; }; };
+                v.play();
+            </script>"#,
+        );
+        resources
+            .insert("/reel.mp4", "video/mp4", b"reel".to_vec())
+            .expect("video should be accepted");
+        let mut browser = Browser::new(resources).with_media_decoder(Arc::new(SurfaceReel));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("video page should load");
+        assert_eq!(play_until_status(&mut browser), "cue");
+        assert_eq!(
+            browser.evaluate_script("globalThis.entered").unwrap(),
+            "true"
+        );
+        let viewport = Size {
+            width: 400.0,
+            height: 220.0,
+        };
+        let mut painted = None;
+        for _ in 0..2000 {
+            let (canvas, planes) = browser
+                .paint_planes(viewport, 1.0, true)
+                .expect("page should paint");
+            if planes.len() == 1 {
+                painted = Some(canvas);
+                break;
+            }
+            browser.pump().expect("media should pump");
+            browser.advance_time(16).expect("tasks should run");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let canvas = painted.expect("the video should become a plane");
+        // a 10px caption on a 12px band whose top row is 188
+        assert_eq!(pixel_at(&canvas, 200, 150), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&canvas, 200, 187), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&canvas, 200, 188), [0, 0, 0, 191]);
+        browser
+            .evaluate_script("t.track.mode = 'hidden'")
+            .expect("mode should change");
+        browser.pump().expect("media should pump");
+        browser.advance_time(16).expect("tasks should run");
+        let (hidden, _) = browser
+            .paint_planes(viewport, 1.0, true)
+            .expect("page should paint");
+        assert_ne!(hidden.revision(), canvas.revision());
+        assert_eq!(pixel_at(&hidden, 200, 188), [0, 0, 0, 0]);
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
     fn a_playing_video_shown_as_a_plane_leaves_its_box_clear_and_new_frames_unpainted() {
         let mut resources = bundle(
             r#"<video id="v" src="/reel.mp4" muted style="display: block; width: 40px; height: 20px"></video><div id="cover" style="position: absolute; left: 8px; top: 8px; width: 10px; height: 10px; background: rgba(0, 0, 255, 0.6)"></div><p id="status"></p><script>
