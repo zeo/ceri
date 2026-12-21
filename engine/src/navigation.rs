@@ -1188,13 +1188,17 @@ fn load_provider_request_at(
     load_provider_document_at(provider, request, redirect_depth, None)
 }
 
-// a web document that came with an error status and a page of its own is the site's to show,
-// as its not found page is; `served` takes that status
+struct DocumentResponse {
+    status: u16,
+    policy: Option<String>,
+}
+
+// a web document that came with an error status and a page of its own is the site's to show
 fn load_provider_document_at(
     provider: &dyn ResourceProvider,
     request: &ResourceRequest,
     redirect_depth: usize,
-    served: Option<&Cell<u16>>,
+    served: Option<&mut DocumentResponse>,
 ) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
     let Some(response) = provider.provide_response(request)? else {
         return Ok(None);
@@ -1214,17 +1218,19 @@ fn load_provider_document_at(
         return load_provider_document_at(provider, &request, redirect_depth + 1, served);
     }
     let resource = Resource::new(response.mime_type().to_string(), response.body().to_vec());
-    if !(200..300).contains(&response.status()) {
-        let own_page = request.url().is_web() && !resource.body.is_empty() && is_html(&resource);
-        match served.filter(|_| own_page) {
-            Some(served) => served.set(response.status()),
-            None => {
-                return Err(NavigationError::HttpStatus {
-                    path: request.url().path().to_string(),
-                    status: response.status(),
-                });
-            }
-        }
+    let own_page = served.is_some()
+        && request.url().is_web()
+        && !resource.body.is_empty()
+        && is_html(&resource);
+    if !(200..300).contains(&response.status()) && !own_page {
+        return Err(NavigationError::HttpStatus {
+            path: request.url().path().to_string(),
+            status: response.status(),
+        });
+    }
+    if let Some(served) = served {
+        served.status = response.status();
+        served.policy = response.headers().get("content-security-policy").cloned();
     }
     Ok(Some((request.url().clone(), resource)))
 }
@@ -2186,7 +2192,7 @@ impl Browser {
     fn load_resource_request(
         &self,
         request: &ResourceRequest,
-        served: &Cell<u16>,
+        served: &mut DocumentResponse,
     ) -> Result<LoadedResource, NavigationError> {
         let url = request.url();
         if self.web_mode || url.is_custom_origin() {
@@ -2238,7 +2244,7 @@ impl Browser {
     fn load_navigation_request(
         &self,
         request: &ResourceRequest,
-        served: &Cell<u16>,
+        served: &mut DocumentResponse,
     ) -> Result<LoadedResource, NavigationError> {
         if request.method() == "GET" {
             return self.load_resource_request(request, served);
@@ -2339,9 +2345,12 @@ impl Browser {
             return Err(NavigationError::WrongOrigin);
         }
         let sent = crate::netlog::send();
-        let served = Cell::new(200);
-        let loaded = self.load_navigation_request(&request, &served);
-        let served = served.get();
+        let mut response = DocumentResponse {
+            status: 200,
+            policy: None,
+        };
+        let loaded = self.load_navigation_request(&request, &mut response);
+        let served = response.status;
         crate::netlog::record_navigation(sent, &request, self.next_document_id, || {
             let mut reply = recorded(&requested_url, &loaded)?;
             if loaded.is_ok() {
@@ -2404,7 +2413,7 @@ impl Browser {
                 return Ok(NavigationStatus::ErrorPage { status: 500 });
             }
         };
-        let policies = self.document_policies(&url, &document.borrow());
+        let policies = self.document_policies(&url, &document.borrow(), response.policy.as_deref());
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
@@ -2546,7 +2555,7 @@ impl Browser {
             menu: None,
         });
         let answered = match served {
-            200 => NavigationStatus::Loaded,
+            200..300 => NavigationStatus::Loaded,
             status => NavigationStatus::ErrorPage { status },
         };
         self.last_navigation_failure = answered.is_error().then(|| NavigationFailure {
@@ -4139,10 +4148,17 @@ impl Browser {
         }
     }
 
-    // the app's policy over its own documents, then any the document declares itself
-    fn document_policies(&self, url: &AppUrl, document: &Document) -> Rc<Policies> {
+    fn document_policies(
+        &self,
+        url: &AppUrl,
+        document: &Document,
+        header: Option<&str>,
+    ) -> Rc<Policies> {
         let mut policies = Policies::default();
         policies.set_self_origin(url.origin());
+        if let Some(policy) = header {
+            policies.add(policy);
+        }
         if let Some(policy) = &self.content_security_policy {
             let scripts = document.script_elements();
             let stylesheets = document.stylesheet_elements();
@@ -7626,6 +7642,45 @@ mod tests {
             .find_element_by_id(id)
             .expect("element should exist");
         document.text_content(node)
+    }
+
+    #[test]
+    fn navigation_applies_the_final_response_policy_alongside_meta() {
+        struct Site;
+        impl ResourceProvider for Site {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let mut headers = BTreeMap::new();
+                if request.url().path() == "/" {
+                    headers.insert("location".into(), "/page".into());
+                    headers.insert("content-security-policy".into(), "script-src 'none'".into());
+                    return ResourceResponse::new(302, "text/plain", headers, Vec::new()).map(Some);
+                }
+                headers.insert(
+                    "Content-Security-Policy".into(),
+                    "script-src 'nonce-good' 'nonce-third'".into(),
+                );
+                let html = br#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-good' 'nonce-other'">
+                    <p id="out"></p>
+                    <script nonce="good">document.getElementById('out').textContent += 'yes'</script>
+                    <script nonce="other">document.getElementById('out').textContent += 'no'</script>
+                    <script nonce="third">document.getElementById('out').textContent += 'no'</script>"#;
+                ResourceResponse::new(201, "text/html", headers, html.to_vec()).map(Some)
+            }
+        }
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Site))
+            .with_web_mode(true);
+        assert_eq!(
+            browser.navigate("https://media.example/").unwrap(),
+            NavigationStatus::Loaded
+        );
+        assert_eq!(element_text(&browser, "out"), "yes");
     }
 
     #[test]
