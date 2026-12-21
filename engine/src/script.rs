@@ -8219,6 +8219,8 @@ impl ScriptRuntime {
         }
         match element.name.as_str() {
             "button" | "select" | "textarea" => true,
+            #[cfg(feature = "media")]
+            "audio" | "video" => element.attr("controls").is_some(),
             "input" => !element
                 .attr("type")
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")),
@@ -8266,7 +8268,10 @@ impl ScriptRuntime {
             if matches!(
                 element.name.as_str(),
                 "a" | "area" | "button" | "input" | "select" | "textarea" | "iframe"
-            ) || self.details_of_summary(node).is_some()
+            ) || (cfg!(feature = "media")
+                && matches!(element.name.as_str(), "audio" | "video")
+                && element.attr("controls").is_some())
+                || self.details_of_summary(node).is_some()
             {
                 0
             } else {

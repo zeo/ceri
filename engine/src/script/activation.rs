@@ -73,6 +73,10 @@ impl ScriptRuntime {
 
     // what Enter, Space and the arrows do to a focused control that isn't a text field
     pub(super) fn press_control(&mut self, node: NodeId, key: &str) -> Result<bool, ScriptError> {
+        #[cfg(feature = "media")]
+        if self.is_media_element(node) && self.media_key(node, key)? {
+            return Ok(true);
+        }
         let kind = self.input_type(node);
         match key {
             "Enter" if self.is_link(node) || self.is_button(node) => {

@@ -335,6 +335,8 @@ mod keyframes;
 mod layout;
 mod linebreak;
 mod media;
+#[cfg(feature = "media")]
+mod media_controls;
 mod motion;
 #[cfg(feature = "native-http")]
 mod native_http;

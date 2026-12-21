@@ -5313,6 +5313,81 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "media")]
+    #[test]
+    fn native_media_controls_drive_playback_without_clicking_the_page() {
+        let mut resources = bundle(
+            r#"<audio id="player" style="display:block" controls muted src="/tone.wav"></audio>
+            <script>
+                const player = document.getElementById("player"), log = [];
+                document.onmousedown = document.onclick = () => log.push('page');
+                for (const name of ['play', 'pause', 'seeked', 'volumechange'])
+                    player.addEventListener(name, () => log.push(name));
+            </script>"#,
+        );
+        let mut wave = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x40\x1f\0\0".to_vec();
+        wave.resize(8044, 0);
+        resources.insert("/tone.wav", "audio/wav", wave).unwrap();
+        let mut host = EngineHost::new(
+            Browser::new(resources),
+            Size {
+                width: 360.0,
+                height: 200.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/").unwrap();
+        for _ in 0..1000 {
+            host.browser_mut().pump().unwrap();
+            host.browser_mut().advance_time(10).unwrap();
+            if said(&mut host, "player.readyState >= 2") == "true" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(said(&mut host, "player.duration"), "0.5");
+        let before = host.render().unwrap().unwrap();
+        press(&mut host, (26.0, 27.0));
+        release(&mut host, (26.0, 27.0));
+        assert_eq!(
+            said(
+                &mut host,
+                "!player.paused && document.activeElement === player"
+            ),
+            "true"
+        );
+        let playing = host.render().unwrap().unwrap();
+        assert!(before.canvas.rgba_pixels() != playing.canvas.rgba_pixels());
+        keys(&mut host, "Space");
+        assert_eq!(said(&mut host, "player.paused"), "true");
+        press(&mut host, (65.0, 27.0));
+        drag(&mut host, (110.0, 75.0));
+        release(&mut host, (110.0, 75.0));
+        assert_eq!(said(&mut host, "player.currentTime"), "0.25");
+        press(&mut host, (280.0, 27.0));
+        drag(&mut host, (250.0, 27.0));
+        release(&mut host, (250.0, 27.0));
+        assert_eq!(
+            said(&mut host, "!player.muted && player.volume === 0.5"),
+            "true"
+        );
+        press(&mut host, (192.0, 27.0));
+        release(&mut host, (192.0, 27.0));
+        assert_eq!(said(&mut host, "player.muted"), "true");
+        keys(&mut host, "m ArrowUp");
+        host.browser_mut().advance_time(10).unwrap();
+        assert_eq!(
+            said(&mut host, "!player.muted && player.volume === 0.6"),
+            "true"
+        );
+        assert_eq!(
+            said(
+                &mut host,
+                "log.includes('play') && log.includes('pause') && log.includes('volumechange') && !log.includes('page')"
+            ),
+            "true"
+        );
+    }
+
     fn press(host: &mut EngineHost, (x, y): (f32, f32)) {
         host.input(InputEvent::PointerDown {
             x,

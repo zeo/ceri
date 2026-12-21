@@ -1352,6 +1352,8 @@ pub struct Browser {
     web_local_storages: RefCell<BTreeMap<String, StorageHandle>>,
     web_session_storages: RefCell<BTreeMap<String, StorageHandle>>,
     hovered_node: Option<NodeId>,
+    #[cfg(feature = "media")]
+    media_press: Option<crate::media_controls::Press>,
     // where the pointer last pressed, which is what the scrolling keys scroll
     pressed_at: Option<(f32, f32)>,
     // the scrollbar thumb under the pointer, which ::-webkit-scrollbar-thumb:hover matches
@@ -1710,6 +1712,8 @@ impl Browser {
             web_local_storages: RefCell::new(BTreeMap::new()),
             web_session_storages: RefCell::new(BTreeMap::new()),
             hovered_node: None,
+            #[cfg(feature = "media")]
+            media_press: None,
             pressed_at: None,
             hovered_thumb: None,
             container_sizes: std::cell::RefCell::default(),
@@ -2551,6 +2555,10 @@ impl Browser {
             detail: format!("the site answered HTTP {served} with a page of its own"),
         });
         self.hovered_node = None;
+        #[cfg(feature = "media")]
+        {
+            self.media_press = None;
+        }
         self.pressed_at = None;
         self.hovered_thumb = None;
         self.commit_new_document(url, commit);
@@ -2875,6 +2883,21 @@ impl Browser {
     ) -> Result<bool, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
         let hit = self.input_hit(viewport, x, y)?;
+        #[cfg(feature = "media")]
+        {
+            if self.media_press.take().is_some_and(|press| press.released) {
+                return Ok(true);
+            }
+            if hit.is_some_and(|node| {
+                self.page
+                    .as_ref()
+                    .is_some_and(|page| page.runtime.is_media_element(node))
+            }) && self.media_pointer(self.layout(viewport)?.as_ref(), hit, "click", x, y)?
+            {
+                self.process_pending_navigation()?;
+                return Ok(true);
+            }
+        }
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let Some(node) = page.runtime.click_target(hit) else {
             return Ok(false);
@@ -3644,6 +3667,11 @@ impl Browser {
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
             }
         }
+        #[cfg(feature = "media")]
+        if self.media_pointer(&layout, node, event, x, y)? {
+            self.process_pending_navigation()?;
+            return Ok(true);
+        }
         let Some(node) = node else {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let chosen =
@@ -3787,7 +3815,75 @@ impl Browser {
         self.scroll_at(viewport, x, y, delta_x, delta_y)
     }
 
+    #[cfg(feature = "media")]
+    fn media_pointer(
+        &mut self,
+        layout: &LayoutDocument,
+        node: Option<NodeId>,
+        event: &str,
+        x: f32,
+        y: f32,
+    ) -> Result<bool, NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let click = event == "click";
+        if click || (event == "pointerdown" && page.runtime.primary_pointer()) {
+            self.media_press = None;
+            let Some(node) = node.filter(|&node| page.runtime.is_media_element(node)) else {
+                return Ok(false);
+            };
+            let Some((part, local)) = layout.media_part(node, x, y) else {
+                return Ok(false);
+            };
+            self.media_press = (!click).then_some(crate::media_controls::Press {
+                node,
+                part,
+                offset: local - x,
+                last_x: local,
+                released: false,
+            });
+            page.runtime.note_pointer_press();
+            page.runtime.focus_node(node).map_err(script_error)?;
+            if (click || part.is_slider())
+                && let Some(action) = part.action(local)
+            {
+                page.runtime
+                    .media_action(node, action)
+                    .map_err(script_error)?;
+            }
+            return Ok(true);
+        }
+        let Some(press) = self.media_press.as_mut().filter(|press| !press.released) else {
+            return Ok(false);
+        };
+        let released = event == "pointerup" && page.runtime.primary_pointer();
+        if !released && event != "pointermove" {
+            return Ok(false);
+        }
+        press.released = released;
+        let hit = (node == Some(press.node))
+            .then(|| layout.media_part(press.node, x, y))
+            .flatten();
+        let local = hit.map_or(x + press.offset, |(_, local)| local);
+        let act = if press.part.is_slider() {
+            local != press.last_x
+        } else {
+            released && hit.is_some_and(|(part, _)| part == press.part)
+        };
+        if act && let Some(action) = press.part.action(local) {
+            page.runtime
+                .media_action(press.node, action)
+                .map_err(script_error)?;
+        }
+        press.offset = local - x;
+        press.last_x = local;
+        Ok(true)
+    }
+
     pub(crate) fn press_prevented(&self) -> bool {
+        #[cfg(feature = "media")]
+        if self.media_press.is_some_and(|press| !press.released) {
+            return true;
+        }
         self.page
             .as_ref()
             .is_some_and(|page| page.runtime.press_prevented())
@@ -4400,6 +4496,17 @@ impl Browser {
     ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
         let _profile = crate::profile::scope("frame: paint");
         let layout = self.layout(viewport)?;
+        #[cfg(feature = "media")]
+        let layout = match &self.page {
+            Some(page) => {
+                let grabbed = self
+                    .media_press
+                    .filter(|press| !press.released)
+                    .map(|press| press.node);
+                layout.with_media_displays(&page.runtime.media_displays(self.hovered_node, grabbed))
+            }
+            None => layout,
+        };
         let started = std::time::Instant::now();
         let device_pixel_ratio = self.effective_dpr(device_pixel_ratio);
         let mut canvases = self
@@ -10646,6 +10753,74 @@ r.join('|')"#
             pixel_at(&canvas, 6, 10),
             [255, 255, 255, 255],
             "the dash is gone"
+        );
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn native_media_controls_follow_focus_and_leave_custom_video_players_alone() {
+        let mut resources = bundle(
+            r#"<video id="v" src="/reel.mp4" controls muted style="display:block;width:300px;height:150px"></video>
+            <p id="status"></p><script>
+                const v = document.getElementById("v");
+                v.onloadeddata = () => document.getElementById("status").textContent = "loaded";
+                let clicks = 0;
+                v.onclick = () => clicks++;
+                v.onkeydown = e => { if (e.key === "m") e.preventDefault(); };
+            </script>"#,
+        );
+        resources
+            .insert("/reel.mp4", "video/mp4", b"reel".to_vec())
+            .unwrap();
+        let mut browser = Browser::new(resources).with_media_decoder(Arc::new(SurfaceReel));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(play_until_status(&mut browser), "loaded");
+        let viewport = Size {
+            width: 360.0,
+            height: 200.0,
+        };
+        let (paused, planes) = browser.paint_planes(viewport, 1.0, true).unwrap();
+        assert_eq!(planes.len(), 1);
+        assert!(pixel_at(&paused, 34, 121)[3] > 200);
+        assert_eq!(pixel_at(&paused, 150, 45)[3], 0);
+        browser.key_down("Tab").unwrap();
+        browser.key_down("m").unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script("document.activeElement === v && v.muted && v.tabIndex === 0")
+                .unwrap(),
+            "true"
+        );
+        browser.key_down("ArrowRight").unwrap();
+        assert_eq!(browser.evaluate_script("v.currentTime").unwrap(), "1");
+        browser.key_down("Home").unwrap();
+        assert_eq!(browser.evaluate_script("v.currentTime").unwrap(), "0");
+        browser.click_at(viewport, 150.0, 45.0).unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script("!v.paused && clicks === 0")
+                .unwrap(),
+            "true"
+        );
+        let (playing, _) = browser.paint_planes(viewport, 1.0, true).unwrap();
+        assert_eq!(pixel_at(&playing, 34, 121)[3], 0);
+        browser
+            .dispatch_at(viewport, 34.0, 121.0, "pointermove")
+            .unwrap();
+        let (hovered, _) = browser.paint_planes(viewport, 1.0, true).unwrap();
+        assert!(pixel_at(&hovered, 34, 121)[3] > 200);
+        browser.click_at(viewport, 34.0, 121.0).unwrap();
+        assert_eq!(
+            browser.evaluate_script("v.paused && clicks === 0").unwrap(),
+            "true"
+        );
+        browser.evaluate_script("v.controls = false").unwrap();
+        browser.click_at(viewport, 34.0, 121.0).unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script("v.paused && clicks === 1 && v.tabIndex === -1")
+                .unwrap(),
+            "true"
         );
     }
 

@@ -7624,6 +7624,8 @@ fn paint_control(
         }
     };
     match control {
+        #[cfg(feature = "media")]
+        ControlPaint::Media(state) => paint_media_controls(canvas, rect, state, opacity, clip),
         ControlPaint::Checkbox {
             checked,
             indeterminate,
@@ -11606,7 +11608,9 @@ fn paint_box_surface_with_runs(
         }
         None => paint_border(canvas, outer, surface, &layout_box.border, opacity, clip),
     }
-    if let Some(control) = layout_box.control {
+    if let Some(control) = layout_box.control
+        && !matches!(layout_box.tag.as_str(), "audio" | "video")
+    {
         let inner = Rect {
             x: surface.x,
             y: surface.y,
@@ -11654,19 +11658,10 @@ fn paint_box_surface_with_runs(
             },
         );
     }
-    if layout_box.tag == "audio" {
-        let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
-        paint_audio_controls(
-            canvas,
-            Rect {
-                x: padding_box.x,
-                y: padding_box.y,
-                width: padding_box.width,
-                height: padding_box.height,
-            },
-            opacity,
-            content_clip,
-        );
+    #[cfg(feature = "media")]
+    if let Some(control @ ControlPaint::Media(_)) = layout_box.control {
+        let inner = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
+        paint_control(canvas, control, shape_rect(inner), opacity, content_clip);
     }
     if let Some(scene) = &layout_box.svg {
         // blink translates an svg root to its pixel-snapped border box before it paints
@@ -12209,7 +12204,9 @@ fn paint_box_surface_multi(
             );
         }
     }
-    if let Some(control) = layout_box.control {
+    if let Some(control) = layout_box.control
+        && !matches!(layout_box.tag.as_str(), "audio" | "video")
+    {
         let inner = Rect {
             x: surface.x,
             y: surface.y,
@@ -12274,16 +12271,11 @@ fn paint_box_surface_multi(
             );
         }
     }
-    if layout_box.tag == "audio" {
-        let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
-        let content = Rect {
-            x: padding_box.x,
-            y: padding_box.y,
-            width: padding_box.width,
-            height: padding_box.height,
-        };
+    #[cfg(feature = "media")]
+    if let Some(control @ ControlPaint::Media(_)) = layout_box.control {
+        let inner = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
         for &clip in content_clips.as_slice() {
-            paint_audio_controls(canvas, content, opacity, Some(clip));
+            paint_control(canvas, control, shape_rect(inner), opacity, Some(clip));
         }
     }
     if let Some(scene) = &layout_box.svg {
@@ -13515,36 +13507,175 @@ fn paint_scrollbars(
     }
 }
 
-// chromium's audio controls with nothing loaded: a pill holding an empty timeline and the
-// menu's three dots
-fn paint_audio_controls(canvas: &mut Canvas, rect: Rect, opacity: f32, clip: Option<Rect>) {
-    let solid = |color: Color| Paint::Solid(color.scale_alpha(opacity));
-    let round = |rect: Rect, radius: f32| Shape::from_rect(rect, [(radius, radius); 4]);
-    let pill = rect.height.min(rect.width) / 2.0;
-    canvas.fill_shape(
-        round(rect, pill),
-        &solid(Color::opaque(241, 243, 244)),
-        clip,
-    );
-    let timeline = Rect {
-        x: rect.x + 26.0,
-        y: rect.y + rect.height / 2.0 - 2.0,
-        width: (rect.width - 84.0).max(0.0),
-        height: 4.0,
+#[cfg(feature = "media")]
+fn paint_media_controls(
+    canvas: &mut Canvas,
+    rect: Rect,
+    state: crate::media_controls::Display,
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    use crate::media_controls::{Bar, Rail};
+    if !state.visible {
+        return;
+    }
+    let bar = Bar::new(rect, state.video);
+    let Some(clip) = intersect_clip(clip, bar.rect) else {
+        return;
     };
-    canvas.fill_shape(
-        round(timeline, 2.0),
-        &solid(Color::opaque(192, 194, 195)),
-        clip,
+    let clip = Some(clip);
+    let cy = bar.rect.y + bar.rect.height / 2.0;
+    let (base, ink, track, accent) = if state.video {
+        (
+            Color::rgba(15, 20, 29, 215),
+            Color::WHITE,
+            Color::rgba(255, 255, 255, 80),
+            Color::opaque(132, 199, 255),
+        )
+    } else {
+        (
+            Color::opaque(240, 243, 247),
+            Color::opaque(32, 43, 59),
+            Color::opaque(197, 205, 216),
+            Color::opaque(27, 103, 197),
+        )
+    };
+    let solid = |color: Color| Paint::Solid(color.scale_alpha(opacity));
+    let fill = |canvas: &mut Canvas, rect: Rect, radius: f32, color| {
+        canvas.fill_shape(
+            Shape::from_rect(rect, [(radius, radius); 4]),
+            &solid(color),
+            clip,
+        );
+    };
+    fill(
+        canvas,
+        bar.rect,
+        bar.rect.height.min(bar.rect.width) / 2.0,
+        base,
     );
-    for row in [-5.0, 0.0, 5.0] {
-        let dot = Rect {
-            x: rect.x + rect.width - 28.0,
-            y: rect.y + rect.height / 2.0 + row - 2.0,
-            width: 4.0,
+    let block = |canvas: &mut Canvas, x, y, width, height, color| {
+        fill(
+            canvas,
+            Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            1.0,
+            color,
+        );
+    };
+    let ink = if state.enabled {
+        ink
+    } else {
+        ink.scale_alpha(0.45)
+    };
+    if state.playing {
+        for x in [bar.play - 6.0, bar.play + 2.0] {
+            block(canvas, x, cy - 7.0, 4.0, 14.0, ink);
+        }
+    } else {
+        fill_arrow(
+            canvas,
+            (bar.play + 8.0, bar.play - 5.0),
+            (cy, 8.0),
+            false,
+            &solid(ink),
+            clip,
+        );
+    }
+    let slider = |canvas: &mut Canvas, rail: Rail, value: Option<f32>| {
+        let line = Rect {
+            x: rail.start,
+            y: cy - 2.0,
+            width: rail.end - rail.start,
             height: 4.0,
         };
-        canvas.fill_shape(round(dot, 2.0), &solid(Color::BLACK), clip);
+        fill(canvas, line, 2.0, track);
+        if let Some(value) = value {
+            let width = value.clamp(0.0, 1.0) * line.width;
+            fill(canvas, Rect { width, ..line }, 2.0, accent);
+            fill(
+                canvas,
+                Rect {
+                    x: line.x + width - 5.5,
+                    y: cy - 5.5,
+                    width: 11.0,
+                    height: 11.0,
+                },
+                5.5,
+                accent,
+            );
+        }
+    };
+    if let Some(rail) = bar.seek {
+        slider(canvas, rail, (state.duration > 0).then_some(state.progress));
+    }
+    if let Some(x) = bar.mute {
+        block(canvas, x - 10.0, cy - 3.5, 6.0, 7.0, ink);
+        fill_arrow(canvas, (x - 8.0, x), (cy, 8.0), false, &solid(ink), clip);
+        if state.volume == 0.0 {
+            for i in -3..=3 {
+                let t = i as f32;
+                for y in [cy - t, cy + t] {
+                    block(canvas, x + 5.0 + t, y - 1.0, 2.0, 2.0, ink);
+                }
+            }
+        } else {
+            for r in [5, 9] {
+                if r == 9 && state.volume <= 0.5 {
+                    break;
+                }
+                for i in -r * 2 / 3..=r * 2 / 3 {
+                    let dx = ((r * r - i * i) as f32).sqrt();
+                    block(canvas, x + dx - 1.0, cy + i as f32 - 1.0, 2.0, 2.0, ink);
+                }
+            }
+        }
+    }
+    if let Some(rail) = bar.volume {
+        slider(canvas, rail, state.enabled.then_some(state.volume));
+    }
+    if let Some(x) = bar.time {
+        let stamp = |seconds: u32| {
+            if seconds >= 3600 {
+                format!(
+                    "{}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            } else {
+                format!("{}:{:02}", seconds / 60, seconds % 60)
+            }
+        };
+        let mut text = stamp(state.elapsed);
+        if state.duration > 0 {
+            text.push_str(" / ");
+            text.push_str(&stamp(state.duration));
+        }
+        let run = TextRun {
+            text,
+            x,
+            y: cy - 7.0,
+            width: 103.0,
+            font_size: 12.0,
+            letter_spacing: 0.0,
+            font_stack: crate::font::intern_font_stack("Arial, sans-serif"),
+            color: ink.scale_alpha(opacity),
+            font: crate::font::FontStyle::NORMAL,
+            node: None,
+            node_offset: 0,
+            source_len: 0,
+            rtl: false,
+            writing_mode: crate::css::WritingMode::HorizontalTb,
+            text_orientation: crate::css::TextOrientation::Mixed,
+            decoration: Default::default(),
+            relative_y: 0.0,
+        };
+        paint_text(canvas, &run, clip, (0.0, 0.0));
     }
 }
 

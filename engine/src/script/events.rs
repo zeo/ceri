@@ -656,6 +656,8 @@ fn key_code_name(key: &str) -> String {
 pub(super) struct PointerState {
     x: f32,
     y: f32,
+    #[cfg(feature = "media")]
+    pub(super) moved_at: u64,
     // the button of the current press: 0 primary, 1 auxiliary, 2 secondary
     button: i16,
     buttons: u16,
@@ -2188,6 +2190,10 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_pointer_position(&mut self, x: f32, y: f32) {
+        #[cfg(feature = "media")]
+        {
+            self.pointer.moved_at = self.clock;
+        }
         self.pointer.x = x;
         self.pointer.y = y;
     }
@@ -2330,6 +2336,11 @@ impl ScriptRuntime {
 
     pub(crate) fn press_prevented(&self) -> bool {
         self.pointer.press_prevented
+    }
+
+    #[cfg(feature = "media")]
+    pub(crate) fn primary_pointer(&self) -> bool {
+        self.pointer.button == 0 && self.pointer.capture.is_none()
     }
 
     // where a pointer event goes: the capturing element, else the one under the pointer

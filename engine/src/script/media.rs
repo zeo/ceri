@@ -9,6 +9,7 @@ use crate::audio::{AudioOutput, AudioRender};
 use crate::dom::Namespace;
 use crate::image::Image;
 use crate::layout::ImageLayer;
+use crate::media_controls::{Action, Display as ControlDisplay};
 use crate::sound::{AudioChunk, AudioInfo, AudioReader, Sound};
 use crate::video::{
     MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, Track, VideoFrame,
@@ -802,7 +803,7 @@ impl ScriptRuntime {
         self.media.elements.retain(|node, _| !gone(*node));
     }
 
-    pub(super) fn is_media_element(&self, node: NodeId) -> bool {
+    pub(crate) fn is_media_element(&self, node: NodeId) -> bool {
         is_media(&self.document.borrow(), node)
     }
 
@@ -838,6 +839,146 @@ impl ScriptRuntime {
                 });
             }
         }
+    }
+
+    pub(crate) fn media_displays(
+        &self,
+        hovered: Option<NodeId>,
+        grabbed: Option<NodeId>,
+    ) -> Vec<(NodeId, ControlDisplay)> {
+        let document = self.document.borrow();
+        self.media
+            .elements
+            .iter()
+            .filter_map(|(&node, element)| {
+                let tag = document.element(node)?;
+                tag.attr("controls")?;
+                if !document.is_connected(node) {
+                    return None;
+                }
+                let video = tag.name == "video";
+                let visible = !video
+                    || element.paused
+                    || grabbed == Some(node)
+                    || (hovered == Some(node)
+                        && self.clock.saturating_sub(self.pointer.moved_at) < 2500)
+                    || (self.focused_element == Some(node) && !self.pointer_modality);
+                if !visible {
+                    return Some((
+                        node,
+                        ControlDisplay {
+                            video,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                let time = element.current_time(self.clock);
+                let duration = element.duration();
+                let seekable = duration.is_finite() && duration > 0.0;
+                let muted = element.muted.unwrap_or_else(|| tag.attr("muted").is_some());
+                Some((
+                    node,
+                    ControlDisplay {
+                        video,
+                        visible,
+                        enabled: element.error.is_none() && element.network != NETWORK_EMPTY,
+                        playing: !element.paused,
+                        volume: if muted { 0.0 } else { element.volume as f32 },
+                        elapsed: time as u32,
+                        duration: if seekable {
+                            duration.max(1.0) as u32
+                        } else {
+                            0
+                        },
+                        progress: if seekable {
+                            ((time / duration * 1000.0).round() / 1000.0) as f32
+                        } else {
+                            0.0
+                        },
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn media_key(&mut self, node: NodeId, key: &str) -> Result<bool, ScriptError> {
+        let Some(element) = self.media.elements.get(&node) else {
+            return Ok(false);
+        };
+        let action = match key {
+            " " | "Enter" => Action::TogglePlay,
+            "m" | "M" => Action::ToggleMute,
+            "ArrowUp" => Action::Volume(element.volume + 0.1),
+            "ArrowDown" => Action::Volume(element.volume - 0.1),
+            "Home" => Action::Seek(0.0),
+            "End" => Action::Seek(1.0),
+            "ArrowLeft" | "ArrowRight" => {
+                let delta = if key == "ArrowRight" { 5.0 } else { -5.0 };
+                Action::Seek((element.current_time(self.clock) + delta) / element.duration())
+            }
+            _ => return Ok(false),
+        };
+        if matches!(action, Action::TogglePlay | Action::ToggleMute)
+            && self.key_detail.as_ref().is_some_and(|(_, repeat)| *repeat)
+        {
+            return Ok(self.document.borrow().attribute(node, "controls").is_some());
+        }
+        self.media_action(node, action)
+    }
+
+    pub(crate) fn media_action(
+        &mut self,
+        node: NodeId,
+        action: Action,
+    ) -> Result<bool, ScriptError> {
+        use interfaces::Access::Set;
+        let _heap = heap::enter(self.heap_id);
+        let Some(element) = self.media.elements.get(&node) else {
+            return Ok(false);
+        };
+        let muted = {
+            let document = self.document.borrow();
+            if !document.is_connected(node) || document.attribute(node, "controls").is_none() {
+                return Ok(false);
+            }
+            element
+                .muted
+                .unwrap_or_else(|| document.attribute(node, "muted").is_some())
+        };
+        match action {
+            Action::TogglePlay if !element.paused => self.pause_media(node),
+            Action::TogglePlay => {
+                if element.error.is_none() && element.network != NETWORK_EMPTY {
+                    self.play_media(node);
+                }
+            }
+            Action::ToggleMute => {
+                self.media_member(node, "muted", Set, &[Value::Bool(!muted)])?;
+            }
+            Action::Volume(volume) => {
+                self.media_member(
+                    node,
+                    "volume",
+                    Set,
+                    &[Value::Number(volume.clamp(0.0, 1.0))],
+                )?;
+                if muted {
+                    self.media_member(node, "muted", Set, &[Value::Bool(false)])?;
+                }
+            }
+            Action::Seek(fraction) => {
+                let duration = element.duration();
+                if duration.is_finite() && duration > 0.0 {
+                    self.media_member(
+                        node,
+                        "currentTime",
+                        Set,
+                        &[Value::Number(duration * fraction.clamp(0.0, 1.0))],
+                    )?;
+                }
+            }
+        }
+        Ok(true)
     }
 
     // the frames on screen, for paint

@@ -559,6 +559,8 @@ pub(crate) const SQUARE_CORNERS: CornerRadii = [(0.0, 0.0); 4];
 // the parts of a form control paint draws over its box
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ControlPaint {
+    #[cfg(feature = "media")]
+    Media(crate::media_controls::Display),
     Checkbox {
         checked: bool,
         indeterminate: bool,
@@ -6671,6 +6673,10 @@ impl LayoutDocument {
         if layout.cursor != Cursor::Auto {
             return layout.cursor;
         }
+        #[cfg(feature = "media")]
+        if matches!(layout.control, Some(ControlPaint::Media(_))) {
+            return Cursor::Pointer;
+        }
         let editable =
             layout.tag == "textarea" || (layout.tag == "input" && layout.control_insets.is_some());
         let over_text = layout.text.iter().any(|run| {
@@ -6813,6 +6819,70 @@ impl LayoutDocument {
     // maps a pointer over a scrollbar thumb to the drag state that moves it
     pub(crate) fn thumb_drag_at(&self, x: f32, y: f32) -> Option<ThumbDrag> {
         thumb_drag_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+    }
+
+    #[cfg(feature = "media")]
+    pub(crate) fn media_part(
+        &self,
+        node: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Option<(crate::media_controls::Part, f32)> {
+        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))?;
+        let layout = hit.layout;
+        if layout.node != node {
+            return None;
+        }
+        let ControlPaint::Media(display) = layout.control? else {
+            return None;
+        };
+        let bounds = translate_rect(layout.rect, hit.offset);
+        let border = layout.border.widths;
+        let inner = Rect {
+            x: bounds.x + border.left,
+            y: bounds.y + border.top,
+            width: bounds.width - border.left - border.right,
+            height: bounds.height - border.top - border.bottom,
+        };
+        let bar = crate::media_controls::Bar::new(inner, display.video);
+        Some((
+            bar.hit(hit.point.0, hit.point.1, display.video),
+            hit.point.0,
+        ))
+    }
+
+    #[cfg(feature = "media")]
+    pub(crate) fn with_media_displays(
+        self: &Rc<Self>,
+        displays: &[(NodeId, crate::media_controls::Display)],
+    ) -> Rc<Self> {
+        fn update(
+            layout: &LayoutBox,
+            displays: &[(NodeId, crate::media_controls::Display)],
+        ) -> Option<LayoutBox> {
+            if matches!(layout.control, Some(ControlPaint::Media(_))) {
+                let (_, display) = displays.iter().find(|(node, _)| *node == layout.node)?;
+                let mut copy = layout.clone();
+                copy.control = Some(ControlPaint::Media(*display));
+                return Some(copy);
+            }
+            let mut copy = None;
+            for (i, child) in layout.children.iter().enumerate() {
+                if let Some(changed) = update(child, displays) {
+                    copy.get_or_insert_with(|| layout.clone()).children[i] = Rc::new(changed);
+                }
+            }
+            copy
+        }
+        if !displays.is_empty()
+            && let Some(root) = update(&self.root, displays)
+        {
+            return Rc::new(Self {
+                root,
+                ..(**self).clone()
+            });
+        }
+        self.clone()
     }
 
     // an enabled range input under a pointer press, and where its thumb travels
@@ -25689,6 +25759,14 @@ fn control_paint(
     style_state: &StyleState,
     font_size: f32,
 ) -> Option<ControlPaint> {
+    #[cfg(feature = "media")]
+    if matches!(node.name(), "audio" | "video") && node.element()?.attr("controls").is_some() {
+        return Some(ControlPaint::Media(crate::media_controls::Display {
+            video: node.name() == "video",
+            visible: true,
+            ..Default::default()
+        }));
+    }
     let control = control_type(node, style_state)?;
     if style.appearance_none && !matches!(control, ControlType::Range) {
         return None;
