@@ -69,17 +69,25 @@ impl ScriptRuntime {
             .collect()
     }
 
-    // what the top layer draws, bottom first: open modal dialogs and popovers on show
+    // the document element already fills the viewport at the root of layout
     pub(super) fn top_layer_elements(&self) -> Vec<NodeId> {
         let document = self.document.borrow();
-        self.top_layer
+        let mut layer: Vec<_> = self
+            .top_layer
             .iter()
             .copied()
             .filter(|&node| {
                 document.is_connected(node)
                     && (self.popovers.contains(&node) || document.attribute(node, "open").is_some())
             })
-            .collect()
+            .collect();
+        if let Some(node) = self.fullscreen_element
+            && document.is_connected(node)
+            && Some(node) != document.document_element()
+        {
+            layer.push(node);
+        }
+        layer
     }
 
     // the popover attribute's state: auto, manual or hint, none without the attribute

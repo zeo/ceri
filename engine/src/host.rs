@@ -85,6 +85,7 @@ pub enum InputEvent {
     },
     // the window was shown, or hidden or minimised
     Visible(bool),
+    ExitFullscreen,
     PointerMove {
         x: f32,
         y: f32,
@@ -2180,6 +2181,10 @@ impl EngineHost {
                 self.browser.set_display(size, available);
                 InputResult::default()
             }
+            InputEvent::ExitFullscreen => InputResult {
+                handled: self.browser.exit_fullscreen()?,
+                ..InputResult::default()
+            },
             InputEvent::Visible(visible) => {
                 self.visible = visible;
                 if !visible {

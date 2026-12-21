@@ -9,7 +9,7 @@ use crate::audio::{AudioOutput, AudioRender};
 use crate::dom::Namespace;
 use crate::image::Image;
 use crate::layout::ImageLayer;
-use crate::media_controls::{Action, Display as ControlDisplay};
+use crate::media_controls::{Action, Display as ControlDisplay, Kind as ControlKind};
 use crate::sound::{AudioChunk, AudioInfo, AudioReader, Sound};
 use crate::video::{
     MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, Track, VideoFrame,
@@ -856,8 +856,8 @@ impl ScriptRuntime {
                 if !document.is_connected(node) {
                     return None;
                 }
-                let video = tag.name == "video";
-                let visible = !video
+                let kind = ControlKind::of(tag, self.fullscreen_element == Some(node));
+                let visible = kind == ControlKind::Audio
                     || element.paused
                     || grabbed == Some(node)
                     || (hovered == Some(node)
@@ -867,7 +867,7 @@ impl ScriptRuntime {
                     return Some((
                         node,
                         ControlDisplay {
-                            video,
+                            kind,
                             ..Default::default()
                         },
                     ));
@@ -879,7 +879,7 @@ impl ScriptRuntime {
                 Some((
                     node,
                     ControlDisplay {
-                        video,
+                        kind,
                         visible,
                         enabled: element.error.is_none() && element.network != NETWORK_EMPTY,
                         playing: !element.paused,
@@ -908,6 +908,7 @@ impl ScriptRuntime {
         let action = match key {
             " " | "Enter" => Action::TogglePlay,
             "m" | "M" => Action::ToggleMute,
+            "f" | "F" => Action::ToggleFullscreen,
             "ArrowUp" => Action::Volume(element.volume + 0.1),
             "ArrowDown" => Action::Volume(element.volume - 0.1),
             "Home" => Action::Seek(0.0),
@@ -918,8 +919,10 @@ impl ScriptRuntime {
             }
             _ => return Ok(false),
         };
-        if matches!(action, Action::TogglePlay | Action::ToggleMute)
-            && self.key_detail.as_ref().is_some_and(|(_, repeat)| *repeat)
+        if matches!(
+            action,
+            Action::TogglePlay | Action::ToggleMute | Action::ToggleFullscreen
+        ) && self.key_detail.as_ref().is_some_and(|(_, repeat)| *repeat)
         {
             return Ok(self.document.borrow().attribute(node, "controls").is_some());
         }
@@ -946,6 +949,23 @@ impl ScriptRuntime {
                 .unwrap_or_else(|| document.attribute(node, "muted").is_some())
         };
         match action {
+            Action::ToggleFullscreen => {
+                let active = self.fullscreen_element == Some(node);
+                if !self
+                    .document
+                    .borrow()
+                    .element(node)
+                    .is_some_and(|tag| ControlKind::of(tag, active).can_expand())
+                {
+                    return Ok(false);
+                }
+                if active {
+                    self.leave_fullscreen()?;
+                } else {
+                    self.note_activation();
+                    self.request_fullscreen(node)?;
+                }
+            }
             Action::TogglePlay if !element.paused => self.pause_media(node),
             Action::TogglePlay => {
                 if element.error.is_none() && element.network != NETWORK_EMPTY {

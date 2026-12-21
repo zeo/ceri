@@ -2820,6 +2820,13 @@ impl Browser {
             .and_then(|page| page.document.borrow().title())
     }
 
+    pub(crate) fn exit_fullscreen(&mut self) -> Result<bool, NavigationError> {
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        page.runtime.leave_fullscreen().map_err(script_error)
+    }
+
     // whether the page has an element shown fullscreen, which the window follows
     pub fn fullscreen(&self) -> bool {
         self.page
@@ -2885,7 +2892,17 @@ impl Browser {
         let hit = self.input_hit(viewport, x, y)?;
         #[cfg(feature = "media")]
         {
-            if self.media_press.take().is_some_and(|press| press.released) {
+            if let Some(press) = self.media_press.take().filter(|press| press.released) {
+                if count == 2
+                    && press.part == crate::media_controls::Part::Picture
+                    && hit == Some(press.node)
+                {
+                    let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+                    page.runtime
+                        .media_action(press.node, crate::media_controls::Action::ToggleFullscreen)
+                        .map_err(script_error)?;
+                    self.process_pending_navigation()?;
+                }
                 return Ok(true);
             }
             if hit.is_some_and(|node| {
@@ -11468,6 +11485,118 @@ return r.join(' | ');
             read(&mut browser),
             "rgb(0, 0, 0) | rgba(0, 0, 0, 0) | rgb(0, 0, 0) | 0"
         );
+    }
+
+    #[test]
+    fn fullscreen_uses_the_viewport_and_restores_the_original_box() {
+        let mut browser = Browser::new(bundle(
+            r#"<div style="width:60px;height:40px;overflow:hidden;transform:translateX(15px);opacity:0.5">
+                <div id="box" style="width:80px!important;height:52px;max-width:100px;margin:6px;transform:scale(0.5);background:red"></div>
+            </div><button id="go">go</button>
+            <div style="background:blue;position:fixed;inset:0;z-index:9999"></div>
+            <script>
+                const box=document.getElementById('box'), changes=[];
+                document.addEventListener('fullscreenchange',()=>changes.push(!!document.fullscreenElement));
+                document.getElementById('go').onclick=()=>box.requestFullscreen();
+            </script>"#,
+        ));
+        let viewport = Size {
+            width: 480.0,
+            height: 320.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let geometry = "(()=>{const r=box.getBoundingClientRect();return [r.x,r.y,r.width,r.height].join(',')})()";
+        let before = browser.evaluate_script(geometry).unwrap();
+        browser.set_pointer_button(0, true);
+        browser.click_id("go").unwrap();
+        browser.set_pointer_button(0, false);
+        assert!(browser.fullscreen());
+        assert_eq!(browser.evaluate_script(geometry).unwrap(), "0,0,480,320");
+        assert_eq!(
+            browser
+                .evaluate_script("document.elementFromPoint(440,300) === box")
+                .unwrap(),
+            "true"
+        );
+        let canvas = browser.paint(viewport).unwrap();
+        assert_eq!(pixel_at(&canvas, 440, 300), [255, 0, 0, 255]);
+        browser.key_down("Escape").unwrap();
+        assert_eq!(browser.evaluate_script(geometry).unwrap(), before);
+        browser
+            .evaluate_script("box.requestFullscreen().catch(()=>{})")
+            .unwrap();
+        assert!(!browser.fullscreen());
+        browser.set_pointer_button(0, true);
+        browser.click_id("go").unwrap();
+        browser.set_pointer_button(0, false);
+        browser.evaluate_script("box.parentNode.remove()").unwrap();
+        assert!(!browser.fullscreen());
+        assert_eq!(
+            browser.evaluate_script("changes.join(',')").unwrap(),
+            "true,false,true,false"
+        );
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn native_video_fullscreen_keeps_the_picture_centered_and_respects_controlslist() {
+        let mut resources = bundle(
+            r#"<video id="v" src="/reel.mp4" controls muted style="display:block;width:300px;height:150px"></video>
+            <p id="status"></p><script>
+            const v=document.getElementById("v");
+            v.onloadeddata=()=>document.getElementById("status").textContent="loaded";
+            </script>"#,
+        );
+        resources
+            .insert("/reel.mp4", "video/mp4", b"reel".to_vec())
+            .unwrap();
+        let mut browser = Browser::new(resources).with_media_decoder(Arc::new(SurfaceReel));
+        let viewport = Size {
+            width: 480.0,
+            height: 360.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(play_until_status(&mut browser), "loaded");
+        browser.click_at(viewport, 266.0, 121.0).unwrap();
+        assert!(browser.fullscreen());
+        assert_eq!(
+            browser
+                .evaluate_script("document.fullscreenElement === v && v.paused")
+                .unwrap(),
+            "true"
+        );
+        let (canvas, planes) = browser.paint_planes(viewport, 1.0, true).unwrap();
+        assert_eq!(planes[0].0.bounds, [0, 60, 480, 300]);
+        assert_eq!(pixel_at(&canvas, 240, 15), [0, 0, 0, 255]);
+        browser.click_at(viewport, 446.0, 331.0).unwrap();
+        assert!(!browser.fullscreen());
+        browser.key_down("f").unwrap();
+        assert!(browser.fullscreen());
+        browser.key_down("Escape").unwrap();
+        for count in 1..=2 {
+            browser.set_pointer_button(0, true);
+            browser
+                .dispatch_at(viewport, 100.0, 40.0, "pointerdown")
+                .unwrap();
+            browser.set_pointer_button(0, false);
+            browser
+                .dispatch_at(viewport, 100.0, 40.0, "pointerup")
+                .unwrap();
+            browser
+                .click_at_with_count(viewport, 100.0, 40.0, count)
+                .unwrap();
+            assert_eq!(browser.fullscreen(), count == 2);
+        }
+        assert_eq!(browser.evaluate_script("v.paused").unwrap(), "true");
+        browser.key_down("Escape").unwrap();
+        browser
+            .evaluate_script("v.setAttribute('controlslist','nodownload nofullscreen')")
+            .unwrap();
+        browser.key_down("f").unwrap();
+        browser.click_at(viewport, 266.0, 121.0).unwrap();
+        assert!(!browser.fullscreen());
     }
 
     #[test]

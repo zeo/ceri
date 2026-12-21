@@ -13515,17 +13515,17 @@ fn paint_media_controls(
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    use crate::media_controls::{Bar, Rail};
+    use crate::media_controls::{Bar, Kind, Rail};
     if !state.visible {
         return;
     }
-    let bar = Bar::new(rect, state.video);
+    let bar = Bar::new(rect, state.kind);
     let Some(clip) = intersect_clip(clip, bar.rect) else {
         return;
     };
     let clip = Some(clip);
     let cy = bar.rect.y + bar.rect.height / 2.0;
-    let (base, ink, track, accent) = if state.video {
+    let (base, ink, track, accent) = if state.kind != Kind::Audio {
         (
             Color::rgba(15, 20, 29, 215),
             Color::WHITE,
@@ -13637,6 +13637,33 @@ fn paint_media_controls(
     }
     if let Some(rail) = bar.volume {
         slider(canvas, rail, state.enabled.then_some(state.volume));
+    }
+    if let Some(cx) = bar.fullscreen {
+        let inset = if state.kind == Kind::Fullscreen {
+            2.0
+        } else {
+            7.0
+        };
+        for dx in [-1.0, 1.0] {
+            for dy in [-1.0, 1.0] {
+                block(
+                    canvas,
+                    cx + dx * 4.5 - 3.5,
+                    cy + dy * inset - 1.0,
+                    7.0,
+                    2.0,
+                    ink,
+                );
+                block(
+                    canvas,
+                    cx + dx * inset - 1.0,
+                    cy + dy * 4.5 - 3.5,
+                    2.0,
+                    7.0,
+                    ink,
+                );
+            }
+        }
     }
     if let Some(x) = bar.time {
         let stamp = |seconds: u32| {

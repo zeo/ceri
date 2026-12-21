@@ -1,5 +1,36 @@
 use crate::layout::Rect;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Kind {
+    #[default]
+    Audio,
+    InlineOnly,
+    Video,
+    Fullscreen,
+}
+
+impl Kind {
+    pub fn of(tag: &crate::dom::Element, fullscreen: bool) -> Self {
+        if tag.name != "video" {
+            Self::Audio
+        } else if fullscreen {
+            Self::Fullscreen
+        } else if tag.attr("controlslist").is_some_and(|tokens| {
+            tokens
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("nofullscreen"))
+        }) {
+            Self::InlineOnly
+        } else {
+            Self::Video
+        }
+    }
+
+    pub fn can_expand(self) -> bool {
+        matches!(self, Self::Video | Self::Fullscreen)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Press {
     pub node: crate::dom::NodeId,
@@ -16,7 +47,7 @@ pub(crate) struct Display {
     pub elapsed: u32,
     pub duration: u32,
     pub progress: f32,
-    pub video: bool,
+    pub kind: Kind,
     pub visible: bool,
     pub enabled: bool,
 }
@@ -36,6 +67,8 @@ impl Rail {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Part {
     Play,
+    Picture,
+    Fullscreen,
     Seek(Rail),
     Mute,
     Volume(Rail),
@@ -45,6 +78,7 @@ pub(crate) enum Part {
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
     TogglePlay,
+    ToggleFullscreen,
     ToggleMute,
     Seek(f64),
     Volume(f64),
@@ -53,7 +87,8 @@ pub(crate) enum Action {
 impl Part {
     pub fn action(self, x: f32) -> Option<Action> {
         Some(match self {
-            Self::Play => Action::TogglePlay,
+            Self::Play | Self::Picture => Action::TogglePlay,
+            Self::Fullscreen => Action::ToggleFullscreen,
             Self::Mute => Action::ToggleMute,
             Self::Seek(rail) => Action::Seek(rail.fraction(x)),
             Self::Volume(rail) => Action::Volume(rail.fraction(x)),
@@ -68,6 +103,7 @@ impl Part {
 
 pub(crate) struct Bar {
     pub rect: Rect,
+    pub fullscreen: Option<f32>,
     pub play: f32,
     pub time: Option<f32>,
     pub seek: Option<Rail>,
@@ -76,7 +112,8 @@ pub(crate) struct Bar {
 }
 
 impl Bar {
-    pub fn new(bounds: Rect, video: bool) -> Self {
+    pub fn new(bounds: Rect, kind: Kind) -> Self {
+        let video = kind != Kind::Audio;
         let inset = if video && bounds.width >= 180.0 && bounds.height >= 72.0 {
             8.0
         } else {
@@ -94,20 +131,23 @@ impl Bar {
             width: bounds.width - inset * 2.0,
             height,
         };
-        let right = rect.x + rect.width;
+        let fullscreen =
+            (kind.can_expand() && rect.width >= 126.0).then_some(rect.x + rect.width - 26.0);
+        let width = rect.width - if fullscreen.is_some() { 40.0 } else { 0.0 };
+        let right = rect.x + width;
         let play = rect.x + 26.0f32.min(rect.width / 2.0);
-        let volume = (rect.width >= 240.0).then_some(Rail {
+        let volume = (width >= 240.0).then_some(Rail {
             start: right - 80.0,
             end: right - 20.0,
         });
-        let mute =
-            (rect.width >= 84.0).then_some(right - if volume.is_some() { 108.0 } else { 26.0 });
-        let time = (rect.width >= 384.0).then_some(rect.x + 48.0);
+        let mute = (width >= 84.0).then_some(right - if volume.is_some() { 108.0 } else { 26.0 });
+        let time = (width >= 384.0).then_some(rect.x + 48.0);
         let start = rect.x + if time.is_some() { 161.0 } else { 55.0 };
         let end = mute.unwrap_or(right) - 27.0;
         let seek = (end - start >= 32.0).then_some(Rail { start, end });
         Self {
             rect,
+            fullscreen,
             play,
             time,
             seek,
@@ -119,7 +159,14 @@ impl Bar {
     pub fn hit(&self, x: f32, y: f32, video: bool) -> Part {
         let r = self.rect;
         if x < r.x || x > r.x + r.width || y < r.y || y > r.y + r.height {
-            return if video { Part::Play } else { Part::Background };
+            return if video {
+                Part::Picture
+            } else {
+                Part::Background
+            };
+        }
+        if self.fullscreen.is_some_and(|cx| (x - cx).abs() <= 19.0) {
+            return Part::Fullscreen;
         }
         if (x - self.play).abs() <= 20.0 {
             return Part::Play;

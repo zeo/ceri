@@ -17656,14 +17656,14 @@ pub(crate) struct Specificity(u32, u32, u32);
 const IMPORTANT: u32 = 1 << 30;
 const LAYER_SHIFT: u32 = 19;
 const UNLAYERED: u32 = 1023;
-// the user agent's rules sit below every author layer
+// user agent rules rank first when important and last otherwise
 const USER_AGENT_LAYER: u32 = 0;
 // presentation attributes rank above every user agent rule and below every author rule
 const PRESENTATION_HINT: Specificity = Specificity((1 << LAYER_SHIFT) - 1, 0, 0);
 
 impl Specificity {
     const INLINE: Self = Self(1 << 29, 0, 0);
-    const INLINE_IMPORTANT: Self = Self(u32::MAX, u32::MAX, u32::MAX);
+    const INLINE_IMPORTANT: Self = Self(IMPORTANT | Self::INLINE.0, 0, 0);
 
     fn is_important(self) -> bool {
         self.0 & IMPORTANT != 0
@@ -17671,10 +17671,13 @@ impl Specificity {
 
     // later layers win among normal declarations and earlier ones among important ones
     fn ranked(self, important: bool, layer: u32) -> Self {
+        let important_ua = important && layer == USER_AGENT_LAYER;
         let layer = layer.min(UNLAYERED);
         let layer = if important { UNLAYERED - layer } else { layer };
         let ids = self.0.min((1 << LAYER_SHIFT) - 1) | (layer << LAYER_SHIFT);
-        if important {
+        if important_ua {
+            Self(ids | IMPORTANT | (1 << 31), self.1, self.2)
+        } else if important {
             Self(ids + IMPORTANT, self.1, self.2)
         } else {
             Self(ids, self.1, self.2)
@@ -18544,7 +18547,11 @@ impl PseudoClass {
                             == Some(want_valid))
             }
             Self::Defined => true,
-            Self::Modal => state.top_layer.contains(&node) && !state.popovers.contains(&node),
+            Self::Modal => {
+                state.top_layer.contains(&node)
+                    && !state.popovers.contains(&node)
+                    && state.fullscreen != Some(node)
+            }
             Self::Fullscreen => state.fullscreen == Some(node),
             Self::Is(selectors) | Self::Where(selectors) => selectors
                 .iter()
@@ -26669,6 +26676,9 @@ fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; 
 legend { padding-left: 2px; padding-right: 2px }
 iframe { display: inline-block; width: 300px; height: 150px; border: 2px inset }
 video { object-fit: contain }
+:not(:root):fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; object-fit: contain }
+iframe:fullscreen { border: none !important; padding: 0 !important }
+:not(:root):fullscreen::backdrop { display: block; position: fixed; inset: 0; background-color: black }
 audio:not([controls]) { display: none !important }
 dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]) { display: none }
 noscript { display: none !important }

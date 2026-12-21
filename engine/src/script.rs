@@ -5607,6 +5607,9 @@ impl ScriptRuntime {
             return Ok(());
         }
         self.visible = visible;
+        if !visible {
+            self.leave_fullscreen()?;
+        }
         self.fire(
             ListenerTarget::Node(self.document_node()),
             "visibilitychange",
@@ -13580,6 +13583,12 @@ impl ScriptRuntime {
         let _heap = heap::enter(self.heap_id);
         let mut executed = 0;
         loop {
+            if self
+                .fullscreen_element
+                .is_some_and(|node| !self.document.borrow().is_connected(node))
+            {
+                self.leave_fullscreen()?;
+            }
             // mutation observers are notified from the microtask queue, ahead of what follows
             if self.document.borrow().has_mutations() || self.mutation_records_waiting() {
                 self.notify_mutation_observers()?;

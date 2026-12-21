@@ -2763,12 +2763,10 @@ pub fn layout_with_state(
             root_font,
         );
     }
-    let topmost_modal = style_state
-        .top_layer
-        .iter()
-        .rev()
-        .copied()
-        .find(|node| !style_state.popovers.contains(node));
+    let topmost_modal =
+        style_state.top_layer.iter().rev().copied().find(|node| {
+            !style_state.popovers.contains(node) && Some(*node) != style_state.fullscreen
+        });
     LayoutDocument {
         viewport,
         root,
@@ -6844,9 +6842,9 @@ impl LayoutDocument {
             width: bounds.width - border.left - border.right,
             height: bounds.height - border.top - border.bottom,
         };
-        let bar = crate::media_controls::Bar::new(inner, display.video);
+        let bar = crate::media_controls::Bar::new(inner, display.kind);
         Some((
-            bar.hit(hit.point.0, hit.point.1, display.video),
+            bar.hit(hit.point.0, hit.point.1, layout.tag == "video"),
             hit.point.0,
         ))
     }
@@ -25762,7 +25760,10 @@ fn control_paint(
     #[cfg(feature = "media")]
     if matches!(node.name(), "audio" | "video") && node.element()?.attr("controls").is_some() {
         return Some(ControlPaint::Media(crate::media_controls::Display {
-            video: node.name() == "video",
+            kind: crate::media_controls::Kind::of(
+                node.element()?,
+                style_state.fullscreen == Some(node.node),
+            ),
             visible: true,
             ..Default::default()
         }));

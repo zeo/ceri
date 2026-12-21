@@ -271,6 +271,12 @@ impl ScriptRuntime {
         let Some(node) = self.fullscreen_element.take() else {
             return Ok(false);
         };
+        self.activated_at = None;
+        let target = if self.document.borrow().is_connected(node) {
+            node
+        } else {
+            self.document_node()
+        };
         let event = self.new_event(
             "Event",
             "fullscreenchange".to_string(),
@@ -279,16 +285,26 @@ impl ScriptRuntime {
             true,
             true,
         );
-        self.dispatch(&event, super::events::ListenerTarget::Node(node))?;
+        self.dispatch(&event, super::events::ListenerTarget::Node(target))?;
         Ok(true)
     }
 
     pub(super) fn request_fullscreen(&mut self, node: NodeId) -> Result<Value, ScriptError> {
-        if !self.transiently_active() {
+        if !self.transiently_active()
+            || !self.visible
+            || self.popovers.contains(&node)
+            || !self.document.borrow().is_connected(node)
+            || self
+                .document
+                .borrow()
+                .element(node)
+                .is_none_or(|tag| tag.name == "dialog")
+        {
             return Ok(Value::Promise(
                 self.rejected_promise("Permissions check failed"),
             ));
         }
+        self.activated_at = None;
         if self.fullscreen_element != Some(node) {
             self.fullscreen_element = Some(node);
             let event = self.new_event(
