@@ -187,6 +187,8 @@ pub enum MediaCodec {
     Av1,
     Opus,
     Aac,
+    Vp8,
+    Vorbis,
 }
 
 impl MediaCodec {
@@ -216,10 +218,14 @@ impl MediaCodec {
             || lower == "h.265"
         {
             Some(Self::Hevc)
+        } else if lower == "vp8" || lower == "vp8.0" {
+            Some(Self::Vp8)
         } else if lower == "vp9" || valid_dotted("vp09") {
             Some(Self::Vp9)
         } else if lower == "av1" || valid_dotted("av01") {
             Some(Self::Av1)
+        } else if lower == "vorbis" {
+            Some(Self::Vorbis)
         } else if lower == "opus" {
             Some(Self::Opus)
         } else if lower == "aac" || valid_dotted("mp4a.40") {
@@ -230,11 +236,14 @@ impl MediaCodec {
     }
 
     pub const fn is_video(self) -> bool {
-        matches!(self, Self::H264 | Self::Hevc | Self::Vp9 | Self::Av1)
+        matches!(
+            self,
+            Self::H264 | Self::Hevc | Self::Vp8 | Self::Vp9 | Self::Av1
+        )
     }
 
     pub const fn is_audio(self) -> bool {
-        matches!(self, Self::Opus | Self::Aac)
+        matches!(self, Self::Opus | Self::Aac | Self::Vorbis)
     }
 }
 
@@ -262,6 +271,8 @@ impl CodecCapabilityDetail {
 pub struct CodecCapabilityMatrix {
     pub h264: CodecCapabilityDetail,
     pub hevc: CodecCapabilityDetail,
+    pub vp8: CodecCapabilityDetail,
+    pub vorbis: CodecCapabilityDetail,
     pub vp9: CodecCapabilityDetail,
     pub av1: CodecCapabilityDetail,
     pub opus: CodecCapabilityDetail,
@@ -273,6 +284,8 @@ impl CodecCapabilityMatrix {
         match codec {
             MediaCodec::H264 => self.h264,
             MediaCodec::Hevc => self.hevc,
+            MediaCodec::Vp8 => self.vp8,
+            MediaCodec::Vorbis => self.vorbis,
             MediaCodec::Vp9 => self.vp9,
             MediaCodec::Av1 => self.av1,
             MediaCodec::Opus => self.opus,
@@ -284,6 +297,8 @@ impl CodecCapabilityMatrix {
         CodecCapabilities {
             h264: self.h264.available(),
             hevc: self.hevc.available(),
+            vp8: self.vp8.available(),
+            vorbis: self.vorbis.available(),
             vp9: self.vp9.available(),
             av1: self.av1.available(),
             opus: self.opus.available(),
@@ -299,6 +314,14 @@ impl CodecCapabilityMatrix {
             },
             hevc: CodecCapabilityDetail {
                 software: caps.hevc,
+                hardware: false,
+            },
+            vp8: CodecCapabilityDetail {
+                software: caps.vp8,
+                hardware: false,
+            },
+            vorbis: CodecCapabilityDetail {
+                software: caps.vorbis,
                 hardware: false,
             },
             vp9: CodecCapabilityDetail {
@@ -399,6 +422,45 @@ impl AudioDecoderConfig {
             number_of_channels,
             description: None,
         }
+    }
+
+    // xiph lacing stores lengths for the first two headers, the third takes the rest
+    pub fn vorbis_headers(&self) -> Option<[&[u8]; 3]> {
+        let desc = self.description.as_deref()?;
+        if desc.len() > MAX_WEBCODECS_DESCRIPTION_BYTES {
+            return None;
+        }
+        let mut data = desc.strip_prefix(&[2])?;
+        let mut sizes = [0usize; 2];
+        for size in &mut sizes {
+            loop {
+                let (&n, rest) = data.split_first()?;
+                data = rest;
+                *size += n as usize;
+                if n != 255 {
+                    break;
+                }
+            }
+        }
+        let (id, rest) = data.split_at_checked(sizes[0])?;
+        let (comments, setup) = rest.split_at_checked(sizes[1])?;
+        if id.len() != 30
+            || !id.starts_with(b"\x01vorbis\0\0\0\0")
+            || u32::from(id[11]) != self.number_of_channels
+            || u32::from_le_bytes(id[12..16].try_into().ok()?) != self.sample_rate
+            || self.sample_rate == 0
+            || self.number_of_channels == 0
+            || !(6..=13).contains(&(id[28] >> 4))
+            || !(6..=(id[28] >> 4)).contains(&(id[28] & 15))
+            || id[29] & 1 == 0
+            || comments.len() < 16
+            || !comments.starts_with(b"\x03vorbis")
+            || setup.len() < 8
+            || !setup.starts_with(b"\x05vorbis")
+        {
+            return None;
+        }
+        Some([id, comments, setup])
     }
 }
 
@@ -546,7 +608,12 @@ pub fn check_audio_decoder_support(
         .as_ref()
         .is_none_or(|d| d.len() <= MAX_WEBCODECS_DESCRIPTION_BYTES);
     let codec = MediaCodec::from_rfc6381(&trimmed).filter(|codec| codec.is_audio());
-    let Some(codec) = codec.filter(|_| rate_ok && channels_ok && desc_ok) else {
+    let Some(codec) = codec.filter(|&c| {
+        rate_ok
+            && channels_ok
+            && desc_ok
+            && (c != MediaCodec::Vorbis || normalized.vorbis_headers().is_some())
+    }) else {
         return AudioDecoderSupport {
             supported: false,
             codec: None,
@@ -650,6 +717,8 @@ pub trait VideoPacketDecoder: Send {
 pub struct CodecCapabilities {
     pub h264: bool,
     pub hevc: bool,
+    pub vp8: bool,
+    pub vorbis: bool,
     pub vp9: bool,
     pub av1: bool,
     pub opus: bool,
@@ -661,6 +730,8 @@ impl CodecCapabilities {
         match codec {
             MediaCodec::H264 => self.h264,
             MediaCodec::Hevc => self.hevc,
+            MediaCodec::Vp8 => self.vp8,
+            MediaCodec::Vorbis => self.vorbis,
             MediaCodec::Vp9 => self.vp9,
             MediaCodec::Av1 => self.av1,
             MediaCodec::Opus => self.opus,
@@ -672,10 +743,19 @@ impl CodecCapabilities {
 fn codec_allowed_in_container(essence: &str, codec: MediaCodec) -> bool {
     let lower = essence.to_ascii_lowercase();
     match lower.as_str() {
-        "video/mp4" | "video/x-matroska" => true,
+        "video/mp4" => !matches!(codec, MediaCodec::Vp8 | MediaCodec::Vorbis),
+        "video/x-matroska" => true,
         "audio/mp4" => matches!(codec, MediaCodec::Aac | MediaCodec::Opus),
-        "video/webm" => matches!(codec, MediaCodec::Vp9 | MediaCodec::Av1 | MediaCodec::Opus),
-        "audio/webm" | "video/ogg" | "audio/ogg" | "application/ogg" => {
+        "video/webm" => matches!(
+            codec,
+            MediaCodec::Vp8
+                | MediaCodec::Vp9
+                | MediaCodec::Av1
+                | MediaCodec::Opus
+                | MediaCodec::Vorbis
+        ),
+        "audio/webm" => matches!(codec, MediaCodec::Opus | MediaCodec::Vorbis),
+        "video/ogg" | "audio/ogg" | "application/ogg" => {
             matches!(codec, MediaCodec::Opus)
         }
         "audio/aac" => matches!(codec, MediaCodec::Aac),
@@ -4224,8 +4304,8 @@ impl Mp4Muxer {
         height: u32,
         description: Option<&[u8]>,
     ) -> Result<(), String> {
-        if !codec.is_video() {
-            return Err(format!("{codec:?} is not a video codec"));
+        if !codec.is_video() || codec == MediaCodec::Vp8 {
+            return Err(format!("unsupported mp4 video codec: {codec:?}"));
         }
         if width == 0 || height == 0 || width > MAX_WEBCODECS_DIM || height > MAX_WEBCODECS_DIM {
             return Err(format!("invalid mp4 video dimensions {width}x{height}"));
@@ -4266,8 +4346,8 @@ impl Mp4Muxer {
         channels: u32,
         description: Option<&[u8]>,
     ) -> Result<(), String> {
-        if !codec.is_audio() {
-            return Err(format!("{codec:?} is not an audio codec"));
+        if !codec.is_audio() || codec == MediaCodec::Vorbis {
+            return Err(format!("unsupported mp4 audio codec: {codec:?}"));
         }
         if !(MIN_WEBCODECS_AUDIO_RATE..=MAX_WEBCODECS_AUDIO_RATE).contains(&sample_rate)
             || !(1..=MAX_WEBCODECS_AUDIO_CHANNELS).contains(&channels)
@@ -4333,7 +4413,7 @@ impl Mp4Muxer {
                 &mut track.pps,
             )?,
             MediaCodec::Vp9 | MediaCodec::Av1 => packet.chunk.data.to_vec(),
-            MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+            _ => unreachable!(),
         };
         track.samples.push(Mp4Sample {
             pts_us: packet.chunk.timestamp_us,
@@ -7021,6 +7101,7 @@ struct WebmHeader {
     video_config: Option<VideoDecoderConfig>,
     audio_config: Option<AudioDecoderConfig>,
     frame_us: Option<u64>,
+    vorbis_max_us: Option<u64>,
     delay_us: i64,
 }
 
@@ -7034,6 +7115,7 @@ impl Default for WebmHeader {
             video_config: None,
             audio_config: None,
             frame_us: None,
+            vorbis_max_us: None,
             delay_us: 0,
         }
     }
@@ -7108,6 +7190,7 @@ impl WebmHeader {
             }
             if track_type == 1 && self.video_config.is_none() {
                 let codec_str = match codec_id.as_str() {
+                    "V_VP8" => Some("vp8"),
                     "V_VP9" => Some("vp09.00.10.08"),
                     "V_AV1" => Some("av01.0.04M.08"),
                     _ => None,
@@ -7121,9 +7204,20 @@ impl WebmHeader {
                     self.frame_us = duration_us.filter(|&d| d > 0);
                     self.video_track_num = Some(track_num);
                 }
-            } else if track_type == 2 && self.audio_config.is_none() && codec_id == "A_OPUS" {
-                let mut cfg = AudioDecoderConfig::new("opus", sample_rate, channels);
+            } else if track_type == 2 && self.audio_config.is_none() {
+                let codec = match codec_id.as_str() {
+                    "A_OPUS" => "opus",
+                    "A_VORBIS" => "vorbis",
+                    _ => continue,
+                };
+                let mut cfg = AudioDecoderConfig::new(codec, sample_rate, channels);
                 cfg.description = codec_priv.map(MediaBytes::from);
+                if codec == "vorbis" {
+                    let id = cfg.vorbis_headers().ok_or("invalid webm vorbis headers")?[0];
+                    let block_size = 1u64 << (id[28] >> 4);
+                    self.vorbis_max_us =
+                        Some((500_000 * block_size).div_ceil(u64::from(sample_rate)));
+                }
                 self.audio_config = Some(cfg);
                 self.delay_us = delay_us as i64;
                 self.audio_track_num = Some(track_num);
@@ -9273,12 +9367,38 @@ mod tests {
         let caps = CodecCapabilities {
             h264: true,
             hevc: true,
+            vp8: true,
+            vorbis: true,
             vp9: true,
             av1: false,
             opus: true,
             aac: true,
         };
         assert_eq!(can_play_mime("video/mp4", containers, caps), "maybe");
+        assert_eq!(
+            can_play_mime("video/webm; codecs=\"vp8, vorbis\"", containers, caps),
+            "probably"
+        );
+        assert_eq!(
+            can_play_mime("audio/webm; codecs=vp8", containers, caps),
+            ""
+        );
+        assert_eq!(
+            can_play_mime("video/mp4; codecs=vorbis", containers, caps),
+            ""
+        );
+        assert_eq!(can_play_mime("video/mp4; codecs=vp8", containers, caps), "");
+        assert_eq!(
+            can_play_mime(
+                "video/webm; codecs=\"vp8, vorbis\"",
+                containers,
+                CodecCapabilities {
+                    vorbis: false,
+                    ..caps
+                }
+            ),
+            ""
+        );
         assert_eq!(
             can_play_mime(
                 "video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"",
@@ -9488,6 +9608,7 @@ mod tests {
                 software: true,
                 hardware: false,
             },
+            ..Default::default()
         };
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = wakes.clone();
@@ -9713,6 +9834,7 @@ mod tests {
                 software: true,
                 hardware: false,
             },
+            ..Default::default()
         };
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = wakes.clone();

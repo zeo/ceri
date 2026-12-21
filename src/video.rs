@@ -1131,20 +1131,21 @@ mod platform {
         MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
         MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC,
-        MFAudioFormat_Float, MFAudioFormat_Opus, MFAudioFormat_PCM, MFMediaType_Audio,
-        MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
-        MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_DECODER,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-        MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
-        MFVideoFormat_VP90, MFVideoInterlace_Progressive, MFVideoTransFunc_2084,
-        MFVideoTransFunc_HLG, MFVideoTransferFunction, MFVideoTransferMatrix,
-        MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-        MFVideoTransferMatrix_BT2020_12, eAVEncH264VProfile_Base, eAVEncH264VProfile_Main,
+        MFAudioFormat_Float, MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis,
+        MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE,
+        MFSampleExtension_CleanPoint, MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+        MFVideoFormat_RGB32, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
+        MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferFunction,
+        MFVideoTransferMatrix, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+        MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12, eAVEncH264VProfile_Base,
+        eAVEncH264VProfile_Main,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -1394,6 +1395,16 @@ mod platform {
                     MFMediaType_Video,
                     MFVideoFormat_HEVC,
                 ),
+                vp8: detail(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFMediaType_Video,
+                    MFVideoFormat_VP80,
+                ),
+                vorbis: detail(
+                    MFT_CATEGORY_AUDIO_DECODER,
+                    MFMediaType_Audio,
+                    MFAudioFormat_Vorbis,
+                ),
                 vp9: detail(
                     MFT_CATEGORY_VIDEO_DECODER,
                     MFMediaType_Video,
@@ -1444,9 +1455,10 @@ mod platform {
         let subtype = match codec {
             MediaCodec::H264 => MFVideoFormat_H264,
             MediaCodec::Hevc => MFVideoFormat_HEVC,
+            MediaCodec::Vp8 => MFVideoFormat_VP80,
             MediaCodec::Vp9 => MFVideoFormat_VP90,
             MediaCodec::Av1 => MFVideoFormat_AV1,
-            MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+            _ => unreachable!(),
         };
         let avcc = if codec == MediaCodec::H264 {
             match config.description.as_deref() {
@@ -1906,9 +1918,8 @@ mod platform {
         let subtype = match codec {
             MediaCodec::Aac => MFAudioFormat_AAC,
             MediaCodec::Opus => MFAudioFormat_Opus,
-            MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
-                unreachable!()
-            }
+            MediaCodec::Vorbis => MFAudioFormat_Vorbis,
+            _ => unreachable!(),
         };
         let _apartment = apartment()?;
         let mf = mfplat()?;
@@ -1971,9 +1982,21 @@ mod platform {
                 config.number_of_channels,
                 config.description.as_deref(),
             )?,
-            MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
-                unreachable!()
+            MediaCodec::Vorbis => {
+                let headers = config.vorbis_headers().ok_or("invalid vorbis headers")?;
+                let mut bytes = Vec::new();
+                for value in [config.number_of_channels, config.sample_rate, 32] {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                for header in headers {
+                    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+                }
+                for header in headers {
+                    bytes.extend_from_slice(header);
+                }
+                bytes
             }
+            _ => unreachable!(),
         };
 
         // safety: configures newly activated audio decoder mft on the current mta thread
@@ -2360,6 +2383,7 @@ mod platform {
                     MFMediaType_Audio,
                     MFAudioFormat_AAC,
                 ),
+                ..Default::default()
             }
         })
     }
@@ -2471,7 +2495,7 @@ mod platform {
             MediaCodec::Hevc => MFVideoFormat_HEVC,
             MediaCodec::Vp9 => MFVideoFormat_VP90,
             MediaCodec::Av1 => MFVideoFormat_AV1,
-            MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+            _ => return Err(format!("unsupported video encoder: {codec:?}")),
         };
         let _apartment = apartment()?;
         let mf = mfplat()?;
@@ -2847,9 +2871,7 @@ mod platform {
         let subtype = match codec {
             MediaCodec::Aac => MFAudioFormat_AAC,
             MediaCodec::Opus => MFAudioFormat_Opus,
-            MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
-                unreachable!()
-            }
+            _ => return Err(format!("unsupported audio encoder: {codec:?}")),
         };
         let _apartment = apartment()?;
         let mf = mfplat()?;
@@ -7159,6 +7181,8 @@ mod platform {
                 CodecCapabilityMatrix {
                     h264: video_detail(&[c"h264", c"libopenh264"], &[c"h264_vaapi"]),
                     hevc: video_detail(&[c"hevc"], &[c"hevc_vaapi"]),
+                    vp8: video_detail(&[c"vp8", c"libvpx"], &[c"vp8_vaapi"]),
+                    vorbis: audio_detail(&[c"vorbis", c"libvorbis"]),
                     vp9: video_detail(&[c"vp9", c"libvpx-vp9"], &[c"vp9_vaapi"]),
                     av1: video_detail(&[c"av1", c"libdav1d", c"libaom-av1"], &[c"av1_vaapi"]),
                     opus: audio_detail(&[c"opus", c"libopus"]),
@@ -7213,9 +7237,10 @@ mod platform {
             let names: &[&std::ffi::CStr] = match codec {
                 MediaCodec::H264 => &[c"h264", c"libopenh264"],
                 MediaCodec::Hevc => &[c"hevc"],
+                MediaCodec::Vp8 => &[c"vp8", c"libvpx"],
                 MediaCodec::Vp9 => &[c"vp9", c"libvpx-vp9"],
                 MediaCodec::Av1 => &[c"av1", c"libdav1d", c"libaom-av1"],
-                MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+                _ => unreachable!(),
             };
             let decoder = names
                 .iter()
@@ -7608,10 +7633,9 @@ mod platform {
             })?;
             let names: &[&std::ffi::CStr] = match codec {
                 MediaCodec::Opus => &[c"opus", c"libopus"],
+                MediaCodec::Vorbis => &[c"vorbis", c"libvorbis"],
                 MediaCodec::Aac => &[c"aac", c"aac_fixed", c"libfdk_aac"],
-                MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
-                    unreachable!()
-                }
+                _ => unreachable!(),
             };
             let decoder = names
                 .iter()
@@ -7632,9 +7656,11 @@ mod platform {
                     config.number_of_channels,
                     config.description.as_deref(),
                 )?,
-                MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
-                    unreachable!()
+                MediaCodec::Vorbis => {
+                    config.vorbis_headers().ok_or("invalid vorbis headers")?;
+                    config.description.as_deref().unwrap().to_vec()
                 }
+                _ => unreachable!(),
             };
             // safety: allocates and opens a private libavcodec audio context, packet, and frame
             unsafe {
@@ -7998,6 +8024,7 @@ mod platform {
                     av1: video_detail(&[c"libaom-av1", c"libsvtav1"], &[c"av1_vaapi"]),
                     opus: audio_detail(&[c"libopus", c"opus"]),
                     aac: audio_detail(&[c"aac", c"libfdk_aac"]),
+                    ..Default::default()
                 }
             })
         }
@@ -8065,7 +8092,7 @@ mod platform {
                 MediaCodec::Hevc => &[c"libx265"],
                 MediaCodec::Vp9 => &[c"libvpx-vp9"],
                 MediaCodec::Av1 => &[c"libaom-av1", c"libsvtav1"],
-                MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+                _ => return Err(format!("unsupported video encoder: {codec:?}")),
             };
             let encoder = names
                 .iter()
@@ -8438,9 +8465,7 @@ mod platform {
             let (names, sample_fmt): (&[&std::ffi::CStr], c_int) = match codec {
                 MediaCodec::Aac => (&[c"aac", c"libfdk_aac"], ff.sample_fmt_fltp),
                 MediaCodec::Opus => (&[c"libopus", c"opus"], ff.sample_fmt_flt),
-                MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
-                    unreachable!()
-                }
+                _ => return Err(format!("unsupported audio encoder: {codec:?}")),
             };
             if sample_fmt < 0 {
                 return Err(format!("ffmpeg sample format unavailable for {codec:?}"));
@@ -10565,6 +10590,50 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
+    }
+
+    #[test]
+    fn vp8_vorbis_webm_decodes_both_tracks_across_partial_appends() {
+        let bytes = include_bytes!("../tests/fixtures/vp8-vorbis.webm");
+        let media = MediaSource::demux_bytes(bytes).unwrap();
+        assert_eq!(media.video_chunks.len(), 10);
+        assert!(media.audio_chunks.len() > 40);
+        let mime = "video/webm; codecs=\"vp8, vorbis\"";
+        let caps = DesktopVideo.codec_capabilities();
+        if !caps.vp8 || !caps.vorbis {
+            assert_eq!(DesktopVideo.can_play(mime), "");
+            return;
+        }
+        assert_eq!(DesktopVideo.can_play(mime), "probably");
+        let (logs, peak) = play_tracks(
+            r#"
+            const b = ms.addSourceBuffer('video/webm; codecs="vp8, vorbis"');
+            b.onerror = () => console.log('failed:webm');
+            const ctx = document.createElement('canvas').getContext('2d');
+            const red = () => {
+                ctx.drawImage(v, 0, 0);
+                return ctx.getImageData(24, 16, 1, 1).data[0];
+            };
+            const parts = [video.subarray(0, 1000), video.subarray(1000, 5150), video.subarray(5150)];
+            b.onupdateend = () => {
+                if (parts.length) b.appendBuffer(parts.shift());
+                else ms.endOfStream();
+            };
+            v.onloadeddata = () => {
+                console.log('first:' + [v.videoWidth, v.videoHeight, red() > 180]);
+                v.play();
+            };
+            v.onended = () => console.log('end:' + [
+                b.buffered.length, Math.abs(b.buffered.end(0) - 1) < 0.03, red() < 55,
+                v.currentTime === ms.duration
+            ]);
+            b.appendBuffer(parts.shift());
+            "#,
+            bytes,
+            &[],
+        );
+        assert_eq!(logs, ["first:64,48,true", "end:1,true,true,true"]);
+        assert!(peak > 0.08, "missing Vorbis tone: {peak}");
     }
 
     #[test]

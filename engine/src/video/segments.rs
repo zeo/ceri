@@ -255,7 +255,8 @@ impl Segments {
     }
 
     pub(crate) fn fits(&self, len: usize) -> bool {
-        self.video.bytes + self.audio.bytes + self.pending.len() + len <= LIMIT
+        let held = self.webm.as_deref().map_or(0, webm::Stream::pending_bytes);
+        self.video.bytes + self.audio.bytes + self.pending.len() + held + len <= LIMIT
     }
 
     pub(crate) fn evict(&mut self, len: usize, position: f64) -> bool {
@@ -364,6 +365,13 @@ impl Segments {
             return Err("too much buffered media".into());
         }
         Ok(picture || sound)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        if let Some(audio) = self.webm.as_mut().and_then(|stream| stream.take_vorbis()) {
+            self.insert(Vec::new(), vec![audio])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn append(&mut self, data: &[u8]) -> Result<bool, String> {
@@ -568,8 +576,22 @@ impl AudioReader for Packets<AudioInfo, dyn AudioPacketDecoder, DecodedAudioData
     }
 
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
-        let index = self.media().seek_audio_chunk_index((seconds * 1e6) as i64);
-        self.next = index.unwrap_or(0);
+        self.next = {
+            let media = self.media();
+            let index = media
+                .seek_audio_chunk_index((seconds * 1e6) as i64)
+                .unwrap_or(0);
+            // a vorbis decoder needs the preceding window for overlap-add after a seek
+            if media
+                .audio_config
+                .as_ref()
+                .is_some_and(|c| c.codec == "vorbis")
+            {
+                index.saturating_sub(1)
+            } else {
+                index
+            }
+        };
         self.audio_end = None;
         self.output.clear();
         self.decoder.reset()

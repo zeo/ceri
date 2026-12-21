@@ -519,6 +519,13 @@ impl ScriptRuntime {
 
     fn finish_stream(&mut self, node: NodeId, error: Option<u16>) {
         let stream = self.stream_mut(node);
+        let error = error.or_else(|| {
+            stream
+                .buffers
+                .iter_mut()
+                .any(|b| b.segments.finish().is_err())
+                .then_some(3)
+        });
         stream.ended = true;
         stream.refresh_ranges();
         let key = id(&stream.source);

@@ -17,6 +17,7 @@ pub(super) struct Stream {
     audio_end: Option<i64>,
     first_frame: Option<EncodedVideoChunk>,
     frame_us: Option<u64>,
+    vorbis: Option<EncodedAudioChunk>,
 }
 
 #[derive(Default, PartialEq)]
@@ -100,7 +101,16 @@ impl Stream {
         };
     }
 
-    fn finish_cluster(&mut self) -> Result<(), String> {
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.first_frame.as_ref().map_or(0, |v| v.data.len())
+            + self.vorbis.as_ref().map_or(0, |a| a.data.len())
+    }
+
+    pub(super) fn take_vorbis(&mut self) -> Option<EncodedAudioChunk> {
+        self.vorbis.take()
+    }
+
+    fn finish_cluster(&mut self, part: &mut Part) -> Result<(), String> {
         let cluster = self.cluster.take().unwrap();
         let header = self.header.as_ref().unwrap();
         if cluster.timecode.is_none()
@@ -109,6 +119,7 @@ impl Stream {
         {
             return Err("incomplete webm cluster".into());
         }
+        part.audio.extend(self.take_vorbis());
         Ok(())
     }
 
@@ -117,7 +128,7 @@ impl Stream {
         while let Some(t) = tag(&bytes[part.consumed..])? {
             if let Some(cluster) = &self.cluster {
                 if cluster.remaining.is_none() && matches!(t.id, CLUSTER | EBML) {
-                    self.finish_cluster()?;
+                    self.finish_cluster(&mut part)?;
                     if part.consumed > 0 {
                         break;
                     }
@@ -178,7 +189,7 @@ impl Stream {
                     _ => {}
                 }
                 if self.cluster.as_ref().unwrap().remaining == Some(0) {
-                    self.finish_cluster()?;
+                    self.finish_cluster(&mut part)?;
                     break;
                 }
                 continue;
@@ -268,6 +279,41 @@ impl Stream {
             }
         } else if Some(block.track) == header.audio_track_num {
             cluster.audio = true;
+            if let Some(max_us) = header.vorbis_max_us {
+                if block.payload.first().is_none_or(|b| b & 1 != 0) {
+                    return Err("invalid webm vorbis packet".into());
+                }
+                // vorbis windows overlap, so the next timestamp gives the packet duration
+                let tick = header.scale_ns.div_ceil(1000);
+                if let Some(mut pending) = self.vorbis.take() {
+                    let delta = timestamp
+                        .checked_sub(pending.timestamp_us)
+                        .filter(|&us| us > 0)
+                        .ok_or("invalid vorbis interval")? as u64;
+                    if delta <= max_us + tick {
+                        pending.duration_us = Some(delta);
+                    }
+                    part.audio.push(pending);
+                }
+                let duration = block
+                    .duration_us
+                    .unwrap_or(max_us)
+                    .checked_sub(block.padding_us.unsigned_abs())
+                    .filter(|&us| us > 0)
+                    .ok_or("invalid vorbis padding")?;
+                let chunk = EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: timestamp.saturating_sub(block.padding_us.min(0)),
+                    duration_us: Some(duration),
+                    data: MediaBytes::from(block.payload.to_vec()),
+                };
+                if block.duration_us.is_some() || block.padding_us != 0 {
+                    part.audio.push(chunk);
+                } else {
+                    self.vorbis = Some(chunk);
+                }
+                return Ok(());
+            }
             // block duration may already reflect discard padding, rounded to whole ticks
             let duration = opus_duration_us(block.payload)?
                 .checked_sub(block.padding_us.unsigned_abs())
@@ -292,6 +338,76 @@ mod tests {
     use super::*;
     const VIDEO: &[u8] = include_bytes!("../../../../tests/fixtures/stream-video.webm");
     const AUDIO: &[u8] = include_bytes!("../../../../tests/fixtures/stream-audio.webm");
+    const VP8_VORBIS: &[u8] = include_bytes!("../../../../tests/fixtures/vp8-vorbis.webm");
+
+    #[test]
+    fn vp8_vorbis_keeps_variable_packet_intervals_across_appends() {
+        let mut av = Segments::for_mime("video/webm; codecs=\"vp8, vorbis\"");
+        for slice in VP8_VORBIS.chunks(7) {
+            av.append(slice).unwrap();
+        }
+        av.finish().unwrap();
+        let (video, audio) = av.track_ends();
+        assert!(
+            (video - 1.0).abs() < 0.01 && (audio - 1.0).abs() < 0.01,
+            "{video} {audio}"
+        );
+        assert_eq!(av.buffered(false).len(), 1);
+        let media = av.media.unwrap();
+        let media = media.lock().unwrap();
+        assert_eq!(media.video_config.as_ref().unwrap().codec, "vp8");
+        let config = media.audio_config.as_ref().unwrap();
+        assert_eq!(
+            config.vorbis_headers().unwrap().map(<[u8]>::len),
+            [30, 68, 3365]
+        );
+        let chunks = &media.audio_chunks;
+        assert_eq!(chunks[0].duration_us, Some(3_000));
+        assert_eq!(chunks[1].duration_us, Some(12_000));
+        assert!(chunks.windows(2).all(|pair| {
+            pair[0].timestamp_us + pair[0].duration_us.unwrap() as i64 == pair[1].timestamp_us
+        }));
+    }
+
+    #[test]
+    fn vp8_vorbis_flushes_the_last_window_of_an_unknown_size_cluster_once() {
+        let mut bytes = VP8_VORBIS[..6342].to_vec();
+        bytes[4041..4043].copy_from_slice(&[0x7f, 0xff]);
+        let mut av = Segments::for_mime("video/webm; codecs=\"vp8, vorbis\"");
+        av.append(&bytes).unwrap();
+        let last_pts = 975_000 - 2_666;
+        assert_eq!(av.track_ends(), (1.0, last_pts as f64 / 1e6));
+        assert_eq!(av.webm.as_ref().unwrap().pending_bytes(), 66);
+        av.finish().unwrap();
+        av.finish().unwrap();
+        assert_eq!(av.track_ends(), (1.0, (last_pts + 21_334) as f64 / 1e6));
+        assert_eq!(av.webm.as_ref().unwrap().pending_bytes(), 0);
+    }
+
+    #[test]
+    fn vp8_vorbis_rejects_bad_lacing_and_inconsistent_headers() {
+        let mut config = MediaSource::demux_bytes(VP8_VORBIS)
+            .unwrap()
+            .audio_config
+            .unwrap();
+        let mut bytes = config.description.take().unwrap().to_vec();
+        let mut matrix = CodecCapabilityMatrix::default();
+        matrix.vorbis.software = true;
+        assert!(!check_audio_decoder_support(&config, matrix).supported);
+        config.description = Some(bytes.clone().into());
+        assert!(check_audio_decoder_support(&config, matrix).supported);
+        for index in [0, 1, 2, 3, 14, 15, 31, 33, 101] {
+            bytes[index] ^= 0xff;
+            config.description = Some(bytes.clone().into());
+            assert!(
+                !check_audio_decoder_support(&config, matrix).supported,
+                "byte {index}"
+            );
+            bytes[index] ^= 0xff;
+        }
+        config.description = Some(vec![2, 255, 255].into());
+        assert!(config.vorbis_headers().is_none());
+    }
 
     #[test]
     fn split_headers_and_blocks_preserve_frame_timing() {

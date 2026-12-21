@@ -455,6 +455,7 @@ fn software_caps() -> CodecCapabilityMatrix {
         av1: true,
         opus: true,
         aac: true,
+        ..Default::default()
     })
 }
 
@@ -466,6 +467,8 @@ fn codec_tag(codec: MediaCodec) -> u8 {
         MediaCodec::Av1 => 4,
         MediaCodec::Opus => 5,
         MediaCodec::Aac => 6,
+        MediaCodec::Vp8 => 7,
+        MediaCodec::Vorbis => 8,
     }
 }
 

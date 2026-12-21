@@ -516,6 +516,8 @@ fn codec_rfc6381(codec: MediaCodec) -> &'static str {
     match codec {
         MediaCodec::H264 => "avc1.42E01E",
         MediaCodec::Hevc => "hvc1.1.6.L93.B0",
+        MediaCodec::Vp8 => "vp8",
+        MediaCodec::Vorbis => "vorbis",
         MediaCodec::Vp9 => "vp09.00.10.08",
         MediaCodec::Av1 => "av01.0.04M.08",
         MediaCodec::Opus => "opus",
