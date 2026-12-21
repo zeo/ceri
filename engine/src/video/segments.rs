@@ -206,6 +206,7 @@ impl Tracks {
 pub(crate) struct Segments {
     pending: Vec<u8>,
     webm: Option<Box<webm::Stream>>,
+    selection: Option<Tracks>,
     layout: Option<Tracks>,
     ftyp: bool,
     tracks: HashMap<u32, Mp4FragmentTrackState>,
@@ -236,6 +237,13 @@ fn next_box(bytes: &[u8]) -> Result<Option<([u8; 4], usize, usize)>, String> {
 }
 
 impl Segments {
+    pub(crate) fn for_tracks(selection: Option<Tracks>) -> Self {
+        Self {
+            selection,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn for_mime(mime: &str) -> Self {
         let essence = mime.split(';').next().unwrap_or_default().trim();
         let webm = essence.eq_ignore_ascii_case("video/webm")
@@ -414,7 +422,12 @@ impl Segments {
                         return Err("initialization segment requires mvex".into());
                     }
                     let mut tracks = HashMap::new();
-                    let media = mp4_header(body, &[], &mut tracks)?;
+                    let mut media = mp4_header(body, &[], &mut tracks)?;
+                    match self.selection {
+                        Some(Tracks::Video) => media.audio_config = None,
+                        Some(Tracks::Audio) => media.video_config = None,
+                        _ => {}
+                    }
                     self.configure(media)?;
                     self.tracks = tracks;
                     self.ftyp = false;
@@ -444,9 +457,10 @@ impl Segments {
                         &mut audio,
                         &mut end,
                     )?;
-                    if video
-                        .first()
-                        .is_some_and(|c| c.kind != EncodedChunkKind::Key)
+                    if self.selection != Some(Tracks::Audio)
+                        && video
+                            .first()
+                            .is_some_and(|c| c.kind != EncodedChunkKind::Key)
                     {
                         return Err("fragment must start at a video keyframe".into());
                     }
@@ -460,6 +474,11 @@ impl Segments {
                     };
                     if end <= start.max(0) as u64 {
                         return Err("invalid fragment duration".into());
+                    }
+                    match self.selection {
+                        Some(Tracks::Video) => audio.clear(),
+                        Some(Tracks::Audio) => video.clear(),
+                        _ => {}
                     }
                     reindexed |= self.insert(video, audio)?;
                     pos += len;

@@ -406,10 +406,10 @@ impl ScriptRuntime {
             for b in &stream.buffers {
                 attach(&b.segments, b.tracks, appended == Some(id(&b.object)));
             }
-        } else if let Some(player) = &element.hls
-            && let Some(tracks) = player.segments.tracks()
-        {
-            attach(&player.segments, tracks, true);
+        } else if let Some(player) = &element.hls {
+            for (segments, tracks, changed) in player.buffers() {
+                attach(segments, tracks, changed);
+            }
         }
     }
 

@@ -1,9 +1,11 @@
 use super::*;
-use crate::video::segments::{Ranges, Segments, Tracks};
+use crate::video::segments::{Ranges, Segments, Tracks, intersect};
 use crate::weburl::Url;
 use std::ops::Range;
 
 const PREFETCH_SECONDS: f64 = 12.0;
+const MEDIA_ERR_NETWORK: u16 = 2;
+const MEDIA_ERR_DECODE: u16 = 3;
 
 pub(super) fn is_playlist_type(mime: &str) -> bool {
     let essence = mime.split(';').next().unwrap_or_default().trim();
@@ -43,8 +45,31 @@ struct Segment {
 }
 
 enum Playlist {
-    Master(Part),
+    Master { primary: Part, audio: Option<Part> },
     Media(Part, Vec<Segment>),
+}
+
+fn audio_groups<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> HashMap<&'a str, (u8, Option<&'a str>)> {
+    let mut groups = HashMap::default();
+    for attrs in lines.filter_map(|line| line.trim().strip_prefix("#EXT-X-MEDIA:")) {
+        if attribute(attrs, "TYPE") != Some("AUDIO") {
+            continue;
+        }
+        let Some(group) = attribute(attrs, "GROUP-ID") else {
+            continue;
+        };
+        let rank = if attribute(attrs, "DEFAULT") == Some("YES") {
+            2
+        } else {
+            u8::from(attribute(attrs, "AUTOSELECT") == Some("YES"))
+        };
+        if groups.get(group).is_none_or(|(best, _)| rank > *best) {
+            groups.insert(group, (rank, attribute(attrs, "URI")));
+        }
+    }
+    groups
 }
 
 fn attribute<'a>(mut text: &'a str, name: &str) -> Option<&'a str> {
@@ -81,6 +106,7 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
     if lines.next()? != "#EXTM3U" {
         return None;
     }
+    let groups = audio_groups(lines.clone());
     let mut init = None;
     let mut segments: Vec<Segment> = Vec::new();
     let mut end = 0.0;
@@ -95,12 +121,12 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
                 return None;
             }
             master = true;
-            variant = Some(
-                attribute(attrs, "BANDWIDTH")?.parse::<u64>().ok()? > 0
-                    && attribute(attrs, "AUDIO").is_none()
-                    && attribute(attrs, "VIDEO").is_none()
-                    && supported(attribute(attrs, "CODECS")),
-            );
+            let group = attribute(attrs, "AUDIO");
+            let playable = attribute(attrs, "BANDWIDTH")?.parse::<u64>().ok()? > 0
+                && group.is_none_or(|id| groups.contains_key(id))
+                && attribute(attrs, "VIDEO").is_none()
+                && supported(attribute(attrs, "CODECS"));
+            variant = Some((playable, group));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             let map = Part {
                 uri: attribute(attrs, "URI")?.to_owned(),
@@ -138,12 +164,17 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
         ) {
             return None;
         } else if !line.starts_with('#') {
-            if let Some(playable) = variant.take() {
+            if let Some((playable, group)) = variant.take() {
                 if playable {
-                    return Some(Playlist::Master(Part {
-                        uri: line.to_owned(),
+                    let part = |uri: &str| Part {
+                        uri: uri.to_owned(),
                         range: None,
-                    }));
+                    };
+                    let audio = group.and_then(|id| groups[id].1).map(part);
+                    return Some(Playlist::Master {
+                        primary: part(line),
+                        audio,
+                    });
                 }
                 continue;
             }
@@ -173,17 +204,61 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
     Some(Playlist::Media(init?, segments))
 }
 
+enum Change {
+    Idle,
+    Appended,
+    Reindexed,
+    Restart(f64),
+}
+
 pub(super) struct Player {
-    base: Url,
-    init: MediaBytes,
-    playlist: Vec<Segment>,
-    next: usize,
-    pub(super) segments: Segments,
+    renditions: Vec<Rendition>,
     buffered: Ranges,
 }
 
 impl Player {
     pub(super) fn window(&self) -> StreamWindow<'_> {
+        StreamWindow {
+            duration: self
+                .renditions
+                .iter()
+                .map(|r| r.window().duration)
+                .fold(0.0, f64::max),
+            ended: self.renditions.iter().all(|r| r.window().ended),
+            buffered: &self.buffered,
+        }
+    }
+
+    fn refresh_ranges(&mut self) -> Option<()> {
+        let ended = self.window().ended;
+        self.buffered = match self.renditions.as_slice() {
+            [only] => only.buffered.clone(),
+            [video, audio] => intersect(&video.buffered, &audio.buffered, ended),
+            _ => return None,
+        };
+        (!self.buffered.is_empty()).then_some(())
+    }
+
+    pub(super) fn buffers(&self) -> impl Iterator<Item = (&Segments, Tracks, bool)> {
+        self.renditions
+            .iter()
+            .map(|r| (&r.segments, r.segments.tracks().unwrap(), r.appended))
+    }
+}
+
+struct Rendition {
+    base: Url,
+    init: MediaBytes,
+    playlist: Vec<Segment>,
+    next: usize,
+    selection: Option<Tracks>,
+    appended: bool,
+    segments: Segments,
+    buffered: Ranges,
+}
+
+impl Rendition {
+    fn window(&self) -> StreamWindow<'_> {
         StreamWindow {
             duration: self.playlist.last().unwrap().end,
             ended: self.next == self.playlist.len(),
@@ -209,7 +284,7 @@ impl Player {
     }
 
     fn start(&mut self, index: usize) -> Option<()> {
-        self.segments = Segments::default();
+        self.segments = Segments::for_tracks(self.selection);
         self.segments.append_complete(&self.init).ok()?;
         self.next = index;
         self.buffered.clear();
@@ -255,13 +330,55 @@ impl ScriptRuntime {
     fn load_playlist(&mut self, base: &str, body: &[u8], pictures: bool) -> Option<Player> {
         let decoder = self.media.decoder.clone()?;
         let supported = |codecs: Option<&str>| can_decode(decoder.as_ref(), codecs);
-        let mut base = Url::parse(base, None)?;
-        let mut playlist = parse(body, supported)?;
-        if let Playlist::Master(variant) = playlist {
-            let (url, bytes) = self.playlist_part(&base, &variant)?;
-            base = Url::parse(&url, None)?;
-            playlist = parse(&bytes, supported)?;
+        let base = Url::parse(base, None)?;
+        let mut renditions = Vec::new();
+        let selection = (!pictures).then_some(Tracks::Audio);
+        match parse(body, supported)? {
+            Playlist::Master {
+                primary,
+                audio: Some(audio),
+            } => {
+                if pictures {
+                    renditions.push(self.load_rendition(&base, &primary, Some(Tracks::Video))?);
+                }
+                renditions.push(self.load_rendition(&base, &audio, Some(Tracks::Audio))?);
+            }
+            Playlist::Master {
+                primary,
+                audio: None,
+            } => {
+                renditions.push(self.load_rendition(&base, &primary, selection)?);
+            }
+            media => renditions.push(self.start_rendition(base, media, selection)?),
         }
+        let mut player = Player {
+            renditions,
+            buffered: Vec::new(),
+        };
+        player.refresh_ranges()?;
+        Some(player)
+    }
+
+    fn load_rendition(
+        &mut self,
+        base: &Url,
+        part: &Part,
+        selection: Option<Tracks>,
+    ) -> Option<Rendition> {
+        let (url, bytes) = self.playlist_part(base, part)?;
+        self.start_rendition(
+            Url::parse(&url, None)?,
+            parse(&bytes, |_| false)?,
+            selection,
+        )
+    }
+
+    fn start_rendition(
+        &mut self,
+        base: Url,
+        playlist: Playlist,
+        selection: Option<Tracks>,
+    ) -> Option<Rendition> {
         let Playlist::Media(map, playlist) = playlist else {
             return None;
         };
@@ -269,21 +386,20 @@ impl ScriptRuntime {
         if init.len() > 4 * 1024 * 1024 {
             return None;
         }
-        let mut player = Player {
+        let mut rendition = Rendition {
             base,
             init,
             playlist,
             next: 0,
+            selection,
+            appended: false,
             segments: Segments::default(),
             buffered: Vec::new(),
         };
-        player.start(0)?;
-        if !pictures && player.segments.tracks() == Some(Tracks::Video) {
-            return None;
-        }
-        let (_, first) = self.playlist_part(&player.base, &player.playlist[0].part)?;
-        player.append(&first, 0.0)?;
-        Some(player)
+        rendition.start(0)?;
+        let (_, first) = self.playlist_part(&rendition.base, &rendition.playlist[0].part)?;
+        rendition.append(&first, 0.0)?;
+        Some(rendition)
     }
 
     pub(super) fn open_playlist(&mut self, node: NodeId, base: &str, body: &[u8], pictures: bool) {
@@ -299,55 +415,72 @@ impl ScriptRuntime {
     }
 
     pub(super) fn pump_playlist(&mut self, node: NodeId, connected: bool) {
-        let element = &self.media.elements[&node];
-        if element.dormant || (element.connected && !connected) {
+        let element = self.media.elements.get_mut(&node).unwrap();
+        if element.dormant || element.error.is_some() || (element.connected && !connected) {
             return;
         }
         let position = element.current_time(self.clock);
-        let player = element.hls.as_ref().unwrap();
-        let Some(index) = player.next_index(position, element.seeking) else {
-            return;
-        };
-        let mut player = self
-            .media
-            .elements
-            .get_mut(&node)
-            .unwrap()
-            .hls
-            .take()
-            .unwrap();
-        let restart = index != player.next;
-        let Some((_, data)) = self.playlist_part(&player.base, &player.playlist[index].part) else {
-            self.playlist_error(node, 2);
-            return;
-        };
-        if restart && player.start(index).is_none() {
-            self.playlist_error(node, 3);
-            return;
-        }
-        let Some(reindexed) = player.append(&data, position) else {
-            self.playlist_error(node, 3);
-            return;
-        };
+        let seeking = element.seeking;
+        let mut player = element.hls.take().unwrap();
+        let update = self.advance_playlist(&mut player, position, seeking);
         let element = self.media.elements.get_mut(&node).unwrap();
-        if restart {
-            element.track = None;
-            element.sound = None;
-            element.position = position.max(player.buffered[0].0);
-        } else if reindexed {
-            element.reset_stream_readers(position, self.clock);
-        }
         element.hls = Some(player);
+        match update {
+            Err(code) => {
+                if element.info.is_some() {
+                    self.fail_stream(node, code);
+                } else {
+                    self.fail_media(node);
+                }
+                return;
+            }
+            Ok(Change::Idle) => return,
+            Ok(Change::Restart(start)) => {
+                element.track = None;
+                element.sound = None;
+                element.position = position.max(start);
+            }
+            Ok(Change::Reindexed) => element.reset_stream_readers(position, self.clock),
+            Ok(Change::Appended) => {}
+        }
         self.refresh_stream(node, None);
         self.queue_cues(node, vec![Cue::Event("progress")]);
     }
 
-    fn playlist_error(&mut self, node: NodeId, code: u16) {
-        if self.media.elements[&node].info.is_some() {
-            self.fail_stream(node, code);
-        } else {
-            self.fail_media(node);
+    fn advance_playlist(
+        &mut self,
+        player: &mut Player,
+        position: f64,
+        seeking: bool,
+    ) -> Result<Change, u16> {
+        let mut restart = false;
+        let mut reindexed = false;
+        for rendition in &mut player.renditions {
+            rendition.appended = false;
+            let Some(index) = rendition.next_index(position, seeking) else {
+                continue;
+            };
+            let (_, data) = self
+                .playlist_part(&rendition.base, &rendition.playlist[index].part)
+                .ok_or(MEDIA_ERR_NETWORK)?;
+            if index != rendition.next {
+                restart = true;
+                rendition.start(index).ok_or(MEDIA_ERR_DECODE)?;
+            }
+            reindexed |= rendition.append(&data, position).ok_or(MEDIA_ERR_DECODE)?;
+            rendition.appended = true;
         }
+        if !player.renditions.iter().any(|r| r.appended) {
+            return Ok(Change::Idle);
+        }
+        player.refresh_ranges().ok_or(MEDIA_ERR_DECODE)?;
+        Ok(if restart {
+            Change::Restart(player.buffered[0].0)
+        } else if reindexed {
+            Change::Reindexed
+        } else {
+            Change::Appended
+        })
     }
 }
 
@@ -356,7 +489,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn master_skips_external_audio_and_unsupported_codecs() {
+    fn master_skips_missing_audio_groups_and_unsupported_codecs() {
         let master = br#"#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=400,AUDIO="other"
 external.m3u8
@@ -365,12 +498,41 @@ bad.m3u8
 #EXT-X-STREAM-INF:CODECS="avc1.42E01E,mp4a.40.2",BANDWIDTH=200
 video/index.m3u8
 "#;
-        let Some(Playlist::Master(part)) = parse(master, |c| c == Some("avc1.42E01E,mp4a.40.2"))
+        let Some(Playlist::Master {
+            primary: part,
+            audio: None,
+        }) = parse(master, |c| c.is_none_or(|c| c == "avc1.42E01E,mp4a.40.2"))
         else {
             panic!("expected playable variant");
         };
         assert_eq!(part.uri, "video/index.m3u8");
         assert!(parse(master, |_| false).is_none());
+    }
+
+    #[test]
+    fn audio_selection_prefers_the_group_default_including_in_band_audio() {
+        let master = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=200,AUDIO="tracks"
+video.m3u8
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",NAME="Main",DEFAULT=YES,URI="other.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="tracks",NAME="First",URI="first.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="tracks",NAME="Second",AUTOSELECT=YES,URI="second.m3u8"
+"#;
+        let selected = |text: &str| {
+            let Some(Playlist::Master { audio, .. }) = parse(text.as_bytes(), |_| true) else {
+                panic!("expected variant");
+            };
+            audio.map(|part| part.uri)
+        };
+        assert_eq!(selected(master).as_deref(), Some("second.m3u8"));
+        let default = format!(
+            r#"{master}#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="tracks",NAME="Default",DEFAULT=YES"#
+        );
+        assert_eq!(selected(&default), None);
+        assert_eq!(
+            selected(&(default + r#",URI="chosen.m3u8""#)).as_deref(),
+            Some("chosen.m3u8")
+        );
     }
 
     #[test]
@@ -408,8 +570,10 @@ video/index.m3u8
         let Some(Playlist::Media(_, playlist)) = parse(playlist, |_| true) else {
             panic!("expected media playlist")
         };
-        let mut player = Player {
+        let mut player = Rendition {
             base: Url::parse("https://media.example/clip/index.m3u8", None).unwrap(),
+            selection: None,
+            appended: false,
             playlist,
             init: MediaBytes::Static(&bytes[..742]),
             next: 0,

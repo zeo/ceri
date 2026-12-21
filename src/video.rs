@@ -10698,7 +10698,29 @@ mod tests {
     }
 
     fn play_tracks(script: &str, video: &[u8], audio: &[u8]) -> (Vec<String>, f32) {
-        use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser, ResourceBundle};
+        let page = r#"
+            <video id="v"></video>
+            <script>
+                const v = document.getElementById('v');
+                const video = new Uint8Array(VIDEO_BYTES);
+                const audio = new Uint8Array(AUDIO_BYTES);
+                const ms = new MediaSource();
+                ms.onsourceopen = () => { START_STREAM };
+                v.onerror = () => console.log('failed:' + v.error.code);
+                v.src = URL.createObjectURL(ms);
+            </script>"#
+            .replace("START_STREAM", script)
+            .replace("VIDEO_BYTES", &format!("{video:?}"))
+            .replace("AUDIO_BYTES", &format!("{audio:?}"));
+        let mut resources = ceri_engine::ResourceBundle::default();
+        resources
+            .insert("/index.html", "text/html", page.into_bytes())
+            .unwrap();
+        play_media_page(resources)
+    }
+
+    fn play_media_page(resources: ceri_engine::ResourceBundle) -> (Vec<String>, f32) {
+        use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser};
         use std::{cell::RefCell, rc::Rc};
 
         #[derive(Default)]
@@ -10720,24 +10742,6 @@ mod tests {
             }
         }
 
-        let page = r#"
-            <video id="v"></video>
-            <script>
-                const v = document.getElementById('v');
-                const video = new Uint8Array(VIDEO_BYTES);
-                const audio = new Uint8Array(AUDIO_BYTES);
-                const ms = new MediaSource();
-                ms.onsourceopen = () => { START_STREAM };
-                v.onerror = () => console.log('failed:' + v.error.code);
-                v.src = URL.createObjectURL(ms);
-            </script>"#
-            .replace("START_STREAM", script)
-            .replace("VIDEO_BYTES", &format!("{video:?}"))
-            .replace("AUDIO_BYTES", &format!("{audio:?}"));
-        let mut resources = ResourceBundle::default();
-        resources
-            .insert("/index.html", "text/html", page.into_bytes())
-            .unwrap();
         let tap = Rc::new(Tap::default());
         let mut browser =
             crate::with_desktop_media(Browser::new(resources)).with_audio_device(tap.clone());
@@ -10867,6 +10871,98 @@ mod tests {
             ]
         );
         assert!(peak > 0.1, "no decoded Opus after the gap: {peak}");
+    }
+
+    #[test]
+    fn desktop_hls_plays_the_default_audio_group_on_the_video_clock() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = br#"<video id="v"></video><script>
+            const v = document.getElementById('v');
+            const ctx = document.createElement('canvas').getContext('2d');
+            function red() {
+                ctx.drawImage(v, 0, 0);
+                return ctx.getImageData(12, 41, 1, 1).data[0];
+            }
+            v.onerror = () => console.log('failed:' + v.error.code);
+            v.onloadeddata = () => {
+                console.log('start:' + [v.videoWidth, red() > 180]);
+                v.play();
+            };
+            v.onended = () => console.log('end:' + [
+                red() < 45, v.currentTime === v.duration, v.duration.toFixed(5),
+                v.buffered.length, v.buffered.end(0).toFixed(5)
+            ]);
+            v.src = '/main.m3u8';
+        </script>"#;
+        resources
+            .insert("/index.html", "text/html", page.to_vec())
+            .unwrap();
+        let mime = "application/vnd.apple.mpegurl";
+        resources.insert("/main.m3u8", mime, br#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=200000,AUDIO="tracks",CODECS="avc1.42E01E,mp4a.40.2"
+video/index.m3u8
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="tracks",NAME="Other",URI="unused.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="tracks",NAME="Main",DEFAULT=YES,AUTOSELECT=YES,URI="sound/index.m3u8"
+"#.to_vec()).unwrap();
+        resources
+            .insert(
+                "/video/index.m3u8",
+                mime,
+                br#"#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="clip.mp4",BYTERANGE="742@0"
+#EXTINF:0.4,
+#EXT-X-BYTERANGE:1115@742
+clip.mp4
+#EXTINF:0.6,
+#EXT-X-BYTERANGE:918
+clip.mp4
+#EXT-X-ENDLIST
+"#
+                .to_vec(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/sound/index.m3u8",
+                mime,
+                br#"#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="clip.mp4",BYTERANGE="729@0"
+#EXTINF:0.405333,
+#EXT-X-BYTERANGE:277@729
+clip.mp4
+#EXTINF:0.405333,
+#EXT-X-BYTERANGE:1650
+clip.mp4
+#EXTINF:0.210667,
+#EXT-X-BYTERANGE:890
+clip.mp4
+#EXT-X-ENDLIST
+"#
+                .to_vec(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/video/clip.mp4",
+                "video/mp4",
+                include_bytes!("../tests/fixtures/fragmented.mp4").to_vec(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/sound/clip.mp4",
+                "audio/mp4",
+                include_bytes!("../tests/fixtures/fragmented-audio.mp4").to_vec(),
+            )
+            .unwrap();
+        let (logs, peak) = play_media_page(resources);
+        assert_eq!(logs, ["start:64,true", "end:true,true,1.02133,1,1.02133"]);
+        assert!(peak > 0.1, "no decoded audio from the group: {peak}");
     }
 
     #[test]
