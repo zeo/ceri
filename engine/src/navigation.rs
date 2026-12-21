@@ -6628,6 +6628,71 @@ mod tests {
       ]).then(() => { globalThis.noted = ["a", "b", "c", "d"].map((name) => results[name]).join("|"); });
     </script>"#;
 
+    struct CorsTrackProvider;
+
+    impl ResourceProvider for CorsTrackProvider {
+        fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let origin = request.headers().get("origin").cloned();
+            let path = request.url().path().to_string();
+            if path == "/" {
+                return ResourceResponse::new(200, "text/html", BTreeMap::new(), CORS_TRACK_PAGE)
+                    .map(Some);
+            }
+            let mut headers = BTreeMap::new();
+            if let Some(origin) = origin.filter(|_| path != "/none.vtt") {
+                headers.insert("access-control-allow-origin".to_string(), origin);
+            }
+            if path == "/credentials.vtt" {
+                headers.insert(
+                    "access-control-allow-credentials".to_string(),
+                    "true".to_string(),
+                );
+            }
+            ResourceResponse::new(
+                200,
+                "text/vtt",
+                headers,
+                "WEBVTT\n\n00:00.000 --> 00:01.000\nsecret\n",
+            )
+            .map(Some)
+        }
+    }
+
+    const CORS_TRACK_PAGE: &str = r#"<body><script>
+      const results = {};
+      const attempt = (name, source, cors) => {
+        const video = document.createElement("video");
+        if (cors) video.setAttribute("crossorigin", cors);
+        const track = document.createElement("track");
+        track.src = source;
+        track.default = true;
+        track.onload = () => { results[name] = (results[name] ? results[name] + "," : "") + track.track.cues.length + track.track.cues[0].text; };
+        track.onerror = () => { results[name] = "error"; };
+        video.append(track);
+        document.body.append(video);
+      };
+      attempt("same", "/same.vtt", null);
+      document.querySelector("track").addEventListener("load", (event) => {
+        if (!event.target.src.endsWith("again.vtt")) event.target.src = "/again.vtt";
+      });
+      attempt("plain", "https://cdn.test/echo.vtt", null);
+      attempt("cors", "https://cdn.test/echo.vtt", "anonymous");
+      attempt("refused", "https://cdn.test/none.vtt", "anonymous");
+      attempt("uncredited", "https://cdn.test/echo.vtt", "use-credentials");
+      attempt("credited", "https://cdn.test/credentials.vtt", "use-credentials");
+      setTimeout(() => {
+        globalThis.noted = ["same", "plain", "cors", "refused", "uncredited", "credited"]
+          .map((name) => name + ":" + results[name]).join("|");
+      }, 50);
+    </script>"#;
+
     struct RedirectProvider {
         location: String,
         paths: Rc<RefCell<Vec<String>>>,
@@ -20687,6 +20752,21 @@ c</pre>
                 )
                 .unwrap(),
             "ok|InvalidModificationError|SyntaxError|SyntaxError|SyntaxError|ok|TypeError|3px"
+        );
+    }
+
+    #[test]
+    fn a_track_reads_another_origins_cues_only_through_cors() {
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(CorsTrackProvider))
+                .with_web_mode(true);
+        browser.navigate("https://site.test/").unwrap();
+        for _ in 0..4 {
+            browser.advance_time(20).unwrap();
+        }
+        assert_eq!(
+            browser.evaluate_script("globalThis.noted").unwrap(),
+            "same:1secret,1secret|plain:error|cors:1secret|refused:error|uncredited:error|credited:1secret"
         );
     }
 

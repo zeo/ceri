@@ -61,6 +61,7 @@ pub(super) enum TextTrackMember {
     CueListLength,
     CueListGetCueById,
     CueListValues,
+    CueAsHtml,
 }
 
 pub(super) struct TextTrackInterfaces {
@@ -75,8 +76,10 @@ struct TextTrackData {
     // a track element's readyState, and whether its load has started
     ready: u8,
     loading: bool,
-    // the cues active when the playback position was last checked
+    // the cues active when the playback position was last checked, and that position; nan
+    // after the cues or mode change
     active: Vec<ObjectHandle>,
+    checked_at: f64,
     cue_list: ObjectHandle,
     active_cue_list: ObjectHandle,
     cues: Vec<ObjectHandle>,
@@ -1286,6 +1289,22 @@ impl ScriptRuntime {
     }
 
     pub(super) fn media_children_inserted(&mut self, node: NodeId, inserted: &[NodeId]) {
+        let tracks = {
+            let doc = self.document.borrow();
+            inserted
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    is_media(&doc, node)
+                        && doc
+                            .element(id)
+                            .is_some_and(|el| el.name == "track" && el.namespace == Namespace::Html)
+                })
+                .collect::<Vec<_>>()
+        };
+        for track in tracks {
+            self.start_track_load(track);
+        }
         let doc = self.document.borrow();
         if !is_media(&doc, node) || doc.attribute(node, "src").is_some() {
             return;
@@ -1759,14 +1778,17 @@ impl ScriptRuntime {
                     abort_error("The play() request was interrupted because the media was removed from the document.")
                 });
             }
-            self.queue_cues(node, step.cues);
+            // cue events come before the timeupdate and seeked of the same step
+            let time = self.media.elements[&node].current_time(now);
             if self.media.tracks.values().any(|track| {
                 track.media_node == Some(node)
+                    && track.checked_at != time
                     && (!track.active.is_empty()
                         || (track.mode != "disabled" && !track.cues.is_empty()))
             }) {
                 self.queue_cues(node, vec![Cue::TextCues]);
             }
+            self.queue_cues(node, step.cues);
         }
         frames
     }
@@ -1802,6 +1824,7 @@ impl ScriptRuntime {
             let Some(track) = self.media.tracks.get_mut(&id) else {
                 continue;
             };
+            track.checked_at = time;
             let previous = std::mem::replace(&mut track.active, active.clone());
             let holds = |list: &[ObjectHandle], cue: &ObjectHandle| {
                 list.iter().any(|other| ObjectHandle::ptr_eq(other, cue))
@@ -2261,6 +2284,25 @@ impl ScriptRuntime {
             })
     }
 
+    // a new src empties the track and loads again when it is shown or hidden
+    pub(super) fn track_src_changed(&mut self, track_node: NodeId) {
+        let id = self.media.track_elements.get(&track_node).map(|track| {
+            let ObjectClass::EventTarget(id) = track.borrow().class else {
+                unreachable!("text tracks are event targets");
+            };
+            id
+        });
+        if let Some(data) = id.and_then(|id| self.media.tracks.get_mut(&id)) {
+            data.cues.clear();
+            data.active.clear();
+            data.ready = 0;
+            data.loading = false;
+            data.checked_at = f64::NAN;
+            sync_indexed_properties(&data.cue_list, &data.cues);
+        }
+        self.start_track_load(track_node);
+    }
+
     // starts the fetch of a track element whose track is shown or hidden
     pub(super) fn start_track_load(&mut self, track_node: NodeId) {
         let has_media_parent = {
@@ -2304,13 +2346,10 @@ impl ScriptRuntime {
                     .and_then(|base| base.resolve(src.trim()).ok())
                     .map_or(src, |url| url.to_string());
                 self.permits_media(&url)
-                    .then(|| self.media_source(&url, None, false))
+                    .then(|| self.track_bytes(track_node, &url))
                     .flatten()
             })
-            .and_then(|(_, source)| match source {
-                MediaSource::Bytes { body, .. } => vtt::parse(&body),
-                _ => None,
-            });
+            .and_then(|body| vtt::parse(&body));
         let loaded = cues.is_some();
         let mut cues = cues.unwrap_or_default();
         // cues sort by start time, then with later end times first
@@ -2325,12 +2364,48 @@ impl ScriptRuntime {
             .get_mut(&id)
             .expect("tracks outlive their elements");
         data.ready = if loaded { 2 } else { 3 };
+        data.checked_at = f64::NAN;
         data.cues.extend(objects);
         sync_indexed_properties(&data.cue_list, &data.cues);
         let event_type = if loaded { "load" } else { "error" };
         let event = self.new_event("Event", event_type.to_string(), false, false, false, true);
         self.dispatch(&event, events::ListenerTarget::Node(track_node))?;
         Ok(Value::Undefined)
+    }
+
+    // a track reads another origin's file only through cors, as its media element's crossorigin asks
+    fn track_bytes(&mut self, track_node: NodeId, url: &str) -> Option<Vec<u8>> {
+        if url
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("blob:") || s.eq_ignore_ascii_case("data:"))
+        {
+            let (_, bytes) = crate::image::decode_data_url(url).or_else(|| self.object_url(url))?;
+            return Some(bytes);
+        }
+        let credentials = {
+            let document = self.document.borrow();
+            document
+                .parent(track_node)
+                .and_then(|media| document.attribute(media, "crossorigin"))
+                .map(|mode| mode.eq_ignore_ascii_case("use-credentials"))
+        };
+        let promise = self.fetch(
+            &[Value::String(url.to_string().into())],
+            crate::csp::Directive::Media,
+            "TextTrack",
+            credentials.is_some(),
+        );
+        let response = match &promise.borrow().outcome {
+            PromiseOutcome::Fulfilled(Value::Response(response))
+                if (200..300).contains(&response.status) =>
+            {
+                response.clone()
+            }
+            _ => return None,
+        };
+        let readable = response.response_type == "basic"
+            || credentials.is_some_and(|credentials| self.cors_allows(&response, credentials));
+        readable.then(|| response.body.borrow().bytes.clone())
     }
 
     fn vtt_cue_object(&mut self, cue: vtt::Cue) -> ObjectHandle {
@@ -2421,6 +2496,7 @@ impl ScriptRuntime {
                 ready: 0,
                 loading: false,
                 active: Vec::new(),
+                checked_at: f64::NAN,
                 cue_list,
                 active_cue_list,
                 cues: Vec::new(),
@@ -2648,6 +2724,7 @@ impl ScriptRuntime {
                             && let Some(data) = self.media.tracks.get_mut(&track_id)
                         {
                             data.mode = mode;
+                            data.checked_at = f64::NAN;
                             let element = self
                                 .media
                                 .track_elements
@@ -2709,6 +2786,7 @@ impl ScriptRuntime {
                         let data = self.media.tracks.get_mut(&track_id).expect("checked");
                         if !data.cues.iter().any(|c| ObjectHandle::ptr_eq(c, &cue)) {
                             data.cues.push(cue);
+                            data.checked_at = f64::NAN;
                             sync_indexed_properties(&data.cue_list, &data.cues);
                         }
                         Ok(Value::Undefined)
@@ -2724,6 +2802,7 @@ impl ScriptRuntime {
                             data.cues.iter().position(|c| ObjectHandle::ptr_eq(c, &cue))
                         {
                             data.cues.remove(pos);
+                            data.checked_at = f64::NAN;
                             sync_indexed_properties(&data.cue_list, &data.cues);
                             Ok(Value::Undefined)
                         } else {
@@ -2767,6 +2846,46 @@ impl ScriptRuntime {
                     _ => unreachable!(),
                 }
             }
+            CueAsHtml => {
+                let text = self.get_property(&Value::Object(obj.clone()), "text")?;
+                let text = self.coerce_string(text)?;
+                let fragment = self.document.borrow_mut().create_fragment();
+                self.append_cue_markup(fragment, vtt::markup(&text));
+                Ok(self.node_value(fragment))
+            }
+        }
+    }
+
+    fn append_cue_markup(&mut self, parent: NodeId, markup: Vec<vtt::Markup>) {
+        for part in markup {
+            let mut document = self.document.borrow_mut();
+            let (node, children) = match part {
+                vtt::Markup::Text(text) => (document.create_text(text), Vec::new()),
+                vtt::Markup::Element {
+                    name,
+                    class,
+                    title,
+                    lang,
+                    children,
+                } => {
+                    let node = document.create_element(name);
+                    for (attribute, value) in [
+                        ("class", Some(class).filter(|c| !c.is_empty())),
+                        ("title", title),
+                        ("lang", lang),
+                    ] {
+                        if let Some(value) = value {
+                            document.set_attribute(node, attribute, value);
+                        }
+                    }
+                    (node, children)
+                }
+            };
+            document
+                .append_child(parent, node)
+                .expect("a new node fits a fresh fragment or element");
+            drop(document);
+            self.append_cue_markup(node, children);
         }
     }
 
@@ -2966,6 +3085,7 @@ pub(super) fn create_text_tracks(
         ObjectClass::Ordinary,
     ));
     tag(&vtt_cue, "VTTCue");
+    method(&vtt_cue, "getCueAsHTML", TextTrackMember::CueAsHtml, 0);
     let vtt_ctor = build.constructor(Native::VttCueConstructor, "VTTCue", 3, &vtt_cue);
     globals.push(("VTTCue", Value::Object(vtt_ctor)));
 

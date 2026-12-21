@@ -10846,6 +10846,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn desktop_text_track_cues_follow_seeks_while_paused() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = br#"<video id="v" muted src="/clip.mp4"><track id="t" kind="metadata" src="/cues.vtt" default></video><script>
+            const v = document.getElementById('v');
+            const t = document.getElementById('t');
+            const stops = [0.3, 0.7, 0.9];
+            t.addEventListener('cuechange', () => console.log('cuechange ' + [...t.track.activeCues].map((c) => c.id)));
+            t.track.addEventListener('cuechange', () => console.log('track cuechange'));
+            v.onseeked = () => {
+                console.log('seeked ' + v.currentTime);
+                const next = stops.shift();
+                if (next !== undefined) {
+                    v.currentTime = next;
+                } else {
+                    const html = t.track.cues[1].getCueAsHTML();
+                    console.log('end:' + html.childNodes.length + ' ' + html.firstChild.nodeName + ' ' + html.firstChild.title + ' ' + html.textContent);
+                }
+            };
+            t.onload = () => {
+                for (const c of t.track.cues) {
+                    c.onenter = () => console.log('enter ' + c.id);
+                    c.onexit = () => console.log('exit ' + c.id);
+                }
+                if (v.readyState >= 2) v.currentTime = stops.shift();
+                else v.onloadeddata = () => { v.currentTime = stops.shift(); };
+            };
+        </script>"#;
+        let cues = "WEBVTT\n\na\n00:00.200 --> 00:00.500\nfirst\n\nb\n00:00.600 --> 00:00.800\n<v Bob>second</v>\n";
+        resources
+            .insert("/index.html", "text/html", page.to_vec())
+            .unwrap();
+        resources
+            .insert("/cues.vtt", "text/vtt", cues.as_bytes().to_vec())
+            .unwrap();
+        resources
+            .insert(
+                "/clip.mp4",
+                "video/mp4",
+                include_bytes!("../tests/fixtures/fragmented.mp4").to_vec(),
+            )
+            .unwrap();
+        let (logs, _) = play_media_page(resources);
+        assert_eq!(
+            logs,
+            [
+                "enter a",
+                "track cuechange",
+                "cuechange a",
+                "seeked 0.3",
+                "exit a",
+                "enter b",
+                "track cuechange",
+                "cuechange b",
+                "seeked 0.7",
+                "exit b",
+                "track cuechange",
+                "cuechange ",
+                "seeked 0.9",
+                "end:1 SPAN Bob second"
+            ]
+        );
+    }
+
     fn play_media_page(resources: ceri_engine::ResourceBundle) -> (Vec<String>, f32) {
         use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser};
         use std::{cell::RefCell, rc::Rc};

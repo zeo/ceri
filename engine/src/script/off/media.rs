@@ -106,6 +106,8 @@ impl ScriptRuntime {
 
     pub(super) fn start_track_load(&mut self, _node: NodeId) {}
 
+    pub(super) fn track_src_changed(&mut self, _node: NodeId) {}
+
     pub(super) fn deliver_track_load(&mut self, _node: NodeId) -> Result<Value, ScriptError> {
         Ok(Value::Undefined)
     }

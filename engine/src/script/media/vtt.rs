@@ -188,6 +188,132 @@ fn percentage(text: &str) -> Option<f64> {
         .filter(|p| (0.0..=100.0).contains(p))
 }
 
+// a cue's text as getCueAsHTML builds it: html elements, with c, v and lang as spans
+#[derive(Debug, PartialEq)]
+pub(super) enum Markup {
+    Text(String),
+    Element {
+        name: &'static str,
+        class: String,
+        title: Option<String>,
+        lang: Option<String>,
+        children: Vec<Markup>,
+    },
+}
+
+// timestamp tags are dropped where the spec makes processing instructions
+pub(super) fn markup(text: &str) -> Vec<Markup> {
+    let mut stack: Vec<(&'static str, Markup)> = Vec::new();
+    let mut root = Vec::new();
+    let push =
+        |stack: &mut Vec<(&'static str, Markup)>, root: &mut Vec<Markup>, node: Markup| match stack
+            .last_mut()
+        {
+            Some((_, Markup::Element { children, .. })) => children.push(node),
+            _ => root.push(node),
+        };
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(open) = rest.strip_prefix('<') else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            push(&mut stack, &mut root, Markup::Text(unescape(&rest[..end])));
+            rest = &rest[end..];
+            continue;
+        };
+        let end = open.find('>').unwrap_or(open.len());
+        let tag = &open[..end];
+        rest = open.get(end + 1..).unwrap_or("");
+        if let Some(closing) = tag.strip_prefix('/') {
+            let name = closing.split(['.', ' ', '\t', '\n']).next().unwrap_or("");
+            let depth = match stack.last() {
+                Some(("rt", _)) if name == "ruby" => 2,
+                Some((top, _)) if *top == name => 1,
+                _ => 0,
+            };
+            for _ in 0..depth {
+                let (_, element) = stack.pop().expect("open elements");
+                push(&mut stack, &mut root, element);
+            }
+            continue;
+        }
+        let (head, annotation) = tag
+            .split_once([' ', '\t', '\n'])
+            .map_or((tag, ""), |(head, rest)| (head, rest.trim()));
+        let mut parts = head.split('.');
+        let name = parts.next().unwrap_or("");
+        let class = parts
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let in_ruby = matches!(stack.last(), Some(("ruby", _)));
+        let (tag_name, element) = match name {
+            "c" => ("c", "span"),
+            "v" => ("v", "span"),
+            "lang" => ("lang", "span"),
+            "b" => ("b", "b"),
+            "i" => ("i", "i"),
+            "u" => ("u", "u"),
+            "ruby" => ("ruby", "ruby"),
+            "rt" if in_ruby => ("rt", "rt"),
+            _ => continue,
+        };
+        let annotation = (!annotation.is_empty()).then(|| unescape(annotation));
+        stack.push((
+            tag_name,
+            Markup::Element {
+                name: element,
+                class,
+                title: annotation.clone().filter(|_| tag_name == "v"),
+                lang: annotation.filter(|_| tag_name == "lang"),
+                children: Vec::new(),
+            },
+        ));
+    }
+    while let Some((_, element)) = stack.pop() {
+        push(&mut stack, &mut root, element);
+    }
+    root
+}
+
+fn unescape(text: &str) -> String {
+    const NAMED: [(&str, &str); 8] = [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&lrm;", "\u{200e}"),
+        ("&rlm;", "\u{200f}"),
+        ("&nbsp;", "\u{a0}"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let numeric = rest.strip_prefix("&#").and_then(|digits| {
+            let end = digits.find(';')?;
+            let code = match digits[..end].strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => digits[..end].parse().ok()?,
+            };
+            Some((char::from_u32(code)?, end + 3))
+        });
+        if let Some((entity, value)) = NAMED.iter().find(|(entity, _)| rest.starts_with(entity)) {
+            out.push_str(value);
+            rest = &rest[entity.len()..];
+        } else if let Some((character, length)) = numeric {
+            out.push(character);
+            rest = &rest[length..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +350,45 @@ mod tests {
         assert!(parse(b"WEBVTTX\n\n00:00.000 --> 00:01.000\nno").is_none());
         assert!(parse(b"1\n00:00:00,000 --> 00:00:01,000\nsrt").is_none());
         assert_eq!(parse(b"WEBVTT").unwrap(), []);
+    }
+
+    #[test]
+    fn cue_text_becomes_spans_and_html_elements_with_entities_unescaped() {
+        let element = |name, class: &str, title: Option<&str>, lang: Option<&str>, children| {
+            Markup::Element {
+                name,
+                class: class.into(),
+                title: title.map(Into::into),
+                lang: lang.map(Into::into),
+                children,
+            }
+        };
+        let text = |s: &str| Markup::Text(s.into());
+        assert_eq!(
+            markup(
+                "<v.loud Bob &amp; co>Hi <b>there</i></b>\n<00:01.000><lang en>a &lt; b</lang><x>x</x><ruby>k<rt>r</ruby> &#65;&#x42;&bogus;"
+            ),
+            [element(
+                "span",
+                "loud",
+                Some("Bob & co"),
+                None,
+                vec![
+                    text("Hi "),
+                    element("b", "", None, None, vec![text("there")]),
+                    text("\n"),
+                    element("span", "", None, Some("en"), vec![text("a < b")]),
+                    text("x"),
+                    element(
+                        "ruby",
+                        "",
+                        None,
+                        None,
+                        vec![text("k"), element("rt", "", None, None, vec![text("r")])],
+                    ),
+                    text(" AB&bogus;"),
+                ],
+            )]
+        );
     }
 }

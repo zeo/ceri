@@ -308,14 +308,7 @@ impl ScriptRuntime {
                     _ => None,
                 };
                 if let (true, Some(response)) = (cors, &response) {
-                    let origin = self.location.borrow().origin().to_string();
-                    let allowed = response
-                        .headers
-                        .borrow()
-                        .values
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
-                        .is_some_and(|(_, value)| value.trim() == "*" || value.trim() == origin);
+                    let allowed = self.cors_allows(response, false);
                     self.cors_images.insert(url.to_string(), allowed);
                 }
                 response.and_then(|response| {
@@ -329,6 +322,28 @@ impl ScriptRuntime {
             .borrow_mut()
             .insert(url.to_string(), decoded.clone());
         decoded
+    }
+
+    // whether a cors response's headers let this origin read it; with credentials the server
+    // must name the origin and allow credentials
+    pub(super) fn cors_allows(&self, response: &super::ResponseData, credentials: bool) -> bool {
+        let origin = self.location.borrow().origin().to_string();
+        let headers = response.headers.borrow();
+        let header = |wanted: &str| {
+            headers
+                .values
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                .map(|(_, value)| value.trim().to_string())
+        };
+        match header("access-control-allow-origin") {
+            Some(allowed) if credentials => {
+                allowed == origin
+                    && header("access-control-allow-credentials").as_deref() == Some("true")
+            }
+            Some(allowed) => allowed == "*" || allowed == origin,
+            None => false,
+        }
     }
 
     // whether the image an element shows came from a cors load its server let this origin read
@@ -646,6 +661,10 @@ impl ScriptRuntime {
 
     // srcset, sizes, media and type on a picture's source choose for the img that follows
     pub(super) fn image_attribute_changed(&mut self, node: NodeId, name: &str) {
+        if name.eq_ignore_ascii_case("src") && is_html(&self.document.borrow(), node, "track") {
+            self.track_src_changed(node);
+            return;
+        }
         if name.eq_ignore_ascii_case("loading") {
             if !is_lazy(&self.document.borrow(), node) {
                 self.start_deferred_image(node);
