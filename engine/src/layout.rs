@@ -1878,9 +1878,10 @@ impl<'a> Subject<'a> {
             .filter(|element| element.namespace == Namespace::Svg && element.name == "svg")
     }
 
-    fn replaced(self) -> bool {
+    fn replaced(self, style: &Style) -> bool {
         matches!(self.name(), "img" | "canvas" | "video" | "audio" | "iframe")
             || self.svg_root().is_some()
+            || style.replaced_by.is_some()
     }
 
     // the node whose own state, such as a control value or focus, belongs to the box
@@ -1987,7 +1988,10 @@ impl<'a> Subject<'a> {
             return items;
         }
         // canvas, video and audio children are fallback content for agents that cannot show them
-        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video" | "audio") {
+        if self.svg_root().is_some()
+            || matches!(self.name(), "canvas" | "video" | "audio")
+            || stylesheet.replaces_content(self.document, self.node, state)
+        {
             return items;
         }
         let generated_box = |pseudo: PseudoElement, content: &'a Option<String>| {
@@ -2061,7 +2065,10 @@ impl<'a> Subject<'a> {
             self.content_children(node, content).for_each(visit);
             return;
         }
-        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video" | "audio") {
+        if self.svg_root().is_some()
+            || matches!(self.name(), "canvas" | "video" | "audio")
+            || stylesheet.replaces_content(self.document, self.node, state)
+        {
             return;
         }
         if let Some(content) = generated[0].as_deref() {
@@ -2392,7 +2399,11 @@ struct GridItem<'a> {
 impl GridItem<'_> {
     // a picture keeps its own size in an area that other boxes fill
     fn stretches(&self, axis: usize) -> bool {
-        self.style.stretches(axis) && !self.source.subject().is_some_and(Subject::replaced)
+        self.style.stretches(axis)
+            && !self
+                .source
+                .subject()
+                .is_some_and(|node| node.replaced(&self.style))
     }
 }
 
@@ -10667,7 +10678,9 @@ fn layout_element_with_clamp(
     };
     // a limit on the height of a picture reaches its auto width through its ratio
     let carried = |width: f32| match style.aspect_ratio {
-        Some(ratio) if node.replaced() => width.min(max_height * ratio).max(min_height * ratio),
+        Some(ratio) if node.replaced(style) => {
+            width.min(max_height * ratio).max(min_height * ratio)
+        }
         _ => width,
     };
     let specified_width = style
@@ -11039,7 +11052,7 @@ fn layout_element_with_clamp(
             ..descendant_block
         }
     };
-    if !node.replaced()
+    if !node.replaced(style)
         && (matches!(
             style.display,
             Display::Flex
@@ -13766,7 +13779,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 // height it is stretched to
                 if row
                     && !vertical
-                    && (!minimum || child.replaced())
+                    && (!minimum || child.replaced(&item.style))
                     && let Some(ratio) = item.style.aspect_ratio
                     && let Some(room) = available_cross.filter(|_| fills_container(item))
                 {
@@ -13915,7 +13928,10 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 && item.style.stretches(0)
                 && resolve_height(item.style.height, available_cross, item.font_size).is_none()
                 && !(available_cross.is_some() && fills_container(item))
-                && item.source.subject().is_some_and(Subject::replaced) =>
+                && item
+                    .source
+                    .subject()
+                    .is_some_and(|node| node.replaced(&item.style)) =>
             {
                 let ratio = item.style.aspect_ratio.unwrap_or(1.0);
                 let most = resolve_height(item.style.max_height, available_cross, item.font_size)
@@ -26306,7 +26322,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     };
     if minimum
         && !definite
-        && node.replaced()
+        && node.replaced(&style)
         && (style.width.has_percent() || style.max_width.has_percent())
     {
         return extras + bounded(0.0);
@@ -26344,7 +26360,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             };
             Some((height_content * ratio).max(0.0))
         });
-    if node.replaced()
+    if node.replaced(&style)
         && let Some(width) = aspect_ratio_width
     {
         return extras + bounded(width);
@@ -29271,7 +29287,7 @@ impl BidiBuilder {
                 | Display::InlineGrid
                 | Display::InlineTable
                 | Display::Ruby
-        ) || node.replaced()
+        ) || node.replaced(&style)
         {
             self.push_atomic();
             return;
@@ -29925,7 +29941,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             | Display::InlineGrid
             | Display::InlineTable
             | Display::Ruby
-    ) || input.node.replaced()
+    ) || input.node.replaced(&style)
         || matches!(
             input.node.name(),
             "input" | "select" | "textarea" | "button" | "meter" | "progress"
@@ -31487,7 +31503,7 @@ fn append_atomic(
     let outer_height = laid_out.rect.height + laid_out.margin.top + laid_out.margin.bottom;
     let control = matches!(node.name(), "input" | "textarea" | "select" | "button");
     let clipped = style.display == Display::InlineBlock && style.overflow.clips() && !control;
-    let baseline = (!clipped && !node.replaced())
+    let baseline = (!clipped && !node.replaced(style))
         .then(|| match style.display {
             Display::InlineBlock => last_baseline(&laid_out),
             _ => first_baseline(&laid_out),
@@ -33231,6 +33247,7 @@ struct FlowTopInfo {
 // border, padding and height decide the rest
 fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
     node.own().is_some()
+        && style.replaced_by.is_none()
         && !establishes_formatting_context(style)
         && !(style.display == Display::ListItem && style.list_inside)
         && node.document.document_element() != Some(node.node)

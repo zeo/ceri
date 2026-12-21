@@ -6104,9 +6104,9 @@ fn unsized_markers(
     let mut sources = Vec::new();
     let mut stack = vec![layout];
     while let Some(layout) = stack.pop() {
-        if matches!(layout.tag.as_str(), "::marker" | "::picture")
-            && let Some(crate::css::LayerImage::Url(source)) =
-                layout.backgrounds.first().map(|layer| &layer.image)
+        if let Some(layer) = layout.backgrounds.first()
+            && (layer.replaces || matches!(layout.tag.as_str(), "::marker" | "::picture"))
+            && let crate::css::LayerImage::Url(source) = &layer.image
             && !state.marker_images.contains_key(source)
         {
             sources.push(*source);
@@ -6146,7 +6146,12 @@ fn collect_image_sources<'a>(
             sources.push((layout, Some(source)));
         }
     }
-    if matches!(layout.tag.as_str(), "img" | "iframe") {
+    if matches!(layout.tag.as_str(), "img" | "iframe")
+        && !layout
+            .backgrounds
+            .first()
+            .is_some_and(|layer| layer.replaces)
+    {
         sources.push((layout, None));
     }
     for child in &layout.children {
@@ -21535,6 +21540,55 @@ c</pre>
         assert_eq!(marker.rect.height, 40.0);
         assert!(lists[0].rect.height > 40.0);
         assert_eq!(lists[1].rect.height, 20.0);
+    }
+
+    #[test]
+    fn a_picture_in_the_content_of_an_element_replaces_what_it_holds() {
+        let (_, layout, canvas) = image_page(
+            "<style>body { margin: 0 } .r { content: url(/rgb8.png) } .w { width: 26px } \
+             .p { padding: 5px; background: rgb(1, 2, 3) } \
+             .gone { content: url(/missing.png) } .two { content: 'a' url(/rgb8.png) }</style>\
+             <main class=r>text</main><section class='r w'><b>text</b></section>\
+             <article class=gone>text</article><nav class='r p'>text</nav><aside class=two>stays</aside><img class=r src=x>\
+             <canvas class=r width=30 height=20></canvas><h1 style='margin: 6px 0' class=gone></h1>\
+             <h2 style='margin: 0'>x</h2>",
+            200.0,
+            100.0,
+        );
+        let size = |tag| {
+            let found = find_box(&layout.root, tag).unwrap_or_else(|| panic!("{tag}"));
+            assert!(found.text.is_empty() && found.children.is_empty(), "{tag}");
+            (found.rect.width, found.rect.height)
+        };
+        assert_eq!(size("main"), (13.0, 7.0));
+        assert_eq!(size("section"), (26.0, 14.0));
+        assert_eq!(size("article"), (0.0, 0.0));
+        assert_eq!(size("img"), (13.0, 7.0));
+        assert_eq!(size("canvas"), (30.0, 20.0));
+        let top = |tag| find_box(&layout.root, tag).unwrap().rect.y;
+        assert_eq!(top("h2") - top("h1"), 6.0);
+        assert_eq!(size("nav"), (23.0, 17.0));
+        let nav = find_box(&layout.root, "nav").unwrap().rect.y as u32;
+        assert_eq!(pixel_at(&canvas, 1, nav + 1), [1, 2, 3, 255]);
+        assert_eq!(pixel_at(&canvas, 7, nav + 8), fixture_color(2, 3));
+        assert!(find_box(&layout.root, "aside").unwrap().rect.height > 14.0);
+        assert_eq!(pixel_at(&canvas, 2, 3), fixture_color(2, 3));
+        let image = find_box(&layout.root, "img").unwrap().rect;
+        let (x, y) = (image.x.round() as u32, image.y.round() as u32);
+        assert_eq!(pixel_at(&canvas, x + 2, y + 3), fixture_color(2, 3));
+    }
+
+    #[test]
+    fn a_shadow_sheet_replaces_the_content_of_its_elements() {
+        let (_, layout, _) = image_page(
+            "<style>body { margin: 0 }</style><section><template shadowrootmode=open>\
+             <style>main { content: url(/rgb8.png) }</style><main>text</main></template></section>",
+            200.0,
+            100.0,
+        );
+        let main = find_box(&layout.root, "main").unwrap();
+        assert!(main.text.is_empty() && main.children.is_empty());
+        assert_eq!((main.rect.width, main.rect.height), (13.0, 7.0));
     }
 
     #[test]

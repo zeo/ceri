@@ -12999,6 +12999,7 @@ fn color_area(layout_box: &LayoutBox, outer: Shape, surface: Shape) -> Shape {
     layout_box
         .backgrounds
         .last()
+        .filter(|layer| !layer.replaces)
         .map_or(outer, |layer| layer_areas(layer, outer, surface).1)
 }
 
@@ -14788,6 +14789,8 @@ fn background_placement(
         BackgroundSize::Cover | BackgroundSize::Contain => {
             fitted(background.size == BackgroundSize::Cover)
         }
+        BackgroundSize::ScaleDown if fitted(false).0 > auto.0 => auto,
+        BackgroundSize::ScaleDown => fitted(false),
         BackgroundSize::Explicit(width, height) => {
             let width = width.resolve(area.width, font_size);
             let height = height.resolve(area.height, font_size);
@@ -16873,6 +16876,7 @@ mod tests {
             origin: crate::css::MaskBox::BorderBox,
             mask_insets: None,
             attachment: crate::css::Attachment::Scroll,
+            replaces: false,
         };
         let ratio = crate::image::parse_svg(r#"<svg viewBox="0 0 40 20"></svg>"#).expect("svg");
         let sized = Image::new(40, 20);
@@ -16889,6 +16893,14 @@ mod tests {
         assert_eq!(
             place(200.0, 50.0, &ratio, BackgroundSize::Auto),
             (100.0, 50.0)
+        );
+        assert_eq!(
+            place(200.0, 50.0, &sized, BackgroundSize::ScaleDown),
+            place(200.0, 50.0, &sized, BackgroundSize::Auto)
+        );
+        assert_eq!(
+            place(20.0, 50.0, &sized, BackgroundSize::ScaleDown),
+            place(20.0, 50.0, &sized, BackgroundSize::Contain)
         );
         assert_eq!(
             place(50.0, 200.0, &ratio, BackgroundSize::Auto),

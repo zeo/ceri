@@ -5202,6 +5202,8 @@ pub(crate) struct BackgroundLayer {
     // content-box background from the padding box
     pub(crate) mask_insets: Option<Box<[f32; 4]>>,
     pub(crate) attachment: Attachment,
+    // the picture an element's content property shows in place of what it holds
+    pub(crate) replaces: bool,
 }
 
 // layer lists kept outside the copyable computed style
@@ -5271,6 +5273,7 @@ impl LayerList {
                     attachment: boxes.map_or(Attachment::Scroll, |boxes| {
                         cycled_layer(&boxes.attachments, index, Attachment::Scroll)
                     }),
+                    replaces: false,
                 })
             })
             .collect()
@@ -5317,6 +5320,7 @@ impl LayerList {
                 }),
                 mask_insets: None,
                 attachment: Attachment::Scroll,
+                replaces: false,
             })
             .collect()
     }
@@ -7645,6 +7649,7 @@ pub(crate) struct Style {
     pub(crate) aspect_ratio_auto: bool,
     // the size an image, a canvas or a video has by itself
     pub(crate) natural: Option<(f32, f32)>,
+    pub(crate) replaced_by: Option<LayerList>,
     pub object_fit: ObjectFit,
     // where object-fit places the picture, when not centred
     pub object_position: Option<(Length, Length)>,
@@ -7713,7 +7718,30 @@ impl Style {
     }
 
     pub(crate) fn layers(&self) -> Vec<BackgroundLayer> {
-        self.backgrounds.map(LayerList::layers).unwrap_or_default()
+        let mut layers = self.backgrounds.map(LayerList::layers).unwrap_or_default();
+        let picture = self
+            .replaced_by
+            .and_then(|image| image.layers().into_iter().next());
+        if let Some(picture) = picture {
+            let picture = BackgroundLayer {
+                size: match self.object_fit {
+                    ObjectFit::Fill => picture.size,
+                    ObjectFit::Contain => BackgroundSize::Contain,
+                    ObjectFit::ScaleDown => BackgroundSize::ScaleDown,
+                    ObjectFit::Cover => BackgroundSize::Cover,
+                    ObjectFit::None => BackgroundSize::Auto,
+                },
+                position: self
+                    .object_position
+                    .unwrap_or((Length::Percent(50.0), Length::Percent(50.0))),
+                clip: MaskBox::ContentBox,
+                origin: MaskBox::ContentBox,
+                replaces: true,
+                ..picture
+            };
+            layers.insert(0, picture);
+        }
+        layers
     }
 
     pub(crate) fn mask_layers(&self) -> Vec<BackgroundLayer> {
@@ -7734,6 +7762,7 @@ impl Style {
                 origin: MaskBox::BorderBox,
                 mask_insets: None,
                 attachment: Attachment::Scroll,
+                replaces: false,
             }];
         }
         Vec::new()
@@ -7776,6 +7805,8 @@ pub(crate) enum BackgroundSize {
     Auto,
     Cover,
     Contain,
+    // the smaller of auto and contain, which only object-fit names
+    ScaleDown,
     // an auto side keeps the image's ratio
     Explicit(Length, Length),
 }
@@ -7990,6 +8021,7 @@ impl Style {
             aspect_ratio: None,
             aspect_ratio_auto: true,
             natural: None,
+            replaced_by: None,
             object_fit: ObjectFit::Fill,
             object_position: None,
             transform: None,
@@ -8093,6 +8125,7 @@ pub struct Stylesheet {
     has_generated_content: bool,
     has_css_counters: bool,
     has_attr_functions: bool,
+    has_replacing_content: bool,
     has_registered_properties: bool,
     has_scroll_timelines: bool,
     registered_properties: BTreeMap<String, PropertyRegistration>,
@@ -8108,6 +8141,8 @@ pub struct Stylesheet {
     media: Vec<Rc<crate::media::MediaQueryList>>,
     // shadow root style elements, by their text
     shadow_sheets: RefCell<HashMap<String, Rc<Stylesheet>>>,
+    // set by parsing a shadow sheet, which the cascade of every element it styles does first
+    shadow_replaces_content: std::cell::Cell<bool>,
     // the sheets that links inside shadow trees loaded, each with the root of its tree
     tree_links: Vec<(NodeId, String)>,
     // whether a selector reads text nodes or the style attribute, which change without the
@@ -10689,6 +10724,16 @@ impl Stylesheet {
                     && contains_ascii_ci(&declaration.value, b"attr(")
             })
         });
+        let has_replacing_content = rules.iter().any(|rule| {
+            rule.declarations.iter().any(|declaration| {
+                declaration.property == "content" && may_be_image(&declaration.value)
+            }) && rule.selectors.iter().any(|selector| {
+                selector
+                    .parts
+                    .last()
+                    .is_some_and(|part| part.compound.pseudo_element.is_none())
+            })
+        });
         let has_registered_properties = !registered_properties.is_empty();
         let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
@@ -10722,10 +10767,12 @@ impl Stylesheet {
             has_generated_content,
             has_css_counters,
             has_attr_functions,
+            has_replacing_content,
             has_registered_properties,
             has_scroll_timelines,
             registered_properties,
             shadow_sheets: RefCell::default(),
+            shadow_replaces_content: std::cell::Cell::default(),
             tree_links: Vec::new(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
@@ -12469,6 +12516,46 @@ impl Stylesheet {
         }
     }
 
+    fn may_replace_content(&self, document: &Document, node: NodeId) -> bool {
+        let Some(element) = document.element(node) else {
+            return false;
+        };
+        (self.has_replacing_content
+            || self.shadow_replaces_content.get()
+            || element
+                .attr("style")
+                .is_some_and(|style| contains_ascii_ci(style, b"content") && may_be_image(style)))
+            // chromium keeps the boxes of these whatever their content says
+            && !matches!(
+                element.name.as_str(),
+                "canvas"
+                    | "input"
+                    | "button"
+                    | "textarea"
+                    | "select"
+                    | "iframe"
+                    | "object"
+                    | "embed"
+                    | "fieldset"
+                    | "svg"
+            )
+    }
+
+    // whether an element shows a picture in place of what it holds
+    pub(crate) fn replaces_content(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
+        self.may_replace_content(document, node)
+            && replacing_image(
+                &self.cascaded_values(document, node, None, state),
+                inherited_custom_map(state, document, node).map(|map| &**map),
+            )
+            .is_some()
+    }
+
     pub(crate) fn may_have_generated_content(
         &self,
         document: &Document,
@@ -12621,6 +12708,8 @@ impl Stylesheet {
             && !has_active_scroll_timelines()
             && !self.has_attr_functions
             && !inline_has_attr
+            && !(own.is_some_and(|node| self.may_replace_content(context.document, node))
+                && cascaded.get("content").is_some())
             && own.is_none_or(|node| {
                 let sized_media = !context.state.image_sizes.is_empty()
                     && matches!(name, "img" | "canvas" | "video")
@@ -13283,6 +13372,25 @@ impl Stylesheet {
             }
             let default = natural.ratio.is_none().then_some((300.0, 150.0));
             style.natural = natural.size.or(default);
+        }
+        if let Some(node) = own
+            && self.may_replace_content(document, node)
+            && let Some((image, source, resolution)) =
+                replacing_image(cascaded, Some(custom_properties))
+        {
+            let natural = state.marker_images.get(&source).copied().flatten();
+            let natural = natural.unwrap_or(crate::image::Natural::of((0, 0)));
+            if let Some(ratio) = natural.ratio
+                && (style.aspect_ratio_auto || style.aspect_ratio.is_none())
+            {
+                style.aspect_ratio = Some(ratio);
+            }
+            let default = natural.ratio.is_none().then_some((300.0, 150.0));
+            let size = natural.size;
+            style.natural = size
+                .map(|(width, height)| (width / resolution, height / resolution))
+                .or(default);
+            style.replaced_by = Some(image);
         }
         // an outer svg takes its natural ratio from the viewBox, and without one an auto side
         // takes the default 300 by 150
@@ -14513,6 +14621,9 @@ impl Stylesheet {
             return Some(sheet.clone());
         }
         let sheet = Rc::new(Stylesheet::parse_recovering(&text).0);
+        if sheet.has_replacing_content {
+            self.shadow_replaces_content.set(true);
+        }
         sheets.insert(text, sheet.clone());
         Some(sheet)
     }
@@ -20901,6 +21012,28 @@ pub(crate) fn content_pieces(content: &str) -> impl Iterator<Item = ContentPiece
                     .map(ContentPiece::Picture)
             }
         })
+}
+
+fn may_be_image(value: &str) -> bool {
+    [&b"url("[..], b"image-set(", b"var("]
+        .iter()
+        .any(|name| contains_ascii_ci(value, name))
+}
+
+// the one picture an element's content names, which more than one or any text leaves alone
+fn replacing_image(
+    values: &Cascade,
+    custom_properties: Option<&BTreeMap<String, String>>,
+) -> Option<(LayerList, crate::image::ImageSource, f32)> {
+    let (_, _, raw) = values.get("content")?;
+    let empty = BTreeMap::new();
+    let resolved = resolve_custom_value(raw, custom_properties.unwrap_or(&empty))?;
+    let image = whole_image("content", strip_content_alt_text(resolved.trim()))??;
+    let layer = image.layers().into_iter().next()?;
+    match layer.image {
+        LayerImage::Url(source) => Some((image, source, layer.resolution)),
+        _ => None,
+    }
 }
 
 // a picture in content is a box of its own size, or one it takes as a replaced element would
