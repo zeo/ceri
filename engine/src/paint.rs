@@ -14110,8 +14110,27 @@ fn paint_captions(
     let mut bottom = floor;
     // text over the translucent band takes grayscale antialiasing, as chromium gives it
     let opaque = std::mem::replace(&mut canvas.opaque, false);
-    for line in lines.iter().rev() {
-        let width = fonts.measure(line, stack, size, crate::font::FontStyle::NORMAL);
+    let measure = |text: &str| fonts.measure(text, stack, size, crate::font::FontStyle::NORMAL);
+    // a line wider than the box breaks between words, as the cue box wraps it
+    let mut wrapped: Vec<String> = Vec::new();
+    for line in lines {
+        let mut current = String::new();
+        for word in line.split(' ') {
+            let joined = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if !current.is_empty() && measure(&joined) > content.width {
+                wrapped.push(std::mem::replace(&mut current, word.to_string()));
+            } else {
+                current = joined;
+            }
+        }
+        wrapped.push(current);
+    }
+    for line in wrapped.iter().rev() {
+        let width = measure(line);
         let x = content.x + (content.width - width) / 2.0;
         let top = bottom - band;
         let back = Rect {
@@ -16768,6 +16787,27 @@ mod tests {
             edge_colors(Color::opaque(255, 0, 0)).0,
             Color::opaque(255, 0, 0)
         );
+    }
+
+    #[test]
+    fn a_caption_wider_than_its_video_wraps_onto_a_second_band() {
+        let content = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let banded_rows = |lines: &[String]| {
+            let mut canvas = Canvas::scaled(200.0, 100.0, 1.0, Color::WHITE);
+            paint_captions(&mut canvas, content, 100.0, lines, 1.0, None);
+            let rgba = canvas.rgba_pixels();
+            (0..100)
+                .filter(|&y| (0..200).any(|x| rgba[(y * 200 + x) * 4] < 100))
+                .count()
+        };
+        let short = banded_rows(&["short words".to_string()]);
+        let long = banded_rows(&["many short words ".repeat(4).trim().to_string()]);
+        assert_eq!((short, long), (6, 12));
     }
 
     #[test]
