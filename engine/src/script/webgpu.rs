@@ -2814,6 +2814,7 @@ impl ScriptRuntime {
                     node: *node,
                     image,
                     background: None,
+                    captions: None,
                 })
             })
             .collect()

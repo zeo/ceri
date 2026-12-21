@@ -903,6 +903,7 @@ impl ScriptRuntime {
                     node: *node,
                     image: context.snapshot.clone()?,
                     background: None,
+                    captions: None,
                 })
             })
             .collect()

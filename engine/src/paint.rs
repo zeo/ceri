@@ -8518,7 +8518,10 @@ pub(crate) fn damage(
         let kept = old_layers.iter().any(|before| {
             same(before, after) && std::sync::Arc::ptr_eq(&before.image, &after.image)
         });
-        if !kept && !shown {
+        let captioned = old_layers
+            .iter()
+            .any(|before| same(before, after) && before.captions == after.captions);
+        if (!kept && !shown) || !captioned {
             redrawn.push(after.node);
         }
     }
@@ -11863,6 +11866,9 @@ fn paint_box_surface_with_runs(
                 nearest: layout_box.pixelated,
             },
         );
+        if let Some(captions) = &layer.captions {
+            paint_captions(canvas, content, captions, opacity, content_clip);
+        }
     }
     #[cfg(feature = "media")]
     if let Some(control @ ControlPaint::Media(_)) = layout_box.control {
@@ -12475,6 +12481,9 @@ fn paint_box_surface_multi(
                     nearest: layout_box.pixelated,
                 },
             );
+            if let Some(captions) = &layer.captions {
+                paint_captions(canvas, content, captions, opacity, Some(clip));
+            }
         }
     }
     #[cfg(feature = "media")]
@@ -14042,6 +14051,66 @@ fn paint_media_controls(
         };
         paint_text(canvas, &run, clip, (0.0, 0.0));
     }
+}
+
+// caption lines stack up from the bottom of a video's content box, each centered on a dark band,
+// at a font size of 5% of the box height as chromium draws them
+fn paint_captions(
+    canvas: &mut Canvas,
+    content: Rect,
+    lines: &[String],
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    let size = content.height * 0.05;
+    let stack = crate::font::intern_font_stack("sans-serif");
+    let fonts = crate::font::active_fonts();
+    let ascent = fonts.ascent(stack, size);
+    let descent = fonts.descent(stack, size);
+    let band = (size * 1.2).ceil();
+    let mut bottom = content.y + content.height;
+    // text over the translucent band takes grayscale antialiasing, as chromium gives it
+    let opaque = std::mem::replace(&mut canvas.opaque, false);
+    for line in lines.iter().rev() {
+        let width = fonts.measure(line, stack, size, crate::font::FontStyle::NORMAL);
+        let x = content.x + (content.width - width) / 2.0;
+        let top = bottom - band;
+        let back = Rect {
+            x,
+            y: top,
+            width,
+            height: band,
+        };
+        if let Some(area) = intersect_clip(clip, back) {
+            canvas.fill_shape(
+                Shape::square(area),
+                &Paint::Solid(Color::rgba(0, 0, 0, 191).scale_alpha(opacity)),
+                clip,
+            );
+        }
+        let run = TextRun {
+            text: line.clone(),
+            x,
+            y: top + (band - ascent - descent) / 2.0,
+            width,
+            font_size: size,
+            letter_spacing: 0.0,
+            font_stack: stack,
+            color: Color::WHITE.scale_alpha(opacity),
+            font: crate::font::FontStyle::NORMAL,
+            node: None,
+            node_offset: 0,
+            source_len: 0,
+            rtl: false,
+            writing_mode: crate::css::WritingMode::HorizontalTb,
+            text_orientation: crate::css::TextOrientation::Mixed,
+            decoration: Default::default(),
+            relative_y: 0.0,
+        };
+        paint_text(canvas, &run, clip, (0.0, 0.0));
+        bottom = top;
+    }
+    canvas.opaque = opaque;
 }
 
 // a triangle from an apex to a base centered across the bar, built from one-pixel slabs whose
@@ -17438,6 +17507,7 @@ mod tests {
             node: document.find_element_by_id(id).expect("canvas"),
             image: image.clone(),
             background: None,
+            captions: None,
         };
         let (red, blue, green) = (filled(220), filled(30), filled(120));
         let before = [layer("a", &red), layer("b", &blue), layer("c", &green)];

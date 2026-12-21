@@ -554,6 +554,8 @@ pub(crate) struct ImageLayer {
     pub(crate) image: std::sync::Arc<Image>,
     // the CSS background url this decodes, rather than the element's own content
     pub(crate) background: Option<crate::image::ImageSource>,
+    // a video's caption lines, top to bottom, drawn over its picture
+    pub(crate) captions: Option<std::sync::Arc<[String]>>,
 }
 
 impl PartialEq for ImageLayer {
@@ -561,6 +563,7 @@ impl PartialEq for ImageLayer {
     fn eq(&self, other: &Self) -> bool {
         self.node == other.node
             && self.background == other.background
+            && self.captions == other.captions
             && (std::sync::Arc::ptr_eq(&self.image, &other.image) || self.image == other.image)
     }
 }

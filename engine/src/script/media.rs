@@ -798,6 +798,16 @@ pub(super) enum Cue {
     TextCues,
 }
 
+fn plain_text(markup: &[vtt::Markup]) -> String {
+    markup
+        .iter()
+        .map(|part| match part {
+            vtt::Markup::Text(text) => text.clone(),
+            vtt::Markup::Element { children, .. } => plain_text(children),
+        })
+        .collect()
+}
+
 fn is_media(document: &Document, node: NodeId) -> bool {
     document.element(node).is_some_and(|element| {
         matches!(element.name.as_str(), "video" | "audio") && element.namespace == Namespace::Html
@@ -1110,9 +1120,50 @@ impl ScriptRuntime {
                     node: *node,
                     image: element.frame.as_ref()?.image(),
                     background: None,
+                    captions: self.captions(*node),
                 })
             })
             .collect()
+    }
+
+    // the lines of the active cues of showing subtitles and captions, the first cue lowest
+    fn captions(&self, node: NodeId) -> Option<std::sync::Arc<[String]>> {
+        let document = self.document.borrow();
+        let mut tracks = self
+            .media
+            .track_elements
+            .iter()
+            .filter(|(element, _)| document.parent(**element) == Some(node))
+            .filter_map(|(element, track)| {
+                let ObjectClass::EventTarget(id) = track.borrow().class else {
+                    return None;
+                };
+                let data = self.media.tracks.get(&id)?;
+                let kind = document.attribute(*element, "kind").unwrap_or("subtitles");
+                let shown = data.mode == "showing"
+                    && !matches!(
+                        kind.to_ascii_lowercase().as_str(),
+                        "chapters" | "metadata" | "descriptions"
+                    );
+                shown.then(|| (document.index_in_parent(*element), data))
+            })
+            .collect::<Vec<_>>();
+        tracks.sort_by_key(|(index, _)| *index);
+        let mut lines = Vec::new();
+        for (_, data) in tracks {
+            for cue in &data.active {
+                let Some(Value::String(text)) = cue.borrow().get("text").cloned() else {
+                    continue;
+                };
+                let mut cue_lines = Vec::new();
+                for line in plain_text(&vtt::markup(text.as_ref())).lines() {
+                    cue_lines.push(line.to_string());
+                }
+                cue_lines.extend(lines);
+                lines = cue_lines;
+            }
+        }
+        (!lines.is_empty()).then(|| lines.into())
     }
 
     // the size a video lays out at when CSS gives it none

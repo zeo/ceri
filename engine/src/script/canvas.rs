@@ -2491,6 +2491,7 @@ impl ScriptRuntime {
                     node,
                     image: context.snapshot.clone()?,
                     background: None,
+                    captions: None,
                 })
             })
             .collect::<Vec<_>>();

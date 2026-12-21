@@ -10913,6 +10913,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn desktop_showing_captions_draw_over_the_video() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        let page = br#"<style>body{margin:0;background:#fff}video{width:480px;height:270px;background:#08f;display:block;margin:20px}</style><video id="v" src="/clip.mp4"><track kind="captions" src="/c.vtt" default></video><video id="w" src="/clip.mp4" style="width:960px;height:360px"><track kind="captions" src="/c.vtt" default></video><script>
+            let seeked = 0;
+            for (const v of document.querySelectorAll('video')) {
+                v.onseeked = () => { if (++seeked == 2) console.log('ready'); };
+                v.onloadeddata = () => { v.currentTime = 0.5; };
+            }
+        </script>"#;
+        resources
+            .insert("/index.html", "text/html", page.to_vec())
+            .unwrap();
+        resources
+            .insert(
+                "/c.vtt",
+                "text/vtt",
+                b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello captions\n".to_vec(),
+            )
+            .unwrap();
+        resources
+            .insert(
+                "/clip.mp4",
+                "video/mp4",
+                include_bytes!("../tests/fixtures/fragmented.mp4").to_vec(),
+            )
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources))
+            .with_fonts(std::rc::Rc::new(crate::custom::system_font_set()));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut settled = 0;
+        while settled < 10 {
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+            if browser.console_logs().iter().any(|l| l == "ready") {
+                settled += 1;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:?}",
+                browser.console_logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let canvas = browser
+            .paint(ceri_engine::Size {
+                width: 1280.0,
+                height: 720.0,
+            })
+            .unwrap();
+        let rgba = canvas.rgba_pixels();
+        let dark = |x: usize, y: usize| rgba[(y * 1280 + x) * 4..][..3].iter().all(|&c| c <= 70);
+        let white = |y: usize, from: usize, to: usize| {
+            (from..to).any(|x| rgba[(y * 1280 + x) * 4..][..3].iter().all(|&c| c >= 240))
+        };
+        // edge's bands: rows 648 to 669 under the 360px video and 273 to 289 under the 270px one
+        let band = |columns: std::ops::Range<usize>, rows: std::ops::Range<usize>| {
+            let hit = rows
+                .filter(|&y| columns.clone().any(|x| dark(x, y)))
+                .collect::<Vec<_>>();
+            (hit[0], hit[hit.len() - 1])
+        };
+        assert_eq!(band(446..555, 600..672), (648, 669));
+        assert_eq!(band(222..300, 240..292), (273, 289));
+        assert!(white(658, 446, 555) && white(282, 222, 300));
+        assert!(!dark(430, 658) && !dark(570, 658));
+    }
+
     fn play_media_page(resources: ceri_engine::ResourceBundle) -> (Vec<String>, f32) {
         use ceri_engine::{AudioDevice, AudioOutput, AudioRender, Browser};
         use std::{cell::RefCell, rc::Rc};

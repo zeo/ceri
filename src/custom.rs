@@ -1221,7 +1221,7 @@ fn app_icon_source(assets: &AssetOrigin) -> Option<Vec<u8>> {
     None
 }
 
-fn system_font_set() -> FontSet {
+pub(crate) fn system_font_set() -> FontSet {
     FontSet::from_source(Rc::new(SystemFonts::lazy()))
 }
 

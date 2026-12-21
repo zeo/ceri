@@ -4839,6 +4839,7 @@ impl Browser {
                         node,
                         image: Arc::new(image),
                         background,
+                        captions: None,
                     });
                 }
                 continue;
@@ -4862,6 +4863,7 @@ impl Browser {
                 node,
                 image,
                 background,
+                captions: None,
             });
         }
         if layout.images != images {
@@ -6057,6 +6059,7 @@ fn animated_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
                 node: layer.node,
                 image: animation.frame_at(now),
                 background: layer.background,
+                captions: None,
             });
         }
     }
