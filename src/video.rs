@@ -10689,6 +10689,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_media_source_switches_resolution_at_a_new_initialization_segment() {
+        if host_lacks_codecs() {
+            return;
+        }
+        let mut resources = ceri_engine::ResourceBundle::default();
+        // 0.4 s of red at 64x48, then a second initialization segment and 0.4 s of blue at 96x54
+        let page = r#"
+            <video id="v" muted></video>
+            <script>
+                const v = document.getElementById('v');
+                const bytes = new Uint8Array(FRAGMENTS);
+                const source = new MediaSource();
+                const ctx = document.createElement('canvas').getContext('2d');
+                function shown() {
+                    ctx.canvas.width = v.videoWidth;
+                    ctx.canvas.height = v.videoHeight;
+                    ctx.drawImage(v, 0, 0);
+                    const p = ctx.getImageData(5, 5, 1, 1).data;
+                    return [v.currentTime, v.videoWidth, v.videoHeight, p[2] > p[0] ? 'blue' : 'red'];
+                }
+                source.addEventListener('sourceopen', () => {
+                    const sb = source.addSourceBuffer('video/mp4; codecs="avc1.42C00A"');
+                    let part = 0;
+                    sb.onerror = () => console.log('append error');
+                    sb.onupdateend = () => {
+                        if (++part === 1) {
+                            sb.appendBuffer(bytes.subarray(1587));
+                        } else {
+                            console.log('buffered:' + [sb.buffered.length, sb.buffered.end(0)]);
+                            source.endOfStream();
+                        }
+                    };
+                    sb.appendBuffer(bytes.subarray(0, 1587));
+                });
+                v.onloadeddata = () => {
+                    console.log('first:' + shown());
+                    v.play();
+                };
+                v.onended = () => console.log('ended:' + shown());
+                v.onerror = () => console.log('video error');
+                v.src = URL.createObjectURL(source);
+            </script>"#
+            .replace("FRAGMENTS", &format!("{:?}", include_bytes!("../tests/fixtures/switch.mp4")));
+        resources
+            .insert("/index.html", "text/html", page.into_bytes())
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+            let logs = browser.console_logs();
+            if logs
+                .iter()
+                .any(|s| s.starts_with("ended:") || s.contains("error"))
+            {
+                assert_eq!(
+                    logs,
+                    [
+                        "buffered:1,0.8",
+                        "first:0,64,48,red",
+                        "ended:0.8,96,54,blue"
+                    ]
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream stalled: {logs:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn play_split_stream(script: &str) -> (Vec<String>, f32) {
         play_tracks(
             script,

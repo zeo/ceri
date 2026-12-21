@@ -621,7 +621,9 @@ impl MediaElement {
         let mut drop_track = false;
         if let Some(track) = &self.track {
             let mut state = track.lock();
+            // the size the reader opened with stands until its frames say otherwise
             if let (Some(info), Some(Ok(video))) = (&mut self.info, state.opened.as_ref())
+                && self.frame.is_none()
                 && (info.width, info.height) != (video.width, video.height)
                 && video.width != 0
             {
@@ -638,6 +640,16 @@ impl MediaElement {
                     if (!stalled || self.shown)
                         && let Some((at, picture)) = state.take_frame(time, !self.shown)
                     {
+                        // a stream that switches resolution reports it as its frames arrive
+                        let image = picture.image();
+                        if let Some(info) = &mut self.info
+                            && image.width != 0
+                            && (info.width, info.height) != (image.width, image.height)
+                        {
+                            info.width = image.width;
+                            info.height = image.height;
+                            step.cues.push(Cue::Event("resize"));
+                        }
                         self.frame = Some(picture);
                         self.frame_time = at;
                         self.shown = true;

@@ -209,6 +209,9 @@ impl Tracks {
 struct SampleBuffer {
     video_config: Option<VideoDecoderConfig>,
     video_chunks: Vec<EncodedVideoChunk>,
+    // each initialization segment's video configuration, and which one each keyframe starts
+    video_configs: Vec<VideoDecoderConfig>,
+    key_configs: HashMap<i64, usize>,
     audio_config: Option<AudioDecoderConfig>,
     audio_chunks: Vec<EncodedAudioChunk>,
 }
@@ -343,6 +346,16 @@ impl Segments {
         let video = self
             .video
             .remove(&mut media.video_chunks, start, end, video_sample);
+        if video {
+            let media = &mut *media;
+            let keys = media
+                .video_chunks
+                .iter()
+                .filter(|c| c.kind == EncodedChunkKind::Key)
+                .map(|c| c.timestamp_us)
+                .collect::<std::collections::HashSet<_>>();
+            media.key_configs.retain(|time, _| keys.contains(time));
+        }
         let audio = self
             .audio
             .remove(&mut media.audio_chunks, start, end, audio_sample);
@@ -379,13 +392,22 @@ impl Segments {
             }
         };
         if let Some(old) = &self.media {
-            let old = old.lock().unwrap_or_else(PoisonError::into_inner);
-            if old.video_config != video || old.audio_config != audio {
+            let mut old = old.lock().unwrap_or_else(PoisonError::into_inner);
+            if old.audio_config != audio || old.video_config.is_some() != video.is_some() {
                 return Err("segment changed decoder configuration".into());
+            }
+            // a quality switch: the next keyframe starts a decoder for the new configuration
+            if let Some(video) = video.filter(|video| old.video_config.as_ref() != Some(video)) {
+                if !old.video_configs.contains(&video) {
+                    old.video_configs.push(video.clone());
+                }
+                old.video_config = Some(video);
+                self.video_tail = None;
             }
         } else {
             self.layout = Some(layout);
             self.media = Some(Arc::new(Mutex::new(SampleBuffer {
+                video_configs: video.clone().into_iter().collect(),
                 video_config: video,
                 audio_config: audio,
                 ..SampleBuffer::default()
@@ -438,6 +460,11 @@ impl Segments {
             > MAX_DEMUX_SAMPLES
         {
             return Err("too many buffered samples".into());
+        }
+        if let Some(config) = media.current_config() {
+            for chunk in video.iter().filter(|c| c.kind == EncodedChunkKind::Key) {
+                media.key_configs.insert(chunk.timestamp_us, config);
+            }
         }
         let picture = self
             .video
@@ -598,17 +625,18 @@ impl Segments {
             .map(|config| {
                 let decoder = decoder.clone();
                 let media = media.clone();
+                let index = configs.current_config().unwrap_or(0);
                 Track::from_reader(waker.clone(), move || {
                     let info = MediaInfo {
                         width: config.coded_width.unwrap_or(0),
                         height: config.coded_height.unwrap_or(0),
                         duration: f64::INFINITY,
                     };
-                    Ok(Box::new(Packets::new(
-                        media,
-                        info,
-                        decoder.open_video_decoder(&config)?,
-                    )))
+                    let mut packets =
+                        Packets::new(media, info, decoder.open_video_decoder(&config)?);
+                    packets.opener = Some(decoder);
+                    packets.config = index;
+                    Ok(Box::new(packets))
                 })
             });
         let sound = configs.audio_config.clone().map(|config| {
@@ -637,6 +665,16 @@ struct Packets<I, D: ?Sized, F> {
     next: usize,
     audio_end: Option<f64>,
     output: VecDeque<F>,
+    // reopens the video decoder where a keyframe starts another configuration
+    opener: Option<Arc<dyn MediaDecoder>>,
+    config: usize,
+}
+
+impl SampleBuffer {
+    fn current_config(&self) -> Option<usize> {
+        let current = self.video_config.as_ref()?;
+        self.video_configs.iter().position(|c| c == current)
+    }
 }
 
 impl<I, D: ?Sized, F> Packets<I, D, F> {
@@ -648,6 +686,8 @@ impl<I, D: ?Sized, F> Packets<I, D, F> {
             next: 0,
             audio_end: None,
             output: VecDeque::new(),
+            opener: None,
+            config: 0,
         }
     }
 
@@ -674,6 +714,26 @@ impl VideoReader for Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFram
                 self.output.extend(self.decoder.flush()?);
                 break;
             };
+            if chunk.kind == EncodedChunkKind::Key
+                && let Some(opener) = &self.opener
+            {
+                let switch = {
+                    let media = self.media();
+                    media
+                        .key_configs
+                        .get(&chunk.timestamp_us)
+                        .filter(|&&config| config != self.config)
+                        .map(|&config| (config, media.video_configs[config].clone()))
+                };
+                if let Some((index, config)) = switch {
+                    let opener = opener.clone();
+                    self.output.extend(self.decoder.flush()?);
+                    self.decoder = opener.open_video_decoder(&config)?;
+                    self.info.width = config.coded_width.unwrap_or(self.info.width);
+                    self.info.height = config.coded_height.unwrap_or(self.info.height);
+                    self.config = index;
+                }
+            }
             self.next += 1;
             self.output.extend(self.decoder.decode(&chunk)?);
         }
@@ -861,6 +921,30 @@ mod tests {
         assert!(cut.remove(0.6, 0.8));
         cut.append(&clip[2367..]).unwrap();
         assert_eq!(cut.buffered(false), [(0.0, 0.6)]);
+    }
+
+    #[test]
+    fn media_source_keeps_each_initialization_segments_configuration_for_its_keyframes() {
+        let clip = include_bytes!("../../../tests/fixtures/switch.mp4");
+        let mut segments = Segments::default();
+        segments.append(&clip[..1587]).unwrap();
+        segments.append(&clip[1587..]).unwrap();
+        assert_eq!(segments.buffered(false), [(0.0, 0.8)]);
+        let media = segments.media.unwrap();
+        let media = media.lock().unwrap();
+        let sizes = media
+            .video_configs
+            .iter()
+            .map(|c| (c.coded_width, c.coded_height))
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [(Some(64), Some(48)), (Some(96), Some(54))]);
+        let mut starts = media
+            .key_configs
+            .iter()
+            .map(|(&t, &c)| (t, c))
+            .collect::<Vec<_>>();
+        starts.sort();
+        assert_eq!(starts, [(0, 0), (400_000, 1)]);
     }
 
     #[test]
