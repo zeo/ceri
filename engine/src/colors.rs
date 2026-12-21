@@ -979,6 +979,22 @@ mod tests {
     }
 
     #[test]
+    fn contrast_color_takes_the_higher_contrast_of_white_and_black() {
+        let (white, black) = (Color::opaque(255, 255, 255), Color::opaque(0, 0, 0));
+        for (input, expected) in [
+            ("contrast-color(red)", black),
+            ("contrast-color(navy)", white),
+            ("contrast-color(#767676)", black),
+            ("contrast-color(#757575)", white),
+            ("contrast-color(rgb(0 0 255 / 50%))", white),
+            ("contrast-color(oklch(0.6 0.1 200))", black),
+        ] {
+            assert_eq!(crate::css::parse_color(input), Some(expected), "{input}");
+        }
+        assert_eq!(crate::css::parse_color("contrast-color(red max)"), None);
+    }
+
+    #[test]
     fn lab_spaces_and_their_mixes_land_where_chromium_draws_them() {
         // each expected color was read from a swatch edge drew in software
         let cases = [

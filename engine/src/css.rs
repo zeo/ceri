@@ -36664,6 +36664,28 @@ mod color5 {
         })
     }
 
+    // white or black, whichever has the higher WCAG contrast with the opaque color, black on
+    // a tie
+    fn parse_contrast_color(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
+        let color = parse_high(inner, current, depth + 1)?.to_srgb_gamut_mapped();
+        let linear = |channel: u8| {
+            let value = f64::from(channel) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance =
+            0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue);
+        let white = 1.05 / (luminance + 0.05) > (luminance + 0.05) / 0.05;
+        Some(HighColor::of_srgb(if white {
+            Color::opaque(255, 255, 255)
+        } else {
+            Color::opaque(0, 0, 0)
+        }))
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn parse_high(input: &str, current: Color, depth: usize) -> Option<HighColor> {
         if depth > MAX_COLOR_DEPTH {
@@ -36677,6 +36699,7 @@ mod color5 {
         let name = name_raw.to_ascii_lowercase();
         match name.as_str() {
             "light-dark" => parse_light_dark(inner, current, depth),
+            "contrast-color" => parse_contrast_color(inner, current, depth),
             "color-mix" => parse_color_mix(inner, current, depth),
             "lab" => parse_lab_or_lch(ColorSpace::Lab, inner, current, depth),
             "lch" => parse_lab_or_lch(ColorSpace::Lch, inner, current, depth),
@@ -36774,6 +36797,7 @@ mod color5 {
             || name.eq_ignore_ascii_case("color")
             || name.eq_ignore_ascii_case("color-mix")
             || name.eq_ignore_ascii_case("light-dark")
+            || name.eq_ignore_ascii_case("contrast-color")
         {
             return true;
         }
