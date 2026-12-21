@@ -26734,6 +26734,16 @@ pub(crate) fn keyword_case(property: &str, value: &str) -> Option<String> {
         "transition-timing-function" | "animation-timing-function" => {
             "ease ease-in ease-in-out ease-out linear step-end step-start"
         }
+        // predefined counter styles are keywords, a page's own @counter-style names are not
+        "list-style-type" => {
+            let builtin = !matches!(
+                ListStyleType::parse(value)?,
+                ListStyleType::Custom(_) | ListStyleType::Literal(_)
+            );
+            return builtin
+                .then(|| value.to_ascii_lowercase())
+                .filter(|lower| lower != value);
+        }
         // a named color is a keyword too
         _ if (property.ends_with("color") || matches!(property, "fill" | "stroke"))
             && value.bytes().all(|byte| byte.is_ascii_alphabetic())
@@ -37444,6 +37454,8 @@ mod tests {
         };
         assert_eq!(declared("display", "Inline-Block"), "inline-block");
         assert_eq!(declared("color", "RED"), "red");
+        assert_eq!(declared("list-style-type", "Upper-Roman"), "upper-roman");
+        assert_eq!(declared("list-style-type", "MyStars"), "MyStars");
         assert_eq!(declared("background-color", "CurrentColor"), "currentcolor");
         assert_eq!(
             declared("text-rendering", "optimizeLegibility"),
