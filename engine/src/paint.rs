@@ -13083,7 +13083,7 @@ fn paint_box_text(
     }
     // a one-line field shows its text between its paddings
     let clip = match layout_box.control_insets.as_deref() {
-        Some((left, right)) if layout_box.tag == "input" => {
+        Some((left, right, _)) if layout_box.tag == "input" => {
             let area = Rect {
                 x: layout_box.rect.x + offset.0 + left,
                 y: layout_box.rect.y + offset.1,
@@ -13284,9 +13284,9 @@ fn paint_control_caret(
     let Some(value) = &layout_box.control_value else {
         return;
     };
-    if layout_box.control_insets.is_none() {
+    let Some(&(_, right, caret_color)) = layout_box.control_insets.as_deref() else {
         return;
-    }
+    };
     let caret = match layout_box.control_selection.as_deref() {
         Some(&(start, end, _)) if start != end => return,
         Some(&(start, _, _)) => start,
@@ -13296,10 +13296,7 @@ fn paint_control_caret(
         return;
     };
     // past text that fills the field, the caret stands on its edge
-    let edge = layout_box
-        .control_insets
-        .as_deref()
-        .map_or(f32::INFINITY, |(_, right)| layout_box.rect.right() - right);
+    let edge = layout_box.rect.right() - right;
     let x = x.min(edge - 1.0);
     fill_rect_optional(
         canvas,
@@ -13309,7 +13306,7 @@ fn paint_control_caret(
         crate::font::active_fonts()
             .content_height(run.font_stack, run.font_size)
             .max(1.0),
-        run.color,
+        caret_color,
         clip,
     );
 }
@@ -18332,7 +18329,7 @@ mod tests {
         focused.root.control_value = Some("A".to_string());
         focused.root.control_selection = Some(Box::new((0, 1, false)));
         focused.root.control_focused = true;
-        focused.root.control_insets = Some(Box::new((0.0, 0.0)));
+        focused.root.control_insets = Some(Box::new((0.0, 0.0, Color::BLACK)));
         let focused_canvas = paint(&focused);
         assert_ne!(
             focused_canvas.rgba_pixels(),
@@ -18362,6 +18359,12 @@ mod tests {
                 .0
                 .contains(&[198, 0, 20, 255])
         );
+        focused.root.control_selection = Some(Box::new((1, 1, false)));
+        let has_caret_green =
+            |canvas: &Canvas| (canvas.rgba_pixels().as_chunks::<4>().0).contains(&[0, 180, 0, 255]);
+        assert!(!has_caret_green(&paint(&focused)));
+        focused.root.control_insets = Some(Box::new((0.0, 0.0, Color::opaque(0, 180, 0))));
+        assert!(has_caret_green(&paint(&focused)));
 
         let path = std::env::temp_dir().join(format!("ceri-engine-{}.bmp", std::process::id()));
         canvas.write_bmp(&path).expect("bmp should write");
@@ -18471,7 +18474,7 @@ mod tests {
                 control_value: Some("ABCD".to_string()),
                 control_selection: Some(Box::new((2, 3, false))),
                 control_focused: true,
-                control_insets: Some(Box::new((0.0, 0.0))),
+                control_insets: Some(Box::new((0.0, 0.0, Color::WHITE))),
                 children: Vec::new(),
                 position: crate::css::Position::Static,
                 visual_offset: (0.0, 0.0),

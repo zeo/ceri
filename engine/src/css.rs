@@ -3787,6 +3787,7 @@ pub(crate) struct InheritedText {
     pub(crate) border_spacing: (f32, f32),
     pub(crate) caption_bottom: bool,
     pub(crate) accent_color: Option<Color>,
+    pub(crate) caret_color: Option<Color>,
     pub(crate) scrollbar_color: Option<(Color, Color)>,
     // -webkit-text-fill-color, which paints glyphs in place of color; none is currentcolor
     pub(crate) text_fill: Option<Color>,
@@ -3843,6 +3844,7 @@ impl Default for InheritedText {
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
             accent_color: None,
+            caret_color: None,
             scrollbar_color: None,
             text_fill: None,
             text_align: TextAlign::Start,
@@ -3945,6 +3947,7 @@ impl InheritedText {
             border_spacing,
             caption_bottom,
             accent_color,
+            caret_color,
             scrollbar_color,
             text_fill,
             text_align,
@@ -3998,6 +4001,7 @@ impl InheritedText {
             && *border_spacing == style.border_spacing
             && *caption_bottom == style.caption_bottom
             && *accent_color == style.accent_color
+            && *caret_color == style.caret_color
             && *scrollbar_color == style.scrollbar_color
             && *text_fill == style.text_fill
             && *space_collapse == style.space_collapse
@@ -4110,6 +4114,9 @@ impl InheritedText {
             self.decoration.shadows.hash(&mut h);
         }
         if let Some(c) = self.accent_color {
+            (c.red, c.green, c.blue, c.alpha).hash(&mut h);
+        }
+        if let Some(c) = self.caret_color {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
         }
         if !self.svg.is_default() && self.svg != crate::svg::Presentation::default() {
@@ -4235,6 +4242,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         border_spacing: style.border_spacing,
         caption_bottom: style.caption_bottom,
         accent_color: style.accent_color,
+        caret_color: style.caret_color,
         scrollbar_color: style.scrollbar_color,
         text_fill: style.text_fill,
         text_align: style.text_align,
@@ -7427,6 +7435,8 @@ pub(crate) struct Style {
     pub border_collapse: bool,
     // none is auto, the platform accent
     pub accent_color: Option<Color>,
+    // caret-color, none for auto and currentcolor
+    pub caret_color: Option<Color>,
     // appearance: none, which draws a control as a plain box
     pub appearance_none: bool,
     // field-sizing: content, which sizes a text control to the text it holds
@@ -7794,6 +7804,7 @@ impl Style {
             container_name: None,
             border_collapse: parent_text.border_collapse,
             accent_color: parent_text.accent_color,
+            caret_color: parent_text.caret_color,
             appearance_none: false,
             field_sizing_content: false,
             scroll_behavior_smooth: false,
@@ -13329,6 +13340,7 @@ impl Stylesheet {
             style.text_decoration.shadows = TextShadowList::default();
             style.shadows = None;
             style.accent_color = None;
+            style.caret_color = None;
             style.scrollbar_color = None;
             // images stay, gradients and other generated backgrounds go
             let pictured = cascaded.iter().any(|(property, (_, _, value))| {
@@ -24475,6 +24487,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "border-spacing" => style.border_spacing = from.border_spacing,
         "caption-side" => style.caption_bottom = from.caption_bottom,
         "accent-color" => style.accent_color = from.accent_color,
+        "caret-color" => style.caret_color = from.caret_color,
         "scrollbar-color" => style.scrollbar_color = from.scrollbar_color,
         "-webkit-text-fill-color" => style.text_fill = from.text_fill,
         "background-clip" => style.background_clip_text = from.background_clip_text,
@@ -25215,6 +25228,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "white-space",
     "align-content",
     "appearance",
+    "caret-color",
     "field-sizing",
     "scroll-behavior",
     "align-items",
@@ -27490,6 +27504,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 None
             } else {
                 parse_color(value).or(style.accent_color)
+            };
+        }
+        "caret-color" => {
+            let value = value.trim();
+            style.caret_color = if value.eq_ignore_ascii_case("auto")
+                || value.eq_ignore_ascii_case("currentcolor")
+            {
+                None
+            } else {
+                parse_color(value).or(style.caret_color)
             };
         }
         "scrollbar-color" => {

@@ -233,7 +233,8 @@ pub struct LayoutBox {
     pub(crate) control_selection: Option<Box<(usize, usize, bool)>>,
     pub(crate) control_focused: bool,
     // how far the text area of a field is in from the left and the right of its border box
-    pub(crate) control_insets: Option<Box<(f32, f32)>>,
+    // a text control's left and right insets, and its caret color
+    pub(crate) control_insets: Option<Box<(f32, f32, Color)>>,
     pub children: Vec<Rc<LayoutBox>>,
     pub(crate) position: Position,
     pub(crate) visual_offset: (f32, f32),
@@ -5556,7 +5557,7 @@ impl LayoutDocument {
     // how far a field has to scroll, as little as it can, for its caret to show
     pub(crate) fn caret_scroll(&self, node: NodeId, caret: usize) -> Option<(f32, f32)> {
         let field = find_control(&self.root, node)?;
-        let (left, right) = field.control_insets.as_deref()?;
+        let (left, right, _) = field.control_insets.as_deref()?;
         let (_, run) = caret_run(&runs_with_bases(&field.text), caret)?;
         let fonts = self.active_fonts();
         let offset = caret.saturating_sub(run.node_offset).min(run.source_len);
@@ -8091,7 +8092,7 @@ fn walk_text(
 fn client_insets(layout: &LayoutBox) -> (f32, f32) {
     let border = layout.border.widths;
     match layout.control_insets.as_deref() {
-        Some(&insets) if layout.tag == "input" => insets,
+        Some(&(left, right, _)) if layout.tag == "input" => (left, right),
         _ => (border.left, border.right),
     }
 }
@@ -12278,7 +12279,8 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             .and_then(|own| style_state.text_selections.get(&own).copied())
             .map(Box::new),
         control_focused: node.own().is_some() && style_state.focused == node.own(),
-        control_insets: control_insets.map(Box::new),
+        control_insets: control_insets
+            .map(|(left, right)| Box::new((left, right, style.caret_color.unwrap_or(style.color)))),
         control_value,
         children,
         position: style.position,
