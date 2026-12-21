@@ -340,13 +340,19 @@ impl Segments {
             return false;
         };
         let mut media = media.lock().unwrap_or_else(PoisonError::into_inner);
-        self.video_tail = None;
         let video = self
             .video
             .remove(&mut media.video_chunks, start, end, video_sample);
         let audio = self
             .audio
             .remove(&mut media.audio_chunks, start, end, audio_sample);
+        // a removal that takes the last appended frame breaks the run that later appends continue
+        if self
+            .video_tail
+            .is_some_and(|(tail, _)| self.video.end() + TICK < tail as f64 / 1e6)
+        {
+            self.video_tail = None;
+        }
         video || audio
     }
 
@@ -842,6 +848,19 @@ mod tests {
         aborted.abort();
         aborted.append(&clip[1857..2367]).unwrap();
         assert_eq!(aborted.buffered(false), [(0.0, 0.4)]);
+        // trimming played media keeps the run, removing its last frame does not
+        let mut clip = CLIP.to_vec();
+        clip[2467..2471].copy_from_slice(&[1, 1, 0, 0]);
+        let mut trimmed = Segments::default();
+        trimmed.append(&clip[..2367]).unwrap();
+        assert!(trimmed.remove(0.0, 0.4));
+        trimmed.append(&clip[2367..]).unwrap();
+        assert_eq!(trimmed.buffered(false), [(0.4, 1.0)]);
+        let mut cut = Segments::default();
+        cut.append(&clip[..2367]).unwrap();
+        assert!(cut.remove(0.6, 0.8));
+        cut.append(&clip[2367..]).unwrap();
+        assert_eq!(cut.buffered(false), [(0.0, 0.6)]);
     }
 
     #[test]

@@ -48,6 +48,14 @@ struct Key {
     iv: Option<[u8; 16]>,
 }
 
+fn decrypt(key: &Key, secret: &[u8], number: u64, body: &[u8]) -> Option<Vec<u8>> {
+    if secret.len() != 16 {
+        return None;
+    }
+    let iv = key.iv.unwrap_or(u128::from(number).to_be_bytes());
+    crate::script::subtle::aes_cbc_decrypt(secret, &iv, body).ok()
+}
+
 fn key(attrs: &str) -> Option<Option<Arc<Key>>> {
     match attribute(attrs, "METHOD")? {
         "NONE" => return Some(None),
@@ -664,11 +672,7 @@ impl ScriptRuntime {
             key: None,
         };
         let (_, secret) = self.playlist_part(base, &key_part)?;
-        if secret.len() != 16 {
-            return None;
-        }
-        let iv = key.iv.unwrap_or(u128::from(number).to_be_bytes());
-        let clear = crate::script::subtle::aes_cbc_decrypt(&secret, &iv, &body).ok()?;
+        let clear = decrypt(key, &secret, number, &body)?;
         Some(MediaBytes::Shared(Arc::from(clear)))
     }
 
@@ -1174,6 +1178,43 @@ video.m3u8
         ] {
             assert!(parse(invalid.as_bytes(), |_| true).is_none(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn aes_128_keys_take_their_iv_or_the_media_sequence_number() {
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0X0abc\n#EXTINF:1,\na\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"identity\"\n#EXTINF:1,\nb\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nc\n#EXT-X-ENDLIST";
+        let Some(Playlist::Media(playlist)) = parse(list.as_bytes(), |_| true) else {
+            panic!("expected media playlist")
+        };
+        let keys = playlist
+            .segments
+            .iter()
+            .map(|s| s.part.key.as_ref().map(|k| (k.uri.as_str(), k.iv)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                Some(("k", Some(0xabc_u128.to_be_bytes()))),
+                Some(("k", None)),
+                None
+            ]
+        );
+        let secret = [7; 16];
+        let clear = (0..100).collect::<Vec<u8>>();
+        let key = playlist.segments[1].part.key.as_ref().unwrap();
+        let sealed =
+            crate::script::subtle::aes_cbc_encrypt(&secret, &8_u128.to_be_bytes(), &clear).unwrap();
+        assert_eq!(decrypt(key, &secret, 8, &sealed), Some(clear.clone()));
+        assert_ne!(decrypt(key, &secret, 7, &sealed), Some(clear));
+        assert_eq!(decrypt(key, &secret[..15], 8, &sealed), None);
+        assert!(
+            parse(
+                list.replace("identity", "com.apple.streamingkeydelivery")
+                    .as_bytes(),
+                |_| true
+            )
+            .is_none()
+        );
     }
 
     fn rendition(playlist: &[u8]) -> Rendition {
