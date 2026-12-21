@@ -2317,6 +2317,25 @@ impl ScriptRuntime {
         Ok(true)
     }
 
+    // what a resize grip drags from: the width and height an element computes to, which are
+    // in the terms of its own box-sizing
+    pub(crate) fn resize_basis(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        let width = self.computed_single_property(node, "width")?;
+        let height = self.computed_single_property(node, "height")?;
+        let px = |value: &str| value.strip_suffix("px")?.parse::<f32>().ok();
+        Some((px(&width)?, px(&height)?))
+    }
+
+    // a resize grip's drag writes the size it reached into the style attribute, as script would
+    pub(crate) fn resize_element(&mut self, node: NodeId, width: Option<f32>, height: Option<f32>) {
+        for (name, size) in [("width", width), ("height", height)] {
+            if let Some(size) = size {
+                let size = (size * 100.0).round() / 100.0;
+                self.set_inline_style(node, name, &format!("{size}px"), false);
+            }
+        }
+    }
+
     // scrolls each box around an element, innermost first, until the element shows where the
     // block and inline alignments put it, as Element.scrollIntoView does
     pub(super) fn scroll_into_view(

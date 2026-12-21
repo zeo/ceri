@@ -615,6 +615,7 @@ pub struct EngineHost {
     scale: f32,
     selecting: bool,
     selecting_thumb: Option<crate::ThumbDrag>,
+    resizing: Option<crate::navigation::ResizeDrag>,
     range_drag: Option<crate::layout::RangeDrag>,
     next_frame: u64,
     dirty: bool,
@@ -1947,6 +1948,7 @@ impl EngineHost {
             scale,
             selecting: false,
             selecting_thumb: None,
+            resizing: None,
             range_drag: None,
             next_frame: 1,
             dirty: true,
@@ -2240,9 +2242,10 @@ impl EngineHost {
                     }
                     _ => false,
                 };
-                let dragged = match (&self.selecting_thumb, &self.range_drag) {
-                    (Some(drag), _) => self.browser.drag_thumb(drag, x, y)?,
-                    (_, Some(drag)) => self.browser.drag_range(drag, x)?,
+                let dragged = match (&self.resizing, &self.selecting_thumb, &self.range_drag) {
+                    (Some(drag), ..) => self.browser.drag_resize(drag, x, y)?,
+                    (_, Some(drag), _) => self.browser.drag_thumb(drag, x, y)?,
+                    (.., Some(drag)) => self.browser.drag_range(drag, x)?,
                     _ => false,
                 };
                 let extended =
@@ -2284,7 +2287,11 @@ impl EngineHost {
                     .dispatch_at(self.viewport, x, y, "pointerdown")?;
                 let primary = button == PointerButton::Primary;
                 let count = if primary { self.count_press(x, y) } else { 1 };
-                let thumb_drag = primary
+                // a box's resize grip sits over its scrollbars' corner
+                self.resizing = primary
+                    .then(|| self.browser.resize_grip_at(self.viewport, x, y))
+                    .flatten();
+                let thumb_drag = (primary && self.resizing.is_none())
                     .then(|| self.browser.thumb_at(self.viewport, x, y))
                     .flatten();
                 match &thumb_drag {
@@ -2294,11 +2301,12 @@ impl EngineHost {
                     Some(drag) => self.selecting_thumb = Some(drag.clone()),
                     None => {}
                 }
-                if primary && thumb_drag.is_none() {
+                if primary && thumb_drag.is_none() && self.resizing.is_none() {
                     self.range_drag = self.browser.press_range(self.viewport, x, y)?;
                 }
                 // a canceled mousedown keeps the selection, as a toolbar over a field needs
                 let grabbed = thumb_drag.is_some()
+                    || self.resizing.is_some()
                     || self.range_drag.is_some()
                     || self.browser.press_prevented();
                 self.drag_press = (primary && !grabbed)
@@ -2331,6 +2339,7 @@ impl EngineHost {
                 let released = if button == PointerButton::Primary {
                     self.selecting = false;
                     self.selecting_thumb = None;
+                    self.resizing = None;
                     self.range_drag.take()
                 } else {
                     None
@@ -6074,6 +6083,41 @@ mod tests {
             },
         );
         assert_eq!(copied(&mut host, &clipboard), "first para\nsecond line");
+    }
+
+    #[test]
+    fn dragging_a_resize_grip_writes_the_size_into_the_style_attribute() {
+        let (mut host, _) = prose_host(
+            "<style>body { margin: 0 } .k { position: absolute; box-sizing: border-box; width: 200px; height: 100px; border: 1px solid; padding: 2px; margin: 0 }</style>\
+             <textarea id=a class=k style='left: 10px; top: 10px'></textarea>\
+             <textarea id=b style='position: absolute; left: 250px; top: 10px; width: 200px; height: 80px; margin: 0; padding: 2px; border: 1px solid'></textarea>\
+             <textarea id=n class=k style='left: 10px; top: 150px; resize: none'></textarea>\
+             <textarea id=v class=k style='left: 250px; top: 150px; resize: vertical'></textarea>",
+            600.0,
+            400.0,
+        );
+        drag(&mut host, (206.0, 106.0));
+        assert_eq!(host.browser().cursor(), crate::css::Cursor::SeResize);
+        for (from, to) in [
+            ((206.0, 106.0), (256.0, 136.0)),
+            ((452.0, 92.0), (492.0, 112.0)),
+            ((446.0, 246.0), (486.0, 276.0)),
+        ] {
+            press(&mut host, from);
+            drag(&mut host, to);
+            release(&mut host, to);
+        }
+        assert_eq!(said(&mut host, "document.activeElement.tagName"), "BODY");
+        press(&mut host, (206.0, 246.0));
+        drag(&mut host, (256.0, 276.0));
+        release(&mut host, (256.0, 276.0));
+        assert_eq!(
+            said(
+                &mut host,
+                "['a', 'b', 'n', 'v'].map((id) => { const e = document.getElementById(id), r = e.getBoundingClientRect(); return [e.style.width, e.style.height, r.width + 'x' + r.height].join(' '); }).join(' | ') + ' | ' + getComputedStyle(document.getElementById('a')).resize"
+            ),
+            "250px 130px 250x130 | 240px 100px 246x106 |   200x100 |  130px 200x130 | both"
+        );
     }
 
     #[test]

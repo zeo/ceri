@@ -1647,6 +1647,27 @@ fn parse_contain_intrinsic_size(value: &str) -> Option<[ContainIntrinsic; 2]> {
     (used1 + used2 == words.len()).then_some([first, second])
 }
 
+// the axes a box's resize grip drags along
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resize {
+    #[default]
+    None,
+    Both,
+    Horizontal,
+    Vertical,
+}
+
+impl Resize {
+    pub(crate) fn axes(self) -> (bool, bool) {
+        match self {
+            Resize::None => (false, false),
+            Resize::Both => (true, true),
+            Resize::Horizontal => (true, false),
+            Resize::Vertical => (false, true),
+        }
+    }
+}
+
 // the css cursor keywords, which hosts map to their own pointer shapes
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cursor {
@@ -7442,6 +7463,7 @@ pub(crate) struct Style {
     // field-sizing: content, which sizes a text control to the text it holds
     pub field_sizing_content: bool,
     pub scroll_behavior_smooth: bool,
+    pub resize: Resize,
     // the thumb and track colors, none for the platform's
     pub scrollbar_color: Option<(Color, Color)>,
     pub(crate) text_fill: Option<Color>,
@@ -7808,6 +7830,7 @@ impl Style {
             appearance_none: false,
             field_sizing_content: false,
             scroll_behavior_smooth: false,
+            resize: Resize::None,
             scrollbar_color: parent_text.scrollbar_color,
             text_fill: parent_text.text_fill,
             scrollbar_width: ScrollbarWidth::Auto,
@@ -25239,6 +25262,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "appearance",
     "caret-color",
     "field-sizing",
+    "resize",
     "scroll-behavior",
     "align-items",
     "align-self",
@@ -26812,7 +26836,7 @@ label { cursor: default }
 input:not([type]), input[type="text" i], input[type="search" i], input[type="email" i], input[type="url" i], input[type="tel" i], input[type="password" i], input[type="number" i], input[type="date" i], input[type="datetime-local" i], input[type="month" i], input[type="week" i], input[type="time" i] {
   padding: 1px 2px; border: 2px -ceri-field #767676; background-color: white; cursor: text
 }
-textarea { padding: 2px; border: 1px -ceri-line #767676; background-color: white; cursor: text; font-family: monospace; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word }
+textarea { padding: 2px; border: 1px -ceri-line #767676; background-color: white; cursor: text; font-family: monospace; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word; resize: both }
 svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden }
 button, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="file" i]::file-selector-button {
   padding: 1px 6px; border: 2px -ceri-button black; background-color: #f0f0f0; text-align: center
@@ -27507,6 +27531,15 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "scroll-behavior" => {
             style.scroll_behavior_smooth = value.trim().eq_ignore_ascii_case("smooth");
+        }
+        "resize" => {
+            // block and inline name the axes of horizontal writing
+            style.resize = match value.trim().to_ascii_lowercase().as_str() {
+                "both" => Resize::Both,
+                "horizontal" | "inline" => Resize::Horizontal,
+                "vertical" | "block" => Resize::Vertical,
+                _ => Resize::None,
+            };
         }
         "accent-color" => {
             style.accent_color = if value.trim().eq_ignore_ascii_case("auto") {

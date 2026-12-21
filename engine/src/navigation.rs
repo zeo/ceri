@@ -24,6 +24,16 @@ use std::sync::Arc;
 mod inspector;
 mod menu;
 
+// a drag on a resize grip: the element, where the press was, the width and height it
+// computed to then, and the axes it resizes
+#[derive(Clone, Debug)]
+pub(crate) struct ResizeDrag {
+    node: NodeId,
+    pointer: (f32, f32),
+    basis: (f32, f32),
+    axes: (bool, bool),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TouchEventPoint {
     pub(crate) identifier: i64,
@@ -3041,6 +3051,40 @@ impl Browser {
         }
     }
 
+    // a press on an element's resize grip, with the size and pointer it drags from
+    pub(crate) fn resize_grip_at(&mut self, viewport: Size, x: f32, y: f32) -> Option<ResizeDrag> {
+        let (x, y) = self.unzoom_point(x, y);
+        let (node, resize) = {
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
+            self.layout(viewport).ok()?.resize_grip_at(x, y)?
+        };
+        let basis = self.page.as_mut()?.runtime.resize_basis(node)?;
+        Some(ResizeDrag {
+            node,
+            pointer: (x, y),
+            basis,
+            axes: resize.axes(),
+        })
+    }
+
+    pub(crate) fn drag_resize(
+        &mut self,
+        drag: &ResizeDrag,
+        x: f32,
+        y: f32,
+    ) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
+        let size = |on: bool, basis: f32, moved: f32| on.then(|| (basis + moved).max(0.0));
+        let width = size(drag.axes.0, drag.basis.0, x - drag.pointer.0);
+        let height = size(drag.axes.1, drag.basis.1, y - drag.pointer.1);
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.resize_element(drag.node, width, height);
+        Ok(true)
+    }
+
     // returns the scrollbar thumb drag state under a pointer press
     pub fn thumb_at(&self, viewport: Size, x: f32, y: f32) -> Option<ThumbDrag> {
         let (x, y) = self.unzoom_point(x, y);
@@ -3650,8 +3694,10 @@ impl Browser {
                 .map(|drag| drag.node);
             std::mem::replace(&mut self.hovered_thumb, thumb) != thumb
         };
+        let on_grip = event == "pointerdown" && layout.resize_grip_at(x, y).is_some();
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         page.runtime.set_pointer_position(x, y);
+        page.runtime.set_press_on_grip(on_grip);
         let hit = node;
         let node = page
             .runtime

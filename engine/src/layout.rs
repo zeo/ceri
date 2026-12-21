@@ -11,8 +11,8 @@ use crate::css::{
 };
 use crate::css::{
     BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentResult, ContentSize,
-    ContentVisibility, Cursor, Float, MarkerRender, OverflowWrap, ScrollbarWidth, SpaceCollapse,
-    VerticalAlign, Visibility,
+    ContentVisibility, Cursor, Float, MarkerRender, OverflowWrap, Resize, ScrollbarWidth,
+    SpaceCollapse, VerticalAlign, Visibility,
 };
 use crate::dom::{Document, Element, Namespace, NodeId, NodeKind};
 use crate::font::{FontStack, FontStyle};
@@ -232,6 +232,8 @@ pub struct LayoutBox {
     pub(crate) control_value: Option<String>,
     pub(crate) control_selection: Option<Box<(usize, usize, bool)>>,
     pub(crate) control_focused: bool,
+    // the axes its grip resizes, none where it shows all its overflow
+    pub(crate) resize: Resize,
     // how far the text area of a field is in from the left and the right of its border box
     // a text control's left and right insets, and its caret color
     pub(crate) control_insets: Option<Box<(f32, f32, Color)>>,
@@ -380,6 +382,7 @@ impl Clone for LayoutBox {
             control_value: self.control_value.clone(),
             control_selection: self.control_selection.clone(),
             control_focused: self.control_focused,
+            resize: self.resize,
             control_insets: self.control_insets.clone(),
             children: clone_vec_fast(&self.children),
             position: self.position,
@@ -2578,6 +2581,7 @@ pub fn layout_with_state(
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children: Vec::new(),
         position: Position::Static,
@@ -6665,6 +6669,9 @@ impl LayoutDocument {
 
     // the pointer shape over a point; auto shows a text cursor over text and editable fields
     pub(crate) fn cursor_at(&self, x: f32, y: f32) -> Cursor {
+        if self.resize_grip_at(x, y).is_some() {
+            return Cursor::SeResize;
+        }
         let Some(hit) = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0)) else {
             return Cursor::Default;
         };
@@ -6816,6 +6823,11 @@ impl LayoutDocument {
     }
 
     // maps a pointer over a scrollbar thumb to the drag state that moves it
+    // the element whose resize grip is under a point, and the axes it resizes
+    pub(crate) fn resize_grip_at(&self, x: f32, y: f32) -> Option<(NodeId, Resize)> {
+        resize_grip_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+    }
+
     pub(crate) fn thumb_drag_at(&self, x: f32, y: f32) -> Option<ThumbDrag> {
         thumb_drag_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
     }
@@ -9278,6 +9290,54 @@ fn find_scroll_box(
 
 fn contains_point(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
+}
+
+fn resize_grip_box(
+    layout_box: &LayoutBox,
+    x: f32,
+    y: f32,
+    clip: Option<Rect>,
+    ancestor_offset: (f32, f32),
+) -> Option<(NodeId, Resize)> {
+    if let Some(clip) = clip
+        && !contains_point(clip, x, y)
+    {
+        return None;
+    }
+    let (x, y) = local_point(layout_box, ancestor_offset, x, y)?;
+    let clip = if layout_box.transform.is_some() {
+        None
+    } else {
+        clip
+    };
+    let visual_offset = visual_offset_for(layout_box, ancestor_offset);
+    let rect = visual_rect_for(layout_box, ancestor_offset);
+    if inside_overflow_corners(layout_box, rect, x, y) {
+        let child_clip = if layout_box.overflow.clips() || layout_box.is_document() {
+            intersect_rect(
+                clip,
+                translate_rect(overflow_clip_rect(layout_box), visual_offset),
+            )
+        } else {
+            clip
+        };
+        for child in &layout_box.children {
+            if let Some(target) = resize_grip_box(child, x, y, child_clip, visual_offset) {
+                return Some(target);
+            }
+        }
+    }
+    if layout_box.resize == Resize::None || !layout_box.visible {
+        return None;
+    }
+    let border = layout_box.border.widths;
+    let grip = Rect {
+        x: rect.x + rect.width - border.right - SCROLLBAR_THICKNESS,
+        y: rect.y + rect.height - border.bottom - SCROLLBAR_THICKNESS,
+        width: SCROLLBAR_THICKNESS,
+        height: SCROLLBAR_THICKNESS,
+    };
+    contains_point(grip, x, y).then_some((layout_box.node, layout_box.resize))
 }
 
 fn thumb_drag_box(
@@ -11896,6 +11956,7 @@ fn layout_skipped_element_box(
         selection_color: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         control_value: None,
         children: Vec::new(),
@@ -12279,6 +12340,11 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             .and_then(|own| style_state.text_selections.get(&own).copied())
             .map(Box::new),
         control_focused: node.own().is_some() && style_state.focused == node.own(),
+        resize: if overflow_axes.contains(&Overflow::Visible) {
+            Resize::None
+        } else {
+            style.resize
+        },
         control_insets: control_insets
             .map(|(left, right)| Box::new((left, right, style.caret_color.unwrap_or(style.color)))),
         control_value,
@@ -12514,6 +12580,7 @@ fn anonymous_box(
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children: Vec::new(),
         position: Position::Static,
@@ -14247,6 +14314,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children,
         position: style.position,
@@ -15416,6 +15484,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children,
         position: style.position,
@@ -16685,6 +16754,7 @@ fn layout_vertical_block_element(
         selection_color: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         control_value: None,
         children,
@@ -17772,6 +17842,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         selection_color: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         control_value: None,
         children,
@@ -19712,6 +19783,7 @@ fn layout_multicol_element(
         selection_color: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         control_value: None,
         children,
@@ -20616,6 +20688,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children,
         position: style.position,
@@ -22476,6 +22549,7 @@ fn finalize_subgrid(
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children,
         position: sub.style.position,
@@ -25332,6 +25406,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         control_value: None,
         control_selection: None,
         control_focused: false,
+        resize: Resize::None,
         control_insets: None,
         children,
         position: style.position,
@@ -33608,6 +33683,7 @@ impl LayoutBox {
             control_value,
             control_selection,
             control_focused,
+            resize,
             control_insets,
             position,
             visual_offset,
@@ -33675,6 +33751,7 @@ impl LayoutBox {
             && *control_value == other.control_value
             && *control_selection == other.control_selection
             && *control_focused == other.control_focused
+            && *resize == other.resize
             && *control_insets == other.control_insets
             && *position == other.position
             && *visual_offset == other.visual_offset

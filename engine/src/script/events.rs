@@ -680,6 +680,9 @@ pub(super) struct PointerState {
     // whether a listener canceled the mousedown of the last press, which keeps the focus and
     // the selection where they were
     press_prevented: bool,
+    // whether the press is on a resize grip, which reaches the page but neither focuses nor
+    // selects
+    on_grip: bool,
 }
 
 // the legacy keyCode of a key, which older code still compares against: that of the physical
@@ -2198,6 +2201,10 @@ impl ScriptRuntime {
         self.pointer.y = y;
     }
 
+    pub(crate) fn set_press_on_grip(&mut self, on_grip: bool) {
+        self.pointer.on_grip = on_grip;
+    }
+
     // a press or release of button 0 (primary), 1 (auxiliary) or 2 (secondary)
     pub(crate) fn set_pointer_button(&mut self, button: i16, pressed: bool) {
         let bit = match button {
@@ -2298,7 +2305,7 @@ impl ScriptRuntime {
         if event_type == "pointerdown" {
             self.pointer.pressed = true;
             self.pointer.press_prevented = prevented;
-            if !prevented {
+            if !prevented && !self.pointer.on_grip {
                 handled |= self.focus_for_press(node)?;
                 if self.pointer.button == 0 {
                     handled |= self.press_select(node, closed_menu)?;

@@ -13365,6 +13365,47 @@ fn paint_scrollbars(
     if !layout_box.visible {
         return;
     }
+    paint_bars(canvas, layout_box, images, (offset, opacity), clip);
+    paint_resize_grip(canvas, layout_box, (offset, opacity), clip);
+}
+
+// the two strokes chromium draws in the padding corner a resizable box drags from
+fn paint_resize_grip(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    (offset, opacity): ((f32, f32), f32),
+    clip: Option<Rect>,
+) {
+    if layout_box.resize == crate::css::Resize::None {
+        return;
+    }
+    let border = layout_box.border.widths;
+    let right = layout_box.rect.right() - border.right + offset.0;
+    let bottom = layout_box.rect.bottom() - border.bottom + offset.1;
+    let color = Color::rgba(0, 0, 0, (153.0 * opacity).round() as u8);
+    for (start, length) in [(9.0, 7), (5.0, 3)] {
+        for step in 0..length {
+            let step = step as f32;
+            fill_rect_optional(
+                canvas,
+                right - 3.0 - step,
+                bottom - start + step,
+                1.0,
+                1.0,
+                color,
+                clip,
+            );
+        }
+    }
+}
+
+fn paint_bars(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    (offset, opacity): ((f32, f32), f32),
+    clip: Option<Rect>,
+) {
     let metrics = scrollbar_metrics(layout_box);
     let bars = [
         (metrics.vertical_track, true),
@@ -17305,6 +17346,7 @@ mod tests {
                 control_value: None,
                 control_selection: None,
                 control_focused: false,
+                resize: crate::css::Resize::None,
                 control_insets: None,
                 children: Vec::new(),
                 position: crate::css::Position::Static,
@@ -18269,6 +18311,7 @@ mod tests {
                 control_value: None,
                 control_selection: None,
                 control_focused: false,
+                resize: crate::css::Resize::None,
                 control_insets: None,
                 children: Vec::new(),
                 position: crate::css::Position::Static,
@@ -18474,6 +18517,7 @@ mod tests {
                 control_value: Some("ABCD".to_string()),
                 control_selection: Some(Box::new((2, 3, false))),
                 control_focused: true,
+                resize: crate::css::Resize::None,
                 control_insets: Some(Box::new((0.0, 0.0, Color::WHITE))),
                 children: Vec::new(),
                 position: crate::css::Position::Static,
