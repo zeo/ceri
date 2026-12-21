@@ -7464,14 +7464,15 @@ impl DashedLoop {
         {
             return None;
         }
-        let half = width / 2.0;
+        // chromium insets the line the dashes follow by whole pixels
+        let inset = (width / 2.0).floor();
         let edges = [
-            outer.x + half,
-            outer.y + half,
-            outer.x + outer.width - half,
-            outer.y + outer.height - half,
+            outer.x + inset,
+            outer.y + inset,
+            outer.x + outer.width - inset,
+            outer.y + outer.height - inset,
         ];
-        let radii = outer.radii.map(|(radius, _)| (radius - half).max(0.0));
+        let radii = outer.radii.map(|(radius, _)| (radius - inset).max(0.0));
         let [left, top, right, bottom] = edges;
         let arc = |radius: f32| radius * std::f32::consts::FRAC_PI_2;
         let parts = [
@@ -7488,7 +7489,7 @@ impl DashedLoop {
         for (index, part) in parts.iter().enumerate() {
             starts[index + 1] = starts[index] + part.max(0.0);
         }
-        let length = starts[8];
+        let length = starts[8].floor();
         let fewer = (length / (dash + gap)).floor().max(1.0);
         let more = fewer + 1.0;
         let dashes = if (length / fewer - dash - gap).abs() <= (length / more - dash - gap).abs() {
@@ -7496,13 +7497,19 @@ impl DashedLoop {
         } else {
             more
         };
+        // the square dots of a border under 4px keep their spacing and leave a seam at the start
+        let period = if style == BorderStyle::Dotted && width < 4.0 {
+            dash + gap
+        } else {
+            length / dashes
+        };
         Some(Self {
             edges,
             radii,
             starts,
             width,
             dash,
-            period: length / dashes,
+            period,
             round_dots: style == BorderStyle::Dotted && width >= 4.0,
         })
     }
@@ -17008,7 +17015,7 @@ mod tests {
             (2.0, 25.0, BorderStyle::Dashed, 21.0),
         ] {
             let path = rounded(width, radius, style);
-            assert!((path.starts[8] / path.period - count).abs() < 1e-3);
+            assert!((path.starts[8].floor() / path.period - count).abs() < 1e-3);
             for along in [3.0, 40.0, 75.0, 130.0, 190.0] {
                 assert!(
                     (path.along(path.point(along)) - along).abs() < 0.01,
@@ -17016,6 +17023,11 @@ mod tests {
                 );
             }
         }
+        let thin = rounded(3.0, 12.0, BorderStyle::Dotted);
+        assert_eq!(
+            (thin.period, thin.edges[0], thin.radii[0]),
+            (6.0, 1.0, 11.0)
+        );
         let square = Shape {
             x: 0.0,
             y: 0.0,
