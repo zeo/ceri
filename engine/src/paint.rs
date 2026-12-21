@@ -15699,11 +15699,13 @@ fn paint_decoration_lines_colored(
         let descent = fonts.descent(run.font_stack, size);
         lines.push((resolve_underline_y(baseline, size, descent, &l4), true));
     }
+    // blink sits an overline on the ascent and centers a line-through two thirds of the ascent
+    // down from it
     if decoration.overline {
-        lines.push((baseline - ascent, true));
+        lines.push((baseline - ascent - thickness, true));
     }
     if decoration.line_through {
-        lines.push((baseline - size * 0.3, false));
+        lines.push((baseline - ascent / 3.0 - thickness / 2.0, false));
     }
     for (top, can_skip_ink) in lines {
         if can_skip_ink && l4.skip_ink != crate::css::SkipInk::None {
