@@ -9190,6 +9190,66 @@ r.join('|')"#
     }
 
     #[test]
+    fn smooth_scrolls_ease_to_their_target_over_frames() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } #box { height: 100px; overflow: auto; scroll-behavior: smooth } #box div { height: 1000px }</style><div id="box"><div></div></div><div style="height: 4000px"></div><a id="t" style="position: absolute; top: 2500px">t</a>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = |browser: &mut Browser, script: &str| {
+            browser.evaluate_script(script).expect("script should run")
+        };
+        assert_eq!(
+            read(
+                &mut browser,
+                "window.events = 0; addEventListener('scroll', () => events++); scrollTo({top: 1000, behavior: 'smooth'}); scrollY"
+            ),
+            "0"
+        );
+        browser.advance_time(100).expect("time should pass");
+        let partway: f64 = read(&mut browser, "scrollY").parse().unwrap();
+        assert!(partway > 0.0 && partway < 1000.0, "{partway}");
+        browser.advance_time(1000).expect("time should pass");
+        assert_eq!(
+            read(&mut browser, "scrollY + ',' + (events > 5)"),
+            "1000,true"
+        );
+        assert_eq!(
+            read(
+                &mut browser,
+                "scrollTo({top: 0, behavior: 'instant'}); const r = [scrollY]; document.body.style.scrollBehavior = 'smooth'; scrollTo(0, 300); r.push(scrollY); document.documentElement.style.scrollBehavior = 'smooth'; location.hash = '#t'; r.push(scrollY); const box = document.getElementById('box'); box.scrollTop = 500; r.push(box.scrollTop, getComputedStyle(box).scrollBehavior); r.join()"
+            ),
+            "0,300,300,0,smooth"
+        );
+        browser.advance_time(1000).expect("time should pass");
+        assert_eq!(
+            read(
+                &mut browser,
+                "const t = [scrollY, document.getElementById('box').scrollTop]; scrollTo({top: 2000, behavior: 'smooth'}); t.join()"
+            ),
+            "2500,500"
+        );
+        browser.advance_time(50).expect("time should pass");
+        assert_eq!(
+            read(
+                &mut browser,
+                "scrollTo({top: 10, behavior: 'instant'}); scrollY"
+            ),
+            "10"
+        );
+        browser.advance_time(1000).expect("time should pass");
+        assert_eq!(read(&mut browser, "scrollY"), "10");
+    }
+
+    #[test]
     fn a_focus_inside_a_shadow_tree_shows_as_its_host() {
         let mut browser = Browser::new(bundle(
             r#"<div id="h"></div><div id="h2"></div><input id="o">"#,

@@ -191,6 +191,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("cy", "0px"),
     ("d", "none"),
     ("field-sizing", "fixed"),
+    ("scroll-behavior", "auto"),
     ("flood-opacity", "1"),
     ("initial-letter", "normal"),
     ("margin-trim", "none"),
@@ -2323,8 +2324,8 @@ impl ScriptRuntime {
         node: NodeId,
         options: &Value,
     ) -> Result<(), ScriptError> {
-        let (block, inline) = match options {
-            Value::Bool(false) => ("end".to_string(), "nearest".to_string()),
+        let (block, inline, smooth) = match options {
+            Value::Bool(false) => ("end".to_string(), "nearest".to_string(), None),
             options if !is_primitive(options) => {
                 let mut read = |name: &str, default: &str| -> Result<String, ScriptError> {
                     match self.get_property(options, name)? {
@@ -2332,11 +2333,13 @@ impl ScriptRuntime {
                         value => self.coerce_string(value),
                     }
                 };
-                (read("block", "start")?, read("inline", "nearest")?)
+                let smooth =
+                    super::scroll_behavior(&Value::String(read("behavior", "auto")?.into()));
+                (read("block", "start")?, read("inline", "nearest")?, smooth)
             }
-            _ => ("start".to_string(), "nearest".to_string()),
+            _ => ("start".to_string(), "nearest".to_string(), None),
         };
-        self.scroll_into_alignment(node, &block, &inline)
+        self.scroll_into_alignment(node, &block, &inline, smooth)
     }
 
     // Element.scrollIntoViewIfNeeded: no scroll for a box in view, the nearest edge for one
@@ -2351,7 +2354,7 @@ impl ScriptRuntime {
         } else {
             "nearest"
         };
-        self.scroll_into_alignment(node, alignment, alignment)
+        self.scroll_into_alignment(node, alignment, alignment, Some(false))
     }
 
     fn scroll_into_alignment(
@@ -2359,6 +2362,7 @@ impl ScriptRuntime {
         node: NodeId,
         block: &str,
         inline: &str,
+        smooth: Option<bool>,
     ) -> Result<(), ScriptError> {
         let Some(mut rect) = self.bounding_box(node) else {
             return Ok(());
@@ -2389,7 +2393,7 @@ impl ScriptRuntime {
             );
             rect.x -= offset.0 - target.offset.0;
             rect.y -= offset.1 - target.offset.1;
-            self.scroll_element(target.node, offset);
+            self.scroll_element(target.node, offset, smooth);
         }
         Ok(())
     }

@@ -3940,12 +3940,12 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("scroll" | "scrollTo" | "scrollBy", Access::Call) => {
-                let offset = Self::scroll_target(
+                let (offset, smooth) = Self::scroll_target(
                     self.scroll_position(node),
                     arguments,
                     member.name() == "scrollBy",
                 )?;
-                self.scroll_element(node, offset);
+                self.scroll_element(node, offset, smooth);
                 Value::Undefined
             }
             ("elementFromPoint", Access::Call) if on_document => {

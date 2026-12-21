@@ -1826,6 +1826,7 @@ pub struct ScriptRuntime {
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
     // scrolled by script since the last frame, to be told of it once
     scrolled: Vec<NodeId>,
+    smooth_scrolls: HashMap<NodeId, SmoothScroll>,
     // document.cookie's name, value and expiry time, kept for the page's lifetime
     cookies: Vec<(String, String, Option<f64>)>,
     viewport: ViewportMetrics,
@@ -2910,6 +2911,15 @@ enum TaskKind {
     Idle,
     // tells the scrollers script has moved, ahead of the frame's own callbacks
     Scroll,
+    // moves each smooth scroll on by a frame
+    SmoothScroll,
+}
+
+struct SmoothScroll {
+    from: (f32, f32),
+    to: (f32, f32),
+    start: u64,
+    duration: u64,
 }
 
 struct ScheduledTask {
@@ -3259,6 +3269,7 @@ impl ScriptRuntime {
             bridge: None,
             scroll_offsets: BTreeMap::new(),
             scrolled: Vec::new(),
+            smooth_scrolls: HashMap::default(),
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
             canvas_pictures: HashMap::default(),
@@ -5298,6 +5309,7 @@ impl ScriptRuntime {
         let changed = self.scroll_offset(node) != offset;
         if changed {
             self.scroll_offsets.insert(node, offset);
+            self.smooth_scrolls.remove(&node);
         }
         changed
     }
@@ -5329,8 +5341,14 @@ impl ScriptRuntime {
         })
     }
 
-    // scrolls as far as the content goes, to a whole device pixel
-    pub(super) fn scroll_element(&mut self, node: NodeId, offset: (f32, f32)) {
+    // scrolls as far as the content goes, to a whole device pixel; smooth says how, and
+    // without it the scroller's scroll-behavior does
+    pub(super) fn scroll_element(
+        &mut self,
+        node: NodeId,
+        offset: (f32, f32),
+        smooth: Option<bool>,
+    ) {
         let node = self.scroller_of(node);
         let offset = match self.measure_layout() {
             None => offset,
@@ -5346,8 +5364,88 @@ impl ScriptRuntime {
                 (settle(offset.0, max.0), settle(offset.1, max.1))
             }
         };
-        if self.set_scroll_offset(node, offset) {
+        if offset != self.scroll_offset(node)
+            && smooth.unwrap_or_else(|| self.scrolls_smoothly(node))
+        {
+            self.start_smooth_scroll(node, offset);
+        } else if self.set_scroll_offset(node, offset) {
             self.report_scroll(node);
+        } else {
+            self.smooth_scrolls.remove(&node);
+        }
+    }
+
+    // the page's scroll-behavior is its root element's
+    fn scrolls_smoothly(&mut self, scroller: NodeId) -> bool {
+        let element = {
+            let document = self.document.borrow();
+            if scroller == document.root() {
+                document.document_element()
+            } else {
+                Some(scroller)
+            }
+        };
+        element.is_some_and(|element| {
+            self.with_computed_styles(Some(element), |stylesheet, document, state| {
+                let (style, _) = stylesheet.computed_style(document, element, state)?;
+                Some(style.scroll_behavior_smooth)
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn start_smooth_scroll(&mut self, node: NodeId, to: (f32, f32)) {
+        let from = self.scroll_offset(node);
+        let distance = (to.0 - from.0).hypot(to.1 - from.1);
+        let duration = (distance.sqrt() * 15.0).clamp(150.0, 500.0) as u64;
+        let start = self.clock;
+        self.smooth_scrolls.insert(
+            node,
+            SmoothScroll {
+                from,
+                to,
+                start,
+                duration,
+            },
+        );
+        if !(self.tasks.iter()).any(|task| matches!(task.kind, TaskKind::SmoothScroll)) {
+            self.schedule_smooth_step();
+        }
+    }
+
+    fn schedule_smooth_step(&mut self) {
+        self.tasks.push(ScheduledTask {
+            id: 0,
+            due: self.clock.saturating_add(self.frame_interval),
+            callback: Value::Undefined,
+            arguments: Vec::new(),
+            kind: TaskKind::SmoothScroll,
+        });
+    }
+
+    fn step_smooth_scrolls(&mut self) {
+        for (node, scroll) in std::mem::take(&mut self.smooth_scrolls) {
+            let elapsed = self.clock.saturating_sub(scroll.start) as f32;
+            let progress = (elapsed / scroll.duration.max(1) as f32).min(1.0);
+            // ease in and out
+            let eased = progress * progress * (3.0 - 2.0 * progress);
+            let at = if progress >= 1.0 {
+                scroll.to
+            } else {
+                (
+                    scroll.from.0 + (scroll.to.0 - scroll.from.0) * eased,
+                    scroll.from.1 + (scroll.to.1 - scroll.from.1) * eased,
+                )
+            };
+            if self.set_scroll_offset(node, at) {
+                self.report_scroll(node);
+            }
+            if progress < 1.0 {
+                self.smooth_scrolls.insert(node, scroll);
+            }
+        }
+        if !self.smooth_scrolls.is_empty() {
+            self.schedule_smooth_step();
         }
     }
 
@@ -5405,7 +5503,7 @@ impl ScriptRuntime {
             0 => offset.0 = value as f32,
             _ => offset.1 = value as f32,
         }
-        self.scroll_element(node, offset);
+        self.scroll_element(node, offset, None);
     }
 
     pub(crate) fn clear_measured(&mut self) {
@@ -5892,7 +5990,7 @@ impl ScriptRuntime {
         }
         if fragment.is_empty() || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top")) {
             let root = self.document.borrow().root();
-            self.scroll_element(root, (0.0, 0.0));
+            self.scroll_element(root, (0.0, 0.0), None);
         }
         Ok(())
     }
@@ -5972,11 +6070,16 @@ impl ScriptRuntime {
                 executed += 1;
                 continue;
             }
+            if let TaskKind::SmoothScroll = task.kind {
+                self.step_smooth_scrolls();
+                executed += 1;
+                continue;
+            }
             let arguments = match task.kind {
                 TaskKind::Timeout | TaskKind::Interval(_) => task.arguments.clone(),
                 TaskKind::AnimationFrame => vec![Value::Number(self.clock as f64)],
                 TaskKind::Idle => vec![self.idle_deadline()],
-                TaskKind::Scroll => Vec::new(),
+                TaskKind::Scroll | TaskKind::SmoothScroll => Vec::new(),
             };
             let callback = task.callback.clone();
             if let TaskKind::Interval(period) = task.kind {
@@ -10662,11 +10765,13 @@ impl ScriptRuntime {
         current: (f32, f32),
         arguments: &[Value],
         relative: bool,
-    ) -> Result<(f32, f32), ScriptError> {
+    ) -> Result<((f32, f32), Option<bool>), ScriptError> {
         let base = if relative { (0.0, 0.0) } else { current };
+        let mut smooth = None;
         let (x, y) = match arguments.first().map(Value::resolve) {
             Some(Value::Object(options)) => {
                 let options = options.borrow();
+                smooth = options.get("behavior").and_then(scroll_behavior);
                 let x = options
                     .get("left")
                     .or_else(|| options.get("x"))
@@ -10691,11 +10796,12 @@ impl ScriptRuntime {
             ),
             None => base,
         };
-        Ok(if relative {
+        let offset = if relative {
             (current.0 + x, current.1 + y)
         } else {
             (x, y)
-        })
+        };
+        Ok((offset, smooth))
     }
 
     fn set_window_scroll(
@@ -10704,8 +10810,9 @@ impl ScriptRuntime {
         relative: bool,
     ) -> Result<(), ScriptError> {
         let root = self.document.borrow().root();
-        let offset = Self::scroll_target(self.scroll_position(root), arguments, relative)?;
-        self.scroll_element(root, offset);
+        let (offset, smooth) =
+            Self::scroll_target(self.scroll_position(root), arguments, relative)?;
+        self.scroll_element(root, offset, smooth);
         Ok(())
     }
 
@@ -14276,7 +14383,7 @@ impl ScriptRuntime {
                 .map_or(0, delay_milliseconds),
             TaskKind::AnimationFrame => self.frame_interval,
             TaskKind::Idle if self.in_idle_callback => self.frame_interval,
-            TaskKind::Idle | TaskKind::Scroll => 0,
+            TaskKind::Idle | TaskKind::Scroll | TaskKind::SmoothScroll => 0,
         };
         let kind = match kind {
             TaskKind::Interval(_) => TaskKind::Interval(delay),
@@ -14284,7 +14391,10 @@ impl ScriptRuntime {
         };
         let from = match kind {
             TaskKind::Timeout | TaskKind::Interval(_) => self.timers_from(),
-            TaskKind::AnimationFrame | TaskKind::Idle | TaskKind::Scroll => self.clock,
+            TaskKind::AnimationFrame
+            | TaskKind::Idle
+            | TaskKind::Scroll
+            | TaskKind::SmoothScroll => self.clock,
         };
         let id = self.next_task_id;
         self.next_task_id = self.next_task_id.saturating_add(1);
@@ -14300,8 +14410,9 @@ impl ScriptRuntime {
 
     // a page may cancel any id, zero among them, which is no task of its own
     pub(super) fn cancel_task(&mut self, id: u64) {
-        self.tasks
-            .retain(|task| task.id != id || matches!(task.kind, TaskKind::Scroll));
+        self.tasks.retain(|task| {
+            task.id != id || matches!(task.kind, TaskKind::Scroll | TaskKind::SmoothScroll)
+        });
     }
 
     // the animation frames asked for from next_frame on wait for the frame after this one
@@ -15590,6 +15701,16 @@ fn option_value(document: &Document, option: NodeId) -> String {
         .attribute(option, "value")
         .map(str::to_string)
         .unwrap_or_else(|| document.text_content(option))
+}
+
+// a scroll's behavior option: smooth, instant, or the scroller's own for auto and anything
+// else, which browsers take without complaint
+fn scroll_behavior(value: &Value) -> Option<bool> {
+    match value {
+        Value::String(text) if &**text == "smooth" => Some(true),
+        Value::String(text) if &**text == "instant" => Some(false),
+        _ => None,
+    }
 }
 
 fn delay_milliseconds(value: f64) -> u64 {
@@ -21011,6 +21132,7 @@ impl ScriptRuntime {
             document_writes: _,
             scroll_offsets: _,
             scrolled: _,
+            smooth_scrolls: _,
             cookies: _,
             viewport: _,
             canvas_contexts: _,

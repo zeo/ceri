@@ -7431,6 +7431,7 @@ pub(crate) struct Style {
     pub appearance_none: bool,
     // field-sizing: content, which sizes a text control to the text it holds
     pub field_sizing_content: bool,
+    pub scroll_behavior_smooth: bool,
     // the thumb and track colors, none for the platform's
     pub scrollbar_color: Option<(Color, Color)>,
     pub(crate) text_fill: Option<Color>,
@@ -7795,6 +7796,7 @@ impl Style {
             accent_color: parent_text.accent_color,
             appearance_none: false,
             field_sizing_content: false,
+            scroll_behavior_smooth: false,
             scrollbar_color: parent_text.scrollbar_color,
             text_fill: parent_text.text_fill,
             scrollbar_width: ScrollbarWidth::Auto,
@@ -25214,6 +25216,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "align-content",
     "appearance",
     "field-sizing",
+    "scroll-behavior",
     "align-items",
     "align-self",
     "animation",
@@ -27478,6 +27481,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "field-sizing" => {
             style.field_sizing_content = value.trim().eq_ignore_ascii_case("content");
+        }
+        "scroll-behavior" => {
+            style.scroll_behavior_smooth = value.trim().eq_ignore_ascii_case("smooth");
         }
         "accent-color" => {
             style.accent_color = if value.trim().eq_ignore_ascii_case("auto") {
