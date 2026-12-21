@@ -7210,16 +7210,21 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
         width: (rect.width - vertical_width).max(0.0),
         height: (rect.height - horizontal_height).max(0.0),
     };
+    // a resize grip keeps the corner even beside a single bar
+    let corner = |across: f32, other: f32| match layout.resize {
+        Resize::None => other,
+        _ => other.max(across),
+    };
     let vertical_track = vertical.then_some(Rect {
         x: inner.x + inner.width - vertical_width,
         y: inner.y,
         width: vertical_width,
-        height: (inner.height - horizontal_height).max(0.0),
+        height: (inner.height - corner(vertical_width, horizontal_height)).max(0.0),
     });
     let horizontal_track = horizontal.then_some(Rect {
         x: inner.x,
         y: inner.y + inner.height - horizontal_height,
-        width: (inner.width - vertical_width).max(0.0),
+        width: (inner.width - corner(horizontal_height, vertical_width)).max(0.0),
         height: horizontal_height,
     });
     ScrollbarMetrics {
@@ -37936,6 +37941,36 @@ mod tests {
         visible_b.overflow = Overflow::Visible;
         visible_b.scroll_content.height += 12.0;
         assert_eq!(visible_a.paint_diff(&visible_b), PaintDiff::Same);
+    }
+
+    #[test]
+    fn a_resize_grip_keeps_the_corner_beside_a_single_bar() {
+        let document = Document::parse_markup(
+            "<style>body { margin: 0 } div { overflow: auto; width: 100px; height: 60px } p { height: 200px; margin: 0 }</style>\
+             <div id=plain><p></p></div><div id=grip style='resize: both'><p></p></div>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        let result = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        let track = |id: &str| {
+            let node = document.find_element_by_id(id).expect("element");
+            let found = find_box_by_node(&result.root, node).expect("box");
+            let metrics = scrollbar_metrics(found);
+            (
+                found.resize,
+                metrics.vertical_track.map(|track| track.height),
+                metrics.horizontal_track,
+            )
+        };
+        assert_eq!(track("plain"), (Resize::None, Some(60.0), None));
+        assert_eq!(
+            track("grip"),
+            (Resize::Both, Some(60.0 - SCROLLBAR_THICKNESS), None)
+        );
     }
 
     fn find_box_by_node(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {

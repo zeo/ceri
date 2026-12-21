@@ -13411,18 +13411,27 @@ fn paint_bars(
         (metrics.vertical_track, true),
         (metrics.horizontal_track, false),
     ];
+    let gripped = layout_box.resize != crate::css::Resize::None;
     let corner = match bars {
-        [(Some(vertical), _), (Some(horizontal), _)] => Some(translate_rect(
-            Rect {
-                x: vertical.x,
-                y: horizontal.y,
-                width: vertical.width,
-                height: horizontal.height,
-            },
-            offset,
-        )),
+        [(Some(vertical), _), (Some(horizontal), _)] => Some(Rect {
+            x: vertical.x,
+            y: horizontal.y,
+            width: vertical.width,
+            height: horizontal.height,
+        }),
+        [(Some(vertical), _), (None, _)] if gripped => Some(Rect {
+            y: vertical.bottom(),
+            height: vertical.width,
+            ..vertical
+        }),
+        [(None, _), (Some(horizontal), _)] if gripped => Some(Rect {
+            x: horizontal.right(),
+            width: horizontal.height,
+            ..horizontal
+        }),
         _ => None,
-    };
+    }
+    .map(|corner| translate_rect(corner, offset));
     // a bar with nothing to scroll, as overflow: scroll shows, has no thumb
     let range = user_scroll_range(layout_box);
     let movable = |vertical: bool| if vertical { range.1 } else { range.0 } > 0.0;
