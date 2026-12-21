@@ -11120,12 +11120,19 @@ impl Stylesheet {
             .get("quotes")
             .and_then(|(_, _, qv)| Quotes::parse(qv));
         let empty = BTreeMap::new();
-        let inherited = inherited_custom_properties(context.state, context.document, context.node);
+        let inherited_map = inherited_custom_map(context.state, context.document, context.node);
+        let inherited = inherited_map.map(|map| &**map);
         // a pseudo-element's own custom properties matter only to a content that reads one
         let own = (context.pseudo.is_some() && find_var_function(raw).is_some())
-            .then(|| with_own_custom_properties(values, inherited))
+            .then(|| {
+                with_own_custom_properties(
+                    values,
+                    inherited_map,
+                    context.state.custom_properties.id(),
+                )
+            })
             .flatten();
-        let custom_properties = own.as_ref().or(inherited).unwrap_or(&empty);
+        let custom_properties = own.as_deref().or(inherited).unwrap_or(&empty);
         let Some(resolved) = resolve_custom_value(raw, custom_properties) else {
             return ContentResult::Normal;
         };
@@ -12410,11 +12417,11 @@ impl Stylesheet {
             context.state,
             true,
         );
-        let custom_properties =
-            inherited_custom_properties(context.state, context.document, context.node);
-        let own_custom_properties = context
-            .pseudo
-            .and_then(|_| with_own_custom_properties(&cascaded, custom_properties));
+        let custom_map = inherited_custom_map(context.state, context.document, context.node);
+        let custom_properties = custom_map.map(|map| &**map);
+        let own_custom_properties = context.pseudo.and_then(|_| {
+            with_own_custom_properties(&cascaded, custom_map, context.state.custom_properties.id())
+        });
         let has_reg_motion = (self.has_registered_properties
             || context.document.has_registered_properties())
             && !context.state.reduced_motion
@@ -12496,7 +12503,7 @@ impl Stylesheet {
                         name,
                         hidden,
                         &cascaded,
-                        own_custom_properties.as_ref().or(custom_properties),
+                        own_custom_properties.as_deref().or(custom_properties),
                         &mut ignored,
                     );
                     assert_eq!(*style, fresh, "cascade-keyed style cache went stale");
@@ -12513,7 +12520,7 @@ impl Stylesheet {
             name,
             hidden,
             &cascaded,
-            own_custom_properties.as_ref().or(custom_properties),
+            own_custom_properties.as_deref().or(custom_properties),
             &mut shareable,
         );
         let moving = moment_reports() != reported;
@@ -12572,18 +12579,18 @@ impl Stylesheet {
             context.pseudo,
             context.state,
         );
-        let custom_properties =
-            inherited_custom_properties(context.state, context.document, context.node);
-        let own_custom_properties = context
-            .pseudo
-            .and_then(|_| with_own_custom_properties(&cascaded, custom_properties));
+        let custom_map = inherited_custom_map(context.state, context.document, context.node);
+        let custom_properties = custom_map.map(|map| &**map);
+        let own_custom_properties = context.pseudo.and_then(|_| {
+            with_own_custom_properties(&cascaded, custom_map, context.state.custom_properties.id())
+        });
         let mut shareable = false;
         self.compute_style_with(
             &context,
             name,
             hidden,
             &cascaded,
-            own_custom_properties.as_ref().or(custom_properties),
+            own_custom_properties.as_deref().or(custom_properties),
             &mut shareable,
         )
     }
@@ -13791,11 +13798,12 @@ impl Stylesheet {
             context.state,
         );
         let empty = BTreeMap::new();
-        let inherited = inherited_custom_properties(context.state, context.document, context.node);
-        let own = context
-            .pseudo
-            .and_then(|_| with_own_custom_properties(&values, inherited));
-        let custom_properties = own.as_ref().or(inherited).unwrap_or(&empty);
+        let inherited_map = inherited_custom_map(context.state, context.document, context.node);
+        let inherited = inherited_map.map(|map| &**map);
+        let own = context.pseudo.and_then(|_| {
+            with_own_custom_properties(&values, inherited_map, context.state.custom_properties.id())
+        });
+        let custom_properties = own.as_deref().or(inherited).unwrap_or(&empty);
         let mut declared: BTreeMap<String, String> = values
             .iter()
             .filter_map(|(property, (_, _, raw))| {
@@ -32075,29 +32083,83 @@ thread_local! {
     };
 }
 
-// a pseudo-element's own custom property declarations over the ones its element passes down
+// a pseudo-element's own custom property declarations over the ones its element passes down;
+// `generation` names the custom property maps of the state in force
 fn with_own_custom_properties(
     cascaded: &Cascade,
-    inherited: Option<&BTreeMap<String, String>>,
-) -> Option<BTreeMap<String, String>> {
-    let mut own = cascaded
+    inherited: Option<&CustomMap>,
+    generation: u64,
+) -> Option<CustomMap> {
+    let own: Vec<(&String, &String)> = cascaded
         .iter()
         .filter(|(property, _)| property.starts_with("--"))
-        .peekable();
-    own.peek()?;
-    let mut properties = inherited.cloned().unwrap_or_default();
-    for (property, (_, _, value)) in own {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "initial" => {
-                properties.remove(property);
-            }
-            "inherit" | "unset" => {}
-            _ => {
-                properties.insert(property.clone(), value.clone());
+        .map(|(property, (_, _, value))| (property, value))
+        .collect();
+    if own.is_empty() {
+        return None;
+    }
+    // the pseudo-elements of one rule add the same few properties to the thousands their
+    // elements share, so each merged map is kept for the next of them while the state's maps
+    // stay; a kept base pins its address
+    OWN_CUSTOM_MAPS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.0 != generation {
+            *kept = (generation, HashMap::default());
+        }
+        let key = inherited.map_or(std::ptr::null(), Rc::as_ptr);
+        let same = |entry: &&OwnCustomMap| {
+            entry.own.len() == own.len()
+                && entry
+                    .own
+                    .iter()
+                    .zip(&own)
+                    .all(|((property, value), (other, given))| {
+                        property == *other && value == *given
+                    })
+        };
+        let entries = kept.1.entry(key).or_default();
+        if let Some(entry) = entries.iter().find(same) {
+            return Some(entry.merged.clone());
+        }
+        let mut properties = inherited.map(|map| (**map).clone()).unwrap_or_default();
+        for &(property, value) in &own {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "initial" => {
+                    properties.remove(property);
+                }
+                "inherit" | "unset" => {}
+                _ => {
+                    properties.insert(property.clone(), value.clone());
+                }
             }
         }
-    }
-    Some(properties)
+        let merged = Rc::new(properties);
+        entries.push(OwnCustomMap {
+            _base: inherited.cloned(),
+            own: own
+                .iter()
+                .map(|&(property, value)| (property.clone(), value.clone()))
+                .collect(),
+            merged: merged.clone(),
+        });
+        Some(merged)
+    })
+}
+
+struct OwnCustomMap {
+    // held only so that no other map takes its address while the entry is kept
+    _base: Option<CustomMap>,
+    own: Vec<(String, String)>,
+    merged: CustomMap,
+}
+
+type OwnCustomMaps = (
+    u64,
+    HashMap<*const BTreeMap<String, String>, Vec<OwnCustomMap>>,
+);
+
+thread_local! {
+    static OWN_CUSTOM_MAPS: RefCell<OwnCustomMaps> = RefCell::new((0, HashMap::default()));
 }
 
 pub(crate) fn inherited_custom_properties<'a>(
@@ -32105,6 +32167,14 @@ pub(crate) fn inherited_custom_properties<'a>(
     document: &Document,
     node: NodeId,
 ) -> Option<&'a BTreeMap<String, String>> {
+    inherited_custom_map(state, document, node).map(|map| &**map)
+}
+
+pub(crate) fn inherited_custom_map<'a>(
+    state: &'a StyleState,
+    document: &Document,
+    node: NodeId,
+) -> Option<&'a CustomMap> {
     if state.custom_properties.is_empty() {
         return None;
     }
@@ -32112,7 +32182,7 @@ pub(crate) fn inherited_custom_properties<'a>(
         let mut current = Some(node);
         while let Some(candidate) = current {
             if let Some(map) = state.custom_properties.get(&candidate) {
-                return Some(&**map);
+                return Some(map);
             }
             current = document.composed_parent(candidate);
         }
@@ -32246,7 +32316,7 @@ pub(crate) fn inherited_custom_properties<'a>(
         resolved
     });
     let owner = owner?;
-    state.custom_properties.get(&owner).map(|map| &**map)
+    state.custom_properties.get(&owner)
 }
 
 fn substituted(value: &str, properties: &BTreeMap<String, String>) -> Option<String> {

@@ -5748,6 +5748,50 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_elements_merge_their_own_custom_properties_over_what_they_inherit() {
+        let document = Rc::new(RefCell::new(
+            Document::parse(r#"<div id="box"><p id="a">a</p><p id="b">b</p></div>"#).unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(
+                Stylesheet::parse(
+                    "#box{--base:rgb(1, 1, 1);--tone:rgb(9, 9, 9)}\
+                     p::before{content:'x';--own:rgb(2, 2, 2);color:var(--own)}\
+                     p::after{content:'y';--own:rgb(3, 3, 3);color:var(--own);\
+                     background-color:var(--base)}\
+                     #b::before{--tone:rgb(4, 4, 4);border-top-color:var(--tone)}",
+                )
+                .unwrap(),
+            ),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const style = (id, pseudo, name) =>
+                    getComputedStyle(document.getElementById(id), pseudo)[name];
+                const seen = () => [style("a", "::before", "color"), style("a", "::after", "color"),
+                    style("b", "::before", "color"), style("a", "::after", "backgroundColor"),
+                    style("b", "::before", "borderTopColor")].join(" ");
+                const first = seen();
+                document.getElementById("box").style.setProperty("--base", "rgb(5, 5, 5)");
+                [first, seen()].join(" | ")"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "rgb(2, 2, 2) rgb(3, 3, 3) rgb(2, 2, 2) rgb(1, 1, 1) rgb(4, 4, 4) | \
+             rgb(2, 2, 2) rgb(3, 3, 3) rgb(2, 2, 2) rgb(5, 5, 5) rgb(4, 4, 4)"
+        );
+    }
+
+    #[test]
     fn kept_pseudo_element_values_follow_changes_in_the_same_task() {
         let document = Rc::new(RefCell::new(
             Document::parse(r#"<div id="box" style="color: rgb(1, 1, 1)">box</div>"#).unwrap(),
