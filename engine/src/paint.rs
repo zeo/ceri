@@ -15417,12 +15417,21 @@ fn resolve_decoration_thickness(
     }
 }
 
-fn resolve_underline_y(baseline: f32, size: f32, l4: &crate::css::TextDecorationL4Data) -> f32 {
+// an underline under the text hangs from the font's descent, and its offset counts from there
+fn resolve_underline_y(
+    baseline: f32,
+    size: f32,
+    descent: f32,
+    l4: &crate::css::TextDecorationL4Data,
+) -> f32 {
+    let (from, auto) = if l4.underline_under {
+        (baseline + descent, 0.0)
+    } else {
+        (baseline, (size * 0.1).max(1.0))
+    };
     match l4.underline_offset {
-        crate::css::UnderlineOffset::Auto => baseline + (size * 0.1).max(1.0),
-        crate::css::UnderlineOffset::Length(len) => {
-            baseline + len.resolve(size, size).unwrap_or((size * 0.1).max(1.0))
-        }
+        crate::css::UnderlineOffset::Auto => from + auto,
+        crate::css::UnderlineOffset::Length(len) => from + len.resolve(size, size).unwrap_or(auto),
     }
 }
 
@@ -15681,7 +15690,8 @@ fn paint_decoration_lines_colored(
     }
     let mut lines: Vec<(f32, bool)> = Vec::new();
     if decoration.underline {
-        lines.push((resolve_underline_y(baseline, size, &l4), true));
+        let descent = fonts.descent(run.font_stack, size);
+        lines.push((resolve_underline_y(baseline, size, descent, &l4), true));
     }
     if decoration.overline {
         lines.push((baseline - ascent, true));
@@ -17607,6 +17617,25 @@ mod tests {
                 .any(|pixel| pixel[0] > 200 && pixel[1] < 100),
             "the shadow should show in the viewport"
         );
+    }
+
+    #[test]
+    fn an_underline_under_the_text_hangs_from_the_descent() {
+        let mut l4 = crate::css::TextDecorationL4Data::default();
+        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 32.0);
+        l4.underline_under = true;
+        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 35.0);
+        l4.underline_offset = crate::css::UnderlineOffset::Length(crate::css::Length::px(4.0));
+        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 39.0);
+        assert_eq!(
+            crate::css::parse_underline_position("Left Under"),
+            Some(true)
+        );
+        assert_eq!(
+            crate::css::parse_underline_position("from-font"),
+            Some(false)
+        );
+        assert_eq!(crate::css::parse_underline_position("under under"), None);
     }
 
     #[test]

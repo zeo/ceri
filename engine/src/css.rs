@@ -271,6 +271,8 @@ impl Default for EmphasisPosition {
 pub(crate) struct TextDecorationL4Data {
     pub(crate) thickness: DecorationThickness,
     pub(crate) underline_offset: UnderlineOffset,
+    // text-underline-position: under, which drops the underline below the font's descent
+    pub(crate) underline_under: bool,
     pub(crate) skip_ink: SkipInk,
     pub(crate) emphasis_style: EmphasisStyle,
     pub(crate) emphasis_color: Option<Color>,
@@ -499,6 +501,17 @@ fn parse_underline_offset(value: &str) -> Option<UnderlineOffset> {
         return None;
     }
     Some(UnderlineOffset::Length(len))
+}
+
+// whether a text-underline-position puts the underline under the text, none if it is not one
+pub(crate) fn parse_underline_position(value: &str) -> Option<bool> {
+    let lower = value.trim().to_ascii_lowercase();
+    let words = lower.split_ascii_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        ["auto" | "from-font" | "left" | "right"] => Some(false),
+        ["under"] | ["under", "left" | "right"] | ["left" | "right", "under"] => Some(true),
+        _ => None,
+    }
 }
 
 fn parse_skip_ink(value: &str) -> Option<SkipInk> {
@@ -24505,6 +24518,12 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
             let o = from.text_decoration.l4_data().underline_offset;
             style.text_decoration.mutate_l4(|d| d.underline_offset = o);
         }
+        "text-underline-position" => {
+            let under = from.text_decoration.l4_data().underline_under;
+            style
+                .text_decoration
+                .mutate_l4(|d| d.underline_under = under);
+        }
         "text-decoration-skip-ink" => {
             let s = from.text_decoration.l4_data().skip_ink;
             style.text_decoration.mutate_l4(|d| d.skip_ink = s);
@@ -25253,6 +25272,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-decoration-thickness",
     "text-decoration-skip-ink",
     "text-underline-offset",
+    "text-underline-position",
     "text-emphasis",
     "text-emphasis-style",
     "text-emphasis-color",
@@ -26325,6 +26345,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         "font-variant-numeric" => crate::font::parse_variant_numeric(value).is_some(),
         "font-kerning" => matches!(lower.as_str(), "auto" | "normal" | "none"),
         "font-synthesis" => crate::font::parse_font_synthesis(value).is_some(),
+        "text-underline-position" => parse_underline_position(value).is_some(),
         "text-size-adjust" => {
             matches!(lower.as_str(), "auto" | "none")
                 || math::eval_percentage(value).is_some_and(|percent| percent >= 0.0)
@@ -27492,6 +27513,13 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style
                     .text_decoration
                     .mutate_l4(|data| data.thickness = thickness);
+            }
+        }
+        "text-underline-position" => {
+            if let Some(under) = parse_underline_position(value) {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.underline_under = under);
             }
         }
         "text-underline-offset" => {

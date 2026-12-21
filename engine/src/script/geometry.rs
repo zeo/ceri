@@ -1442,6 +1442,7 @@ const INHERITED: &[(&str, &str)] = &[
     ("image-rendering", "auto"),
     ("text-align-last", "auto"),
     ("text-underline-offset", "auto"),
+    ("text-underline-position", "auto"),
     ("font-optical-sizing", "auto"),
     ("text-orientation", "mixed"),
     ("orphans", "2"),

@@ -2170,6 +2170,13 @@ impl FontSet {
         }
     }
 
+    pub fn descent(&self, stack: FontStack, size: f32) -> f32 {
+        match self.primary(stack, FontStyle::NORMAL) {
+            Some(face) => face.descent(size),
+            None => size * 0.2,
+        }
+    }
+
     pub fn x_height(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
             Some(face) => face.x_height(size),
