@@ -225,6 +225,8 @@ pub(crate) struct Segments {
     media: Option<Arc<Mutex<SampleBuffer>>>,
     video: Timeline,
     audio: Timeline,
+    // where the last appended mp4 video ended and its last frame's duration, in microseconds
+    video_tail: Option<(i64, u64)>,
 }
 
 #[derive(Default)]
@@ -338,6 +340,7 @@ impl Segments {
             return false;
         };
         let mut media = media.lock().unwrap_or_else(PoisonError::into_inner);
+        self.video_tail = None;
         let video = self
             .video
             .remove(&mut media.video_chunks, start, end, video_sample);
@@ -350,6 +353,7 @@ impl Segments {
     pub(crate) fn abort(&mut self) {
         self.pending.clear();
         self.ftyp = false;
+        self.video_tail = None;
         if let Some(webm) = &mut self.webm {
             webm.abort();
         }
@@ -382,6 +386,36 @@ impl Segments {
             })));
         }
         Ok(())
+    }
+
+    // as media source's coded frame processing does, frames that continue the last append may
+    // start between keyframes, as low latency chunks do, and after a gap or an abort the frames
+    // before the next keyframe are dropped
+    fn need_random_access(&mut self, video: &mut Vec<EncodedVideoChunk>) {
+        let start = video.iter().map(|c| c.timestamp_us).min();
+        let continues = start
+            .zip(self.video_tail)
+            .is_some_and(|(start, (end, frame))| {
+                start >= end - 2 && start <= end.saturating_add_unsigned(2 * frame.max(1))
+            });
+        if !continues {
+            let key = video
+                .iter()
+                .position(|c| c.kind == EncodedChunkKind::Key)
+                .unwrap_or(video.len());
+            video.drain(..key);
+        }
+        if let Some(last) = video.last() {
+            let end = video
+                .iter()
+                .map(|c| {
+                    c.timestamp_us
+                        .saturating_add_unsigned(c.duration_us.unwrap_or(0))
+                })
+                .max()
+                .unwrap_or(last.timestamp_us);
+            self.video_tail = Some((end, last.duration_us.unwrap_or(0)));
+        }
     }
 
     fn insert(
@@ -497,13 +531,6 @@ impl Segments {
                         &mut audio,
                         &mut end,
                     )?;
-                    if self.selection != Some(Tracks::Audio)
-                        && video
-                            .first()
-                            .is_some_and(|c| c.kind != EncodedChunkKind::Key)
-                    {
-                        return Err("fragment must start at a video keyframe".into());
-                    }
                     let Some(start) = video
                         .iter()
                         .map(|c| c.timestamp_us)
@@ -536,6 +563,7 @@ impl Segments {
                                 .ok_or("invalid fragment timestamp")?;
                         }
                     }
+                    self.need_random_access(&mut video);
                     reindexed |= self.insert(video, audio)?;
                     pos += len;
                 }
@@ -792,6 +820,28 @@ mod tests {
         assert!(audio.evict(len, 0.41));
         assert!(audio.fits(len));
         assert!((audio.buffered(false)[0].0 - 0.405333).abs() <= TICK);
+    }
+
+    #[test]
+    fn media_source_continues_a_fragment_that_starts_between_keyframes() {
+        // the 0.4 s fragment's first sample flagged as depending on earlier frames
+        let mut clip = CLIP.to_vec();
+        clip[1957..1961].copy_from_slice(&[1, 1, 0, 0]);
+        let mut segments = Segments::default();
+        segments.append(&clip[..1857]).unwrap();
+        segments.append(&clip[1857..2367]).unwrap();
+        assert_eq!(segments.buffered(false), [(0.0, 0.8)]);
+        let mut fresh = Segments::default();
+        fresh.append(&clip[..742]).unwrap();
+        fresh.append(&clip[1857..2367]).unwrap();
+        assert!(fresh.buffered(false).is_empty());
+        fresh.append(&clip[2367..]).unwrap();
+        assert_eq!(fresh.buffered(false), [(0.8, 1.0)]);
+        let mut aborted = Segments::default();
+        aborted.append(&clip[..1857]).unwrap();
+        aborted.abort();
+        aborted.append(&clip[1857..2367]).unwrap();
+        assert_eq!(aborted.buffered(false), [(0.0, 0.4)]);
     }
 
     #[test]
