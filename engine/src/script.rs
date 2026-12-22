@@ -6206,6 +6206,7 @@ impl ScriptRuntime {
             let _profile = crate::profile::scope("script: audio");
             self.pump_audio()?;
             self.pump_media_recorders(milliseconds)?;
+            self.pump_codecs()?;
             self.drain_microtasks()?;
         }
         self.run_resize_steps()?;

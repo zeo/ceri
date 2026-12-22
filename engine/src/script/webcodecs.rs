@@ -10,15 +10,18 @@ use crate::video::{
     AudioPacketDecoder, AudioPacketEncoder, AudioSampleFormat, CodecCapabilities,
     CodecCapabilityMatrix, DecodedAudioData, DecodedVideoFrame, DecoderQueueState,
     EncodedAudioChunk, EncodedAudioPacket, EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket,
-    EncoderQueueState, HardwareAcceleration, MediaBytes, MediaCodec, MediaDecoder, MediaEncoder,
-    MediaSource, VideoDecoderConfig, VideoDecoderQueue, VideoEncodeOptions, VideoEncoderConfig,
+    HardwareAcceleration, MediaBytes, MediaCodec, MediaDecoder, MediaEncoder, MediaSource,
+    VideoDecoderConfig, VideoDecoderQueue, VideoEncodeOptions, VideoEncoderConfig,
     VideoEncoderHost, VideoFrame as HostVideoFrame, VideoPacketDecoder, VideoPacketEncoder,
     VideoReader,
 };
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const FLUSH_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+mod codecs;
+
+use codecs::{CodecKind, CodecMember, CodecState};
+
 const MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_AUDIO_DATA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
@@ -117,42 +120,7 @@ pub(super) enum WebCodecsMember {
     AudioDataCopyTo,
     AudioDataClone,
     AudioDataClose,
-    VideoDecoderCtor,
-    VideoDecoderIsConfigSupported,
-    VideoDecoderState,
-    VideoDecoderQueueSize,
-    VideoDecoderConfigure,
-    VideoDecoderDecode,
-    VideoDecoderFlush,
-    VideoDecoderReset,
-    VideoDecoderClose,
-    AudioDecoderCtor,
-    AudioDecoderIsConfigSupported,
-    AudioDecoderState,
-    AudioDecoderQueueSize,
-    AudioDecoderConfigure,
-    AudioDecoderDecode,
-    AudioDecoderFlush,
-    AudioDecoderReset,
-    AudioDecoderClose,
-    VideoEncoderCtor,
-    VideoEncoderIsConfigSupported,
-    VideoEncoderState,
-    VideoEncoderQueueSize,
-    VideoEncoderConfigure,
-    VideoEncoderEncode,
-    VideoEncoderFlush,
-    VideoEncoderReset,
-    VideoEncoderClose,
-    AudioEncoderCtor,
-    AudioEncoderIsConfigSupported,
-    AudioEncoderState,
-    AudioEncoderQueueSize,
-    AudioEncoderConfigure,
-    AudioEncoderEncode,
-    AudioEncoderFlush,
-    AudioEncoderReset,
-    AudioEncoderClose,
+    Codec(CodecKind, CodecMember),
     ImageDecoderCtor,
     ImageDecoderIsTypeSupported,
     ImageDecoderType,
@@ -171,10 +139,6 @@ pub(super) enum WebCodecsMember {
     ImageTrackRepetitionCount,
     ImageTrackSelectedGet,
     ImageTrackSelectedSet,
-    CompleteVideoDecodeFlush(Rc<PendingFlush<VideoDecoderState>>),
-    CompleteAudioDecodeFlush(Rc<PendingFlush<AudioDecoderState>>),
-    CompleteVideoEncodeFlush(Rc<PendingFlush<VideoEncoderState>>),
-    CompleteAudioEncodeFlush(Rc<PendingFlush<AudioEncoderState>>),
 }
 
 impl WebCodecsMember {
@@ -185,42 +149,10 @@ impl WebCodecsMember {
                 | Self::EncodedAudioChunkCtor
                 | Self::VideoFrameCtor
                 | Self::AudioDataCtor
-                | Self::VideoDecoderCtor
-                | Self::AudioDecoderCtor
-                | Self::VideoEncoderCtor
-                | Self::AudioEncoderCtor
+                | Self::Codec(_, CodecMember::Constructor)
                 | Self::ImageDecoderCtor
         )
     }
-
-    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
-        match self {
-            Self::CompleteVideoDecodeFlush(p) if tracer.visit_rc(p) => {
-                p.codec.trace(tracer);
-                tracer.trace_promise(&p.promise);
-            }
-            Self::CompleteAudioDecodeFlush(p) if tracer.visit_rc(p) => {
-                p.codec.trace(tracer);
-                tracer.trace_promise(&p.promise);
-            }
-            Self::CompleteVideoEncodeFlush(p) if tracer.visit_rc(p) => {
-                p.codec.trace(tracer);
-                tracer.trace_promise(&p.promise);
-            }
-            Self::CompleteAudioEncodeFlush(p) if tracer.visit_rc(p) => {
-                p.codec.trace(tracer);
-                tracer.trace_promise(&p.promise);
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(super) struct PendingFlush<T> {
-    codec: Rc<T>,
-    token: u64,
-    generation: u64,
-    promise: PromiseHandle,
 }
 
 #[derive(Clone)]
@@ -286,94 +218,6 @@ pub(super) struct AudioDataState {
     inner: RefCell<AudioDataInner>,
 }
 
-struct VideoDecoderInner {
-    queue: Option<VideoDecoderQueue>,
-    closed: bool,
-    generation: u64,
-}
-
-pub(super) struct VideoDecoderState {
-    output: Value,
-    error: Value,
-    inner: RefCell<VideoDecoderInner>,
-}
-
-impl VideoDecoderState {
-    fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
-        if !tracer.visit_rc(self) {
-            return;
-        }
-        tracer.trace_value(&self.output);
-        tracer.trace_value(&self.error);
-    }
-}
-
-struct AudioDecoderInner {
-    queue: Option<AudioDecoderQueue>,
-    closed: bool,
-    generation: u64,
-}
-
-pub(super) struct AudioDecoderState {
-    output: Value,
-    error: Value,
-    inner: RefCell<AudioDecoderInner>,
-}
-
-impl AudioDecoderState {
-    fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
-        if !tracer.visit_rc(self) {
-            return;
-        }
-        tracer.trace_value(&self.output);
-        tracer.trace_value(&self.error);
-    }
-}
-
-struct VideoEncoderInner {
-    host: Option<VideoEncoderHost>,
-    closed: bool,
-    generation: u64,
-}
-
-pub(super) struct VideoEncoderState {
-    output: Value,
-    error: Value,
-    inner: RefCell<VideoEncoderInner>,
-}
-
-impl VideoEncoderState {
-    fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
-        if !tracer.visit_rc(self) {
-            return;
-        }
-        tracer.trace_value(&self.output);
-        tracer.trace_value(&self.error);
-    }
-}
-
-struct AudioEncoderInner {
-    host: Option<AudioEncoderHost>,
-    closed: bool,
-    generation: u64,
-}
-
-pub(super) struct AudioEncoderState {
-    output: Value,
-    error: Value,
-    inner: RefCell<AudioEncoderInner>,
-}
-
-impl AudioEncoderState {
-    fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
-        if !tracer.visit_rc(self) {
-            return;
-        }
-        tracer.trace_value(&self.output);
-        tracer.trace_value(&self.error);
-    }
-}
-
 pub(super) struct ImageDecoderState {
     mime_type: String,
     completed: PromiseHandle,
@@ -418,26 +262,27 @@ pub(super) enum WebCodecsObject {
     EncodedChunk(Rc<EncodedChunkState>),
     VideoFrame(Rc<VideoFrameState>),
     AudioData(Rc<AudioDataState>),
-    VideoDecoder(Rc<VideoDecoderState>),
-    AudioDecoder(Rc<AudioDecoderState>),
-    VideoEncoder(Rc<VideoEncoderState>),
-    AudioEncoder(Rc<AudioEncoderState>),
+    Codec(Rc<CodecState>),
     ImageDecoder(Rc<ImageDecoderState>),
     ImageTrackList(Rc<ImageTrackListState>),
     ImageTrack(Rc<ImageTrackState>),
 }
 
 impl WebCodecsObject {
+    pub(super) fn event_target_id(&self) -> Option<u32> {
+        match self {
+            Self::Codec(codec) => Some(codec.id),
+            _ => None,
+        }
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         match self {
             Self::EncodedChunk(_)
             | Self::VideoFrame(_)
             | Self::AudioData(_)
             | Self::ImageTrack(_) => {}
-            Self::VideoDecoder(d) => d.trace(tracer),
-            Self::AudioDecoder(d) => d.trace(tracer),
-            Self::VideoEncoder(e) => e.trace(tracer),
-            Self::AudioEncoder(e) => e.trace(tracer),
+            Self::Codec(codec) => codec.trace(tracer),
             Self::ImageDecoder(d) => d.trace(tracer),
             Self::ImageTrackList(l) => l.trace(tracer),
         }
@@ -937,6 +782,7 @@ fn init_data_protos(
 fn init_codec_protos(
     build: &Builder,
     object_prototype: &ObjectHandle,
+    event_target_prototype: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> (
     ObjectHandle,
@@ -949,137 +795,13 @@ fn init_codec_protos(
 ) {
     use WebCodecsMember as M;
 
-    let video_decoder = tagged_proto(object_prototype, "VideoDecoder");
-    add_getter(build, &video_decoder, "state", M::VideoDecoderState, None);
-    add_getter(
-        build,
-        &video_decoder,
-        "decodeQueueSize",
-        M::VideoDecoderQueueSize,
-        None,
-    );
-    for (name, m, len) in [
-        ("configure", M::VideoDecoderConfigure, 1),
-        ("decode", M::VideoDecoderDecode, 1),
-        ("flush", M::VideoDecoderFlush, 0),
-        ("reset", M::VideoDecoderReset, 0),
-        ("close", M::VideoDecoderClose, 0),
-    ] {
-        add_method(build, &video_decoder, name, m, len);
-    }
-    let vd_ctor = build.constructor(
-        wc_native(M::VideoDecoderCtor),
-        "VideoDecoder",
-        1,
-        &video_decoder,
-    );
-    add_method(
-        build,
-        &vd_ctor,
-        "isConfigSupported",
-        M::VideoDecoderIsConfigSupported,
-        1,
-    );
-    globals.push(("VideoDecoder", Value::Object(vd_ctor)));
-
-    let audio_decoder = tagged_proto(object_prototype, "AudioDecoder");
-    add_getter(build, &audio_decoder, "state", M::AudioDecoderState, None);
-    add_getter(
-        build,
-        &audio_decoder,
-        "decodeQueueSize",
-        M::AudioDecoderQueueSize,
-        None,
-    );
-    for (name, m, len) in [
-        ("configure", M::AudioDecoderConfigure, 1),
-        ("decode", M::AudioDecoderDecode, 1),
-        ("flush", M::AudioDecoderFlush, 0),
-        ("reset", M::AudioDecoderReset, 0),
-        ("close", M::AudioDecoderClose, 0),
-    ] {
-        add_method(build, &audio_decoder, name, m, len);
-    }
-    let ad_ctor = build.constructor(
-        wc_native(M::AudioDecoderCtor),
-        "AudioDecoder",
-        1,
-        &audio_decoder,
-    );
-    add_method(
-        build,
-        &ad_ctor,
-        "isConfigSupported",
-        M::AudioDecoderIsConfigSupported,
-        1,
-    );
-    globals.push(("AudioDecoder", Value::Object(ad_ctor)));
-
-    let video_encoder = tagged_proto(object_prototype, "VideoEncoder");
-    add_getter(build, &video_encoder, "state", M::VideoEncoderState, None);
-    add_getter(
-        build,
-        &video_encoder,
-        "encodeQueueSize",
-        M::VideoEncoderQueueSize,
-        None,
-    );
-    for (name, m, len) in [
-        ("configure", M::VideoEncoderConfigure, 1),
-        ("encode", M::VideoEncoderEncode, 1),
-        ("flush", M::VideoEncoderFlush, 0),
-        ("reset", M::VideoEncoderReset, 0),
-        ("close", M::VideoEncoderClose, 0),
-    ] {
-        add_method(build, &video_encoder, name, m, len);
-    }
-    let ve_ctor = build.constructor(
-        wc_native(M::VideoEncoderCtor),
-        "VideoEncoder",
-        1,
-        &video_encoder,
-    );
-    add_method(
-        build,
-        &ve_ctor,
-        "isConfigSupported",
-        M::VideoEncoderIsConfigSupported,
-        1,
-    );
-    globals.push(("VideoEncoder", Value::Object(ve_ctor)));
-
-    let audio_encoder = tagged_proto(object_prototype, "AudioEncoder");
-    add_getter(build, &audio_encoder, "state", M::AudioEncoderState, None);
-    add_getter(
-        build,
-        &audio_encoder,
-        "encodeQueueSize",
-        M::AudioEncoderQueueSize,
-        None,
-    );
-    for (name, m, len) in [
-        ("configure", M::AudioEncoderConfigure, 1),
-        ("encode", M::AudioEncoderEncode, 1),
-        ("flush", M::AudioEncoderFlush, 0),
-        ("reset", M::AudioEncoderReset, 0),
-        ("close", M::AudioEncoderClose, 0),
-    ] {
-        add_method(build, &audio_encoder, name, m, len);
-    }
-    let ae_ctor = build.constructor(
-        wc_native(M::AudioEncoderCtor),
-        "AudioEncoder",
-        1,
-        &audio_encoder,
-    );
-    add_method(
-        build,
-        &ae_ctor,
-        "isConfigSupported",
-        M::AudioEncoderIsConfigSupported,
-        1,
-    );
-    globals.push(("AudioEncoder", Value::Object(ae_ctor)));
+    let [video_decoder, audio_decoder, video_encoder, audio_encoder] = [
+        CodecKind::VideoDecoder,
+        CodecKind::AudioDecoder,
+        CodecKind::VideoEncoder,
+        CodecKind::AudioEncoder,
+    ]
+    .map(|kind| codecs::install(build, event_target_prototype, globals, kind));
 
     let image_decoder = tagged_proto(object_prototype, "ImageDecoder");
     for (name, m) in [
@@ -1190,6 +912,7 @@ fn init_codec_protos(
 pub(super) fn create(
     build: &Builder,
     object_prototype: &ObjectHandle,
+    event_target_prototype: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> WebCodecsInterfaces {
     let (encoded_video_chunk, encoded_audio_chunk, video_frame, audio_data) =
@@ -1202,7 +925,7 @@ pub(super) fn create(
         image_decoder,
         image_track_list,
         image_track,
-    ) = init_codec_protos(build, object_prototype, globals);
+    ) = init_codec_protos(build, object_prototype, event_target_prototype, globals);
     WebCodecsInterfaces {
         encoded_video_chunk,
         encoded_audio_chunk,
@@ -1238,22 +961,6 @@ fn rgba_to_bgra(src: &[u8]) -> Vec<u8> {
 
 fn bgra_to_rgba(src: &[u8]) -> Vec<u8> {
     rgba_to_bgra(src)
-}
-
-fn decoder_state_str(state: DecoderQueueState) -> &'static str {
-    match state {
-        DecoderQueueState::Unconfigured => "unconfigured",
-        DecoderQueueState::Configured => "configured",
-        DecoderQueueState::Closed => "closed",
-    }
-}
-
-fn encoder_state_str(state: EncoderQueueState) -> &'static str {
-    match state {
-        EncoderQueueState::Unconfigured => "unconfigured",
-        EncoderQueueState::Configured => "configured",
-        EncoderQueueState::Closed => "closed",
-    }
 }
 
 fn parse_hw_accel(value: &str) -> HardwareAcceleration {
@@ -1461,11 +1168,6 @@ impl ScriptRuntime {
         Ok((output, error))
     }
 
-    fn report_codec_error(&mut self, error_cb: &Value, name: &str, msg: &str) {
-        let err_val = dom_exception(name, msg);
-        let _ = self.call_function(error_cb.clone(), Value::Undefined, vec![err_val]);
-    }
-
     #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn construct_webcodecs(
         &mut self,
@@ -1481,77 +1183,8 @@ impl ScriptRuntime {
             M::EncodedAudioChunkCtor => self.construct_encoded_chunk(&first, false, &new_target),
             M::VideoFrameCtor => self.construct_video_frame(&first, &second, &new_target),
             M::AudioDataCtor => self.construct_audio_data(&first, &new_target),
-            M::VideoDecoderCtor => {
-                let (output, error) = self.require_init_callbacks(&first)?;
-                let state = Rc::new(VideoDecoderState {
-                    output,
-                    error,
-                    inner: RefCell::new(VideoDecoderInner {
-                        queue: None,
-                        closed: false,
-                        generation: 0,
-                    }),
-                });
-                let obj = self.new_wc_object(
-                    self.intrinsics.webcodecs.video_decoder.clone(),
-                    WebCodecsObject::VideoDecoder(state),
-                    Some(&new_target),
-                )?;
-                Ok(Value::Object(obj))
-            }
-            M::AudioDecoderCtor => {
-                let (output, error) = self.require_init_callbacks(&first)?;
-                let state = Rc::new(AudioDecoderState {
-                    output,
-                    error,
-                    inner: RefCell::new(AudioDecoderInner {
-                        queue: None,
-                        closed: false,
-                        generation: 0,
-                    }),
-                });
-                let obj = self.new_wc_object(
-                    self.intrinsics.webcodecs.audio_decoder.clone(),
-                    WebCodecsObject::AudioDecoder(state),
-                    Some(&new_target),
-                )?;
-                Ok(Value::Object(obj))
-            }
-            M::VideoEncoderCtor => {
-                let (output, error) = self.require_init_callbacks(&first)?;
-                let state = Rc::new(VideoEncoderState {
-                    output,
-                    error,
-                    inner: RefCell::new(VideoEncoderInner {
-                        host: None,
-                        closed: false,
-                        generation: 0,
-                    }),
-                });
-                let obj = self.new_wc_object(
-                    self.intrinsics.webcodecs.video_encoder.clone(),
-                    WebCodecsObject::VideoEncoder(state),
-                    Some(&new_target),
-                )?;
-                Ok(Value::Object(obj))
-            }
-            M::AudioEncoderCtor => {
-                let (output, error) = self.require_init_callbacks(&first)?;
-                let state = Rc::new(AudioEncoderState {
-                    output,
-                    error,
-                    inner: RefCell::new(AudioEncoderInner {
-                        host: None,
-                        closed: false,
-                        generation: 0,
-                    }),
-                });
-                let obj = self.new_wc_object(
-                    self.intrinsics.webcodecs.audio_encoder.clone(),
-                    WebCodecsObject::AudioEncoder(state),
-                    Some(&new_target),
-                )?;
-                Ok(Value::Object(obj))
+            M::Codec(kind, CodecMember::Constructor) => {
+                self.construct_codec(*kind, &first, &new_target)
             }
             M::ImageDecoderCtor => self.construct_image_decoder(&first, &new_target),
             _ => Err(self.type_error("Illegal constructor")),
@@ -1899,10 +1532,7 @@ impl ScriptRuntime {
             | M::EncodedAudioChunkCtor
             | M::VideoFrameCtor
             | M::AudioDataCtor
-            | M::VideoDecoderCtor
-            | M::AudioDecoderCtor
-            | M::VideoEncoderCtor
-            | M::AudioEncoderCtor
+            | M::Codec(_, CodecMember::Constructor)
             | M::ImageDecoderCtor => Err(self.type_error("WebCodecs constructor requires 'new'")),
             M::ChunkType
             | M::ChunkTimestamp
@@ -1932,46 +1562,7 @@ impl ScriptRuntime {
             | M::AudioDataCopyTo
             | M::AudioDataClone
             | M::AudioDataClose => self.call_webcodecs_data(member, this, &arguments),
-            M::VideoDecoderIsConfigSupported
-            | M::VideoDecoderState
-            | M::VideoDecoderQueueSize
-            | M::VideoDecoderConfigure
-            | M::VideoDecoderDecode
-            | M::VideoDecoderFlush
-            | M::VideoDecoderReset
-            | M::VideoDecoderClose
-            | M::CompleteVideoDecodeFlush(_)
-            | M::AudioDecoderIsConfigSupported
-            | M::AudioDecoderState
-            | M::AudioDecoderQueueSize
-            | M::AudioDecoderConfigure
-            | M::AudioDecoderDecode
-            | M::AudioDecoderFlush
-            | M::AudioDecoderReset
-            | M::AudioDecoderClose
-            | M::CompleteAudioDecodeFlush(_) => {
-                self.call_webcodecs_decoders(member, this, &arguments)
-            }
-            M::VideoEncoderIsConfigSupported
-            | M::VideoEncoderState
-            | M::VideoEncoderQueueSize
-            | M::VideoEncoderConfigure
-            | M::VideoEncoderEncode
-            | M::VideoEncoderFlush
-            | M::VideoEncoderReset
-            | M::VideoEncoderClose
-            | M::CompleteVideoEncodeFlush(_)
-            | M::AudioEncoderIsConfigSupported
-            | M::AudioEncoderState
-            | M::AudioEncoderQueueSize
-            | M::AudioEncoderConfigure
-            | M::AudioEncoderEncode
-            | M::AudioEncoderFlush
-            | M::AudioEncoderReset
-            | M::AudioEncoderClose
-            | M::CompleteAudioEncodeFlush(_) => {
-                self.call_webcodecs_encoders(member, this, &arguments)
-            }
+            M::Codec(kind, member) => self.call_media_codec(*kind, *member, &this, &arguments),
             M::ImageDecoderIsTypeSupported
             | M::ImageDecoderType
             | M::ImageDecoderComplete
@@ -2490,1034 +2081,6 @@ impl ScriptRuntime {
             number_of_channels,
             bitrate,
         })
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn call_webcodecs_decoders(
-        &mut self,
-        member: &WebCodecsMember,
-        this: Value,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        use WebCodecsMember as M;
-        let first = arguments.first().cloned().unwrap_or(Value::Undefined);
-        match member {
-            M::VideoDecoderIsConfigSupported => {
-                let cfg = self.parse_video_decoder_config(&first)?;
-                let support = self.active_media_decoder().is_video_config_supported(&cfg);
-                let out_cfg = plain_object([
-                    (
-                        "codec".to_string(),
-                        Value::String(support.config.codec.into()),
-                    ),
-                    (
-                        "optimizeForLatency".to_string(),
-                        Value::Bool(support.config.optimize_for_latency),
-                    ),
-                ]);
-                let res = plain_object([
-                    ("supported".to_string(), Value::Bool(support.supported)),
-                    ("config".to_string(), out_cfg),
-                ]);
-                return Ok(Value::Promise(self.fulfilled_promise(res)));
-            }
-            M::AudioDecoderIsConfigSupported => {
-                let cfg = self.parse_audio_decoder_config(&first)?;
-                let support = self.active_media_decoder().is_audio_config_supported(&cfg);
-                let out_cfg = plain_object([
-                    (
-                        "codec".to_string(),
-                        Value::String(support.config.codec.into()),
-                    ),
-                    (
-                        "sampleRate".to_string(),
-                        Value::Number(f64::from(support.config.sample_rate)),
-                    ),
-                    (
-                        "numberOfChannels".to_string(),
-                        Value::Number(f64::from(support.config.number_of_channels)),
-                    ),
-                ]);
-                let res = plain_object([
-                    ("supported".to_string(), Value::Bool(support.supported)),
-                    ("config".to_string(), out_cfg),
-                ]);
-                return Ok(Value::Promise(self.fulfilled_promise(res)));
-            }
-            M::CompleteVideoDecodeFlush(pending) => {
-                return self.complete_video_decode_flush(pending);
-            }
-            M::CompleteAudioDecodeFlush(pending) => {
-                return self.complete_audio_decode_flush(pending);
-            }
-            _ => {}
-        }
-        let Some(obj) = wc_obj(&this) else {
-            return Err(self.type_error("Illegal invocation"));
-        };
-        match (member, obj) {
-            (M::VideoDecoderState, WebCodecsObject::VideoDecoder(dec)) => {
-                let inner = dec.inner.borrow();
-                let st = if inner.closed {
-                    "closed"
-                } else {
-                    inner
-                        .queue
-                        .as_ref()
-                        .map_or("unconfigured", |q| decoder_state_str(q.state()))
-                };
-                Ok(Value::String(st.into()))
-            }
-            (M::VideoDecoderQueueSize, WebCodecsObject::VideoDecoder(dec)) => {
-                let n = dec
-                    .inner
-                    .borrow()
-                    .queue
-                    .as_ref()
-                    .map_or(0, |q| q.decode_queue_size());
-                Ok(Value::Number(n as f64))
-            }
-            (M::VideoDecoderConfigure, WebCodecsObject::VideoDecoder(dec)) => {
-                let cfg = self.parse_video_decoder_config(&first)?;
-                let mut inner = dec.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoDecoder is closed",
-                    )));
-                }
-                if inner.queue.is_none() {
-                    inner.queue = Some(VideoDecoderQueue::new(
-                        self.active_media_decoder(),
-                        self.media.waker.clone(),
-                    ));
-                }
-                if let Err(msg) = inner.queue.as_ref().expect("queue").configure(cfg) {
-                    return Err(self.throw_value(dom_exception("NotSupportedError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::VideoDecoderDecode, WebCodecsObject::VideoDecoder(dec)) => {
-                let Some(WebCodecsObject::EncodedChunk(chunk)) = wc_obj(&first) else {
-                    return Err(
-                        self.type_error("VideoDecoder.decode requires an EncodedVideoChunk")
-                    );
-                };
-                if !chunk.is_video {
-                    return Err(self.type_error("Expected an EncodedVideoChunk"));
-                }
-                let inner = dec.inner.borrow();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoDecoder is closed",
-                    )));
-                }
-                let Some(queue) = inner.queue.as_ref() else {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoDecoder is not configured",
-                    )));
-                };
-                if let Err(msg) = queue.decode(EncodedVideoChunk {
-                    kind: chunk.kind,
-                    timestamp_us: chunk.timestamp_us,
-                    duration_us: chunk.duration_us,
-                    data: chunk.data.clone(),
-                }) {
-                    return Err(self.throw_value(dom_exception("DataError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::VideoDecoderFlush, WebCodecsObject::VideoDecoder(dec)) => {
-                let (token, generation) = {
-                    let inner = dec.inner.borrow();
-                    if inner.closed {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "VideoDecoder is closed",
-                        ))));
-                    }
-                    let Some(queue) = inner.queue.as_ref() else {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "VideoDecoder is not configured",
-                        ))));
-                    };
-                    match queue.flush() {
-                        Ok(token) => (token, inner.generation),
-                        Err(msg) => {
-                            return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                                "InvalidStateError",
-                                &msg,
-                            ))));
-                        }
-                    }
-                };
-                let promise = Self::pending_promise();
-                let pending = Rc::new(PendingFlush {
-                    codec: dec,
-                    token,
-                    generation,
-                    promise: promise.clone(),
-                });
-                let cb =
-                    self.native_function(wc_native(M::CompleteVideoDecodeFlush(pending)), "", 0);
-                self.microtasks.push_back(Microtask {
-                    callback: cb,
-                    this: Value::Undefined,
-                    arguments: Vec::new(),
-                    kind: MicrotaskKind::Plain,
-                });
-                Ok(Value::Promise(promise))
-            }
-            (M::VideoDecoderReset, WebCodecsObject::VideoDecoder(dec)) => {
-                let mut inner = dec.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoDecoder is closed",
-                    )));
-                }
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(q) = inner.queue.as_ref() {
-                    let _ = q.reset();
-                }
-                Ok(Value::Undefined)
-            }
-            (M::VideoDecoderClose, WebCodecsObject::VideoDecoder(dec)) => {
-                let mut inner = dec.inner.borrow_mut();
-                inner.closed = true;
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(q) = inner.queue.take() {
-                    q.close();
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioDecoderState, WebCodecsObject::AudioDecoder(dec)) => {
-                let inner = dec.inner.borrow();
-                let st = if inner.closed {
-                    "closed"
-                } else {
-                    inner
-                        .queue
-                        .as_ref()
-                        .map_or("unconfigured", |q| decoder_state_str(q.state()))
-                };
-                Ok(Value::String(st.into()))
-            }
-            (M::AudioDecoderQueueSize, WebCodecsObject::AudioDecoder(dec)) => {
-                let n = dec
-                    .inner
-                    .borrow()
-                    .queue
-                    .as_ref()
-                    .map_or(0, |q| q.decode_queue_size());
-                Ok(Value::Number(n as f64))
-            }
-            (M::AudioDecoderConfigure, WebCodecsObject::AudioDecoder(dec)) => {
-                let cfg = self.parse_audio_decoder_config(&first)?;
-                let mut inner = dec.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioDecoder is closed",
-                    )));
-                }
-                if inner.queue.is_none() {
-                    inner.queue = Some(AudioDecoderQueue::new(
-                        self.active_media_decoder(),
-                        self.media.waker.clone(),
-                    ));
-                }
-                if let Err(msg) = inner.queue.as_ref().expect("queue").configure(cfg) {
-                    return Err(self.throw_value(dom_exception("NotSupportedError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioDecoderDecode, WebCodecsObject::AudioDecoder(dec)) => {
-                let Some(WebCodecsObject::EncodedChunk(chunk)) = wc_obj(&first) else {
-                    return Err(
-                        self.type_error("AudioDecoder.decode requires an EncodedAudioChunk")
-                    );
-                };
-                if chunk.is_video {
-                    return Err(self.type_error("Expected an EncodedAudioChunk"));
-                }
-                let inner = dec.inner.borrow();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioDecoder is closed",
-                    )));
-                }
-                let Some(queue) = inner.queue.as_ref() else {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioDecoder is not configured",
-                    )));
-                };
-                if let Err(msg) = queue.decode(EncodedAudioChunk {
-                    kind: chunk.kind,
-                    timestamp_us: chunk.timestamp_us,
-                    duration_us: chunk.duration_us,
-                    data: chunk.data.clone(),
-                }) {
-                    return Err(self.throw_value(dom_exception("DataError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioDecoderFlush, WebCodecsObject::AudioDecoder(dec)) => {
-                let (token, generation) = {
-                    let inner = dec.inner.borrow();
-                    if inner.closed {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "AudioDecoder is closed",
-                        ))));
-                    }
-                    let Some(queue) = inner.queue.as_ref() else {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "AudioDecoder is not configured",
-                        ))));
-                    };
-                    match queue.flush() {
-                        Ok(token) => (token, inner.generation),
-                        Err(msg) => {
-                            return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                                "InvalidStateError",
-                                &msg,
-                            ))));
-                        }
-                    }
-                };
-                let promise = Self::pending_promise();
-                let pending = Rc::new(PendingFlush {
-                    codec: dec,
-                    token,
-                    generation,
-                    promise: promise.clone(),
-                });
-                let cb =
-                    self.native_function(wc_native(M::CompleteAudioDecodeFlush(pending)), "", 0);
-                self.microtasks.push_back(Microtask {
-                    callback: cb,
-                    this: Value::Undefined,
-                    arguments: Vec::new(),
-                    kind: MicrotaskKind::Plain,
-                });
-                Ok(Value::Promise(promise))
-            }
-            (M::AudioDecoderReset, WebCodecsObject::AudioDecoder(dec)) => {
-                let mut inner = dec.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioDecoder is closed",
-                    )));
-                }
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(q) = inner.queue.as_ref() {
-                    let _ = q.reset();
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioDecoderClose, WebCodecsObject::AudioDecoder(dec)) => {
-                let mut inner = dec.inner.borrow_mut();
-                inner.closed = true;
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(q) = inner.queue.take() {
-                    q.close();
-                }
-                Ok(Value::Undefined)
-            }
-            _ => Err(self.type_error("Illegal invocation")),
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn complete_video_decode_flush(
-        &mut self,
-        pending: &Rc<PendingFlush<VideoDecoderState>>,
-    ) -> Result<Value, ScriptError> {
-        let (wait_res, frames, err_msg) = {
-            let inner = pending.codec.inner.borrow();
-            if inner.closed || inner.generation != pending.generation {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception(
-                        "AbortError",
-                        "VideoDecoder reset or closed",
-                    )),
-                );
-                return Ok(Value::Undefined);
-            }
-            let Some(queue) = inner.queue.as_ref() else {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception("AbortError", "VideoDecoder closed")),
-                );
-                return Ok(Value::Undefined);
-            };
-            let wait_res = queue.wait_flush(pending.token, FLUSH_WAIT_TIMEOUT);
-            let frames = queue.drain_frames();
-            let err_msg = queue.take_error();
-            (wait_res, frames, err_msg)
-        };
-        for decoded in frames {
-            let rgba = bgra_to_rgba(&decoded.frame.bgra);
-            let vf_state = Rc::new(VideoFrameState {
-                inner: RefCell::new(VideoFrameInner {
-                    closed: false,
-                    format: VideoPixelFormat::Rgba,
-                    coded_width: decoded.frame.width,
-                    coded_height: decoded.frame.height,
-                    display_width: decoded.frame.width,
-                    display_height: decoded.frame.height,
-                    timestamp_us: decoded.timestamp_us,
-                    duration_us: decoded.duration_us,
-                    pixels: rgba,
-                }),
-            });
-            let vf_obj = self.new_wc_object(
-                self.intrinsics.webcodecs.video_frame.clone(),
-                WebCodecsObject::VideoFrame(vf_state),
-                None,
-            )?;
-            let _ = self.call_function(
-                pending.codec.output.clone(),
-                Value::Undefined,
-                vec![Value::Object(vf_obj)],
-            );
-        }
-        if let Err(msg) = wait_res {
-            let final_msg = err_msg.unwrap_or(msg);
-            self.report_codec_error(&pending.codec.error, "EncodingError", &final_msg);
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Rejected(dom_exception("EncodingError", &final_msg)),
-            );
-        } else {
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Fulfilled(Value::Undefined),
-            );
-        }
-        Ok(Value::Undefined)
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn complete_audio_decode_flush(
-        &mut self,
-        pending: &Rc<PendingFlush<AudioDecoderState>>,
-    ) -> Result<Value, ScriptError> {
-        let (wait_res, items, err_msg) = {
-            let inner = pending.codec.inner.borrow();
-            if inner.closed || inner.generation != pending.generation {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception(
-                        "AbortError",
-                        "AudioDecoder reset or closed",
-                    )),
-                );
-                return Ok(Value::Undefined);
-            }
-            let Some(queue) = inner.queue.as_ref() else {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception("AbortError", "AudioDecoder closed")),
-                );
-                return Ok(Value::Undefined);
-            };
-            let wait_res = queue.wait_flush(pending.token, FLUSH_WAIT_TIMEOUT);
-            let items = queue.drain_data();
-            let err_msg = queue.take_error();
-            (wait_res, items, err_msg)
-        };
-        for decoded in items {
-            let ad_state = Rc::new(AudioDataState {
-                inner: RefCell::new(AudioDataInner {
-                    closed: false,
-                    data: decoded,
-                }),
-            });
-            let ad_obj = self.new_wc_object(
-                self.intrinsics.webcodecs.audio_data.clone(),
-                WebCodecsObject::AudioData(ad_state),
-                None,
-            )?;
-            let _ = self.call_function(
-                pending.codec.output.clone(),
-                Value::Undefined,
-                vec![Value::Object(ad_obj)],
-            );
-        }
-        if let Err(msg) = wait_res {
-            let final_msg = err_msg.unwrap_or(msg);
-            self.report_codec_error(&pending.codec.error, "EncodingError", &final_msg);
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Rejected(dom_exception("EncodingError", &final_msg)),
-            );
-        } else {
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Fulfilled(Value::Undefined),
-            );
-        }
-        Ok(Value::Undefined)
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn call_webcodecs_encoders(
-        &mut self,
-        member: &WebCodecsMember,
-        this: Value,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        use WebCodecsMember as M;
-        let first = arguments.first().cloned().unwrap_or(Value::Undefined);
-        let second = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-        match member {
-            M::VideoEncoderIsConfigSupported => {
-                let cfg = self.parse_video_encoder_config(&first)?;
-                let support = self
-                    .active_media_encoder()
-                    .is_video_encoder_config_supported(&cfg);
-                let out_cfg = plain_object([
-                    (
-                        "codec".to_string(),
-                        Value::String(support.config.codec.into()),
-                    ),
-                    (
-                        "width".to_string(),
-                        Value::Number(f64::from(support.config.width)),
-                    ),
-                    (
-                        "height".to_string(),
-                        Value::Number(f64::from(support.config.height)),
-                    ),
-                ]);
-                let res = plain_object([
-                    ("supported".to_string(), Value::Bool(support.supported)),
-                    ("config".to_string(), out_cfg),
-                ]);
-                return Ok(Value::Promise(self.fulfilled_promise(res)));
-            }
-            M::AudioEncoderIsConfigSupported => {
-                let cfg = self.parse_audio_encoder_config(&first)?;
-                let support = self
-                    .active_media_encoder()
-                    .is_audio_encoder_config_supported(&cfg);
-                let out_cfg = plain_object([
-                    (
-                        "codec".to_string(),
-                        Value::String(support.config.codec.into()),
-                    ),
-                    (
-                        "sampleRate".to_string(),
-                        Value::Number(f64::from(support.config.sample_rate)),
-                    ),
-                    (
-                        "numberOfChannels".to_string(),
-                        Value::Number(f64::from(support.config.number_of_channels)),
-                    ),
-                ]);
-                let res = plain_object([
-                    ("supported".to_string(), Value::Bool(support.supported)),
-                    ("config".to_string(), out_cfg),
-                ]);
-                return Ok(Value::Promise(self.fulfilled_promise(res)));
-            }
-            M::CompleteVideoEncodeFlush(pending) => {
-                return self.complete_video_encode_flush(pending);
-            }
-            M::CompleteAudioEncodeFlush(pending) => {
-                return self.complete_audio_encode_flush(pending);
-            }
-            _ => {}
-        }
-        let Some(obj) = wc_obj(&this) else {
-            return Err(self.type_error("Illegal invocation"));
-        };
-        match (member, obj) {
-            (M::VideoEncoderState, WebCodecsObject::VideoEncoder(enc)) => {
-                let inner = enc.inner.borrow();
-                let st = if inner.closed {
-                    "closed"
-                } else {
-                    inner
-                        .host
-                        .as_ref()
-                        .map_or("unconfigured", |h| encoder_state_str(h.state()))
-                };
-                Ok(Value::String(st.into()))
-            }
-            (M::VideoEncoderQueueSize, WebCodecsObject::VideoEncoder(enc)) => {
-                let n = enc
-                    .inner
-                    .borrow()
-                    .host
-                    .as_ref()
-                    .map_or(0, |h| h.encode_queue_size());
-                Ok(Value::Number(n as f64))
-            }
-            (M::VideoEncoderConfigure, WebCodecsObject::VideoEncoder(enc)) => {
-                let cfg = self.parse_video_encoder_config(&first)?;
-                let mut inner = enc.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoEncoder is closed",
-                    )));
-                }
-                if inner.host.is_none() {
-                    inner.host = Some(VideoEncoderHost::new(
-                        self.active_media_encoder(),
-                        self.media.waker.clone(),
-                    ));
-                }
-                if let Err(msg) = inner.host.as_ref().expect("host").configure(cfg) {
-                    return Err(self.throw_value(dom_exception("NotSupportedError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::VideoEncoderEncode, WebCodecsObject::VideoEncoder(enc)) => {
-                let Some(WebCodecsObject::VideoFrame(vf)) = wc_obj(&first) else {
-                    return Err(self.type_error("VideoEncoder.encode requires a VideoFrame"));
-                };
-                let key_frame = if is_primitive(&second) {
-                    false
-                } else {
-                    self.get_property(&second, "keyFrame")?.truthy()
-                };
-                let (host_frame, ts_us, dur_us) = {
-                    let f = vf.inner.borrow();
-                    if f.closed {
-                        return Err(self.throw_value(dom_exception(
-                            "InvalidStateError",
-                            "VideoFrame is closed",
-                        )));
-                    }
-                    let bgra = match f.format {
-                        VideoPixelFormat::Rgba | VideoPixelFormat::Rgbx => rgba_to_bgra(&f.pixels),
-                        VideoPixelFormat::Bgra | VideoPixelFormat::Bgrx => f.pixels.clone(),
-                    };
-                    (
-                        HostVideoFrame {
-                            time: f.timestamp_us as f64 / 1_000_000.0,
-                            width: f.coded_width,
-                            height: f.coded_height,
-                            bgra,
-                            surface: None,
-                        },
-                        f.timestamp_us,
-                        f.duration_us,
-                    )
-                };
-                let inner = enc.inner.borrow();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoEncoder is closed",
-                    )));
-                }
-                let Some(host) = inner.host.as_ref() else {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoEncoder is not configured",
-                    )));
-                };
-                if let Err(msg) =
-                    host.encode(host_frame, ts_us, dur_us, VideoEncodeOptions { key_frame })
-                {
-                    return Err(self.throw_value(dom_exception("OperationError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::VideoEncoderFlush, WebCodecsObject::VideoEncoder(enc)) => {
-                let (token, generation) = {
-                    let inner = enc.inner.borrow();
-                    if inner.closed {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "VideoEncoder is closed",
-                        ))));
-                    }
-                    let Some(host) = inner.host.as_ref() else {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "VideoEncoder is not configured",
-                        ))));
-                    };
-                    match host.flush() {
-                        Ok(token) => (token, inner.generation),
-                        Err(msg) => {
-                            return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                                "InvalidStateError",
-                                &msg,
-                            ))));
-                        }
-                    }
-                };
-                let promise = Self::pending_promise();
-                let pending = Rc::new(PendingFlush {
-                    codec: enc,
-                    token,
-                    generation,
-                    promise: promise.clone(),
-                });
-                let cb =
-                    self.native_function(wc_native(M::CompleteVideoEncodeFlush(pending)), "", 0);
-                self.microtasks.push_back(Microtask {
-                    callback: cb,
-                    this: Value::Undefined,
-                    arguments: Vec::new(),
-                    kind: MicrotaskKind::Plain,
-                });
-                Ok(Value::Promise(promise))
-            }
-            (M::VideoEncoderReset, WebCodecsObject::VideoEncoder(enc)) => {
-                let mut inner = enc.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "VideoEncoder is closed",
-                    )));
-                }
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(h) = inner.host.as_ref() {
-                    let _ = h.reset();
-                }
-                Ok(Value::Undefined)
-            }
-            (M::VideoEncoderClose, WebCodecsObject::VideoEncoder(enc)) => {
-                let mut inner = enc.inner.borrow_mut();
-                inner.closed = true;
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(h) = inner.host.take() {
-                    h.close();
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioEncoderState, WebCodecsObject::AudioEncoder(enc)) => {
-                let inner = enc.inner.borrow();
-                let st = if inner.closed {
-                    "closed"
-                } else {
-                    inner
-                        .host
-                        .as_ref()
-                        .map_or("unconfigured", |h| encoder_state_str(h.state()))
-                };
-                Ok(Value::String(st.into()))
-            }
-            (M::AudioEncoderQueueSize, WebCodecsObject::AudioEncoder(enc)) => {
-                let n = enc
-                    .inner
-                    .borrow()
-                    .host
-                    .as_ref()
-                    .map_or(0, |h| h.encode_queue_size());
-                Ok(Value::Number(n as f64))
-            }
-            (M::AudioEncoderConfigure, WebCodecsObject::AudioEncoder(enc)) => {
-                let cfg = self.parse_audio_encoder_config(&first)?;
-                let mut inner = enc.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioEncoder is closed",
-                    )));
-                }
-                if inner.host.is_none() {
-                    inner.host = Some(AudioEncoderHost::new(
-                        self.active_media_encoder(),
-                        self.media.waker.clone(),
-                    ));
-                }
-                if let Err(msg) = inner.host.as_ref().expect("host").configure(cfg) {
-                    return Err(self.throw_value(dom_exception("NotSupportedError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioEncoderEncode, WebCodecsObject::AudioEncoder(enc)) => {
-                let Some(WebCodecsObject::AudioData(ad)) = wc_obj(&first) else {
-                    return Err(self.type_error("AudioEncoder.encode requires an AudioData"));
-                };
-                let data = {
-                    let a = ad.inner.borrow();
-                    if a.closed {
-                        return Err(self.throw_value(dom_exception(
-                            "InvalidStateError",
-                            "AudioData is closed",
-                        )));
-                    }
-                    a.data.clone()
-                };
-                let inner = enc.inner.borrow();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioEncoder is closed",
-                    )));
-                }
-                let Some(host) = inner.host.as_ref() else {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioEncoder is not configured",
-                    )));
-                };
-                if let Err(msg) = host.encode(data) {
-                    return Err(self.throw_value(dom_exception("OperationError", &msg)));
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioEncoderFlush, WebCodecsObject::AudioEncoder(enc)) => {
-                let (token, generation) = {
-                    let inner = enc.inner.borrow();
-                    if inner.closed {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "AudioEncoder is closed",
-                        ))));
-                    }
-                    let Some(host) = inner.host.as_ref() else {
-                        return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                            "InvalidStateError",
-                            "AudioEncoder is not configured",
-                        ))));
-                    };
-                    match host.flush() {
-                        Ok(token) => (token, inner.generation),
-                        Err(msg) => {
-                            return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                                "InvalidStateError",
-                                &msg,
-                            ))));
-                        }
-                    }
-                };
-                let promise = Self::pending_promise();
-                let pending = Rc::new(PendingFlush {
-                    codec: enc,
-                    token,
-                    generation,
-                    promise: promise.clone(),
-                });
-                let cb =
-                    self.native_function(wc_native(M::CompleteAudioEncodeFlush(pending)), "", 0);
-                self.microtasks.push_back(Microtask {
-                    callback: cb,
-                    this: Value::Undefined,
-                    arguments: Vec::new(),
-                    kind: MicrotaskKind::Plain,
-                });
-                Ok(Value::Promise(promise))
-            }
-            (M::AudioEncoderReset, WebCodecsObject::AudioEncoder(enc)) => {
-                let mut inner = enc.inner.borrow_mut();
-                if inner.closed {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidStateError",
-                        "AudioEncoder is closed",
-                    )));
-                }
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(h) = inner.host.as_ref() {
-                    let _ = h.reset();
-                }
-                Ok(Value::Undefined)
-            }
-            (M::AudioEncoderClose, WebCodecsObject::AudioEncoder(enc)) => {
-                let mut inner = enc.inner.borrow_mut();
-                inner.closed = true;
-                inner.generation = inner.generation.wrapping_add(1);
-                if let Some(h) = inner.host.take() {
-                    h.close();
-                }
-                Ok(Value::Undefined)
-            }
-            _ => Err(self.type_error("Illegal invocation")),
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn complete_video_encode_flush(
-        &mut self,
-        pending: &Rc<PendingFlush<VideoEncoderState>>,
-    ) -> Result<Value, ScriptError> {
-        let (wait_res, packets, err_msg) = {
-            let inner = pending.codec.inner.borrow();
-            if inner.closed || inner.generation != pending.generation {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception(
-                        "AbortError",
-                        "VideoEncoder reset or closed",
-                    )),
-                );
-                return Ok(Value::Undefined);
-            }
-            let Some(host) = inner.host.as_ref() else {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception("AbortError", "VideoEncoder closed")),
-                );
-                return Ok(Value::Undefined);
-            };
-            let wait_res = host.wait_flush(pending.token, FLUSH_WAIT_TIMEOUT);
-            let packets = host.drain_packets();
-            let err_msg = host.take_error();
-            (wait_res, packets, err_msg)
-        };
-        for packet in packets {
-            let chunk_state = Rc::new(EncodedChunkState {
-                is_video: true,
-                kind: packet.chunk.kind,
-                timestamp_us: packet.chunk.timestamp_us,
-                duration_us: packet.chunk.duration_us,
-                data: packet.chunk.data,
-            });
-            let chunk_obj = self.new_wc_object(
-                self.intrinsics.webcodecs.encoded_video_chunk.clone(),
-                WebCodecsObject::EncodedChunk(chunk_state),
-                None,
-            )?;
-            let meta = if let Some(dc) = packet.decoder_config {
-                let mut entries = vec![("codec".to_string(), Value::String(dc.codec.into()))];
-                if let Some(w) = dc.coded_width {
-                    entries.push(("codedWidth".to_string(), Value::Number(f64::from(w))));
-                }
-                if let Some(h) = dc.coded_height {
-                    entries.push(("codedHeight".to_string(), Value::Number(f64::from(h))));
-                }
-                if let Some(desc) = dc.description {
-                    entries.push((
-                        "description".to_string(),
-                        Value::Bytes(Rc::new(RefCell::new(ByteBuffer::from(desc.to_vec())))),
-                    ));
-                }
-                plain_object([("decoderConfig".to_string(), plain_object(entries))])
-            } else {
-                plain_object(Vec::new())
-            };
-            let _ = self.call_function(
-                pending.codec.output.clone(),
-                Value::Undefined,
-                vec![Value::Object(chunk_obj), meta],
-            );
-        }
-        if let Err(msg) = wait_res {
-            let final_msg = err_msg.unwrap_or(msg);
-            self.report_codec_error(&pending.codec.error, "EncodingError", &final_msg);
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Rejected(dom_exception("EncodingError", &final_msg)),
-            );
-        } else {
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Fulfilled(Value::Undefined),
-            );
-        }
-        Ok(Value::Undefined)
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn complete_audio_encode_flush(
-        &mut self,
-        pending: &Rc<PendingFlush<AudioEncoderState>>,
-    ) -> Result<Value, ScriptError> {
-        let (wait_res, packets, err_msg) = {
-            let inner = pending.codec.inner.borrow();
-            if inner.closed || inner.generation != pending.generation {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception(
-                        "AbortError",
-                        "AudioEncoder reset or closed",
-                    )),
-                );
-                return Ok(Value::Undefined);
-            }
-            let Some(host) = inner.host.as_ref() else {
-                drop(inner);
-                self.settle_promise(
-                    &pending.promise,
-                    PromiseOutcome::Rejected(dom_exception("AbortError", "AudioEncoder closed")),
-                );
-                return Ok(Value::Undefined);
-            };
-            let wait_res = host.wait_flush(pending.token, FLUSH_WAIT_TIMEOUT);
-            let packets = host.drain_packets();
-            let err_msg = host.take_error();
-            (wait_res, packets, err_msg)
-        };
-        for packet in packets {
-            let chunk_state = Rc::new(EncodedChunkState {
-                is_video: false,
-                kind: packet.chunk.kind,
-                timestamp_us: packet.chunk.timestamp_us,
-                duration_us: packet.chunk.duration_us,
-                data: packet.chunk.data,
-            });
-            let chunk_obj = self.new_wc_object(
-                self.intrinsics.webcodecs.encoded_audio_chunk.clone(),
-                WebCodecsObject::EncodedChunk(chunk_state),
-                None,
-            )?;
-            let meta = if let Some(dc) = packet.decoder_config {
-                let mut entries = vec![
-                    ("codec".to_string(), Value::String(dc.codec.into())),
-                    (
-                        "sampleRate".to_string(),
-                        Value::Number(f64::from(dc.sample_rate)),
-                    ),
-                    (
-                        "numberOfChannels".to_string(),
-                        Value::Number(f64::from(dc.number_of_channels)),
-                    ),
-                ];
-                if let Some(desc) = dc.description {
-                    entries.push((
-                        "description".to_string(),
-                        Value::Bytes(Rc::new(RefCell::new(ByteBuffer::from(desc.to_vec())))),
-                    ));
-                }
-                plain_object([("decoderConfig".to_string(), plain_object(entries))])
-            } else {
-                plain_object(Vec::new())
-            };
-            let _ = self.call_function(
-                pending.codec.output.clone(),
-                Value::Undefined,
-                vec![Value::Object(chunk_obj), meta],
-            );
-        }
-        if let Err(msg) = wait_res {
-            let final_msg = err_msg.unwrap_or(msg);
-            self.report_codec_error(&pending.codec.error, "EncodingError", &final_msg);
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Rejected(dom_exception("EncodingError", &final_msg)),
-            );
-        } else {
-            self.settle_promise(
-                &pending.promise,
-                PromiseOutcome::Fulfilled(Value::Undefined),
-            );
-        }
-        Ok(Value::Undefined)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]

@@ -1038,6 +1038,9 @@ impl ScriptRuntime {
             Value::Window => Some(ListenerTarget::Window),
             Value::Object(object) => match object.borrow().class {
                 ObjectClass::EventTarget(id) => Some(ListenerTarget::Object(id)),
+                ObjectClass::WebCodecs(ref inner) => {
+                    inner.event_target_id().map(ListenerTarget::Object)
+                }
                 ObjectClass::Proxy(_) => self.frame_target(&object).map(ListenerTarget::Object),
                 _ => None,
             },

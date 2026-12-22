@@ -3083,7 +3083,8 @@ fn init_platform_web_apis(
     let mse = super::media::mse::create(build, event_target_prototype, globals);
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
-    let webcodecs = super::webcodecs::create(build, object_prototype, globals);
+    let webcodecs =
+        super::webcodecs::create(build, object_prototype, event_target_prototype, globals);
     let media_recorder =
         super::mediarecorder::create(build, event_target_prototype, event_prototype, globals);
     Box::new(PlatformWebApiIntrinsics {

@@ -2270,7 +2270,6 @@ impl Tracer {
             Native::PerfDeliver(observer) => observer.trace(self),
             Native::Wasm(member) => member.trace(self),
             Native::WebGpu(member) => member.trace(self),
-            Native::WebCodecs(member) => member.trace(self),
             _ => {}
         }
     }

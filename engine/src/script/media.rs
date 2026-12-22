@@ -44,6 +44,8 @@ pub(super) struct MediaState {
     track_elements: HashMap<NodeId, ObjectHandle>,
     track_lists: HashMap<u32, NodeId>,
     tracks: HashMap<u32, TextTrackData>,
+    // codecs with work under way, by event target id, which nothing else may keep alive
+    pub(super) codecs: BTreeMap<u32, ObjectHandle>,
     // set when a connected media element leaves the document so detached trees collect promptly
     reap_detached: bool,
 }
@@ -109,6 +111,9 @@ impl MediaState {
             for track in &element.added_tracks {
                 tracer.trace_value(&Value::Object(track.clone()));
             }
+        }
+        for codec in self.codecs.values() {
+            tracer.mark_object(codec.clone());
         }
         for track in self.track_elements.values() {
             tracer.trace_value(&Value::Object(track.clone()));
@@ -948,6 +953,7 @@ impl ScriptRuntime {
                 }
             })
             .chain(self.recorder_wake(frame_interval))
+            .chain(self.codec_wake())
             .min()
     }
 

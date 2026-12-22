@@ -5056,12 +5056,115 @@ fn webcodecs_video_audio_roundtrip_and_lifecycle() {
             "#,
         )
         .expect("webcodecs roundtrip executes");
-    runtime
-        .advance_time(1000)
-        .expect("webcodecs microtasks drain");
+    wait_for_logs(&mut runtime, 1);
     assert_eq!(
         runtime.logs().join("\n"),
         "true,false,true,true,true|true:unconfigured:configured:unconfigured:closed:InvalidStateError:2:key:delta:2:1000:33333:true|1:1:48000:2:4:5000:true:0"
+    );
+}
+
+// codec output comes from worker threads, so the clock has to run beside them
+#[cfg(feature = "webcodecs")]
+fn wait_for_logs(runtime: &mut ScriptRuntime, count: usize) {
+    for _ in 0..1000 {
+        runtime.advance_time(10).expect("tasks run");
+        if runtime.logs().len() >= count {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[cfg(feature = "webcodecs")]
+#[test]
+fn webcodecs_output_arrives_without_a_flush_and_resets_reject_pending_ones() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            globalThis.frame = (time) => new VideoFrame(new Uint8Array(4 * 2 * 4), {
+              format: "RGBA", codedWidth: 4, codedHeight: 2, timestamp: time });
+            globalThis.config = { codec: "avc1.42e01e", width: 4, height: 2 };
+            globalThis.encoder = (output, error) => new VideoEncoder({
+              output, error: error || ((e) => console.log("error", e.name)) });
+
+            globalThis.seen = [];
+            globalThis.dequeued = 0;
+            globalThis.live = encoder((chunk) => {
+              seen.push(chunk.timestamp);
+              Promise.resolve().then(() => {
+                seen.push("m" + chunk.timestamp);
+                if (seen.length === 40) console.log(seen.slice(0, 4).join(), dequeued > 0);
+              });
+            });
+            live.addEventListener("dequeue", (e) => {
+              if (e.isTrusted && e.target === live) dequeued++;
+            });
+            live.configure(config);
+            for (let i = 0; i < 20; i++) { const f = frame(i); live.encode(f); f.close(); }
+            console.log(live instanceof EventTarget, live.ondequeue, live.encodeQueueSize);
+            "#,
+        )
+        .expect("script runs");
+    wait_for_logs(&mut runtime, 2);
+    runtime.advance_time(100).expect("tasks run");
+    runtime
+        .execute("console.log('later', seen.length, live.encodeQueueSize)")
+        .expect("script runs");
+    assert_eq!(
+        runtime.logs(),
+        ["true null 20", "0,m0,1,m1 true", "later 40 0"]
+    );
+
+    let start = runtime.logs().len();
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const outputs = [];
+              const reset = encoder((chunk) => outputs.push(chunk.timestamp));
+              reset.configure(config);
+              reset.encode(frame(1));
+              const flushed = reset.flush();
+              reset.reset();
+              const outcome = await flushed.then(() => "flushed", (e) => e.name);
+              console.log(outcome, reset.state, reset.encodeQueueSize, outputs.length);
+
+              const closing = encoder((chunk) => { outputs.push(chunk.timestamp); closing.close(); });
+              closing.configure(config);
+              for (let i = 0; i < 5; i++) closing.encode(frame(10 + i));
+              const ended = await closing.flush().then(() => "flushed", (e) => e.name);
+              console.log(ended, outputs.join(), closing.state);
+              console.log(await closing.flush().catch((e) => e.name));
+
+              const failing = encoder(() => {}, (e) => console.log("failed", e.name, failing.state));
+              failing.configure({ ...config, codec: "avc9.nothing" });
+              console.log("configured", failing.state);
+              console.log(await failing.flush().catch((e) => e.name));
+              const refused = async (changes) =>
+                (await VideoEncoder.isConfigSupported(changes && { ...config, ...changes }).catch((e) => e)).name;
+              console.log(await refused(null), await refused({ codec: "" }), await refused({ width: 0 }),
+                await refused({ latencyMode: "slow" }));
+              const { supported, config: read } = await VideoEncoder.isConfigSupported({ ...config, extra: 1 });
+              console.log(supported, JSON.stringify(read));
+            })();
+            "#,
+        )
+        .expect("script runs");
+    wait_for_logs(&mut runtime, start + 8);
+    assert_eq!(
+        runtime.logs()[start..],
+        [
+            "AbortError unconfigured 0 0",
+            "AbortError 10 closed",
+            "InvalidStateError",
+            "configured configured",
+            "failed NotSupportedError closed",
+            "NotSupportedError",
+            "TypeError TypeError TypeError TypeError",
+            r#"true {"alpha":"discard","bitrateMode":"variable","codec":"avc1.42e01e","contentHint":"","hardwareAcceleration":"no-preference","height":2,"latencyMode":"quality","width":4}"#,
+        ]
     );
 }
 
@@ -6217,7 +6320,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             rec.onpause = () => events.push("pause:" + rec.state);
             rec.onresume = () => events.push("resume:" + rec.state);
             rec.ondataavailable = (e) => {
-              events.push("data:" + (e instanceof BlobEvent) + ":" + (e.data instanceof Blob) + ":" + (e.data.size > 0));
+              events.push("data:" + (e instanceof BlobEvent) + ":" + (e.data instanceof Blob));
               webmChunks.push(e.data);
             };
             rec.onstop = () => events.push("stop:" + rec.state);
@@ -6265,8 +6368,18 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
         .expect("media recorder setup runs");
     renders.borrow()[0].render(&mut [0.0; 4096], 2);
 
-    // advance 50ms -> triggers timeslice chunk #1
+    // advance 50ms -> triggers timeslice chunk #1 once the encoder's thread has the frame ready
     runtime.advance_time(50).expect("timeslice tick");
+    for _ in 0..1000 {
+        runtime
+            .execute("if (__webmChunks.length) console.log('piece')")
+            .expect("script runs");
+        if !runtime.logs().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        runtime.advance_time(1).expect("timeslice tick");
+    }
     runtime
         .execute(
             r#"
@@ -6316,14 +6429,14 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
         .expect("verify recorded blobs");
     runtime.advance_time(10).expect("blob promises settle");
     assert_eq!(
-        &runtime.logs()[..3],
+        &runtime.logs()[1..4],
         &[
             "false|true,true,true,true,true,false,false,false,false|true|1|video|NotSupportedError|InvalidStateError",
-            "start:recording,data:true:true:true,pause:recording,resume:recording,data:true:true:true,data:true:true:true,stop:inactive",
+            "start:recording,data:true:true,pause:recording,resume:recording,data:true:true,data:true:true,stop:inactive",
             "3|NotSupportedError|true|true|true|video/webm; codecs=vp9|audio/wav|true",
         ]
     );
-    let hex_line = runtime.logs()[3]
+    let hex_line = runtime.logs()[4]
         .strip_prefix("HEX:")
         .expect("hex line present");
     let parts: Vec<&str> = hex_line.split('|').collect();

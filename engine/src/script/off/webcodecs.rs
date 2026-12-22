@@ -26,16 +26,16 @@ impl WebCodecsMember {
     pub(super) fn is_constructor(&self) -> bool {
         match *self {}
     }
-
-    pub(super) fn trace(&self, _tracer: &mut super::heap::Tracer) {
-        match *self {}
-    }
 }
 
 #[derive(Clone)]
 pub(super) enum WebCodecsObject {}
 
 impl WebCodecsObject {
+    pub(super) fn event_target_id(&self) -> Option<u32> {
+        match *self {}
+    }
+
     pub(super) fn trace(&self, _tracer: &mut super::heap::Tracer) {
         match *self {}
     }
@@ -44,6 +44,7 @@ impl WebCodecsObject {
 pub(super) fn create(
     _build: &Builder,
     _object_prototype: &ObjectHandle,
+    _event_target_prototype: &ObjectHandle,
     _globals: &mut Vec<(&'static str, Value)>,
 ) -> WebCodecsInterfaces {
     WebCodecsInterfaces
@@ -56,6 +57,14 @@ impl ScriptRuntime {
         _value: &Value,
     ) -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
         Ok(None)
+    }
+
+    pub(super) fn codec_wake(&self) -> Option<u64> {
+        None
+    }
+
+    pub(super) fn pump_codecs(&mut self) -> Result<(), ScriptError> {
+        Ok(())
     }
 
     pub(super) fn construct_webcodecs(
