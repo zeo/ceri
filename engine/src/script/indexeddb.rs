@@ -2573,6 +2573,92 @@ mod tests {
     }
 
     #[test]
+    fn commits_are_appended_until_the_file_outgrows_its_database() {
+        let folder = Folder::new("append");
+        let path = || {
+            std::fs::read_dir(&folder.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().contains("idb-"))
+                .unwrap()
+        };
+        let size = || std::fs::metadata(path()).unwrap().len();
+        let show = r#"
+            const store = (await opened("log")).transaction("s").objectStore("s");
+            console.log((await done(store.getAllKeys())).join(), (await done(store.getAll())).map(v => v.n ?? v.length).join(),
+                (await done(store.index("n").getAllKeys())).join());
+        "#;
+        {
+            let (mut runtime, storage) = folder.runtime();
+            run_in(
+                &mut runtime,
+                r#"
+                globalThis.db = await opened("log", 1, db => {
+                    const store = db.createObjectStore("s", { autoIncrement: true });
+                    store.createIndex("n", "n");
+                    for (let n = 0; n < 4; n++) store.put({ n });
+                    store.put("x".repeat(100000), "big");
+                });
+                "#,
+            );
+            storage.borrow().persist().unwrap();
+            let whole = size();
+            run_in(
+                &mut runtime,
+                r#"
+                const store = db.transaction("s", "readwrite").objectStore("s");
+                store.delete(2); store.put({ n: 30 }, 3); store.put({ n: 9 });
+                "#,
+            );
+            storage.borrow().persist().unwrap();
+            assert!((whole + 1..whole + 500).contains(&size()));
+        }
+        {
+            let (mut runtime, storage) = folder.runtime();
+            assert_eq!(
+                run_in(&mut runtime, show),
+                ["1,3,4,5,big 0,30,3,9,100000 1,4,5,3"]
+            );
+            run_in(
+                &mut runtime,
+                r#"
+                const store = (await opened("log")).transaction("s", "readwrite").objectStore("s");
+                store.clear(); store.put({ n: 7 });
+                "#,
+            );
+            storage.borrow().persist().unwrap();
+        }
+        let bytes = std::fs::read(path()).unwrap();
+        assert_eq!(run_in(&mut folder.runtime().0, show), ["6 7 6"]);
+        std::fs::write(path(), &bytes[..bytes.len() - 1]).unwrap();
+        {
+            let (mut runtime, storage) = folder.runtime();
+            assert_eq!(
+                run_in(&mut runtime, show),
+                ["1,3,4,5,big 0,30,3,9,100000 1,4,5,3"]
+            );
+            run_in(
+                &mut runtime,
+                r#"
+                globalThis.db = await opened("log");
+                db.transaction("s", "readwrite").objectStore("s").clear();
+                "#,
+            );
+            storage.borrow().persist().unwrap();
+            assert!(size() < 500);
+            for _ in 0..30 {
+                run_in(
+                    &mut runtime,
+                    r#"db.transaction("s", "readwrite").objectStore("s").put("y".repeat(100000), 1);"#,
+                );
+                storage.borrow().persist().unwrap();
+            }
+            assert!(size() < 1_400_000);
+        }
+        assert_eq!(run_in(&mut folder.runtime().0, show), ["1 100000 "]);
+    }
+
+    #[test]
     fn a_damaged_database_file_leaves_the_others_usable() {
         let folder = Folder::new("damaged");
         {

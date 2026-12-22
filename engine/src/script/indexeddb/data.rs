@@ -3,6 +3,7 @@
 use super::super::*;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::ops::Bound;
 
 pub(super) type DatabaseRef = Rc<RefCell<DatabaseData>>;
@@ -15,6 +16,8 @@ const FILE_VERSION: u32 = 1;
 const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_FILE_ITEMS: usize = u32::MAX as usize;
 const MAX_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+// what a file may carry on top of twice its database before it is written anew
+const FILE_SLACK_BYTES: usize = 1024 * 1024;
 const MAX_DATABASE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const MAX_GENERATED_KEY: u64 = 1 << 53;
 
@@ -616,6 +619,18 @@ pub(super) struct StoreData {
 }
 
 impl StoreData {
+    fn set(&mut self, key: Key, value: Option<Rc<[u8]>>) -> Option<Rc<[u8]>> {
+        let key_size = key.size();
+        let size = value.as_ref().map_or(0, |value| value.len() + key_size);
+        let old = match value {
+            Some(value) => self.records.insert(key, value),
+            None => self.records.remove(&key),
+        };
+        let freed = old.as_ref().map_or(0, |value| value.len() + key_size);
+        self.bytes = self.bytes + size - freed;
+        old
+    }
+
     pub(super) fn new(name: String, path: Option<KeyPath>, auto: bool) -> StoreRef {
         Rc::new(RefCell::new(Self {
             name,
@@ -633,6 +648,7 @@ pub(crate) struct DatabaseData {
     pub(super) name: String,
     pub(super) version: u64,
     pub(super) dirty: bool,
+    saved: Option<Saved>,
     pub(super) stores: Vec<StoreRef>,
     pub(super) connections: Vec<Weak<super::ConnectionState>>,
     transactions: Vec<Weak<Core>>,
@@ -644,6 +660,7 @@ impl DatabaseData {
             name,
             version: 0,
             dirty: false,
+            saved: None,
             stores: Vec::new(),
             connections: Vec::new(),
             transactions: Vec::new(),
@@ -659,6 +676,25 @@ impl DatabaseData {
 
     fn bytes(&self) -> usize {
         self.stores.iter().map(|store| store.borrow().bytes).sum()
+    }
+}
+
+// the file that holds a database, and the commits it does not have yet
+struct Saved {
+    size: usize,
+    commits: Vec<u8>,
+}
+
+impl Saved {
+    fn append(&mut self, path: &Path) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        if file.metadata()?.len() != self.size as u64 {
+            return Err(storage_invalid("the database file changed"));
+        }
+        file.write_all(&self.commits)?;
+        self.size += self.commits.len();
+        self.commits.clear();
+        Ok(())
     }
 }
 
@@ -695,17 +731,7 @@ impl Change {
                 Self::Next(store, old)
             }
             Self::Record(store, key, value) => {
-                let old = {
-                    let mut data = store.borrow_mut();
-                    let size = value.as_ref().map(|value| value.len() + key.size());
-                    let old = match value {
-                        Some(value) => data.records.insert(key.clone(), value),
-                        None => data.records.remove(&key),
-                    };
-                    let freed = old.as_ref().map(|value| value.len() + key.size());
-                    data.bytes = data.bytes + size.unwrap_or(0) - freed.unwrap_or(0);
-                    old
-                };
+                let old = store.borrow_mut().set(key.clone(), value);
                 Self::Record(store, key, old)
             }
             Self::Records(store, records) => {
@@ -812,9 +838,20 @@ impl Core {
     }
 
     pub(super) fn commit(&self) {
-        if !self.finished.replace(true) && !self.log.take().is_empty() {
-            self.database.borrow_mut().dirty = true;
+        if self.finished.replace(true) {
+            return;
         }
+        let log = self.log.take();
+        if log.is_empty() {
+            return;
+        }
+        let mut database = self.database.borrow_mut();
+        database.dirty = true;
+        let limit = database.bytes() * 2 + FILE_SLACK_BYTES;
+        database.saved = database.saved.take().and_then(|mut saved| {
+            saved.commits.extend(encode_commit(&log).ok()??);
+            (saved.size + saved.commits.len() <= limit).then_some(saved)
+        });
     }
 
     pub(super) fn roll_back(&self) {
@@ -1036,6 +1073,15 @@ impl Databases {
             if !database.borrow().dirty {
                 continue;
             }
+            let path = directory.join(file_name(name));
+            let appended = match &mut database.borrow_mut().saved {
+                Some(saved) => saved.append(&path).is_ok(),
+                None => false,
+            };
+            if appended {
+                database.borrow_mut().dirty = false;
+                continue;
+            }
             let live: Vec<Rc<Core>> = database
                 .borrow()
                 .transactions
@@ -1054,7 +1100,11 @@ impl Databases {
                 *core.log.borrow_mut() = revert(log, database);
             }
             if let Some(bytes) = bytes? {
-                atomic_write(&directory.join(file_name(name)), &bytes)?;
+                atomic_write(&path, &bytes)?;
+                database.borrow_mut().saved = Some(Saved {
+                    size: bytes.len(),
+                    commits: Vec::new(),
+                });
             }
             database.borrow_mut().dirty = false;
         }
@@ -1128,14 +1178,88 @@ fn read_old_store(
     Ok(store)
 }
 
-// fnv-1a of the name; the file holds the name itself
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+// the file holds the name itself
 fn file_name(database: &str) -> String {
-    let hash = database
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-    format!("idb-{hash:016x}.bin")
+    format!("idb-{:016x}.bin", fnv1a(database.as_bytes()))
+}
+
+// what the records a commit touched are now; none if it changed more than records
+fn encode_commit(log: &[Change]) -> io::Result<Option<Vec<u8>>> {
+    let mut stores: BTreeMap<String, (StoreRef, bool, BTreeSet<&Key>)> = BTreeMap::new();
+    for change in log {
+        let store = match change {
+            Change::Record(store, ..) | Change::Records(store, _) | Change::Next(store, _) => store,
+            Change::Entry(..) | Change::Entries(..) => continue,
+            _ => return Ok(None),
+        };
+        let (_, cleared, keys) = stores
+            .entry(store.borrow().name.clone())
+            .or_insert_with(|| (store.clone(), false, BTreeSet::new()));
+        *cleared |= matches!(change, Change::Records(..));
+        if let Change::Record(_, key, _) = change {
+            keys.insert(key);
+        }
+    }
+    let mut writer = StorageWriter::new();
+    writer.write_count(stores.len(), MAX_FILE_ITEMS, "object stores")?;
+    for (name, (store, cleared, keys)) in stores {
+        let store = store.borrow();
+        writer.write_string(&name, MAX_FILE_TEXT_BYTES, "object store name")?;
+        writer.write_bool(cleared);
+        writer.write_u64(store.next);
+        writer.write_count(keys.len(), MAX_FILE_ITEMS, "records")?;
+        for key in keys {
+            write_key(&mut writer, key)?;
+            let value = store.records.get(key);
+            writer.write_bool(value.is_some());
+            if let Some(value) = value {
+                writer.write_bytes(value, MAX_FILE_BYTES, "record")?;
+            }
+        }
+    }
+    let commit = writer.bytes;
+    let mut writer = StorageWriter::new();
+    writer.write_u64(fnv1a(&commit));
+    writer.write_bytes(&commit, MAX_FILE_BYTES, "commit")?;
+    Ok(Some(writer.bytes))
+}
+
+fn read_commit(reader: &mut StorageReader<'_>, stores: &[StoreRef]) -> io::Result<()> {
+    let hash = reader.read_u64()?;
+    let commit = reader.read_bytes(MAX_FILE_BYTES, "commit")?;
+    if fnv1a(&commit) != hash {
+        return Err(storage_invalid("a commit is damaged"));
+    }
+    let mut reader = StorageReader::new(&commit);
+    for _ in 0..reader.read_count(MAX_FILE_ITEMS, "object stores")? {
+        let name = reader.read_string(MAX_FILE_TEXT_BYTES, "object store name")?;
+        let mut store = stores
+            .iter()
+            .find(|store| store.borrow().name == name)
+            .ok_or_else(|| storage_invalid("a commit names an unknown object store"))?
+            .borrow_mut();
+        if reader.read_bool()? {
+            store.records.clear();
+            store.bytes = 0;
+        }
+        store.next = reader.read_u64()?.max(1);
+        for _ in 0..reader.read_count(MAX_FILE_ITEMS, "records")? {
+            let key = read_key(&mut reader, 0)?;
+            let value = if reader.read_bool()? {
+                Some(reader.read_bytes(MAX_FILE_BYTES, "record")?.into())
+            } else {
+                None
+            };
+            store.set(key, value);
+        }
+    }
+    Ok(())
 }
 
 fn write_key(writer: &mut StorageWriter, key: &Key) -> io::Result<()> {
@@ -1293,20 +1417,30 @@ fn decode_database(bytes: &[u8]) -> io::Result<DatabaseRef> {
             for _ in 0..reader.read_count(MAX_FILE_ITEMS, "records")? {
                 let key = read_key(&mut reader, 0)?;
                 let value = reader.read_bytes(MAX_FILE_BYTES, "record")?;
-                data.bytes += key.size() + value.len();
-                data.records.insert(key, value.into());
+                data.set(key, Some(value.into()));
             }
         }
+        stores.push(store);
+    }
+    // a commit cut short by a crash is the last one, and the next write replaces the file
+    let mut whole = true;
+    while whole && !reader.is_exhausted() {
+        whole = read_commit(&mut reader, &stores).is_ok();
+    }
+    for store in &stores {
         for index in &store.borrow().indexes {
-            let entries = build_entries(&store, index)?;
+            let entries = build_entries(store, index)?;
             index.borrow_mut().entries = Some(entries);
         }
-        stores.push(store);
     }
     {
         let mut data = database.borrow_mut();
         data.version = version;
         data.stores = stores;
+        data.saved = whole.then(|| Saved {
+            size: bytes.len(),
+            commits: Vec::new(),
+        });
     }
     Ok(database)
 }
