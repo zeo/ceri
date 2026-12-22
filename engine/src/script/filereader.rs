@@ -17,8 +17,8 @@ pub(crate) enum ReaderMember {
     ReadyState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
     Text,
     DataUrl,
     ArrayBuffer,
@@ -94,6 +94,47 @@ pub(super) fn create(
     }
     globals.push(("FileReader", Value::Object(constructor)));
     ReaderInterfaces { prototype }
+}
+
+// FileReaderSync's reads, which answer at once
+pub(super) fn define_sync_reads(build: &Builder, prototype: &ObjectHandle) {
+    for (name, format) in [
+        ("readAsArrayBuffer", Format::ArrayBuffer),
+        ("readAsBinaryString", Format::BinaryString),
+        ("readAsDataURL", Format::DataUrl),
+        ("readAsText", Format::Text),
+    ] {
+        let function = build.function(Native::SyncRead(format), name, 1);
+        prototype.borrow_mut().define(
+            name.to_string(),
+            Property {
+                enumerable: true,
+                ..Property::data(Value::Object(function))
+            },
+        );
+    }
+}
+
+fn read_as(format: Format, bytes: Vec<u8>, mime_type: &str, label: Option<&str>) -> Value {
+    match format {
+        Format::Text => Value::String(decode(&bytes, label).into()),
+        Format::BinaryString => Value::String(
+            bytes
+                .iter()
+                .map(|&byte| char::from(byte))
+                .collect::<String>()
+                .into(),
+        ),
+        Format::DataUrl => {
+            let mime_type = if mime_type.is_empty() {
+                "application/octet-stream"
+            } else {
+                mime_type
+            };
+            Value::String(format!("data:{mime_type};base64,{}", canvas::base64(&bytes)).into())
+        }
+        Format::ArrayBuffer => Value::Bytes(Rc::new(RefCell::new(bytes.into()))),
+    }
 }
 
 #[derive(Default)]
@@ -228,27 +269,14 @@ impl ScriptRuntime {
             ReaderMember::ReadAsArrayBuffer => Format::ArrayBuffer,
             ReaderMember::ReadAsBinaryString => Format::BinaryString,
         };
-        let (bytes, mime_type) = match arguments.first().map(Value::resolve) {
-            Some(Value::Blob(blob)) => (blob.bytes.clone(), blob.mime_type.clone()),
-            Some(Value::File(file)) => (file.bytes.clone(), file.mime_type.clone()),
-            _ => {
-                return Err(self.type_error(
-                    "Failed to execute 'read' on 'FileReader': parameter 1 is not of type 'Blob'.",
-                ));
-            }
-        };
+        let (bytes, mime_type) = self.blob_to_read("FileReader", arguments.first())?;
         if self.readers.states[&id].ready == LOADING {
             return Err(self.throw_value(dom_exception(
                 "InvalidStateError",
                 "Failed to execute 'read' on 'FileReader': The object is already busy reading Blobs.",
             )));
         }
-        let label = match (format, arguments.get(1)) {
-            (Format::Text, Some(label)) if !matches!(label, Value::Undefined) => {
-                Some(self.coerce_string(label.clone())?.to_string())
-            }
-            _ => None,
-        };
+        let label = self.read_label(format, arguments.get(1))?;
         let state = self.readers.states.get_mut(&id).expect("checked above");
         state.ready = LOADING;
         state.result = None;
@@ -266,6 +294,64 @@ impl ScriptRuntime {
         }
         self.schedule_native_task(Native::ReaderDeliver(id, generation));
         Ok(Value::Undefined)
+    }
+
+    fn blob_to_read(
+        &mut self,
+        interface: &str,
+        blob: Option<&Value>,
+    ) -> Result<(Vec<u8>, String), ScriptError> {
+        match blob.map(Value::resolve) {
+            Some(Value::Blob(blob)) => Ok((blob.bytes.clone(), blob.mime_type.clone())),
+            Some(Value::File(file)) => Ok((file.bytes.clone(), file.mime_type.clone())),
+            _ => Err(self.type_error(format!(
+                "Failed to execute 'read' on '{interface}': parameter 1 is not of type 'Blob'."
+            ))),
+        }
+    }
+
+    fn read_label(
+        &mut self,
+        format: Format,
+        label: Option<&Value>,
+    ) -> Result<Option<String>, ScriptError> {
+        match (format, label) {
+            (Format::Text, Some(label)) if !matches!(label, Value::Undefined) => {
+                Ok(Some(self.coerce_string(label.clone())?.to_string()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn construct_sync_reader(
+        &mut self,
+        new_target: Value,
+    ) -> Result<Value, ScriptError> {
+        let scope = self.worker_scope.as_ref().expect("only workers have it");
+        let default = scope.sync_reader.clone();
+        let prototype = match new_target {
+            Value::Object(_) => self.prototype_from_constructor_or(&new_target, &default)?,
+            _ => default,
+        };
+        Ok(Value::Object(new_object(JsObject::with_prototype(
+            Some(prototype),
+            ObjectClass::SyncReader,
+        ))))
+    }
+
+    pub(super) fn read_sync(
+        &mut self,
+        format: Format,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if !matches!(this, Value::Object(object) if matches!(object.borrow().class, ObjectClass::SyncReader))
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let (bytes, mime_type) = self.blob_to_read("FileReaderSync", arguments.first())?;
+        let label = self.read_label(format, arguments.get(1))?;
+        Ok(read_as(format, bytes, &mime_type, label.as_deref()))
     }
 
     pub(super) fn deliver_reader(
@@ -294,25 +380,7 @@ impl ScriptRuntime {
             return Ok(Value::Undefined);
         }
         self.fire(target, "progress", plain())?;
-        let result = match format {
-            Format::Text => Value::String(decode(&bytes, label.as_deref()).into()),
-            Format::BinaryString => Value::String(
-                bytes
-                    .iter()
-                    .map(|&byte| char::from(byte))
-                    .collect::<String>()
-                    .into(),
-            ),
-            Format::DataUrl => {
-                let mime_type = if mime_type.is_empty() {
-                    "application/octet-stream"
-                } else {
-                    &mime_type
-                };
-                Value::String(format!("data:{mime_type};base64,{}", canvas::base64(&bytes)).into())
-            }
-            Format::ArrayBuffer => Value::Bytes(Rc::new(RefCell::new(bytes.into()))),
-        };
+        let result = read_as(format, bytes, &mime_type, label.as_deref());
         if let Some(state) = self.readers.states.get_mut(&id)
             && state.generation == generation
         {

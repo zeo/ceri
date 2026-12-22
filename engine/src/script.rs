@@ -1900,6 +1900,7 @@ pub struct ScriptRuntime {
     worker_calls: Option<workers::ProviderCalls>,
     // set in a worker's own runtime
     worker_sender: Option<workers::ParentLink>,
+    worker_scope: Option<workers::WorkerScope>,
     worker_script_type: Option<workers::WorkerScriptType>,
     // close() was called: the running task finishes and no other starts
     worker_closing: bool,
@@ -3154,6 +3155,7 @@ impl ScriptRuntime {
             workers: HashMap::default(),
             worker_calls: None,
             worker_sender: None,
+            worker_scope: None,
             worker_script_type: None,
             worker_closing: false,
             node_handles: RefCell::new(HashMap::default()),
@@ -5824,6 +5826,10 @@ impl ScriptRuntime {
         reference: String,
         replace_history: bool,
     ) -> Result<(), ScriptError> {
+        // a worker's location cannot be changed
+        if self.worker_sender.is_some() {
+            return Ok(());
+        }
         // a javascript: url runs nothing here and must not hold back the clicks after it
         if reference
             .trim_start()
@@ -6101,6 +6107,9 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn member_window(&self, property: &str) -> Result<Value, ScriptError> {
         match property {
+            _ if self.worker_sender.is_some() && workers::is_window_member(property) => {
+                Err(runtime_error(format!("window has no property {property}")))
+            }
             "document" => Ok(Value::Document),
             "navigator" => Ok(Value::Navigator),
             "crypto" => Ok(Value::Crypto),
@@ -6263,13 +6272,16 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn member_navigator(&self, property: &str) -> Value {
+    fn member_navigator(&self, property: &str) -> Option<Value> {
         if !self.builtins_only.get()
             && let Some(value) = self.navigator_overrides.get(property)
         {
-            return value.clone();
+            return Some(value.clone());
         }
-        match property {
+        if self.worker_sender.is_some() && !workers::is_navigator_member(property) {
+            return None;
+        }
+        Some(match property {
             "clipboard" => Value::Clipboard,
             "language" => Value::String(self.locale.as_str().into()),
             "languages" => Self::new_array(vec![Value::String(self.locale.as_str().into())]),
@@ -6298,14 +6310,8 @@ impl ScriptRuntime {
             "permissions" => Value::Object(self.intrinsics.navigator_apis.permissions.clone()),
             "storage" => Value::Object(self.intrinsics.navigator_apis.storage.clone()),
             "locks" => Value::Object(self.intrinsics.navigator_apis.locks.clone()),
-            "mediaDevices" => self
-                .media_devices
-                .clone()
-                .map_or(Value::Undefined, Value::Object),
-            "serviceWorker" => self
-                .service_workers
-                .clone()
-                .map_or(Value::Undefined, Value::Object),
+            "mediaDevices" => Value::Object(self.media_devices.clone()?),
+            "serviceWorker" => Value::Object(self.service_workers.clone()?),
             #[cfg(feature = "webgpu")]
             "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
             "userActivation" => {
@@ -6319,8 +6325,8 @@ impl ScriptRuntime {
             "hardwareConcurrency" => Value::Number(
                 std::thread::available_parallelism().map_or(1, |count| count.get()) as f64,
             ),
-            _ => Value::Undefined,
-        }
+            _ => return None,
+        })
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -6620,7 +6626,9 @@ impl ScriptRuntime {
                 ))),
             },
             Value::Window => self.member_window(property),
-            Value::Navigator => Ok(self.member_navigator(property)),
+            Value::Navigator => self
+                .member_navigator(property)
+                .ok_or_else(|| runtime_error(format!("navigator has no property {property}"))),
             Value::Clipboard => match property {
                 "readText" => Ok(Value::builtin(Builtin::ClipboardReadText)),
                 "writeText" => Ok(Value::builtin(Builtin::ClipboardWriteText)),
@@ -6696,6 +6704,14 @@ impl ScriptRuntime {
             Value::TokenList(list) => {
                 let (handle, kind) = (*list).clone();
                 self.member_token_list(handle, kind, property)
+            }
+            Value::Location(_)
+                if self.worker_sender.is_some()
+                    && matches!(property, "assign" | "replace" | "reload") =>
+            {
+                Err(runtime_error(format!(
+                    "location has no property {property}"
+                )))
             }
             Value::Location(url) => Self::member_location(&url, property),
             Value::History(history) => {
@@ -7613,6 +7629,9 @@ impl ScriptRuntime {
 
     // an element the document names the window by, or every one that shares the name
     fn window_named_property(&self, name: &str) -> Option<Value> {
+        if self.worker_sender.is_some() {
+            return None;
+        }
         // members of a browser's window this one lacks, which in a browser win over an id
         const UNNAMED: &[&str] = &[
             "chrome",
@@ -18942,6 +18961,7 @@ impl ScriptRuntime {
             workers: _,
             worker_calls: _,
             worker_sender: _,
+            worker_scope: _,
             worker_script_type: _,
             worker_closing: _,
             node_handles: _,
@@ -18963,6 +18983,9 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn trace_roots_realms_and_events(&self, tracer: &mut heap::Tracer) {
+        if let Some(scope) = &self.worker_scope {
+            scope.trace(tracer);
+        }
         {
             let env = self.global.borrow();
             for value in env.values.values() {

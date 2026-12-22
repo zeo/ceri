@@ -1190,7 +1190,7 @@ impl ScriptRuntime {
                     .expect("nodes and events have wrappers");
                 return object.borrow().prototype_or(&self.intrinsics);
             }
-            Value::Window => intrinsics.dom.prototype("Window"),
+            Value::Window => self.global_prototype(),
             Value::Binding(cell) | Value::ConstBinding(cell) => {
                 return self.prototype_of(&cell.borrow());
             }
@@ -1225,12 +1225,18 @@ impl ScriptRuntime {
                 Some(object) => return object.borrow().prototype_or(&self.intrinsics),
                 None => self.default_buffer_prototype(bytes),
             },
-            Value::Navigator => intrinsics.hosts["Navigator"].clone(),
+            Value::Navigator => match &self.worker_scope {
+                Some(scope) => scope.navigator.clone(),
+                None => intrinsics.hosts["Navigator"].clone(),
+            },
             Value::Crypto => intrinsics.hosts["Crypto"].clone(),
             Value::SubtleCrypto => intrinsics.hosts["SubtleCrypto"].clone(),
             Value::Validity(_) => intrinsics.hosts["ValidityState"].clone(),
             Value::History(_) => intrinsics.hosts["History"].clone(),
-            Value::Location(_) => intrinsics.hosts["Location"].clone(),
+            Value::Location(_) => match &self.worker_scope {
+                Some(scope) => scope.location.clone(),
+                None => intrinsics.hosts["Location"].clone(),
+            },
             Value::Storage(_) => intrinsics.hosts["Storage"].clone(),
             Value::ClassList(_) | Value::TokenList(..) => intrinsics.hosts["DOMTokenList"].clone(),
             Value::NodeList(list) if list.is_collection() => {
@@ -1397,6 +1403,13 @@ impl ScriptRuntime {
         }
     }
 
+    fn global_prototype(&self) -> ObjectHandle {
+        match &self.worker_scope {
+            Some(scope) => scope.global.clone(),
+            None => self.intrinsics.dom.prototype("Window"),
+        }
+    }
+
     fn window_get(&mut self, key: &str) -> Result<Value, ScriptError> {
         if self.worker_sender.is_none()
             && let Some(index) = super::runtime_array_property_index(key)
@@ -1416,7 +1429,7 @@ impl ScriptRuntime {
         match self.member(Value::Window, key) {
             Ok(value) => Ok(value),
             Err(error) if is_missing_property(&error) => {
-                let prototype = self.intrinsics.dom.prototype("Window");
+                let prototype = self.global_prototype();
                 if !self.has_property(&Value::Object(prototype.clone()), key)?
                     && let Some(named) = self.window_named_property(key)
                 {

@@ -202,6 +202,128 @@ pub(super) fn is_worker_handler(name: &str) -> bool {
     )
 }
 
+// the interfaces only a window has, along with all of HTML* and SVG*
+const WINDOW_INTERFACES: &str = "\
+    AbstractRange AnalyserNode Animation AnimationEffect AnimationEvent AnimationPlaybackEvent \
+    AnimationTimeline Attr Audio AudioBuffer AudioBufferSourceNode AudioContext \
+    AudioDestinationNode AudioListener AudioNode AudioParam AudioParamMap \
+    AudioScheduledSourceNode AudioWorklet AudioWorkletNode BaseAudioContext BiquadFilterNode \
+    BlobEvent CDATASection CSS CSSCharsetRule CSSConditionRule CSSContainerRule \
+    CSSFontFaceRule CSSGroupingRule CSSImageValue CSSImportRule CSSKeyframesRule \
+    CSSLayerBlockRule CSSLayerStatementRule CSSMatrixComponent CSSMediaRule CSSNamespaceRule \
+    CSSPageRule CSSPerspective CSSRotate CSSRule CSSScale CSSScopeRule CSSSkew \
+    CSSStartingStyleRule CSSStyleDeclaration CSSStyleRule CSSStyleSheet CSSSupportsRule \
+    CSSTransformComponent CSSTransformValue CSSTranslate CSSVariableReferenceValue \
+    CanvasRenderingContext2D CaretPosition ChannelMergerNode ChannelSplitterNode CharacterData \
+    ClipboardEvent ClipboardItem CloseWatcher CommandEvent Comment CompositionEvent \
+    ConstantSourceNode ConvolverNode CustomStateSet DOMImplementation DOMParser DOMRectList \
+    DOMStringMap DOMTokenList DataTransfer DelayNode Document DocumentFragment \
+    DocumentTimeline DocumentType DragEvent DynamicsCompressorNode Element ElementInternals \
+    FocusEvent FormDataEvent GainNode HashChangeEvent Highlight HighlightRegistry History \
+    IIRFilterNode IdleDeadline Image InputEvent IntersectionObserver IntersectionObserverEntry \
+    KeyboardEvent KeyframeEffect Location MediaDevices MediaElementAudioSourceNode \
+    MediaQueryList MediaQueryListEvent MediaRecorder MediaStream \
+    MediaStreamAudioDestinationNode MediaStreamTrack MouseEvent MutationObserver \
+    MutationRecord NamedNodeMap NavigateEvent Navigation NavigationActivation \
+    NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry \
+    NavigationTransition Navigator Node NodeFilter NodeIterator NodeList \
+    OfflineAudioCompletionEvent OfflineAudioContext Option OscillatorNode PageTransitionEvent \
+    PannerNode PerformanceNavigation PerformanceNavigationTiming PerformanceTiming \
+    PeriodicWave PointerEvent PopStateEvent ProcessingInstruction RadioNodeList Range \
+    ResizeObserver ResizeObserverEntry Screen ScreenOrientation Selection \
+    ServiceWorkerContainer ShadowRoot StaticRange StereoPannerNode Storage StorageEvent \
+    StylePropertyMap StylePropertyMapReadOnly StyleSheet StyleSheetList SubmitEvent Text \
+    TextTrack TextTrackCue TextTrackCueList TextTrackList ToggleEvent TransitionEvent \
+    TreeWalker UIEvent VTTCue ValidityState ViewTransition VisualViewport WaveShaperNode \
+    WheelEvent Window XMLSerializer XPathEvaluator XPathExpression XPathResult";
+
+// what a window answers by name and a worker does not have
+pub(super) fn is_window_member(name: &str) -> bool {
+    matches!(
+        name,
+        "document"
+            | "window"
+            | "frames"
+            | "screen"
+            | "history"
+            | "navigation"
+            | "visualViewport"
+            | "customElements"
+            | "getComputedStyle"
+            | "matchMedia"
+            | "getSelection"
+            | "requestIdleCallback"
+            | "cancelIdleCallback"
+            | "webkitRequestAnimationFrame"
+            | "webkitCancelAnimationFrame"
+            | "webkitURL"
+            | "originAgentCluster"
+            | "devicePixelRatio"
+            | "innerWidth"
+            | "innerHeight"
+            | "outerWidth"
+            | "outerHeight"
+            | "screenX"
+            | "screenY"
+            | "screenLeft"
+            | "screenTop"
+            | "scrollX"
+            | "scrollY"
+            | "pageXOffset"
+            | "pageYOffset"
+            | "scroll"
+            | "scrollTo"
+            | "scrollBy"
+            | "localStorage"
+            | "sessionStorage"
+            | "print"
+    )
+}
+
+// what a worker's navigator answers
+const NAVIGATOR_MEMBERS: &[&str] = &[
+    "language",
+    "languages",
+    "userAgent",
+    "appVersion",
+    "appName",
+    "appCodeName",
+    "product",
+    "platform",
+    "onLine",
+    "hardwareConcurrency",
+    "permissions",
+    "storage",
+    "locks",
+    #[cfg(feature = "webgpu")]
+    "gpu",
+];
+
+pub(super) fn is_navigator_member(name: &str) -> bool {
+    NAVIGATOR_MEMBERS.contains(&name)
+}
+
+// the prototypes of the objects a worker's global scope is made of
+pub(super) struct WorkerScope {
+    pub(super) global: ObjectHandle,
+    pub(super) navigator: ObjectHandle,
+    pub(super) location: ObjectHandle,
+    pub(super) sync_reader: ObjectHandle,
+}
+
+impl WorkerScope {
+    pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
+        for prototype in [
+            &self.global,
+            &self.navigator,
+            &self.location,
+            &self.sync_reader,
+        ] {
+            tracer.mark_object(prototype.clone());
+        }
+    }
+}
+
 // what a new thread needs to become a worker
 struct WorkerStart {
     url: AppUrl,
@@ -611,9 +733,22 @@ impl ScriptRuntime {
     }
 
     fn enter_worker_globals(&mut self, name: String) {
+        let interfaces = self.create_worker_scope();
+        let fonts = self.font_set();
         let mut global = self.global.borrow_mut();
+        let global = &mut *global;
         let values = &mut global.values;
-        values.remove("print");
+        values.retain(|name, _| {
+            !is_window_member(name) && !name.starts_with("HTML") && !name.starts_with("SVG")
+        });
+        for name in WINDOW_INTERFACES.split_ascii_whitespace() {
+            values.remove(name);
+        }
+        for (name, constructor) in interfaces {
+            values.insert(name.to_string(), constructor);
+            global.hidden.insert(name.to_string());
+        }
+        values.insert("fonts".to_string(), fonts);
         for name in ["self", "globalThis"] {
             values.insert(name.to_string(), Value::Window);
         }
@@ -630,6 +765,52 @@ impl ScriptRuntime {
                 Value::builtin(Builtin::WorkerGlobalImportScripts),
             );
         }
+    }
+
+    // the interfaces of the worker's own global objects, which no page needs
+    fn create_worker_scope(&mut self) -> Vec<(&'static str, Value)> {
+        let build = self.builder();
+        let mut constructors = Vec::new();
+        let mut interface = |name: &'static str, parent: ObjectHandle, native: Native| {
+            let prototype = new_object(JsObject::with_prototype(
+                Some(parent),
+                ObjectClass::Ordinary,
+            ));
+            build.value(&prototype, "@@toStringTag", Value::String(name.into()));
+            let constructor = build.constructor(native, name, 0, &prototype);
+            constructors.push((name, Value::Object(constructor)));
+            prototype
+        };
+        let object = self.intrinsics.object_prototype.clone();
+        let event_target = self.intrinsics.dom.prototype("EventTarget");
+        let base = interface(
+            "WorkerGlobalScope",
+            event_target,
+            Native::IllegalConstructor,
+        );
+        let global = interface(
+            "DedicatedWorkerGlobalScope",
+            base,
+            Native::IllegalConstructor,
+        );
+        let navigator = interface(
+            "WorkerNavigator",
+            object.clone(),
+            Native::IllegalConstructor,
+        );
+        let location = interface("WorkerLocation", object.clone(), Native::IllegalConstructor);
+        let sync_reader = interface("FileReaderSync", object, Native::SyncReaderConstructor);
+        for &name in NAVIGATOR_MEMBERS {
+            build.getter(&navigator, name, Native::NavigatorGetter(name), None);
+        }
+        super::filereader::define_sync_reads(&build, &sync_reader);
+        self.worker_scope = Some(WorkerScope {
+            global,
+            navigator,
+            location,
+            sync_reader,
+        });
+        constructors
     }
 
     // how long the worker may sleep, none when only a command can bring it work
@@ -818,6 +999,56 @@ mod tests {
             console.log([event, event.message, event.filename, event.lineno, event.colno, event.error].join("|"));
         };
     "#;
+
+    #[test]
+    fn a_worker_has_its_own_global_scope() {
+        let source = r#"
+            const tag = (value) => Object.prototype.toString.call(value);
+            const probe = (read) => { try { return String(read()); } catch (error) { return error.name; } };
+            postMessage([
+                tag(self), tag(navigator), tag(location),
+                self instanceof DedicatedWorkerGlobalScope && self instanceof WorkerGlobalScope && self instanceof EventTarget,
+                navigator.constructor.name, location.constructor.name,
+                Object.getPrototypeOf(DedicatedWorkerGlobalScope) === WorkerGlobalScope,
+            ].join("|"));
+            postMessage([
+                typeof document, typeof window, typeof HTMLElement, typeof SVGElement, typeof Node, typeof AudioContext,
+                typeof localStorage, typeof innerWidth, typeof getComputedStyle, typeof alert,
+                "document" in self, probe(() => document),
+                ["clipboard", "mediaDevices", "cookieEnabled", "sendBeacon", "missing"].filter((name) => name in navigator),
+                typeof navigator.userAgent, typeof navigator.storage, typeof location.assign,
+                typeof fetch, typeof OffscreenCanvas, typeof fonts.add, fonts.status,
+            ].join());
+            const reader = new FileReaderSync();
+            const blob = new Blob(["h\u00e9"], { type: "text/x" });
+            postMessage([
+                reader.readAsText(blob), reader.readAsText(blob, "latin1"), reader.readAsDataURL(blob),
+                reader.readAsBinaryString(blob), reader.readAsArrayBuffer(blob).byteLength,
+                probe(() => reader.readAsText(1)), probe(() => FileReaderSync()), probe(() => new WorkerNavigator()),
+                probe(() => FileReaderSync.prototype.readAsText.call({}, blob)),
+            ].join("|"));
+            const before = location.href;
+            location.href = "/elsewhere";
+            location = "/elsewhere";
+            self.window = self;
+            postMessage([location.href === before, window === self, typeof window.document].join());
+        "#;
+        let page = format!(
+            "{LISTEN}
+            console.log(typeof DedicatedWorkerGlobalScope, typeof FileReaderSync, navigator.constructor.name, 'missing' in navigator, navigator.toString());"
+        );
+        let (_, logs) = run(&page, &[("/w.js", source)], 5);
+        assert_eq!(
+            logs,
+            [
+                "undefined undefined Navigator false [object Navigator]",
+                "[object DedicatedWorkerGlobalScope]|[object WorkerNavigator]|[object WorkerLocation]|true|WorkerNavigator|WorkerLocation|true",
+                "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,false,ReferenceError,,string,object,undefined,function,function,function,loaded",
+                "h\u{e9}|h\u{c3}\u{a9}|data:text/x;base64,aMOp|h\u{c3}\u{a9}|3|TypeError|TypeError|TypeError|TypeError",
+                "true,true,undefined",
+            ]
+        );
+    }
 
     #[test]
     fn a_worker_runs_its_own_tasks() {

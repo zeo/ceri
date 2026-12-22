@@ -2185,6 +2185,7 @@ impl Tracer {
             | ObjectClass::RegExp(_)
             | ObjectClass::Date(_)
             | ObjectClass::EventTarget(_)
+            | ObjectClass::SyncReader
             | ObjectClass::Observer(_)
             | ObjectClass::DataView(_)
             | ObjectClass::TextDecoder(_)

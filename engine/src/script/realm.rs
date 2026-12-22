@@ -179,6 +179,8 @@ pub(super) enum Native {
     ChannelDeliver,
     Reader(super::filereader::ReaderMember),
     ReaderConstructor,
+    SyncReaderConstructor,
+    SyncRead(super::filereader::Format),
     // a reader's read of the given generation completes
     ReaderDeliver(u32, u64),
     Port(super::messaging::PortMember),
@@ -354,6 +356,7 @@ impl Native {
                 | Native::ChannelConstructor
                 | Native::WatcherConstructor
                 | Native::ReaderConstructor
+                | Native::SyncReaderConstructor
                 | Native::AnimConstructor
                 | Native::EffectConstructor
                 | Native::ClipboardItemConstructor
@@ -3601,13 +3604,16 @@ impl ScriptRuntime {
         )
     }
 
-    // a native function object created at run time, such as a proxy's revoke function
-    pub(super) fn native_function(&self, native: Native, name: &str, length: u32) -> Value {
-        let handle = Builder {
+    pub(super) fn builder(&self) -> Builder {
+        Builder {
             function_prototype: self.intrinsics.function_prototype.clone(),
             tracked: None,
         }
-        .function(native, name, length);
+    }
+
+    // a native function object created at run time, such as a proxy's revoke function
+    pub(super) fn native_function(&self, native: Native, name: &str, length: u32) -> Value {
+        let handle = self.builder().function(native, name, length);
         self.tag_object_realm(&handle);
         Value::Object(handle)
     }
@@ -4750,7 +4756,7 @@ impl ScriptRuntime {
             },
             Native::WindowGetter(name) => self.get_property(&Value::Window, name),
             Native::NavigatorGetter(name) => match this {
-                Value::Navigator => Ok(self.member_navigator(name)),
+                Value::Navigator => Ok(self.member_navigator(name).unwrap_or(Value::Undefined)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
             Native::HostGetter(interface, name) => self.host_member(&this, interface, name),
@@ -4865,6 +4871,7 @@ impl ScriptRuntime {
             Native::ChannelDeliver => self.deliver_broadcasts(),
             Native::Watcher(member) => self.call_watcher(*member, this),
             Native::Reader(member) => self.call_reader(*member, this, arguments),
+            Native::SyncRead(format) => self.read_sync(*format, &this, &arguments),
             Native::ReaderDeliver(id, generation) => self.deliver_reader(*id, *generation),
             Native::Port(member) => self.call_port(*member, this, arguments),
             Native::Walk(member) => self.call_walk(*member, this, arguments),
@@ -6440,6 +6447,7 @@ impl ScriptRuntime {
             | Native::ChannelConstructor
             | Native::WatcherConstructor
             | Native::ReaderConstructor
+            | Native::SyncReaderConstructor
             | Native::MessageChannelConstructor
             | Native::DataTransferConstructor
             | Native::QuadConstructor
@@ -6699,6 +6707,9 @@ impl ScriptRuntime {
             )),
             Native::ReaderConstructor => Err(self.type_error(
                 "Failed to construct 'FileReader': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
+            Native::SyncReaderConstructor => Err(self.type_error(
+                "Failed to construct 'FileReaderSync': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
             Native::MessageChannelConstructor => Err(self.type_error(
                 "Failed to construct 'MessageChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -7202,6 +7213,7 @@ impl ScriptRuntime {
             Native::ChannelConstructor => self.construct_channel(arguments, new_target),
             Native::WatcherConstructor => self.construct_watcher(arguments, new_target),
             Native::ReaderConstructor => self.construct_reader(new_target),
+            Native::SyncReaderConstructor => self.construct_sync_reader(new_target),
             Native::MessageChannelConstructor => self.construct_message_channel(new_target),
             Native::AnimConstructor => self.construct_animation(&arguments),
             Native::EffectConstructor => self.construct_effect(&arguments),

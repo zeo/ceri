@@ -365,6 +365,7 @@ pub(super) enum ObjectClass {
     RegExpIterator(Rc<RefCell<super::regexp::RegExpIteratorState>>),
     // an object that holds event listeners, keyed by this id in the runtime's registry
     EventTarget(u32),
+    SyncReader,
     // a Mutation, Resize or IntersectionObserver, keyed in the runtime's registry
     Observer(u32),
     // a live Map or Set iterator
