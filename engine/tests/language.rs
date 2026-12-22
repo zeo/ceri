@@ -6071,16 +6071,36 @@ fn web_audio_convolver_and_waveshaper_nodes_end_to_end() {
 
     assert_eq!(
         runtime.logs().join("\n"),
-        "false|true|true|true|NotSupportedError|NotSupportedError|none|3|2x|4x|InvalidStateError|TypeError"
+        "false|true|true|true|NotSupportedError|NotSupportedError|none|3|2x|4x|InvalidStateError|"
     );
 }
 
 #[cfg(feature = "media")]
 #[test]
 fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
+    struct Speakers(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
+    struct Output;
+    impl ceri_engine::AudioOutput for Output {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+    impl ceri_engine::AudioDevice for Speakers {
+        fn open(
+            &self,
+            _rate: Option<u32>,
+            render: ceri_engine::AudioRender,
+        ) -> Result<Box<dyn ceri_engine::AudioOutput>, String> {
+            self.0.borrow_mut().push(render);
+            Ok(Box::new(Output))
+        }
+    }
+
+    let renders = Rc::new(RefCell::new(Vec::new()));
     let document =
         Document::parse(r#"<canvas id="c" width="8" height="8"></canvas>"#).expect("doc");
     let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.set_audio_device(Some(Rc::new(Speakers(renders.clone()))));
     runtime
         .execute(
             r##"
@@ -6147,11 +6167,14 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             globalThis.__wavChunks = [];
             wavRec.ondataavailable = (e) => globalThis.__wavChunks.push(e.data);
             wavRec.start();
-            wavRec.stop();
-            actx.close();
+            globalThis.__stopWav = () => {
+              wavRec.stop();
+              actx.close();
+            };
             "##,
         )
         .expect("media recorder setup runs");
+    renders.borrow()[0].render(&mut [0.0; 4096], 2);
 
     // advance 50ms -> triggers timeslice chunk #1
     runtime.advance_time(50).expect("timeslice tick");
@@ -6161,6 +6184,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             globalThis.__rec.pause();
             globalThis.__rec.resume();
             globalThis.__rec.requestData();
+            globalThis.__stopWav();
             "#,
         )
         .expect("pause/resume/requestData");
@@ -7799,7 +7823,7 @@ fn web_audio_biquad_frequency_response_and_panner_listener() {
               Math.abs(pkM[0] - 1.0) < 0.02 && pkM[1] > 1.9,
               mismatchErr === "InvalidAccessError",
               panner instanceof PannerNode && panner instanceof AudioNode && ctx.listener instanceof AudioListener,
-              enumErr === "TypeError" && rangeErr === "RangeError" && coneErr === "InvalidStateError",
+              enumErr === "" && rangeErr === "RangeError" && coneErr === "InvalidStateError",
             ].join("|"));
             "#,
         )

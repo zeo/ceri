@@ -1,9 +1,10 @@
 // web audio over the engine mixer: contexts, gain and buffer source nodes, and buffers decoded
 // off the script thread
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
@@ -12,14 +13,18 @@ use super::realm::{Builder, Native};
 use super::typed::ElementKind;
 use super::*;
 use crate::audio::{
-    AnalyserTap, AudioDevice, AudioGraph, AudioGraphNode, AudioOutput, AudioRender,
-    AudioWorkletNode as HostWorkletNode, AudioWorkletProcessor as HostWorkletProcessor,
-    BiquadFilter, BiquadFilterType, BiquadParams, Clock, ConvolverNode as HostConvolverNode,
-    DelayNode as HostDelayNode, DynamicsCompressorNode as HostCompressorNode,
-    DynamicsCompressorParams, Route, StereoPannerNode as HostPannerNode, Voice,
-    WaveShaperNode as HostWaveShaperNode, WaveShaperOversample, decode,
+    AnalyserTap, AudioDevice, AudioOutput, AudioRender, BiquadFilter, BiquadFilterType,
+    BiquadParams, Clock, ConvolverNode, DynamicsCompressorNode, DynamicsCompressorParams,
+    StereoPannerNode, WaveShaperNode, WaveShaperOversample, decode,
 };
 use crate::bridge::Waker;
+use crate::web_audio::{
+    self, Automation, Block, CountMode, DelayLine, Dsp, Edge, Graph, Heard, Iir, Mixing,
+    Oscillator, Param, Player, Processor, Quantum, Schedule, SharedUnit, Sink, Space, Unit, Values,
+    Wave, lock,
+};
+
+const MAX_CHANNELS: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AudioClass {
@@ -47,6 +52,13 @@ pub(crate) enum AudioClass {
     Param,
     ParamMap,
     Buffer,
+    OfflineContext,
+    Oscillator,
+    ConstantSource,
+    IirFilter,
+    ChannelSplitter,
+    ChannelMerger,
+    PeriodicWave,
 }
 
 // in order, so a parent's prototype exists before its children
@@ -139,6 +151,43 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
     (AudioClass::Buffer, "AudioBuffer", None, 1),
     (AudioClass::Listener, "AudioListener", None, 0),
     (AudioClass::Panner, "PannerNode", Some(AudioClass::Node), 1),
+    (
+        AudioClass::OfflineContext,
+        "OfflineAudioContext",
+        Some(AudioClass::BaseContext),
+        1,
+    ),
+    (
+        AudioClass::Oscillator,
+        "OscillatorNode",
+        Some(AudioClass::ScheduledSource),
+        1,
+    ),
+    (
+        AudioClass::ConstantSource,
+        "ConstantSourceNode",
+        Some(AudioClass::ScheduledSource),
+        1,
+    ),
+    (
+        AudioClass::IirFilter,
+        "IIRFilterNode",
+        Some(AudioClass::Node),
+        2,
+    ),
+    (
+        AudioClass::ChannelSplitter,
+        "ChannelSplitterNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (
+        AudioClass::ChannelMerger,
+        "ChannelMergerNode",
+        Some(AudioClass::Node),
+        1,
+    ),
+    (AudioClass::PeriodicWave, "PeriodicWave", None, 1),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,13 +222,10 @@ pub(crate) enum AudioMember {
     NumberOfOutputs,
     ChannelCount,
     MaxChannelCount,
-    Gain,
     Start,
     Stop,
     Buffer,
     SetBuffer,
-    PlaybackRate,
-    SourceDetune,
     Loop,
     SetLoop,
     LoopStart,
@@ -188,19 +234,8 @@ pub(crate) enum AudioMember {
     SetLoopEnd,
     BiquadType,
     SetBiquadType,
-    BiquadFrequency,
-    BiquadDetune,
-    BiquadQ,
-    BiquadGain,
     BiquadGetFrequencyResponse,
-    CompressorThreshold,
-    CompressorKnee,
-    CompressorRatio,
-    CompressorAttack,
-    CompressorRelease,
     CompressorReduction,
-    DelayTime,
-    PannerPan,
     AnalyserFftSize,
     SetAnalyserFftSize,
     AnalyserFrequencyBinCount,
@@ -230,15 +265,6 @@ pub(crate) enum AudioMember {
     WorkletPortPostMessage,
     WorkletPortStart,
     WorkletPortClose,
-    ListenerPosX,
-    ListenerPosY,
-    ListenerPosZ,
-    ListenerFwdX,
-    ListenerFwdY,
-    ListenerFwdZ,
-    ListenerUpX,
-    ListenerUpY,
-    ListenerUpZ,
     ListenerSetPosition,
     ListenerSetOrientation,
     SpatialPanningModel,
@@ -257,12 +283,6 @@ pub(crate) enum AudioMember {
     SetSpatialConeOuterAngle,
     SpatialConeOuterGain,
     SetSpatialConeOuterGain,
-    SpatialPosX,
-    SpatialPosY,
-    SpatialPosZ,
-    SpatialOrientX,
-    SpatialOrientY,
-    SpatialOrientZ,
     SpatialSetPosition,
     SpatialSetOrientation,
     ParamValue,
@@ -289,6 +309,31 @@ pub(crate) enum AudioMember {
     GetChannelData,
     CopyFromChannel,
     CopyToChannel,
+    // a node's or the listener's param, by its place there
+    NodeParam(AudioClass, u8),
+    CreateOscillator,
+    CreateConstantSource,
+    CreateIirFilter,
+    CreateChannelSplitter,
+    CreateChannelMerger,
+    CreatePeriodicWave,
+    StartRendering,
+    SuspendOffline,
+    ResumeOffline,
+    OfflineLength,
+    SetChannelCount,
+    ChannelCountMode,
+    SetChannelCountMode,
+    ChannelInterpretation,
+    SetChannelInterpretation,
+    OscillatorType,
+    SetOscillatorType,
+    SetPeriodicWave,
+    IirGetFrequencyResponse,
+    ParamSetValueCurveAtTime,
+    ParamCancelAndHoldAtTime,
+    ParamAutomationRate,
+    SetParamAutomationRate,
 }
 
 #[derive(Clone, Copy)]
@@ -400,14 +445,31 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::NumberOfOutputs,
             Accessor(None),
         ),
-        (C::Node, "channelCount", M::ChannelCount, Accessor(None)),
+        (
+            C::Node,
+            "channelCount",
+            M::ChannelCount,
+            Accessor(Some(M::SetChannelCount)),
+        ),
+        (
+            C::Node,
+            "channelCountMode",
+            M::ChannelCountMode,
+            Accessor(Some(M::SetChannelCountMode)),
+        ),
+        (
+            C::Node,
+            "channelInterpretation",
+            M::ChannelInterpretation,
+            Accessor(Some(M::SetChannelInterpretation)),
+        ),
         (
             C::Destination,
             "maxChannelCount",
             M::MaxChannelCount,
             Accessor(None),
         ),
-        (C::Gain, "gain", M::Gain, Accessor(None)),
+        (C::Gain, "gain", M::NodeParam(C::Gain, 0), Accessor(None)),
         (C::ScheduledSource, "start", M::Start, Method(0)),
         (C::ScheduledSource, "stop", M::Stop, Method(0)),
         (
@@ -419,10 +481,15 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
         (
             C::BufferSource,
             "playbackRate",
-            M::PlaybackRate,
+            M::NodeParam(C::BufferSource, 0),
             Accessor(None),
         ),
-        (C::BufferSource, "detune", M::SourceDetune, Accessor(None)),
+        (
+            C::BufferSource,
+            "detune",
+            M::NodeParam(C::BufferSource, 1),
+            Accessor(None),
+        ),
         (C::BufferSource, "loop", M::Loop, Accessor(Some(M::SetLoop))),
         (
             C::BufferSource,
@@ -445,12 +512,27 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
         (
             C::BiquadFilter,
             "frequency",
-            M::BiquadFrequency,
+            M::NodeParam(C::BiquadFilter, 0),
             Accessor(None),
         ),
-        (C::BiquadFilter, "detune", M::BiquadDetune, Accessor(None)),
-        (C::BiquadFilter, "Q", M::BiquadQ, Accessor(None)),
-        (C::BiquadFilter, "gain", M::BiquadGain, Accessor(None)),
+        (
+            C::BiquadFilter,
+            "detune",
+            M::NodeParam(C::BiquadFilter, 1),
+            Accessor(None),
+        ),
+        (
+            C::BiquadFilter,
+            "Q",
+            M::NodeParam(C::BiquadFilter, 2),
+            Accessor(None),
+        ),
+        (
+            C::BiquadFilter,
+            "gain",
+            M::NodeParam(C::BiquadFilter, 3),
+            Accessor(None),
+        ),
         (
             C::BiquadFilter,
             "getFrequencyResponse",
@@ -460,31 +542,31 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
         (
             C::DynamicsCompressor,
             "threshold",
-            M::CompressorThreshold,
+            M::NodeParam(C::DynamicsCompressor, 0),
             Accessor(None),
         ),
         (
             C::DynamicsCompressor,
             "knee",
-            M::CompressorKnee,
+            M::NodeParam(C::DynamicsCompressor, 1),
             Accessor(None),
         ),
         (
             C::DynamicsCompressor,
             "ratio",
-            M::CompressorRatio,
+            M::NodeParam(C::DynamicsCompressor, 2),
             Accessor(None),
         ),
         (
             C::DynamicsCompressor,
             "attack",
-            M::CompressorAttack,
+            M::NodeParam(C::DynamicsCompressor, 3),
             Accessor(None),
         ),
         (
             C::DynamicsCompressor,
             "release",
-            M::CompressorRelease,
+            M::NodeParam(C::DynamicsCompressor, 4),
             Accessor(None),
         ),
         (
@@ -493,8 +575,18 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::CompressorReduction,
             Accessor(None),
         ),
-        (C::Delay, "delayTime", M::DelayTime, Accessor(None)),
-        (C::StereoPanner, "pan", M::PannerPan, Accessor(None)),
+        (
+            C::Delay,
+            "delayTime",
+            M::NodeParam(C::Delay, 0),
+            Accessor(None),
+        ),
+        (
+            C::StereoPanner,
+            "pan",
+            M::NodeParam(C::StereoPanner, 0),
+            Accessor(None),
+        ),
         (
             C::Analyser,
             "fftSize",
@@ -659,15 +751,60 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::MediaElement,
             Accessor(None),
         ),
-        (C::Listener, "positionX", M::ListenerPosX, Accessor(None)),
-        (C::Listener, "positionY", M::ListenerPosY, Accessor(None)),
-        (C::Listener, "positionZ", M::ListenerPosZ, Accessor(None)),
-        (C::Listener, "forwardX", M::ListenerFwdX, Accessor(None)),
-        (C::Listener, "forwardY", M::ListenerFwdY, Accessor(None)),
-        (C::Listener, "forwardZ", M::ListenerFwdZ, Accessor(None)),
-        (C::Listener, "upX", M::ListenerUpX, Accessor(None)),
-        (C::Listener, "upY", M::ListenerUpY, Accessor(None)),
-        (C::Listener, "upZ", M::ListenerUpZ, Accessor(None)),
+        (
+            C::Listener,
+            "positionX",
+            M::NodeParam(C::Listener, 0),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "positionY",
+            M::NodeParam(C::Listener, 1),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "positionZ",
+            M::NodeParam(C::Listener, 2),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "forwardX",
+            M::NodeParam(C::Listener, 3),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "forwardY",
+            M::NodeParam(C::Listener, 4),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "forwardZ",
+            M::NodeParam(C::Listener, 5),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "upX",
+            M::NodeParam(C::Listener, 6),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "upY",
+            M::NodeParam(C::Listener, 7),
+            Accessor(None),
+        ),
+        (
+            C::Listener,
+            "upZ",
+            M::NodeParam(C::Listener, 8),
+            Accessor(None),
+        ),
         (
             C::Listener,
             "setPosition",
@@ -728,18 +865,152 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             M::SpatialConeOuterGain,
             Accessor(Some(M::SetSpatialConeOuterGain)),
         ),
-        (C::Panner, "positionX", M::SpatialPosX, Accessor(None)),
-        (C::Panner, "positionY", M::SpatialPosY, Accessor(None)),
-        (C::Panner, "positionZ", M::SpatialPosZ, Accessor(None)),
-        (C::Panner, "orientationX", M::SpatialOrientX, Accessor(None)),
-        (C::Panner, "orientationY", M::SpatialOrientY, Accessor(None)),
-        (C::Panner, "orientationZ", M::SpatialOrientZ, Accessor(None)),
+        (
+            C::Panner,
+            "positionX",
+            M::NodeParam(C::Panner, 0),
+            Accessor(None),
+        ),
+        (
+            C::Panner,
+            "positionY",
+            M::NodeParam(C::Panner, 1),
+            Accessor(None),
+        ),
+        (
+            C::Panner,
+            "positionZ",
+            M::NodeParam(C::Panner, 2),
+            Accessor(None),
+        ),
+        (
+            C::Panner,
+            "orientationX",
+            M::NodeParam(C::Panner, 3),
+            Accessor(None),
+        ),
+        (
+            C::Panner,
+            "orientationY",
+            M::NodeParam(C::Panner, 4),
+            Accessor(None),
+        ),
+        (
+            C::Panner,
+            "orientationZ",
+            M::NodeParam(C::Panner, 5),
+            Accessor(None),
+        ),
         (C::Panner, "setPosition", M::SpatialSetPosition, Method(3)),
         (
             C::Panner,
             "setOrientation",
             M::SpatialSetOrientation,
             Method(3),
+        ),
+        (
+            C::BaseContext,
+            "createOscillator",
+            M::CreateOscillator,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createConstantSource",
+            M::CreateConstantSource,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createIIRFilter",
+            M::CreateIirFilter,
+            Method(2),
+        ),
+        (
+            C::BaseContext,
+            "createChannelSplitter",
+            M::CreateChannelSplitter,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createChannelMerger",
+            M::CreateChannelMerger,
+            Method(0),
+        ),
+        (
+            C::BaseContext,
+            "createPeriodicWave",
+            M::CreatePeriodicWave,
+            Method(2),
+        ),
+        (
+            C::OfflineContext,
+            "startRendering",
+            M::StartRendering,
+            Method(0),
+        ),
+        (C::OfflineContext, "suspend", M::SuspendOffline, Method(1)),
+        (C::OfflineContext, "resume", M::ResumeOffline, Method(0)),
+        (
+            C::OfflineContext,
+            "length",
+            M::OfflineLength,
+            Accessor(None),
+        ),
+        (
+            C::Oscillator,
+            "type",
+            M::OscillatorType,
+            Accessor(Some(M::SetOscillatorType)),
+        ),
+        (
+            C::Oscillator,
+            "frequency",
+            M::NodeParam(C::Oscillator, 0),
+            Accessor(None),
+        ),
+        (
+            C::Oscillator,
+            "detune",
+            M::NodeParam(C::Oscillator, 1),
+            Accessor(None),
+        ),
+        (
+            C::Oscillator,
+            "setPeriodicWave",
+            M::SetPeriodicWave,
+            Method(1),
+        ),
+        (
+            C::ConstantSource,
+            "offset",
+            M::NodeParam(C::ConstantSource, 0),
+            Accessor(None),
+        ),
+        (
+            C::IirFilter,
+            "getFrequencyResponse",
+            M::IirGetFrequencyResponse,
+            Method(3),
+        ),
+        (
+            C::Param,
+            "setValueCurveAtTime",
+            M::ParamSetValueCurveAtTime,
+            Method(3),
+        ),
+        (
+            C::Param,
+            "cancelAndHoldAtTime",
+            M::ParamCancelAndHoldAtTime,
+            Method(1),
+        ),
+        (
+            C::Param,
+            "automationRate",
+            M::ParamAutomationRate,
+            Accessor(Some(M::SetParamAutomationRate)),
         ),
     ]
 };
@@ -798,6 +1069,7 @@ pub(super) fn create(
                     | AudioClass::Buffer
                     | AudioClass::Worklet
                     | AudioClass::ParamMap
+                    | AudioClass::PeriodicWave
                     | AudioClass::Listener
             ) =>
             {
@@ -898,6 +1170,20 @@ fn write_floats(bytes: &mut [u8], samples: &[f32]) {
     }
 }
 
+fn view_floats(view: &TypedArrayHandle) -> Vec<f32> {
+    let view = view.borrow();
+    let bytes = view.buffer.borrow();
+    read_floats(&bytes.slice(typed::byte_range(&view)).unwrap_or_default())
+}
+
+fn fill_view(view: &TypedArrayHandle, samples: &[f32]) {
+    let view = view.borrow();
+    let range = typed::byte_range(&view);
+    if let Some(window) = view.buffer.borrow_mut().bytes.get_mut(range) {
+        write_floats(window, samples);
+    }
+}
+
 type Decoded = (u64, Option<Vec<Vec<f32>>>);
 
 #[derive(Clone, Debug)]
@@ -906,6 +1192,7 @@ struct WorkletParamDesc {
     default_value: f32,
     min_value: f32,
     max_value: f32,
+    k_rate: bool,
 }
 
 type WorkletModuleResult = Result<Vec<(String, Vec<WorkletParamDesc>)>, String>;
@@ -927,14 +1214,19 @@ enum WorkletCommand {
     },
     Process {
         id: u64,
-        inputs: Vec<f32>,
-        channels: usize,
-        frames: usize,
-        sample_rate: u32,
-        params: Vec<(String, f32)>,
+        block: WorkletBlock,
         reply: Sender<Result<(Vec<f32>, bool), String>>,
     },
     Shutdown,
+}
+
+// one quantum for a processor, channel after channel
+struct WorkletBlock {
+    samples: Vec<f32>,
+    inputs: Vec<usize>,
+    outputs: Vec<usize>,
+    params: Vec<(String, Vec<f32>)>,
+    quantum: Quantum,
 }
 
 enum WorkletEvent {
@@ -948,86 +1240,80 @@ enum WorkletEvent {
     },
 }
 
-#[derive(Clone)]
 struct JsWorkletHandle {
     tx: SyncSender<WorkletCommand>,
     id: u64,
-    node_id: u32,
-    param_shared: Arc<Mutex<Vec<(String, f32)>>>,
+    node_id: Arc<AtomicU32>,
+    names: Vec<String>,
     events: Sender<WorkletEvent>,
-    active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    // after an error a processor is never called again
+    stopped: bool,
 }
 
-impl HostWorkletProcessor for JsWorkletHandle {
-    fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], sample_rate: u32) -> bool {
-        if !self.active.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+impl Processor for JsWorkletHandle {
+    fn process(
+        &mut self,
+        inputs: &[Block],
+        outputs: &mut [Block],
+        params: &[Values],
+        quantum: Quantum,
+    ) -> bool {
+        if self.stopped || self.stop.load(Ordering::Acquire) {
             return false;
         }
-        let channels = outputs.len();
-        let frames = outputs.first().map_or(0, |ch| ch.len());
-        if channels == 0 || frames == 0 {
-            return true;
-        }
-        let mut flat_in = Vec::with_capacity(channels * frames);
-        for ch in 0..channels {
-            if let Some(plane) = inputs.get(ch) {
-                flat_in.extend_from_slice(&plane[..frames.min(plane.len())]);
-                if plane.len() < frames {
-                    flat_in.resize(flat_in.len() + (frames - plane.len()), 0.0);
-                }
-            } else {
-                flat_in.resize(flat_in.len() + frames, 0.0);
+        let mut samples = Vec::new();
+        for input in inputs {
+            for channel in 0..input.channels {
+                samples.extend(input.data[channel..].iter().step_by(input.channels));
             }
         }
-        let params = self
-            .param_shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let (reply_tx, reply_rx) = channel();
+        let params = self.names.iter().zip(params).map(|(name, values)| {
+            let count = if values.constant {
+                1
+            } else {
+                values.data.len()
+            };
+            (name.clone(), values.data[..count].to_vec())
+        });
+        let block = WorkletBlock {
+            samples,
+            inputs: inputs.iter().map(|input| input.channels).collect(),
+            outputs: outputs.iter().map(|output| output.channels).collect(),
+            params: params.collect(),
+            quantum,
+        };
+        let (reply, answer) = channel();
+        let id = self.id;
         if self
             .tx
-            .send(WorkletCommand::Process {
-                id: self.id,
-                inputs: flat_in,
-                channels,
-                frames,
-                sample_rate,
-                params,
-                reply: reply_tx,
-            })
+            .send(WorkletCommand::Process { id, block, reply })
             .is_err()
         {
-            self.active.store(false, Ordering::Release);
             return false;
         }
-        match reply_rx.recv() {
-            Ok(Ok((out_flat, keep_alive))) => {
-                for (ch, plane) in outputs.iter_mut().enumerate() {
-                    let start = ch * frames;
-                    let end = start + frames;
-                    if end <= out_flat.len() {
-                        plane.copy_from_slice(&out_flat[start..end]);
+        match answer.recv() {
+            Ok(Ok((samples, keep_alive))) => {
+                let mut planes = samples.as_chunks::<{ web_audio::QUANTUM }>().0.iter();
+                for output in outputs {
+                    for channel in 0..output.channels {
+                        let slots = output.data[channel..].iter_mut().step_by(output.channels);
+                        for (slot, sample) in slots.zip(planes.next().into_iter().flatten()) {
+                            *slot = *sample;
+                        }
                     }
-                }
-                if !keep_alive {
-                    self.active.store(false, Ordering::Release);
                 }
                 keep_alive
             }
             Ok(Err(message)) => {
-                self.active.store(false, Ordering::Release);
                 let _ = self.events.send(WorkletEvent::ProcessorError {
-                    node_id: self.node_id,
+                    node_id: self.node_id.load(Ordering::Acquire),
                     message,
                 });
+                self.stopped = true;
                 false
             }
-            Err(_) => {
-                self.active.store(false, Ordering::Release);
-                false
-            }
+            Err(_) => false,
         }
     }
 }
@@ -1098,7 +1384,7 @@ globalThis.registerProcessor = function registerProcessor(name, ctor) {
             const def = Number.isFinite(d.defaultValue) ? d.defaultValue : 0;
             const min = Number.isFinite(d.minValue) ? d.minValue : -3.4028234663852886e38;
             const max = Number.isFinite(d.maxValue) ? d.maxValue : 3.4028234663852886e38;
-            descs.push([d.name, def, min, max]);
+            descs.push([d.name, def, min, max, d.automationRate === "k-rate"]);
         }
     }
     __ceriRegistry.set(name, { ctor, descs });
@@ -1129,31 +1415,20 @@ globalThis.__ceriWorkletDeliver = function(id, data) {
     if (typeof inst.port.onmessage === "function") inst.port.onmessage(ev);
     for (const fn of inst.port._listeners.slice()) fn(ev);
 };
-globalThis.__ceriWorkletProcess = function(id, inArr, channels, frames, paramNames, paramVals, rate) {
+globalThis.__ceriWorkletProcess = function(id, samples, inShape, outShape, names, values, frame, rate) {
     const inst = __ceriInstances.get(id);
-    if (!inst || typeof inst.process !== "function") return [false, new Float32Array(channels * frames)];
-    globalThis.sampleRate = rate;
-    globalThis.currentTime = globalThis.currentFrame / rate;
-    const inChs = [];
-    const outChs = [];
-    for (let ch = 0; ch < channels; ch++) {
-        inChs.push(inArr.subarray(ch * frames, (ch + 1) * frames));
-        outChs.push(new Float32Array(frames));
-    }
+    globalThis.currentFrame = frame;
+    globalThis.currentTime = frame / rate;
+    const size = 128;
+    const flat = new Float32Array(outShape.reduce((sum, count) => sum + count, 0) * size);
+    if (!inst || typeof inst.process !== "function") return [false, flat];
+    const planes = (data, shape) => {
+        let at = 0;
+        return shape.map(count => Array.from({ length: count }, () => data.subarray(at, at += size)));
+    };
     const params = Object.create(null);
-    for (let i = 0; i < paramNames.length; i++) {
-        const a = new Float32Array(1);
-        a[0] = paramVals[i];
-        params[paramNames[i]] = a;
-    }
-    const keepAlive = Boolean(inst.process([inChs], [outChs], params));
-    globalThis.currentFrame += frames;
-    globalThis.currentTime = globalThis.currentFrame / rate;
-    const flat = new Float32Array(channels * frames);
-    for (let ch = 0; ch < channels; ch++) {
-        flat.set(outChs[ch], ch * frames);
-    }
-    return [keepAlive, flat];
+    names.forEach((name, index) => { params[name] = values[index]; });
+    return [Boolean(inst.process(planes(samples, inShape), planes(flat, outShape), params)), flat];
 };
 "#;
 
@@ -1208,25 +1483,8 @@ fn worklet_thread_main(
             WorkletCommand::PostToProcessor { id, message } => {
                 let _ = worklet_exec_deliver(&mut runtime, id, message);
             }
-            WorkletCommand::Process {
-                id,
-                inputs,
-                channels,
-                frames,
-                sample_rate,
-                params,
-                reply,
-            } => {
-                let res = worklet_exec_process(
-                    &mut runtime,
-                    id,
-                    &inputs,
-                    channels,
-                    frames,
-                    sample_rate,
-                    &params,
-                );
-                let _ = reply.send(res);
+            WorkletCommand::Process { id, block, reply } => {
+                let _ = reply.send(worklet_exec_process(&mut runtime, id, block));
             }
         }
     }
@@ -1263,12 +1521,13 @@ fn worklet_exec_add_module(
         let mut descs = Vec::with_capacity(raw_descs.len());
         for d in raw_descs {
             let fields = runtime.iterate_to_vec(d).map_err(|e| e.message)?;
-            if fields.len() >= 4 {
+            if fields.len() >= 5 {
                 descs.push(WorkletParamDesc {
                     name: fields[0].string_value(),
                     default_value: fields[1].number().unwrap_or(0.0) as f32,
                     min_value: fields[2].number().unwrap_or(f64::from(f32::MIN)) as f32,
                     max_value: fields[3].number().unwrap_or(f64::from(f32::MAX)) as f32,
+                    k_rate: fields[4].truthy(),
                 });
             }
         }
@@ -1334,71 +1593,52 @@ fn worklet_exec_deliver(
 fn worklet_exec_process(
     runtime: &mut ScriptRuntime,
     id: u64,
-    inputs: &[f32],
-    channels: usize,
-    frames: usize,
-    sample_rate: u32,
-    params: &[(String, f32)],
+    block: WorkletBlock,
 ) -> Result<(Vec<f32>, bool), String> {
-    let mut in_bytes = Vec::with_capacity(inputs.len() * 4);
-    for &sample in inputs {
-        in_bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    let byte_len = in_bytes.len();
-    let in_ta = typed::new_typed(
-        ElementKind::Float32,
-        Rc::new(RefCell::new(in_bytes.into())),
-        0,
-        byte_len,
-    );
-    let p_names = ScriptRuntime::new_array(
-        params
-            .iter()
-            .map(|(n, _)| Value::String(n.clone().into()))
-            .collect(),
-    );
-    let p_vals = ScriptRuntime::new_array(
-        params
-            .iter()
-            .map(|(_, v)| Value::Number(f64::from(*v)))
-            .collect(),
-    );
-    let run_fn = runtime
+    let floats = |samples: Vec<f32>| {
+        let bytes: Vec<u8> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        let length = bytes.len();
+        let bytes = Rc::new(RefCell::new(bytes.into()));
+        typed::new_typed(ElementKind::Float32, bytes, 0, length)
+    };
+    let shape = |counts: Vec<usize>| {
+        let counts = counts.into_iter().map(|count| Value::Number(count as f64));
+        ScriptRuntime::new_array(counts.collect())
+    };
+    let (names, values): (Vec<Value>, Vec<Value>) = block
+        .params
+        .into_iter()
+        .map(|(name, values)| (Value::String(name.into()), floats(values)))
+        .unzip();
+    let run = runtime
         .global
         .borrow()
         .values
         .get("__ceriWorkletProcess")
         .cloned()
         .unwrap_or(Value::Undefined);
-    let res = runtime
+    let answer = runtime
         .call_function(
-            run_fn,
+            run,
             Value::Undefined,
             vec![
                 Value::Number(id as f64),
-                in_ta,
-                Value::Number(channels as f64),
-                Value::Number(frames as f64),
-                p_names,
-                p_vals,
-                Value::Number(f64::from(sample_rate)),
+                floats(block.samples),
+                shape(block.inputs),
+                shape(block.outputs),
+                ScriptRuntime::new_array(names),
+                ScriptRuntime::new_array(values),
+                Value::Number(block.quantum.frame as f64),
+                Value::Number(f64::from(block.quantum.rate)),
             ],
         )
         .map_err(|e| e.message)?;
-    let pair = runtime.iterate_to_vec(res).map_err(|e| e.message)?;
-    let keep_alive = pair.first().is_some_and(Value::truthy);
-    let out_samples = match pair.get(1) {
-        Some(Value::TypedArray(ta)) => {
-            let view = ta.borrow();
-            let buf = view.buffer.borrow();
-            let slice = buf
-                .slice(super::typed::byte_range(&view))
-                .unwrap_or_default();
-            read_floats(&slice)
-        }
-        _ => vec![0.0; channels * frames],
+    let pair = runtime.iterate_to_vec(answer).map_err(|e| e.message)?;
+    let samples = match pair.get(1) {
+        Some(Value::TypedArray(view)) => view_floats(view),
+        _ => Vec::new(),
     };
-    Ok((out_samples, keep_alive))
+    Ok((samples, pair.first().is_some_and(Value::truthy)))
 }
 
 impl WorkletHost {
@@ -1433,6 +1673,7 @@ pub(super) struct AudioState {
     decodes: Vec<Decoding>,
     next_decode: u64,
     finished: Option<(Sender<Decoded>, Receiver<Decoded>)>,
+    rendered: Option<(Sender<Rendered>, Receiver<Rendered>)>,
     worklet_port_out: Option<Sender<WorkletEvent>>,
 }
 
@@ -1444,80 +1685,48 @@ impl AudioState {
                     tracer.mark_object(ctx.destination.clone());
                     tracer.mark_object(ctx.worklet.clone());
                     tracer.mark_object(ctx.listener.clone());
+                    if let Some(offline) = &ctx.offline {
+                        for promise in offline.promise.iter().chain(offline.suspends.values()) {
+                            tracer.trace_promise(promise);
+                        }
+                    }
                 }
                 AudioObject::Node(node) => {
-                    for (_, out) in &node.outputs {
-                        tracer.mark_object(out.clone());
+                    for param in &node.params {
+                        tracer.mark_object(param.clone());
+                    }
+                    for link in &node.outputs {
+                        tracer.mark_object(link.target.clone());
                     }
                     match &node.kind {
-                        NodeKind::Destination
-                        | NodeKind::Analyser(_)
-                        | NodeKind::MediaElement(_) => {}
-                        NodeKind::Gain(param) => tracer.mark_object(param.clone()),
-                        NodeKind::Source(src) => {
-                            if let Some(buf) = &src.buffer {
-                                tracer.mark_object(buf.clone());
-                            }
-                            tracer.mark_object(src.rate.clone());
-                            tracer.mark_object(src.detune.clone());
-                        }
-                        NodeKind::Biquad(bq) => {
-                            tracer.mark_object(bq.frequency.clone());
-                            tracer.mark_object(bq.detune.clone());
-                            tracer.mark_object(bq.q.clone());
-                            tracer.mark_object(bq.gain.clone());
-                        }
-                        NodeKind::Compressor(comp) => {
-                            tracer.mark_object(comp.threshold.clone());
-                            tracer.mark_object(comp.knee.clone());
-                            tracer.mark_object(comp.ratio.clone());
-                            tracer.mark_object(comp.attack.clone());
-                            tracer.mark_object(comp.release.clone());
-                        }
-                        NodeKind::Delay(delay) => tracer.mark_object(delay.delay_time.clone()),
-                        NodeKind::Panner(panner) => tracer.mark_object(panner.pan.clone()),
-                        NodeKind::SpatialPanner(sp) => {
-                            tracer.mark_object(sp.position_x.clone());
-                            tracer.mark_object(sp.position_y.clone());
-                            tracer.mark_object(sp.position_z.clone());
-                            tracer.mark_object(sp.orientation_x.clone());
-                            tracer.mark_object(sp.orientation_y.clone());
-                            tracer.mark_object(sp.orientation_z.clone());
-                        }
-                        NodeKind::Convolver(conv) => {
-                            if let Some(buf) = &conv.buffer {
-                                tracer.mark_object(buf.clone());
+                        NodeKind::Plain | NodeKind::Analyser(_) | NodeKind::MediaElement(_) => {}
+                        NodeKind::Source(SourceState { buffer, .. })
+                        | NodeKind::Convolver { buffer, .. } => {
+                            if let Some(buffer) = buffer {
+                                tracer.mark_object(buffer.clone());
                             }
                         }
-                        NodeKind::WaveShaper(ws) => {
-                            if let Some(view) = &ws.curve_view {
+                        NodeKind::WaveShaper { curve_view, .. } => {
+                            if let Some(view) = curve_view {
                                 tracer.trace_typed_array(view);
                             }
                         }
-                        NodeKind::MediaStreamDestination(stream) => {
-                            tracer.mark_object(stream.clone());
-                        }
-                        NodeKind::Worklet(wn) => {
-                            tracer.mark_object(wn.params_map.clone());
-                            tracer.mark_object(wn.port.clone());
-                            for (_, p) in &wn.param_entries {
-                                tracer.mark_object(p.clone());
-                            }
+                        NodeKind::StreamDestination(stream) => tracer.mark_object(stream.clone()),
+                        NodeKind::Worklet(worklet) => {
+                            tracer.mark_object(worklet.params_map.clone());
+                            tracer.mark_object(worklet.port.clone());
                         }
                     }
                 }
-                AudioObject::Listener(l) => {
-                    tracer.mark_object(l.position_x.clone());
-                    tracer.mark_object(l.position_y.clone());
-                    tracer.mark_object(l.position_z.clone());
-                    tracer.mark_object(l.forward_x.clone());
-                    tracer.mark_object(l.forward_y.clone());
-                    tracer.mark_object(l.forward_z.clone());
-                    tracer.mark_object(l.up_x.clone());
-                    tracer.mark_object(l.up_y.clone());
-                    tracer.mark_object(l.up_z.clone());
+                AudioObject::Listener(listener) => {
+                    for param in &listener.params {
+                        tracer.mark_object(param.clone());
+                    }
                 }
-                AudioObject::Worklet(_) | AudioObject::WorkletPort(_) | AudioObject::Param(_) => {}
+                AudioObject::Worklet(_)
+                | AudioObject::WorkletPort(_)
+                | AudioObject::Param(_)
+                | AudioObject::Wave(_) => {}
                 AudioObject::ParamMap(map) => {
                     for (_, p) in &map.entries {
                         tracer.mark_object(p.clone());
@@ -1555,249 +1764,12 @@ enum AudioObject {
     Param(ParamState),
     ParamMap(ParamMapState),
     Buffer(BufferState),
+    Wave(Arc<Wave>),
 }
 
 struct ListenerState {
-    context: u32,
-    position_x: ObjectHandle,
-    position_y: ObjectHandle,
-    position_z: ObjectHandle,
-    forward_x: ObjectHandle,
-    forward_y: ObjectHandle,
-    forward_z: ObjectHandle,
-    up_x: ObjectHandle,
-    up_y: ObjectHandle,
-    up_z: ObjectHandle,
-}
-
-#[derive(Clone, Copy)]
-struct SpatialSnapshot {
-    pos: [f64; 3],
-    fwd: [f64; 3],
-    up: [f64; 3],
-}
-
-#[derive(Clone, Copy)]
-struct SpatialParams {
-    hrtf: bool,
-    distance_model: &'static str,
-    ref_distance: f64,
-    max_distance: f64,
-    rolloff_factor: f64,
-    cone_inner_angle: f64,
-    cone_outer_angle: f64,
-    cone_outer_gain: f64,
-    pos: [f64; 3],
-    orient: [f64; 3],
-    listener: SpatialSnapshot,
-}
-
-impl Default for SpatialParams {
-    fn default() -> Self {
-        Self {
-            hrtf: false,
-            distance_model: "inverse",
-            ref_distance: 1.0,
-            max_distance: 10_000.0,
-            rolloff_factor: 1.0,
-            cone_inner_angle: 360.0,
-            cone_outer_angle: 360.0,
-            cone_outer_gain: 0.0,
-            pos: [0.0, 0.0, 0.0],
-            orient: [1.0, 0.0, 0.0],
-            listener: SpatialSnapshot {
-                pos: [0.0, 0.0, 0.0],
-                fwd: [0.0, 0.0, -1.0],
-                up: [0.0, 1.0, 0.0],
-            },
-        }
-    }
-}
-
-fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn vec3_norm(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
-    let len = vec3_dot(v, v).sqrt();
-    if len > 1e-9 && len.is_finite() {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        fallback
-    }
-}
-
-fn compute_spatial_pan_and_atten(params: &SpatialParams) -> (f64, f64) {
-    let f = vec3_norm(params.listener.fwd, [0.0, 0.0, -1.0]);
-    let u_in = vec3_norm(params.listener.up, [0.0, 1.0, 0.0]);
-    let r_raw = vec3_cross(f, u_in);
-    let r = vec3_norm(r_raw, [1.0, 0.0, 0.0]);
-    let u = vec3_cross(r, f);
-
-    let d = [
-        params.pos[0] - params.listener.pos[0],
-        params.pos[1] - params.listener.pos[1],
-        params.pos[2] - params.listener.pos[2],
-    ];
-    let dist = vec3_dot(d, d).sqrt();
-
-    let distance_gain = match params.distance_model {
-        "linear" => {
-            let roll = params.rolloff_factor.clamp(0.0, 1.0);
-            let range = params.max_distance - params.ref_distance;
-            if range <= 0.0 {
-                1.0
-            } else {
-                let d_clamp = dist.clamp(params.ref_distance, params.max_distance);
-                (1.0 - roll * (d_clamp - params.ref_distance) / range).clamp(0.0, 1.0)
-            }
-        }
-        "exponential" => {
-            if params.ref_distance <= 0.0 {
-                1.0
-            } else {
-                let d_clamp = dist.max(params.ref_distance);
-                (d_clamp / params.ref_distance)
-                    .powf(-params.rolloff_factor)
-                    .clamp(0.0, 1.0)
-            }
-        }
-        _ => {
-            if params.ref_distance <= 0.0 {
-                0.0
-            } else {
-                let d_clamp = dist.max(params.ref_distance);
-                let den =
-                    params.ref_distance + params.rolloff_factor * (d_clamp - params.ref_distance);
-                if den > 0.0 {
-                    (params.ref_distance / den).min(1.0)
-                } else {
-                    1.0
-                }
-            }
-        }
-    };
-
-    let s_to_l = [-d[0], -d[1], -d[2]];
-    let s_len = vec3_dot(s_to_l, s_to_l).sqrt();
-    let o_len = vec3_dot(params.orient, params.orient).sqrt();
-    let cone_gain = if s_len < 1e-9
-        || o_len < 1e-9
-        || (params.cone_inner_angle >= 360.0 && params.cone_outer_angle >= 360.0)
-    {
-        1.0
-    } else {
-        let cos_theta = (vec3_dot(s_to_l, params.orient) / (s_len * o_len)).clamp(-1.0, 1.0);
-        let abs_angle = 2.0 * cos_theta.acos().to_degrees();
-        if abs_angle <= params.cone_inner_angle {
-            1.0
-        } else if abs_angle >= params.cone_outer_angle {
-            params.cone_outer_gain.clamp(0.0, 1.0)
-        } else if params.cone_outer_angle > params.cone_inner_angle {
-            let t = (abs_angle - params.cone_inner_angle)
-                / (params.cone_outer_angle - params.cone_inner_angle);
-            1.0 + (params.cone_outer_gain.clamp(0.0, 1.0) - 1.0) * t
-        } else {
-            1.0
-        }
-    };
-
-    let du = vec3_dot(d, u);
-    let proj = [d[0] - u[0] * du, d[1] - u[1] * du, d[2] - u[2] * du];
-    let proj_len = vec3_dot(proj, proj).sqrt();
-    let pan = if proj_len < 1e-9 {
-        0.0
-    } else {
-        let sin_az = (vec3_dot(proj, r) / proj_len).clamp(-1.0, 1.0);
-        (sin_az.asin() / std::f64::consts::FRAC_PI_2).clamp(-1.0, 1.0)
-    };
-
-    let hrtf_bias = if params.hrtf && pan.abs() > 0.05 {
-        1.0 - 0.04 * pan.abs()
-    } else {
-        1.0
-    };
-    (pan, (distance_gain * cone_gain * hrtf_bias).clamp(0.0, 1.0))
-}
-
-#[derive(Clone)]
-struct SpatialPannerProcessor {
-    shared: Arc<Mutex<SpatialParams>>,
-}
-
-impl HostWorkletProcessor for SpatialPannerProcessor {
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn process(
-        &mut self,
-        inputs: &[&[f32]],
-        outputs: &mut [&mut [f32]],
-        _sample_rate: u32,
-    ) -> bool {
-        let params = *self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let (pan, atten) = compute_spatial_pan_and_atten(&params);
-        let frames = outputs.first().map_or(0, |ch| ch.len());
-        if outputs.len() >= 2 && inputs.len() >= 2 {
-            let (out_l, rest) = outputs.split_at_mut(1);
-            let out_l = &mut out_l[0];
-            let out_r = &mut rest[0];
-            let in_l = inputs[0];
-            let in_r = inputs[1];
-            if pan <= 0.0 {
-                let x = pan + 1.0;
-                let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
-                for i in 0..frames {
-                    let l = f64::from(in_l[i]);
-                    let r = f64::from(in_r[i]);
-                    out_l[i] = ((l + r * gain_l) * atten) as f32;
-                    out_r[i] = (r * gain_r * atten) as f32;
-                }
-            } else {
-                let x = pan;
-                let (gain_r, gain_l) = (x * std::f64::consts::FRAC_PI_2).sin_cos();
-                for i in 0..frames {
-                    let l = f64::from(in_l[i]);
-                    let r = f64::from(in_r[i]);
-                    out_l[i] = (l * gain_l * atten) as f32;
-                    out_r[i] = ((r + l * gain_r) * atten) as f32;
-                }
-            }
-        } else {
-            for (ch, out) in outputs.iter_mut().enumerate() {
-                if let Some(inp) = inputs.get(ch) {
-                    for (slot, &s) in out.iter_mut().zip(inp.iter()) {
-                        *slot = (f64::from(s) * atten) as f32;
-                    }
-                }
-            }
-        }
-        true
-    }
-}
-
-struct SpatialPannerNodeState {
-    panning_model: &'static str,
-    distance_model: &'static str,
-    ref_distance: f64,
-    max_distance: f64,
-    rolloff_factor: f64,
-    cone_inner_angle: f64,
-    cone_outer_angle: f64,
-    cone_outer_gain: f64,
-    position_x: ObjectHandle,
-    position_y: ObjectHandle,
-    position_z: ObjectHandle,
-    orientation_x: ObjectHandle,
-    orientation_y: ObjectHandle,
-    orientation_z: ObjectHandle,
-    shared: Arc<Mutex<SpatialParams>>,
+    // position, forward and up, three axes each
+    params: Vec<ObjectHandle>,
 }
 
 struct WorkletPortState {
@@ -1819,31 +1791,39 @@ struct ContextState {
     worklet: ObjectHandle,
     listener: ObjectHandle,
     playing: Vec<u32>,
-    graph: Arc<Mutex<AudioGraph>>,
-    graph_slots: Vec<u32>,
+    graph: Arc<Mutex<Graph>>,
     worklet_host: Option<WorkletHost>,
+    offline: Option<Offline>,
+}
+
+// a context that renders as fast as it can into a buffer
+struct Offline {
+    channels: usize,
+    length: usize,
+    started: bool,
+    promise: Option<PromiseHandle>,
+    // the frames to stop at, for script to change the graph there
+    suspends: BTreeMap<u64, PromiseHandle>,
+    pcm: Vec<f32>,
+}
+
+struct Rendered {
+    context: u32,
+    pcm: Vec<f32>,
+    ended: Vec<u32>,
 }
 
 // a media element's sound taken into a context, in place of speakers of its own
 #[derive(Clone)]
 pub(super) struct Capture {
-    id: u32,
     // keeps the node while its element is around, until the context closes
     node: Option<ObjectHandle>,
     render: AudioRender,
     rate: u32,
+    unit: SharedUnit,
 }
 
 impl Capture {
-    fn new(id: u32, node: ObjectHandle, render: AudioRender, rate: u32) -> Self {
-        Self {
-            id,
-            node: Some(node),
-            render,
-            rate,
-        }
-    }
-
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         if let Some(node) = &self.node {
             tracer.mark_object(node.clone());
@@ -1867,112 +1847,71 @@ impl AudioOutput for Captured {
 
 impl Drop for Captured {
     fn drop(&mut self) {
-        self.0.render.detach(self.0.id);
+        lock(&self.0.unit).dsp = Dsp::Media(None);
     }
 }
 
 struct NodeState {
     context: u32,
+    class: AudioClass,
+    unit: SharedUnit,
+    params: Vec<ObjectHandle>,
+    // what this one feeds, kept alive by the connection as in a browser
+    outputs: Vec<Link>,
     kind: NodeKind,
-    // the nodes this one feeds, kept alive by the connection as in a browser
-    outputs: Vec<(u32, ObjectHandle)>,
 }
 
-struct BiquadNodeState {
-    filter_type: BiquadFilterType,
-    frequency: ObjectHandle,
-    detune: ObjectHandle,
-    q: ObjectHandle,
-    gain: ObjectHandle,
+struct Link {
+    edge: Edge,
+    target: ObjectHandle,
 }
 
-struct CompressorNodeState {
-    threshold: ObjectHandle,
-    knee: ObjectHandle,
-    ratio: ObjectHandle,
-    attack: ObjectHandle,
-    release: ObjectHandle,
-}
-
-struct DelayNodeState {
-    max_delay_secs: f32,
-    delay_time: ObjectHandle,
-}
-
-struct PannerNodeState {
-    pan: ObjectHandle,
-}
-
-struct AnalyserNodeState {
-    tap: Arc<Mutex<AnalyserTap>>,
-    min_db: f32,
-    max_db: f32,
-    smoothing: f32,
-}
-
-struct ConvolverNodeState {
-    buffer: Option<ObjectHandle>,
-    ir_channels: Option<Vec<Vec<f32>>>,
-    ir_sample_rate: u32,
-    normalize: bool,
-    dirty: bool,
-}
-
-struct WaveShaperNodeState {
-    curve_view: Option<TypedArrayHandle>,
-    curve: Option<Vec<f32>>,
-    oversample: WaveShaperOversample,
-    dirty: bool,
+#[derive(Clone, Copy)]
+struct AnalyserState {
+    min_db: f64,
+    max_db: f64,
+    smoothing: f64,
 }
 
 struct WorkletNodeState {
     processor_id: u64,
-    handle: JsWorkletHandle,
     params_map: ObjectHandle,
-    param_entries: Vec<(String, ObjectHandle)>,
-    param_shared: Arc<Mutex<Vec<(String, f32)>>>,
     port: ObjectHandle,
     port_id: u32,
 }
 
 enum NodeKind {
-    Destination,
-    Gain(ObjectHandle),
+    Plain,
     Source(SourceState),
-    Biquad(BiquadNodeState),
-    Compressor(CompressorNodeState),
-    Delay(DelayNodeState),
-    Panner(PannerNodeState),
-    SpatialPanner(SpatialPannerNodeState),
-    Analyser(AnalyserNodeState),
-    Convolver(ConvolverNodeState),
-    WaveShaper(WaveShaperNodeState),
-    MediaStreamDestination(ObjectHandle),
+    Analyser(AnalyserState),
+    Convolver {
+        buffer: Option<ObjectHandle>,
+        normalize: bool,
+    },
+    WaveShaper {
+        curve_view: Option<TypedArrayHandle>,
+        oversample: WaveShaperOversample,
+    },
+    StreamDestination(ObjectHandle),
     MediaElement(ElementHandle),
     Worklet(WorkletNodeState),
 }
 
+#[derive(Default)]
 struct SourceState {
     buffer: Option<ObjectHandle>,
     // once set to a buffer, a source never takes another
     had_buffer: bool,
-    rate: ObjectHandle,
-    detune: ObjectHandle,
-    looped: bool,
-    loop_start: f64,
-    loop_end: f64,
     // when, offset and duration from start(), in seconds
     start: Option<(f64, f64, Option<f64>)>,
-    stop: Option<f64>,
     playing: bool,
 }
 
 struct ParamState {
-    value: f32,
-    default: f32,
-    min: f32,
-    max: f32,
+    param: Param,
     context: u32,
+    // the node it belongs to and its place there, or none for a listener's
+    owner: Option<(u32, usize)>,
 }
 
 // the samples are the buffer's own; a channel's Float32Array exists only while script holds it
@@ -1986,24 +1925,11 @@ struct BufferState {
 impl AudioObject {
     fn class(&self) -> AudioClass {
         match self {
+            Self::Context(context) if context.offline.is_some() => AudioClass::OfflineContext,
             Self::Context(_) => AudioClass::Context,
+            Self::Wave(_) => AudioClass::PeriodicWave,
             Self::Listener(_) => AudioClass::Listener,
-            Self::Node(node) => match node.kind {
-                NodeKind::Destination => AudioClass::Destination,
-                NodeKind::Gain(_) => AudioClass::Gain,
-                NodeKind::Source(_) => AudioClass::BufferSource,
-                NodeKind::Biquad(_) => AudioClass::BiquadFilter,
-                NodeKind::Compressor(_) => AudioClass::DynamicsCompressor,
-                NodeKind::Delay(_) => AudioClass::Delay,
-                NodeKind::Panner(_) => AudioClass::StereoPanner,
-                NodeKind::SpatialPanner(_) => AudioClass::Panner,
-                NodeKind::Analyser(_) => AudioClass::Analyser,
-                NodeKind::Convolver(_) => AudioClass::Convolver,
-                NodeKind::WaveShaper(_) => AudioClass::WaveShaper,
-                NodeKind::MediaStreamDestination(_) => AudioClass::MediaStreamDestination,
-                NodeKind::MediaElement(_) => AudioClass::MediaElementSource,
-                NodeKind::Worklet(_) => AudioClass::WorkletNode,
-            },
+            Self::Node(node) => node.class,
             Self::Worklet(_) => AudioClass::Worklet,
             Self::WorkletPort(_) => AudioClass::WorkletPort,
             Self::Param(_) => AudioClass::Param,
@@ -2114,273 +2040,29 @@ impl AudioState {
         }
     }
 
-    fn param_value(&self, param: &ObjectHandle) -> f32 {
-        match object_id(param).and_then(|id| self.get(id)) {
-            Some(AudioObject::Param(param)) => param.value,
+    fn offline(&mut self, id: u32) -> &mut Offline {
+        self.context(id)
+            .offline
+            .as_mut()
+            .expect("checked against the member's interface")
+    }
+
+    fn unit(&mut self, id: u32) -> SharedUnit {
+        self.node(id).unit.clone()
+    }
+
+    fn now(&self, context: u32) -> f64 {
+        match self.get(context) {
+            Some(AudioObject::Context(context)) => {
+                let frames = if context.offline.is_some() {
+                    lock(&context.graph).frame()
+                } else {
+                    context.render.frames()
+                };
+                frames as f64 / f64::from(context.rate)
+            }
             _ => 0.0,
         }
-    }
-
-    fn set_param_raw(&mut self, param: &ObjectHandle, value: f32) {
-        if let Some(id) = object_id(param)
-            && let Some(AudioObject::Param(state)) = self.objects.get_mut(&id)
-        {
-            state.value = value.clamp(state.min, state.max);
-        }
-    }
-
-    fn biquad_params(&self, node_id: u32) -> Option<BiquadParams> {
-        let Some(AudioObject::Node(NodeState {
-            kind: NodeKind::Biquad(bq),
-            ..
-        })) = self.get(node_id)
-        else {
-            return None;
-        };
-        Some(BiquadParams {
-            filter_type: bq.filter_type,
-            frequency: self.param_value(&bq.frequency),
-            q: self.param_value(&bq.q),
-            gain_db: self.param_value(&bq.gain),
-            detune_cents: self.param_value(&bq.detune),
-        })
-    }
-
-    fn compressor_params(&self, node_id: u32) -> Option<DynamicsCompressorParams> {
-        let Some(AudioObject::Node(NodeState {
-            kind: NodeKind::Compressor(c),
-            ..
-        })) = self.get(node_id)
-        else {
-            return None;
-        };
-        Some(DynamicsCompressorParams {
-            threshold_db: self.param_value(&c.threshold),
-            knee_db: self.param_value(&c.knee),
-            ratio: self.param_value(&c.ratio),
-            attack_secs: self.param_value(&c.attack),
-            release_secs: self.param_value(&c.release),
-        })
-    }
-
-    fn listener_snapshot(&self, context_id: u32) -> SpatialSnapshot {
-        let Some(AudioObject::Context(ctx)) = self.get(context_id) else {
-            return SpatialParams::default().listener;
-        };
-        let Some(listener_id) = object_id(&ctx.listener) else {
-            return SpatialParams::default().listener;
-        };
-        let Some(AudioObject::Listener(l)) = self.get(listener_id) else {
-            return SpatialParams::default().listener;
-        };
-        SpatialSnapshot {
-            pos: [
-                f64::from(self.param_value(&l.position_x)),
-                f64::from(self.param_value(&l.position_y)),
-                f64::from(self.param_value(&l.position_z)),
-            ],
-            fwd: [
-                f64::from(self.param_value(&l.forward_x)),
-                f64::from(self.param_value(&l.forward_y)),
-                f64::from(self.param_value(&l.forward_z)),
-            ],
-            up: [
-                f64::from(self.param_value(&l.up_x)),
-                f64::from(self.param_value(&l.up_y)),
-                f64::from(self.param_value(&l.up_z)),
-            ],
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn refresh_spatial_panners(&self, active_order: &[u32], listener: SpatialSnapshot) {
-        for &node_id in active_order {
-            let Some(AudioObject::Node(NodeState {
-                kind: NodeKind::SpatialPanner(sp),
-                ..
-            })) = self.get(node_id)
-            else {
-                continue;
-            };
-            let next = SpatialParams {
-                hrtf: sp.panning_model == "HRTF",
-                distance_model: sp.distance_model,
-                ref_distance: sp.ref_distance,
-                max_distance: sp.max_distance,
-                rolloff_factor: sp.rolloff_factor,
-                cone_inner_angle: sp.cone_inner_angle,
-                cone_outer_angle: sp.cone_outer_angle,
-                cone_outer_gain: sp.cone_outer_gain,
-                pos: [
-                    f64::from(self.param_value(&sp.position_x)),
-                    f64::from(self.param_value(&sp.position_y)),
-                    f64::from(self.param_value(&sp.position_z)),
-                ],
-                orient: [
-                    f64::from(self.param_value(&sp.orientation_x)),
-                    f64::from(self.param_value(&sp.orientation_y)),
-                    f64::from(self.param_value(&sp.orientation_z)),
-                ],
-                listener,
-            };
-            *sp.shared.lock().unwrap_or_else(PoisonError::into_inner) = next;
-        }
-    }
-
-    // where a node's output goes: graph nodes by slot or the speakers, with the gains on the way
-    fn routes(&self, node: u32, slots: &[u32]) -> Vec<Route> {
-        let mut found = Vec::new();
-        self.follow_outputs(node, 1.0, slots, 0, &mut found);
-        // a cycle's way back is cut, since nodes only feed the ones after them
-        let own = slots.iter().position(|&slot| slot == node);
-        found
-            .into_iter()
-            .filter(|&(target, _)| target.is_none() || target > own)
-            .map(|(target, gain)| Route::new(target, gain))
-            .collect()
-    }
-
-    fn follow_outputs(
-        &self,
-        node: u32,
-        gain: f32,
-        slots: &[u32],
-        depth: usize,
-        found: &mut Vec<(Option<usize>, f32)>,
-    ) {
-        let Some(AudioObject::Node(state)) = self.get(node) else {
-            return;
-        };
-        if depth == 64 {
-            return;
-        }
-        for &(output, _) in &state.outputs {
-            let Some(AudioObject::Node(next)) = self.get(output) else {
-                continue;
-            };
-            let target = match &next.kind {
-                NodeKind::Gain(param) => {
-                    let gain = gain * self.param_value(param);
-                    self.follow_outputs(output, gain, slots, depth + 1, found);
-                    continue;
-                }
-                NodeKind::Destination | NodeKind::MediaStreamDestination(_) => None,
-                _ => match slots.iter().position(|&slot| slot == output) {
-                    Some(slot) => Some(slot),
-                    None => continue,
-                },
-            };
-            match found.iter_mut().find(|(known, _)| *known == target) {
-                Some((_, sum)) => *sum += gain,
-                None => found.push((target, gain)),
-            }
-        }
-    }
-
-    // whether anything hears a node, an analyser on a side path included
-    fn is_heard(&self, node: u32, depth: usize) -> bool {
-        if depth >= 64 {
-            return false;
-        }
-        let Some(AudioObject::Node(state)) = self.get(node) else {
-            return false;
-        };
-        if matches!(
-            state.kind,
-            NodeKind::Destination | NodeKind::MediaStreamDestination(_) | NodeKind::Analyser(_)
-        ) {
-            return true;
-        }
-        state
-            .outputs
-            .iter()
-            .any(|(out, _)| self.is_heard(*out, depth + 1))
-    }
-
-    fn collect_active_dsp_order(&self, context: u32) -> Vec<u32> {
-        let mut active_set: Vec<u32> = self
-            .objects
-            .iter()
-            .filter_map(|(&id, object)| match object {
-                AudioObject::Node(node) if node.context == context => match node.kind {
-                    NodeKind::Destination
-                    | NodeKind::MediaStreamDestination(_)
-                    | NodeKind::MediaElement(_)
-                    | NodeKind::Source(_)
-                    | NodeKind::Gain(_) => None,
-                    _ => self.is_heard(id, 0).then_some(id),
-                },
-                _ => None,
-            })
-            .collect();
-        active_set.sort_unstable();
-        // topological sort of active_set following output edges
-        let mut post: Vec<u32> = Vec::new();
-        let mut state: HashMap<u32, u8> = HashMap::default();
-        fn dfs(
-            audio: &AudioState,
-            id: u32,
-            active: &[u32],
-            state: &mut HashMap<u32, u8>,
-            post: &mut Vec<u32>,
-        ) {
-            if state.get(&id).copied().unwrap_or(0) != 0 {
-                return;
-            }
-            state.insert(id, 1);
-            if let Some(AudioObject::Node(n)) = audio.get(id) {
-                for &(out, _) in &n.outputs {
-                    dfs(audio, out, active, state, post);
-                }
-            }
-            state.insert(id, 2);
-            if active.contains(&id) {
-                post.push(id);
-            }
-        }
-        for &id in &active_set {
-            dfs(self, id, &active_set, &mut state, &mut post);
-        }
-        post.reverse();
-        post
-    }
-
-    // a playing source's speed in buffer frames per context frame and its looped stretch
-    fn voice_shape(&self, source: u32, rate: u32) -> Option<(f64, Option<(f64, f64)>)> {
-        let Some(AudioObject::Node(NodeState {
-            kind: NodeKind::Source(source),
-            ..
-        })) = self.get(source)
-        else {
-            return None;
-        };
-        let buffer = object_id(source.buffer.as_ref()?)?;
-        let Some(AudioObject::Buffer(buffer)) = self.get(buffer) else {
-            return None;
-        };
-        let buffer_rate = f64::from(buffer.rate);
-        let detune_factor = 2.0_f64.powf(f64::from(self.param_value(&source.detune)) / 1200.0);
-        let step = f64::from(self.param_value(&source.rate)) * detune_factor * buffer_rate
-            / f64::from(rate);
-        let duration = buffer.length as f64 / buffer_rate;
-        let looped = source.looped.then(|| {
-            let start = if (0.0..duration).contains(&source.loop_start) {
-                source.loop_start
-            } else {
-                0.0
-            };
-            let end = if source.loop_end > 0.0 && source.loop_end <= duration {
-                source.loop_end
-            } else {
-                duration
-            };
-            if start < end {
-                (start * buffer_rate, end * buffer_rate)
-            } else {
-                (0.0, buffer.length as f64)
-            }
-        });
-        Some((step, looped))
     }
 
     pub(super) fn open(&self, rate: Option<u32>, render: &AudioRender) -> Box<dyn AudioOutput> {
@@ -2400,19 +2082,8 @@ impl AudioState {
         let Some(capture) = capture else {
             return self.open(Some(rate), render);
         };
-        let sends = self.source_routes(capture.id);
-        capture.render.attach(capture.id, render.clone(), sends);
+        lock(&capture.unit).dsp = Dsp::Media(Some(render.clone()));
         Box::new(Captured(capture))
-    }
-
-    fn source_routes(&self, id: u32) -> Vec<Route> {
-        let Some(AudioObject::Node(node)) = self.get(id) else {
-            return Vec::new();
-        };
-        match self.get(node.context) {
-            Some(AudioObject::Context(context)) => self.routes(id, &context.graph_slots),
-            _ => Vec::new(),
-        }
     }
 
     pub(super) fn set_host_muted(&mut self, muted: bool) {
@@ -2430,10 +2101,15 @@ impl AudioState {
                 object,
                 AudioObject::Context(ctx)
                     if ctx.state == "running"
+                        && ctx.offline.is_none()
                         && (!ctx.playing.is_empty() || ctx.worklet_host.is_some())
             )
         })
     }
+}
+
+fn unbounded(value: f32) -> Param {
+    Param::new(value, f32::MIN, f32::MAX)
 }
 
 fn parse_biquad_type(name: &str) -> Option<BiquadFilterType> {
@@ -2512,7 +2188,19 @@ impl ScriptRuntime {
 
     pub(super) fn prune_audio(&mut self) {
         let live = &self.event_targets;
-        self.audio.objects.retain(|id, _| live.contains_key(id));
+        let mut dropped = Vec::new();
+        self.audio.objects.retain(|id, object| {
+            let kept = live.contains_key(id);
+            if !kept && let AudioObject::Node(node) = object {
+                dropped.push((*id, node.context));
+            }
+            kept
+        });
+        for (id, context) in dropped {
+            if let Some(AudioObject::Context(context)) = self.audio.get(context) {
+                lock(&context.graph).abandon(id);
+            }
+        }
     }
 
     fn audio_error(&mut self, name: &str, message: &str) -> ScriptError {
@@ -2562,21 +2250,53 @@ impl ScriptRuntime {
         object
     }
 
-    fn new_param(&mut self, context: u32) -> ObjectHandle {
-        self.new_param_with(context, 1.0, f32::MIN, f32::MAX)
-    }
-
-    fn new_param_with(&mut self, context: u32, default: f32, min: f32, max: f32) -> ObjectHandle {
+    fn new_param(
+        &mut self,
+        context: u32,
+        param: Param,
+        owner: Option<(u32, usize)>,
+    ) -> ObjectHandle {
         self.new_audio_object(
             AudioClass::Param,
             AudioObject::Param(ParamState {
-                value: default,
-                default,
-                min,
-                max,
+                param,
                 context,
+                owner,
             }),
         )
+    }
+
+    fn add_node(
+        &mut self,
+        prototype: ObjectHandle,
+        context: u32,
+        class: AudioClass,
+        unit: Unit,
+        kind: NodeKind,
+    ) -> ObjectHandle {
+        let object = self.new_event_target(prototype);
+        let id = object_id(&object).expect("event targets have ids");
+        let params = unit
+            .params
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(index, param)| self.new_param(context, param, Some((id, index))))
+            .collect();
+        let unit = Arc::new(Mutex::new(unit));
+        lock(&self.audio.context(context).graph).insert(id, unit.clone());
+        self.audio.objects.insert(
+            id,
+            AudioObject::Node(NodeState {
+                context,
+                class,
+                unit,
+                params,
+                outputs: Vec::new(),
+                kind,
+            }),
+        );
+        object
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -2588,86 +2308,126 @@ impl ScriptRuntime {
     ) -> ObjectHandle {
         let rate = self.audio.context(context).rate;
         let nyquist = rate as f32 * 0.5;
-        let kind = match class {
-            AudioClass::Gain => NodeKind::Gain(self.new_param(context)),
-            AudioClass::BiquadFilter => NodeKind::Biquad(BiquadNodeState {
-                filter_type: BiquadFilterType::Lowpass,
-                frequency: self.new_param_with(context, 350.0, 0.0, nyquist),
-                detune: self.new_param_with(context, 0.0, -153_600.0, 153_600.0),
-                q: self.new_param_with(context, 1.0, f32::MIN, f32::MAX),
-                gain: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
-            }),
-            AudioClass::DynamicsCompressor => NodeKind::Compressor(CompressorNodeState {
-                threshold: self.new_param_with(context, -24.0, -100.0, 0.0),
-                knee: self.new_param_with(context, 30.0, 0.0, 40.0),
-                ratio: self.new_param_with(context, 12.0, 1.0, 20.0),
-                attack: self.new_param_with(context, 0.003, 0.0, 1.0),
-                release: self.new_param_with(context, 0.25, 0.0, 1.0),
-            }),
-            AudioClass::Delay => NodeKind::Delay(DelayNodeState {
-                max_delay_secs: 1.0,
-                delay_time: self.new_param_with(context, 0.0, 0.0, 1.0),
-            }),
-            AudioClass::StereoPanner => NodeKind::Panner(PannerNodeState {
-                pan: self.new_param_with(context, 0.0, -1.0, 1.0),
-            }),
-            AudioClass::Panner => NodeKind::SpatialPanner(SpatialPannerNodeState {
-                panning_model: "equalpower",
-                distance_model: "inverse",
-                ref_distance: 1.0,
-                max_distance: 10_000.0,
-                rolloff_factor: 1.0,
-                cone_inner_angle: 360.0,
-                cone_outer_angle: 360.0,
-                cone_outer_gain: 0.0,
-                position_x: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
-                position_y: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
-                position_z: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
-                orientation_x: self.new_param_with(context, 1.0, f32::MIN, f32::MAX),
-                orientation_y: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
-                orientation_z: self.new_param_with(context, 0.0, f32::MIN, f32::MAX),
-                shared: Arc::new(Mutex::new(SpatialParams::default())),
-            }),
-            AudioClass::Analyser => NodeKind::Analyser(AnalyserNodeState {
-                tap: Arc::new(Mutex::new(AnalyserTap::new(2048))),
-                min_db: -100.0,
-                max_db: -30.0,
-                smoothing: 0.8,
-            }),
-            AudioClass::Convolver => NodeKind::Convolver(ConvolverNodeState {
-                buffer: None,
-                ir_channels: None,
-                ir_sample_rate: rate,
-                normalize: true,
-                dirty: false,
-            }),
-            AudioClass::WaveShaper => NodeKind::WaveShaper(WaveShaperNodeState {
-                curve_view: None,
-                curve: None,
-                oversample: WaveShaperOversample::None,
-                dirty: false,
-            }),
-            _ => NodeKind::Source(SourceState {
-                buffer: None,
-                had_buffer: false,
-                rate: self.new_param(context),
-                detune: self.new_param_with(context, 0.0, -153_600.0, 153_600.0),
-                looped: false,
-                loop_start: 0.0,
-                loop_end: 0.0,
-                start: None,
-                stop: None,
-                playing: false,
-            }),
+        let detune = || Param::new(0.0, -153_600.0, 153_600.0);
+        let mut mixing = Mixing::default();
+        let mut kind = NodeKind::Plain;
+        let (dsp, params) = match class {
+            AudioClass::Gain => (Dsp::Gain, vec![unbounded(1.0)]),
+            AudioClass::BiquadFilter => (
+                Dsp::Biquad(web_audio::biquad(rate)),
+                vec![
+                    Param::new(350.0, 0.0, nyquist),
+                    detune(),
+                    unbounded(1.0),
+                    // forty times the log of the largest float: any more overflows the shelf's amplitude
+                    Param::new(0.0, f32::MIN, 40.0 * f32::MAX.log10()),
+                ],
+            ),
+            AudioClass::DynamicsCompressor => {
+                mixing.mode = CountMode::ClampedMax;
+                (
+                    Dsp::Compressor(DynamicsCompressorNode::new(
+                        DynamicsCompressorParams::default(),
+                        rate,
+                    )),
+                    vec![
+                        Param::new(-24.0, -100.0, 0.0).k_rate(),
+                        Param::new(30.0, 0.0, 40.0).k_rate(),
+                        Param::new(12.0, 1.0, 20.0).k_rate(),
+                        Param::new(0.003, 0.0, 1.0).k_rate(),
+                        Param::new(0.25, 0.0, 1.0).k_rate(),
+                    ],
+                )
+            }
+            AudioClass::StereoPanner => {
+                mixing.mode = CountMode::ClampedMax;
+                (
+                    Dsp::StereoPanner(StereoPannerNode::new(0.0)),
+                    vec![Param::new(0.0, -1.0, 1.0)],
+                )
+            }
+            AudioClass::Panner => {
+                mixing.mode = CountMode::ClampedMax;
+                (
+                    Dsp::Spatial {
+                        space: Space::default(),
+                        listener: self.listener_params(context),
+                        panner: StereoPannerNode::new(0.0),
+                    },
+                    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(unbounded).to_vec(),
+                )
+            }
+            AudioClass::Analyser => {
+                kind = NodeKind::Analyser(AnalyserState {
+                    min_db: -100.0,
+                    max_db: -30.0,
+                    smoothing: 0.8,
+                });
+                (Dsp::Analyser(AnalyserTap::new(2048)), Vec::new())
+            }
+            AudioClass::Convolver => {
+                mixing.mode = CountMode::ClampedMax;
+                kind = NodeKind::Convolver {
+                    buffer: None,
+                    normalize: true,
+                };
+                (
+                    Dsp::Convolver {
+                        node: ConvolverNode::new(),
+                        frames: 0,
+                        stereo: false,
+                    },
+                    Vec::new(),
+                )
+            }
+            AudioClass::WaveShaper => {
+                kind = NodeKind::WaveShaper {
+                    curve_view: None,
+                    oversample: WaveShaperOversample::None,
+                };
+                (
+                    Dsp::Shaper {
+                        node: WaveShaperNode::new(),
+                        curved: false,
+                    },
+                    Vec::new(),
+                )
+            }
+            AudioClass::Oscillator => {
+                kind = NodeKind::Source(SourceState::default());
+                (
+                    Dsp::Oscillator(Oscillator::new(Wave::named("sine", rate))),
+                    vec![Param::new(440.0, -nyquist, nyquist), detune()],
+                )
+            }
+            AudioClass::ConstantSource => {
+                kind = NodeKind::Source(SourceState::default());
+                (Dsp::Constant(Schedule::default()), vec![unbounded(1.0)])
+            }
+            _ => {
+                kind = NodeKind::Source(SourceState::default());
+                (
+                    Dsp::Player(Player::default()),
+                    vec![unbounded(1.0).k_rate(), unbounded(0.0).k_rate()],
+                )
+            }
         };
-        self.new_audio_object_with(
-            prototype,
-            AudioObject::Node(NodeState {
-                context,
-                kind,
-                outputs: Vec::new(),
-            }),
-        )
+        let mut unit = Unit::new(dsp, params);
+        unit.mixing = mixing;
+        self.add_node(prototype, context, class, unit, kind)
+    }
+
+    fn listener_params(&mut self, context: u32) -> Vec<Param> {
+        let listener = self.audio.context(context).listener.clone();
+        let listener = object_id(&listener).expect("listeners are event targets");
+        let params = self.audio.listener(listener).params.clone();
+        params
+            .iter()
+            .map(|param| {
+                let param = object_id(param).expect("params are event targets");
+                self.audio.param(param).param.clone()
+            })
+            .collect()
     }
 
     fn new_delay_node(
@@ -2684,18 +2444,144 @@ impl ScriptRuntime {
                 ),
             ));
         }
-        let max_f = max_delay_secs as f32;
-        let delay_time = self.new_param_with(context, 0.0, 0.0, max_f);
-        Ok(self.new_audio_object_with(
+        let rate = self.audio.context(context).rate;
+        let unit = Unit::new(
+            Dsp::Delay(DelayLine::new(max_delay_secs, rate)),
+            vec![Param::new(0.0, 0.0, max_delay_secs as f32)],
+        );
+        Ok(self.add_node(prototype, context, AudioClass::Delay, unit, NodeKind::Plain))
+    }
+
+    fn new_channel_node(
+        &mut self,
+        context: u32,
+        class: AudioClass,
+        prototype: ObjectHandle,
+        ports: Option<u32>,
+    ) -> Result<ObjectHandle, ScriptError> {
+        let ports = ports.unwrap_or(6);
+        let split = class == AudioClass::ChannelSplitter;
+        if !(1..=MAX_CHANNELS).contains(&ports) {
+            let what = if split { "outputs" } else { "inputs" };
+            return Err(self.audio_error(
+                "IndexSizeError",
+                &format!("The number of {what} provided ({ports}) is outside the range [1, 32]."),
+            ));
+        }
+        let mut unit = Unit::new(if split { Dsp::Splitter } else { Dsp::Merger }, Vec::new());
+        unit.mixing.mode = CountMode::Explicit;
+        if split {
+            unit.outputs = ports as usize;
+            unit.mixing.count = ports as usize;
+            unit.mixing.speakers = false;
+        } else {
+            unit.inputs = ports as usize;
+            unit.mixing.count = 1;
+        }
+        Ok(self.add_node(prototype, context, class, unit, NodeKind::Plain))
+    }
+
+    fn new_iir_filter(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+        forward: Value,
+        back: Value,
+    ) -> Result<ObjectHandle, ScriptError> {
+        let forward = self.read_sequence(forward)?;
+        let back = self.read_sequence(back)?;
+        for (name, values) in [("feedforward", &forward), ("feedback", &back)] {
+            if !(1..=20).contains(&values.len()) {
+                return Err(self.audio_error(
+                    "NotSupportedError",
+                    &format!(
+                        "The number of {name} coefficients provided ({}) is outside the range [1, 20].",
+                        values.len()
+                    ),
+                ));
+            }
+        }
+        if back[0] == 0.0 {
+            return Err(self.audio_error(
+                "InvalidStateError",
+                "First feedback coefficient cannot be zero.",
+            ));
+        }
+        if forward.iter().all(|value| *value == 0.0) {
+            return Err(self.audio_error(
+                "InvalidStateError",
+                "At least one feedforward coefficient must be non-zero.",
+            ));
+        }
+        let unit = Unit::new(Dsp::Iir(Iir::new(&forward, &back)), Vec::new());
+        Ok(self.add_node(
             prototype,
-            AudioObject::Node(NodeState {
-                context,
-                kind: NodeKind::Delay(DelayNodeState {
-                    max_delay_secs: max_f,
-                    delay_time,
-                }),
-                outputs: Vec::new(),
+            context,
+            AudioClass::IirFilter,
+            unit,
+            NodeKind::Plain,
+        ))
+    }
+
+    fn read_sequence(&mut self, value: Value) -> Result<Vec<f64>, ScriptError> {
+        if is_primitive(&value) {
+            return Err(self.type_error("The provided value cannot be converted to a sequence."));
+        }
+        self.iterate_to_vec(value)?
+            .into_iter()
+            .map(|value| self.finite(value, "double"))
+            .collect()
+    }
+
+    fn new_wave(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+        real: Option<Value>,
+        imag: Option<Value>,
+        normalize: bool,
+    ) -> Result<Value, ScriptError> {
+        let rate = self.audio.context(context).rate;
+        let mut read = |value: Option<Value>| match value {
+            None => Ok(None),
+            Some(value) => self.read_sequence(value).map(|values| {
+                Some(
+                    values
+                        .into_iter()
+                        .map(|value| value as f32)
+                        .collect::<Vec<_>>(),
+                )
             }),
+        };
+        let (real, imag) = (read(real)?, read(imag)?);
+        let (real, imag) = match (real, imag) {
+            (Some(real), Some(imag)) => (real, imag),
+            (Some(real), None) => (real.clone(), vec![0.0; real.len()]),
+            (None, Some(imag)) => (vec![0.0; imag.len()], imag),
+            (None, None) => (vec![0.0; 2], vec![0.0, 1.0]),
+        };
+        if real.len() != imag.len() {
+            return Err(self.audio_error(
+                "IndexSizeError",
+                &format!(
+                    "length of real array ({}) and length of imaginary array ({}) must match.",
+                    real.len(),
+                    imag.len()
+                ),
+            ));
+        }
+        if real.len() < 2 {
+            return Err(self.audio_error(
+                "IndexSizeError",
+                &format!(
+                    "The length of the real array provided ({}) is less than the minimum bound (2).",
+                    real.len()
+                ),
+            ));
+        }
+        let wave = Arc::new(Wave::new(&real, &imag, normalize, rate));
+        Ok(Value::Object(
+            self.new_audio_object_with(prototype, AudioObject::Wave(wave)),
         ))
     }
 
@@ -2750,7 +2636,7 @@ impl ScriptRuntime {
         prototype: ObjectHandle,
         name: String,
         options: Value,
-    ) -> Result<Value, ScriptError> {
+    ) -> Result<ObjectHandle, ScriptError> {
         let (tx, event_tx, stop, descs, processor_id) = {
             let ctx = self.audio.context(context);
             let Some(host) = ctx.worklet_host.as_mut() else {
@@ -2774,6 +2660,42 @@ impl ScriptRuntime {
                 descs,
                 id,
             )
+        };
+        let count = |runtime: &mut Self, key: &str| match runtime.option(&options, key)? {
+            Value::Undefined => Ok(1),
+            value => Ok::<_, ScriptError>(to_u32(runtime.coerce_number(value)?) as usize),
+        };
+        let inputs = count(self, "numberOfInputs")?;
+        let outputs = count(self, "numberOfOutputs")?;
+        if inputs == 0 && outputs == 0 {
+            return Err(self.audio_error(
+                "NotSupportedError",
+                "AudioWorkletNode cannot be created: Number of inputs and number of outputs cannot be both zero.",
+            ));
+        }
+        let shape = match self.option(&options, "outputChannelCount")? {
+            Value::Undefined if outputs == 1 && inputs == 1 => None,
+            Value::Undefined => Some(vec![1; outputs]),
+            value => {
+                let shape: Vec<usize> = self
+                    .read_sequence(value)?
+                    .into_iter()
+                    .map(|count| to_u32(count) as usize)
+                    .collect();
+                if shape.len() != outputs {
+                    return Err(self.audio_error(
+                        "IndexSizeError",
+                        "AudioWorkletNode cannot be created: Length of specified 'outputChannelCount' does not match the given number of outputs.",
+                    ));
+                }
+                if shape.iter().any(|count| !(1..=32).contains(count)) {
+                    return Err(self.audio_error(
+                        "NotSupportedError",
+                        "AudioWorkletNode cannot be created: Channel count must be between 1 and 32.",
+                    ));
+                }
+                Some(shape)
+            }
         };
         let cloned_opts = if matches!(options, Value::Undefined | Value::Null) {
             CloneValue::Object(Vec::new())
@@ -2799,28 +2721,21 @@ impl ScriptRuntime {
             }
         }
         let param_data = self.option(&options, "parameterData")?;
-        let mut param_entries = Vec::with_capacity(descs.len());
-        let mut shared_vals = Vec::with_capacity(descs.len());
-        for desc in descs {
-            let mut val = desc.default_value;
-            if !is_primitive(&param_data)
-                && let Ok(v) = self.get_property(&param_data, &desc.name)
-                && !matches!(v, Value::Undefined)
-            {
-                let n = self.finite(v, "float")? as f32;
-                val = n.clamp(desc.min_value, desc.max_value);
+        let now = self.audio.now(context);
+        let mut params = Vec::with_capacity(descs.len());
+        for desc in &descs {
+            let mut param = Param::new(desc.default_value, desc.min_value, desc.max_value);
+            if desc.k_rate {
+                param = param.k_rate();
             }
-            let param_obj = self.new_param_with(context, val, desc.min_value, desc.max_value);
-            shared_vals.push((desc.name.clone(), val));
-            param_entries.push((desc.name, param_obj));
+            if !is_primitive(&param_data)
+                && let Ok(value) = self.get_property(&param_data, &desc.name)
+                && !matches!(value, Value::Undefined)
+            {
+                param.set(self.finite(value, "float")? as f32, now);
+            }
+            params.push(param);
         }
-        let param_shared = Arc::new(Mutex::new(shared_vals));
-        let params_map = self.new_audio_object(
-            AudioClass::ParamMap,
-            AudioObject::ParamMap(ParamMapState {
-                entries: param_entries.clone(),
-            }),
-        );
         let port = self.new_audio_object(
             AudioClass::WorkletPort,
             AudioObject::WorkletPort(WorkletPortState {
@@ -2830,34 +2745,53 @@ impl ScriptRuntime {
             }),
         );
         let port_id = object_id(&port).expect("worklet port is an event target");
-        let object = self.new_event_target(prototype);
-        let node_id = object_id(&object).expect("worklet node is an event target");
-        let handle = JsWorkletHandle {
-            tx,
-            id: processor_id,
-            node_id,
-            param_shared: param_shared.clone(),
-            events: event_tx,
-            active: Arc::new(AtomicBool::new(true)),
-            stop,
-        };
-        self.audio.objects.insert(
-            node_id,
-            AudioObject::Node(NodeState {
-                context,
-                kind: NodeKind::Worklet(WorkletNodeState {
-                    processor_id,
-                    handle,
-                    params_map,
-                    param_entries,
-                    param_shared,
-                    port,
-                    port_id,
-                }),
-                outputs: Vec::new(),
+        let params_map = self.new_audio_object(
+            AudioClass::ParamMap,
+            AudioObject::ParamMap(ParamMapState {
+                entries: Vec::new(),
             }),
         );
-        Ok(Value::Object(object))
+        let map_id = object_id(&params_map).expect("param maps are event targets");
+        let names: Vec<String> = descs.into_iter().map(|desc| desc.name).collect();
+        let node_id = Arc::new(AtomicU32::new(0));
+        let processor = JsWorkletHandle {
+            tx,
+            id: processor_id,
+            node_id: node_id.clone(),
+            names: names.clone(),
+            events: event_tx,
+            stop,
+            stopped: false,
+        };
+        let mut unit = Unit::new(
+            Dsp::Worklet {
+                processor: Box::new(processor),
+                shape,
+                active: true,
+            },
+            params,
+        );
+        unit.inputs = inputs;
+        unit.outputs = outputs;
+        let object = self.add_node(
+            prototype,
+            context,
+            AudioClass::WorkletNode,
+            unit,
+            NodeKind::Worklet(WorkletNodeState {
+                processor_id,
+                params_map,
+                port,
+                port_id,
+            }),
+        );
+        let id = object_id(&object).expect("worklet node is an event target");
+        node_id.store(id, Ordering::Release);
+        let params = self.audio.node(id).params.clone();
+        if let Some(AudioObject::ParamMap(map)) = self.audio.objects.get_mut(&map_id) {
+            map.entries = names.into_iter().zip(params).collect();
+        }
+        Ok(object)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -2888,6 +2822,18 @@ impl ScriptRuntime {
                 let rate = required(self, "sampleRate")?;
                 self.new_buffer(prototype, channels, length, rate)
             }
+            AudioClass::OfflineContext => self.construct_offline(prototype, &arguments),
+            AudioClass::PeriodicWave => {
+                let context = self.context_argument(class, &argument(0))?;
+                let options = argument(1);
+                let mut read = |key: &str| {
+                    self.option(&options, key)
+                        .map(|value| (!matches!(value, Value::Undefined)).then_some(value))
+                };
+                let (real, imag) = (read("real")?, read("imag")?);
+                let normalize = !self.option(&options, "disableNormalization")?.truthy();
+                self.new_wave(context, prototype, real, imag, normalize)
+            }
             AudioClass::Gain
             | AudioClass::BufferSource
             | AudioClass::BiquadFilter
@@ -2897,29 +2843,91 @@ impl ScriptRuntime {
             | AudioClass::Panner
             | AudioClass::Analyser
             | AudioClass::Convolver
-            | AudioClass::WaveShaper => {
-                let context = audio_id(&argument(0)).filter(|id| {
-                    self.audio
-                        .get(*id)
-                        .is_some_and(|object| inherits(object.class(), AudioClass::BaseContext))
-                });
-                let Some(context) = context else {
-                    return Err(self.type_error(format!(
-                        "Failed to construct '{}': parameter 1 is not of type 'BaseAudioContext'.",
-                        class_name(class)
-                    )));
-                };
-                let options = argument(1);
-                let node_obj = if class == AudioClass::Delay {
-                    let max_delay = match self.option(&options, "maxDelayTime")? {
-                        Value::Undefined => 1.0,
-                        value => self.finite(value, "double")?,
-                    };
-                    self.new_delay_node(context, prototype, max_delay)?
+            | AudioClass::WaveShaper
+            | AudioClass::Oscillator
+            | AudioClass::ConstantSource
+            | AudioClass::IirFilter
+            | AudioClass::ChannelSplitter
+            | AudioClass::ChannelMerger
+            | AudioClass::MediaStreamDestination
+            | AudioClass::MediaElementSource
+            | AudioClass::WorkletNode => {
+                let context = self.context_argument(class, &argument(0))?;
+                let options = argument(if class == AudioClass::WorkletNode {
+                    2
                 } else {
-                    self.new_node(context, class, prototype)
+                    1
+                });
+                let object = match class {
+                    AudioClass::Delay => {
+                        let max_delay = match self.option(&options, "maxDelayTime")? {
+                            Value::Undefined => 1.0,
+                            value => self.finite(value, "double")?,
+                        };
+                        self.new_delay_node(context, prototype, max_delay)?
+                    }
+                    AudioClass::IirFilter => {
+                        let forward = self.option(&options, "feedforward")?;
+                        let back = self.option(&options, "feedback")?;
+                        self.new_iir_filter(context, prototype, forward, back)?
+                    }
+                    AudioClass::ChannelSplitter | AudioClass::ChannelMerger => {
+                        let key = if class == AudioClass::ChannelSplitter {
+                            "numberOfOutputs"
+                        } else {
+                            "numberOfInputs"
+                        };
+                        let ports = match self.option(&options, key)? {
+                            Value::Undefined => None,
+                            value => Some(to_u32(self.coerce_number(value)?)),
+                        };
+                        self.new_channel_node(context, class, prototype, ports)?
+                    }
+                    AudioClass::MediaStreamDestination => {
+                        self.new_media_stream_destination_node(context, prototype)
+                    }
+                    AudioClass::MediaElementSource => {
+                        let element = self.option(&options, "mediaElement")?;
+                        self.new_media_element_source(context, prototype, element)?
+                    }
+                    AudioClass::WorkletNode => {
+                        let name = argument(1);
+                        if matches!(name, Value::Undefined) {
+                            return Err(self.type_error(
+                                "Failed to construct 'AudioWorkletNode': 2 arguments required, but only 1 present.",
+                            ));
+                        }
+                        let name = self.coerce_string(name)?;
+                        self.construct_worklet_node(context, prototype, name, options.clone())?
+                    }
+                    _ => self.new_node(context, class, prototype),
                 };
-                let node = Value::Object(node_obj);
+                let node = Value::Object(object);
+                for (key, member) in [
+                    ("channelCount", AudioMember::SetChannelCount),
+                    ("channelCountMode", AudioMember::SetChannelCountMode),
+                    (
+                        "channelInterpretation",
+                        AudioMember::SetChannelInterpretation,
+                    ),
+                ] {
+                    let value = self.enum_option(&options, key, member)?;
+                    if !matches!(value, Value::Undefined) {
+                        self.call_audio(member, node.clone(), vec![value])?;
+                    }
+                }
+                if class == AudioClass::Oscillator {
+                    let wave = self.option(&options, "periodicWave")?;
+                    let (member, value) = if matches!(wave, Value::Undefined) {
+                        let member = AudioMember::SetOscillatorType;
+                        (member, self.enum_option(&options, "type", member)?)
+                    } else {
+                        (AudioMember::SetPeriodicWave, wave)
+                    };
+                    if !matches!(value, Value::Undefined) {
+                        self.call_audio(member, node.clone(), vec![value])?;
+                    }
+                }
                 if class == AudioClass::Convolver {
                     let disable_norm = self.option(&options, "disableNormalization")?;
                     if !matches!(disable_norm, Value::Undefined) {
@@ -2936,10 +2944,27 @@ impl ScriptRuntime {
                     return Ok(node);
                 }
                 let settings: &[(&str, AudioMember, bool)] = match class {
-                    AudioClass::Gain => &[("gain", AudioMember::Gain, true)],
+                    AudioClass::Oscillator => &[
+                        ("frequency", AudioMember::NodeParam(class, 0), true),
+                        ("detune", AudioMember::NodeParam(class, 1), true),
+                    ],
+                    AudioClass::ConstantSource => {
+                        &[("offset", AudioMember::NodeParam(class, 0), true)]
+                    }
+                    AudioClass::Gain => {
+                        &[("gain", AudioMember::NodeParam(AudioClass::Gain, 0), true)]
+                    }
                     AudioClass::BufferSource => &[
-                        ("playbackRate", AudioMember::PlaybackRate, true),
-                        ("detune", AudioMember::SourceDetune, true),
+                        (
+                            "playbackRate",
+                            AudioMember::NodeParam(AudioClass::BufferSource, 0),
+                            true,
+                        ),
+                        (
+                            "detune",
+                            AudioMember::NodeParam(AudioClass::BufferSource, 1),
+                            true,
+                        ),
                         ("buffer", AudioMember::SetBuffer, false),
                         ("loop", AudioMember::SetLoop, false),
                         ("loopStart", AudioMember::SetLoopStart, false),
@@ -2947,20 +2972,64 @@ impl ScriptRuntime {
                     ],
                     AudioClass::BiquadFilter => &[
                         ("type", AudioMember::SetBiquadType, false),
-                        ("frequency", AudioMember::BiquadFrequency, true),
-                        ("detune", AudioMember::BiquadDetune, true),
-                        ("Q", AudioMember::BiquadQ, true),
-                        ("gain", AudioMember::BiquadGain, true),
+                        (
+                            "frequency",
+                            AudioMember::NodeParam(AudioClass::BiquadFilter, 0),
+                            true,
+                        ),
+                        (
+                            "detune",
+                            AudioMember::NodeParam(AudioClass::BiquadFilter, 1),
+                            true,
+                        ),
+                        (
+                            "Q",
+                            AudioMember::NodeParam(AudioClass::BiquadFilter, 2),
+                            true,
+                        ),
+                        (
+                            "gain",
+                            AudioMember::NodeParam(AudioClass::BiquadFilter, 3),
+                            true,
+                        ),
                     ],
                     AudioClass::DynamicsCompressor => &[
-                        ("threshold", AudioMember::CompressorThreshold, true),
-                        ("knee", AudioMember::CompressorKnee, true),
-                        ("ratio", AudioMember::CompressorRatio, true),
-                        ("attack", AudioMember::CompressorAttack, true),
-                        ("release", AudioMember::CompressorRelease, true),
+                        (
+                            "threshold",
+                            AudioMember::NodeParam(AudioClass::DynamicsCompressor, 0),
+                            true,
+                        ),
+                        (
+                            "knee",
+                            AudioMember::NodeParam(AudioClass::DynamicsCompressor, 1),
+                            true,
+                        ),
+                        (
+                            "ratio",
+                            AudioMember::NodeParam(AudioClass::DynamicsCompressor, 2),
+                            true,
+                        ),
+                        (
+                            "attack",
+                            AudioMember::NodeParam(AudioClass::DynamicsCompressor, 3),
+                            true,
+                        ),
+                        (
+                            "release",
+                            AudioMember::NodeParam(AudioClass::DynamicsCompressor, 4),
+                            true,
+                        ),
                     ],
-                    AudioClass::Delay => &[("delayTime", AudioMember::DelayTime, true)],
-                    AudioClass::StereoPanner => &[("pan", AudioMember::PannerPan, true)],
+                    AudioClass::Delay => &[(
+                        "delayTime",
+                        AudioMember::NodeParam(AudioClass::Delay, 0),
+                        true,
+                    )],
+                    AudioClass::StereoPanner => &[(
+                        "pan",
+                        AudioMember::NodeParam(AudioClass::StereoPanner, 0),
+                        true,
+                    )],
                     AudioClass::Panner => &[
                         ("panningModel", AudioMember::SetSpatialPanningModel, false),
                         ("distanceModel", AudioMember::SetSpatialDistanceModel, false),
@@ -2978,12 +3047,36 @@ impl ScriptRuntime {
                             false,
                         ),
                         ("coneOuterGain", AudioMember::SetSpatialConeOuterGain, false),
-                        ("positionX", AudioMember::SpatialPosX, true),
-                        ("positionY", AudioMember::SpatialPosY, true),
-                        ("positionZ", AudioMember::SpatialPosZ, true),
-                        ("orientationX", AudioMember::SpatialOrientX, true),
-                        ("orientationY", AudioMember::SpatialOrientY, true),
-                        ("orientationZ", AudioMember::SpatialOrientZ, true),
+                        (
+                            "positionX",
+                            AudioMember::NodeParam(AudioClass::Panner, 0),
+                            true,
+                        ),
+                        (
+                            "positionY",
+                            AudioMember::NodeParam(AudioClass::Panner, 1),
+                            true,
+                        ),
+                        (
+                            "positionZ",
+                            AudioMember::NodeParam(AudioClass::Panner, 2),
+                            true,
+                        ),
+                        (
+                            "orientationX",
+                            AudioMember::NodeParam(AudioClass::Panner, 3),
+                            true,
+                        ),
+                        (
+                            "orientationY",
+                            AudioMember::NodeParam(AudioClass::Panner, 4),
+                            true,
+                        ),
+                        (
+                            "orientationZ",
+                            AudioMember::NodeParam(AudioClass::Panner, 5),
+                            true,
+                        ),
                     ],
                     AudioClass::Analyser => &[
                         ("fftSize", AudioMember::SetAnalyserFftSize, false),
@@ -3002,7 +3095,7 @@ impl ScriptRuntime {
                     _ => &[],
                 };
                 for &(key, member, is_param) in settings {
-                    let value = self.option(&options, key)?;
+                    let value = self.enum_option(&options, key, member)?;
                     if matches!(value, Value::Undefined) {
                         continue;
                     }
@@ -3015,57 +3108,79 @@ impl ScriptRuntime {
                 }
                 Ok(node)
             }
-            AudioClass::MediaStreamDestination => {
-                let context = audio_id(&argument(0)).filter(|id| {
-                    self.audio
-                        .get(*id)
-                        .is_some_and(|object| inherits(object.class(), AudioClass::Context))
-                });
-                let Some(context) = context else {
-                    return Err(self.type_error(
-                        "Failed to construct 'MediaStreamAudioDestinationNode': parameter 1 is not of type 'AudioContext'.",
-                    ));
-                };
-                Ok(Value::Object(
-                    self.new_media_stream_destination_node(context, prototype),
-                ))
-            }
-            AudioClass::MediaElementSource => {
-                let context = audio_id(&argument(0)).filter(|id| {
-                    self.audio
-                        .get(*id)
-                        .is_some_and(|object| inherits(object.class(), AudioClass::Context))
-                });
-                let Some(context) = context else {
-                    return Err(self.type_error(
-                        "Failed to construct 'MediaElementAudioSourceNode': parameter 1 is not of type 'AudioContext'.",
-                    ));
-                };
-                let element = self.option(&argument(1), "mediaElement")?;
-                self.new_media_element_source(context, prototype, element)
-            }
-            AudioClass::WorkletNode => {
-                let context = audio_id(&argument(0)).filter(|id| {
-                    self.audio
-                        .get(*id)
-                        .is_some_and(|object| inherits(object.class(), AudioClass::BaseContext))
-                });
-                let Some(context) = context else {
-                    return Err(self.type_error(
-                        "Failed to construct 'AudioWorkletNode': parameter 1 is not of type 'BaseAudioContext'.",
-                    ));
-                };
-                let name_val = argument(1);
-                if matches!(name_val, Value::Undefined) {
-                    return Err(self.type_error(
-                        "Failed to construct 'AudioWorkletNode': 2 arguments required, but only 1 present.",
-                    ));
-                }
-                let name = self.coerce_string(name_val)?;
-                self.construct_worklet_node(context, prototype, name, argument(2))
-            }
             _ => Err(self.type_error("Illegal constructor")),
         }
+    }
+
+    // a constructor throws for an unknown keyword where setting the attribute ignores it
+    fn enum_option(
+        &mut self,
+        options: &Value,
+        key: &str,
+        member: AudioMember,
+    ) -> Result<Value, ScriptError> {
+        let value = self.option(options, key)?;
+        let (kind, known): (_, &[&str]) = match member {
+            _ if matches!(value, Value::Undefined) => return Ok(value),
+            AudioMember::SetChannelCountMode => {
+                ("ChannelCountMode", &["max", "clamped-max", "explicit"])
+            }
+            AudioMember::SetChannelInterpretation => {
+                ("ChannelInterpretation", &["speakers", "discrete"])
+            }
+            AudioMember::SetOscillatorType => (
+                "OscillatorType",
+                &["sine", "square", "sawtooth", "triangle", "custom"],
+            ),
+            AudioMember::SetBiquadType => (
+                "BiquadFilterType",
+                &[
+                    "lowpass",
+                    "highpass",
+                    "bandpass",
+                    "lowshelf",
+                    "highshelf",
+                    "peaking",
+                    "notch",
+                    "allpass",
+                ],
+            ),
+            AudioMember::SetSpatialPanningModel => ("PanningModelType", &["equalpower", "HRTF"]),
+            AudioMember::SetSpatialDistanceModel => {
+                ("DistanceModelType", &["linear", "inverse", "exponential"])
+            }
+            AudioMember::SetWaveShaperOversample => ("OverSampleType", &["none", "2x", "4x"]),
+            _ => return Ok(value),
+        };
+        let name = self.coerce_string(value)?;
+        if !known.contains(&name.as_str()) {
+            return Err(self.type_error(format!(
+                "The provided value '{name}' is not a valid enum value of type {kind}."
+            )));
+        }
+        Ok(Value::String(name.into()))
+    }
+
+    fn context_argument(&mut self, class: AudioClass, value: &Value) -> Result<u32, ScriptError> {
+        let wanted = match class {
+            AudioClass::MediaStreamDestination | AudioClass::MediaElementSource => {
+                AudioClass::Context
+            }
+            _ => AudioClass::BaseContext,
+        };
+        audio_id(value)
+            .filter(|id| {
+                self.audio
+                    .get(*id)
+                    .is_some_and(|object| inherits(object.class(), wanted))
+            })
+            .ok_or_else(|| {
+                self.type_error(format!(
+                    "Failed to construct '{}': parameter 1 is not of type '{}'.",
+                    class_name(class),
+                    class_name(wanted)
+                ))
+            })
     }
 
     fn construct_context(
@@ -3080,57 +3195,322 @@ impl ScriptRuntime {
         if let Some(rate) = rate {
             self.check_rate(rate)?;
         }
-        let object = self.new_event_target(prototype);
-        let id = object_id(&object).expect("event targets have ids");
-        let destination = self.new_audio_object(
-            AudioClass::Destination,
-            AudioObject::Node(NodeState {
-                context: id,
-                kind: NodeKind::Destination,
-                outputs: Vec::new(),
-            }),
-        );
-        let worklet = self.new_audio_object(AudioClass::Worklet, AudioObject::Worklet(id));
-        let listener_state = ListenerState {
-            context: id,
-            position_x: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-            position_y: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-            position_z: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-            forward_x: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-            forward_y: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-            forward_z: self.new_param_with(id, -1.0, f32::MIN, f32::MAX),
-            up_x: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-            up_y: self.new_param_with(id, 1.0, f32::MIN, f32::MAX),
-            up_z: self.new_param_with(id, 0.0, f32::MIN, f32::MAX),
-        };
-        let listener =
-            self.new_audio_object(AudioClass::Listener, AudioObject::Listener(listener_state));
         let render = AudioRender::default();
         render.set_waker(self.audio.waker.clone());
         render.set_muted(self.audio.muted);
         let output = self.audio.open(rate.map(|rate| rate as u32), &render);
-        let actual_rate = output.sample_rate();
-        render.set_sample_rate(actual_rate);
+        let rate = output.sample_rate();
+        render.set_sample_rate(rate);
+        let object = self.insert_context(prototype, rate, render.clone(), None);
+        let id = object_id(&object).expect("contexts are event targets");
+        let context = self.audio.context(id);
+        context.output = Some(output);
+        context.state = "running";
         render.set_running(true);
+        // a context plays until it is closed, whether or not script still holds it
+        self.held_targets.insert(id, object.clone());
+        Ok(Value::Object(object))
+    }
+
+    fn insert_context(
+        &mut self,
+        prototype: ObjectHandle,
+        rate: u32,
+        render: AudioRender,
+        offline: Option<Offline>,
+    ) -> ObjectHandle {
+        let object = self.new_event_target(prototype);
+        let id = object_id(&object).expect("event targets have ids");
+        let prototype = self.intrinsics.audio.prototype(AudioClass::Destination);
+        let destination = self.new_event_target(prototype);
+        let destination_id = object_id(&destination).expect("event targets have ids");
+        let mut unit = Unit::new(Dsp::Pass, Vec::new());
+        unit.mixing.mode = CountMode::Explicit;
+        if let Some(offline) = &offline {
+            unit.mixing.count = offline.channels;
+        }
+        let unit = Arc::new(Mutex::new(unit));
+        let mut graph = Graph::new(destination_id, rate);
+        graph.insert(destination_id, unit.clone());
+        self.audio.objects.insert(
+            destination_id,
+            AudioObject::Node(NodeState {
+                context: id,
+                class: AudioClass::Destination,
+                unit,
+                params: Vec::new(),
+                outputs: Vec::new(),
+                kind: NodeKind::Plain,
+            }),
+        );
+        let worklet = self.new_audio_object(AudioClass::Worklet, AudioObject::Worklet(id));
+        let params = [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0]
+            .map(|value| self.new_param(id, unbounded(value), None))
+            .to_vec();
+        let listener = self.new_audio_object(
+            AudioClass::Listener,
+            AudioObject::Listener(ListenerState { params }),
+        );
+        let graph = Arc::new(Mutex::new(graph));
+        render.set_nodes(graph.clone());
         self.audio.objects.insert(
             id,
             AudioObject::Context(ContextState {
-                rate: actual_rate,
+                rate,
                 render,
-                output: Some(output),
-                state: "running",
+                output: None,
+                state: "suspended",
                 destination,
                 worklet,
                 listener,
                 playing: Vec::new(),
-                graph: Arc::new(Mutex::new(AudioGraph::new())),
-                graph_slots: Vec::new(),
+                graph,
                 worklet_host: None,
+                offline,
             }),
         );
-        // a context plays until it is closed, whether or not script still holds it
-        self.held_targets.insert(id, object.clone());
-        Ok(Value::Object(object))
+        object
+    }
+
+    fn construct_offline(
+        &mut self,
+        prototype: ObjectHandle,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let (channels, length, rate) = if arguments.len() == 1 {
+            let options = argument(0);
+            let mut read = |key: &str| self.option(&options, key);
+            (
+                match read("numberOfChannels")? {
+                    Value::Undefined => Value::Number(1.0),
+                    value => value,
+                },
+                read("length")?,
+                read("sampleRate")?,
+            )
+        } else {
+            (argument(0), argument(1), argument(2))
+        };
+        if matches!(length, Value::Undefined) || matches!(rate, Value::Undefined) {
+            return Err(self.type_error(
+                "Failed to construct 'OfflineAudioContext': a length and a sampleRate are required.",
+            ));
+        }
+        let channels = to_u32(self.coerce_number(channels)?);
+        let length = to_u32(self.coerce_number(length)?);
+        let rate = self.finite(rate, "float")?;
+        if !(1..=MAX_CHANNELS).contains(&channels) {
+            return Err(self.audio_error(
+                "NotSupportedError",
+                &format!(
+                    "The number of channels provided ({channels}) is outside the range [1, 32]."
+                ),
+            ));
+        }
+        if length == 0 {
+            return Err(self.audio_error(
+                "NotSupportedError",
+                "The number of frames provided (0) is less than the minimum bound (1).",
+            ));
+        }
+        self.check_rate(rate)?;
+        let offline = Offline {
+            channels: channels as usize,
+            length: length as usize,
+            started: false,
+            promise: None,
+            suspends: BTreeMap::new(),
+            pcm: Vec::new(),
+        };
+        let render = AudioRender::default();
+        render.set_sample_rate(rate as u32);
+        Ok(Value::Object(self.insert_context(
+            prototype,
+            rate as u32,
+            render,
+            Some(offline),
+        )))
+    }
+
+    fn start_rendering(&mut self, id: u32) -> Value {
+        let offline = self.audio.offline(id);
+        if offline.started {
+            return self.offline_refusal("cannot call startRendering more than once");
+        }
+        let promise = Self::pending_promise();
+        offline.started = true;
+        offline.promise = Some(promise.clone());
+        // the context lives until its frames are done, whether or not script still holds it
+        if let Some(object) = self.live_target(id) {
+            self.held_targets.insert(id, object);
+        }
+        self.render_offline(id);
+        Value::Promise(promise)
+    }
+
+    fn offline_refusal(&mut self, message: &str) -> Value {
+        Value::Promise(self.rejected_promise_value(dom_exception("InvalidStateError", message)))
+    }
+
+    fn live_target(&self, id: u32) -> Option<ObjectHandle> {
+        self.event_targets
+            .get(&id)
+            .and_then(super::object::ObjectWeak::upgrade)
+    }
+
+    // renders on a thread up to the next suspension or the end
+    fn render_offline(&mut self, id: u32) {
+        let context = self.audio.context(id);
+        context.state = "running";
+        let graph = context.graph.clone();
+        let offline = self.audio.offline(id);
+        let channels = offline.channels;
+        let done = offline.pcm.len() / channels;
+        let until = offline
+            .suspends
+            .range(done as u64..)
+            .next()
+            .map_or(offline.length, |(&frame, _)| frame as usize);
+        self.schedule_native_task(Native::AudioStateChange(id));
+        let sender = self.audio.rendered.get_or_insert_with(channel).0.clone();
+        let waker = self.audio.waker.clone();
+        let render = move || {
+            let mut pcm = vec![0.0; (until - done) * channels];
+            let mut ended = Vec::new();
+            for piece in pcm.chunks_mut(web_audio::QUANTUM * channels) {
+                lock(&graph).render(piece, channels, &mut ended);
+            }
+            let _ = sender.send(Rendered {
+                context: id,
+                pcm,
+                ended,
+            });
+            if let Some(waker) = waker {
+                waker();
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("ceri-audio-offline".to_string())
+            .spawn(render);
+        if spawned.is_err() {
+            self.held_targets.remove(&id);
+            if let Some(promise) = self.audio.offline(id).promise.take() {
+                let error = dom_exception("InvalidStateError", "Unable to start rendering");
+                self.settle_promise(&promise, PromiseOutcome::Rejected(error));
+            }
+        }
+    }
+
+    fn suspend_offline(&mut self, id: u32, time: Value) -> Result<Value, ScriptError> {
+        let time = self.finite(time, "double")?;
+        let context = self.audio.context(id);
+        let rate = f64::from(context.rate);
+        let now = lock(&context.graph).frame();
+        let offline = self.audio.offline(id);
+        let quantum = web_audio::QUANTUM as f64;
+        let frame = ((time * rate / quantum).ceil() * quantum).max(0.0) as u64;
+        let refusal = if time < 0.0 {
+            format!("negative suspend time ({time}) is not allowed")
+        } else if frame >= offline.length as u64 {
+            format!(
+                "cannot schedule a suspend at frame {frame} because it is greater than or equal to the total render duration of {} frames",
+                offline.length
+            )
+        } else if frame < now || (frame == now && offline.started) {
+            format!(
+                "suspend(time) failed to suspend at frame {frame} because it is earlier than the current frame of {now}"
+            )
+        } else if let Entry::Vacant(slot) = offline.suspends.entry(frame) {
+            let promise = Self::pending_promise();
+            slot.insert(promise.clone());
+            return Ok(Value::Promise(promise));
+        } else {
+            format!("cannot schedule more than one suspend at frame {frame}")
+        };
+        Ok(self.offline_refusal(&refusal))
+    }
+
+    fn resume_offline(&mut self, id: u32) -> Value {
+        if !self.audio.offline(id).started {
+            return self.offline_refusal("cannot resume an offline context that has not started");
+        }
+        match self.audio.context(id).state {
+            "closed" => return self.offline_refusal("cannot resume a closed offline context"),
+            "suspended" => self.render_offline(id),
+            _ => {}
+        }
+        Value::Promise(self.fulfilled_promise(Value::Undefined))
+    }
+
+    fn finish_rendering(&mut self, rendered: Rendered) -> Result<(), ScriptError> {
+        let id = rendered.context;
+        for source in rendered.ended {
+            self.finish_source(source)?;
+        }
+        let Some(AudioObject::Context(context)) = self.audio.objects.get_mut(&id) else {
+            return Ok(());
+        };
+        let rate = context.rate;
+        let Some(offline) = context.offline.as_mut() else {
+            return Ok(());
+        };
+        offline.pcm.extend_from_slice(&rendered.pcm);
+        let frame = offline.pcm.len() / offline.channels;
+        if frame < offline.length {
+            let promise = offline.suspends.remove(&(frame as u64));
+            context.state = "suspended";
+            self.schedule_native_task(Native::AudioStateChange(id));
+            if let Some(promise) = promise {
+                self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));
+            }
+            return Ok(());
+        }
+        let pcm = std::mem::take(&mut offline.pcm);
+        let count = offline.channels;
+        let channels = (0..count)
+            .map(|channel| pcm.iter().skip(channel).step_by(count).copied().collect())
+            .collect();
+        let promise = offline.promise.take();
+        let _target = self.live_target(id);
+        self.close_context(id);
+        self.schedule_native_task(Native::AudioStateChange(id));
+        let state = AudioObject::Buffer(BufferState::new(rate as f32, channels));
+        let buffer = Value::Object(self.new_audio_object(AudioClass::Buffer, state));
+        if let Some(promise) = promise {
+            self.settle_promise(&promise, PromiseOutcome::Fulfilled(buffer.clone()));
+        }
+        let event = self.new_event(
+            "OfflineAudioCompletionEvent",
+            "complete".to_string(),
+            false,
+            false,
+            false,
+            true,
+        );
+        event.set_field("renderedBuffer", buffer);
+        self.dispatch(&event, events::ListenerTarget::Object(id))?;
+        Ok(())
+    }
+
+    fn close_context(&mut self, id: u32) {
+        let context = self.audio.context(id);
+        context.output = None;
+        context.state = "closed";
+        context.worklet_host = None;
+        let render = context.render.clone();
+        let graph = context.graph.clone();
+        let playing = std::mem::take(&mut context.playing);
+        self.release_captures(&render);
+        render.set_running(false);
+        lock(&graph).clear();
+        for source in playing {
+            if self.audio.objects.contains_key(&source) {
+                self.audio.source(source).playing = false;
+            }
+            self.held_targets.remove(&source);
+        }
+        self.held_targets.remove(&id);
     }
 
     pub(super) fn deliver_audio_state(&mut self, id: u32) -> Result<Value, ScriptError> {
@@ -3161,317 +3541,79 @@ impl ScriptRuntime {
             return Value::Promise(self.rejected_promise_value(error));
         }
         if current != next {
-            let rate = self.audio.context(id).rate;
-            let render = self.audio.context(id).render.clone();
-            let output = match next {
-                "running" => Some(self.audio.open(Some(rate), &render)),
-                _ => None,
-            };
             if next == "closed" {
-                self.release_captures(&render);
-            }
-            let context = self.audio.context(id);
-            context.output = output;
-            context.state = next;
-            render.set_running(next == "running");
-            if next == "closed" {
-                render.silence();
-                render.set_graph(None);
-                context.graph_slots.clear();
-                context.worklet_host = None;
-                for source in std::mem::take(&mut context.playing) {
-                    if let Some(AudioObject::Node(NodeState {
-                        kind: NodeKind::Source(source),
-                        ..
-                    })) = self.audio.objects.get_mut(&source)
-                    {
-                        source.playing = false;
-                    }
-                    self.held_targets.remove(&source);
-                }
-                self.held_targets.remove(&id);
+                self.close_context(id);
+            } else {
+                let rate = self.audio.context(id).rate;
+                let render = self.audio.context(id).render.clone();
+                let output = (next == "running").then(|| self.audio.open(Some(rate), &render));
+                let context = self.audio.context(id);
+                context.output = output;
+                context.state = next;
+                render.set_running(next == "running");
             }
             self.schedule_native_task(Native::AudioStateChange(id));
         }
         Value::Promise(self.fulfilled_promise(Value::Undefined))
     }
 
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn sync_audio_graph(&mut self, context: u32) {
-        let active_order = self.audio.collect_active_dsp_order(context);
-        let listener = self.audio.listener_snapshot(context);
-        self.audio.refresh_spatial_panners(&active_order, listener);
-        let Some(AudioObject::Context(ctx)) = self.audio.get(context) else {
-            return;
-        };
-        let (render, rate, existing_slots, existing_graph) = (
-            ctx.render.clone(),
-            ctx.rate,
-            ctx.graph_slots.clone(),
-            ctx.graph.clone(),
-        );
-        if active_order.is_empty() {
-            render.rewire(None, |id| self.audio.routes(id, &[]));
-            self.audio.context(context).graph_slots.clear();
-            return;
-        }
-        let routes = active_order
-            .iter()
-            .map(|&id| self.audio.routes(id, &active_order))
-            .collect();
-        if existing_slots == active_order {
-            let mut graph = existing_graph
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (idx, &node_id) in active_order.iter().enumerate() {
-                let Some(slot) = graph.nodes_mut().get_mut(idx) else {
-                    continue;
-                };
-                match (slot, self.audio.get(node_id)) {
-                    (AudioGraphNode::Biquad(filter), _) => {
-                        if let Some(params) = self.audio.biquad_params(node_id) {
-                            filter.set_params(params);
-                        }
-                    }
-                    (AudioGraphNode::DynamicsCompressor(comp), _) => {
-                        if let Some(params) = self.audio.compressor_params(node_id) {
-                            comp.set_params(params);
-                        }
-                    }
-                    (
-                        AudioGraphNode::Delay(delay),
-                        Some(AudioObject::Node(NodeState {
-                            kind: NodeKind::Delay(d),
-                            ..
-                        })),
-                    ) => {
-                        delay.set_delay(self.audio.param_value(&d.delay_time));
-                    }
-                    (
-                        AudioGraphNode::StereoPanner(panner),
-                        Some(AudioObject::Node(NodeState {
-                            kind: NodeKind::Panner(p),
-                            ..
-                        })),
-                    ) => {
-                        panner.set_pan(self.audio.param_value(&p.pan));
-                    }
-                    (
-                        AudioGraphNode::Convolver(conv),
-                        Some(AudioObject::Node(NodeState {
-                            kind: NodeKind::Convolver(c),
-                            ..
-                        })),
-                    ) if c.dirty => {
-                        conv.set_normalize(c.normalize);
-                        if let Some(ir) = &c.ir_channels {
-                            let _ = conv.set_impulse_response(ir.clone(), c.ir_sample_rate);
-                        } else {
-                            conv.clear_impulse_response();
-                        }
-                    }
-                    (
-                        AudioGraphNode::WaveShaper(ws),
-                        Some(AudioObject::Node(NodeState {
-                            kind: NodeKind::WaveShaper(s),
-                            ..
-                        })),
-                    ) if s.dirty => {
-                        ws.set_oversample(s.oversample);
-                        let _ = ws.set_curve(s.curve.clone());
-                    }
-                    (
-                        AudioGraphNode::Worklet(_),
-                        Some(AudioObject::Node(NodeState {
-                            kind: NodeKind::Worklet(w),
-                            ..
-                        })),
-                    ) => {
-                        let vals: Vec<(String, f32)> = w
-                            .param_entries
-                            .iter()
-                            .map(|(n, p)| (n.clone(), self.audio.param_value(p)))
-                            .collect();
-                        *w.param_shared
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = vals;
-                    }
-                    _ => {}
-                }
-            }
-            graph.set_sends(routes);
-            drop(graph);
-            render.rewire(Some(existing_graph), |id| {
-                self.audio.routes(id, &active_order)
-            });
-            for &node_id in &active_order {
-                if let Some(AudioObject::Node(n)) = self.audio.objects.get_mut(&node_id) {
-                    match &mut n.kind {
-                        NodeKind::Convolver(c) => c.dirty = false,
-                        NodeKind::WaveShaper(s) => s.dirty = false,
-                        _ => {}
-                    }
-                }
-            }
-            return;
-        }
-        // topology changed: build a fresh graph in topological order
-        let mut graph = AudioGraph::new();
-        for &node_id in &active_order {
-            let Some(AudioObject::Node(n)) = self.audio.get(node_id) else {
-                continue;
-            };
-            match &n.kind {
-                NodeKind::Biquad(_) => {
-                    if let Some(params) = self.audio.biquad_params(node_id) {
-                        graph.push_biquad(BiquadFilter::new(params, rate));
-                    }
-                }
-                NodeKind::Compressor(_) => {
-                    if let Some(params) = self.audio.compressor_params(node_id) {
-                        graph.push_compressor(HostCompressorNode::new(params, rate));
-                    }
-                }
-                NodeKind::Delay(d) => {
-                    let delay_secs = self.audio.param_value(&d.delay_time);
-                    graph.push_delay(HostDelayNode::new(d.max_delay_secs, delay_secs, rate));
-                }
-                NodeKind::Panner(p) => {
-                    graph.push_panner(HostPannerNode::new(self.audio.param_value(&p.pan)));
-                }
-                NodeKind::SpatialPanner(sp) => {
-                    graph.push_worklet(HostWorkletNode::new(Box::new(SpatialPannerProcessor {
-                        shared: sp.shared.clone(),
-                    })));
-                }
-                NodeKind::Analyser(a) => {
-                    graph.push_analyser(a.tap.clone());
-                }
-                NodeKind::Convolver(c) => {
-                    let mut conv = HostConvolverNode::new();
-                    conv.set_normalize(c.normalize);
-                    if let Some(ir) = &c.ir_channels {
-                        let _ = conv.set_impulse_response(ir.clone(), c.ir_sample_rate);
-                    }
-                    graph.push_convolver(conv);
-                }
-                NodeKind::WaveShaper(s) => {
-                    let mut ws = HostWaveShaperNode::new();
-                    ws.set_oversample(s.oversample);
-                    let _ = ws.set_curve(s.curve.clone());
-                    graph.push_wave_shaper(ws);
-                }
-                NodeKind::Worklet(w) => {
-                    let vals: Vec<(String, f32)> = w
-                        .param_entries
-                        .iter()
-                        .map(|(n, p)| (n.clone(), self.audio.param_value(p)))
-                        .collect();
-                    *w.param_shared
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = vals;
-                    graph.push_worklet(HostWorkletNode::new(Box::new(w.handle.clone())));
-                }
-                NodeKind::Destination
-                | NodeKind::MediaStreamDestination(_)
-                | NodeKind::MediaElement(_)
-                | NodeKind::Gain(_)
-                | NodeKind::Source(_) => {}
-            }
-        }
-        for &node_id in &active_order {
-            if let Some(AudioObject::Node(n)) = self.audio.objects.get_mut(&node_id) {
-                match &mut n.kind {
-                    NodeKind::Convolver(c) => c.dirty = false,
-                    NodeKind::WaveShaper(s) => s.dirty = false,
-                    _ => {}
-                }
-            }
-        }
-        graph.set_sends(routes);
-        let shared = Arc::new(Mutex::new(graph));
-        render.rewire(Some(shared.clone()), |id| {
-            self.audio.routes(id, &active_order)
-        });
-        let ctx = self.audio.context(context);
-        ctx.graph = shared;
-        ctx.graph_slots = active_order;
-    }
-
-    fn refresh_voices(&mut self, context: u32) {
-        self.sync_audio_graph(context);
-        let Some(AudioObject::Context(state)) = self.audio.get(context) else {
-            return;
-        };
-        let (render, rate) = (state.render.clone(), state.rate);
-        for source in state.playing.clone() {
-            let Some((step, looped)) = self.audio.voice_shape(source, rate) else {
-                continue;
-            };
-            render.update(source, |voice| {
-                voice.step = step;
-                voice.looped = looped;
-            });
-        }
-    }
-
-    // hands a started source to the mixer once it has a buffer to play
+    // hands a started source to the graph once it has what it plays
     fn launch(&mut self, id: u32) {
-        let context = self.audio.node(id).context;
-        self.sync_audio_graph(context);
+        let node = self.audio.node(id);
+        let (context, unit) = (node.context, node.unit.clone());
+        let plays_buffer = node.class == AudioClass::BufferSource;
         let source = self.audio.source(id);
-        let (Some((when, offset, duration)), false, Some(buffer)) =
-            (source.start, source.playing, source.buffer.clone())
-        else {
+        let (Some((when, offset, duration)), false) = (source.start, source.playing) else {
             return;
         };
-        let stop = source.stop;
-        let buffer = object_id(&buffer).expect("buffers are event targets");
-        let state = self.audio.buffer(buffer);
-        for channel in 0..state.channels.len() {
-            state.sync(channel);
-        }
-        let (channels, buffer_rate, length) =
-            (state.channels.clone(), f64::from(state.rate), state.length);
-        let context_state = self.audio.context(context);
-        if context_state.state == "closed" {
+        let buffer = source.buffer.clone();
+        if (plays_buffer && buffer.is_none()) || self.audio.context(context).state == "closed" {
             return;
         }
-        let (render, context_rate) = (context_state.render.clone(), context_state.rate);
-        let rate = f64::from(context_rate);
-        let Some((step, looped)) = self.audio.voice_shape(id, context_rate) else {
-            return;
-        };
-        let start = (when * rate).round() as u64;
-        let stop = duration
-            .map(|duration| {
-                start.saturating_add((duration * buffer_rate / step.abs()).round() as u64)
-            })
-            .into_iter()
-            .chain(stop.map(|stop| (stop * rate).round() as u64))
-            .min();
-        let sends = self.audio.source_routes(id);
-        render.play(Voice {
-            id,
-            channels,
-            start,
-            stop,
-            position: offset * buffer_rate,
-            end: length as f64,
-            looped,
-            step,
-            sends,
-        });
+        if let Some(buffer) = buffer {
+            let buffer = object_id(&buffer).expect("buffers are event targets");
+            let buffer = self.audio.buffer(buffer);
+            for channel in 0..buffer.channels.len() {
+                buffer.sync(channel);
+            }
+            if let Dsp::Player(player) = &mut lock(&unit).dsp {
+                player.channels.clone_from(&buffer.channels);
+                player.buffer_rate = f64::from(buffer.rate);
+                player.offset = offset;
+                player.duration = duration;
+            }
+        }
+        if let Some(schedule) = lock(&unit).schedule() {
+            schedule.start = Some(when);
+        }
         self.audio.source(id).playing = true;
-        self.audio.context(context).playing.push(id);
+        let context = self.audio.context(context);
+        context.playing.push(id);
+        lock(&context.graph).touch();
         // a playing source sounds to its end even when script lets go of it
-        if let Some(object) = self
-            .event_targets
-            .get(&id)
-            .and_then(super::object::ObjectWeak::upgrade)
-        {
+        if let Some(object) = self.live_target(id) {
             self.held_targets.insert(id, object);
         }
+    }
+
+    fn finish_source(&mut self, id: u32) -> Result<(), ScriptError> {
+        let Some(AudioObject::Node(NodeState {
+            context,
+            kind: NodeKind::Source(source),
+            ..
+        })) = self.audio.objects.get_mut(&id)
+        else {
+            return Ok(());
+        };
+        source.playing = false;
+        let context = *context;
+        if let Some(AudioObject::Context(context)) = self.audio.objects.get_mut(&context) {
+            context.playing.retain(|playing| *playing != id);
+        }
+        let event = self.new_event("Event", "ended".to_string(), false, false, false, true);
+        self.dispatch(&event, events::ListenerTarget::Object(id))?;
+        self.held_targets.remove(&id);
+        Ok(())
     }
 
     pub(super) fn pump_audio(&mut self) -> Result<usize, ScriptError> {
@@ -3573,29 +3715,26 @@ impl ScriptRuntime {
             .objects
             .values()
             .filter_map(|object| match object {
-                AudioObject::Context(context) => Some(context.render.take_ended()),
+                AudioObject::Context(context) if context.offline.is_none() => {
+                    Some(context.render.take_ended())
+                }
                 _ => None,
             })
             .flatten()
             .collect();
         for id in ended {
             processed += 1;
-            let Some(AudioObject::Node(NodeState {
-                context,
-                kind: NodeKind::Source(source),
-                ..
-            })) = self.audio.objects.get_mut(&id)
-            else {
-                continue;
-            };
-            source.playing = false;
-            let context = *context;
-            if let Some(AudioObject::Context(context)) = self.audio.objects.get_mut(&context) {
-                context.playing.retain(|playing| *playing != id);
-            }
-            let event = self.new_event("Event", "ended".to_string(), false, false, false, true);
-            self.dispatch(&event, events::ListenerTarget::Object(id))?;
-            self.held_targets.remove(&id);
+            self.finish_source(id)?;
+        }
+        let rendered: Vec<Rendered> = self
+            .audio
+            .rendered
+            .as_ref()
+            .map(|(_, receiver)| receiver.try_iter().collect())
+            .unwrap_or_default();
+        for rendered in rendered {
+            processed += 1;
+            self.finish_rendering(rendered)?;
         }
         // a channel's view goes once script lets go of it, so samples are not held twice
         for object in self.audio.objects.values_mut() {
@@ -3684,97 +3823,131 @@ impl ScriptRuntime {
                 "Failed to execute 'connect' on 'AudioNode': parameter 1 is not of type 'AudioNode'.",
             ));
         };
-        let Some(AudioObject::Node(target_node)) = self.audio.get(target_id) else {
-            return Err(self.audio_error(
-                "NotSupportedError",
-                "Connecting a node to an AudioParam is not supported.",
-            ));
+        let param = match self.audio.get(target_id) {
+            Some(AudioObject::Param(param)) => Some(param.owner),
+            _ => None,
         };
-        let target_context = target_node.context;
-        let inputs = if matches!(target_node.kind, NodeKind::Source(_)) {
-            0
-        } else {
-            1
+        let (to, param) = match param {
+            None => (target_id, None),
+            Some(Some((node, index))) => (node, Some(index)),
+            Some(None) => {
+                return Err(self.audio_error(
+                    "NotSupportedError",
+                    "Connecting a node to an AudioListener's AudioParam is not supported.",
+                ));
+            }
+        };
+        let output = self.port_argument(id, arguments.get(1), true)?;
+        let sink = match param {
+            Some(index) => Sink::Param(index),
+            None => Sink::Input(self.port_argument(to, arguments.get(2), false)?),
         };
         let context = self.audio.node(id).context;
-        let outputs = self.node_outputs(id);
-        let index = |runtime: &mut Self, at: usize| match arguments.get(at) {
-            None | Some(Value::Undefined) => Ok(0),
-            Some(value) => Ok(to_u32(runtime.coerce_number(value.clone())?)),
+        // the owner of a param may be gone while script still holds the param
+        let Some(holder) = self.live_target(to) else {
+            return Ok(Value::Undefined);
         };
-        let output = index(self, 1)?;
-        if output >= outputs {
-            return Err(self.audio_error(
-                "IndexSizeError",
-                &format!("output index ({output}) exceeds number of outputs ({outputs})."),
-            ));
-        }
-        let input = index(self, 2)?;
-        if input >= inputs {
-            return Err(self.audio_error(
-                "IndexSizeError",
-                &format!("input index ({input}) exceeds number of inputs ({inputs})."),
-            ));
-        }
-        if target_context != context {
+        if self.audio.node(to).context != context {
             return Err(self.audio_error(
                 "InvalidAccessError",
                 "cannot connect to an AudioNode belonging to a different audio context.",
             ));
         }
-        let Value::Object(handle) = &target else {
-            unreachable!("audio ids come from objects")
-        };
+        let edge = Edge { output, to, sink };
         let node = self.audio.node(id);
-        if !node.outputs.iter().any(|(output, _)| *output == target_id) {
-            node.outputs.push((target_id, handle.clone()));
+        if !node.outputs.iter().any(|link| link.edge == edge) {
+            node.outputs.push(Link {
+                edge,
+                target: holder,
+            });
+            lock(&self.audio.context(context).graph).connect(id, edge);
         }
-        self.refresh_voices(context);
-        Ok(target)
+        Ok(if param.is_some() {
+            Value::Undefined
+        } else {
+            target
+        })
     }
 
-    fn node_outputs(&mut self, id: u32) -> u32 {
-        match self.audio.node(id).kind {
-            NodeKind::Destination | NodeKind::MediaStreamDestination(_) => 0,
-            _ => 1,
+    fn node_outputs(&mut self, id: u32) -> usize {
+        match self.audio.node(id).class {
+            AudioClass::Destination => 0,
+            _ => lock(&self.audio.unit(id)).outputs,
         }
+    }
+
+    // an output or input number in connect() and disconnect(), 0 when left out
+    fn port_argument(
+        &mut self,
+        id: u32,
+        argument: Option<&Value>,
+        output: bool,
+    ) -> Result<usize, ScriptError> {
+        let index = match argument {
+            None | Some(Value::Undefined) => 0,
+            Some(value) => to_u32(self.coerce_number(value.clone())?) as usize,
+        };
+        let (what, count) = if output {
+            ("output", self.node_outputs(id))
+        } else {
+            ("input", lock(&self.audio.unit(id)).inputs)
+        };
+        if index >= count {
+            return Err(self.audio_error(
+                "IndexSizeError",
+                &format!("{what} index ({index}) exceeds number of {what}s ({count})."),
+            ));
+        }
+        Ok(index)
     }
 
     fn disconnect_audio(&mut self, id: u32, arguments: &[Value]) -> Result<(), ScriptError> {
-        let argument = arguments.first().cloned().unwrap_or(Value::Undefined);
         let context = self.audio.node(id).context;
-        let target = audio_id(&argument).filter(|target| {
-            matches!(
-                self.audio.get(*target),
-                Some(AudioObject::Node(_) | AudioObject::Param(_))
-            )
-        });
-        match (target, argument) {
-            (Some(target), _) => {
-                let outputs = &mut self.audio.node(id).outputs;
-                let before = outputs.len();
-                outputs.retain(|(output, _)| *output != target);
-                if outputs.len() == before {
-                    return Err(self.audio_error(
-                        "InvalidAccessError",
-                        "the given destination is not connected.",
-                    ));
+        let argument = arguments
+            .first()
+            .filter(|value| !matches!(value, Value::Undefined));
+        let target = argument
+            .and_then(audio_id)
+            .and_then(|target| match self.audio.get(target) {
+                Some(AudioObject::Node(_)) => Some((target, None)),
+                Some(AudioObject::Param(param)) => {
+                    param.owner.map(|(node, index)| (node, Some(index)))
                 }
-            }
-            (None, Value::Undefined) => self.audio.node(id).outputs.clear(),
-            (None, value) => {
-                let output = to_u32(self.coerce_number(value)?);
-                let outputs = self.node_outputs(id);
-                if output >= outputs {
-                    return Err(self.audio_error(
-                        "IndexSizeError",
-                        &format!("output index ({output}) exceeds number of outputs ({outputs})."),
-                    ));
-                }
-                self.audio.node(id).outputs.clear();
-            }
+                _ => None,
+            });
+        let output = match if target.is_some() {
+            arguments.get(1)
+        } else {
+            argument
+        } {
+            None => None,
+            output => Some(self.port_argument(id, output, true)?),
+        };
+        let input = match (target, arguments.get(2)) {
+            (Some((to, None)), input @ Some(_)) => Some(self.port_argument(to, input, false)?),
+            _ => None,
+        };
+        let cut = |edge: &Edge| {
+            output.is_none_or(|output| edge.output == output)
+                && target.is_none_or(|(to, param)| {
+                    edge.to == to
+                        && match (edge.sink, param) {
+                            (Sink::Param(index), Some(param)) => index == param,
+                            (Sink::Input(index), None) => input.is_none_or(|input| index == input),
+                            _ => false,
+                        }
+                })
+        };
+        let outputs = &mut self.audio.node(id).outputs;
+        let before = outputs.len();
+        outputs.retain(|link| !cut(&link.edge));
+        if target.is_some() && outputs.len() == before {
+            return Err(self.audio_error(
+                "InvalidAccessError",
+                "the given destination is not connected.",
+            ));
         }
-        self.refresh_voices(context);
+        lock(&self.audio.context(context).graph).disconnect(id, cut);
         Ok(())
     }
 
@@ -3825,7 +3998,7 @@ impl ScriptRuntime {
         context: u32,
         prototype: ObjectHandle,
         element: Value,
-    ) -> Result<Value, ScriptError> {
+    ) -> Result<ObjectHandle, ScriptError> {
         let element = match element {
             Value::Element(element) if self.is_media_element(element.id) => element,
             _ => {
@@ -3843,17 +4016,22 @@ impl ScriptRuntime {
         }
         let state = self.audio.context(context);
         let (render, rate) = (state.render.clone(), state.rate);
-        let object = self.new_audio_object_with(
+        let object = self.add_node(
             prototype,
-            AudioObject::Node(NodeState {
-                context,
-                kind: NodeKind::MediaElement(element),
-                outputs: Vec::new(),
-            }),
+            context,
+            AudioClass::MediaElementSource,
+            Unit::new(Dsp::Media(None), Vec::new()),
+            NodeKind::MediaElement(element),
         );
         let id = object_id(&object).expect("audio nodes are event targets");
-        self.capture_media(node, Capture::new(id, object.clone(), render, rate));
-        Ok(Value::Object(object))
+        let capture = Capture {
+            node: Some(object.clone()),
+            render,
+            rate,
+            unit: self.audio.unit(id),
+        };
+        self.capture_media(node, capture);
+        Ok(object)
     }
 
     fn new_media_stream_destination_node(
@@ -3861,18 +4039,34 @@ impl ScriptRuntime {
         context: u32,
         prototype: ObjectHandle,
     ) -> ObjectHandle {
-        let (render, rate) = {
-            let ctx = self.audio.context(context);
-            (ctx.render.clone(), ctx.rate)
-        };
+        let rate = self.audio.context(context).rate;
+        let heard = Heard::default();
+        let render = AudioRender::default();
+        render.set_sample_rate(rate);
+        render.set_running(true);
+        let ring = heard.clone();
+        render.set_feed(Arc::new(move |out: &mut [f32], channels: usize| {
+            let mut ring = lock(&ring);
+            for frame in out.chunks_exact_mut(channels) {
+                let (Some(left), Some(right)) = (ring.pop_front(), ring.pop_front()) else {
+                    break;
+                };
+                match frame {
+                    [only] => *only = (left + right) * 0.5,
+                    [first, second, ..] => (*first, *second) = (left, right),
+                    [] => {}
+                }
+            }
+        }));
         let stream = self.new_audio_media_stream(context, render, rate);
-        self.new_audio_object_with(
+        let mut unit = Unit::new(Dsp::Capture(heard), Vec::new());
+        unit.mixing.mode = CountMode::Explicit;
+        self.add_node(
             prototype,
-            AudioObject::Node(NodeState {
-                context,
-                kind: NodeKind::MediaStreamDestination(stream),
-                outputs: Vec::new(),
-            }),
+            context,
+            AudioClass::MediaStreamDestination,
+            unit,
+            NodeKind::StreamDestination(stream),
         )
     }
 
@@ -3881,152 +4075,90 @@ impl ScriptRuntime {
         &mut self,
         id: u32,
         member: AudioMember,
-        arguments: &[Value],
+        value: Value,
     ) -> Result<Value, ScriptError> {
-        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let unit = self.audio.unit(id);
+        let context = self.audio.node(id).context;
         match member {
-            AudioMember::ConvolverBuffer => {
-                let NodeKind::Convolver(c) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(c.buffer.clone().map_or(Value::Null, Value::Object))
-            }
             AudioMember::SetConvolverBuffer => {
-                let value = argument(0);
-                let context = self.audio.node(id).context;
-                let ctx_rate = self.audio.context(context).rate;
-                if matches!(value, Value::Null) {
-                    let NodeKind::Convolver(c) = &mut self.audio.node(id).kind else {
-                        unreachable!("checked against interface");
-                    };
-                    c.buffer = None;
-                    c.ir_channels = None;
-                    c.dirty = true;
-                    self.refresh_voices(context);
-                    return Ok(Value::Undefined);
-                }
-                let buf_id = audio_id(&value)
-                    .filter(|bid| matches!(self.audio.get(*bid), Some(AudioObject::Buffer(_))));
-                let (Some(buf_id), Value::Object(buf_handle)) = (buf_id, value) else {
-                    return Err(self.type_error(
-                        "Failed to set the 'buffer' property on 'ConvolverNode': value is not of type 'AudioBuffer'.",
-                    ));
-                };
-                let (channels, buf_rate) = {
-                    let state = self.audio.buffer(buf_id);
-                    for ch in 0..state.channels.len() {
-                        state.sync(ch);
+                let buffer = match (&value, audio_id(&value)) {
+                    (Value::Null, _) => None,
+                    (Value::Object(object), Some(id))
+                        if matches!(self.audio.get(id), Some(AudioObject::Buffer(_))) =>
+                    {
+                        Some((object.clone(), id))
                     }
-                    let chs: Vec<Vec<f32>> = state.channels.iter().map(|c| c.to_vec()).collect();
-                    (chs, state.rate.round() as u32)
+                    _ => {
+                        return Err(self.type_error(
+                            "Failed to set the 'buffer' property on 'ConvolverNode': value is not of type 'AudioBuffer'.",
+                        ));
+                    }
                 };
-                if !matches!(channels.len(), 1 | 2 | 4) {
-                    return Err(self.audio_error(
-                        "NotSupportedError",
-                        &format!(
-                            "The number of channels of the impulse response ({}) is not supported (expected 1, 2, or 4).",
-                            channels.len()
-                        ),
-                    ));
-                }
-                if buf_rate != ctx_rate {
-                    return Err(self.audio_error(
-                        "NotSupportedError",
-                        &format!(
-                            "The buffer sample rate of {buf_rate} does not match the context rate of {ctx_rate}."
-                        ),
-                    ));
-                }
-                if channels[0].is_empty() {
-                    return Err(self.audio_error(
-                        "NotSupportedError",
-                        "ConvolverNode impulse response buffer must be non-empty.",
-                    ));
-                }
+                let impulse = match &buffer {
+                    None => None,
+                    Some((_, id)) => Some(self.impulse_response(*id, context)?),
+                };
+                let NodeKind::Convolver {
+                    buffer: held,
+                    normalize,
+                } = &mut self.audio.node(id).kind
+                else {
+                    unreachable!("checked against the member's interface");
+                };
+                *held = buffer.map(|(object, _)| object);
+                let normalize = *normalize;
+                if let Dsp::Convolver {
+                    node,
+                    frames,
+                    stereo,
+                } = &mut lock(&unit).dsp
                 {
-                    let NodeKind::Convolver(c) = &mut self.audio.node(id).kind else {
-                        unreachable!("checked against interface");
-                    };
-                    c.buffer = Some(buf_handle);
-                    c.ir_channels = Some(channels);
-                    c.ir_sample_rate = buf_rate;
-                    c.dirty = true;
+                    node.clear_impulse_response();
+                    node.set_normalize(normalize);
+                    (*frames, *stereo) = (0, false);
+                    if let Some((channels, rate)) = impulse {
+                        (*frames, *stereo) = (channels[0].len(), channels.len() > 1);
+                        node.set_impulse_response(channels, rate)
+                            .expect("the channels were checked above");
+                    }
                 }
-                self.refresh_voices(context);
                 Ok(Value::Undefined)
             }
-            AudioMember::ConvolverNormalize => {
-                let NodeKind::Convolver(c) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
+            AudioMember::ConvolverBuffer | AudioMember::ConvolverNormalize => {
+                let NodeKind::Convolver { buffer, normalize } = &self.audio.node(id).kind else {
+                    unreachable!("checked against the member's interface");
                 };
-                Ok(Value::Bool(c.normalize))
+                Ok(if member == AudioMember::ConvolverNormalize {
+                    Value::Bool(*normalize)
+                } else {
+                    buffer.clone().map_or(Value::Null, Value::Object)
+                })
             }
             AudioMember::SetConvolverNormalize => {
-                let norm = argument(0).truthy();
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::Convolver(c) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    c.normalize = norm;
-                    c.dirty = true;
-                    node.context
-                };
-                self.refresh_voices(context);
+                // heard from the next buffer on
+                if let NodeKind::Convolver { normalize, .. } = &mut self.audio.node(id).kind {
+                    *normalize = value.truthy();
+                }
                 Ok(Value::Undefined)
             }
-            AudioMember::WaveShaperCurve => {
-                let NodeKind::WaveShaper(ws) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(ws.curve_view.clone().map_or(Value::Null, Value::TypedArray))
-            }
             AudioMember::SetWaveShaperCurve => {
-                let value = argument(0);
-                let context = self.audio.node(id).context;
-                if matches!(value, Value::Null) {
-                    let NodeKind::WaveShaper(ws) = &mut self.audio.node(id).kind else {
-                        unreachable!("checked against interface");
-                    };
-                    ws.curve_view = None;
-                    ws.curve = None;
-                    ws.dirty = true;
-                    self.refresh_voices(context);
-                    return Ok(Value::Undefined);
-                }
-                let (view_handle, samples) = match value {
+                let view = match value {
+                    Value::Null => None,
                     Value::TypedArray(array) if array.borrow().kind == ElementKind::Float32 => {
-                        let samples = {
-                            let view = array.borrow();
-                            let bytes = view.buffer.borrow();
-                            read_floats(
-                                &bytes
-                                    .slice(super::typed::byte_range(&view))
-                                    .unwrap_or_default(),
-                            )
-                        };
-                        (array, samples)
+                        Some(array)
                     }
-                    other if !is_primitive(&other) => {
-                        let items = self.iterate_to_vec(other)?;
-                        let mut samples = Vec::with_capacity(items.len());
-                        for item in items {
-                            samples.push(self.coerce_number(item)? as f32);
+                    value if !is_primitive(&value) => {
+                        let samples = self.read_sequence(value)?;
+                        let bytes: Vec<u8> = samples
+                            .into_iter()
+                            .flat_map(|sample| (sample as f32).to_le_bytes())
+                            .collect();
+                        let length = bytes.len();
+                        let bytes = Rc::new(RefCell::new(bytes.into()));
+                        match typed::new_typed(ElementKind::Float32, bytes, 0, length) {
+                            Value::TypedArray(array) => Some(array),
+                            _ => unreachable!("new_typed creates typed arrays"),
                         }
-                        let mut raw = Vec::with_capacity(samples.len() * 4);
-                        for &s in &samples {
-                            raw.extend_from_slice(&s.to_le_bytes());
-                        }
-                        let end = raw.len();
-                        let Value::TypedArray(array) = typed::new_typed(
-                            ElementKind::Float32,
-                            Rc::new(RefCell::new(raw.into())),
-                            0,
-                            end,
-                        ) else {
-                            unreachable!("new_typed creates typed arrays");
-                        };
-                        (array, samples)
                     }
                     _ => {
                         return Err(self.type_error(
@@ -4034,64 +4166,86 @@ impl ScriptRuntime {
                         ));
                     }
                 };
-                if samples.len() < 2 {
+                let curve = view.as_ref().map(view_floats);
+                if curve.as_ref().is_some_and(|curve| curve.len() < 2) {
                     return Err(self.audio_error(
                         "InvalidStateError",
                         "Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided is less than 2.",
                     ));
                 }
-                {
-                    let NodeKind::WaveShaper(ws) = &mut self.audio.node(id).kind else {
-                        unreachable!("checked against interface");
-                    };
-                    ws.curve_view = Some(view_handle);
-                    ws.curve = Some(samples);
-                    ws.dirty = true;
+                if let Dsp::Shaper { node, curved } = &mut lock(&unit).dsp {
+                    *curved = curve.is_some();
+                    node.set_curve(curve).expect("the length was checked above");
                 }
-                self.refresh_voices(context);
+                if let NodeKind::WaveShaper { curve_view, .. } = &mut self.audio.node(id).kind {
+                    *curve_view = view;
+                }
                 Ok(Value::Undefined)
             }
-            AudioMember::WaveShaperOversample => {
-                let NodeKind::WaveShaper(ws) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
+            AudioMember::WaveShaperCurve | AudioMember::WaveShaperOversample => {
+                let NodeKind::WaveShaper {
+                    curve_view,
+                    oversample,
+                } = &self.audio.node(id).kind
+                else {
+                    unreachable!("checked against the member's interface");
                 };
-                Ok(Value::String(
-                    waveshaper_oversample_name(ws.oversample).into(),
-                ))
+                Ok(if member == AudioMember::WaveShaperCurve {
+                    curve_view.clone().map_or(Value::Null, Value::TypedArray)
+                } else {
+                    Value::String(waveshaper_oversample_name(*oversample).into())
+                })
             }
             AudioMember::SetWaveShaperOversample => {
-                let name = self.coerce_string(argument(0))?;
-                let Some(kind) = parse_waveshaper_oversample(&name) else {
-                    return Err(self.type_error(format!(
-                        "The provided value '{name}' is not a valid enum value of type OverSampleType."
-                    )));
-                };
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::WaveShaper(ws) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    ws.oversample = kind;
-                    ws.dirty = true;
-                    node.context
-                };
-                self.refresh_voices(context);
+                let name = self.coerce_string(value)?;
+                if let Some(kind) = parse_waveshaper_oversample(&name) {
+                    if let Dsp::Shaper { node, .. } = &mut lock(&unit).dsp {
+                        node.set_oversample(kind);
+                    }
+                    if let NodeKind::WaveShaper { oversample, .. } = &mut self.audio.node(id).kind {
+                        *oversample = kind;
+                    }
+                }
                 Ok(Value::Undefined)
             }
-            AudioMember::MediaStreamDestStream => {
-                let NodeKind::MediaStreamDestination(stream) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Object(stream.clone()))
-            }
-            AudioMember::MediaElement => {
-                let NodeKind::MediaElement(element) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Element(element.clone()))
+            AudioMember::MediaStreamDestStream | AudioMember::MediaElement => {
+                Ok(match &self.audio.node(id).kind {
+                    NodeKind::StreamDestination(stream) => Value::Object(stream.clone()),
+                    NodeKind::MediaElement(element) => Value::Element(element.clone()),
+                    _ => unreachable!("checked against the member's interface"),
+                })
             }
             _ => unreachable!(),
         }
+    }
+
+    fn impulse_response(
+        &mut self,
+        buffer: u32,
+        context: u32,
+    ) -> Result<(Vec<Vec<f32>>, u32), ScriptError> {
+        let context_rate = self.audio.context(context).rate;
+        let state = self.audio.buffer(buffer);
+        for channel in 0..state.channels.len() {
+            state.sync(channel);
+        }
+        let channels: Vec<Vec<f32>> = state.channels.iter().map(|c| c.to_vec()).collect();
+        let rate = state.rate.round() as u32;
+        let refusal = if !matches!(channels.len(), 1 | 2 | 4) {
+            format!(
+                "The buffer must have 1, 2, or 4 channels, not {}",
+                channels.len()
+            )
+        } else if rate != context_rate {
+            format!(
+                "The buffer sample rate of {rate} does not match the context rate of {context_rate} Hz."
+            )
+        } else if channels[0].is_empty() {
+            "The buffer must not be empty.".to_string()
+        } else {
+            return Ok((channels, rate));
+        };
+        Err(self.audio_error("NotSupportedError", &refusal))
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -4102,150 +4256,119 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let unit = self.audio.unit(id);
+        let context = self.audio.node(id).context;
+        let rate = self.audio.context(context).rate;
         match member {
-            AudioMember::BiquadType => {
-                let NodeKind::Biquad(bq) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::String(biquad_type_name(bq.filter_type).into()))
-            }
+            AudioMember::BiquadType => match &lock(&unit).dsp {
+                Dsp::Biquad(filter) => Ok(Value::String(
+                    biquad_type_name(filter.params().filter_type).into(),
+                )),
+                _ => unreachable!("checked against the member's interface"),
+            },
             AudioMember::SetBiquadType => {
                 let name = self.coerce_string(argument(0))?;
-                let Some(kind) = parse_biquad_type(&name) else {
-                    return Err(self.type_error(format!(
-                        "The provided value '{name}' is not a valid enum value of type BiquadFilterType."
-                    )));
-                };
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::Biquad(bq) = &mut node.kind else {
-                        unreachable!("checked against interface");
+                if let (Some(filter_type), Dsp::Biquad(filter)) =
+                    (parse_biquad_type(&name), &mut lock(&unit).dsp)
+                {
+                    let params = BiquadParams {
+                        filter_type,
+                        ..filter.params()
                     };
-                    bq.filter_type = kind;
-                    node.context
-                };
-                self.refresh_voices(context);
+                    filter.set_params(params);
+                }
                 Ok(Value::Undefined)
             }
-            AudioMember::BiquadFrequency
-            | AudioMember::BiquadDetune
-            | AudioMember::BiquadQ
-            | AudioMember::BiquadGain => {
-                let NodeKind::Biquad(bq) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                let param = match member {
-                    AudioMember::BiquadFrequency => bq.frequency.clone(),
-                    AudioMember::BiquadDetune => bq.detune.clone(),
-                    AudioMember::BiquadQ => bq.q.clone(),
-                    _ => bq.gain.clone(),
-                };
-                Ok(Value::Object(param))
-            }
-            AudioMember::BiquadGetFrequencyResponse => {
-                let freq_arr = self.float32_argument(argument(0), "getFrequencyResponse")?;
-                let mag_arr = self.float32_argument(argument(1), "getFrequencyResponse")?;
-                let phase_arr = self.float32_argument(argument(2), "getFrequencyResponse")?;
-                let freqs = {
-                    let view = freq_arr.borrow();
-                    let bytes = view.buffer.borrow();
-                    read_floats(
-                        &bytes
-                            .slice(super::typed::byte_range(&view))
-                            .unwrap_or_default(),
-                    )
-                };
-                let mag_len = super::typed::element_count(&mag_arr.borrow());
-                let phase_len = super::typed::element_count(&phase_arr.borrow());
-                if freqs.len() != mag_len || freqs.len() != phase_len {
+            AudioMember::BiquadGetFrequencyResponse | AudioMember::IirGetFrequencyResponse => {
+                let frequencies = self.float32_argument(argument(0), "getFrequencyResponse")?;
+                let magnitudes = self.float32_argument(argument(1), "getFrequencyResponse")?;
+                let phases = self.float32_argument(argument(2), "getFrequencyResponse")?;
+                let wanted = view_floats(&frequencies);
+                if [&magnitudes, &phases]
+                    .iter()
+                    .any(|view| typed::element_count(&view.borrow()) != wanted.len())
+                {
                     return Err(self.audio_error(
                         "InvalidAccessError",
                         "Float32Array arguments to getFrequencyResponse must have matching lengths.",
                     ));
                 }
-                let context = self.audio.node(id).context;
-                let rate = self.audio.context(context).rate;
-                let params = self.audio.biquad_params(id).unwrap_or_default();
-                let filter = BiquadFilter::new(params, rate);
-                let resp = filter.frequency_response(&freqs, rate);
-                let nyquist = rate as f32 * 0.5;
-                let mut mags = Vec::with_capacity(freqs.len());
-                let mut phases = Vec::with_capacity(freqs.len());
-                for (i, &freq) in freqs.iter().enumerate() {
-                    if !freq.is_finite() || freq < 0.0 || freq > nyquist {
-                        mags.push(f32::NAN);
-                        phases.push(f32::NAN);
-                    } else {
-                        mags.push(resp[i].0);
-                        phases.push(resp[i].1);
+                let unit = lock(&unit);
+                let (mags, turns): (Vec<f32>, Vec<f32>) = match &unit.dsp {
+                    Dsp::Iir(filter) => wanted
+                        .iter()
+                        .map(|&frequency| filter.response(f64::from(frequency), rate))
+                        .unzip(),
+                    Dsp::Biquad(filter) => {
+                        let params = BiquadParams {
+                            filter_type: filter.params().filter_type,
+                            frequency: unit.params[0].value(),
+                            detune_cents: unit.params[1].value(),
+                            q: unit.params[2].value(),
+                            gain_db: unit.params[3].value(),
+                        };
+                        let nyquist = rate as f32 * 0.5;
+                        BiquadFilter::new(params, rate)
+                            .frequency_response(&wanted, rate)
+                            .into_iter()
+                            .zip(&wanted)
+                            .map(|(response, frequency)| {
+                                if (0.0..=nyquist).contains(frequency) {
+                                    response
+                                } else {
+                                    (f32::NAN, f32::NAN)
+                                }
+                            })
+                            .unzip()
                     }
-                }
-                {
-                    let view = mag_arr.borrow();
-                    let range = super::typed::byte_range(&view);
-                    let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.bytes.get_mut(range) {
-                        write_floats(window, &mags);
+                    _ => unreachable!("checked against the member's interface"),
+                };
+                fill_view(&magnitudes, &mags);
+                fill_view(&phases, &turns);
+                Ok(Value::Undefined)
+            }
+            AudioMember::CompressorReduction => match &lock(&unit).dsp {
+                Dsp::Compressor(node) => Ok(Value::Number(f64::from(node.reduction_db()))),
+                _ => unreachable!("checked against the member's interface"),
+            },
+            AudioMember::OscillatorType => match &lock(&unit).dsp {
+                Dsp::Oscillator(oscillator) => Ok(Value::String(oscillator.wave.shape.into())),
+                _ => unreachable!("checked against the member's interface"),
+            },
+            AudioMember::SetOscillatorType => {
+                let shape = match self.coerce_string(argument(0))?.as_str() {
+                    "sine" => "sine",
+                    "square" => "square",
+                    "sawtooth" => "sawtooth",
+                    "triangle" => "triangle",
+                    "custom" => {
+                        return Err(self.audio_error(
+                            "InvalidStateError",
+                            "'type' cannot be set directly to 'custom'.  Use setPeriodicWave() to create a custom Oscillator type.",
+                        ));
                     }
-                }
-                {
-                    let view = phase_arr.borrow();
-                    let range = super::typed::byte_range(&view);
-                    let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.bytes.get_mut(range) {
-                        write_floats(window, &phases);
-                    }
+                    _ => return Ok(Value::Undefined),
+                };
+                let mut unit = lock(&unit);
+                let wave = Wave::named(shape, rate);
+                if let Dsp::Oscillator(oscillator) = &mut unit.dsp {
+                    oscillator.wave = wave;
                 }
                 Ok(Value::Undefined)
             }
-            AudioMember::CompressorThreshold
-            | AudioMember::CompressorKnee
-            | AudioMember::CompressorRatio
-            | AudioMember::CompressorAttack
-            | AudioMember::CompressorRelease => {
-                let NodeKind::Compressor(c) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                let param = match member {
-                    AudioMember::CompressorThreshold => c.threshold.clone(),
-                    AudioMember::CompressorKnee => c.knee.clone(),
-                    AudioMember::CompressorRatio => c.ratio.clone(),
-                    AudioMember::CompressorAttack => c.attack.clone(),
-                    _ => c.release.clone(),
-                };
-                Ok(Value::Object(param))
-            }
-            AudioMember::CompressorReduction => {
-                let context = self.audio.node(id).context;
-                let reduction = match self.audio.get(context) {
-                    Some(AudioObject::Context(ctx)) => {
-                        if let Some(slot) = ctx.graph_slots.iter().position(|&nid| nid == id) {
-                            let graph = ctx.graph.lock().unwrap_or_else(PoisonError::into_inner);
-                            match graph.nodes().get(slot) {
-                                Some(AudioGraphNode::DynamicsCompressor(comp)) => {
-                                    comp.reduction_db()
-                                }
-                                _ => 0.0,
-                            }
-                        } else {
-                            0.0
-                        }
+            AudioMember::SetPeriodicWave => {
+                let wave = match audio_id(&argument(0)).and_then(|id| self.audio.get(id)) {
+                    Some(AudioObject::Wave(wave)) => wave.clone(),
+                    _ => {
+                        return Err(self.type_error(
+                            "Failed to execute 'setPeriodicWave' on 'OscillatorNode': parameter 1 is not of type 'PeriodicWave'.",
+                        ));
                     }
-                    _ => 0.0,
                 };
-                Ok(Value::Number(f64::from(reduction)))
-            }
-            AudioMember::DelayTime => {
-                let NodeKind::Delay(d) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Object(d.delay_time.clone()))
-            }
-            AudioMember::PannerPan => {
-                let NodeKind::Panner(p) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Object(p.pan.clone()))
+                if let Dsp::Oscillator(oscillator) = &mut lock(&unit).dsp {
+                    oscillator.wave = wave;
+                }
+                Ok(Value::Undefined)
             }
             _ => unreachable!(),
         }
@@ -4256,161 +4379,257 @@ impl ScriptRuntime {
         &mut self,
         id: u32,
         member: AudioMember,
-        arguments: &[Value],
+        value: Value,
     ) -> Result<Value, ScriptError> {
-        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
-        let tap = match &self.audio.node(id).kind {
-            NodeKind::Analyser(a) => a.tap.clone(),
-            _ => unreachable!("checked against interface"),
+        let unit = self.audio.unit(id);
+        let NodeKind::Analyser(state) = &self.audio.node(id).kind else {
+            unreachable!("checked against the member's interface");
         };
-        match member {
-            AudioMember::AnalyserFftSize => {
-                let sz = tap
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .fft_size();
-                Ok(Value::Number(sz as f64))
+        let mut state = *state;
+        let settled = match member {
+            AudioMember::AnalyserMinDecibels => return Ok(Value::Number(state.min_db)),
+            AudioMember::AnalyserMaxDecibels => return Ok(Value::Number(state.max_db)),
+            AudioMember::AnalyserSmoothing => return Ok(Value::Number(state.smoothing)),
+            AudioMember::SetAnalyserMinDecibels => {
+                state.min_db = self.finite(value, "double")?;
+                state.min_db < state.max_db
             }
+            AudioMember::SetAnalyserMaxDecibels => {
+                state.max_db = self.finite(value, "double")?;
+                state.min_db < state.max_db
+            }
+            AudioMember::SetAnalyserSmoothing => {
+                state.smoothing = self.finite(value, "double")?;
+                (0.0..=1.0).contains(&state.smoothing)
+            }
+            _ => return self.read_analyser(&unit, member, value),
+        };
+        if !settled {
+            let refusal = if member == AudioMember::SetAnalyserSmoothing {
+                format!(
+                    "The smoothing value provided ({}) is outside the range [0, 1].",
+                    state.smoothing
+                )
+            } else {
+                format!(
+                    "The minDecibels ({}) must be less than the maxDecibels ({}).",
+                    state.min_db, state.max_db
+                )
+            };
+            return Err(self.audio_error("IndexSizeError", &refusal));
+        }
+        if let Dsp::Analyser(tap) = &mut lock(&unit).dsp {
+            tap.set_decibel_range(state.min_db as f32, state.max_db as f32);
+            tap.set_smoothing_time_constant(state.smoothing as f32);
+        }
+        self.audio.node(id).kind = NodeKind::Analyser(state);
+        Ok(Value::Undefined)
+    }
+
+    fn read_analyser(
+        &mut self,
+        unit: &SharedUnit,
+        member: AudioMember,
+        value: Value,
+    ) -> Result<Value, ScriptError> {
+        let bytes = matches!(
+            member,
+            AudioMember::AnalyserGetByteFrequencyData | AudioMember::AnalyserGetByteTimeDomainData
+        );
+        let size = match member {
             AudioMember::SetAnalyserFftSize => {
-                let val = to_u32(self.coerce_number(argument(0))?) as usize;
-                if !(32..=32_768).contains(&val) || !val.is_power_of_two() {
+                let size = to_u32(self.coerce_number(value.clone())?) as usize;
+                if !(32..=32_768).contains(&size) || !size.is_power_of_two() {
                     return Err(self.audio_error(
                         "IndexSizeError",
                         &format!(
-                            "The value provided ({val}) is not a power of two in [32, 32768]."
+                            "The value provided ({size}) is not a power of two in [32, 32768]."
                         ),
                     ));
                 }
-                tap.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .set_fft_size(val);
-                Ok(Value::Undefined)
+                size
             }
+            _ => 0,
+        };
+        let mut unit = lock(unit);
+        let Dsp::Analyser(tap) = &mut unit.dsp else {
+            unreachable!("checked against the member's interface");
+        };
+        match member {
+            AudioMember::AnalyserFftSize => return Ok(Value::Number(tap.fft_size() as f64)),
             AudioMember::AnalyserFrequencyBinCount => {
-                let bins = tap
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .frequency_bin_count();
-                Ok(Value::Number(bins as f64))
+                return Ok(Value::Number(tap.frequency_bin_count() as f64));
             }
-            AudioMember::AnalyserMinDecibels => {
-                let NodeKind::Analyser(a) = &self.audio.node(id).kind else {
-                    unreachable!();
-                };
-                Ok(Value::Number(f64::from(a.min_db)))
+            AudioMember::SetAnalyserFftSize => {
+                tap.set_fft_size(size);
+                return Ok(Value::Undefined);
             }
-            AudioMember::SetAnalyserMinDecibels => {
-                let val = self.finite(argument(0), "double")? as f32;
-                let NodeKind::Analyser(a) = &mut self.audio.node(id).kind else {
-                    unreachable!();
-                };
-                if val >= a.max_db {
-                    return Err(self.audio_error(
-                        "IndexSizeError",
-                        "minDecibels must be strictly less than maxDecibels.",
-                    ));
-                }
-                a.min_db = val;
-                let max_db = a.max_db;
-                tap.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .set_decibel_range(val, max_db);
-                Ok(Value::Undefined)
+            _ => {}
+        }
+        let view = match value {
+            Value::TypedArray(view)
+                if match view.borrow().kind {
+                    ElementKind::Float32 => !bytes,
+                    ElementKind::Uint8 | ElementKind::Uint8Clamped => bytes,
+                    _ => false,
+                } =>
+            {
+                view
             }
-            AudioMember::AnalyserMaxDecibels => {
-                let NodeKind::Analyser(a) = &self.audio.node(id).kind else {
-                    unreachable!();
-                };
-                Ok(Value::Number(f64::from(a.max_db)))
+            _ => {
+                let wanted = if bytes { "Uint8Array" } else { "Float32Array" };
+                return Err(self.type_error(format!(
+                    "Failed to execute method on 'AnalyserNode': parameter 1 is not of type '{wanted}'."
+                )));
             }
-            AudioMember::SetAnalyserMaxDecibels => {
-                let val = self.finite(argument(0), "double")? as f32;
-                let NodeKind::Analyser(a) = &mut self.audio.node(id).kind else {
-                    unreachable!();
-                };
-                if val <= a.min_db {
-                    return Err(self.audio_error(
-                        "IndexSizeError",
-                        "maxDecibels must be strictly greater than minDecibels.",
-                    ));
-                }
-                a.max_db = val;
-                let min_db = a.min_db;
-                tap.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .set_decibel_range(min_db, val);
-                Ok(Value::Undefined)
-            }
-            AudioMember::AnalyserSmoothing => {
-                let NodeKind::Analyser(a) = &self.audio.node(id).kind else {
-                    unreachable!();
-                };
-                Ok(Value::Number(f64::from(a.smoothing)))
-            }
-            AudioMember::SetAnalyserSmoothing => {
-                let val = self.finite(argument(0), "double")? as f32;
-                if !(0.0..=1.0).contains(&val) {
-                    return Err(self.audio_error(
-                        "IndexSizeError",
-                        "smoothingTimeConstant must be within [0, 1].",
-                    ));
-                }
-                let NodeKind::Analyser(a) = &mut self.audio.node(id).kind else {
-                    unreachable!();
-                };
-                a.smoothing = val;
-                tap.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .set_smoothing_time_constant(val);
-                Ok(Value::Undefined)
-            }
-            AudioMember::AnalyserGetFloatFrequencyData
-            | AudioMember::AnalyserGetFloatTimeDomainData => {
-                let arr = self.float32_argument(argument(0), "AnalyserNode")?;
-                let len = super::typed::element_count(&arr.borrow());
-                let mut out = vec![0.0f32; len];
-                let mut guard = tap.lock().unwrap_or_else(PoisonError::into_inner);
-                if member == AudioMember::AnalyserGetFloatFrequencyData {
-                    guard.get_float_frequency_data(&mut out);
+        };
+        if bytes {
+            let view = view.borrow();
+            let range = typed::byte_range(&view);
+            if let Some(window) = view.buffer.borrow_mut().bytes.get_mut(range) {
+                if member == AudioMember::AnalyserGetByteFrequencyData {
+                    tap.get_byte_frequency_data(window);
                 } else {
-                    guard.get_float_time_domain_data(&mut out);
+                    tap.get_byte_time_domain_data(window);
                 }
-                drop(guard);
-                let view = arr.borrow();
-                let range = super::typed::byte_range(&view);
-                let mut bytes = view.buffer.borrow_mut();
-                if let Some(window) = bytes.bytes.get_mut(range) {
-                    write_floats(window, &out);
-                }
-                Ok(Value::Undefined)
             }
-            AudioMember::AnalyserGetByteFrequencyData
-            | AudioMember::AnalyserGetByteTimeDomainData => {
-                let Value::TypedArray(arr) = argument(0) else {
-                    return Err(self.type_error(
-                        "Failed to execute method on 'AnalyserNode': parameter 1 is not of type 'Uint8Array'.",
-                    ));
-                };
-                if arr.borrow().kind != ElementKind::Uint8 {
-                    return Err(self.type_error(
-                        "Failed to execute method on 'AnalyserNode': parameter 1 is not of type 'Uint8Array'.",
-                    ));
-                }
-                let view = arr.borrow();
-                let range = super::typed::byte_range(&view);
-                let mut bytes = view.buffer.borrow_mut();
-                if let Some(window) = bytes.bytes.get_mut(range) {
-                    let mut guard = tap.lock().unwrap_or_else(PoisonError::into_inner);
-                    if member == AudioMember::AnalyserGetByteFrequencyData {
-                        guard.get_byte_frequency_data(window);
-                    } else {
-                        guard.get_byte_time_domain_data(window);
+            return Ok(Value::Undefined);
+        }
+        let mut samples = view_floats(&view);
+        if member == AudioMember::AnalyserGetFloatFrequencyData {
+            tap.get_float_frequency_data(&mut samples);
+        } else {
+            tap.get_float_time_domain_data(&mut samples);
+        }
+        fill_view(&view, &samples);
+        Ok(Value::Undefined)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_audio_channels(
+        &mut self,
+        id: u32,
+        member: AudioMember,
+        value: Value,
+    ) -> Result<Value, ScriptError> {
+        let node = self.audio.node(id);
+        let (class, unit, context) = (node.class, node.unit.clone(), node.context);
+        let limit = match &self.audio.context(context).offline {
+            Some(offline) => offline.channels,
+            None => 2,
+        };
+        let mixing = lock(&unit).mixing;
+        let name = class_name(class);
+        let narrow = matches!(
+            class,
+            AudioClass::Panner
+                | AudioClass::StereoPanner
+                | AudioClass::Convolver
+                | AudioClass::DynamicsCompressor
+        );
+        let (wanted, refusal) = match member {
+            AudioMember::MaxChannelCount => return Ok(Value::Number(limit as f64)),
+            AudioMember::ChannelCount => return Ok(Value::Number(mixing.count as f64)),
+            AudioMember::ChannelCountMode => {
+                return Ok(Value::String(
+                    match mixing.mode {
+                        CountMode::Max => "max",
+                        CountMode::ClampedMax => "clamped-max",
+                        CountMode::Explicit => "explicit",
                     }
-                }
-                Ok(Value::Undefined)
+                    .into(),
+                ));
+            }
+            AudioMember::ChannelInterpretation => {
+                let name = if mixing.speakers {
+                    "speakers"
+                } else {
+                    "discrete"
+                };
+                return Ok(Value::String(name.into()));
+            }
+            AudioMember::SetChannelCount => {
+                let count = to_u32(self.coerce_number(value)?) as usize;
+                let fixed = matches!(
+                    class,
+                    AudioClass::ChannelMerger | AudioClass::ChannelSplitter
+                ) && count != mixing.count;
+                let offline = class == AudioClass::Destination
+                    && self.audio.context(context).offline.is_some();
+                let refusal = if fixed || (offline && count != limit) {
+                    Some((
+                        "InvalidStateError",
+                        format!(
+                            "{name}: channelCount cannot be changed from {}",
+                            mixing.count
+                        ),
+                    ))
+                } else if class == AudioClass::Destination && !(1..=limit).contains(&count) {
+                    Some((
+                        "IndexSizeError",
+                        format!(
+                            "The channel count provided ({count}) is outside the range [1, {limit}]."
+                        ),
+                    ))
+                } else if count == 0 || count > if narrow { 2 } else { MAX_CHANNELS as usize } {
+                    let most = if narrow { 2 } else { MAX_CHANNELS };
+                    Some((
+                        "NotSupportedError",
+                        format!(
+                            "The channel count provided ({count}) is outside the range [1, {most}]."
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                (Mixing { count, ..mixing }, refusal)
+            }
+            AudioMember::SetChannelCountMode => {
+                let mode = match self.coerce_string(value)?.as_str() {
+                    "max" => CountMode::Max,
+                    "clamped-max" => CountMode::ClampedMax,
+                    "explicit" => CountMode::Explicit,
+                    _ => return Ok(Value::Undefined),
+                };
+                let fixed = matches!(
+                    class,
+                    AudioClass::ChannelMerger | AudioClass::ChannelSplitter
+                ) || (class == AudioClass::Destination
+                    && self.audio.context(context).offline.is_some());
+                let refusal = if fixed && mode != CountMode::Explicit {
+                    Some((
+                        "InvalidStateError",
+                        format!("{name}: channelCountMode cannot be changed from 'explicit'"),
+                    ))
+                } else if narrow && mode == CountMode::Max {
+                    Some(("NotSupportedError", format!("{name}: 'max' is not allowed")))
+                } else {
+                    None
+                };
+                (Mixing { mode, ..mixing }, refusal)
+            }
+            AudioMember::SetChannelInterpretation => {
+                let speakers = match self.coerce_string(value)?.as_str() {
+                    "speakers" => true,
+                    "discrete" => false,
+                    _ => return Ok(Value::Undefined),
+                };
+                let fixed = class == AudioClass::ChannelSplitter && speakers;
+                let refusal = fixed.then(|| {
+                    (
+                        "InvalidStateError",
+                        format!("{name}: channelInterpretation cannot be changed from 'discrete'"),
+                    )
+                });
+                (Mixing { speakers, ..mixing }, refusal)
             }
             _ => unreachable!(),
+        };
+        if let Some((kind, message)) = refusal {
+            return Err(self.audio_error(kind, &message));
         }
+        lock(&unit).mixing = wanted;
+        Ok(Value::Undefined)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -4573,21 +4792,50 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
-        match member {
-            AudioMember::ParamValue => Ok(Value::Number(f64::from(self.audio.param(id).value))),
+        let state = self.audio.param(id);
+        let (param, context, owner) = (state.param.clone(), state.context, state.owner);
+        let now = self.audio.now(context);
+        let scheduled = match member {
+            AudioMember::ParamValue => return Ok(Value::Number(f64::from(param.value()))),
+            AudioMember::DefaultValue => {
+                return Ok(Value::Number(f64::from(param.default_value())));
+            }
+            AudioMember::MinValue => return Ok(Value::Number(f64::from(param.range().0))),
+            AudioMember::MaxValue => return Ok(Value::Number(f64::from(param.range().1))),
+            AudioMember::ParamAutomationRate => {
+                let name = if param.is_k_rate() {
+                    "k-rate"
+                } else {
+                    "a-rate"
+                };
+                return Ok(Value::String(name.into()));
+            }
+            AudioMember::SetParamAutomationRate => {
+                let slow = match self.coerce_string(argument(0))?.as_str() {
+                    "k-rate" => true,
+                    "a-rate" => false,
+                    _ => return Ok(Value::Undefined),
+                };
+                let class = owner.map(|(node, _)| self.audio.node(node).class);
+                if let Some(class @ (AudioClass::DynamicsCompressor | AudioClass::BufferSource)) =
+                    class
+                    && slow != param.is_k_rate()
+                {
+                    return Err(self.audio_error(
+                        "InvalidStateError",
+                        &format!(
+                            "{}: automationRate is fixed and cannot be changed to \"a-rate\"",
+                            class_name(class)
+                        ),
+                    ));
+                }
+                param.set_k_rate(slow);
+                return Ok(Value::Undefined);
+            }
             AudioMember::SetParamValue => {
                 let value = self.finite(argument(0), "float")? as f32;
-                let context = {
-                    let param = self.audio.param(id);
-                    param.value = value.clamp(param.min, param.max);
-                    param.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
+                param.set(value, now)
             }
-            AudioMember::DefaultValue => Ok(Value::Number(f64::from(self.audio.param(id).default))),
-            AudioMember::MinValue => Ok(Value::Number(f64::from(self.audio.param(id).min))),
-            AudioMember::MaxValue => Ok(Value::Number(f64::from(self.audio.param(id).max))),
             AudioMember::ParamSetValueAtTime
             | AudioMember::ParamLinearRampToValueAtTime
             | AudioMember::ParamExponentialRampToValueAtTime => {
@@ -4596,47 +4844,88 @@ impl ScriptRuntime {
                 if time < 0.0 {
                     return Err(self.range_error("AudioParam event time must be non-negative."));
                 }
-                if member == AudioMember::ParamExponentialRampToValueAtTime && value == 0.0 {
-                    return Err(self.range_error(
-                        "The float target value provided (0) should not be in the range (-0, 0].",
-                    ));
-                }
-                let context = {
-                    let param = self.audio.param(id);
-                    param.value = value.clamp(param.min, param.max);
-                    param.context
+                let kind = match member {
+                    AudioMember::ParamSetValueAtTime => Automation::Set(value),
+                    AudioMember::ParamLinearRampToValueAtTime => Automation::Linear(value),
+                    _ if value == 0.0 => {
+                        return Err(self.range_error(
+                            "The float target value provided (0) should not be in the range (-1.4013e-45, 1.4013e-45).",
+                        ));
+                    }
+                    _ => Automation::Exponential(value),
                 };
-                self.refresh_voices(context);
-                Ok(this)
+                param.schedule(time, kind, now)
             }
             AudioMember::ParamSetTargetAtTime => {
-                let target = self.finite(argument(0), "float")? as f32;
-                let start = self.finite(argument(1), "double")?;
+                let goal = self.finite(argument(0), "float")? as f32;
+                let time = self.finite(argument(1), "double")?;
                 let constant = self.finite(argument(2), "float")?;
-                if start < 0.0 || constant < 0.0 {
+                if time < 0.0 || constant < 0.0 {
                     return Err(
                         self.range_error("AudioParam setTargetAtTime times must be non-negative.")
                     );
                 }
-                let context = {
-                    let param = self.audio.param(id);
-                    param.value = target.clamp(param.min, param.max);
-                    param.context
-                };
-                self.refresh_voices(context);
-                Ok(this)
+                param.schedule(time, Automation::Target { goal, constant }, now)
             }
-            AudioMember::ParamCancelScheduledValues => {
-                let time = self.finite(argument(0), "double")?;
-                if time < 0.0 {
-                    return Err(
-                        self.range_error("cancelScheduledValues time must be non-negative.")
-                    );
+            AudioMember::ParamSetValueCurveAtTime => {
+                let values: Vec<f32> = self
+                    .read_sequence(argument(0))?
+                    .into_iter()
+                    .map(|value| value as f32)
+                    .collect();
+                let time = self.finite(argument(1), "double")?;
+                let duration = self.finite(argument(2), "double")?;
+                if values.len() < 2 {
+                    return Err(self.audio_error(
+                        "InvalidStateError",
+                        &format!(
+                            "The curve length provided ({}) is less than the minimum bound (2).",
+                            values.len()
+                        ),
+                    ));
                 }
-                Ok(this)
+                if time < 0.0 {
+                    return Err(self.range_error("AudioParam event time must be non-negative."));
+                }
+                if duration <= 0.0 {
+                    return Err(self.range_error(format!(
+                        "Duration ({duration}) must be strictly greater than 0."
+                    )));
+                }
+                let values = values.into();
+                param.schedule(time, Automation::Curve { values, duration }, now)
+            }
+            AudioMember::ParamCancelScheduledValues | AudioMember::ParamCancelAndHoldAtTime => {
+                let time = self.finite(argument(0), "double")?;
+                let holds = member == AudioMember::ParamCancelAndHoldAtTime;
+                if time < 0.0 {
+                    let name = if holds {
+                        "cancelAndHoldAtTime"
+                    } else {
+                        "cancelScheduledValues"
+                    };
+                    return Err(self.range_error(format!("{name} time must be non-negative.")));
+                }
+                if holds {
+                    param.hold(time, now);
+                } else {
+                    param.cancel(time, now);
+                }
+                true
             }
             _ => unreachable!(),
+        };
+        if !scheduled {
+            return Err(self.audio_error(
+                "NotSupportedError",
+                "the automation event overlaps a value curve on this AudioParam",
+            ));
         }
+        Ok(if member == AudioMember::SetParamValue {
+            Value::Undefined
+        } else {
+            this
+        })
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -4708,558 +4997,143 @@ impl ScriptRuntime {
         member: AudioMember,
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
-        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let argument = arguments.first().cloned().unwrap_or(Value::Undefined);
+        let unit = self.audio.unit(id);
+        let mut space = match &lock(&unit).dsp {
+            Dsp::Spatial { space, .. } => *space,
+            _ => unreachable!("checked against the member's interface"),
+        };
         match member {
             AudioMember::SpatialPanningModel => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::String(sp.panning_model.into()))
-            }
-            AudioMember::SetSpatialPanningModel => {
-                let s = self.coerce_string(argument(0))?;
-                let model = match s.as_str() {
-                    "equalpower" => "equalpower",
-                    "HRTF" => "HRTF",
-                    _ => {
-                        return Err(self.type_error(format!(
-                            "The provided value '{s}' is not a valid enum value of type PanningModelType."
-                        )));
-                    }
-                };
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.panning_model = model;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
+                let name = if space.hrtf { "HRTF" } else { "equalpower" };
+                return Ok(Value::String(name.into()));
             }
             AudioMember::SpatialDistanceModel => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::String(sp.distance_model.into()))
+                return Ok(Value::String(space.distance_model.into()));
             }
+            AudioMember::SpatialRefDistance => return Ok(Value::Number(space.ref_distance)),
+            AudioMember::SpatialMaxDistance => return Ok(Value::Number(space.max_distance)),
+            AudioMember::SpatialRolloffFactor => return Ok(Value::Number(space.rolloff_factor)),
+            AudioMember::SpatialConeInnerAngle => return Ok(Value::Number(space.cone_inner_angle)),
+            AudioMember::SpatialConeOuterAngle => return Ok(Value::Number(space.cone_outer_angle)),
+            AudioMember::SpatialConeOuterGain => return Ok(Value::Number(space.cone_outer_gain)),
+            AudioMember::SpatialSetPosition | AudioMember::SpatialSetOrientation => {
+                let first = if member == AudioMember::SpatialSetPosition {
+                    0
+                } else {
+                    3
+                };
+                let params = self.audio.node(id).params[first..first + 3].to_vec();
+                return self.set_axes(&params, arguments);
+            }
+            AudioMember::SetSpatialPanningModel => match self.coerce_string(argument)?.as_str() {
+                "equalpower" => space.hrtf = false,
+                "HRTF" => space.hrtf = true,
+                _ => {}
+            },
             AudioMember::SetSpatialDistanceModel => {
-                let s = self.coerce_string(argument(0))?;
-                let model = match s.as_str() {
+                space.distance_model = match self.coerce_string(argument)?.as_str() {
                     "linear" => "linear",
                     "inverse" => "inverse",
                     "exponential" => "exponential",
-                    _ => {
-                        return Err(self.type_error(format!(
-                            "The provided value '{s}' is not a valid enum value of type DistanceModelType."
-                        )));
+                    _ => space.distance_model,
+                }
+            }
+            _ => {
+                let value = self.finite(argument, "double")?;
+                match member {
+                    AudioMember::SetSpatialConeInnerAngle => space.cone_inner_angle = value,
+                    AudioMember::SetSpatialConeOuterAngle => space.cone_outer_angle = value,
+                    AudioMember::SetSpatialConeOuterGain => {
+                        if !(0.0..=1.0).contains(&value) {
+                            return Err(self.audio_error(
+                                "InvalidStateError",
+                                "coneOuterGain must be in [0, 1].",
+                            ));
+                        }
+                        space.cone_outer_gain = value;
                     }
-                };
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.distance_model = model;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialRefDistance => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Number(sp.ref_distance))
-            }
-            AudioMember::SetSpatialRefDistance => {
-                let val = self.finite(argument(0), "double")?;
-                if val < 0.0 {
-                    return Err(self.range_error("refDistance must be non-negative."));
-                }
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.ref_distance = val;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialMaxDistance => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Number(sp.max_distance))
-            }
-            AudioMember::SetSpatialMaxDistance => {
-                let val = self.finite(argument(0), "double")?;
-                if val <= 0.0 {
-                    return Err(self.range_error("maxDistance must be positive."));
-                }
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.max_distance = val;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialRolloffFactor => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Number(sp.rolloff_factor))
-            }
-            AudioMember::SetSpatialRolloffFactor => {
-                let val = self.finite(argument(0), "double")?;
-                if val < 0.0 {
-                    return Err(self.range_error("rolloffFactor must be non-negative."));
-                }
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.rolloff_factor = val;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialConeInnerAngle => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Number(sp.cone_inner_angle))
-            }
-            AudioMember::SetSpatialConeInnerAngle => {
-                let val = self.finite(argument(0), "double")?;
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.cone_inner_angle = val;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialConeOuterAngle => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Number(sp.cone_outer_angle))
-            }
-            AudioMember::SetSpatialConeOuterAngle => {
-                let val = self.finite(argument(0), "double")?;
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.cone_outer_angle = val;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialConeOuterGain => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                Ok(Value::Number(sp.cone_outer_gain))
-            }
-            AudioMember::SetSpatialConeOuterGain => {
-                let val = self.finite(argument(0), "double")?;
-                if !(0.0..=1.0).contains(&val) {
-                    return Err(
-                        self.audio_error("InvalidStateError", "coneOuterGain must be in [0, 1].")
-                    );
-                }
-                let context = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &mut node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    sp.cone_outer_gain = val;
-                    node.context
-                };
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::SpatialPosX
-            | AudioMember::SpatialPosY
-            | AudioMember::SpatialPosZ
-            | AudioMember::SpatialOrientX
-            | AudioMember::SpatialOrientY
-            | AudioMember::SpatialOrientZ => {
-                let NodeKind::SpatialPanner(sp) = &self.audio.node(id).kind else {
-                    unreachable!("checked against interface");
-                };
-                let handle = match member {
-                    AudioMember::SpatialPosX => sp.position_x.clone(),
-                    AudioMember::SpatialPosY => sp.position_y.clone(),
-                    AudioMember::SpatialPosZ => sp.position_z.clone(),
-                    AudioMember::SpatialOrientX => sp.orientation_x.clone(),
-                    AudioMember::SpatialOrientY => sp.orientation_y.clone(),
-                    _ => sp.orientation_z.clone(),
-                };
-                Ok(Value::Object(handle))
-            }
-            AudioMember::SpatialSetPosition | AudioMember::SpatialSetOrientation => {
-                let x = self.finite(argument(0), "float")? as f32;
-                let y = self.finite(argument(1), "float")? as f32;
-                let z = self.finite(argument(2), "float")? as f32;
-                let (context, px, py, pz) = {
-                    let node = self.audio.node(id);
-                    let NodeKind::SpatialPanner(sp) = &node.kind else {
-                        unreachable!("checked against interface");
-                    };
-                    if member == AudioMember::SpatialSetPosition {
-                        (
-                            node.context,
-                            sp.position_x.clone(),
-                            sp.position_y.clone(),
-                            sp.position_z.clone(),
-                        )
-                    } else {
-                        (
-                            node.context,
-                            sp.orientation_x.clone(),
-                            sp.orientation_y.clone(),
-                            sp.orientation_z.clone(),
-                        )
+                    AudioMember::SetSpatialMaxDistance => {
+                        if value <= 0.0 {
+                            return Err(self.range_error("maxDistance must be positive."));
+                        }
+                        space.max_distance = value;
                     }
-                };
-                self.audio.set_param_raw(&px, x);
-                self.audio.set_param_raw(&py, y);
-                self.audio.set_param_raw(&pz, z);
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
+                    AudioMember::SetSpatialRefDistance => {
+                        if value < 0.0 {
+                            return Err(self.range_error("refDistance must be non-negative."));
+                        }
+                        space.ref_distance = value;
+                    }
+                    AudioMember::SetSpatialRolloffFactor => {
+                        if value < 0.0 {
+                            return Err(self.range_error("rolloffFactor must be non-negative."));
+                        }
+                        space.rolloff_factor = value;
+                    }
+                    _ => unreachable!(),
+                }
             }
-            _ => unreachable!(),
         }
+        if let Dsp::Spatial { space: held, .. } = &mut lock(&unit).dsp {
+            *held = space;
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn set_axes(
+        &mut self,
+        params: &[ObjectHandle],
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let mut values = Vec::with_capacity(params.len());
+        for index in 0..params.len() {
+            let value = arguments.get(index).cloned().unwrap_or(Value::Undefined);
+            values.push(value);
+        }
+        for value in &mut values {
+            *value = Value::Number(self.finite(value.clone(), "float")?);
+        }
+        for (param, value) in params.iter().zip(values) {
+            self.call_audio(
+                AudioMember::SetParamValue,
+                Value::Object(param.clone()),
+                vec![value],
+            )?;
+        }
+        Ok(Value::Undefined)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn call_audio_listener(
+    fn call_audio_source(
         &mut self,
         id: u32,
         member: AudioMember,
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
-        match member {
-            AudioMember::ListenerPosX
-            | AudioMember::ListenerPosY
-            | AudioMember::ListenerPosZ
-            | AudioMember::ListenerFwdX
-            | AudioMember::ListenerFwdY
-            | AudioMember::ListenerFwdZ
-            | AudioMember::ListenerUpX
-            | AudioMember::ListenerUpY
-            | AudioMember::ListenerUpZ => {
-                let l = self.audio.listener(id);
-                let handle = match member {
-                    AudioMember::ListenerPosX => l.position_x.clone(),
-                    AudioMember::ListenerPosY => l.position_y.clone(),
-                    AudioMember::ListenerPosZ => l.position_z.clone(),
-                    AudioMember::ListenerFwdX => l.forward_x.clone(),
-                    AudioMember::ListenerFwdY => l.forward_y.clone(),
-                    AudioMember::ListenerFwdZ => l.forward_z.clone(),
-                    AudioMember::ListenerUpX => l.up_x.clone(),
-                    AudioMember::ListenerUpY => l.up_y.clone(),
-                    _ => l.up_z.clone(),
-                };
-                Ok(Value::Object(handle))
-            }
-            AudioMember::ListenerSetPosition => {
-                let x = self.finite(argument(0), "float")? as f32;
-                let y = self.finite(argument(1), "float")? as f32;
-                let z = self.finite(argument(2), "float")? as f32;
-                let (context, px, py, pz) = {
-                    let l = self.audio.listener(id);
-                    (
-                        l.context,
-                        l.position_x.clone(),
-                        l.position_y.clone(),
-                        l.position_z.clone(),
-                    )
-                };
-                self.audio.set_param_raw(&px, x);
-                self.audio.set_param_raw(&py, y);
-                self.audio.set_param_raw(&pz, z);
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            AudioMember::ListenerSetOrientation => {
-                let fx = self.finite(argument(0), "float")? as f32;
-                let fy = self.finite(argument(1), "float")? as f32;
-                let fz = self.finite(argument(2), "float")? as f32;
-                let ux = self.finite(argument(3), "float")? as f32;
-                let uy = self.finite(argument(4), "float")? as f32;
-                let uz = self.finite(argument(5), "float")? as f32;
-                let (context, fxh, fyh, fzh, uxh, uyh, uzh) = {
-                    let l = self.audio.listener(id);
-                    (
-                        l.context,
-                        l.forward_x.clone(),
-                        l.forward_y.clone(),
-                        l.forward_z.clone(),
-                        l.up_x.clone(),
-                        l.up_y.clone(),
-                        l.up_z.clone(),
-                    )
-                };
-                self.audio.set_param_raw(&fxh, fx);
-                self.audio.set_param_raw(&fyh, fy);
-                self.audio.set_param_raw(&fzh, fz);
-                self.audio.set_param_raw(&uxh, ux);
-                self.audio.set_param_raw(&uyh, uy);
-                self.audio.set_param_raw(&uzh, uz);
-                self.refresh_voices(context);
-                Ok(Value::Undefined)
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(super) fn call_audio(
-        &mut self,
-        member: AudioMember,
-        this: Value,
-        arguments: Vec<Value>,
-    ) -> Result<Value, ScriptError> {
-        let id = audio_id(&this).filter(|id| {
-            self.audio
-                .get(*id)
-                .is_some_and(|object| inherits(object.class(), owner(member)))
-        });
-        let Some(id) = id else {
-            return Err(self.type_error("Illegal invocation"));
+        let node = self.audio.node(id);
+        let (unit, plays_buffer) = (node.unit.clone(), node.class == AudioClass::BufferSource);
+        let interface = if plays_buffer {
+            "AudioBufferSourceNode"
+        } else {
+            "AudioScheduledSourceNode"
         };
-        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
-        let number = |value: f64| -> Result<Value, ScriptError> { Ok(Value::Number(value)) };
         match member {
-            AudioMember::SampleRate => number(f64::from(self.audio.context(id).rate)),
-            AudioMember::CurrentTime => {
-                let context = self.audio.context(id);
-                number(context.render.frames() as f64 / f64::from(context.rate))
-            }
-            AudioMember::State => Ok(Value::String(self.audio.context(id).state.into())),
-            AudioMember::Destination => {
-                Ok(Value::Object(self.audio.context(id).destination.clone()))
-            }
-            AudioMember::Listener => Ok(Value::Object(self.audio.context(id).listener.clone())),
-            AudioMember::AudioWorklet => Ok(Value::Object(self.audio.context(id).worklet.clone())),
-            AudioMember::CreateGain
-            | AudioMember::CreateBufferSource
-            | AudioMember::CreateBiquadFilter
-            | AudioMember::CreateDynamicsCompressor
-            | AudioMember::CreateStereoPanner
-            | AudioMember::CreatePanner
-            | AudioMember::CreateAnalyser
-            | AudioMember::CreateConvolver
-            | AudioMember::CreateWaveShaper => {
-                let class = match member {
-                    AudioMember::CreateGain => AudioClass::Gain,
-                    AudioMember::CreateBiquadFilter => AudioClass::BiquadFilter,
-                    AudioMember::CreateDynamicsCompressor => AudioClass::DynamicsCompressor,
-                    AudioMember::CreateStereoPanner => AudioClass::StereoPanner,
-                    AudioMember::CreatePanner => AudioClass::Panner,
-                    AudioMember::CreateAnalyser => AudioClass::Analyser,
-                    AudioMember::CreateConvolver => AudioClass::Convolver,
-                    AudioMember::CreateWaveShaper => AudioClass::WaveShaper,
-                    _ => AudioClass::BufferSource,
-                };
-                let prototype = self.intrinsics.audio.prototype(class);
-                Ok(Value::Object(self.new_node(id, class, prototype)))
-            }
-            AudioMember::CreateMediaStreamDestination => {
-                let prototype = self
-                    .intrinsics
-                    .audio
-                    .prototype(AudioClass::MediaStreamDestination);
-                Ok(Value::Object(
-                    self.new_media_stream_destination_node(id, prototype),
-                ))
-            }
-            AudioMember::CreateMediaElementSource => {
-                let prototype = self
-                    .intrinsics
-                    .audio
-                    .prototype(AudioClass::MediaElementSource);
-                self.new_media_element_source(id, prototype, argument(0))
-            }
-            AudioMember::CreateDelay => {
-                let max_delay = self.optional_finite(argument(0), 1.0)?;
-                let prototype = self.intrinsics.audio.prototype(AudioClass::Delay);
-                Ok(Value::Object(
-                    self.new_delay_node(id, prototype, max_delay)?,
-                ))
-            }
-            AudioMember::CreateBuffer => {
-                let channels = to_u32(self.coerce_number(argument(0))?);
-                let length = to_u32(self.coerce_number(argument(1))?);
-                let rate = self.coerce_number(argument(2))?;
-                let prototype = self.intrinsics.audio.prototype(AudioClass::Buffer);
-                self.new_buffer(prototype, channels, length, rate)
-            }
-            AudioMember::DecodeAudioData => Ok(self.decode_audio(id, &arguments)),
-            AudioMember::Resume | AudioMember::Suspend | AudioMember::Close => {
-                Ok(self.change_context(id, member))
-            }
-            AudioMember::Connect => self.connect_audio(id, &arguments),
-            AudioMember::Disconnect => {
-                self.disconnect_audio(id, &arguments)?;
-                Ok(Value::Undefined)
-            }
-            AudioMember::Context => {
-                let context = self.audio.node(id).context;
-                Ok(self
-                    .event_targets
-                    .get(&context)
-                    .and_then(super::object::ObjectWeak::upgrade)
-                    .map_or(Value::Null, Value::Object))
-            }
-            AudioMember::NumberOfInputs => number(match self.audio.node(id).kind {
-                NodeKind::Source(_) | NodeKind::MediaElement(_) => 0.0,
-                _ => 1.0,
-            }),
-            AudioMember::NumberOfOutputs => number(f64::from(self.node_outputs(id))),
-            AudioMember::ChannelCount | AudioMember::MaxChannelCount => number(2.0),
-            AudioMember::Gain => match &self.audio.node(id).kind {
-                NodeKind::Gain(param) => Ok(Value::Object(param.clone())),
-                _ => unreachable!("checked against the member's interface"),
-            },
-            AudioMember::BiquadType
-            | AudioMember::SetBiquadType
-            | AudioMember::BiquadFrequency
-            | AudioMember::BiquadDetune
-            | AudioMember::BiquadQ
-            | AudioMember::BiquadGain
-            | AudioMember::BiquadGetFrequencyResponse
-            | AudioMember::CompressorThreshold
-            | AudioMember::CompressorKnee
-            | AudioMember::CompressorRatio
-            | AudioMember::CompressorAttack
-            | AudioMember::CompressorRelease
-            | AudioMember::CompressorReduction
-            | AudioMember::DelayTime
-            | AudioMember::PannerPan => self.call_audio_dsp(id, member, &arguments),
-            AudioMember::AnalyserFftSize
-            | AudioMember::SetAnalyserFftSize
-            | AudioMember::AnalyserFrequencyBinCount
-            | AudioMember::AnalyserMinDecibels
-            | AudioMember::SetAnalyserMinDecibels
-            | AudioMember::AnalyserMaxDecibels
-            | AudioMember::SetAnalyserMaxDecibels
-            | AudioMember::AnalyserSmoothing
-            | AudioMember::SetAnalyserSmoothing
-            | AudioMember::AnalyserGetFloatFrequencyData
-            | AudioMember::AnalyserGetByteFrequencyData
-            | AudioMember::AnalyserGetFloatTimeDomainData
-            | AudioMember::AnalyserGetByteTimeDomainData => {
-                self.call_audio_analyser(id, member, &arguments)
-            }
-            AudioMember::ConvolverBuffer
-            | AudioMember::SetConvolverBuffer
-            | AudioMember::ConvolverNormalize
-            | AudioMember::SetConvolverNormalize
-            | AudioMember::WaveShaperCurve
-            | AudioMember::SetWaveShaperCurve
-            | AudioMember::WaveShaperOversample
-            | AudioMember::SetWaveShaperOversample
-            | AudioMember::MediaStreamDestStream
-            | AudioMember::MediaElement => self.call_audio_convolver_shaper(id, member, &arguments),
-            AudioMember::WorkletAddModule
-            | AudioMember::WorkletParameters
-            | AudioMember::WorkletPort
-            | AudioMember::WorkletPortPostMessage
-            | AudioMember::WorkletPortStart
-            | AudioMember::WorkletPortClose => self.call_audio_worklet(id, member, &arguments),
-            AudioMember::ParamValue
-            | AudioMember::SetParamValue
-            | AudioMember::DefaultValue
-            | AudioMember::MinValue
-            | AudioMember::MaxValue
-            | AudioMember::ParamSetValueAtTime
-            | AudioMember::ParamLinearRampToValueAtTime
-            | AudioMember::ParamExponentialRampToValueAtTime
-            | AudioMember::ParamSetTargetAtTime
-            | AudioMember::ParamCancelScheduledValues => {
-                self.call_audio_param(id, member, this, &arguments)
-            }
-            AudioMember::ParamMapSize
-            | AudioMember::ParamMapGet
-            | AudioMember::ParamMapHas
-            | AudioMember::ParamMapKeys
-            | AudioMember::ParamMapValues
-            | AudioMember::ParamMapEntries
-            | AudioMember::ParamMapForEach => {
-                self.call_audio_param_map(id, member, this, &arguments)
-            }
-            AudioMember::ListenerPosX
-            | AudioMember::ListenerPosY
-            | AudioMember::ListenerPosZ
-            | AudioMember::ListenerFwdX
-            | AudioMember::ListenerFwdY
-            | AudioMember::ListenerFwdZ
-            | AudioMember::ListenerUpX
-            | AudioMember::ListenerUpY
-            | AudioMember::ListenerUpZ
-            | AudioMember::ListenerSetPosition
-            | AudioMember::ListenerSetOrientation => {
-                self.call_audio_listener(id, member, &arguments)
-            }
-            AudioMember::SpatialPanningModel
-            | AudioMember::SetSpatialPanningModel
-            | AudioMember::SpatialDistanceModel
-            | AudioMember::SetSpatialDistanceModel
-            | AudioMember::SpatialRefDistance
-            | AudioMember::SetSpatialRefDistance
-            | AudioMember::SpatialMaxDistance
-            | AudioMember::SetSpatialMaxDistance
-            | AudioMember::SpatialRolloffFactor
-            | AudioMember::SetSpatialRolloffFactor
-            | AudioMember::SpatialConeInnerAngle
-            | AudioMember::SetSpatialConeInnerAngle
-            | AudioMember::SpatialConeOuterAngle
-            | AudioMember::SetSpatialConeOuterAngle
-            | AudioMember::SpatialConeOuterGain
-            | AudioMember::SetSpatialConeOuterGain
-            | AudioMember::SpatialPosX
-            | AudioMember::SpatialPosY
-            | AudioMember::SpatialPosZ
-            | AudioMember::SpatialOrientX
-            | AudioMember::SpatialOrientY
-            | AudioMember::SpatialOrientZ
-            | AudioMember::SpatialSetPosition
-            | AudioMember::SpatialSetOrientation => {
-                self.call_audio_spatial_panner(id, member, &arguments)
-            }
-            AudioMember::PlaybackRate => Ok(Value::Object(self.audio.source(id).rate.clone())),
-            AudioMember::SourceDetune => Ok(Value::Object(self.audio.source(id).detune.clone())),
             AudioMember::Start => {
                 let when = self.optional_finite(argument(0), 0.0)?;
-                let offset = self.optional_finite(argument(1), 0.0)?;
-                let duration = match argument(2) {
-                    Value::Undefined => None,
-                    value => Some(self.finite(value, "double")?),
+                let (offset, duration) = match argument(2) {
+                    _ if !plays_buffer => (0.0, None),
+                    Value::Undefined => (self.optional_finite(argument(1), 0.0)?, None),
+                    duration => (
+                        self.optional_finite(argument(1), 0.0)?,
+                        Some(self.finite(duration, "double")?),
+                    ),
                 };
                 if self.audio.source(id).start.is_some() {
                     return Err(self.audio_error(
                         "InvalidStateError",
-                        "Failed to execute 'start' on 'AudioBufferSourceNode': cannot call start more than once.",
+                        &format!("Failed to execute 'start' on '{interface}': cannot call start more than once."),
                     ));
                 }
                 for (name, value) in [("start time", when), ("offset", offset)]
@@ -5274,14 +5148,13 @@ impl ScriptRuntime {
                 }
                 self.audio.source(id).start = Some((when, offset, duration));
                 self.launch(id);
-                Ok(Value::Undefined)
             }
             AudioMember::Stop => {
                 let when = self.optional_finite(argument(0), 0.0)?;
                 if self.audio.source(id).start.is_none() {
                     return Err(self.audio_error(
                         "InvalidStateError",
-                        "Failed to execute 'stop' on 'AudioBufferSourceNode': cannot call stop without calling start first.",
+                        &format!("Failed to execute 'stop' on '{interface}': cannot call stop without calling start first."),
                     ));
                 }
                 if when < 0.0 {
@@ -5289,19 +5162,14 @@ impl ScriptRuntime {
                         "The stop time provided ({when}) is less than the minimum bound (0)."
                     )));
                 }
-                self.audio.source(id).stop = Some(when);
-                let context = self.audio.node(id).context;
-                let context = self.audio.context(context);
-                let frame = (when * f64::from(context.rate)).round() as u64;
-                context.render.update(id, |voice| voice.stop = Some(frame));
-                Ok(Value::Undefined)
+                if let Some(schedule) = lock(&unit).schedule() {
+                    schedule.stop = Some(when);
+                }
             }
-            AudioMember::Buffer => Ok(self
-                .audio
-                .source(id)
-                .buffer
-                .clone()
-                .map_or(Value::Null, Value::Object)),
+            AudioMember::Buffer => {
+                let buffer = self.audio.source(id).buffer.clone();
+                return Ok(buffer.map_or(Value::Null, Value::Object));
+            }
             AudioMember::SetBuffer => {
                 let buffer = match argument(0) {
                     Value::Null => None,
@@ -5326,30 +5194,301 @@ impl ScriptRuntime {
                     ));
                 }
                 source.had_buffer |= buffer.is_some();
+                if buffer.is_none()
+                    && let Dsp::Player(player) = &mut lock(&unit).dsp
+                {
+                    player.channels.clear();
+                }
                 source.buffer = buffer;
                 self.launch(id);
-                Ok(Value::Undefined)
             }
-            AudioMember::Loop => Ok(Value::Bool(self.audio.source(id).looped)),
-            AudioMember::LoopStart => number(self.audio.source(id).loop_start),
-            AudioMember::LoopEnd => number(self.audio.source(id).loop_end),
-            AudioMember::SetLoop | AudioMember::SetLoopStart | AudioMember::SetLoopEnd => {
-                let value = argument(0);
-                let looped = value.truthy();
+            AudioMember::Loop
+            | AudioMember::LoopStart
+            | AudioMember::LoopEnd
+            | AudioMember::SetLoop
+            | AudioMember::SetLoopStart
+            | AudioMember::SetLoopEnd => {
                 let seconds = match member {
-                    AudioMember::SetLoop => 0.0,
-                    _ => self.finite(value, "double")?,
+                    AudioMember::SetLoopStart | AudioMember::SetLoopEnd => {
+                        self.finite(argument(0), "double")?
+                    }
+                    _ => 0.0,
                 };
-                let source = self.audio.source(id);
+                let mut unit = lock(&unit);
+                let Dsp::Player(player) = &mut unit.dsp else {
+                    unreachable!("checked against the member's interface");
+                };
                 match member {
-                    AudioMember::SetLoop => source.looped = looped,
-                    AudioMember::SetLoopStart => source.loop_start = seconds,
-                    _ => source.loop_end = seconds,
+                    AudioMember::Loop => return Ok(Value::Bool(player.looped)),
+                    AudioMember::LoopStart => return Ok(Value::Number(player.loop_start)),
+                    AudioMember::LoopEnd => return Ok(Value::Number(player.loop_end)),
+                    AudioMember::SetLoop => player.looped = argument(0).truthy(),
+                    AudioMember::SetLoopStart => player.loop_start = seconds,
+                    _ => player.loop_end = seconds,
                 }
-                let context = self.audio.node(id).context;
-                self.refresh_voices(context);
+            }
+            _ => unreachable!(),
+        }
+        Ok(Value::Undefined)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn create_audio_node(
+        &mut self,
+        context: u32,
+        member: AudioMember,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let class = match member {
+            AudioMember::CreateGain => AudioClass::Gain,
+            AudioMember::CreateBufferSource => AudioClass::BufferSource,
+            AudioMember::CreateBiquadFilter => AudioClass::BiquadFilter,
+            AudioMember::CreateDynamicsCompressor => AudioClass::DynamicsCompressor,
+            AudioMember::CreateStereoPanner => AudioClass::StereoPanner,
+            AudioMember::CreatePanner => AudioClass::Panner,
+            AudioMember::CreateAnalyser => AudioClass::Analyser,
+            AudioMember::CreateConvolver => AudioClass::Convolver,
+            AudioMember::CreateWaveShaper => AudioClass::WaveShaper,
+            AudioMember::CreateOscillator => AudioClass::Oscillator,
+            AudioMember::CreateConstantSource => AudioClass::ConstantSource,
+            AudioMember::CreateDelay => AudioClass::Delay,
+            AudioMember::CreateIirFilter => AudioClass::IirFilter,
+            AudioMember::CreateChannelSplitter => AudioClass::ChannelSplitter,
+            AudioMember::CreateChannelMerger => AudioClass::ChannelMerger,
+            AudioMember::CreatePeriodicWave => AudioClass::PeriodicWave,
+            AudioMember::CreateMediaStreamDestination => AudioClass::MediaStreamDestination,
+            _ => AudioClass::MediaElementSource,
+        };
+        let prototype = self.intrinsics.audio.prototype(class);
+        let object = match class {
+            AudioClass::Delay => {
+                let longest = self.optional_finite(argument(0), 1.0)?;
+                self.new_delay_node(context, prototype, longest)?
+            }
+            AudioClass::IirFilter => {
+                self.new_iir_filter(context, prototype, argument(0), argument(1))?
+            }
+            AudioClass::ChannelSplitter | AudioClass::ChannelMerger => {
+                let ports = match argument(0) {
+                    Value::Undefined => None,
+                    value => Some(to_u32(self.coerce_number(value)?)),
+                };
+                self.new_channel_node(context, class, prototype, ports)?
+            }
+            AudioClass::PeriodicWave => {
+                let normalize = !self.option(&argument(2), "disableNormalization")?.truthy();
+                let (real, imag) = (Some(argument(0)), Some(argument(1)));
+                return self.new_wave(context, prototype, real, imag, normalize);
+            }
+            AudioClass::MediaStreamDestination => {
+                self.new_media_stream_destination_node(context, prototype)
+            }
+            AudioClass::MediaElementSource => {
+                self.new_media_element_source(context, prototype, argument(0))?
+            }
+            _ => self.new_node(context, class, prototype),
+        };
+        Ok(Value::Object(object))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn call_audio(
+        &mut self,
+        member: AudioMember,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let id = audio_id(&this).filter(|id| {
+            self.audio
+                .get(*id)
+                .is_some_and(|object| inherits(object.class(), owner(member)))
+        });
+        let Some(id) = id else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
+        let number = |value: f64| -> Result<Value, ScriptError> { Ok(Value::Number(value)) };
+        match member {
+            AudioMember::SampleRate => number(f64::from(self.audio.context(id).rate)),
+            AudioMember::CurrentTime => number(self.audio.now(id)),
+            AudioMember::State => Ok(Value::String(self.audio.context(id).state.into())),
+            AudioMember::Destination => {
+                Ok(Value::Object(self.audio.context(id).destination.clone()))
+            }
+            AudioMember::Listener => Ok(Value::Object(self.audio.context(id).listener.clone())),
+            AudioMember::AudioWorklet => Ok(Value::Object(self.audio.context(id).worklet.clone())),
+            AudioMember::CreateGain
+            | AudioMember::CreateBufferSource
+            | AudioMember::CreateBiquadFilter
+            | AudioMember::CreateDynamicsCompressor
+            | AudioMember::CreateDelay
+            | AudioMember::CreateStereoPanner
+            | AudioMember::CreatePanner
+            | AudioMember::CreateAnalyser
+            | AudioMember::CreateConvolver
+            | AudioMember::CreateWaveShaper
+            | AudioMember::CreateOscillator
+            | AudioMember::CreateConstantSource
+            | AudioMember::CreateIirFilter
+            | AudioMember::CreateChannelSplitter
+            | AudioMember::CreateChannelMerger
+            | AudioMember::CreatePeriodicWave
+            | AudioMember::CreateMediaStreamDestination
+            | AudioMember::CreateMediaElementSource => {
+                self.create_audio_node(id, member, &arguments)
+            }
+            AudioMember::CreateBuffer => {
+                let channels = to_u32(self.coerce_number(argument(0))?);
+                let length = to_u32(self.coerce_number(argument(1))?);
+                let rate = self.coerce_number(argument(2))?;
+                let prototype = self.intrinsics.audio.prototype(AudioClass::Buffer);
+                self.new_buffer(prototype, channels, length, rate)
+            }
+            AudioMember::DecodeAudioData => Ok(self.decode_audio(id, &arguments)),
+            AudioMember::Resume | AudioMember::Suspend | AudioMember::Close => {
+                Ok(self.change_context(id, member))
+            }
+            AudioMember::StartRendering => Ok(self.start_rendering(id)),
+            AudioMember::SuspendOffline => self.suspend_offline(id, argument(0)),
+            AudioMember::ResumeOffline => Ok(self.resume_offline(id)),
+            AudioMember::OfflineLength => number(self.audio.offline(id).length as f64),
+            AudioMember::Connect => self.connect_audio(id, &arguments),
+            AudioMember::Disconnect => {
+                self.disconnect_audio(id, &arguments)?;
                 Ok(Value::Undefined)
             }
+            AudioMember::Context => {
+                let context = self.audio.node(id).context;
+                Ok(self.live_target(context).map_or(Value::Null, Value::Object))
+            }
+            AudioMember::NumberOfInputs => {
+                let unit = self.audio.unit(id);
+                let inputs = lock(&unit).inputs;
+                number(inputs as f64)
+            }
+            AudioMember::NumberOfOutputs => number(self.node_outputs(id) as f64),
+            AudioMember::ChannelCount
+            | AudioMember::MaxChannelCount
+            | AudioMember::SetChannelCount
+            | AudioMember::ChannelCountMode
+            | AudioMember::SetChannelCountMode
+            | AudioMember::ChannelInterpretation
+            | AudioMember::SetChannelInterpretation => {
+                self.call_audio_channels(id, member, argument(0))
+            }
+            AudioMember::NodeParam(_, index) => {
+                let params = match self.audio.get(id) {
+                    Some(AudioObject::Node(node)) => &node.params,
+                    Some(AudioObject::Listener(listener)) => &listener.params,
+                    _ => unreachable!("checked against the member's interface"),
+                };
+                Ok(Value::Object(params[usize::from(index)].clone()))
+            }
+            AudioMember::BiquadType
+            | AudioMember::SetBiquadType
+            | AudioMember::BiquadGetFrequencyResponse
+            | AudioMember::IirGetFrequencyResponse
+            | AudioMember::CompressorReduction
+            | AudioMember::OscillatorType
+            | AudioMember::SetOscillatorType
+            | AudioMember::SetPeriodicWave => self.call_audio_dsp(id, member, &arguments),
+            AudioMember::AnalyserFftSize
+            | AudioMember::SetAnalyserFftSize
+            | AudioMember::AnalyserFrequencyBinCount
+            | AudioMember::AnalyserMinDecibels
+            | AudioMember::SetAnalyserMinDecibels
+            | AudioMember::AnalyserMaxDecibels
+            | AudioMember::SetAnalyserMaxDecibels
+            | AudioMember::AnalyserSmoothing
+            | AudioMember::SetAnalyserSmoothing
+            | AudioMember::AnalyserGetFloatFrequencyData
+            | AudioMember::AnalyserGetByteFrequencyData
+            | AudioMember::AnalyserGetFloatTimeDomainData
+            | AudioMember::AnalyserGetByteTimeDomainData => {
+                self.call_audio_analyser(id, member, argument(0))
+            }
+            AudioMember::ConvolverBuffer
+            | AudioMember::SetConvolverBuffer
+            | AudioMember::ConvolverNormalize
+            | AudioMember::SetConvolverNormalize
+            | AudioMember::WaveShaperCurve
+            | AudioMember::SetWaveShaperCurve
+            | AudioMember::WaveShaperOversample
+            | AudioMember::SetWaveShaperOversample
+            | AudioMember::MediaStreamDestStream
+            | AudioMember::MediaElement => {
+                self.call_audio_convolver_shaper(id, member, argument(0))
+            }
+            AudioMember::WorkletAddModule
+            | AudioMember::WorkletParameters
+            | AudioMember::WorkletPort
+            | AudioMember::WorkletPortPostMessage
+            | AudioMember::WorkletPortStart
+            | AudioMember::WorkletPortClose => self.call_audio_worklet(id, member, &arguments),
+            AudioMember::ParamValue
+            | AudioMember::SetParamValue
+            | AudioMember::DefaultValue
+            | AudioMember::MinValue
+            | AudioMember::MaxValue
+            | AudioMember::ParamAutomationRate
+            | AudioMember::SetParamAutomationRate
+            | AudioMember::ParamSetValueAtTime
+            | AudioMember::ParamLinearRampToValueAtTime
+            | AudioMember::ParamExponentialRampToValueAtTime
+            | AudioMember::ParamSetTargetAtTime
+            | AudioMember::ParamSetValueCurveAtTime
+            | AudioMember::ParamCancelScheduledValues
+            | AudioMember::ParamCancelAndHoldAtTime => {
+                self.call_audio_param(id, member, this, &arguments)
+            }
+            AudioMember::ParamMapSize
+            | AudioMember::ParamMapGet
+            | AudioMember::ParamMapHas
+            | AudioMember::ParamMapKeys
+            | AudioMember::ParamMapValues
+            | AudioMember::ParamMapEntries
+            | AudioMember::ParamMapForEach => {
+                self.call_audio_param_map(id, member, this, &arguments)
+            }
+            AudioMember::ListenerSetPosition => {
+                let params = self.audio.listener(id).params[..3].to_vec();
+                self.set_axes(&params, &arguments)
+            }
+            AudioMember::ListenerSetOrientation => {
+                let params = self.audio.listener(id).params[3..].to_vec();
+                self.set_axes(&params, &arguments)
+            }
+            AudioMember::SpatialPanningModel
+            | AudioMember::SetSpatialPanningModel
+            | AudioMember::SpatialDistanceModel
+            | AudioMember::SetSpatialDistanceModel
+            | AudioMember::SpatialRefDistance
+            | AudioMember::SetSpatialRefDistance
+            | AudioMember::SpatialMaxDistance
+            | AudioMember::SetSpatialMaxDistance
+            | AudioMember::SpatialRolloffFactor
+            | AudioMember::SetSpatialRolloffFactor
+            | AudioMember::SpatialConeInnerAngle
+            | AudioMember::SetSpatialConeInnerAngle
+            | AudioMember::SpatialConeOuterAngle
+            | AudioMember::SetSpatialConeOuterAngle
+            | AudioMember::SpatialConeOuterGain
+            | AudioMember::SetSpatialConeOuterGain
+            | AudioMember::SpatialSetPosition
+            | AudioMember::SpatialSetOrientation => {
+                self.call_audio_spatial_panner(id, member, &arguments)
+            }
+            AudioMember::Start
+            | AudioMember::Stop
+            | AudioMember::Buffer
+            | AudioMember::SetBuffer
+            | AudioMember::Loop
+            | AudioMember::SetLoop
+            | AudioMember::LoopStart
+            | AudioMember::SetLoopStart
+            | AudioMember::LoopEnd
+            | AudioMember::SetLoopEnd => self.call_audio_source(id, member, &arguments),
             AudioMember::BufferRate => number(f64::from(self.audio.buffer(id).rate)),
             AudioMember::Length => number(self.audio.buffer(id).length as f64),
             AudioMember::Duration => {
@@ -5368,27 +5507,14 @@ impl ScriptRuntime {
                 let buffer = self.audio.buffer(id);
                 buffer.sync(channel);
                 let samples = buffer.channels[channel].clone();
-                let target = target.borrow();
-                let range = super::typed::byte_range(&target);
-                let mut bytes = target.buffer.borrow_mut();
-                if let Some(window) = bytes.bytes.get_mut(range) {
-                    write_floats(window, &samples[start..]);
-                }
+                fill_view(&target, &samples[start..]);
                 Ok(Value::Undefined)
             }
             AudioMember::CopyToChannel => {
                 let source = self.float32_argument(argument(0), "copyToChannel")?;
                 let channel = self.channel_index(id, argument(1))?;
                 let start = self.start_index(id, argument(2))?;
-                let samples: Vec<f32> = {
-                    let source = source.borrow();
-                    let bytes = source.buffer.borrow();
-                    read_floats(
-                        &bytes
-                            .slice(super::typed::byte_range(&source))
-                            .unwrap_or_default(),
-                    )
-                };
+                let samples = view_floats(&source);
                 let buffer = self.audio.buffer(id);
                 buffer.sync(channel);
                 let mut data = buffer.channels[channel].to_vec();
@@ -5396,12 +5522,7 @@ impl ScriptRuntime {
                     *slot = *sample;
                 }
                 if let Some(view) = &buffer.views[channel] {
-                    let view = view.borrow();
-                    let range = super::typed::byte_range(&view);
-                    let mut bytes = view.buffer.borrow_mut();
-                    if let Some(window) = bytes.bytes.get_mut(range) {
-                        write_floats(window, &data);
-                    }
+                    fill_view(view, &data);
                 }
                 buffer.channels[channel] = data.into();
                 Ok(Value::Undefined)
@@ -5436,6 +5557,116 @@ mod tests {
             *self.0.borrow_mut() = Some(render);
             Ok(Box::new(Opened(sample_rate.unwrap_or(48_000))))
         }
+    }
+
+    #[test]
+    fn offline_graphs_render_the_expected_samples() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse_markup("<p></p>").unwrap(),
+        )));
+        runtime
+            .execute(
+                r#"
+            const show = (name, list) => console.log(name + ' ' + Array.from(list, v => +v.toFixed(3)).join(' '));
+            const render = async (name, build, spots, channels = 1) => {
+                const c = new OfflineAudioContext(channels, 1024, 44100);
+                await build(c);
+                const b = await c.startRendering();
+                for (let i = 0; i < channels; i++) show(name, spots.map(s => b.getChannelData(i)[s]));
+            };
+            const one = c => { const s = new ConstantSourceNode(c); s.start(); return s; };
+            const refused = (name, call) => { try { call(); console.log(name + ' ok'); } catch (e) { console.log(name + ' ' + e.name); } };
+            const code = `registerProcessor('mix', class extends AudioWorkletProcessor {
+                static get parameterDescriptors() { return [{ name: 'slow', automationRate: 'k-rate', defaultValue: 2 }]; }
+                process(inputs, outputs, { slow }) {
+                    for (let i = 0; i < 128; i++) {
+                        outputs[0][0][i] = inputs[0][0][i] * slow[0];
+                        outputs[1][0][i] = inputs[1][0][i] + slow.length;
+                    }
+                    return true;
+                }
+            })`;
+            (async () => {
+                await render('sine', c => {
+                    const o = new OscillatorNode(c, { frequency: 11025 }); o.connect(c.destination); o.start();
+                }, [0, 1, 2, 3]);
+                await render('ramp', c => {
+                    const s = one(c), g = new GainNode(c, { gain: 0 }); s.connect(g).connect(c.destination);
+                    g.gain.setValueAtTime(0, 0); g.gain.linearRampToValueAtTime(1, 512 / 44100);
+                    g.gain.setValueCurveAtTime([1, 0, 1], 600 / 44100, 200 / 44100);
+                }, [0, 128, 256, 512, 650, 700, 750, 1000]);
+                await render('modulated', c => {
+                    const s = one(c), g = new GainNode(c, { gain: 0.25 }); s.connect(g).connect(c.destination); one(c).connect(g.gain);
+                }, [0, 500]);
+                await render('iir', c => {
+                    one(c).connect(new IIRFilterNode(c, { feedforward: [0.5], feedback: [1, -0.5] })).connect(c.destination);
+                }, [0, 1, 2, 100]);
+                await render('swapped', c => {
+                    const m = new ChannelMergerNode(c, { numberOfInputs: 2 }), split = new ChannelSplitterNode(c, { numberOfOutputs: 2 });
+                    one(c).connect(new StereoPannerNode(c, { pan: -1 })).connect(split);
+                    split.connect(m, 0, 1); split.connect(m, 1, 0); m.connect(c.destination);
+                }, [0, 500], 2);
+                await render('panner', c => {
+                    one(c).connect(new PannerNode(c, { positionX: 2, refDistance: 1, rolloffFactor: 1 })).connect(c.destination);
+                }, [500], 2);
+                await render('suspended', c => {
+                    const g = new GainNode(c); one(c).connect(g).connect(c.destination);
+                    c.suspend(300 / 44100).then(() => { console.log('at ' + Math.round(c.currentTime * 44100)); g.gain.value = 0.25; c.resume(); });
+                }, [0, 383, 384, 1000]);
+                await render('worklet', async c => {
+                    await c.audioWorklet.addModule('data:text/javascript,' + encodeURIComponent(code));
+                    const w = new AudioWorkletNode(c, 'mix', { numberOfInputs: 2, numberOfOutputs: 2, outputChannelCount: [1, 1] });
+                    const s = one(c); s.connect(w, 0, 0); s.connect(w, 0, 1);
+                    const m = new ChannelMergerNode(c, { numberOfInputs: 2 }); w.connect(m, 0, 0); w.connect(m, 1, 1); m.connect(c.destination);
+                }, [0, 1000], 2);
+                const c = new OfflineAudioContext(1, 128, 44100), g = new GainNode(c);
+                g.gain.setValueCurveAtTime([0, 1], 1, 1);
+                refused('overlap', () => g.gain.setValueAtTime(1, 1.5));
+                refused('ramp to zero', () => g.gain.exponentialRampToValueAtTime(0, 3));
+                refused('merger count', () => { new ChannelMergerNode(c).channelCount = 2; });
+                refused('panner mode', () => { new PannerNode(c).channelCountMode = 'max'; });
+                refused('fixed rate', () => { new AudioBufferSourceNode(c).playbackRate.automationRate = 'a-rate'; });
+                c.oncomplete = e => console.log(e.constructor.name + ' ' + e.renderedBuffer.length + ' ' + c.state);
+                await c.startRendering();
+            })().catch(e => console.log('threw ' + e.name + ' ' + e.message));
+        "#,
+            )
+            .unwrap();
+        for _ in 0..5000 {
+            runtime.pump().unwrap();
+            runtime.advance_time(1).unwrap();
+            if runtime
+                .logs()
+                .last()
+                .is_some_and(|line| line.contains("CompletionEvent") || line.contains("threw"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            runtime.logs(),
+            [
+                "sine 0 1 0 -1",
+                "ramp 0 0.25 0.5 1 0.5 0 0.5 1",
+                "modulated 1.25 1.25",
+                "iir 0.5 0.75 0.875 1",
+                "swapped 0 0",
+                "swapped 1 1",
+                "panner 0",
+                "panner 0.5",
+                "at 384",
+                "suspended 1 1 0.25 0.25",
+                "worklet 2 2",
+                "worklet 2 2",
+                "overlap NotSupportedError",
+                "ramp to zero RangeError",
+                "merger count InvalidStateError",
+                "panner mode NotSupportedError",
+                "fixed rate InvalidStateError",
+                "OfflineAudioCompletionEvent 128 closed",
+            ]
+        );
     }
 
     #[test]
@@ -5518,9 +5749,6 @@ mod tests {
         runtime
             .execute("console.log(heard()); lanes[1].gain.gain.value = 0;")
             .unwrap();
-        // the change glides over one block and holds after it
-        render.render(&mut out, 2);
-        assert!(out[0] > 0.4 && out[254] < 0.13, "{out:?}");
         render.render(&mut out, 2);
         assert!(out.iter().all(|sample| *sample == 0.125), "{out:?}");
         runtime.execute("console.log(heard());").unwrap();
@@ -5676,7 +5904,7 @@ mod tests {
         runtime.advance_time(0).expect("tasks should run");
         assert_eq!(
             runtime.logs()[8..],
-            ["ended 6", "closed closed", "statechange closed"]
+            ["ended 128", "closed closed", "statechange closed"]
         );
         let views = runtime
             .audio

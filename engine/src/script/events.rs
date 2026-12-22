@@ -293,6 +293,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("persisted", Flag)],
     },
     EventInterface {
+        name: "OfflineAudioCompletionEvent",
+        parent: "Event",
+        members: &[("renderedBuffer", Any)],
+    },
+    EventInterface {
         name: "SecurityPolicyViolationEvent",
         parent: "Event",
         members: &[

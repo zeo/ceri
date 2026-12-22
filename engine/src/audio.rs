@@ -1,12 +1,15 @@
-// the sound of a page's audio contexts: voices script started, mixed on a device thread that
-// pulls frames, so a busy script thread never starves the speakers
+// the sound of a page's audio contexts: the nodes script connected, rendered on a device thread
+// that pulls frames, so a busy script thread never starves the speakers
 
+use std::collections::VecDeque;
+use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::bridge::Waker;
+use crate::web_audio::{Graph, lock};
 
 // the speakers a context plays through; dropping the output closes them
 pub trait AudioDevice {
@@ -31,16 +34,13 @@ struct Mix {
     sample_rate: u32,
     running: bool,
     muted: bool,
-    voices: Vec<Voice>,
-    // sounds with a mixer of their own, as captured media elements have
-    inputs: Vec<Input>,
+    // the nodes script made
+    nodes: Option<Arc<Mutex<Graph>>>,
     ended: Vec<u32>,
     waker: Option<Waker>,
-    scratch: Vec<f32>,
-    // a media element's sound, which fills the frames in place of the voices
+    // a sound that fills the frames in place of the nodes, as a media element's does
     feed: Option<Feed>,
-    // dsp nodes that voices reach through their sends; one without sends of its own runs
-    // over the whole mix
+    // dsp the host runs over the whole mix
     graph: Option<Arc<Mutex<AudioGraph>>>,
 }
 
@@ -51,11 +51,9 @@ impl Default for Mix {
             sample_rate: 48_000,
             running: false,
             muted: false,
-            voices: Vec::new(),
-            inputs: Vec::new(),
+            nodes: None,
             ended: Vec::new(),
             waker: None,
-            scratch: Vec::new(),
             feed: None,
             graph: None,
         }
@@ -64,74 +62,9 @@ impl Default for Mix {
 
 pub(crate) type Feed = Arc<dyn Fn(&mut [f32], usize) + Send + Sync>;
 
-// one path a signal takes: into a graph node's input or, with none, the speakers
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Route {
-    pub(crate) node: Option<usize>,
-    pub(crate) gain: f32,
-    // what the last block ended at, so a change glides over one block
-    reached: f32,
-}
-
-impl Route {
-    pub(crate) fn new(node: Option<usize>, gain: f32) -> Self {
-        Self {
-            node,
-            gain,
-            reached: gain,
-        }
-    }
-
-    fn add(&mut self, block: &[f32], out: &mut [f32], channels: usize) {
-        let step = (self.gain - self.reached) / (block.len() / channels).max(1) as f32;
-        for (out, block) in out
-            .chunks_exact_mut(channels)
-            .zip(block.chunks_exact(channels))
-        {
-            self.reached += step;
-            for (out, sample) in out.iter_mut().zip(block) {
-                *out += sample * self.reached;
-            }
-        }
-        self.reached = self.gain;
-    }
-}
-
-// swaps a signal's paths, gliding when only their gains changed
-fn redirect(sends: &mut Vec<Route>, mut next: Vec<Route>) {
-    if sends.len() == next.len() && sends.iter().zip(&next).all(|(a, b)| a.node == b.node) {
-        for (next, last) in next.iter_mut().zip(&*sends) {
-            next.reached = last.reached;
-        }
-    }
-    *sends = next;
-}
-
-struct Input {
-    id: u32,
-    render: AudioRender,
-    sends: Vec<Route>,
-}
-
-// a buffer source playing: where it reads, how fast, and where it goes
-pub(crate) struct Voice {
-    pub(crate) id: u32,
-    pub(crate) channels: Vec<Arc<[f32]>>,
-    // the context frame it starts sounding at, and the one it is cut at
-    pub(crate) start: u64,
-    pub(crate) stop: Option<u64>,
-    // in buffer frames: the next one read, the one it ends before, and a looped stretch
-    pub(crate) position: f64,
-    pub(crate) end: f64,
-    pub(crate) looped: Option<(f64, f64)>,
-    // buffer frames per context frame
-    pub(crate) step: f64,
-    pub(crate) sends: Vec<Route>,
-}
-
 impl AudioRender {
     fn mix(&self) -> MutexGuard<'_, Mix> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
     // fills interleaved frames for the device; a suspended context gives silence and stands still
@@ -140,79 +73,36 @@ impl AudioRender {
         if channels == 0 {
             return;
         }
-        let mut mix = self.mix();
+        let mix = self.mix();
         if !mix.running {
             return;
         }
-        let muted = mix.muted;
-        if let Some(feed) = mix.feed.clone() {
-            let graph = mix.graph.clone();
-            let sample_rate = mix.sample_rate;
-            drop(mix);
-            feed(out, channels);
-            if let Some(graph) = graph {
-                graph
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .process(out, channels, sample_rate);
-            }
-            if muted {
-                out.fill(0.0);
-            }
-            return;
-        }
-        let base = mix.frames;
-        let sample_rate = mix.sample_rate;
+        let feed = mix.feed.clone();
+        let nodes = mix.nodes.clone();
         let graph = mix.graph.clone();
-        let mut graph = graph
-            .as_ref()
-            .map(|graph| graph.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Some(graph) = &mut graph {
-            graph.clear(out.len());
-        }
-        let Mix {
-            voices,
-            inputs,
-            ended,
-            scratch,
-            ..
-        } = &mut *mix;
-        scratch.resize(out.len(), 0.0);
-        let mut deliver = |block: &[f32], sends: &mut [Route]| {
-            for send in sends {
-                match (send.node, &mut graph) {
-                    (None, _) => send.add(block, out, channels),
-                    (Some(node), Some(graph)) => {
-                        if let Some(input) = graph.inputs.get_mut(node) {
-                            send.add(block, input, channels);
-                        }
-                    }
-                    (Some(_), None) => {}
-                }
-            }
-        };
-        let before = ended.len();
-        voices.retain_mut(|voice| {
-            scratch.fill(0.0);
-            let sounding = voice.play(scratch, channels, base);
-            deliver(scratch, &mut voice.sends);
-            if !sounding {
-                ended.push(voice.id);
-            }
-            sounding
-        });
-        for input in inputs {
-            input.render.render(scratch, channels);
-            deliver(scratch, &mut input.sends);
-        }
-        let finished = ended.len() > before;
-        mix.frames += (out.len() / channels) as u64;
-        let waker = if finished { mix.waker.clone() } else { None };
+        let sample_rate = mix.sample_rate;
         drop(mix);
-        if let Some(graph) = &mut graph {
-            graph.process(out, channels, sample_rate);
+        let mut waker = None;
+        if let Some(feed) = feed {
+            feed(out, channels);
+        } else {
+            let mut ended = Vec::new();
+            let frames = nodes.map(|nodes| {
+                let mut nodes = lock(&nodes);
+                nodes.render(out, channels, &mut ended);
+                nodes.frame()
+            });
+            let mut mix = self.mix();
+            mix.frames = frames.unwrap_or(mix.frames + (out.len() / channels) as u64);
+            if !ended.is_empty() {
+                mix.ended.append(&mut ended);
+                waker.clone_from(&mix.waker);
+            }
         }
-        if muted {
+        if let Some(graph) = graph {
+            lock(&graph).process(out, channels, sample_rate);
+        }
+        if self.mix().muted {
             out.fill(0.0);
         }
         if let Some(waker) = waker {
@@ -256,107 +146,16 @@ impl AudioRender {
         self.mix().feed = Some(feed);
     }
 
-    pub(crate) fn play(&self, voice: Voice) {
-        let mut mix = self.mix();
-        mix.voices.retain(|playing| playing.id != voice.id);
-        mix.voices.push(voice);
+    pub(crate) fn set_nodes(&self, nodes: Arc<Mutex<Graph>>) {
+        self.mix().nodes = Some(nodes);
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    // sounds another mixer here until it is detached
-    pub(crate) fn attach(&self, id: u32, render: AudioRender, sends: Vec<Route>) {
-        let mut mix = self.mix();
-        mix.inputs.retain(|input| input.id != id);
-        mix.inputs.push(Input { id, render, sends });
-    }
-
-    pub(crate) fn detach(&self, id: u32) {
-        self.mix().inputs.retain(|input| input.id != id);
-    }
-
-    // swaps the graph together with the paths into it, which name its nodes by position
-    pub(crate) fn rewire(
-        &self,
-        graph: Option<Arc<Mutex<AudioGraph>>>,
-        mut sends: impl FnMut(u32) -> Vec<Route>,
-    ) {
-        let mut mix = self.mix();
-        mix.graph = graph;
-        let Mix { voices, inputs, .. } = &mut *mix;
-        let voices = voices.iter_mut().map(|voice| (voice.id, &mut voice.sends));
-        let inputs = inputs.iter_mut().map(|input| (input.id, &mut input.sends));
-        for (id, paths) in voices.chain(inputs) {
-            redirect(paths, sends(id));
-        }
-    }
-
-    pub(crate) fn update(&self, id: u32, change: impl FnOnce(&mut Voice)) {
-        if let Some(voice) = self.mix().voices.iter_mut().find(|voice| voice.id == id) {
-            change(voice);
-        }
-    }
-
     pub(crate) fn take_ended(&self) -> Vec<u32> {
         std::mem::take(&mut self.mix().ended)
-    }
-
-    // ends every voice at once, as closing the context does
-    pub(crate) fn silence(&self) -> Vec<u32> {
-        let mut mix = self.mix();
-        let mut ended = std::mem::take(&mut mix.ended);
-        ended.extend(mix.voices.drain(..).map(|voice| voice.id));
-        ended
-    }
-}
-
-impl Voice {
-    // adds this voice's frames from the context frame base on; false once it has finished
-    fn play(&mut self, out: &mut [f32], channels: usize, base: u64) -> bool {
-        for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
-            let now = base + index as u64;
-            if now < self.start {
-                continue;
-            }
-            if self.stop.is_some_and(|stop| now >= stop) {
-                return false;
-            }
-            match self.looped {
-                Some((from, to)) => {
-                    let span = to - from;
-                    if self.position >= to {
-                        self.position = from + (self.position - to) % span;
-                    } else if self.position < from && self.step < 0.0 {
-                        self.position = to - (from - self.position) % span;
-                    }
-                }
-                None if self.position >= self.end || self.position < 0.0 => return false,
-                None => {}
-            }
-            let whole = self.position.floor();
-            let at = whole as usize;
-            let fraction = (self.position - whole) as f32;
-            let read = |data: &[f32]| {
-                let here = data.get(at).copied().unwrap_or(0.0);
-                let next = data.get(at + 1).copied().unwrap_or(0.0);
-                here + (next - here) * fraction
-            };
-            let sources = self.channels.len();
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                // mono spreads to every speaker, stereo folds into one, the rest map in order
-                let value = match (sources, channels) {
-                    (1, _) => read(&self.channels[0]),
-                    (2, 1) => 0.5 * (read(&self.channels[0]) + read(&self.channels[1])),
-                    _ if channel < sources => read(&self.channels[channel]),
-                    _ => 0.0,
-                };
-                *sample += value;
-            }
-            self.position += self.step;
-        }
-        true
     }
 }
 
@@ -1040,7 +839,7 @@ fn normalize_fft_size(requested: usize) -> usize {
     clamped.next_power_of_two().min(32_768)
 }
 
-fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
+pub(crate) fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
     let mut j = 0usize;
@@ -1376,15 +1175,33 @@ impl DynamicsCompressorParams {
     }
 }
 
+// how far the static curve sits below its input, tracked per frame by a detector and an
+// envelope whose release slows as the gain nears its goal
 #[derive(Clone, Debug)]
 pub struct DynamicsCompressorNode {
     params: DynamicsCompressorParams,
     sample_rate: u32,
-    attack_coeff: f64,
-    release_coeff: f64,
-    // smoothed gain reduction in decibels (<= 0.0)
-    reduction_db: f64,
+    curve: CompressorCurve,
+    detector: f32,
+    gain: f32,
+    reduction_db: f32,
+    deepest_attack_db: Option<f32>,
+    lookahead: VecDeque<f32>,
+    channels: usize,
 }
+
+const COMPRESSOR_LOOKAHEAD_SECS: f32 = 0.006;
+const COMPRESSOR_METER_RELEASE_SECS: f32 = 0.325;
+const COMPRESSOR_DETECTOR_RELEASE_SECS: f32 = 0.0025;
+const COMPRESSOR_BLOCK: usize = 32;
+// a quartic through 0.09, 0.16, 0.42 and 0.98 of the release time, by how much is left to release
+const COMPRESSOR_RELEASE: [f32; 5] = [
+    0.09,
+    0.005_988_75,
+    0.050_409_514,
+    0.012_655_417,
+    0.000_946_319_4,
+];
 
 impl Default for DynamicsCompressorNode {
     fn default() -> Self {
@@ -1395,14 +1212,16 @@ impl Default for DynamicsCompressorNode {
 impl DynamicsCompressorNode {
     pub fn new(params: DynamicsCompressorParams, sample_rate: u32) -> Self {
         let params = params.clamped();
-        let rate = sample_rate.max(1);
-        let (attack_coeff, release_coeff) = compressor_ballistics(params, rate);
         Self {
             params,
-            sample_rate: rate,
-            attack_coeff,
-            release_coeff,
+            sample_rate: sample_rate.max(1),
+            curve: CompressorCurve::new(params),
+            detector: 0.0,
+            gain: 1.0,
             reduction_db: 0.0,
+            deepest_attack_db: None,
+            lookahead: VecDeque::new(),
+            channels: 0,
         }
     }
 
@@ -1411,25 +1230,23 @@ impl DynamicsCompressorNode {
     }
 
     pub fn set_params(&mut self, params: DynamicsCompressorParams) {
-        let clamped = params.clamped();
-        if self.params != clamped {
-            self.params = clamped;
-            let (attack, release) = compressor_ballistics(clamped, self.sample_rate);
-            self.attack_coeff = attack;
-            self.release_coeff = release;
+        let params = params.clamped();
+        if self.params != params {
+            self.params = params;
+            self.curve = CompressorCurve::new(params);
         }
     }
 
     pub fn reduction_db(&self) -> f32 {
-        self.reduction_db as f32
+        self.reduction_db
     }
 
     pub fn reset(&mut self) {
-        self.reduction_db = 0.0;
+        *self = Self::new(self.params, self.sample_rate);
     }
 
     pub fn static_reduction_db(&self, input_db: f32) -> f32 {
-        compressor_gain_reduction_db(f64::from(input_db), self.params) as f32
+        (decibels(self.curve.shape(amplitude(input_db))) - input_db).min(0.0)
     }
 
     pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
@@ -1437,72 +1254,138 @@ impl DynamicsCompressorNode {
             return;
         }
         let rate = sample_rate.max(1);
-        if self.sample_rate != rate {
+        if self.sample_rate != rate || self.channels != channels {
             self.sample_rate = rate;
-            let (attack, release) = compressor_ballistics(self.params, rate);
-            self.attack_coeff = attack;
-            self.release_coeff = release;
+            self.channels = channels;
+            let frames = (COMPRESSOR_LOOKAHEAD_SECS * rate as f32) as usize;
+            self.lookahead.clear();
+            self.lookahead.resize(frames * channels, 0.0);
         }
-        for frame in buffer.chunks_exact_mut(channels) {
-            let mut peak = 0.0f32;
-            for &sample in frame.iter() {
-                let mag = sample.abs();
-                if mag > peak {
-                    peak = mag;
+        let rate = rate as f32;
+        let makeup = (1.0 / self.curve.shape(1.0)).powf(0.6);
+        let meter_release = 1.0 - (-1.0 / (COMPRESSOR_METER_RELEASE_SECS * rate)).exp();
+        for block in buffer.chunks_mut(COMPRESSOR_BLOCK * channels) {
+            let goal = self.detector.asin() / FRAC_PI_2;
+            let releasing = goal > self.gain;
+            let envelope = self.envelope_rate(goal, releasing, rate);
+            for frame in block.chunks_exact_mut(channels) {
+                let peak = frame.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+                let attenuation = if peak <= 0.0001 {
+                    1.0
+                } else {
+                    self.curve.shape(peak) / peak
+                };
+                if attenuation > self.detector {
+                    let step = (-decibels(attenuation)).max(2.0)
+                        / (COMPRESSOR_DETECTOR_RELEASE_SECS * rate);
+                    self.detector += (attenuation - self.detector) * (amplitude(step) - 1.0);
+                } else {
+                    self.detector = attenuation;
+                }
+                self.detector = self.detector.min(1.0);
+                if releasing {
+                    self.gain = (self.gain * envelope).min(1.0);
+                } else {
+                    self.gain += (goal - self.gain) * envelope;
+                }
+                let warped = (self.gain * FRAC_PI_2).sin();
+                let level = decibels(warped);
+                if level < self.reduction_db {
+                    self.reduction_db = level;
+                } else {
+                    self.reduction_db += (level - self.reduction_db) * meter_release;
+                }
+                self.lookahead.extend(frame.iter());
+                for (sample, delayed) in frame.iter_mut().zip(self.lookahead.drain(..channels)) {
+                    *sample = delayed * makeup * warped;
                 }
             }
-            let target_reduction = if peak <= 1e-10 {
-                0.0
+        }
+    }
+
+    // releasing gives a factor a frame, attacking the share of the distance covered in one
+    fn envelope_rate(&mut self, goal: f32, releasing: bool, rate: f32) -> f32 {
+        let distance = decibels(self.gain / goal);
+        if releasing {
+            self.deepest_attack_db = None;
+            let distance = if distance.is_finite() { distance } else { -1.0 };
+            let left = 0.25 * (distance.clamp(-12.0, 0.0) + 12.0);
+            let frames = COMPRESSOR_RELEASE
+                .iter()
+                .rev()
+                .fold(0.0, |sum, term| sum * left + term)
+                * self.params.release_secs
+                * rate;
+            // a release of no time at all lands at once
+            return amplitude(5.0 / frames.max(1e-3)).min(f32::MAX);
+        }
+        let distance = if distance.is_finite() { distance } else { 1.0 };
+        let deepest = self.deepest_attack_db.unwrap_or(distance).max(distance);
+        self.deepest_attack_db = Some(deepest);
+        1.0 - (0.25 / deepest.max(0.5)).powf(1.0 / (self.params.attack_secs.max(0.001) * rate))
+    }
+}
+
+fn decibels(amplitude: f32) -> f32 {
+    20.0 * amplitude.log10()
+}
+
+fn amplitude(decibels: f32) -> f32 {
+    10.0f32.powf(0.05 * decibels)
+}
+
+// linear up to the threshold, an exponential knee, then a line of slope 1/ratio in decibels
+#[derive(Clone, Copy, Debug)]
+struct CompressorCurve {
+    threshold: f32,
+    bend: f32,
+    knee_end: f32,
+    knee_end_db: f32,
+    knee_end_output_db: f32,
+    slope: f32,
+}
+
+impl CompressorCurve {
+    fn new(params: DynamicsCompressorParams) -> Self {
+        let threshold = amplitude(params.threshold_db);
+        let knee_end_db = params.threshold_db + params.knee_db;
+        let knee_end = amplitude(knee_end_db);
+        let slope = 1.0 / params.ratio;
+        let beyond = knee_end * 1.001;
+        let (mut low, mut high, mut bend) = (0.1f32, 10_000.0f32, 5.0f32);
+        for _ in 0..15 {
+            let rise =
+                decibels(knee(beyond, threshold, bend)) - decibels(knee(knee_end, threshold, bend));
+            if rise / (decibels(beyond) - decibels(knee_end)) < slope {
+                high = bend;
             } else {
-                let level_db = 20.0 * f64::from(peak).log10();
-                compressor_gain_reduction_db(level_db, self.params)
-            };
-            // lower reduction_db means stronger attenuation, so attack tracks downward movement
-            let coeff = if target_reduction < self.reduction_db {
-                self.attack_coeff
-            } else {
-                self.release_coeff
-            };
-            let next = coeff * self.reduction_db + (1.0 - coeff) * target_reduction;
-            self.reduction_db = if next.abs() < 1e-12 { 0.0 } else { next };
-            let gain = if self.reduction_db == 0.0 {
-                1.0f32
-            } else {
-                10.0_f64.powf(self.reduction_db / 20.0) as f32
-            };
-            for sample in frame.iter_mut() {
-                *sample *= gain;
+                low = bend;
             }
+            bend = (low * high).sqrt();
         }
+        Self {
+            threshold,
+            bend,
+            knee_end,
+            knee_end_db,
+            knee_end_output_db: decibels(knee(knee_end, threshold, bend)),
+            slope,
+        }
+    }
+
+    fn shape(&self, input: f32) -> f32 {
+        if input < self.knee_end {
+            return knee(input, self.threshold, self.bend);
+        }
+        amplitude(self.knee_end_output_db + self.slope * (decibels(input) - self.knee_end_db))
     }
 }
 
-fn compressor_ballistics(params: DynamicsCompressorParams, sample_rate: u32) -> (f64, f64) {
-    let rate = f64::from(sample_rate.max(1));
-    let coeff = |secs: f32| {
-        if secs <= 0.0 {
-            0.0
-        } else {
-            (-1.0 / (f64::from(secs) * rate)).exp()
-        }
-    };
-    (coeff(params.attack_secs), coeff(params.release_secs))
-}
-
-fn compressor_gain_reduction_db(level_db: f64, params: DynamicsCompressorParams) -> f64 {
-    let threshold = f64::from(params.threshold_db);
-    let knee = f64::from(params.knee_db);
-    let ratio = f64::from(params.ratio).max(1.0);
-    if !level_db.is_finite() || level_db <= threshold || ratio <= 1.0 {
-        return 0.0;
-    }
-    let excess = level_db - threshold;
-    if knee > 0.0 && excess < knee {
-        // c1-continuous quadratic soft knee transitioning slope smoothly from 1 to 1/ratio
-        ((1.0 / ratio) - 1.0) * excess * excess / (2.0 * knee)
+fn knee(input: f32, threshold: f32, bend: f32) -> f32 {
+    if input < threshold {
+        input
     } else {
-        let out_db = threshold + 0.5 * knee + (level_db - (threshold + 0.5 * knee)) / ratio;
-        (out_db - level_db).min(0.0)
+        threshold + (1.0 - (-bend * (input - threshold)).exp()) / bend
     }
 }
 
@@ -3322,9 +3205,6 @@ impl AudioGraphNode {
 #[derive(Default)]
 pub struct AudioGraph {
     nodes: Vec<AudioGraphNode>,
-    // where each node's output goes, always to later nodes; without any the nodes are a chain
-    sends: Vec<Vec<Route>>,
-    inputs: Vec<Vec<f32>>,
     master_gain: GainStage,
 }
 
@@ -3431,51 +3311,12 @@ impl AudioGraph {
         &mut self.nodes
     }
 
-    pub(crate) fn set_sends(&mut self, sends: Vec<Vec<Route>>) {
-        self.sends.resize_with(sends.len(), Vec::new);
-        for (paths, next) in self.sends.iter_mut().zip(sends) {
-            redirect(paths, next);
-        }
-    }
-
-    // silences the nodes' inputs for the next block
-    fn clear(&mut self, samples: usize) {
-        self.inputs.resize_with(self.sends.len(), Vec::new);
-        for input in &mut self.inputs {
-            input.clear();
-            input.resize(samples, 0.0);
-        }
-    }
-
     pub fn process(&mut self, buffer: &mut [f32], channels: usize, sample_rate: u32) {
         if channels == 0 || buffer.is_empty() {
             return;
         }
-        if self.sends.is_empty() {
-            for node in &mut self.nodes {
-                node.process(buffer, channels, sample_rate);
-            }
-        } else {
-            for (index, (node, sends)) in self.nodes.iter_mut().zip(&mut self.sends).enumerate() {
-                let (inputs, later) = self.inputs.split_at_mut(index + 1);
-                let Some(input) = inputs.last_mut() else {
-                    continue;
-                };
-                node.process(input, channels, sample_rate);
-                for send in sends {
-                    match send.node {
-                        None => send.add(input, buffer, channels),
-                        Some(next) => {
-                            if let Some(next) = next
-                                .checked_sub(index + 1)
-                                .and_then(|next| later.get_mut(next))
-                            {
-                                send.add(input, next, channels);
-                            }
-                        }
-                    }
-                }
-            }
+        for node in &mut self.nodes {
+            node.process(buffer, channels, sample_rate);
         }
         self.master_gain.process_interleaved(buffer, channels);
     }
@@ -3531,38 +3372,14 @@ mod tests {
         assert!(decode(b"ID3\x04 not a wave file".to_vec(), 48_000, None).is_none());
     }
 
-    #[test]
-    fn voices_mix_from_their_start_frame_at_their_rate_and_gain_until_they_end() {
-        let render = AudioRender::default();
-        render.set_running(true);
-        let ramp: Arc<[f32]> = (0..8).map(|n| n as f32).collect();
-        render.play(Voice {
-            id: 7,
-            channels: vec![ramp],
-            start: 2,
-            stop: None,
-            position: 1.0,
-            end: 8.0,
-            looped: None,
-            step: 1.5,
-            sends: vec![Route::new(None, 0.5)],
-        });
-        let mut out = vec![0.0; 12];
-        render.render(&mut out, 2);
-        assert_eq!(
-            out,
-            [
-                0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.25, 1.25, 2.0, 2.0, 2.75, 2.75
-            ]
-        );
-        assert!(render.take_ended().is_empty());
-        render.render(&mut out, 1);
-        assert_eq!(&out[..2], [3.5, 0.0]);
-        assert_eq!(render.take_ended(), [7]);
-        assert_eq!(render.frames(), 18);
-        render.set_running(false);
-        render.render(&mut out, 2);
-        assert_eq!(render.frames(), 18);
+    fn mono_feed(sound: Vec<f32>) -> Feed {
+        let at = AtomicUsize::new(0);
+        Arc::new(move |out, channels| {
+            for frame in out.chunks_exact_mut(channels) {
+                let sample = sound.get(at.fetch_add(1, Ordering::Relaxed));
+                frame.fill(sample.copied().unwrap_or(0.0));
+            }
+        })
     }
 
     fn sine_interleaved(
@@ -3759,7 +3576,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_render_graph_mixes_voices_through_gain_biquad_and_analyser() {
+    fn audio_render_graph_takes_a_feed_through_gain_biquad_and_analyser() {
         let rate = 48_000u32;
         let frames = 4096usize;
         let render = AudioRender::default();
@@ -3767,34 +3584,12 @@ mod tests {
         render.set_running(true);
 
         // mix a 375 hz tone (bin 8) and a 6000 hz tone (bin 128) at unity gain
-        let low_tone: Arc<[f32]> = (0..frames)
-            .map(|n| (n as f32 * 375.0 * std::f32::consts::TAU / rate as f32).sin())
-            .collect();
-        let high_tone: Arc<[f32]> = (0..frames)
-            .map(|n| (n as f32 * 6000.0 * std::f32::consts::TAU / rate as f32).sin())
-            .collect();
-        render.play(Voice {
-            id: 1,
-            channels: vec![low_tone],
-            start: 0,
-            stop: None,
-            position: 0.0,
-            end: frames as f64,
-            looped: None,
-            step: 1.0,
-            sends: vec![Route::new(None, 1.0)],
-        });
-        render.play(Voice {
-            id: 2,
-            channels: vec![high_tone],
-            start: 0,
-            stop: None,
-            position: 0.0,
-            end: frames as f64,
-            looped: None,
-            step: 1.0,
-            sends: vec![Route::new(None, 1.0)],
-        });
+        let tone = |hz: f32, n: usize| (n as f32 * hz * std::f32::consts::TAU / rate as f32).sin();
+        render.set_feed(mono_feed(
+            (0..frames)
+                .map(|n| tone(375.0, n) + tone(6000.0, n))
+                .collect(),
+        ));
 
         let analyser = Arc::new(Mutex::new(AnalyserTap::new(1024)));
         analyser.lock().unwrap().set_smoothing_time_constant(0.0);
@@ -3931,42 +3726,40 @@ mod tests {
         };
         let mut comp = DynamicsCompressorNode::new(params, rate);
 
-        // static curve: unity below threshold, smooth soft knee, stronger reduction above knee
-        assert_eq!(comp.static_reduction_db(-30.0), 0.0);
+        assert!(comp.static_reduction_db(-30.0).abs() < 1e-3);
         let mid_knee = comp.static_reduction_db(-14.0);
         let above_knee = comp.static_reduction_db(0.0);
         assert!(mid_knee < 0.0 && above_knee < mid_knee - 5.0);
 
-        // quiet signal below -20 db passes untouched with zero gain reduction
-        let mut quiet: Vec<f32> = sine_interleaved(440.0, rate, 2048, 2)
-            .into_iter()
-            .map(|s| s * 0.05)
-            .collect();
-        let quiet_in_rms = rms_of(&quiet);
-        comp.process_interleaved(&mut quiet, 2, rate);
-        let quiet_out_rms = rms_of(&quiet);
-        assert!((quiet_out_rms - quiet_in_rms).abs() < 1e-4);
-        assert!(comp.reduction_db().abs() < 1e-3);
+        let steady = |comp: &mut DynamicsCompressorNode, level: f32| {
+            let mut tone: Vec<f32> = sine_interleaved(440.0, rate, 96_000, 2)
+                .into_iter()
+                .map(|s| s * level)
+                .collect();
+            let before = rms_of(&tone[96_000..]);
+            comp.process_interleaved(&mut tone, 2, rate);
+            rms_of(&tone[96_000..]) / before
+        };
+        // a quiet tone gets only the make-up gain, six tenths of what full scale loses
+        let makeup = 10.0f32.powf(-0.6 * above_knee / 20.0);
+        let quiet = steady(&mut comp, 0.05);
+        assert!((quiet - makeup).abs() < 0.02, "{quiet} against {makeup}");
+        assert!(comp.reduction_db().abs() < 0.1);
 
-        // loud full-scale tone engages compression and reports negative reduction_db
-        let mut loud = sine_interleaved(440.0, rate, 4096, 2);
-        let loud_in_rms = rms_of(&loud[4096..]);
-        comp.process_interleaved(&mut loud, 2, rate);
-        let loud_out_rms = rms_of(&loud[4096..]);
-        assert!(
-            loud_out_rms < loud_in_rms * 0.55,
-            "expected loud compression, in={loud_in_rms} out={loud_out_rms}"
-        );
+        let loud = steady(&mut comp, 1.0);
+        assert!(loud < quiet * 0.55, "{loud} against {quiet}");
         assert!(comp.reduction_db() < -6.0, "got {}", comp.reduction_db());
 
-        // silence tail releases gain reduction back toward 0 db
-        let mut silence = vec![0.0f32; 24_000 * 2];
+        let mut silence = vec![0.0f32; 96_000 * 2];
         comp.process_interleaved(&mut silence, 2, rate);
-        assert!(
-            comp.reduction_db() > -0.5,
-            "expected release recovery near 0 db, got {}",
-            comp.reduction_db()
-        );
+        assert!(comp.reduction_db() > -0.5, "got {}", comp.reduction_db());
+
+        // six milliseconds of lookahead
+        comp.reset();
+        let mut step = vec![0.5f32; 600];
+        comp.process_interleaved(&mut step, 1, rate);
+        assert!(step[..288].iter().all(|s| *s == 0.0));
+        assert!(step[288..].iter().all(|s| *s > 0.0));
     }
 
     #[test]
@@ -4102,20 +3895,10 @@ mod tests {
         render.set_sample_rate(rate);
         render.set_running(true);
 
-        let voice_buf: Arc<[f32]> = (0..frames)
+        let sound = (0..frames)
             .map(|n| (n as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.9)
             .collect();
-        render.play(Voice {
-            id: 10,
-            channels: vec![voice_buf],
-            start: 0,
-            stop: None,
-            position: 0.0,
-            end: frames as f64,
-            looped: None,
-            step: 1.0,
-            sends: vec![Route::new(None, 1.0)],
-        });
+        render.set_feed(mono_feed(sound));
 
         let (mut worklet_tx, worklet_rx) = AudioGraph::ring_buffer(frames * 2);
         assert_eq!(worklet_tx.push_slice(&vec![0.1f32; frames * 2]), frames * 2);
@@ -4142,7 +3925,7 @@ mod tests {
         let mut out = vec![0.0f32; frames * 2];
         render.render(&mut out, 2);
 
-        // right channel carries hard-panned voice + worklet bed; left channel has only worklet bed
+        // right channel carries hard-panned sound + worklet bed; left channel has only worklet bed
         let left_tail: Vec<f32> = out[512 * 2..].iter().step_by(2).copied().collect();
         let right_tail: Vec<f32> = out[512 * 2 + 1..].iter().step_by(2).copied().collect();
         assert!(rms_of(&right_tail) > rms_of(&left_tail) * 3.0);

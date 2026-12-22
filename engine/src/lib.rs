@@ -368,6 +368,7 @@ mod unicode_tables;
 mod variation;
 mod video;
 mod wasm;
+mod web_audio;
 mod weburl;
 #[cfg(feature = "windowed")]
 mod window;
