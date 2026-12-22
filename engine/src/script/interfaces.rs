@@ -136,11 +136,22 @@ pub(super) enum Kind {
     // an attribute naming an element by its id, or several
     Reference(&'static str),
     References(&'static str),
+    // a live view of an svg attribute, on its own or behind baseVal and animVal
+    Live(&'static str, SvgKind),
+    Animated(&'static str, SvgKind, &'static str),
+    // a member svg_element_member answers
+    SvgOwn,
+    SvgCall(u32),
 }
 
+use super::svg_dom::SvgKind;
 use Kind::{
-    Count, Enumerated, Flag, Handler, Integer, Method, Nullable, Own, OwnCall, OwnSet, ReadOnly,
-    ReadWrite, Reference, References, Reflect as Attr, Url,
+    Animated, Count, Enumerated, Flag, Handler, Integer, Live, Method, Nullable, Own, OwnCall,
+    OwnSet, ReadOnly, ReadWrite, Reference, References, Reflect as Attr, SvgCall, SvgOwn, Url,
+};
+use SvgKind::{
+    AspectRatio, Enumeration, Length, Lengths, Number, Numbers, Points, Rect, Text, Texts,
+    Transforms,
 };
 
 const ANY: u32 = i32::MAX as u32;
@@ -171,6 +182,9 @@ const FORM_ENCTYPE: Kind = Enumerated(
     "",
     "application/x-www-form-urlencoded",
 );
+
+const SVG_UNITS: SvgKind = Enumeration(&["userSpaceOnUse", "objectBoundingBox"]);
+const SVG_HREF: Kind = Animated("href", Text, "");
 
 struct Interface {
     name: &'static str,
@@ -811,41 +825,122 @@ static INTERFACES: &[Interface] = &[
             ("style", ReadWrite),
             ("dataset", ReadOnly),
             ("nonce", ReadWrite),
+            ("ownerSVGElement", SvgOwn),
+            ("viewportElement", SvgOwn),
+            ("autofocus", Flag("autofocus")),
+            ("tabIndex", ReadWrite),
+            ("focus", Method(0)),
+            ("blur", Method(0)),
         ],
     },
     Interface {
         name: "SVGGraphicsElement",
         parent: "SVGElement",
-        members: &[("getBBox", Method(0))],
+        members: &[
+            ("transform", Animated("transform", Transforms, "")),
+            ("nearestViewportElement", SvgOwn),
+            ("farthestViewportElement", SvgOwn),
+            ("requiredExtensions", Live("requiredExtensions", Texts)),
+            ("systemLanguage", Live("systemLanguage", Texts)),
+            ("getBBox", SvgCall(0)),
+            ("getCTM", SvgCall(0)),
+            ("getScreenCTM", SvgCall(0)),
+        ],
     },
     Interface {
         name: "SVGSVGElement",
         parent: "SVGGraphicsElement",
         members: &[
-            ("createSVGRect", Method(0)),
-            ("createSVGPoint", Method(0)),
-            ("createSVGMatrix", Method(0)),
+            ("x", Animated("x", Length, "0")),
+            ("y", Animated("y", Length, "0")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("viewBox", Animated("viewBox", Rect, "0 0 0 0")),
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+            ("createSVGNumber", SvgCall(0)),
+            ("createSVGLength", SvgCall(0)),
+            ("createSVGPoint", SvgCall(0)),
+            ("createSVGMatrix", SvgCall(0)),
+            ("createSVGRect", SvgCall(0)),
+            ("createSVGTransform", SvgCall(0)),
+            ("createSVGTransformFromMatrix", SvgCall(1)),
+            ("getElementById", SvgCall(1)),
+            ("suspendRedraw", SvgCall(1)),
+            ("unsuspendRedraw", SvgCall(1)),
+            ("unsuspendRedrawAll", SvgCall(0)),
+            ("forceRedraw", SvgCall(0)),
         ],
     },
     Interface {
         name: "SVGGeometryElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("pathLength", Animated("pathLength", Number, "0")),
+            ("isPointInFill", SvgCall(0)),
+            ("isPointInStroke", SvgCall(0)),
+            ("getTotalLength", SvgCall(0)),
+            ("getPointAtLength", SvgCall(1)),
+        ],
     },
     Interface {
         name: "SVGTextContentElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("textLength", Animated("textLength", Length, "0")),
+            (
+                "lengthAdjust",
+                Animated(
+                    "lengthAdjust",
+                    Enumeration(&["spacing", "spacingAndGlyphs"]),
+                    "spacing",
+                ),
+            ),
+            ("getCharNumAtPosition", SvgCall(0)),
+            ("getComputedTextLength", SvgCall(0)),
+            ("getEndPositionOfChar", SvgCall(1)),
+            ("getExtentOfChar", SvgCall(1)),
+            ("getNumberOfChars", SvgCall(0)),
+            ("getRotationOfChar", SvgCall(1)),
+            ("getStartPositionOfChar", SvgCall(1)),
+            ("getSubStringLength", SvgCall(2)),
+        ],
     },
     Interface {
         name: "SVGTextPositioningElement",
         parent: "SVGTextContentElement",
-        members: &[],
+        members: &[
+            ("x", Animated("x", Lengths, "")),
+            ("y", Animated("y", Lengths, "")),
+            ("dx", Animated("dx", Lengths, "")),
+            ("dy", Animated("dy", Lengths, "")),
+            ("rotate", Animated("rotate", Numbers, "")),
+        ],
     },
     Interface {
         name: "SVGGradientElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[
+            (
+                "gradientUnits",
+                Animated("gradientUnits", SVG_UNITS, "objectBoundingBox"),
+            ),
+            (
+                "gradientTransform",
+                Animated("gradientTransform", Transforms, ""),
+            ),
+            (
+                "spreadMethod",
+                Animated(
+                    "spreadMethod",
+                    Enumeration(&["pad", "reflect", "repeat"]),
+                    "pad",
+                ),
+            ),
+            ("href", SVG_HREF),
+        ],
     },
     Interface {
         name: "SVGAnimationElement",
@@ -860,32 +955,59 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGCircleElement",
         parent: "SVGGeometryElement",
-        members: &[],
+        members: &[
+            ("cx", Animated("cx", Length, "0")),
+            ("cy", Animated("cy", Length, "0")),
+            ("r", Animated("r", Length, "0")),
+        ],
     },
     Interface {
         name: "SVGRectElement",
         parent: "SVGGeometryElement",
-        members: &[],
+        members: &[
+            ("x", Animated("x", Length, "0")),
+            ("y", Animated("y", Length, "0")),
+            ("width", Animated("width", Length, "0")),
+            ("height", Animated("height", Length, "0")),
+            ("rx", Animated("rx", Length, "0")),
+            ("ry", Animated("ry", Length, "0")),
+        ],
     },
     Interface {
         name: "SVGEllipseElement",
         parent: "SVGGeometryElement",
-        members: &[],
+        members: &[
+            ("cx", Animated("cx", Length, "0")),
+            ("cy", Animated("cy", Length, "0")),
+            ("rx", Animated("rx", Length, "0")),
+            ("ry", Animated("ry", Length, "0")),
+        ],
     },
     Interface {
         name: "SVGLineElement",
         parent: "SVGGeometryElement",
-        members: &[],
+        members: &[
+            ("x1", Animated("x1", Length, "0")),
+            ("y1", Animated("y1", Length, "0")),
+            ("x2", Animated("x2", Length, "0")),
+            ("y2", Animated("y2", Length, "0")),
+        ],
     },
     Interface {
         name: "SVGPolylineElement",
         parent: "SVGGeometryElement",
-        members: &[],
+        members: &[
+            ("animatedPoints", Live("points", Points)),
+            ("points", Live("points", Points)),
+        ],
     },
     Interface {
         name: "SVGPolygonElement",
         parent: "SVGGeometryElement",
-        members: &[],
+        members: &[
+            ("animatedPoints", Live("points", Points)),
+            ("points", Live("points", Points)),
+        ],
     },
     Interface {
         name: "SVGGElement",
@@ -895,22 +1017,43 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGUseElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("x", Animated("x", Length, "0")),
+            ("y", Animated("y", Length, "0")),
+            ("width", Animated("width", Length, "0")),
+            ("height", Animated("height", Length, "0")),
+            ("href", SVG_HREF),
+        ],
     },
     Interface {
         name: "SVGImageElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("x", Animated("x", Length, "0")),
+            ("y", Animated("y", Length, "0")),
+            ("width", Animated("width", Length, "0")),
+            ("height", Animated("height", Length, "0")),
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+            ("href", SVG_HREF),
+        ],
     },
     Interface {
         name: "SVGForeignObjectElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("x", Animated("x", Length, "0")),
+            ("y", Animated("y", Length, "0")),
+            ("width", Animated("width", Length, "0")),
+            ("height", Animated("height", Length, "0")),
+        ],
     },
     Interface {
         name: "SVGAElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[("target", Animated("target", Text, "")), ("href", SVG_HREF)],
     },
     Interface {
         name: "SVGSwitchElement",
@@ -925,7 +1068,13 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGSymbolElement",
         parent: "SVGGraphicsElement",
-        members: &[],
+        members: &[
+            ("viewBox", Animated("viewBox", Rect, "0 0 0 0")),
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+        ],
     },
     Interface {
         name: "SVGTextElement",
@@ -940,37 +1089,106 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGLinearGradientElement",
         parent: "SVGGradientElement",
-        members: &[],
+        members: &[
+            ("x1", Animated("x1", Length, "0%")),
+            ("y1", Animated("y1", Length, "0%")),
+            ("x2", Animated("x2", Length, "100%")),
+            ("y2", Animated("y2", Length, "0%")),
+        ],
     },
     Interface {
         name: "SVGRadialGradientElement",
         parent: "SVGGradientElement",
-        members: &[],
+        members: &[
+            ("cx", Animated("cx", Length, "50%")),
+            ("cy", Animated("cy", Length, "50%")),
+            ("r", Animated("r", Length, "50%")),
+            ("fx", Animated("fx", Length, "50%")),
+            ("fy", Animated("fy", Length, "50%")),
+            ("fr", Animated("fr", Length, "0%")),
+        ],
     },
     Interface {
         name: "SVGStopElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[("offset", Animated("offset", Number, "0"))],
     },
     Interface {
         name: "SVGClipPathElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[(
+            "clipPathUnits",
+            Animated("clipPathUnits", SVG_UNITS, "userSpaceOnUse"),
+        )],
     },
     Interface {
         name: "SVGMaskElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[
+            (
+                "maskUnits",
+                Animated("maskUnits", SVG_UNITS, "objectBoundingBox"),
+            ),
+            (
+                "maskContentUnits",
+                Animated("maskContentUnits", SVG_UNITS, "userSpaceOnUse"),
+            ),
+            ("x", Animated("x", Length, "-10%")),
+            ("y", Animated("y", Length, "-10%")),
+            ("width", Animated("width", Length, "120%")),
+            ("height", Animated("height", Length, "120%")),
+            ("requiredExtensions", Live("requiredExtensions", Texts)),
+            ("systemLanguage", Live("systemLanguage", Texts)),
+        ],
     },
     Interface {
         name: "SVGPatternElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[
+            (
+                "patternUnits",
+                Animated("patternUnits", SVG_UNITS, "objectBoundingBox"),
+            ),
+            (
+                "patternContentUnits",
+                Animated("patternContentUnits", SVG_UNITS, "userSpaceOnUse"),
+            ),
+            (
+                "patternTransform",
+                Animated("patternTransform", Transforms, ""),
+            ),
+            ("x", Animated("x", Length, "0")),
+            ("y", Animated("y", Length, "0")),
+            ("width", Animated("width", Length, "0")),
+            ("height", Animated("height", Length, "0")),
+            ("viewBox", Animated("viewBox", Rect, "0 0 0 0")),
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+            ("href", SVG_HREF),
+            ("requiredExtensions", Live("requiredExtensions", Texts)),
+            ("systemLanguage", Live("systemLanguage", Texts)),
+        ],
     },
     Interface {
         name: "SVGFilterElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[
+            (
+                "filterUnits",
+                Animated("filterUnits", SVG_UNITS, "objectBoundingBox"),
+            ),
+            (
+                "primitiveUnits",
+                Animated("primitiveUnits", SVG_UNITS, "userSpaceOnUse"),
+            ),
+            ("x", Animated("x", Length, "-10%")),
+            ("y", Animated("y", Length, "-10%")),
+            ("width", Animated("width", Length, "120%")),
+            ("height", Animated("height", Length, "120%")),
+            ("href", SVG_HREF),
+        ],
     },
     Interface {
         name: "SVGStyleElement",
@@ -1878,7 +2096,7 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
     let (name, kind) = *entry;
     let member = |access| DomMember { entry, access };
     let (getter, setter) = match kind {
-        Method(length) | OwnCall(length) => {
+        Method(length) | OwnCall(length) | SvgCall(length) => {
             let function = build.function(Native::Dom(member(Access::Call)), name, length);
             prototype.borrow_mut().define(
                 name.to_string(),
@@ -1889,7 +2107,7 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
             );
             return;
         }
-        ReadOnly | Own => (true, false),
+        ReadOnly | Own | Live(..) | Animated(..) | SvgOwn => (true, false),
         _ => (true, true),
     };
     let get = getter.then(|| {
@@ -1971,6 +2189,17 @@ pub(super) fn create(
             "Node" => NODE_CONSTANTS,
             "HTMLMediaElement" => MEDIA_CONSTANTS,
             "HTMLTrackElement" => TRACK_CONSTANTS,
+            "SVGGradientElement" => &[
+                ("SVG_SPREADMETHOD_UNKNOWN", 0.0),
+                ("SVG_SPREADMETHOD_PAD", 1.0),
+                ("SVG_SPREADMETHOD_REFLECT", 2.0),
+                ("SVG_SPREADMETHOD_REPEAT", 3.0),
+            ],
+            "SVGTextContentElement" => &[
+                ("LENGTHADJUST_UNKNOWN", 0.0),
+                ("LENGTHADJUST_SPACING", 1.0),
+                ("LENGTHADJUST_SPACINGANDGLYPHS", 2.0),
+            ],
             _ => &[],
         };
         for &(name, value) in constants {
@@ -2062,17 +2291,17 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "g" => "SVGGElement",
                 "use" => "SVGUseElement",
                 "image" => "SVGImageElement",
-                "foreignObject" => "SVGForeignObjectElement",
+                "foreignObject" | "foreignobject" => "SVGForeignObjectElement",
                 "a" => "SVGAElement",
                 "switch" => "SVGSwitchElement",
                 "defs" => "SVGDefsElement",
                 "symbol" => "SVGSymbolElement",
                 "text" => "SVGTextElement",
                 "tspan" => "SVGTSpanElement",
-                "linearGradient" => "SVGLinearGradientElement",
-                "radialGradient" => "SVGRadialGradientElement",
+                "linearGradient" | "lineargradient" => "SVGLinearGradientElement",
+                "radialGradient" | "radialgradient" => "SVGRadialGradientElement",
                 "stop" => "SVGStopElement",
-                "clipPath" => "SVGClipPathElement",
+                "clipPath" | "clippath" => "SVGClipPathElement",
                 "mask" => "SVGMaskElement",
                 "pattern" => "SVGPatternElement",
                 "filter" => "SVGFilterElement",
@@ -2757,6 +2986,18 @@ impl ScriptRuntime {
             Own | OwnSet | OwnCall(_) => {
                 let handle = self.this_node(&this, member)?;
                 return self.html_member(member.name(), &handle, member.access, &arguments);
+            }
+            Live(attr, kind) => {
+                let handle = self.this_node(&this, member)?;
+                return Ok(self.svg_attribute(&handle, attr, kind, "", false));
+            }
+            Animated(attr, kind, default) => {
+                let handle = self.this_node(&this, member)?;
+                return Ok(self.svg_attribute(&handle, attr, kind, default, true));
+            }
+            SvgOwn | SvgCall(_) => {
+                let handle = self.this_node(&this, member)?;
+                return self.svg_element_member(member.name(), &handle, &arguments);
             }
             kind @ (Count(..) | Integer(..) | Enumerated(..) | Reference(_) | References(_)) => {
                 let handle = self.this_node(&this, member)?;
@@ -4451,17 +4692,6 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("startViewTransition", Access::Call) => self.start_view_transition(first.clone())?,
-            ("getBBox", Access::Call) => self.svg_bounding_box(node),
-            // svg's own rect, point and matrix types are the geometry interfaces today
-            ("createSVGRect" | "createSVGPoint" | "createSVGMatrix", Access::Call) => {
-                let constructor = match member.name() {
-                    "createSVGRect" => "DOMRect",
-                    "createSVGPoint" => "DOMPoint",
-                    _ => "DOMMatrix",
-                };
-                let constructor = self.lookup_global(constructor).unwrap_or(Value::Undefined);
-                self.construct(constructor, Vec::new(), None)?
-            }
             ("execCommand", Access::Call) => {
                 let command = self.coerce_string(first.clone())?;
                 let value = match arguments.get(2).cloned() {

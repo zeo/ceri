@@ -180,6 +180,7 @@ pub(super) enum Native {
     Markup(super::markup::MarkupMember),
     Path(super::path2d::PathMember),
     Matrix(super::matrices::MatrixMember),
+    Svg(super::svg_dom::SvgMember),
     Segmenter(super::segmenter::SegmenterMember),
     Disposable(super::disposables::DisposableMember, bool),
     Atomics(super::atomics::AtomicsOp),
@@ -2755,7 +2756,7 @@ fn init_intl_and_hosts(
         intl_prototypes.push(prototype);
     }
     let mut hosts = HashMap::default();
-    for name in HOST_INTERFACES {
+    for name in HOST_INTERFACES.iter().chain(super::svg_dom::INTERFACES) {
         let prototype = match *name {
             "RadioNodeList" => plain(&hosts["NodeList"]),
             _ => plain(object_prototype),
@@ -2772,6 +2773,7 @@ fn init_intl_and_hosts(
         super::canvas::define_context_members(build, &hosts[name]);
     }
     super::internals::define_members(build, &hosts["ElementInternals"], &hosts["CustomStateSet"]);
+    super::svg_dom::define_members(build, &hosts);
     build.getter(
         &hosts["HTMLCollection"],
         "length",
@@ -4762,6 +4764,7 @@ impl ScriptRuntime {
             Native::Markup(member) => self.call_markup(*member, this, arguments),
             Native::Path(member) => self.call_path(*member, this, arguments),
             Native::Matrix(member) => self.call_matrix(*member, this, arguments),
+            Native::Svg(member) => self.call_svg(*member, &this, &arguments),
             Native::Segmenter(member) => self.call_segmenter(*member, this, arguments),
             Native::Disposable(member, asynchronous) => {
                 self.call_disposable(*member, *asynchronous, this, arguments)

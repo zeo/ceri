@@ -378,6 +378,8 @@ pub(super) enum ObjectClass {
     // a Path2D and the calls that made it
     Path(super::path2d::PathHandle),
     Matrix(Rc<RefCell<super::matrices::MatrixState>>),
+    // a value an svg element's attribute is read and written through
+    Svg(Rc<super::svg_dom::SvgValue>),
     FontFace(Rc<super::fontfaces::FaceState>),
     // a CSSStyleSheet, and a rule it lists
     Sheet(Rc<super::cssom::SheetState>),
@@ -1678,6 +1680,7 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
         | ObjectClass::TypedArrayProto(_)
         | ObjectClass::ModuleNamespace
         | ObjectClass::DeferredModuleNamespace(_)
+        | ObjectClass::Svg(_)
         | ObjectClass::Arguments(Some(_)) => JIT_FLAG_NO_PROTO_IC,
         _ => 0,
     }

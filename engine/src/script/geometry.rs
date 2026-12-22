@@ -2218,6 +2218,7 @@ impl ScriptRuntime {
                 None => lines.push(BoxGeometry {
                     rect,
                     client: part.client,
+                    transform: part.transform,
                     border: Default::default(),
                     client_insets: (0.0, 0.0),
                     position: part.position,
@@ -2624,19 +2625,9 @@ impl ScriptRuntime {
             .parent_element(node)
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
-        let inputs = self.layout_inputs.as_ref()?.borrow();
-        let mut state = self.layout_state(&inputs);
-        let document = self.document.borrow();
-        let _environment = self.use_viewport_environment(INITIAL_ROOT);
-        inputs
-            .stylesheet
-            .populate_custom_properties(&document, &mut state);
-        let _styles = crate::css::memoize_styles();
-        let root = self.root_metrics(&inputs.stylesheet, &document, &state);
-        let _root_environment = self.use_viewport_environment(root);
-        let (style, font_size) = inputs.stylesheet.computed_style(&document, node, &state)?;
-        let _unit_font = use_unit_font(&style, font_size);
-        let padding = resolve_edges(style.padding, parent_width, font_size);
+        let padding = self.with_style(node, |style, font_size| {
+            resolve_edges(style.padding, parent_width, font_size)
+        })?;
         let zoom = geometry.zoom;
         let BoxGeometry { rect, border, .. } = geometry.unzoomed();
         let (left, top) = (padding.left / zoom, padding.top / zoom);
@@ -2683,34 +2674,51 @@ impl ScriptRuntime {
         None
     }
 
-    // SVGGraphicsElement.getBBox: what an element inside an svg draws, in its own user space
-    pub(super) fn svg_bounding_box(&self, node: NodeId) -> Value {
+    // the outermost svg around a node and what it draws
+    pub(super) fn svg_scene(&self, node: NodeId) -> Option<(NodeId, Rc<crate::svg::Scene>)> {
         let root = {
             let document = self.document.borrow();
-            let mut root = None;
-            let mut current = Some(node);
-            while let Some(id) = current {
-                if document.element(id).is_some_and(|element| {
-                    element.namespace == crate::dom::Namespace::Svg && element.name == "svg"
-                }) {
-                    root = Some(id);
-                }
-                current = document.parent(id);
-            }
-            root
+            std::iter::once(node)
+                .chain(document.ancestors(node))
+                .filter(|id| {
+                    document.element(*id).is_some_and(|element| {
+                        element.namespace == crate::dom::Namespace::Svg && element.name == "svg"
+                    })
+                })
+                .last()?
         };
-        let extent = root.and_then(|root| {
-            let measured = self.measure()?;
-            let scene = measured.layout.svg_scene(root)?;
-            scene.bounding_box(&self.document.borrow(), node)
-        });
+        let scene = self.measure()?.layout.svg_scene(root)?;
+        Some((root, scene))
+    }
+
+    // SVGGraphicsElement.getBBox: what an element inside an svg draws, in its own user space
+    pub(super) fn svg_bounding_box(&self, node: NodeId) -> Value {
+        let extent = self
+            .svg_scene(node)
+            .and_then(|(_, scene)| scene.bounding_box(&self.document.borrow(), node));
         let [left, top, right, bottom] = extent.unwrap_or_default();
-        self.rect_object(crate::layout::Rect {
-            x: left,
-            y: top,
-            width: right - left,
-            height: bottom - top,
-        })
+        self.svg_rect_value([left, top, right - left, bottom - top])
+    }
+
+    // runs with an element's computed style and font size, and the units they resolve in
+    pub(super) fn with_style<T>(
+        &self,
+        node: NodeId,
+        read: impl FnOnce(&crate::css::Style, f32) -> T,
+    ) -> Option<T> {
+        let inputs = self.layout_inputs.as_ref()?.borrow();
+        let mut state = self.layout_state(&inputs);
+        let document = self.document.borrow();
+        let _environment = self.use_viewport_environment(INITIAL_ROOT);
+        inputs
+            .stylesheet
+            .populate_custom_properties(&document, &mut state);
+        let _styles = crate::css::memoize_styles();
+        let root = self.root_metrics(&inputs.stylesheet, &document, &state);
+        let _root_environment = self.use_viewport_environment(root);
+        let (style, font_size) = inputs.stylesheet.computed_style(&document, node, &state)?;
+        let _unit_font = use_unit_font(&style, font_size);
+        Some(read(&style, font_size))
     }
 
     // element measurements such as getBoundingClientRect and offsetWidth; None hands the

@@ -7250,7 +7250,7 @@ mod tests {
                 document.getElementById("s") instanceof SVGSVGElement,
                 document.getElementById("r") instanceof SVGGraphicsElement,
                 document.getElementById("l") instanceof SVGGraphicsElement,
-                document.getElementById("r").getBBox() instanceof DOMRect,
+                document.getElementById("r").getBBox() instanceof SVGRect,
               ].join("|");
             </script>"##,
         ));
@@ -7272,6 +7272,78 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("10,10,20,5|0,0,20,15|21,20,40,10|0,0,61,30|5,5,61,30|true|true|false|true")
+        );
+    }
+
+    #[test]
+    fn svg_attributes_are_read_and_written_through_their_dom_values() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body{margin:0}</style>
+            <svg id="s" width="200" height="100" viewBox="0 0 400 100"><g id="g" transform="translate(10,20) scale(2)">
+              <rect id="r" x="5" y="10%" width="50%" height="2em" font-size="16"/></g>
+              <path id="p" d="M0 0h30v40z"/><polyline id="l" points="0,0 50,0"/>
+              <text id="t" x="10 20" y="50">ab<tspan id="ts">c</tspan></text>
+              <linearGradient id="lg" x1="10%" gradientUnits="userSpaceOnUse"/>
+              <g id="moved" style="transform:translate(5px,6px)" letter-spacing="2"/></svg>
+              <svg id="half" width="10" height="50%"></svg>
+            <p id='status'>idle</p><script>
+              const id = (name) => document.getElementById(name);
+              const out = [];
+              const r = id("r"), y = r.y.baseVal;
+              out.push(y.value, y.unitType, r.width.baseVal.value, r.height.baseVal.value);
+              y.value = 7;
+              out.push(r.getAttribute("y"));
+              r.x = 9;
+              out.push(r.getAttribute("x"));
+              try { r.x.animVal.value = 1; } catch (error) { out.push(error.name); }
+              const list = id("g").transform.baseVal;
+              out.push(list.length, list[1].type, list[2] === undefined, [...list].length);
+              list.getItem(0).setTranslate(1, 2);
+              out.push(id("g").getAttribute("transform"));
+              const m = r.getCTM(), g = id("g").getScreenCTM();
+              out.push([m.a, m.d, m.e, m.f].join(), [g.a, g.d, g.e, g.f].join());
+              const p = id("p");
+              out.push(p.getTotalLength(), p.getPointAtLength(50).y, p.isPointInFill({ x: 25, y: 10 }),
+                p.isPointInFill({ x: 1, y: 30 }), p.isPointInStroke({ x: 10, y: 0.4 }));
+              id("l").points[1].x = 60;
+              out.push(id("l").getAttribute("points"));
+              const t = id("t");
+              out.push(t.getNumberOfChars(), id("ts").getNumberOfChars(), t.getStartPositionOfChar(1).x,
+                t.getStartPositionOfChar(2).x > 20, t.getStartPositionOfChar(2).y);
+              id("s").viewBox.baseVal.x = 3;
+              out.push(id("s").getAttribute("viewBox"), String(id("s").createSVGRect()));
+              const moved = id("moved"), n = moved.getCTM();
+              out.push([n.e, n.f].join(), getComputedStyle(moved).letterSpacing, "a" in moved.className,
+                "baseVal" in moved.className, id("lg").x1.baseVal.value,
+                id("half").getBoundingClientRect().height);
+              const plain = id("ts").getComputedTextLength();
+              id("ts").setAttribute("letter-spacing", 4);
+              out.push(Math.round(id("ts").getComputedTextLength() - plain));
+              id("status").textContent = out.join("|");
+            </script>"##,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/index.html")
+            .expect("packaged document should load");
+        let document = browser.document().expect("document should exist");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some(
+                "10|2|200|32|7%|5|NoModificationAllowedError|2|3|true|2|translate(1 2) scale(2 2)|\
+                 1,1,0.5,26|1,1,0.5,76|120|20|true|false|true|0 0 60 0|3|1|20|true|50|3 0 400 100|\
+                 [object SVGRect]|1,28|2px|false|true|40|150|4"
+            )
         );
     }
 

@@ -65,6 +65,7 @@ mod html_dom;
 ))]
 mod jit;
 mod jsstr;
+mod svg_dom;
 pub(crate) use jsstr::JsStr;
 mod lexer;
 mod locale;

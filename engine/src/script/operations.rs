@@ -1555,6 +1555,18 @@ impl ScriptRuntime {
                         let proxy = proxy.clone();
                         drop(borrowed);
                         return self.proxy_get_tail(&proxy, key, receiver);
+                    } else if let ObjectClass::Svg(list) = &borrowed.class {
+                        if let Some(value) = self.svg_index(list, key) {
+                            Found::Data(value)
+                        } else {
+                            match borrowed.slot_ref_with_mask(key, mask) {
+                                Some(Slot::Data(value)) => Found::Data(value.resolve()),
+                                Some(Slot::Accessor(accessors)) => {
+                                    Found::Getter(accessors.get.clone())
+                                }
+                                None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                            }
+                        }
                     } else if let ObjectClass::ArrayProto(array) = &borrowed.class {
                         let array_borrowed = array.borrow();
                         if let Some(property) = array_borrowed.own(key) {
@@ -2812,6 +2824,7 @@ impl ScriptRuntime {
                 }
                 self.host_has(target, key)
             }
+            Value::AnimatedClass(_) => Ok(self.inherits(target, key)),
             _ => self.host_has(target, key),
         }
     }

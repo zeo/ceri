@@ -13498,12 +13498,7 @@ impl Stylesheet {
             if let Some(ratio) = ratio {
                 style.aspect_ratio.get_or_insert(ratio);
             } else {
-                if style.width == Length::Auto {
-                    style.width = Length::px(300.0 * zoom);
-                }
-                if style.height == Length::Auto {
-                    style.height = Length::px(150.0 * zoom);
-                }
+                style.natural = Some((300.0 * zoom, 150.0 * zoom));
             }
         }
         if style.clamped_lines().is_some() && style.display == Display::Block {
@@ -16858,8 +16853,10 @@ fn presentation_hints(element: &Element) -> impl Iterator<Item = (&'static str, 
             name => crate::svg::presentation_attribute_name(name)?,
         };
         let value = raw.trim();
-        let pixels =
-            matches!(name, "width" | "height" | "font-size") && value.parse::<f32>().is_ok();
+        let pixels = matches!(
+            name,
+            "width" | "height" | "font-size" | "letter-spacing" | "word-spacing"
+        ) && value.parse::<f32>().is_ok();
         Some((
             name,
             if pixels {

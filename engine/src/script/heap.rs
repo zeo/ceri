@@ -2364,6 +2364,11 @@ impl Tracer {
                 }
             }
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
+            ObjectClass::Svg(value) => {
+                if let Some(owner) = value.owner() {
+                    self.trace_element(&owner);
+                }
+            }
             ObjectClass::Internals(handle) | ObjectClass::CustomStates(handle) => {
                 if let Some(handle) = handle.upgrade() {
                     self.trace_element(&handle);

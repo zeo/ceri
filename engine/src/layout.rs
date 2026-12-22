@@ -6409,6 +6409,8 @@ pub(crate) struct BoxGeometry {
     // the box around the border box once the transforms on it and above it have moved it,
     // which is what a client rect reports
     pub(crate) client: Rect,
+    // the transforms on the box and above it, in the viewport's space
+    pub(crate) transform: Option<crate::transform::Matrix>,
     pub(crate) border: ResolvedEdges,
     // how far in from the border box's left and right sides the client width starts: past the
     // border, and past the padding too in a one-line field, whose text scrolls inside it
@@ -6437,6 +6439,7 @@ impl BoxGeometry {
         Self {
             rect,
             client: transformed_client_rect(rect, place.transform),
+            transform: place.transform,
             border: ResolvedEdges::default(),
             client_insets: (0.0, 0.0),
             position: Position::Static,
@@ -8111,6 +8114,7 @@ fn walk_boxes(
             BoxGeometry {
                 rect: own,
                 client: transformed_client_rect(own, transform),
+                transform,
                 border: layout.border.widths,
                 client_insets: client_insets(layout),
                 position: match layout.anchoring.is_positioned_inline() {
@@ -8216,6 +8220,7 @@ fn find_pseudo_box(
         return Some(BoxGeometry {
             rect: own,
             client: own,
+            transform: None,
             border: layout.border.widths,
             client_insets: client_insets(layout),
             position: layout.position,

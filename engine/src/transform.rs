@@ -140,6 +140,11 @@ impl Matrix {
         ))
     }
 
+    // the 2d part, as a b c d e f
+    pub(crate) fn flat(&self) -> [f32; 6] {
+        [0, 1, 4, 5, 12, 13].map(|index| self.0[index])
+    }
+
     // the plane-to-plane map that a flattened element applies: drops z, keeps x, y and w
     pub(crate) fn flattened(&self) -> [f32; 9] {
         [
