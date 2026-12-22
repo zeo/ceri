@@ -1,0 +1,1312 @@
+// indexeddb's keys, key paths, stores and files, none of which run script
+
+use super::super::*;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::ops::Bound;
+
+pub(super) type DatabaseRef = Rc<RefCell<DatabaseData>>;
+pub(super) type StoreRef = Rc<RefCell<StoreData>>;
+pub(super) type IndexRef = Rc<RefCell<IndexData>>;
+pub(super) type Pair = (Key, Key);
+
+const FILE_MAGIC: &[u8] = b"CERI-IDB\0";
+const FILE_VERSION: u32 = 1;
+const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_FILE_ITEMS: usize = u32::MAX as usize;
+const MAX_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DATABASE_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_GENERATED_KEY: u64 = 1 << 53;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Number(f64);
+
+impl Eq for Number {}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Number {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Number {
+    // adding zero turns -0 into 0, which are one key
+    fn new(value: f64) -> Option<Self> {
+        (!value.is_nan()).then_some(Self(value + 0.0))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Text(pub(super) String);
+
+impl PartialOrd for Text {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Text {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.encode_utf16().cmp(other.0.encode_utf16())
+    }
+}
+
+// the variants are in the order the types sort in; top is above every key and only bounds ranges
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Key {
+    Number(Number),
+    Date(Number),
+    Text(Text),
+    Binary(Vec<u8>),
+    Array(Vec<Key>),
+    Top,
+}
+
+impl Key {
+    const LOWEST: Self = Self::Number(Number(f64::NEG_INFINITY));
+
+    pub(super) fn generated(value: u64) -> Self {
+        Self::Number(Number(value as f64))
+    }
+
+    pub(super) fn from_clone(value: &CloneValue) -> Option<Self> {
+        let (root, nodes) = split_graph(value);
+        Self::read(root, nodes, 0, &mut MAX_CLONE_NODES.clone())
+    }
+
+    fn read(
+        value: &CloneValue,
+        nodes: &[CloneValue],
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<Self> {
+        *budget = budget.checked_sub(1)?;
+        if depth > MAX_CLONE_DEPTH {
+            return None;
+        }
+        Some(match resolve(value, nodes) {
+            CloneValue::Number(number) => Self::Number(Number::new(*number)?),
+            CloneValue::Date(time) => Self::Date(Number::new(*time)?),
+            CloneValue::String(text) => Self::Text(Text(text.clone())),
+            CloneValue::Array(items) => Self::Array(
+                items
+                    .iter()
+                    .map(|item| Self::read(item, nodes, depth + 1, budget))
+                    .collect::<Option<_>>()?,
+            ),
+            CloneValue::Bytes(bytes) | CloneValue::TypedArray(_, bytes) => {
+                Self::Binary(bytes.clone())
+            }
+            CloneValue::TypedView {
+                buffer,
+                byte_offset,
+                byte_length,
+                ..
+            }
+            | CloneValue::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+            } => match resolve(buffer, nodes) {
+                CloneValue::Bytes(bytes) => Self::Binary(
+                    bytes
+                        .get(*byte_offset..byte_offset.checked_add(*byte_length)?)?
+                        .to_vec(),
+                ),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    pub(super) fn to_clone(&self) -> CloneValue {
+        match self {
+            Self::Number(number) => CloneValue::Number(number.0),
+            Self::Date(time) => CloneValue::Date(time.0),
+            Self::Text(text) => CloneValue::String(text.0.clone()),
+            Self::Binary(bytes) => CloneValue::Bytes(bytes.clone()),
+            Self::Array(items) => CloneValue::Array(items.iter().map(Self::to_clone).collect()),
+            Self::Top => CloneValue::Undefined,
+        }
+    }
+
+    pub(super) fn to_value(&self) -> Value {
+        self.to_clone().into_value().unwrap_or(Value::Undefined)
+    }
+
+    // the generator's next number once this key was given explicitly
+    pub(super) fn after(&self) -> Option<u64> {
+        match self {
+            Self::Number(number) if number.0 >= 1.0 => {
+                Some((number.0.floor().min(MAX_GENERATED_KEY as f64) as u64) + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Number(_) | Self::Date(_) | Self::Top => 8,
+            Self::Text(text) => text.0.len(),
+            Self::Binary(bytes) => bytes.len(),
+            Self::Array(items) => items.iter().map(|item| 8 + item.size()).sum(),
+        }
+    }
+}
+
+fn split_graph(value: &CloneValue) -> (&CloneValue, &[CloneValue]) {
+    match value {
+        CloneValue::Graph { nodes, root } => (root, nodes),
+        other => (other, &[]),
+    }
+}
+
+fn resolve<'a>(value: &'a CloneValue, nodes: &'a [CloneValue]) -> &'a CloneValue {
+    match value {
+        CloneValue::Ref(index) => nodes.get(*index).unwrap_or(value),
+        other => other,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum KeyPath {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl KeyPath {
+    pub(super) fn is_valid(&self) -> bool {
+        match self {
+            Self::One(path) => valid_path(path),
+            Self::Many(paths) => !paths.is_empty() && paths.iter().all(|path| valid_path(path)),
+        }
+    }
+
+    // the key found at the path: none when a part is missing, an error when it is not a key
+    pub(super) fn key(&self, value: &CloneValue) -> Result<Option<Key>, ()> {
+        let (root, nodes) = split_graph(value);
+        let one = |path: &str| -> Result<Option<Key>, ()> {
+            let Some(found) = follow(root, nodes, path) else {
+                return Ok(None);
+            };
+            Key::read(&found, nodes, 0, &mut MAX_CLONE_NODES.clone())
+                .map(Some)
+                .ok_or(())
+        };
+        match self {
+            Self::One(path) => one(path),
+            Self::Many(paths) => {
+                let mut keys = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let Some(key) = one(path)? else {
+                        return Ok(None);
+                    };
+                    keys.push(key);
+                }
+                Ok(Some(Key::Array(keys)))
+            }
+        }
+    }
+
+    // whether a generated key can be written at the path
+    pub(super) fn can_inject(&self, value: &CloneValue) -> bool {
+        let Self::One(path) = self else {
+            return false;
+        };
+        let (mut at, nodes) = split_graph(value);
+        for name in path.split('.') {
+            let CloneValue::Object(entries) = resolve(at, nodes) else {
+                return false;
+            };
+            match entries.iter().find(|(key, _)| key == name) {
+                Some((_, next)) => at = next,
+                None => return true,
+            }
+        }
+        true
+    }
+
+    pub(super) fn inject(&self, value: &mut CloneValue, key: &Key) {
+        let Self::One(path) = self else {
+            return;
+        };
+        let mut none = Vec::new();
+        let (root, nodes) = match value {
+            CloneValue::Graph { nodes, root } => (&mut **root, nodes),
+            other => (other, &mut none),
+        };
+        let names: Vec<&str> = path.split('.').collect();
+        let mut rest = &names[..];
+        let mut start = None;
+        // each reference restarts the walk at the node it names
+        'node: loop {
+            let mut at = match start {
+                None => &mut *root,
+                Some(index) => match nodes.get_mut(index) {
+                    Some(node) => node,
+                    None => return,
+                },
+            };
+            loop {
+                match at {
+                    CloneValue::Ref(index) => {
+                        start = Some(*index);
+                        continue 'node;
+                    }
+                    CloneValue::Object(entries) => {
+                        let position = entries
+                            .iter()
+                            .position(|(name, _)| name == rest[0])
+                            .unwrap_or_else(|| {
+                                entries.push((rest[0].to_string(), CloneValue::Object(Vec::new())));
+                                entries.len() - 1
+                            });
+                        at = &mut entries[position].1;
+                        rest = &rest[1..];
+                        if rest.is_empty() {
+                            *at = key.to_clone();
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        }
+    }
+}
+
+fn valid_path(path: &str) -> bool {
+    path.is_empty()
+        || path.split('.').all(|name| {
+            let mut characters = name.chars();
+            characters
+                .next()
+                .is_some_and(|first| first.is_alphabetic() || matches!(first, '_' | '$'))
+                && characters.all(|next| {
+                    next.is_alphanumeric() || matches!(next, '_' | '$' | '\u{200c}' | '\u{200d}')
+                })
+        })
+}
+
+fn follow<'a>(
+    root: &'a CloneValue,
+    nodes: &'a [CloneValue],
+    path: &str,
+) -> Option<std::borrow::Cow<'a, CloneValue>> {
+    use std::borrow::Cow;
+    let mut at = Cow::Borrowed(root);
+    if path.is_empty() {
+        return Some(at);
+    }
+    for name in path.split('.') {
+        let Cow::Borrowed(value) = at else {
+            return None;
+        };
+        at = match (resolve(value, nodes), name) {
+            (CloneValue::Object(entries), _) => {
+                Cow::Borrowed(&entries.iter().find(|(key, _)| key == name)?.1)
+            }
+            (CloneValue::String(text), "length") => {
+                Cow::Owned(CloneValue::Number(text.encode_utf16().count() as f64))
+            }
+            (CloneValue::Array(items), "length") => {
+                Cow::Owned(CloneValue::Number(items.len() as f64))
+            }
+            (CloneValue::Blob { bytes, .. } | CloneValue::File { bytes, .. }, "size") => {
+                Cow::Owned(CloneValue::Number(bytes.len() as f64))
+            }
+            (CloneValue::Blob { mime_type, .. } | CloneValue::File { mime_type, .. }, "type") => {
+                Cow::Owned(CloneValue::String(mime_type.clone()))
+            }
+            (CloneValue::File { name, .. }, "name") => Cow::Owned(CloneValue::String(name.clone())),
+            (CloneValue::File { last_modified, .. }, "lastModified") => {
+                Cow::Owned(CloneValue::Number(*last_modified as f64))
+            }
+            _ => return None,
+        };
+    }
+    Some(at)
+}
+
+pub(super) fn encode(value: &CloneValue) -> io::Result<Rc<[u8]>> {
+    let mut writer = StorageWriter::new();
+    write_clone_value(&mut writer, value, 0)?;
+    Ok(writer.bytes.into())
+}
+
+pub(super) fn decode(bytes: &[u8]) -> io::Result<CloneValue> {
+    read_clone_value(
+        &mut StorageReader::new(bytes),
+        &mut CloneReadContext::new(MAX_IDB_VALUE_BYTES),
+        0,
+    )
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct KeyRange {
+    pub(super) lower: Option<Key>,
+    pub(super) upper: Option<Key>,
+    pub(super) lower_open: bool,
+    pub(super) upper_open: bool,
+}
+
+impl KeyRange {
+    pub(super) const ALL: Self = Self {
+        lower: None,
+        upper: None,
+        lower_open: true,
+        upper_open: true,
+    };
+
+    pub(super) fn only(key: Key) -> Self {
+        Self {
+            lower: Some(key.clone()),
+            upper: Some(key),
+            lower_open: false,
+            upper_open: false,
+        }
+    }
+
+    pub(super) fn includes(&self, key: &Key) -> bool {
+        let above = self
+            .lower
+            .as_ref()
+            .is_none_or(|lower| match key.cmp(lower) {
+                Ordering::Less => false,
+                Ordering::Equal => !self.lower_open,
+                Ordering::Greater => true,
+            });
+        above
+            && self
+                .upper
+                .as_ref()
+                .is_none_or(|upper| match key.cmp(upper) {
+                    Ordering::Less => true,
+                    Ordering::Equal => !self.upper_open,
+                    Ordering::Greater => false,
+                })
+    }
+
+    fn bounds(&self) -> (Bound<Pair>, Bound<Pair>) {
+        let lower = match &self.lower {
+            None => Bound::Unbounded,
+            Some(key) if self.lower_open => Bound::Excluded((key.clone(), Key::Top)),
+            Some(key) => Bound::Included((key.clone(), Key::LOWEST)),
+        };
+        let upper = match &self.upper {
+            None => Bound::Unbounded,
+            Some(key) if self.upper_open => Bound::Excluded((key.clone(), Key::LOWEST)),
+            Some(key) => Bound::Included((key.clone(), Key::Top)),
+        };
+        (lower, upper)
+    }
+}
+
+// btree ranges panic on bounds that cross
+fn crossed<T: Ord>(lower: &Bound<T>, upper: &Bound<T>) -> bool {
+    match (lower, upper) {
+        (Bound::Excluded(low), Bound::Excluded(high)) => low >= high,
+        (
+            Bound::Included(low) | Bound::Excluded(low),
+            Bound::Included(high) | Bound::Excluded(high),
+        ) => low > high,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Direction {
+    pub(super) reverse: bool,
+    pub(super) unique: bool,
+}
+
+impl Direction {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        let (reverse, unique) = match name {
+            "next" => (false, false),
+            "nextunique" => (false, true),
+            "prev" => (true, false),
+            "prevunique" => (true, true),
+            _ => return None,
+        };
+        Some(Self { reverse, unique })
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match (self.reverse, self.unique) {
+            (false, false) => "next",
+            (false, true) => "nextunique",
+            (true, false) => "prev",
+            (true, true) => "prevunique",
+        }
+    }
+}
+
+// records are read through pairs of key and primary key, which are the same key in a store
+#[derive(Clone)]
+pub(super) enum Source {
+    Store(StoreRef),
+    Index(StoreRef, IndexRef),
+}
+
+impl Source {
+    pub(super) fn store(&self) -> &StoreRef {
+        match self {
+            Self::Store(store) | Self::Index(store, _) => store,
+        }
+    }
+
+    fn first(&self, lower: Bound<Pair>, upper: Bound<Pair>, reverse: bool) -> Option<Pair> {
+        match self {
+            Self::Store(store) => {
+                let (lower, upper) = (lower.map(|pair| pair.0), upper.map(|pair| pair.0));
+                if crossed(&lower, &upper) {
+                    return None;
+                }
+                let store = store.borrow();
+                let mut range = store.records.range((lower, upper));
+                let (key, _) = if reverse {
+                    range.next_back()
+                } else {
+                    range.next()
+                }?;
+                Some((key.clone(), key.clone()))
+            }
+            Self::Index(_, index) => {
+                if crossed(&lower, &upper) {
+                    return None;
+                }
+                let index = index.borrow();
+                let mut range = index.entries.as_ref()?.range((lower, upper));
+                if reverse {
+                    range.next_back()
+                } else {
+                    range.next()
+                }
+                .cloned()
+            }
+        }
+    }
+
+    pub(super) fn count(&self, range: &KeyRange) -> usize {
+        let (lower, upper) = range.bounds();
+        match self {
+            Self::Store(store) => {
+                let bounds = (lower.map(|pair| pair.0), upper.map(|pair| pair.0));
+                if crossed(&bounds.0, &bounds.1) {
+                    return 0;
+                }
+                store.borrow().records.range(bounds).count()
+            }
+            Self::Index(_, index) => {
+                if crossed(&lower, &upper) {
+                    return 0;
+                }
+                index
+                    .borrow()
+                    .entries
+                    .as_ref()
+                    .map_or(0, |entries| entries.range((lower, upper)).count())
+            }
+        }
+    }
+
+    // the next record after a position, or from a key and optionally a primary key on
+    pub(super) fn seek(
+        &self,
+        range: &KeyRange,
+        direction: Direction,
+        position: Option<&Pair>,
+        target: Option<(Key, Option<Key>)>,
+    ) -> Option<Pair> {
+        let (mut lower, mut upper) = range.bounds();
+        let edge = if direction.reverse {
+            Key::Top
+        } else {
+            Key::LOWEST
+        };
+        let start = match (target, position) {
+            (Some((key, primary)), _) => Some(Bound::Included((key, primary.unwrap_or(edge)))),
+            (None, Some((key, _))) if direction.unique => {
+                let past = if direction.reverse {
+                    Key::LOWEST
+                } else {
+                    Key::Top
+                };
+                Some(Bound::Excluded((key.clone(), past)))
+            }
+            (None, Some(pair)) => Some(Bound::Excluded(pair.clone())),
+            (None, None) => None,
+        };
+        if let Some(start) = start {
+            if direction.reverse {
+                upper = start;
+            } else {
+                lower = start;
+            }
+        }
+        let found = self.first(lower, upper, direction.reverse)?;
+        if direction.reverse && direction.unique {
+            let only = KeyRange::only(found.0.clone()).bounds();
+            return self.first(only.0, only.1, false);
+        }
+        Some(found)
+    }
+
+    pub(super) fn bytes(&self, primary: &Key) -> Option<Rc<[u8]>> {
+        self.store().borrow().records.get(primary).cloned()
+    }
+}
+
+pub(super) struct IndexData {
+    pub(super) name: String,
+    pub(super) path: KeyPath,
+    pub(super) unique: bool,
+    pub(super) multi: bool,
+    // none until the queued build has run
+    pub(super) entries: Option<BTreeSet<Pair>>,
+}
+
+impl IndexData {
+    fn keys(&self, value: &CloneValue) -> Vec<Key> {
+        if self.multi
+            && let KeyPath::One(path) = &self.path
+        {
+            let (root, nodes) = split_graph(value);
+            let found = follow(root, nodes, path);
+            if let Some(found) = &found
+                && let CloneValue::Array(items) = resolve(found, nodes)
+            {
+                let mut budget = MAX_CLONE_NODES;
+                let keys: BTreeSet<Key> = items
+                    .iter()
+                    .filter_map(|item| Key::read(item, nodes, 0, &mut budget))
+                    .collect();
+                return keys.into_iter().collect();
+            }
+        }
+        self.path.key(value).ok().flatten().into_iter().collect()
+    }
+
+    fn taken_by_other(&self, key: &Key, primary: &Key) -> bool {
+        let (lower, upper) = KeyRange::only(key.clone()).bounds();
+        self.unique
+            && self.entries.as_ref().is_some_and(|entries| {
+                entries
+                    .range((lower, upper))
+                    .any(|(_, owner)| owner != primary)
+            })
+    }
+}
+
+pub(super) struct StoreData {
+    pub(super) name: String,
+    pub(super) path: Option<KeyPath>,
+    pub(super) auto: bool,
+    pub(super) next: u64,
+    pub(super) records: BTreeMap<Key, Rc<[u8]>>,
+    pub(super) bytes: usize,
+    pub(super) indexes: Vec<IndexRef>,
+}
+
+impl StoreData {
+    pub(super) fn new(name: String, path: Option<KeyPath>, auto: bool) -> StoreRef {
+        Rc::new(RefCell::new(Self {
+            name,
+            path,
+            auto,
+            next: 1,
+            records: BTreeMap::new(),
+            bytes: 0,
+            indexes: Vec::new(),
+        }))
+    }
+}
+
+pub(crate) struct DatabaseData {
+    pub(super) name: String,
+    pub(super) version: u64,
+    pub(super) dirty: bool,
+    pub(super) stores: Vec<StoreRef>,
+    pub(super) connections: Vec<Weak<super::ConnectionState>>,
+    transactions: Vec<Weak<Core>>,
+}
+
+impl DatabaseData {
+    pub(super) fn new(name: String) -> DatabaseRef {
+        Rc::new(RefCell::new(Self {
+            name,
+            version: 0,
+            dirty: false,
+            stores: Vec::new(),
+            connections: Vec::new(),
+            transactions: Vec::new(),
+        }))
+    }
+
+    pub(super) fn store(&self, name: &str) -> Option<StoreRef> {
+        self.stores
+            .iter()
+            .find(|store| store.borrow().name == name)
+            .cloned()
+    }
+
+    fn bytes(&self) -> usize {
+        self.stores.iter().map(|store| store.borrow().bytes).sum()
+    }
+}
+
+// one step of a transaction; applying it gives the step that takes it back
+pub(super) enum Change {
+    Version(u64),
+    Stores(Vec<StoreRef>),
+    StoreName(StoreRef, String),
+    Next(StoreRef, u64),
+    Record(StoreRef, Key, Option<Rc<[u8]>>),
+    Records(StoreRef, BTreeMap<Key, Rc<[u8]>>),
+    Indexes(StoreRef, Vec<IndexRef>),
+    IndexName(IndexRef, String),
+    Entries(IndexRef, Option<BTreeSet<Pair>>),
+    Entry(IndexRef, Pair, bool),
+}
+
+impl Change {
+    fn apply(self, database: &DatabaseRef) -> Self {
+        use std::mem::replace;
+        match self {
+            Self::Version(version) => {
+                Self::Version(replace(&mut database.borrow_mut().version, version))
+            }
+            Self::Stores(stores) => {
+                Self::Stores(replace(&mut database.borrow_mut().stores, stores))
+            }
+            Self::StoreName(store, name) => {
+                let old = replace(&mut store.borrow_mut().name, name);
+                Self::StoreName(store, old)
+            }
+            Self::Next(store, next) => {
+                let old = replace(&mut store.borrow_mut().next, next);
+                Self::Next(store, old)
+            }
+            Self::Record(store, key, value) => {
+                let old = {
+                    let mut data = store.borrow_mut();
+                    let size = value.as_ref().map(|value| value.len() + key.size());
+                    let old = match value {
+                        Some(value) => data.records.insert(key.clone(), value),
+                        None => data.records.remove(&key),
+                    };
+                    let freed = old.as_ref().map(|value| value.len() + key.size());
+                    data.bytes = data.bytes + size.unwrap_or(0) - freed.unwrap_or(0);
+                    old
+                };
+                Self::Record(store, key, old)
+            }
+            Self::Records(store, records) => {
+                let old = {
+                    let mut data = store.borrow_mut();
+                    data.bytes = records
+                        .iter()
+                        .map(|(key, value)| key.size() + value.len())
+                        .sum();
+                    replace(&mut data.records, records)
+                };
+                Self::Records(store, old)
+            }
+            Self::Indexes(store, indexes) => {
+                let old = replace(&mut store.borrow_mut().indexes, indexes);
+                Self::Indexes(store, old)
+            }
+            Self::IndexName(index, name) => {
+                let old = replace(&mut index.borrow_mut().name, name);
+                Self::IndexName(index, old)
+            }
+            Self::Entries(index, entries) => {
+                let old = replace(&mut index.borrow_mut().entries, entries);
+                Self::Entries(index, old)
+            }
+            Self::Entry(index, pair, present) => {
+                let was = match &mut index.borrow_mut().entries {
+                    Some(entries) if present => !entries.insert(pair.clone()),
+                    Some(entries) => entries.remove(&pair),
+                    None => false,
+                };
+                Self::Entry(index, pair, was)
+            }
+        }
+    }
+}
+
+fn revert(log: Vec<Change>, database: &DatabaseRef) -> Vec<Change> {
+    log.into_iter()
+        .rev()
+        .map(|change| change.apply(database))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    ReadOnly,
+    ReadWrite,
+    Upgrade,
+}
+
+// what a transaction locks and what it changed; dropped unfinished, it takes the changes back
+pub(super) struct Core {
+    pub(super) database: DatabaseRef,
+    pub(super) mode: Mode,
+    pub(super) scope: Vec<StoreRef>,
+    log: RefCell<Vec<Change>>,
+    finished: Cell<bool>,
+}
+
+pub(super) type Failure = (&'static str, &'static str);
+
+impl Core {
+    pub(super) fn new(database: DatabaseRef, mode: Mode, scope: Vec<StoreRef>) -> Rc<Self> {
+        let core = Rc::new(Self {
+            database: database.clone(),
+            mode,
+            scope,
+            log: RefCell::default(),
+            finished: Cell::new(false),
+        });
+        let mut data = database.borrow_mut();
+        data.transactions.retain(|other| other.strong_count() > 0);
+        data.transactions.push(Rc::downgrade(&core));
+        core
+    }
+
+    // transactions that share a store run in the order they were made unless all only read
+    pub(super) fn can_run(&self) -> bool {
+        for other in &self.database.borrow().transactions {
+            let Some(other) = other.upgrade() else {
+                continue;
+            };
+            if std::ptr::eq(&*other, self) {
+                return true;
+            }
+            let overlaps = self.mode == Mode::Upgrade
+                || other.mode == Mode::Upgrade
+                || self
+                    .scope
+                    .iter()
+                    .any(|store| other.scope.iter().any(|theirs| Rc::ptr_eq(store, theirs)));
+            let reading = self.mode == Mode::ReadOnly && other.mode == Mode::ReadOnly;
+            if !other.finished.get() && overlaps && !reading {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn change(&self, change: Change) {
+        let undo = change.apply(&self.database);
+        self.log.borrow_mut().push(undo);
+    }
+
+    pub(super) fn commit(&self) {
+        if !self.finished.replace(true) && !self.log.take().is_empty() {
+            self.database.borrow_mut().dirty = true;
+        }
+    }
+
+    pub(super) fn roll_back(&self) {
+        if !self.finished.replace(true) {
+            revert(self.log.take(), &self.database);
+        }
+    }
+
+    pub(super) fn put(
+        &self,
+        store: &StoreRef,
+        key: Option<Key>,
+        value: &mut CloneValue,
+        mut bytes: Rc<[u8]>,
+        overwrite: bool,
+    ) -> Result<Key, Failure> {
+        let (auto, next, path) = {
+            let data = store.borrow();
+            (data.auto, data.next, data.path.clone())
+        };
+        let key = match key {
+            Some(key) => {
+                if auto
+                    && let Some(after) = key.after()
+                    && after > next
+                {
+                    self.change(Change::Next(store.clone(), after));
+                }
+                key
+            }
+            None => {
+                if next > MAX_GENERATED_KEY {
+                    return Err((
+                        "ConstraintError",
+                        "The key generator has reached its highest number",
+                    ));
+                }
+                self.change(Change::Next(store.clone(), next + 1));
+                let key = Key::generated(next);
+                if let Some(path) = &path {
+                    path.inject(value, &key);
+                    bytes = encode(value)
+                        .map_err(|_| ("DataError", "The value could not be stored"))?;
+                }
+                key
+            }
+        };
+        if !overwrite && store.borrow().records.contains_key(&key) {
+            return Err((
+                "ConstraintError",
+                "A record with this key already exists in the object store",
+            ));
+        }
+        let indexes = store.borrow().indexes.clone();
+        let mut entries = Vec::new();
+        for index in &indexes {
+            let data = index.borrow();
+            if data.entries.is_none() {
+                continue;
+            }
+            for found in data.keys(value) {
+                if data.taken_by_other(&found, &key) {
+                    return Err((
+                        "ConstraintError",
+                        "A record in the index already has this key",
+                    ));
+                }
+                entries.push((index.clone(), (found, key.clone())));
+            }
+        }
+        let used = self.database.borrow().bytes();
+        if used + bytes.len() + key.size() > MAX_DATABASE_BYTES {
+            return Err(("QuotaExceededError", "The database is full"));
+        }
+        self.remove(store, &key);
+        self.change(Change::Record(store.clone(), key.clone(), Some(bytes)));
+        for (index, pair) in entries {
+            self.change(Change::Entry(index, pair, true));
+        }
+        Ok(key)
+    }
+
+    pub(super) fn remove(&self, store: &StoreRef, key: &Key) {
+        let (old, indexes) = {
+            let data = store.borrow();
+            let Some(old) = data.records.get(key) else {
+                return;
+            };
+            (old.clone(), data.indexes.clone())
+        };
+        if !indexes.is_empty()
+            && let Ok(value) = decode(&old)
+        {
+            for index in indexes {
+                let keys = index.borrow().keys(&value);
+                for found in keys {
+                    self.change(Change::Entry(index.clone(), (found, key.clone()), false));
+                }
+            }
+        }
+        self.change(Change::Record(store.clone(), key.clone(), None));
+    }
+
+    pub(super) fn remove_range(&self, store: &StoreRef, range: &KeyRange) {
+        let source = Source::Store(store.clone());
+        let next = Direction {
+            reverse: false,
+            unique: false,
+        };
+        while let Some((key, _)) = source.seek(range, next, None, None) {
+            self.remove(store, &key);
+        }
+    }
+
+    pub(super) fn clear(&self, store: &StoreRef) {
+        let indexes = store.borrow().indexes.clone();
+        for index in indexes {
+            if index.borrow().entries.is_some() {
+                self.change(Change::Entries(index, Some(BTreeSet::new())));
+            }
+        }
+        self.change(Change::Records(store.clone(), BTreeMap::new()));
+    }
+
+    pub(super) fn build(&self, store: &StoreRef, index: &IndexRef) -> Result<(), Failure> {
+        let entries = build_entries(store, index)
+            .map_err(|_| ("DataError", "A stored value could not be read"))?;
+        let data = index.borrow();
+        let repeated = entries
+            .iter()
+            .zip(entries.iter().skip(1))
+            .any(|(one, other)| one.0 == other.0);
+        if data.unique && repeated {
+            return Err((
+                "ConstraintError",
+                "Two records have the same key in a unique index",
+            ));
+        }
+        drop(data);
+        self.change(Change::Entries(index.clone(), Some(entries)));
+        Ok(())
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.roll_back();
+    }
+}
+
+fn build_entries(store: &StoreRef, index: &IndexRef) -> io::Result<BTreeSet<Pair>> {
+    let index = index.borrow();
+    let mut entries = BTreeSet::new();
+    for (primary, bytes) in &store.borrow().records {
+        let value = decode(bytes)?;
+        entries.extend(
+            index
+                .keys(&value)
+                .into_iter()
+                .map(|key| (key, primary.clone())),
+        );
+    }
+    Ok(entries)
+}
+
+#[derive(Default)]
+pub(crate) struct Databases {
+    pub(super) open: BTreeMap<String, DatabaseRef>,
+    // opens and deletes of one name run in turn; a dead entry is a request that went away
+    pub(super) queue: Vec<(String, Weak<()>)>,
+    pub(super) deleted: RefCell<Vec<String>>,
+}
+
+impl Databases {
+    pub(in crate::script) fn byte_size(&self) -> usize {
+        self.open
+            .values()
+            .map(|database| database.borrow().bytes())
+            .sum()
+    }
+
+    pub(super) fn is_turn(&mut self, name: &str, ticket: &Rc<()>) -> bool {
+        self.queue.retain(|(_, waiting)| waiting.strong_count() > 0);
+        self.queue
+            .iter()
+            .find(|(waiting, _)| waiting == name)
+            .is_none_or(|(_, first)| std::ptr::eq(first.as_ptr(), Rc::as_ptr(ticket)))
+    }
+
+    pub(in crate::script) fn load(&mut self, directory: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_database = name
+                .to_str()
+                .is_some_and(|name| name.starts_with("idb-") && name.ends_with(".bin"));
+            if !is_database || entry.metadata()?.len() > MAX_FILE_BYTES as u64 {
+                continue;
+            }
+            // one damaged database does not take the others with it
+            if let Ok(database) = decode_database(&fs::read(entry.path())?) {
+                let name = database.borrow().name.clone();
+                self.open.insert(name, database);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::script) fn persist(&self, directory: &Path) -> io::Result<()> {
+        let mut deleted = self.deleted.borrow_mut();
+        while let Some(name) = deleted.last() {
+            match fs::remove_file(directory.join(file_name(name))) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            deleted.pop();
+        }
+        for (name, database) in &self.open {
+            if !database.borrow().dirty {
+                continue;
+            }
+            let live: Vec<Rc<Core>> = database
+                .borrow()
+                .transactions
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|core| !core.finished.get())
+                .collect();
+            // what running transactions did so far is not on disk until they commit
+            for core in live.iter().rev() {
+                let log = core.log.take();
+                *core.log.borrow_mut() = revert(log, database);
+            }
+            let bytes = encode_database(&database.borrow());
+            for core in &live {
+                let log = core.log.take();
+                *core.log.borrow_mut() = revert(log, database);
+            }
+            if let Some(bytes) = bytes? {
+                atomic_write(&directory.join(file_name(name)), &bytes)?;
+            }
+            database.borrow_mut().dirty = false;
+        }
+        Ok(())
+    }
+
+    // databases that earlier versions kept inside the storage file
+    pub(in crate::script) fn read_old(
+        &mut self,
+        reader: &mut StorageReader<'_>,
+        json: bool,
+    ) -> io::Result<()> {
+        for _ in 0..reader.read_count(MAX_FILE_ITEMS, "database names")? {
+            reader.read_string(MAX_FILE_TEXT_BYTES, "database name")?;
+        }
+        let mut parser = json.then(storage_json_runtime).transpose()?;
+        for _ in 0..reader.read_count(MAX_FILE_ITEMS, "databases")? {
+            let name = reader.read_string(MAX_FILE_TEXT_BYTES, "database name")?;
+            let database = DatabaseData::new(name.clone());
+            {
+                let mut data = database.borrow_mut();
+                data.dirty = true;
+                data.version = reader.read_u64()?;
+                for _ in 0..reader.read_count(MAX_FILE_ITEMS, "object store order")? {
+                    reader.read_string(MAX_FILE_TEXT_BYTES, "object store name")?;
+                }
+                for _ in 0..reader.read_count(MAX_FILE_ITEMS, "object stores")? {
+                    data.stores.push(read_old_store(reader, &mut parser)?);
+                }
+            }
+            self.open.insert(name, database);
+        }
+        Ok(())
+    }
+}
+
+fn read_old_store(
+    reader: &mut StorageReader<'_>,
+    parser: &mut Option<Box<ScriptRuntime>>,
+) -> io::Result<StoreRef> {
+    let name = reader.read_string(MAX_FILE_TEXT_BYTES, "object store name")?;
+    let path = reader.read_optional_string(MAX_FILE_TEXT_BYTES, "object store key path")?;
+    let auto = reader.read_bool()?;
+    let store = StoreData::new(name, path.map(KeyPath::One), auto);
+    {
+        let mut data = store.borrow_mut();
+        data.next = reader.read_u64()?.max(1);
+        for _ in 0..reader.read_count(MAX_FILE_ITEMS, "record order")? {
+            reader.read_string(MAX_FILE_TEXT_BYTES, "record key token")?;
+        }
+        for _ in 0..reader.read_count(MAX_FILE_ITEMS, "records")? {
+            reader.read_string(MAX_FILE_TEXT_BYTES, "record key token")?;
+            let mut read = || match parser.as_mut() {
+                Some(parser) => {
+                    let source = reader.read_string(MAX_FILE_TEXT_BYTES, "IndexedDB value")?;
+                    parser
+                        .parse_json(&source)
+                        .and_then(|value| clone_for_storage(&value))
+                        .map_err(|error| storage_invalid(format!("invalid value: {error}")))
+                }
+                None => {
+                    read_clone_value(reader, &mut CloneReadContext::new(MAX_IDB_VALUE_BYTES), 0)
+                }
+            };
+            let key = Key::from_clone(&read()?).ok_or_else(|| storage_invalid("invalid key"))?;
+            let value = encode(&read()?)?;
+            data.bytes += key.size() + value.len();
+            data.records.insert(key, value);
+        }
+    }
+    Ok(store)
+}
+
+// fnv-1a of the name; the file holds the name itself
+fn file_name(database: &str) -> String {
+    let hash = database
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("idb-{hash:016x}.bin")
+}
+
+fn write_key(writer: &mut StorageWriter, key: &Key) -> io::Result<()> {
+    match key {
+        Key::Number(number) => {
+            writer.write_u8(0);
+            writer.write_u64(number.0.to_bits());
+        }
+        Key::Date(time) => {
+            writer.write_u8(1);
+            writer.write_u64(time.0.to_bits());
+        }
+        Key::Text(text) => {
+            writer.write_u8(2);
+            writer.write_string(&text.0, MAX_FILE_TEXT_BYTES, "key")?;
+        }
+        Key::Binary(bytes) => {
+            writer.write_u8(3);
+            writer.write_bytes(bytes, MAX_FILE_TEXT_BYTES, "key")?;
+        }
+        Key::Array(items) => {
+            writer.write_u8(4);
+            writer.write_count(items.len(), MAX_CLONE_NODES, "key items")?;
+            for item in items {
+                write_key(writer, item)?;
+            }
+        }
+        Key::Top => return Err(storage_invalid("a range bound is not a stored key")),
+    }
+    Ok(())
+}
+
+fn read_key(reader: &mut StorageReader<'_>, depth: usize) -> io::Result<Key> {
+    let number = |reader: &mut StorageReader<'_>| -> io::Result<Number> {
+        Number::new(f64::from_bits(reader.read_u64()?))
+            .ok_or_else(|| storage_invalid("a stored key is not a number"))
+    };
+    Ok(match reader.read_u8()? {
+        0 => Key::Number(number(reader)?),
+        1 => Key::Date(number(reader)?),
+        2 => Key::Text(Text(reader.read_string(MAX_FILE_TEXT_BYTES, "key")?)),
+        3 => Key::Binary(reader.read_bytes(MAX_FILE_TEXT_BYTES, "key")?),
+        4 if depth <= MAX_CLONE_DEPTH => {
+            let count = reader.read_count(MAX_CLONE_NODES, "key items")?;
+            Key::Array(
+                (0..count)
+                    .map(|_| read_key(reader, depth + 1))
+                    .collect::<io::Result<_>>()?,
+            )
+        }
+        _ => return Err(storage_invalid("a stored key has an unknown type")),
+    })
+}
+
+fn write_path(writer: &mut StorageWriter, path: Option<&KeyPath>) -> io::Result<()> {
+    let paths = match path {
+        None => {
+            writer.write_u8(0);
+            return Ok(());
+        }
+        Some(KeyPath::One(path)) => {
+            writer.write_u8(1);
+            std::slice::from_ref(path)
+        }
+        Some(KeyPath::Many(paths)) => {
+            writer.write_u8(2);
+            paths
+        }
+    };
+    writer.write_count(paths.len(), MAX_FILE_ITEMS, "key paths")?;
+    for path in paths {
+        writer.write_string(path, MAX_FILE_TEXT_BYTES, "key path")?;
+    }
+    Ok(())
+}
+
+fn read_path(reader: &mut StorageReader<'_>) -> io::Result<Option<KeyPath>> {
+    let kind = reader.read_u8()?;
+    if kind == 0 {
+        return Ok(None);
+    }
+    let count = reader.read_count(MAX_FILE_ITEMS, "key paths")?;
+    let mut paths = (0..count)
+        .map(|_| reader.read_string(MAX_FILE_TEXT_BYTES, "key path"))
+        .collect::<io::Result<Vec<_>>>()?;
+    match (kind, paths.len()) {
+        (1, 1) => Ok(paths.pop().map(KeyPath::One)),
+        (2, _) => Ok(Some(KeyPath::Many(paths))),
+        _ => Err(storage_invalid("a stored key path is damaged")),
+    }
+}
+
+// none for a database whose first upgrade has not committed
+fn encode_database(database: &DatabaseData) -> io::Result<Option<Vec<u8>>> {
+    if database.version == 0 {
+        return Ok(None);
+    }
+    let mut writer = StorageWriter::new();
+    writer.bytes.extend_from_slice(FILE_MAGIC);
+    writer.write_u32(FILE_VERSION);
+    writer.write_string(&database.name, MAX_FILE_TEXT_BYTES, "database name")?;
+    writer.write_u64(database.version);
+    writer.write_count(database.stores.len(), MAX_FILE_ITEMS, "object stores")?;
+    for store in &database.stores {
+        let store = store.borrow();
+        writer.write_string(&store.name, MAX_FILE_TEXT_BYTES, "object store name")?;
+        write_path(&mut writer, store.path.as_ref())?;
+        writer.write_bool(store.auto);
+        writer.write_u64(store.next);
+        writer.write_count(store.indexes.len(), MAX_FILE_ITEMS, "indexes")?;
+        for index in &store.indexes {
+            let index = index.borrow();
+            writer.write_string(&index.name, MAX_FILE_TEXT_BYTES, "index name")?;
+            write_path(&mut writer, Some(&index.path))?;
+            writer.write_bool(index.unique);
+            writer.write_bool(index.multi);
+        }
+        writer.write_count(store.records.len(), MAX_FILE_ITEMS, "records")?;
+        for (key, value) in &store.records {
+            write_key(&mut writer, key)?;
+            writer.write_bytes(value, MAX_FILE_BYTES, "record")?;
+        }
+    }
+    Ok(Some(writer.bytes))
+}
+
+fn decode_database(bytes: &[u8]) -> io::Result<DatabaseRef> {
+    let mut reader = StorageReader::new(bytes);
+    if reader.take(FILE_MAGIC.len())? != FILE_MAGIC || reader.read_u32()? != FILE_VERSION {
+        return Err(storage_invalid("not a database file of this version"));
+    }
+    let name = reader.read_string(MAX_FILE_TEXT_BYTES, "database name")?;
+    let database = DatabaseData::new(name);
+    let version = reader.read_u64()?;
+    let mut stores = Vec::new();
+    for _ in 0..reader.read_count(MAX_FILE_ITEMS, "object stores")? {
+        let name = reader.read_string(MAX_FILE_TEXT_BYTES, "object store name")?;
+        let path = read_path(&mut reader)?;
+        let store = StoreData::new(name, path, reader.read_bool()?);
+        {
+            let mut data = store.borrow_mut();
+            data.next = reader.read_u64()?.max(1);
+            for _ in 0..reader.read_count(MAX_FILE_ITEMS, "indexes")? {
+                let name = reader.read_string(MAX_FILE_TEXT_BYTES, "index name")?;
+                let path = read_path(&mut reader)?
+                    .ok_or_else(|| storage_invalid("an index has no key path"))?;
+                data.indexes.push(Rc::new(RefCell::new(IndexData {
+                    name,
+                    path,
+                    unique: reader.read_bool()?,
+                    multi: reader.read_bool()?,
+                    entries: None,
+                })));
+            }
+            for _ in 0..reader.read_count(MAX_FILE_ITEMS, "records")? {
+                let key = read_key(&mut reader, 0)?;
+                let value = reader.read_bytes(MAX_FILE_BYTES, "record")?;
+                data.bytes += key.size() + value.len();
+                data.records.insert(key, value.into());
+            }
+        }
+        for index in &store.borrow().indexes {
+            let entries = build_entries(&store, index)?;
+            index.borrow_mut().entries = Some(entries);
+        }
+        stores.push(store);
+    }
+    {
+        let mut data = database.borrow_mut();
+        data.version = version;
+        data.stores = stores;
+    }
+    Ok(database)
+}

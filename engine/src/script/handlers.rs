@@ -32,6 +32,13 @@ const HANDLERS: &[(&str, &[&str])] = &[
         &["onloading", "onloadingdone", "onloadingerror"],
     ),
     ("MediaDevices", &["ondevicechange"]),
+    (
+        "IDBDatabase",
+        &["onabort", "onclose", "onerror", "onversionchange"],
+    ),
+    ("IDBOpenDBRequest", &["onblocked", "onupgradeneeded"]),
+    ("IDBRequest", &["onsuccess", "onerror"]),
+    ("IDBTransaction", &["onabort", "oncomplete", "onerror"]),
     ("MediaQueryList", &["onchange"]),
     (
         "MediaRecorder",

@@ -496,6 +496,7 @@ pub(super) struct Heap {
     arrays: Slab<ArrayData>,
     scopes: Slab<Scope>,
     allocs_since_gc: Cell<usize>,
+    swept: Cell<bool>,
     gc_threshold: Cell<usize>,
     // size-bucketed recycled scope slot vectors (caps 4/8/16/32) avoiding reallocs on reuse
     slot_pool: UnsafeCell<[Vec<Vec<Value>>; 4]>,
@@ -551,6 +552,7 @@ impl Heap {
             arrays: Slab::default(),
             scopes: Slab::default(),
             allocs_since_gc: Cell::new(0),
+            swept: Cell::new(false),
             gc_threshold: Cell::new(MINIMUM_THRESHOLD),
             slot_pool: UnsafeCell::new([const { Vec::new() }; 4]),
             prop_slot4_pool: UnsafeCell::new(Vec::new()),
@@ -1128,6 +1130,11 @@ pub(super) fn pin_current(id: u16) {
         heap.scopes.pin_all();
         heap.allocs_since_gc.set(0);
     }
+}
+
+// whether a collection ran since the last call
+pub(super) fn take_swept(id: u16) -> bool {
+    heap_for(id).is_some_and(|ptr| unsafe { (*ptr).swept.replace(false) })
 }
 
 #[inline]
@@ -1713,77 +1720,6 @@ impl Tracer {
         }
     }
 
-    pub(super) fn trace_idb_request(&mut self, req: &IndexedDbRequestHandle) {
-        if !self.visit_rc(req) {
-            return;
-        }
-        let data = req.borrow();
-        self.trace_value(&data.result);
-        if let Some(err) = &data.error {
-            self.trace_value(err);
-        }
-        for cb in [
-            &data.on_success,
-            &data.on_error,
-            &data.on_upgrade_needed,
-            &data.on_blocked,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.trace_value(cb);
-        }
-        if let Some(tx) = &data.transaction {
-            self.trace_idb_tx(tx);
-        }
-        if let Some(db) = &data.database {
-            self.trace_idb_db(db);
-        }
-    }
-
-    pub(super) fn trace_idb_tx(&mut self, tx: &IndexedDbTransactionHandle) {
-        if !self.visit_rc(tx) {
-            return;
-        }
-        let data = tx.borrow();
-        for cb in [&data.on_complete, &data.on_error, &data.on_abort]
-            .into_iter()
-            .flatten()
-        {
-            self.trace_value(cb);
-        }
-        self.trace_idb_db(&data.database);
-    }
-
-    pub(super) fn trace_idb_db(&mut self, db: &IndexedDbDatabaseHandle) {
-        if !self.visit_rc(db) {
-            return;
-        }
-        let data = db.borrow();
-        if let Some(cb) = &data.on_version_change {
-            self.trace_value(cb);
-        }
-        if let Some(tx) = &data.upgrade_transaction {
-            self.trace_idb_tx(tx);
-        }
-        for store in data.stores.values() {
-            for record in store.records.values() {
-                self.trace_value(&record.key);
-                self.trace_value(&record.value);
-            }
-        }
-    }
-
-    pub(super) fn trace_storage(&mut self, storage: &StorageHandle) {
-        if !self.visit_rc(storage) {
-            return;
-        }
-        let dbs: Vec<_> = storage.borrow().databases.values().cloned().collect();
-        for db in dbs {
-            self.trace_idb_db(&db);
-        }
-    }
-
     #[inline(always)]
     pub(super) fn trace_value(&mut self, value: &Value) {
         match value {
@@ -1838,9 +1774,7 @@ impl Tracer {
             | Value::AbortControllerConstructor
             | Value::WorkerConstructor
             | Value::CacheStorage(_)
-            | Value::Cache(_)
-            | Value::IndexedDbNameList(_) => {}
-            Value::IndexedDbFactory(storage) => self.trace_storage(storage),
+            | Value::Cache(_) => {}
             Value::Object(handle) => self.mark_object(handle.clone()),
             Value::Array(handle) => self.mark_array(handle.clone()),
             Value::ArrayIter(_) => {}
@@ -1914,23 +1848,6 @@ impl Tracer {
             Value::AbortController(ctrl) => self.trace_abort_signal(&ctrl.borrow().signal),
             Value::AbortSignal(signal) => self.trace_abort_signal(signal),
             Value::Worker(worker) => self.trace_worker(worker),
-            Value::IndexedDbRequest(req) => self.trace_idb_request(req),
-            Value::IndexedDbDatabase(db) => self.trace_idb_db(db),
-            Value::IndexedDbTransaction(tx) => self.trace_idb_tx(tx),
-            Value::IndexedDbObjectStore(store) => {
-                if self.visit_rc(store)
-                    && let Some(tx) = &store.borrow().transaction
-                {
-                    self.trace_idb_tx(tx);
-                }
-            }
-            Value::IndexedDbIndex(index) => {
-                if self.visit_rc(index)
-                    && let Some(tx) = &index.borrow().transaction
-                {
-                    self.trace_idb_tx(tx);
-                }
-            }
             Value::VmIterator(iter) => {
                 if self.visit_rc(iter) {
                     iter.borrow().trace(self);
@@ -1991,8 +1908,6 @@ impl Tracer {
             | Builtin::CacheMatch(_)
             | Builtin::CacheDelete(_)
             | Builtin::CacheKeys(_)
-            | Builtin::IndexedDbNameListContains(_)
-            | Builtin::IndexedDbNameListItem(_)
             | Builtin::FormDataAppend(_)
             | Builtin::FormDataDelete(_)
             | Builtin::FormDataGet(_)
@@ -2169,45 +2084,6 @@ impl Tracer {
                     write.borrow().trace(self);
                 }
             }
-            Builtin::IndexedDbOpen(storage)
-            | Builtin::IndexedDbDeleteDatabase(storage)
-            | Builtin::IndexedDbFactoryDatabases(storage) => self.trace_storage(storage),
-            Builtin::IndexedDbRequestDispatch(req) => self.trace_idb_request(req),
-            Builtin::IndexedDbTransactionComplete(tx)
-            | Builtin::IndexedDbTransactionObjectStore(tx)
-            | Builtin::IndexedDbTransactionAbort(tx) => self.trace_idb_tx(tx),
-            Builtin::IndexedDbDatabaseCreateObjectStore(db)
-            | Builtin::IndexedDbDatabaseDeleteObjectStore(db)
-            | Builtin::IndexedDbDatabaseTransaction(db)
-            | Builtin::IndexedDbDatabaseClose(db) => self.trace_idb_db(db),
-            Builtin::IndexedDbObjectStorePut(s)
-            | Builtin::IndexedDbObjectStoreAdd(s)
-            | Builtin::IndexedDbObjectStoreGet(s)
-            | Builtin::IndexedDbObjectStoreDelete(s)
-            | Builtin::IndexedDbObjectStoreClear(s)
-            | Builtin::IndexedDbObjectStoreCount(s)
-            | Builtin::IndexedDbObjectStoreGetAll(s)
-            | Builtin::IndexedDbObjectStoreGetAllKeys(s)
-            | Builtin::IndexedDbObjectStoreCreateIndex(s)
-            | Builtin::IndexedDbObjectStoreDeleteIndex(s)
-            | Builtin::IndexedDbObjectStoreIndex(s) => {
-                if self.visit_rc(s)
-                    && let Some(tx) = &s.borrow().transaction
-                {
-                    self.trace_idb_tx(tx);
-                }
-            }
-            Builtin::IndexedDbIndexGet(idx)
-            | Builtin::IndexedDbIndexGetKey(idx)
-            | Builtin::IndexedDbIndexGetAll(idx)
-            | Builtin::IndexedDbIndexGetAllKeys(idx)
-            | Builtin::IndexedDbIndexCount(idx) => {
-                if self.visit_rc(idx)
-                    && let Some(tx) = &idx.borrow().transaction
-                {
-                    self.trace_idb_tx(tx);
-                }
-            }
             Builtin::RequestClone(r)
             | Builtin::RequestText(r)
             | Builtin::RequestJson(r)
@@ -2379,6 +2255,7 @@ impl Tracer {
             ObjectClass::Wasm(wasm_obj) => wasm_obj.trace(self),
             ObjectClass::WebGpu(gpu_obj) => gpu_obj.trace(self),
             ObjectClass::WebCodecs(wc_obj) => wc_obj.trace(self),
+            ObjectClass::IndexedDb(item) => item.trace(self),
             ObjectClass::PerfObserver(observer) => observer.trace(self),
             ObjectClass::PerfEntries(entries) => {
                 for entry in entries.iter() {
@@ -2658,6 +2535,7 @@ impl ScriptRuntime {
         }
         let survivors = heap.live_count();
         heap.allocs_since_gc.set(0);
+        heap.swept.set(true);
         heap.gc_threshold
             .set(survivors.saturating_mul(3).max(MINIMUM_THRESHOLD));
 

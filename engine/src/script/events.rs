@@ -312,6 +312,16 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("oldURL", Text), ("newURL", Text)],
     },
     EventInterface {
+        name: "IDBVersionChangeEvent",
+        parent: "Event",
+        members: &[
+            ("dataLoss", Text),
+            ("dataLossMessage", Text),
+            ("newVersion", Any),
+            ("oldVersion", Number(0.0)),
+        ],
+    },
+    EventInterface {
         name: "PageTransitionEvent",
         parent: "Event",
         members: &[("persisted", Flag)],
@@ -1073,6 +1083,9 @@ impl ScriptRuntime {
                 ObjectClass::WebCodecs(ref inner) => {
                     inner.event_target_id().map(ListenerTarget::Object)
                 }
+                ObjectClass::IndexedDb(ref item) => {
+                    item.event_target_id().map(ListenerTarget::Object)
+                }
                 ObjectClass::Proxy(_) => self.frame_target(&object).map(ListenerTarget::Object),
                 _ => None,
             },
@@ -1110,6 +1123,9 @@ impl ScriptRuntime {
 
     // forgets listeners of event target objects that script can no longer reach
     pub(super) fn prune_event_targets(&mut self) {
+        if !super::heap::take_swept(self.heap_id) {
+            return;
+        }
         let before = self.event_targets.len();
         self.event_targets.retain(|_, object| object.is_alive());
         if self.event_targets.len() == before {
@@ -1144,7 +1160,8 @@ impl ScriptRuntime {
     ) -> Vec<ListenerTarget> {
         let node = match target {
             ListenerTarget::Node(node) => node,
-            other => return vec![other],
+            ListenerTarget::Object(_) => return self.object_event_path(target),
+            ListenerTarget::Window => return vec![target],
         };
         let document = self.document.borrow();
         let mut path = vec![ListenerTarget::Node(node)];
@@ -1165,6 +1182,24 @@ impl ScriptRuntime {
         }
         if current == document.root() && event_type != "load" {
             path.push(ListenerTarget::Window);
+        }
+        path
+    }
+
+    // a database request's events go on to its transaction and that one's connection
+    fn object_event_path(&self, target: ListenerTarget) -> Vec<ListenerTarget> {
+        let mut path = vec![target];
+        let mut current = self.target_value(target);
+        while let Value::Object(object) = &current {
+            let parent = match &object.borrow().class {
+                ObjectClass::IndexedDb(item) => item.event_parent(),
+                _ => None,
+            };
+            let Some(parent) = parent else {
+                break;
+            };
+            current = Value::Object(parent);
+            path.extend(self.listener_target(&current));
         }
         path
     }
@@ -1772,7 +1807,10 @@ impl ScriptRuntime {
             Ok(Value::Bool(false)) if kind == CallbackKind::Handler => self.cancel_event(event),
             Ok(_) => {}
             Err(error) if self.interrupted => return Err(error),
-            Err(error) => self.report_exception(error),
+            Err(error) => {
+                self.indexed_db.thrown += 1;
+                self.report_exception(error);
+            }
         }
         // a listener called from the host is the outermost script, so its microtasks run now
         if self.nested_runs == 0 {

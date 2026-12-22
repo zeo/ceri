@@ -295,6 +295,7 @@ pub(super) enum Native {
     Wasm(super::wasm_api::WasmMember),
     WebGpu(super::webgpu::WebGpuMember),
     WebCodecs(super::webcodecs::WebCodecsMember),
+    IndexedDb(&'static str, &'static str),
     MediaRecorder(super::mediarecorder::MediaRecorderMember),
     ImageBitmapWidth,
     ImageBitmapHeight,
@@ -662,10 +663,6 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     ("Navigator", &[("sendBeacon", 1)]),
-    (
-        "IDBFactory",
-        &[("open", 1), ("deleteDatabase", 1), ("databases", 0)],
-    ),
 ];
 
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
@@ -697,7 +694,6 @@ const HOST_INTERFACES: &[&str] = &[
     "MediaQueryList",
     "FileList",
     "TextMetrics",
-    "IDBFactory",
     "IdleDeadline",
     "Lock",
     "LockManager",
@@ -845,6 +841,7 @@ pub(super) struct Intrinsics {
     pub(super) wasm: super::wasm_api::WasmInterfaces,
     pub(super) webgpu: super::webgpu::WebGpuInterfaces,
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
+    pub(super) indexed_db: super::indexeddb::Prototypes,
     pub(super) media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
@@ -993,6 +990,13 @@ impl Intrinsics {
             .or_else(|| self.webgpu.matching_prototype(proto, &other.webgpu))
             .or_else(|| self.webcodecs.matching_prototype(proto, &other.webcodecs))
             .or_else(|| {
+                let (name, _) = self
+                    .indexed_db
+                    .iter()
+                    .find(|(_, candidate)| ObjectHandle::ptr_eq(candidate, proto))?;
+                other.indexed_db.get(name).cloned()
+            })
+            .or_else(|| {
                 self.media_recorder
                     .matching_prototype(proto, &other.media_recorder)
             })
@@ -1059,6 +1063,7 @@ impl Intrinsics {
         self.wasm.collect_roots(out);
         self.webgpu.collect_roots(out);
         self.webcodecs.collect_roots(out);
+        out.extend(self.indexed_db.values().cloned());
         self.media_recorder.collect_roots(out);
         #[cfg(feature = "media")]
         self.mse.collect_roots(out);
@@ -1301,6 +1306,7 @@ struct PlatformWebApiIntrinsics {
     wasm: super::wasm_api::WasmInterfaces,
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
+    indexed_db: super::indexeddb::Prototypes,
     media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
@@ -3076,6 +3082,7 @@ fn init_platform_web_apis(
     event_prototype: &ObjectHandle,
     error_prototype: &ObjectHandle,
     error: &ObjectHandle,
+    array_values: &Value,
     hosts: &HashMap<&'static str, ObjectHandle>,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> Box<PlatformWebApiIntrinsics> {
@@ -3124,6 +3131,13 @@ fn init_platform_web_apis(
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs =
         super::webcodecs::create(build, object_prototype, event_target_prototype, globals);
+    let indexed_db = super::indexeddb::create(
+        build,
+        object_prototype,
+        event_target_prototype,
+        array_values,
+        globals,
+    );
     let media_recorder =
         super::mediarecorder::create(build, event_target_prototype, event_prototype, globals);
     Box::new(PlatformWebApiIntrinsics {
@@ -3141,6 +3155,7 @@ fn init_platform_web_apis(
         wasm,
         webgpu,
         webcodecs,
+        indexed_db,
         media_recorder,
     })
 }
@@ -3211,6 +3226,7 @@ fn create_intrinsics_inner(
         &event_prototype,
         &prim.error_prototype,
         &prim.error,
+        &iter_arr.array_values,
         &intl.hosts,
         &mut globals,
     );
@@ -3386,6 +3402,7 @@ fn create_intrinsics_inner(
         wasm: platform.wasm,
         webgpu: platform.webgpu,
         webcodecs: platform.webcodecs,
+        indexed_db: platform.indexed_db,
         media_recorder: platform.media_recorder,
     };
     let tracked = build
@@ -4901,6 +4918,9 @@ impl ScriptRuntime {
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::WebGpu(member) => self.call_webgpu(member, this, arguments),
             Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
+            Native::IndexedDb(interface, name) => {
+                self.call_indexed_db(interface, name, &this, &arguments)
+            }
             Native::MediaRecorder(member) => self.call_media_recorder(*member, this, arguments),
             Native::ImageBitmapWidth | Native::ImageBitmapHeight | Native::ImageBitmapClose => {
                 self.call_image_bitmap(native, this)

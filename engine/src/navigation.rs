@@ -8924,7 +8924,9 @@ mod tests {
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("home should load");
+        browser.advance_time(20).expect("database tasks should run");
         assert!(browser.click_id("next").expect("next link should activate"));
+        browser.advance_time(20).expect("database tasks should run");
         let document = browser.document().expect("next document should exist");
         let status = document
             .borrow()
@@ -9001,6 +9003,7 @@ mod tests {
             browser
                 .navigate("https://app.ceri.invalid/")
                 .expect("seed page should load");
+            browser.advance_time(20).expect("database tasks should run");
         }
         assert!(storage_root.join("storage.bin").is_file());
         {
@@ -9010,6 +9013,7 @@ mod tests {
             browser
                 .navigate("https://app.ceri.invalid/")
                 .expect("read page should load");
+            browser.advance_time(20).expect("database tasks should run");
             let document = browser.document().expect("read document should exist");
             let status = document
                 .borrow()

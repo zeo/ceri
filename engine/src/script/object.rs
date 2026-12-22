@@ -405,6 +405,7 @@ pub(super) enum ObjectClass {
     Wasm(Rc<super::wasm_api::WasmObject>),
     WebGpu(Rc<super::webgpu::WebGpuObject>),
     WebCodecs(Rc<super::webcodecs::WebCodecsObject>),
+    IndexedDb(Box<super::indexeddb::Item>),
     ImageBitmap(super::canvas::ImageBitmapHandle),
 }
 

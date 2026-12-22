@@ -1246,7 +1246,6 @@ impl ScriptRuntime {
             Value::Style(_) => intrinsics.hosts["CSSStyleDeclaration"].clone(),
             Value::AbortSignal(_) => intrinsics.dom.prototype("AbortSignal"),
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),
-            Value::IndexedDbFactory(_) => intrinsics.hosts["IDBFactory"].clone(),
             Value::Headers(_) => intrinsics.hosts["Headers"].clone(),
             Value::Request(_) => intrinsics.hosts["Request"].clone(),
             Value::FormData(_) => intrinsics.hosts["FormData"].clone(),
@@ -2420,11 +2419,7 @@ impl ScriptRuntime {
                     }
                 }
                 Value::Object(_) | Value::Window | Value::Undefined | Value::Null => {}
-                Value::String(_)
-                | Value::NodeList(_)
-                | Value::FileList(_)
-                | Value::IndexedDbNameList(_)
-                | Value::Bytes(_) => {
+                Value::String(_) | Value::NodeList(_) | Value::FileList(_) | Value::Bytes(_) => {
                     if number >= 0.0 && number.fract() == 0.0 {
                         return self
                             .index(object.clone(), Value::Number(number))

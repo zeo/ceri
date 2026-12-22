@@ -39,6 +39,7 @@ mod geometry_values;
 mod handlers;
 mod images;
 mod import_map;
+mod indexeddb;
 mod input_time;
 mod inspector;
 mod interfaces;
@@ -817,12 +818,6 @@ type BlobHandle = Rc<BlobData>;
 type FileHandle = Rc<FileData>;
 type FileListHandle = Rc<Vec<FileHandle>>;
 type CacheHandle = Rc<RefCell<CacheData>>;
-type IndexedDbRequestHandle = Rc<RefCell<IndexedDbRequestData>>;
-type IndexedDbDatabaseHandle = Rc<RefCell<IndexedDbDatabaseData>>;
-type IndexedDbTransactionHandle = Rc<RefCell<IndexedDbTransactionData>>;
-type IndexedDbObjectStoreHandle = Rc<RefCell<IndexedDbObjectStoreData>>;
-type IndexedDbIndexHandle = Rc<RefCell<IndexedDbIndexData>>;
-type IndexedDbNameListHandle = Rc<Vec<String>>;
 type TypedArrayHandle = Rc<RefCell<TypedArrayData>>;
 type CanvasContextHandle = Rc<RefCell<canvas::CanvasContextData>>;
 type AbortSignalHandle = Rc<RefCell<AbortSignalData>>;
@@ -1045,13 +1040,6 @@ enum Value {
     WorkerConstructor,
     CacheStorage(StorageHandle),
     Cache(CacheHandle),
-    IndexedDbFactory(StorageHandle),
-    IndexedDbRequest(IndexedDbRequestHandle),
-    IndexedDbDatabase(IndexedDbDatabaseHandle),
-    IndexedDbTransaction(IndexedDbTransactionHandle),
-    IndexedDbObjectStore(IndexedDbObjectStoreHandle),
-    IndexedDbIndex(IndexedDbIndexHandle),
-    IndexedDbNameList(IndexedDbNameListHandle),
     VmIterator(Rc<RefCell<VmIterator>>),
     Builtin(Rc<Builtin>),
     // cell bindings sit last right below Slot::Accessor niche tags so JIT checks all three in one compare
@@ -1272,35 +1260,6 @@ enum Builtin {
     CacheMatch(CacheHandle),
     CacheDelete(CacheHandle),
     CacheKeys(CacheHandle),
-    IndexedDbOpen(StorageHandle),
-    IndexedDbDeleteDatabase(StorageHandle),
-    IndexedDbRequestDispatch(IndexedDbRequestHandle),
-    IndexedDbTransactionComplete(IndexedDbTransactionHandle),
-    IndexedDbFactoryDatabases(StorageHandle),
-    IndexedDbDatabaseCreateObjectStore(IndexedDbDatabaseHandle),
-    IndexedDbDatabaseDeleteObjectStore(IndexedDbDatabaseHandle),
-    IndexedDbDatabaseTransaction(IndexedDbDatabaseHandle),
-    IndexedDbDatabaseClose(IndexedDbDatabaseHandle),
-    IndexedDbTransactionObjectStore(IndexedDbTransactionHandle),
-    IndexedDbTransactionAbort(IndexedDbTransactionHandle),
-    IndexedDbObjectStorePut(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreAdd(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreGet(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreDelete(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreClear(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreCount(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreGetAll(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreGetAllKeys(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreCreateIndex(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreDeleteIndex(IndexedDbObjectStoreHandle),
-    IndexedDbObjectStoreIndex(IndexedDbObjectStoreHandle),
-    IndexedDbIndexGet(IndexedDbIndexHandle),
-    IndexedDbIndexGetKey(IndexedDbIndexHandle),
-    IndexedDbIndexGetAll(IndexedDbIndexHandle),
-    IndexedDbIndexGetAllKeys(IndexedDbIndexHandle),
-    IndexedDbIndexCount(IndexedDbIndexHandle),
-    IndexedDbNameListContains(IndexedDbNameListHandle),
-    IndexedDbNameListItem(IndexedDbNameListHandle),
     FormDataAppend(FormDataHandle),
     FormDataDelete(FormDataHandle),
     FormDataGet(FormDataHandle),
@@ -1798,6 +1757,7 @@ pub struct ScriptRuntime {
     toggles: HashMap<NodeId, (bool, usize, Option<NodeId>)>,
     closers: close_watchers::Closers,
     navigation: navigation_api::Navigation,
+    indexed_db: indexeddb::IndexedDb,
     // the open dialog the last press landed in
     pressed_dialog: Option<NodeId>,
     // the element under the pointer, for :hover in script's selector matching
@@ -2421,8 +2381,7 @@ pub(crate) struct StorageData {
     values: BTreeMap<String, String>,
     caches: BTreeMap<String, CacheHandle>,
     cache_order: Vec<String>,
-    databases: BTreeMap<String, IndexedDbDatabaseHandle>,
-    database_order: Vec<String>,
+    databases: indexeddb::Databases,
     persistence_path: Option<PathBuf>,
     // the bytes last read from or written to the file, so an unchanged store is not rewritten
     persisted: RefCell<Vec<u8>>,
@@ -2431,14 +2390,15 @@ pub(crate) struct StorageData {
 impl StorageData {
     // what the store holds on disk, or its keys and values while it has not been written
     pub(crate) fn byte_size(&self) -> usize {
-        match self.persisted.borrow().len() {
+        let stored = match self.persisted.borrow().len() {
             0 => self
                 .values
                 .iter()
                 .map(|(key, value)| key.len() + value.len())
                 .sum(),
             written => written,
-        }
+        };
+        stored + self.databases.byte_size()
     }
 
     pub(crate) fn new() -> Self {
@@ -2446,8 +2406,7 @@ impl StorageData {
             values: BTreeMap::new(),
             caches: BTreeMap::new(),
             cache_order: Vec::new(),
-            databases: BTreeMap::new(),
-            database_order: Vec::new(),
+            databases: indexeddb::Databases::default(),
             persistence_path: None,
             persisted: RefCell::new(Vec::new()),
         }
@@ -2478,6 +2437,7 @@ impl StorageData {
         } else {
             Self::new()
         };
+        storage.databases.load(&directory)?;
         storage.persistence_path = Some(path);
         Ok(storage)
     }
@@ -2486,6 +2446,9 @@ impl StorageData {
         let Some(path) = self.persistence_path.as_deref() else {
             return Ok(());
         };
+        if let Some(directory) = path.parent() {
+            self.databases.persist(directory)?;
+        }
         let bytes = encode_storage(self)?;
         if *self.persisted.borrow() == bytes {
             return Ok(());
@@ -2519,80 +2482,6 @@ struct CachedResponse {
     body: Vec<u8>,
     redirected: bool,
     response_type: String,
-}
-
-struct IndexedDbDatabaseData {
-    name: String,
-    version: u64,
-    stores: BTreeMap<String, IndexedDbStoreData>,
-    store_order: Vec<String>,
-    upgrade_active: bool,
-    upgrade_transaction: Option<IndexedDbTransactionHandle>,
-    closed: bool,
-    on_version_change: Option<Value>,
-}
-
-struct IndexedDbStoreData {
-    key_path: Option<String>,
-    auto_increment: bool,
-    records: BTreeMap<String, IndexedDbRecord>,
-    order: Vec<String>,
-    next_key: u64,
-    indexes: BTreeMap<String, IndexedDbIndexMeta>,
-    index_order: Vec<String>,
-}
-
-#[derive(Clone)]
-struct IndexedDbIndexMeta {
-    key_path: String,
-    unique: bool,
-    multi_entry: bool,
-}
-
-struct IndexedDbRecord {
-    key: Value,
-    value: Value,
-}
-
-struct IndexedDbRequestData {
-    result: Value,
-    error: Option<Value>,
-    done: bool,
-    on_success: Option<Value>,
-    on_error: Option<Value>,
-    on_upgrade_needed: Option<Value>,
-    on_blocked: Option<Value>,
-    transaction: Option<IndexedDbTransactionHandle>,
-    track_transaction: bool,
-    database: Option<IndexedDbDatabaseHandle>,
-    old_version: u64,
-    new_version: u64,
-    needs_upgrade: bool,
-}
-
-struct IndexedDbTransactionData {
-    database: IndexedDbDatabaseHandle,
-    store_names: Vec<String>,
-    mode: String,
-    pending: usize,
-    complete_dispatched: bool,
-    aborted: bool,
-    on_complete: Option<Value>,
-    on_error: Option<Value>,
-    on_abort: Option<Value>,
-}
-
-struct IndexedDbObjectStoreData {
-    database: IndexedDbDatabaseHandle,
-    name: String,
-    transaction: Option<IndexedDbTransactionHandle>,
-}
-
-struct IndexedDbIndexData {
-    database: IndexedDbDatabaseHandle,
-    store_name: String,
-    name: String,
-    transaction: Option<IndexedDbTransactionHandle>,
 }
 
 #[derive(Clone)]
@@ -3167,7 +3056,6 @@ impl ScriptRuntime {
             ("localStorage", Value::Storage(local_storage.clone())),
             ("sessionStorage", Value::Storage(session_storage.clone())),
             ("caches", Value::CacheStorage(local_storage.clone())),
-            ("indexedDB", Value::IndexedDbFactory(local_storage.clone())),
             ("fetch", Value::builtin(Builtin::Fetch)),
             ("setTimeout", Value::builtin(Builtin::SetTimeout)),
             ("clearTimeout", Value::builtin(Builtin::ClearTimeout)),
@@ -3351,6 +3239,7 @@ impl ScriptRuntime {
             toggles: HashMap::default(),
             closers: close_watchers::Closers::default(),
             navigation: navigation_api::Navigation::default(),
+            indexed_db: indexeddb::IndexedDb::default(),
             pressed_dialog: None,
             hovered_node: None,
             history_activation: false,
@@ -3465,6 +3354,12 @@ impl ScriptRuntime {
             orphan_recheck_at: 64,
         };
         runtime.init_runtime_hosts(heap_id);
+        let factory = runtime.indexed_db_factory(&local_storage);
+        runtime
+            .global
+            .borrow_mut()
+            .values
+            .insert("indexedDB".to_string(), factory);
         runtime
     }
 
@@ -6278,6 +6173,7 @@ impl ScriptRuntime {
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: tick");
+        self.wake_indexed_db();
         let start = self.clock;
         let target = self.page_time.step(self.clock, milliseconds, one_frame);
         // a window whose scripts read the clock past this step was busy until the end of it,
@@ -6884,214 +6780,6 @@ impl ScriptRuntime {
         }
     }
 
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn member_indexed_db(value: Value, property: &str) -> Result<Value, ScriptError> {
-        match value {
-            Value::IndexedDbFactory(storage) => match property {
-                "open" => Ok(Value::builtin(Builtin::IndexedDbOpen(storage))),
-                "deleteDatabase" => Ok(Value::builtin(Builtin::IndexedDbDeleteDatabase(storage))),
-                "databases" => Ok(Value::builtin(Builtin::IndexedDbFactoryDatabases(storage))),
-                _ => Err(runtime_error(format!(
-                    "indexedDB has no property {property}"
-                ))),
-            },
-            Value::IndexedDbRequest(request) => match property {
-                "result" => Ok(request.borrow().result.clone()),
-                "error" => Ok(request.borrow().error.clone().unwrap_or(Value::Null)),
-                "readyState" => Ok(Value::String(
-                    (if request.borrow().done {
-                        "done".to_string()
-                    } else {
-                        "pending".to_string()
-                    })
-                    .into(),
-                )),
-                "transaction" => Ok(request
-                    .borrow()
-                    .transaction
-                    .clone()
-                    .map(Value::IndexedDbTransaction)
-                    .unwrap_or(Value::Null)),
-                "onsuccess" => Ok(request.borrow().on_success.clone().unwrap_or(Value::Null)),
-                "onerror" => Ok(request.borrow().on_error.clone().unwrap_or(Value::Null)),
-                "onupgradeneeded" => Ok(request
-                    .borrow()
-                    .on_upgrade_needed
-                    .clone()
-                    .unwrap_or(Value::Null)),
-                "onblocked" => Ok(request.borrow().on_blocked.clone().unwrap_or(Value::Null)),
-                _ => Err(runtime_error(format!(
-                    "IDBRequest has no property {property}"
-                ))),
-            },
-            Value::IndexedDbDatabase(database) => match property {
-                "name" => Ok(Value::String(database.borrow().name.clone().into())),
-                "version" => Ok(Value::Number(database.borrow().version as f64)),
-                "objectStoreNames" => Ok(Value::IndexedDbNameList(Rc::new(
-                    database.borrow().store_order.clone(),
-                ))),
-                "createObjectStore" => Ok(Value::builtin(
-                    Builtin::IndexedDbDatabaseCreateObjectStore(database),
-                )),
-                "deleteObjectStore" => Ok(Value::builtin(
-                    Builtin::IndexedDbDatabaseDeleteObjectStore(database),
-                )),
-                "transaction" => Ok(Value::builtin(Builtin::IndexedDbDatabaseTransaction(
-                    database,
-                ))),
-                "close" => Ok(Value::builtin(Builtin::IndexedDbDatabaseClose(database))),
-                "onversionchange" => Ok(database
-                    .borrow()
-                    .on_version_change
-                    .clone()
-                    .unwrap_or(Value::Null)),
-                _ => Err(runtime_error(format!(
-                    "IDBDatabase has no property {property}"
-                ))),
-            },
-            Value::IndexedDbTransaction(transaction) => match property {
-                "mode" => Ok(Value::String(transaction.borrow().mode.clone().into())),
-                "objectStore" => Ok(Value::builtin(Builtin::IndexedDbTransactionObjectStore(
-                    transaction,
-                ))),
-                "abort" => Ok(Value::builtin(Builtin::IndexedDbTransactionAbort(
-                    transaction,
-                ))),
-                "oncomplete" => Ok(transaction
-                    .borrow()
-                    .on_complete
-                    .clone()
-                    .unwrap_or(Value::Null)),
-                "onerror" => Ok(transaction.borrow().on_error.clone().unwrap_or(Value::Null)),
-                "onabort" => Ok(transaction.borrow().on_abort.clone().unwrap_or(Value::Null)),
-                _ => Err(runtime_error(format!(
-                    "IDBTransaction has no property {property}"
-                ))),
-            },
-            Value::IndexedDbObjectStore(store) => match property {
-                "name" => Ok(Value::String(store.borrow().name.clone().into())),
-                "keyPath" => {
-                    let store = store.borrow();
-                    let database = store.database.borrow();
-                    Ok(database
-                        .stores
-                        .get(&store.name)
-                        .and_then(|store| store.key_path.clone())
-                        .map(|text| Value::String(text.into()))
-                        .unwrap_or(Value::Null))
-                }
-                "autoIncrement" => {
-                    let store = store.borrow();
-                    let database = store.database.borrow();
-                    Ok(Value::Bool(
-                        database
-                            .stores
-                            .get(&store.name)
-                            .is_some_and(|store| store.auto_increment),
-                    ))
-                }
-                "indexNames" => {
-                    let store = store.borrow();
-                    let database = store.database.borrow();
-                    let order = database
-                        .stores
-                        .get(&store.name)
-                        .map(|s| s.index_order.clone())
-                        .unwrap_or_default();
-                    Ok(Value::IndexedDbNameList(Rc::new(order)))
-                }
-                "transaction" => Ok(store
-                    .borrow()
-                    .transaction
-                    .clone()
-                    .map(Value::IndexedDbTransaction)
-                    .unwrap_or(Value::Null)),
-                "put" => Ok(Value::builtin(Builtin::IndexedDbObjectStorePut(store))),
-                "add" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreAdd(store))),
-                "get" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreGet(store))),
-                "delete" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreDelete(store))),
-                "clear" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreClear(store))),
-                "count" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreCount(store))),
-                "getAll" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreGetAll(store))),
-                "getAllKeys" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreGetAllKeys(
-                    store,
-                ))),
-                "createIndex" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreCreateIndex(
-                    store,
-                ))),
-                "deleteIndex" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreDeleteIndex(
-                    store,
-                ))),
-                "index" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreIndex(store))),
-                _ => Err(runtime_error(format!(
-                    "IDBObjectStore has no property {property}"
-                ))),
-            },
-            Value::IndexedDbIndex(index) => match property {
-                "name" => Ok(Value::String(index.borrow().name.clone().into())),
-                "objectStore" => {
-                    let index = index.borrow();
-                    Ok(Value::IndexedDbObjectStore(Rc::new(RefCell::new(
-                        IndexedDbObjectStoreData {
-                            database: index.database.clone(),
-                            name: index.store_name.clone(),
-                            transaction: index.transaction.clone(),
-                        },
-                    ))))
-                }
-                "keyPath" => {
-                    let index = index.borrow();
-                    let database = index.database.borrow();
-                    Ok(database
-                        .stores
-                        .get(&index.store_name)
-                        .and_then(|s| s.indexes.get(&index.name))
-                        .map(|meta| Value::String(meta.key_path.clone().into()))
-                        .unwrap_or(Value::Null))
-                }
-                "unique" => {
-                    let index = index.borrow();
-                    let database = index.database.borrow();
-                    Ok(Value::Bool(
-                        database
-                            .stores
-                            .get(&index.store_name)
-                            .and_then(|s| s.indexes.get(&index.name))
-                            .is_some_and(|meta| meta.unique),
-                    ))
-                }
-                "multiEntry" => {
-                    let index = index.borrow();
-                    let database = index.database.borrow();
-                    Ok(Value::Bool(
-                        database
-                            .stores
-                            .get(&index.store_name)
-                            .and_then(|s| s.indexes.get(&index.name))
-                            .is_some_and(|meta| meta.multi_entry),
-                    ))
-                }
-                "get" => Ok(Value::builtin(Builtin::IndexedDbIndexGet(index))),
-                "getKey" => Ok(Value::builtin(Builtin::IndexedDbIndexGetKey(index))),
-                "getAll" => Ok(Value::builtin(Builtin::IndexedDbIndexGetAll(index))),
-                "getAllKeys" => Ok(Value::builtin(Builtin::IndexedDbIndexGetAllKeys(index))),
-                "count" => Ok(Value::builtin(Builtin::IndexedDbIndexCount(index))),
-                _ => Err(runtime_error(format!(
-                    "IDBIndex has no property {property}"
-                ))),
-            },
-            Value::IndexedDbNameList(names) => match property {
-                "length" => Ok(Value::Number(names.len() as f64)),
-                "contains" => Ok(Value::builtin(Builtin::IndexedDbNameListContains(names))),
-                "item" => Ok(Value::builtin(Builtin::IndexedDbNameListItem(names))),
-                _ => Err(runtime_error(format!(
-                    "DOMStringList has no property {property}"
-                ))),
-            },
-            _ => unreachable!("handled above"),
-        }
-    }
-
     fn member(&self, object: Value, property: &str) -> Result<Value, ScriptError> {
         match object.resolve() {
             Value::Document => match property {
@@ -7236,13 +6924,6 @@ impl ScriptRuntime {
                 "keys" => Ok(Value::builtin(Builtin::CacheKeys(cache))),
                 _ => Err(runtime_error(format!("Cache has no property {property}"))),
             },
-            value @ (Value::IndexedDbFactory(_)
-            | Value::IndexedDbRequest(_)
-            | Value::IndexedDbDatabase(_)
-            | Value::IndexedDbTransaction(_)
-            | Value::IndexedDbObjectStore(_)
-            | Value::IndexedDbIndex(_)
-            | Value::IndexedDbNameList(_)) => Self::member_indexed_db(value, property),
             Value::FormData(form_data) => match property {
                 "append" => Ok(Value::builtin(Builtin::FormDataAppend(form_data))),
                 "delete" => Ok(Value::builtin(Builtin::FormDataDelete(form_data))),
@@ -7592,17 +7273,6 @@ impl ScriptRuntime {
                     .map(Value::File)
                     .unwrap_or(Value::Undefined))
             }
-            Value::IndexedDbNameList(names) => {
-                let index = index.number()?;
-                if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
-                    return Ok(Value::Undefined);
-                }
-                Ok(names
-                    .get(index as usize)
-                    .cloned()
-                    .map(|text| Value::String(text.into()))
-                    .unwrap_or(Value::Undefined))
-            }
             Value::String(string) => {
                 let index = index.number()?;
                 if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
@@ -7888,35 +7558,6 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .overrides
                     .insert(property.to_string(), value);
-                true
-            }
-            Value::IndexedDbRequest(request)
-                if matches!(
-                    property,
-                    "onsuccess" | "onerror" | "onupgradeneeded" | "onblocked"
-                ) =>
-            {
-                assign_indexed_db_callback(&request, property, value)?;
-                true
-            }
-            Value::IndexedDbDatabase(database) if property == "onversionchange" => {
-                assign_indexed_db_callback_value(
-                    &mut database.borrow_mut().on_version_change,
-                    value,
-                );
-                true
-            }
-            Value::IndexedDbTransaction(transaction)
-                if matches!(property, "oncomplete" | "onerror" | "onabort") =>
-            {
-                let mut transaction = transaction.borrow_mut();
-                let target = match property {
-                    "oncomplete" => &mut transaction.on_complete,
-                    "onerror" => &mut transaction.on_error,
-                    "onabort" => &mut transaction.on_abort,
-                    _ => unreachable!(),
-                };
-                assign_indexed_db_callback_value(target, value);
                 true
             }
             Value::History(history) => {
@@ -11322,35 +10963,6 @@ impl ScriptRuntime {
             | Builtin::CacheMatch(_)
             | Builtin::CacheDelete(_)
             | Builtin::CacheKeys(_)
-            | Builtin::IndexedDbOpen(_)
-            | Builtin::IndexedDbDeleteDatabase(_)
-            | Builtin::IndexedDbFactoryDatabases(_)
-            | Builtin::IndexedDbRequestDispatch(_)
-            | Builtin::IndexedDbTransactionComplete(_)
-            | Builtin::IndexedDbDatabaseCreateObjectStore(_)
-            | Builtin::IndexedDbDatabaseDeleteObjectStore(_)
-            | Builtin::IndexedDbDatabaseTransaction(_)
-            | Builtin::IndexedDbDatabaseClose(_)
-            | Builtin::IndexedDbTransactionObjectStore(_)
-            | Builtin::IndexedDbTransactionAbort(_)
-            | Builtin::IndexedDbObjectStorePut(_)
-            | Builtin::IndexedDbObjectStoreAdd(_)
-            | Builtin::IndexedDbObjectStoreGet(_)
-            | Builtin::IndexedDbObjectStoreDelete(_)
-            | Builtin::IndexedDbObjectStoreClear(_)
-            | Builtin::IndexedDbObjectStoreCount(_)
-            | Builtin::IndexedDbObjectStoreGetAll(_)
-            | Builtin::IndexedDbObjectStoreGetAllKeys(_)
-            | Builtin::IndexedDbObjectStoreCreateIndex(_)
-            | Builtin::IndexedDbObjectStoreDeleteIndex(_)
-            | Builtin::IndexedDbObjectStoreIndex(_)
-            | Builtin::IndexedDbIndexGet(_)
-            | Builtin::IndexedDbIndexGetKey(_)
-            | Builtin::IndexedDbIndexGetAll(_)
-            | Builtin::IndexedDbIndexGetAllKeys(_)
-            | Builtin::IndexedDbIndexCount(_)
-            | Builtin::IndexedDbNameListContains(_)
-            | Builtin::IndexedDbNameListItem(_)
             | Builtin::FormDataAppend(_)
             | Builtin::FormDataDelete(_)
             | Builtin::FormDataGet(_)
@@ -11360,9 +10972,7 @@ impl ScriptRuntime {
             | Builtin::FormDataKeys(_)
             | Builtin::FormDataValues(_)
             | Builtin::FormDataEntries(_)
-            | Builtin::FormDataForEach(_)) => {
-                self.call_builtin_cache_idb_formdata(builtin, arguments)
-            }
+            | Builtin::FormDataForEach(_)) => self.call_builtin_cache_formdata(builtin, arguments),
             builtin @ (Builtin::BlobSlice(_)
             | Builtin::BlobStream(_)
             | Builtin::FileStream(_)
@@ -12319,7 +11929,7 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn call_builtin_cache_idb_formdata(
+    fn call_builtin_cache_formdata(
         &mut self,
         builtin: Builtin,
         arguments: Vec<Value>,
@@ -12334,105 +11944,6 @@ impl ScriptRuntime {
             Builtin::CacheMatch(cache) => self.cache_match(cache, &arguments),
             Builtin::CacheDelete(cache) => self.cache_delete(cache, &arguments),
             Builtin::CacheKeys(cache) => self.cache_keys(cache),
-            Builtin::IndexedDbOpen(storage) => self.indexed_db_open(storage, &arguments),
-            Builtin::IndexedDbDeleteDatabase(storage) => {
-                self.indexed_db_delete_database(storage, &arguments)
-            }
-            Builtin::IndexedDbFactoryDatabases(storage) => self.indexed_db_databases(storage),
-            Builtin::IndexedDbRequestDispatch(request) => self.dispatch_indexed_db_request(request),
-            Builtin::IndexedDbTransactionComplete(transaction) => {
-                self.dispatch_indexed_db_transaction(transaction)
-            }
-            Builtin::IndexedDbDatabaseCreateObjectStore(database) => {
-                self.indexed_db_create_object_store(database, &arguments)
-            }
-            Builtin::IndexedDbDatabaseDeleteObjectStore(database) => {
-                self.indexed_db_delete_object_store(database, &arguments)
-            }
-            Builtin::IndexedDbDatabaseTransaction(database) => {
-                self.indexed_db_transaction(database, &arguments)
-            }
-            Builtin::IndexedDbDatabaseClose(database) => {
-                database.borrow_mut().closed = true;
-                Ok(Value::Undefined)
-            }
-            Builtin::IndexedDbTransactionObjectStore(transaction) => {
-                self.indexed_db_transaction_object_store(transaction, &arguments)
-            }
-            Builtin::IndexedDbTransactionAbort(transaction) => {
-                self.indexed_db_transaction_abort(transaction)
-            }
-            Builtin::IndexedDbObjectStorePut(store) => {
-                self.indexed_db_object_store_write(store, &arguments, false)
-            }
-            Builtin::IndexedDbObjectStoreAdd(store) => {
-                self.indexed_db_object_store_write(store, &arguments, true)
-            }
-            Builtin::IndexedDbObjectStoreGet(store) => {
-                self.indexed_db_object_store_get(store, &arguments)
-            }
-            Builtin::IndexedDbObjectStoreDelete(store) => {
-                self.indexed_db_object_store_delete(store, &arguments)
-            }
-            Builtin::IndexedDbObjectStoreClear(store) => self.indexed_db_object_store_clear(store),
-            Builtin::IndexedDbObjectStoreCount(store) => {
-                self.indexed_db_object_store_count(store, &arguments)
-            }
-            Builtin::IndexedDbObjectStoreGetAll(store) => {
-                self.indexed_db_object_store_get_all(store, &arguments, false)
-            }
-            Builtin::IndexedDbObjectStoreGetAllKeys(store) => {
-                self.indexed_db_object_store_get_all(store, &arguments, true)
-            }
-            Builtin::IndexedDbObjectStoreCreateIndex(store) => {
-                self.indexed_db_create_index(store, &arguments)
-            }
-            Builtin::IndexedDbObjectStoreDeleteIndex(store) => {
-                self.indexed_db_delete_index(store, &arguments)
-            }
-            Builtin::IndexedDbObjectStoreIndex(store) => {
-                self.indexed_db_object_store_index(store, &arguments)
-            }
-            Builtin::IndexedDbIndexGet(index) => {
-                self.indexed_db_index_query(index, &arguments, true, false)
-            }
-            Builtin::IndexedDbIndexGetKey(index) => {
-                self.indexed_db_index_query(index, &arguments, true, true)
-            }
-            Builtin::IndexedDbIndexGetAll(index) => {
-                self.indexed_db_index_query(index, &arguments, false, false)
-            }
-            Builtin::IndexedDbIndexGetAllKeys(index) => {
-                self.indexed_db_index_query(index, &arguments, false, true)
-            }
-            Builtin::IndexedDbIndexCount(index) => self.indexed_db_index_count(index, &arguments),
-            Builtin::IndexedDbNameListContains(names) => {
-                let name = arguments
-                    .first()
-                    .ok_or_else(|| runtime_error("DOMStringList.contains requires a name"))?
-                    .string_value();
-                Ok(Value::Bool(
-                    names.iter().any(|candidate| candidate == &name),
-                ))
-            }
-            Builtin::IndexedDbNameListItem(names) => {
-                let index = arguments
-                    .first()
-                    .map(Value::number)
-                    .transpose()?
-                    .unwrap_or(-1.0);
-                Ok(
-                    if index.is_finite() && index >= 0.0 && index.fract() == 0.0 {
-                        names
-                            .get(index as usize)
-                            .cloned()
-                            .map(|text| Value::String(text.into()))
-                            .unwrap_or(Value::Null)
-                    } else {
-                        Value::Null
-                    },
-                )
-            }
             Builtin::FormDataAppend(form_data) => {
                 let name = arguments
                     .first()
@@ -14277,6 +13788,7 @@ impl ScriptRuntime {
         self.report_unhandled_rejections();
         self.sync_selection_change()?;
         self.kept_objects.clear();
+        self.indexed_db.settle();
         if self.gc_inhibit == 0
             && (heap::gc_due(self.heap_id) || heap::allocs_since_gc(self.heap_id) >= 3_145_728)
         {
@@ -15166,1016 +14678,6 @@ fn rel_list_supports(tag: &str, token: &str) -> bool {
     }
 }
 
-impl ScriptRuntime {
-    fn indexed_db_open(
-        &mut self,
-        storage: StorageHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = indexed_db_name(arguments.first(), "database")?;
-        let requested_version = indexed_db_version(arguments.get(1))?;
-        let (database, old_version, target_version, needs_upgrade, error) = {
-            let mut storage = storage.borrow_mut();
-            let database = if let Some(database) = storage.databases.get(&name) {
-                database.clone()
-            } else {
-                let database = Rc::new(RefCell::new(IndexedDbDatabaseData {
-                    name: name.clone(),
-                    version: 0,
-                    stores: BTreeMap::new(),
-                    store_order: Vec::new(),
-                    upgrade_active: false,
-                    upgrade_transaction: None,
-                    closed: false,
-                    on_version_change: None,
-                }));
-                if storage.databases.len() >= MAX_IDB_DATABASES {
-                    let request = self.indexed_db_request(
-                        Value::Undefined,
-                        Some(dom_exception(
-                            "QuotaError",
-                            "IndexedDB database limit exceeded",
-                        )),
-                        None,
-                        None,
-                        (0, 0),
-                        false,
-                    );
-                    return Ok(request);
-                }
-                storage.databases.insert(name.clone(), database.clone());
-                storage.database_order.push(name.clone());
-                database
-            };
-            let old_version = database.borrow().version;
-            let target_version =
-                requested_version.unwrap_or(if old_version == 0 { 1 } else { old_version });
-            if target_version < old_version {
-                (
-                    database,
-                    old_version,
-                    target_version,
-                    false,
-                    Some(dom_exception(
-                        "VersionError",
-                        "requested database version is lower than the current version",
-                    )),
-                )
-            } else if target_version > old_version {
-                let transaction = Rc::new(RefCell::new(IndexedDbTransactionData {
-                    database: database.clone(),
-                    store_names: database.borrow().store_order.clone(),
-                    mode: "versionchange".to_string(),
-                    pending: 0,
-                    complete_dispatched: false,
-                    aborted: false,
-                    on_complete: None,
-                    on_error: None,
-                    on_abort: None,
-                }));
-                {
-                    let mut database_state = database.borrow_mut();
-                    database_state.version = target_version;
-                    database_state.upgrade_active = true;
-                    database_state.upgrade_transaction = Some(transaction);
-                    database_state.closed = false;
-                }
-                (database, old_version, target_version, true, None)
-            } else {
-                database.borrow_mut().closed = false;
-                (database, old_version, target_version, false, None)
-            }
-        };
-        let transaction = database
-            .borrow()
-            .upgrade_transaction
-            .clone()
-            .filter(|_| needs_upgrade);
-        Ok(self.indexed_db_request(
-            if error.is_none() {
-                Value::IndexedDbDatabase(database.clone())
-            } else {
-                Value::Undefined
-            },
-            error,
-            transaction,
-            Some(database),
-            (old_version, target_version),
-            needs_upgrade,
-        ))
-    }
-
-    fn indexed_db_delete_database(
-        &mut self,
-        storage: StorageHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = indexed_db_name(arguments.first(), "database")?;
-        let old_version = {
-            let mut storage = storage.borrow_mut();
-            let old_version = storage
-                .databases
-                .remove(&name)
-                .map(|database| {
-                    let mut database = database.borrow_mut();
-                    let old_version = database.version;
-                    database.closed = true;
-                    database.stores.clear();
-                    database.store_order.clear();
-                    database.upgrade_active = false;
-                    database.upgrade_transaction = None;
-                    old_version
-                })
-                .unwrap_or(0);
-            if old_version != 0 {
-                storage
-                    .database_order
-                    .retain(|candidate| candidate != &name);
-            }
-            old_version
-        };
-        Ok(self.indexed_db_request(Value::Undefined, None, None, None, (old_version, 0), false))
-    }
-
-    fn indexed_db_databases(&self, storage: StorageHandle) -> Result<Value, ScriptError> {
-        let storage = storage.borrow();
-        let databases = storage
-            .database_order
-            .iter()
-            .filter_map(|name| storage.databases.get(name))
-            .map(|database| {
-                let database = database.borrow();
-                let mut value = BTreeMap::new();
-                value.insert(
-                    "name".to_string(),
-                    Value::String(database.name.clone().into()),
-                );
-                value.insert(
-                    "version".to_string(),
-                    Value::Number(database.version as f64),
-                );
-                plain_object(value)
-            })
-            .collect();
-        Ok(Value::Promise(self.fulfilled_promise(Value::Array(
-            heap::alloc_array(databases),
-        ))))
-    }
-
-    fn indexed_db_request(
-        &mut self,
-        result: Value,
-        error: Option<Value>,
-        transaction: Option<IndexedDbTransactionHandle>,
-        database: Option<IndexedDbDatabaseHandle>,
-        versions: (u64, u64),
-        needs_upgrade: bool,
-    ) -> Value {
-        let track_transaction = transaction.is_some() && !needs_upgrade;
-        let (old_version, new_version) = versions;
-        if track_transaction && let Some(transaction) = transaction.as_ref() {
-            transaction.borrow_mut().pending += 1;
-        }
-        let request = Rc::new(RefCell::new(IndexedDbRequestData {
-            result,
-            error,
-            done: false,
-            on_success: None,
-            on_error: None,
-            on_upgrade_needed: None,
-            on_blocked: None,
-            transaction: transaction.clone(),
-            track_transaction,
-            database,
-            old_version,
-            new_version,
-            needs_upgrade,
-        }));
-        self.queue_internal_microtask(Value::builtin(Builtin::IndexedDbRequestDispatch(
-            request.clone(),
-        )));
-        Value::IndexedDbRequest(request)
-    }
-
-    fn dispatch_indexed_db_request(
-        &mut self,
-        request: IndexedDbRequestHandle,
-    ) -> Result<Value, ScriptError> {
-        let (needs_upgrade, database, transaction, error, old_version, new_version) = {
-            let request = request.borrow();
-            (
-                request.needs_upgrade,
-                request.database.clone(),
-                request.transaction.clone(),
-                request.error.clone(),
-                request.old_version,
-                request.new_version,
-            )
-        };
-        if needs_upgrade && error.is_none() {
-            let callback = request.borrow().on_upgrade_needed.clone();
-            if let Some(database) = database.clone() {
-                database.borrow_mut().upgrade_active = true;
-            }
-            let callback_result = if let Some(callback) = callback {
-                let event = indexed_db_event(
-                    "upgradeneeded",
-                    Value::IndexedDbRequest(request.clone()),
-                    old_version,
-                    new_version,
-                );
-                self.call(callback, vec![event])
-            } else {
-                Ok(Value::Undefined)
-            };
-            if let Some(database) = database.clone() {
-                let mut database = database.borrow_mut();
-                database.upgrade_active = false;
-                database.upgrade_transaction = None;
-            }
-            request.borrow_mut().transaction = None;
-            callback_result?;
-            if let Some(transaction) = transaction.clone() {
-                self.queue_internal_microtask(Value::builtin(
-                    Builtin::IndexedDbTransactionComplete(transaction),
-                ));
-            }
-        }
-        request.borrow_mut().done = true;
-        let callback = if error.is_some() {
-            request.borrow().on_error.clone()
-        } else {
-            request.borrow().on_success.clone()
-        };
-        if let Some(callback) = callback {
-            let event_type = if error.is_some() { "error" } else { "success" };
-            let event = indexed_db_event(
-                event_type,
-                Value::IndexedDbRequest(request.clone()),
-                old_version,
-                new_version,
-            );
-            self.call(callback, vec![event])?;
-        }
-        let track_transaction = request.borrow().track_transaction;
-        if track_transaction && let Some(transaction) = transaction {
-            {
-                let mut transaction_state = transaction.borrow_mut();
-                transaction_state.pending = transaction_state.pending.saturating_sub(1);
-            }
-            self.queue_internal_microtask(Value::builtin(Builtin::IndexedDbTransactionComplete(
-                transaction,
-            )));
-        }
-        Ok(Value::Undefined)
-    }
-
-    fn dispatch_indexed_db_transaction(
-        &mut self,
-        transaction: IndexedDbTransactionHandle,
-    ) -> Result<Value, ScriptError> {
-        let callback = {
-            let mut transaction_state = transaction.borrow_mut();
-            if transaction_state.pending != 0 || transaction_state.complete_dispatched {
-                return Ok(Value::Undefined);
-            }
-            transaction_state.complete_dispatched = true;
-            if transaction_state.aborted {
-                transaction_state.on_abort.clone()
-            } else {
-                transaction_state.on_complete.clone()
-            }
-        };
-        if let Some(callback) = callback {
-            let event_type = if transaction.borrow().aborted {
-                "abort"
-            } else {
-                "complete"
-            };
-            let event =
-                indexed_db_event(event_type, Value::IndexedDbTransaction(transaction), 0, 0);
-            self.call(callback, vec![event])?;
-        }
-        Ok(Value::Undefined)
-    }
-
-    fn indexed_db_create_object_store(
-        &self,
-        database: IndexedDbDatabaseHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = indexed_db_name(arguments.first(), "object store")?;
-        let options = match arguments.get(1).map(Value::resolve) {
-            None | Some(Value::Undefined) | Some(Value::Null) => None,
-            Some(Value::Object(options)) => Some(options),
-            Some(_) => return Err(runtime_error("object store options must be an object")),
-        };
-        let key_path = match options
-            .as_ref()
-            .and_then(|options| options.borrow().get("keyPath").cloned())
-            .map(|value| value.resolve())
-        {
-            None | Some(Value::Null) | Some(Value::Undefined) => None,
-            Some(Value::String(path)) if !path.is_empty() && path.len() <= MAX_IDB_NAME_BYTES => {
-                Some(path.to_string())
-            }
-            Some(Value::String(_)) => {
-                return Err(runtime_error(
-                    "object store key path is empty or exceeds the deterministic limit",
-                ));
-            }
-            Some(_) => return Err(runtime_error("object store key path must be a string")),
-        };
-        let auto_increment = options
-            .as_ref()
-            .and_then(|options| options.borrow().get("autoIncrement").cloned())
-            .is_some_and(|value| value.truthy());
-        let transaction = {
-            let mut database_state = database.borrow_mut();
-            if !database_state.upgrade_active {
-                return Err(runtime_error(
-                    "IDBDatabase.createObjectStore requires an upgrade transaction",
-                ));
-            }
-            if database_state.stores.contains_key(&name) {
-                return Err(runtime_error("object store already exists"));
-            }
-            if database_state.stores.len() >= MAX_IDB_STORES {
-                return Err(runtime_error("IndexedDB object store limit exceeded"));
-            }
-            database_state.stores.insert(
-                name.clone(),
-                IndexedDbStoreData {
-                    key_path,
-                    auto_increment,
-                    records: BTreeMap::new(),
-                    order: Vec::new(),
-                    next_key: 1,
-                    indexes: BTreeMap::new(),
-                    index_order: Vec::new(),
-                },
-            );
-            database_state.store_order.push(name.clone());
-            database_state.upgrade_transaction.clone()
-        };
-        Ok(Value::IndexedDbObjectStore(Rc::new(RefCell::new(
-            IndexedDbObjectStoreData {
-                database,
-                name,
-                transaction,
-            },
-        ))))
-    }
-
-    fn indexed_db_delete_object_store(
-        &self,
-        database: IndexedDbDatabaseHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = indexed_db_name(arguments.first(), "object store")?;
-        let mut database = database.borrow_mut();
-        if !database.upgrade_active {
-            return Err(runtime_error(
-                "IDBDatabase.deleteObjectStore requires an upgrade transaction",
-            ));
-        }
-        if database.stores.remove(&name).is_none() {
-            return Err(runtime_error("object store does not exist"));
-        }
-        database.store_order.retain(|candidate| candidate != &name);
-        Ok(Value::Undefined)
-    }
-
-    fn indexed_db_transaction(
-        &mut self,
-        database: IndexedDbDatabaseHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let store_names = indexed_db_store_names(arguments.first())?;
-        let mode = arguments
-            .get(1)
-            .map(|value| self.coerce_string(value.clone()))
-            .transpose()?
-            .unwrap_or_else(|| "readonly".to_string())
-            .to_ascii_lowercase();
-        if !matches!(mode.as_str(), "readonly" | "readwrite") {
-            return Err(runtime_error("unsupported IndexedDB transaction mode"));
-        }
-        {
-            let database = database.borrow();
-            if database.closed {
-                return Err(runtime_error("IDBDatabase connection is closed"));
-            }
-            if database.upgrade_active {
-                return Err(runtime_error(
-                    "cannot create a transaction during an upgrade",
-                ));
-            }
-            if store_names
-                .iter()
-                .any(|name| !database.stores.contains_key(name))
-            {
-                return Err(runtime_error("object store is not in the database"));
-            }
-        }
-        let transaction = Rc::new(RefCell::new(IndexedDbTransactionData {
-            database,
-            store_names,
-            mode,
-            pending: 0,
-            complete_dispatched: false,
-            aborted: false,
-            on_complete: None,
-            on_error: None,
-            on_abort: None,
-        }));
-        self.queue_internal_microtask(Value::builtin(Builtin::IndexedDbTransactionComplete(
-            transaction.clone(),
-        )));
-        Ok(Value::IndexedDbTransaction(transaction))
-    }
-
-    fn indexed_db_transaction_object_store(
-        &self,
-        transaction: IndexedDbTransactionHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = indexed_db_name(arguments.first(), "object store")?;
-        let database = transaction.borrow().database.clone();
-        {
-            let transaction_state = transaction.borrow();
-            if transaction_state.aborted || transaction_state.complete_dispatched {
-                return Err(runtime_error("transaction is no longer active"));
-            }
-        }
-        if !transaction
-            .borrow()
-            .store_names
-            .iter()
-            .any(|store| store == &name)
-            && transaction.borrow().mode != "versionchange"
-        {
-            return Err(runtime_error(
-                "object store is outside the transaction scope",
-            ));
-        }
-        if !database.borrow().stores.contains_key(&name) {
-            return Err(runtime_error("object store does not exist"));
-        }
-        Ok(Value::IndexedDbObjectStore(Rc::new(RefCell::new(
-            IndexedDbObjectStoreData {
-                database,
-                name,
-                transaction: Some(transaction),
-            },
-        ))))
-    }
-
-    fn indexed_db_transaction_abort(
-        &mut self,
-        transaction: IndexedDbTransactionHandle,
-    ) -> Result<Value, ScriptError> {
-        let mut transaction_state = transaction.borrow_mut();
-        if transaction_state.complete_dispatched {
-            return Err(runtime_error("transaction is already complete"));
-        }
-        transaction_state.aborted = true;
-        drop(transaction_state);
-        self.queue_internal_microtask(Value::builtin(Builtin::IndexedDbTransactionComplete(
-            transaction,
-        )));
-        Ok(Value::Undefined)
-    }
-
-    fn indexed_db_store_context(
-        &self,
-        store: &IndexedDbObjectStoreHandle,
-    ) -> Result<
-        (
-            IndexedDbDatabaseHandle,
-            String,
-            IndexedDbTransactionHandle,
-            String,
-        ),
-        ScriptError,
-    > {
-        let store = store.borrow();
-        let database = store.database.clone();
-        let name = store.name.clone();
-        let transaction = store
-            .transaction
-            .clone()
-            .ok_or_else(|| runtime_error("IDBObjectStore is not attached to a transaction"))?;
-        let transaction_state = transaction.borrow();
-        if transaction_state.aborted || transaction_state.complete_dispatched {
-            return Err(runtime_error("transaction is no longer active"));
-        }
-        if database.borrow().closed {
-            return Err(runtime_error("IDBDatabase connection is closed"));
-        }
-        if transaction_state.mode != "versionchange"
-            && !transaction_state
-                .store_names
-                .iter()
-                .any(|store| store == &name)
-        {
-            return Err(runtime_error(
-                "object store is outside the transaction scope",
-            ));
-        }
-        let mode = transaction_state.mode.clone();
-        drop(transaction_state);
-        Ok((database, name, transaction, mode))
-    }
-
-    fn indexed_db_object_store_write(
-        &mut self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-        add_only: bool,
-    ) -> Result<Value, ScriptError> {
-        let (database, name, transaction, mode) = self.indexed_db_store_context(&store)?;
-        if mode == "readonly" {
-            return Err(runtime_error("read-only transaction cannot write"));
-        }
-        let mut value = arguments
-            .first()
-            .cloned()
-            .ok_or_else(|| runtime_error("IDBObjectStore write requires a value"))?
-            .resolve();
-        value = self.indexed_db_clone_value(&value)?;
-        let explicit_key = arguments.get(1).map(Value::resolve);
-        let key = {
-            let mut database = database.borrow_mut();
-            let store = database
-                .stores
-                .get_mut(&name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            let key_path = store.key_path.clone();
-            let key = if let Some(key_path) = key_path {
-                if explicit_key
-                    .as_ref()
-                    .is_some_and(|key| !matches!(key, Value::Undefined))
-                {
-                    return Err(runtime_error(
-                        "inline-key object stores do not accept an explicit key",
-                    ));
-                }
-                if let Some(key) = indexed_db_key_at_path(&value, &key_path) {
-                    key
-                } else if store.auto_increment {
-                    let key = Value::Number(store.next_key as f64);
-                    store.next_key = store.next_key.saturating_add(1);
-                    indexed_db_set_key_path(&mut value, &key_path, key.clone())?;
-                    key
-                } else {
-                    return Err(runtime_error("object store key path did not produce a key"));
-                }
-            } else if let Some(key) = explicit_key.filter(|key| !matches!(key, Value::Undefined)) {
-                key
-            } else if store.auto_increment {
-                let key = Value::Number(store.next_key as f64);
-                store.next_key = store.next_key.saturating_add(1);
-                key
-            } else {
-                return Err(runtime_error("object store requires a key"));
-            };
-            let token = indexed_db_key_token(&key)?;
-            if add_only && store.records.contains_key(&token) {
-                return Err(runtime_error("object store key already exists"));
-            }
-            if !store.records.contains_key(&token) {
-                if store.records.len() >= MAX_IDB_RECORDS {
-                    return Err(runtime_error("IndexedDB record limit exceeded"));
-                }
-                store.order.push(token.clone());
-            }
-            store.records.insert(
-                token,
-                IndexedDbRecord {
-                    key: key.clone(),
-                    value,
-                },
-            );
-            key
-        };
-        Ok(self.indexed_db_request(key, None, Some(transaction), None, (0, 0), false))
-    }
-
-    fn indexed_db_object_store_get(
-        &mut self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (database, name, transaction, _) = self.indexed_db_store_context(&store)?;
-        let key = indexed_db_key_argument(arguments.first())?;
-        let value = {
-            let database = database.borrow();
-            let store = database
-                .stores
-                .get(&name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            store
-                .records
-                .get(&indexed_db_key_token(&key)?)
-                .map(|record| self.indexed_db_clone_value(&record.value))
-                .transpose()?
-                .unwrap_or(Value::Undefined)
-        };
-        Ok(self.indexed_db_request(value, None, Some(transaction), None, (0, 0), false))
-    }
-
-    fn indexed_db_object_store_delete(
-        &mut self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (database, name, transaction, mode) = self.indexed_db_store_context(&store)?;
-        if mode == "readonly" {
-            return Err(runtime_error("read-only transaction cannot write"));
-        }
-        let key = indexed_db_key_argument(arguments.first())?;
-        let token = indexed_db_key_token(&key)?;
-        {
-            let mut database = database.borrow_mut();
-            let store = database
-                .stores
-                .get_mut(&name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            store.records.remove(&token);
-            store.order.retain(|candidate| candidate != &token);
-        }
-        Ok(self.indexed_db_request(
-            Value::Undefined,
-            None,
-            Some(transaction),
-            None,
-            (0, 0),
-            false,
-        ))
-    }
-
-    fn indexed_db_object_store_clear(
-        &mut self,
-        store: IndexedDbObjectStoreHandle,
-    ) -> Result<Value, ScriptError> {
-        let (database, name, transaction, mode) = self.indexed_db_store_context(&store)?;
-        if mode == "readonly" {
-            return Err(runtime_error("read-only transaction cannot write"));
-        }
-        {
-            let mut database = database.borrow_mut();
-            let store = database
-                .stores
-                .get_mut(&name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            store.records.clear();
-            store.order.clear();
-        }
-        Ok(self.indexed_db_request(
-            Value::Undefined,
-            None,
-            Some(transaction),
-            None,
-            (0, 0),
-            false,
-        ))
-    }
-
-    fn indexed_db_object_store_count(
-        &mut self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (database, name, transaction, _) = self.indexed_db_store_context(&store)?;
-        let key = match arguments.first().map(Value::resolve) {
-            None | Some(Value::Undefined) => None,
-            Some(_) => Some(indexed_db_key_argument(arguments.first())?),
-        };
-        let count = {
-            let database = database.borrow();
-            let store = database
-                .stores
-                .get(&name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            match key {
-                Some(key) => usize::from(store.records.contains_key(&indexed_db_key_token(&key)?)),
-                None => store.records.len(),
-            }
-        };
-        Ok(self.indexed_db_request(
-            Value::Number(count as f64),
-            None,
-            Some(transaction),
-            None,
-            (0, 0),
-            false,
-        ))
-    }
-
-    fn indexed_db_object_store_get_all(
-        &mut self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-        keys_only: bool,
-    ) -> Result<Value, ScriptError> {
-        let (database, name, transaction, _) = self.indexed_db_store_context(&store)?;
-        let key = match arguments.first().map(Value::resolve) {
-            None | Some(Value::Undefined) => None,
-            Some(_) => Some(indexed_db_key_argument(arguments.first())?),
-        };
-        let limit = arguments
-            .get(1)
-            .map(Value::number)
-            .transpose()?
-            .unwrap_or(MAX_IDB_RECORDS as f64);
-        if !limit.is_finite() || limit < 0.0 || limit.fract() != 0.0 {
-            return Err(runtime_error("getAll count must be a non-negative integer"));
-        }
-        let limit = (limit as usize).min(MAX_IDB_RECORDS);
-        let records = {
-            let database = database.borrow();
-            let store = database
-                .stores
-                .get(&name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            let key_token = key.as_ref().map(indexed_db_key_token).transpose()?;
-            store
-                .order
-                .iter()
-                .filter_map(|token| store.records.get(token))
-                .filter(|record| {
-                    key_token.as_ref().is_none_or(|candidate| {
-                        indexed_db_key_token(&record.key).ok().as_ref() == Some(candidate)
-                    })
-                })
-                .take(limit)
-                .map(|record| (record.key.clone(), record.value.clone()))
-                .collect::<Vec<_>>()
-        };
-        let mut values = Vec::with_capacity(records.len());
-        for (key, value) in records {
-            values.push(if keys_only {
-                key
-            } else {
-                self.indexed_db_clone_value(&value)?
-            });
-        }
-        Ok(self.indexed_db_request(
-            Self::new_array(values),
-            None,
-            Some(transaction),
-            None,
-            (0, 0),
-            false,
-        ))
-    }
-
-    fn indexed_db_clone_value(&mut self, value: &Value) -> Result<Value, ScriptError> {
-        clone_for_storage(value)?.into_value()
-    }
-
-    fn indexed_db_create_index(
-        &self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (database, store_name, transaction, mode) = self.indexed_db_store_context(&store)?;
-        if mode != "versionchange" || !database.borrow().upgrade_active {
-            return Err(runtime_error(
-                "IDBObjectStore.createIndex requires an upgrade transaction",
-            ));
-        }
-        let name = indexed_db_name(arguments.first(), "index")?;
-        let key_path = match arguments.get(1).map(Value::resolve) {
-            Some(Value::String(path)) if !path.is_empty() && path.len() <= MAX_IDB_NAME_BYTES => {
-                path.to_string()
-            }
-            _ => return Err(runtime_error("index key path must be a non-empty string")),
-        };
-        let options = match arguments.get(2).map(Value::resolve) {
-            None | Some(Value::Undefined) | Some(Value::Null) => None,
-            Some(Value::Object(options)) => Some(options),
-            Some(_) => return Err(runtime_error("index options must be an object")),
-        };
-        let unique = options
-            .as_ref()
-            .and_then(|o| o.borrow().get("unique").cloned())
-            .is_some_and(|v| v.truthy());
-        let multi_entry = options
-            .as_ref()
-            .and_then(|o| o.borrow().get("multiEntry").cloned())
-            .is_some_and(|v| v.truthy());
-        {
-            let mut db = database.borrow_mut();
-            let store_data = db
-                .stores
-                .get_mut(&store_name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            if store_data.indexes.contains_key(&name) {
-                return Err(runtime_error("index already exists"));
-            }
-            store_data.indexes.insert(
-                name.clone(),
-                IndexedDbIndexMeta {
-                    key_path,
-                    unique,
-                    multi_entry,
-                },
-            );
-            store_data.index_order.push(name.clone());
-        }
-        Ok(Value::IndexedDbIndex(Rc::new(RefCell::new(
-            IndexedDbIndexData {
-                database,
-                store_name,
-                name,
-                transaction: Some(transaction),
-            },
-        ))))
-    }
-
-    fn indexed_db_delete_index(
-        &self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (database, store_name, _, mode) = self.indexed_db_store_context(&store)?;
-        if mode != "versionchange" || !database.borrow().upgrade_active {
-            return Err(runtime_error(
-                "IDBObjectStore.deleteIndex requires an upgrade transaction",
-            ));
-        }
-        let name = indexed_db_name(arguments.first(), "index")?;
-        let mut db = database.borrow_mut();
-        let store_data = db
-            .stores
-            .get_mut(&store_name)
-            .ok_or_else(|| runtime_error("object store does not exist"))?;
-        if store_data.indexes.remove(&name).is_none() {
-            return Err(runtime_error("index does not exist"));
-        }
-        store_data
-            .index_order
-            .retain(|candidate| candidate != &name);
-        Ok(Value::Undefined)
-    }
-
-    fn indexed_db_object_store_index(
-        &self,
-        store: IndexedDbObjectStoreHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (database, store_name, transaction, _) = self.indexed_db_store_context(&store)?;
-        let name = indexed_db_name(arguments.first(), "index")?;
-        {
-            let db = database.borrow();
-            let store_data = db
-                .stores
-                .get(&store_name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            if !store_data.indexes.contains_key(&name) {
-                return Err(runtime_error("index does not exist"));
-            }
-        }
-        Ok(Value::IndexedDbIndex(Rc::new(RefCell::new(
-            IndexedDbIndexData {
-                database,
-                store_name,
-                name,
-                transaction: Some(transaction),
-            },
-        ))))
-    }
-
-    fn indexed_db_index_records(
-        &self,
-        index: &IndexedDbIndexHandle,
-        key: Option<&Value>,
-        limit: usize,
-    ) -> Result<(IndexedDbTransactionHandle, Vec<(Value, Value)>), ScriptError> {
-        let (database, store_name, index_name, transaction) = {
-            let idx = index.borrow();
-            let store = IndexedDbObjectStoreData {
-                database: idx.database.clone(),
-                name: idx.store_name.clone(),
-                transaction: idx.transaction.clone(),
-            };
-            let handle = Rc::new(RefCell::new(store));
-            let (db, sn, tx, _) = self.indexed_db_store_context(&handle)?;
-            (db, sn, idx.name.clone(), tx)
-        };
-        let key_token = key.map(indexed_db_key_token).transpose()?;
-        let matched = {
-            let db = database.borrow();
-            let store_data = db
-                .stores
-                .get(&store_name)
-                .ok_or_else(|| runtime_error("object store does not exist"))?;
-            let meta = store_data
-                .indexes
-                .get(&index_name)
-                .ok_or_else(|| runtime_error("index does not exist"))?;
-            let mut out = Vec::new();
-            for token in &store_data.order {
-                if out.len() >= limit {
-                    break;
-                }
-                let Some(record) = store_data.records.get(token) else {
-                    continue;
-                };
-                let Some(idx_key) = indexed_db_key_at_path(&record.value, &meta.key_path) else {
-                    continue;
-                };
-                let hit = match &key_token {
-                    Some(target) => indexed_db_key_token(&idx_key).ok().as_ref() == Some(target),
-                    None => true,
-                };
-                if hit {
-                    out.push((record.key.clone(), record.value.clone()));
-                }
-            }
-            out
-        };
-        Ok((transaction, matched))
-    }
-
-    fn indexed_db_index_query(
-        &mut self,
-        index: IndexedDbIndexHandle,
-        arguments: &[Value],
-        single: bool,
-        keys_only: bool,
-    ) -> Result<Value, ScriptError> {
-        let key = if single {
-            Some(indexed_db_key_argument(arguments.first())?)
-        } else {
-            match arguments.first().map(Value::resolve) {
-                None | Some(Value::Undefined) => None,
-                Some(_) => Some(indexed_db_key_argument(arguments.first())?),
-            }
-        };
-        let limit = if single {
-            1
-        } else {
-            let limit = arguments
-                .get(1)
-                .map(Value::number)
-                .transpose()?
-                .unwrap_or(MAX_IDB_RECORDS as f64);
-            if !limit.is_finite() || limit < 0.0 || limit.fract() != 0.0 {
-                return Err(runtime_error("getAll count must be a non-negative integer"));
-            }
-            (limit as usize).min(MAX_IDB_RECORDS)
-        };
-        let (transaction, matched) = self.indexed_db_index_records(&index, key.as_ref(), limit)?;
-        let result = if single {
-            match matched.into_iter().next() {
-                Some((k, v)) => {
-                    if keys_only {
-                        k
-                    } else {
-                        self.indexed_db_clone_value(&v)?
-                    }
-                }
-                None => Value::Undefined,
-            }
-        } else {
-            let mut values = Vec::with_capacity(matched.len());
-            for (k, v) in matched {
-                values.push(if keys_only {
-                    k
-                } else {
-                    self.indexed_db_clone_value(&v)?
-                });
-            }
-            Self::new_array(values)
-        };
-        Ok(self.indexed_db_request(result, None, Some(transaction), None, (0, 0), false))
-    }
-
-    fn indexed_db_index_count(
-        &mut self,
-        index: IndexedDbIndexHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let key = match arguments.first().map(Value::resolve) {
-            None | Some(Value::Undefined) => None,
-            Some(_) => Some(indexed_db_key_argument(arguments.first())?),
-        };
-        let (transaction, matched) =
-            self.indexed_db_index_records(&index, key.as_ref(), MAX_IDB_RECORDS)?;
-        Ok(self.indexed_db_request(
-            Value::Number(matched.len() as f64),
-            None,
-            Some(transaction),
-            None,
-            (0, 0),
-            false,
-        ))
-    }
-}
-
 fn default_value_for_element(document: &Document, node: NodeId) -> Option<String> {
     let element = document.element(node)?;
     match element.name.as_str() {
@@ -16306,13 +14808,6 @@ impl Value {
             Self::WorkerConstructor => Self::WorkerConstructor,
             Self::CacheStorage(storage) => Self::CacheStorage(storage.clone()),
             Self::Cache(cache) => Self::Cache(cache.clone()),
-            Self::IndexedDbFactory(factory) => Self::IndexedDbFactory(factory.clone()),
-            Self::IndexedDbRequest(request) => Self::IndexedDbRequest(request.clone()),
-            Self::IndexedDbDatabase(db) => Self::IndexedDbDatabase(db.clone()),
-            Self::IndexedDbTransaction(tx) => Self::IndexedDbTransaction(tx.clone()),
-            Self::IndexedDbObjectStore(store) => Self::IndexedDbObjectStore(store.clone()),
-            Self::IndexedDbIndex(index) => Self::IndexedDbIndex(index.clone()),
-            Self::IndexedDbNameList(list) => Self::IndexedDbNameList(list.clone()),
             Self::VmIterator(iterator) => Self::VmIterator(iterator.clone()),
             Self::Builtin(builtin) => Self::Builtin(builtin.clone()),
         }
@@ -16440,13 +14935,6 @@ impl Value {
             Self::Storage(_) => "[object Storage]".to_string(),
             Self::CacheStorage(_) => "[object CacheStorage]".to_string(),
             Self::Cache(_) => "[object Cache]".to_string(),
-            Self::IndexedDbFactory(_) => "[object IDBFactory]".to_string(),
-            Self::IndexedDbRequest(_) => "[object IDBRequest]".to_string(),
-            Self::IndexedDbDatabase(_) => "[object IDBDatabase]".to_string(),
-            Self::IndexedDbTransaction(_) => "[object IDBTransaction]".to_string(),
-            Self::IndexedDbObjectStore(_) => "[object IDBObjectStore]".to_string(),
-            Self::IndexedDbIndex(_) => "[object IDBIndex]".to_string(),
-            Self::IndexedDbNameList(_) => "[object DOMStringList]".to_string(),
             Self::FormData(_) => "[object FormData]".to_string(),
             Self::Blob(_) => "[object Blob]".to_string(),
             Self::File(_) => "[object File]".to_string(),
@@ -17522,19 +16010,14 @@ const MAX_CACHED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const STORAGE_FILE_NAME: &str = "storage.bin";
 const STORAGE_MAGIC: &[u8] = b"CERI-STORAGE\0";
 const LEGACY_STORAGE_FORMAT_VERSION: u32 = 1;
-const STORAGE_FORMAT_VERSION: u32 = 2;
+const STORAGE_FORMAT_VERSION: u32 = 3;
 const MAX_STORAGE_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STORAGE_VALUES: usize = 4096;
 // what one storage area may hold in all, as in browsers, and so the most one value can be
 const MAX_STORAGE_VALUE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_STORAGE_HEADER_BYTES: usize = 256;
 const MAX_STORAGE_TEXT_BYTES: usize = 16 * 1024;
-const MAX_IDB_DATABASES: usize = 32;
-const MAX_IDB_STORES: usize = 128;
-const MAX_IDB_RECORDS: usize = 4096;
-const MAX_IDB_VALUE_BYTES: usize = 1024 * 1024;
-const MAX_IDB_NAME_BYTES: usize = 256;
-const MAX_IDB_VERSION: u64 = 1_000_000;
+const MAX_IDB_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
 fn storage_invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -18256,56 +16739,6 @@ fn encode_storage(storage: &StorageData) -> io::Result<Vec<u8>> {
         }
     }
 
-    writer.write_count(
-        storage.database_order.len(),
-        MAX_IDB_DATABASES,
-        "database names",
-    )?;
-    for name in &storage.database_order {
-        writer.write_string(name, MAX_IDB_NAME_BYTES, "database name")?;
-    }
-    writer.write_count(storage.databases.len(), MAX_IDB_DATABASES, "databases")?;
-    for (name, database) in &storage.databases {
-        writer.write_string(name, MAX_IDB_NAME_BYTES, "database name")?;
-        let database = database.borrow();
-        writer.write_u64(database.version);
-        writer.write_count(
-            database.store_order.len(),
-            MAX_IDB_STORES,
-            "object store order",
-        )?;
-        for store_name in &database.store_order {
-            writer.write_string(store_name, MAX_IDB_NAME_BYTES, "object store name")?;
-        }
-        writer.write_count(database.stores.len(), MAX_IDB_STORES, "object stores")?;
-        for (store_name, store) in &database.stores {
-            writer.write_string(store_name, MAX_IDB_NAME_BYTES, "object store name")?;
-            writer.write_optional_string(
-                store.key_path.as_deref(),
-                MAX_IDB_NAME_BYTES,
-                "object store key path",
-            )?;
-            writer.write_bool(store.auto_increment);
-            writer.write_u64(store.next_key);
-            writer.write_count(store.order.len(), MAX_IDB_RECORDS, "record order")?;
-            for token in &store.order {
-                writer.write_string(token, MAX_STORAGE_TEXT_BYTES, "record key token")?;
-            }
-            writer.write_count(store.records.len(), MAX_IDB_RECORDS, "records")?;
-            for (token, record) in &store.records {
-                writer.write_string(token, MAX_STORAGE_TEXT_BYTES, "record key token")?;
-                let key = clone_payload(&record.key, MAX_IDB_VALUE_BYTES).map_err(|error| {
-                    storage_invalid(format!("could not clone IndexedDB key: {error}"))
-                })?;
-                write_clone_value(&mut writer, &key, 0)?;
-                let value = clone_payload(&record.value, MAX_IDB_VALUE_BYTES).map_err(|error| {
-                    storage_invalid(format!("could not clone IndexedDB value: {error}"))
-                })?;
-                write_clone_value(&mut writer, &value, 0)?;
-            }
-        }
-    }
-
     if writer.bytes.len() > MAX_STORAGE_FILE_BYTES {
         return Err(storage_invalid("storage file limit exceeded"));
     }
@@ -18345,7 +16778,7 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
     let format_version = reader.read_u32()?;
     if !matches!(
         format_version,
-        LEGACY_STORAGE_FORMAT_VERSION | STORAGE_FORMAT_VERSION
+        LEGACY_STORAGE_FORMAT_VERSION..=STORAGE_FORMAT_VERSION
     ) {
         return Err(storage_invalid("storage file version is unsupported"));
     }
@@ -18353,7 +16786,11 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
     let mut storage = StorageData::new();
     decode_storage_values(&mut reader, &mut storage)?;
     decode_storage_caches(&mut reader, &mut storage)?;
-    decode_storage_databases(&mut reader, format_version, &mut storage)?;
+    if format_version < STORAGE_FORMAT_VERSION {
+        storage
+            .databases
+            .read_old(&mut reader, format_version == LEGACY_STORAGE_FORMAT_VERSION)?;
+    }
     if !reader.is_exhausted() {
         return Err(storage_invalid("storage file has trailing bytes"));
     }
@@ -18464,186 +16901,6 @@ fn decode_cache_entry(reader: &mut StorageReader<'_>) -> io::Result<(String, Cac
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn decode_storage_databases(
-    reader: &mut StorageReader<'_>,
-    format_version: u32,
-    storage: &mut StorageData,
-) -> io::Result<()> {
-    let database_order_count = reader.read_count(MAX_IDB_DATABASES, "database names")?;
-    for _ in 0..database_order_count {
-        let name = reader.read_string(MAX_IDB_NAME_BYTES, "database name")?;
-        if storage.database_order.contains(&name) {
-            return Err(storage_invalid("duplicate database name in storage file"));
-        }
-        storage.database_order.push(name);
-    }
-    let database_count = reader.read_count(MAX_IDB_DATABASES, "databases")?;
-    let mut legacy_value_runtime = (format_version == LEGACY_STORAGE_FORMAT_VERSION)
-        .then(storage_json_runtime)
-        .transpose()?;
-    for _ in 0..database_count {
-        let name = reader.read_string(MAX_IDB_NAME_BYTES, "database name")?;
-        let version = reader.read_u64()?;
-        if version > MAX_IDB_VERSION {
-            return Err(storage_invalid(
-                "database version exceeds the deterministic limit",
-            ));
-        }
-        let store_order_count = reader.read_count(MAX_IDB_STORES, "object store order")?;
-        let mut store_order = Vec::with_capacity(store_order_count);
-        for _ in 0..store_order_count {
-            let store_name = reader.read_string(MAX_IDB_NAME_BYTES, "object store name")?;
-            if store_order.contains(&store_name) {
-                return Err(storage_invalid(
-                    "duplicate object store name in storage file",
-                ));
-            }
-            store_order.push(store_name);
-        }
-        let store_count = reader.read_count(MAX_IDB_STORES, "object stores")?;
-        let mut stores = BTreeMap::new();
-        for _ in 0..store_count {
-            let (store_name, store) = decode_idb_store(reader, &mut legacy_value_runtime)?;
-            if stores.insert(store_name, store).is_some() {
-                return Err(storage_invalid("duplicate object store in storage file"));
-            }
-        }
-        if store_order
-            .iter()
-            .any(|store_name| !stores.contains_key(store_name))
-            || stores
-                .keys()
-                .any(|store_name| !store_order.contains(store_name))
-        {
-            return Err(storage_invalid(
-                "object store order does not match object store records",
-            ));
-        }
-        for store in stores.values() {
-            if store
-                .order
-                .iter()
-                .any(|token| !store.records.contains_key(token))
-                || store
-                    .records
-                    .keys()
-                    .any(|token| !store.order.contains(token))
-            {
-                return Err(storage_invalid(
-                    "record order does not match record records",
-                ));
-            }
-        }
-        if storage.databases.contains_key(&name) {
-            return Err(storage_invalid("duplicate database in storage file"));
-        }
-        storage.databases.insert(
-            name.clone(),
-            Rc::new(RefCell::new(IndexedDbDatabaseData {
-                name,
-                version,
-                stores,
-                store_order,
-                upgrade_active: false,
-                upgrade_transaction: None,
-                closed: false,
-                on_version_change: None,
-            })),
-        );
-    }
-    if storage
-        .database_order
-        .iter()
-        .any(|name| !storage.databases.contains_key(name))
-        || storage
-            .databases
-            .keys()
-            .any(|name| !storage.database_order.contains(name))
-    {
-        return Err(storage_invalid(
-            "database order does not match database records",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-fn decode_idb_store(
-    reader: &mut StorageReader<'_>,
-    legacy_value_runtime: &mut Option<Box<ScriptRuntime>>,
-) -> io::Result<(String, IndexedDbStoreData)> {
-    let store_name = reader.read_string(MAX_IDB_NAME_BYTES, "object store name")?;
-    let key_path = reader.read_optional_string(MAX_IDB_NAME_BYTES, "object store key path")?;
-    let auto_increment = reader.read_bool()?;
-    let next_key = reader.read_u64()?.max(1);
-    let order_count = reader.read_count(MAX_IDB_RECORDS, "record order")?;
-    let mut order = Vec::with_capacity(order_count);
-    for _ in 0..order_count {
-        let token = reader.read_string(MAX_STORAGE_TEXT_BYTES, "record key token")?;
-        if order.contains(&token) {
-            return Err(storage_invalid("duplicate record token in storage file"));
-        }
-        order.push(token);
-    }
-    let record_count = reader.read_count(MAX_IDB_RECORDS, "records")?;
-    let mut records = BTreeMap::new();
-    for _ in 0..record_count {
-        let token = reader.read_string(MAX_STORAGE_TEXT_BYTES, "record key token")?;
-        let key = if let Some(runtime) = legacy_value_runtime.as_mut() {
-            let source = reader.read_string(MAX_STORAGE_VALUE_BYTES, "IndexedDB key")?;
-            runtime
-                .parse_json(&source)
-                .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))?
-        } else {
-            let mut key_context = CloneReadContext::new(MAX_IDB_VALUE_BYTES);
-            read_clone_value(reader, &mut key_context, 0)?
-                .into_value()
-                .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))?
-        };
-        indexed_db_key_token(&key)
-            .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))
-            .and_then(|computed| {
-                if computed == token {
-                    Ok(())
-                } else {
-                    Err(storage_invalid("IndexedDB key token does not match key"))
-                }
-            })?;
-        let value = if let Some(runtime) = legacy_value_runtime.as_mut() {
-            let source = reader.read_string(MAX_STORAGE_VALUE_BYTES, "IndexedDB value")?;
-            runtime
-                .parse_json(&source)
-                .map_err(|error| storage_invalid(format!("invalid IndexedDB value: {error}")))?
-        } else {
-            let mut value_context = CloneReadContext::new(MAX_IDB_VALUE_BYTES);
-            read_clone_value(reader, &mut value_context, 0)?
-                .into_value()
-                .map_err(|error| storage_invalid(format!("invalid IndexedDB value: {error}")))?
-        };
-        if records
-            .insert(token, IndexedDbRecord { key, value })
-            .is_some()
-        {
-            return Err(storage_invalid(
-                "duplicate IndexedDB record in storage file",
-            ));
-        }
-    }
-    Ok((
-        store_name,
-        IndexedDbStoreData {
-            key_path,
-            auto_increment,
-            records,
-            order,
-            next_key,
-            indexes: BTreeMap::new(),
-            index_order: Vec::new(),
-        },
-    ))
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
 fn storage_json_runtime() -> io::Result<Box<ScriptRuntime>> {
     let document = Document::parse("<html><body></body></html>")
         .map_err(|error| storage_invalid(format!("could not create storage parser: {error}")))?;
@@ -18734,186 +16991,6 @@ fn dom_exception(name: &str, message: &str) -> Value {
         code: None,
         class_name: "DOMException".to_string(),
     }))
-}
-
-fn indexed_db_event(event_type: &str, target: Value, old_version: u64, new_version: u64) -> Value {
-    let mut event = BTreeMap::new();
-    event.insert(
-        "type".to_string(),
-        Value::String(event_type.to_string().into()),
-    );
-    event.insert("target".to_string(), target);
-    event.insert("oldVersion".to_string(), Value::Number(old_version as f64));
-    event.insert("newVersion".to_string(), Value::Number(new_version as f64));
-    event.insert("defaultPrevented".to_string(), Value::Bool(false));
-    plain_object(event)
-}
-
-fn indexed_db_name(value: Option<&Value>, kind: &str) -> Result<String, ScriptError> {
-    let value = value.ok_or_else(|| runtime_error(format!("{kind} name is required")))?;
-    let value = value.resolve();
-    if matches!(value, Value::Undefined | Value::Null) {
-        return Err(runtime_error(format!("{kind} name is required")));
-    }
-    let name = value.string_value();
-    if name.len() > MAX_IDB_NAME_BYTES {
-        return Err(runtime_error(format!(
-            "{kind} name exceeds the deterministic limit"
-        )));
-    }
-    Ok(name)
-}
-
-fn indexed_db_version(value: Option<&Value>) -> Result<Option<u64>, ScriptError> {
-    let Some(value) = value.map(Value::resolve) else {
-        return Ok(None);
-    };
-    if matches!(value, Value::Undefined) {
-        return Ok(None);
-    }
-    let version = value
-        .number()
-        .map_err(|_| runtime_error("database version must be a positive integer"))?;
-    if !version.is_finite()
-        || version <= 0.0
-        || version.fract() != 0.0
-        || version > MAX_IDB_VERSION as f64
-    {
-        return Err(runtime_error(
-            "database version must be a positive integer within the deterministic limit",
-        ));
-    }
-    Ok(Some(version as u64))
-}
-
-fn indexed_db_store_names(value: Option<&Value>) -> Result<Vec<String>, ScriptError> {
-    let value =
-        value.ok_or_else(|| runtime_error("transaction object store names are required"))?;
-    let values = match value.resolve() {
-        Value::String(name) => vec![Value::String(name)],
-        Value::Array(values) => values.borrow().to_vec(),
-        _ => {
-            return Err(runtime_error(
-                "transaction object store names must be a string or array",
-            ));
-        }
-    };
-    let mut names = Vec::with_capacity(values.len());
-    for value in values {
-        let name = indexed_db_name(Some(&value), "object store")?;
-        if !names.iter().any(|candidate| candidate == &name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        return Err(runtime_error("transaction must include an object store"));
-    }
-    if names.len() > MAX_IDB_STORES {
-        return Err(runtime_error("transaction object store limit exceeded"));
-    }
-    Ok(names)
-}
-
-fn indexed_db_key_argument(value: Option<&Value>) -> Result<Value, ScriptError> {
-    let value = value.ok_or_else(|| runtime_error("object store key is required"))?;
-    let value = value.resolve();
-    if matches!(value, Value::Undefined | Value::Null) {
-        return Err(runtime_error("object store key is required"));
-    }
-    match &value {
-        Value::String(_) => Ok(value),
-        Value::Number(number) if number.is_finite() => Ok(value),
-        _ => Err(runtime_error(
-            "object store key must be a string or finite number",
-        )),
-    }
-}
-
-fn indexed_db_key_token(value: &Value) -> Result<String, ScriptError> {
-    match value.resolve() {
-        Value::String(value) => Ok(format!("s:{value}")),
-        Value::Number(number) if number.is_finite() => {
-            let number = if number == 0.0 { 0.0 } else { number };
-            Ok(format!("n:{number:?}"))
-        }
-        _ => Err(runtime_error(
-            "object store key must be a string or finite number",
-        )),
-    }
-}
-
-fn indexed_db_key_at_path(value: &Value, path: &str) -> Option<Value> {
-    let segments: Vec<&str> = path
-        .split('.')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return None;
-    }
-    let mut current = value.resolve();
-    for segment in segments {
-        current = match current {
-            Value::Object(object) => object.borrow().get(segment)?.resolve(),
-            _ => return None,
-        };
-    }
-    match current {
-        Value::Undefined | Value::Null => None,
-        value => Some(value),
-    }
-}
-
-fn indexed_db_set_key_path(value: &mut Value, path: &str, key: Value) -> Result<(), ScriptError> {
-    let segments: Vec<&str> = path
-        .split('.')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return Err(runtime_error("object store key path cannot be empty"));
-    }
-    fn set_value(value: &mut Value, segments: &[&str], key: Value) -> Result<(), ScriptError> {
-        let Value::Object(object) = value.resolve() else {
-            return Err(runtime_error("inline-key value must be an object"));
-        };
-        let mut properties = object.borrow_mut();
-        if segments.len() == 1 {
-            properties.insert(segments[0].to_string(), key);
-            return Ok(());
-        }
-        let mut child = match properties.get(segments[0]).cloned() {
-            Some(child) if !matches!(child.resolve(), Value::Undefined | Value::Null) => child,
-            _ => {
-                let child = plain_object(Vec::new());
-                properties.insert(segments[0].to_string(), child.clone());
-                child
-            }
-        };
-        drop(properties);
-        set_value(&mut child, &segments[1..], key)
-    }
-    set_value(value, &segments, key)
-}
-
-fn assign_indexed_db_callback(
-    request: &IndexedDbRequestHandle,
-    property: &str,
-    value: Value,
-) -> Result<(), ScriptError> {
-    let mut request = request.borrow_mut();
-    let target = match property {
-        "onsuccess" => &mut request.on_success,
-        "onerror" => &mut request.on_error,
-        "onupgradeneeded" => &mut request.on_upgrade_needed,
-        "onblocked" => &mut request.on_blocked,
-        _ => return Err(runtime_error("unknown IDBRequest callback")),
-    };
-    assign_indexed_db_callback_value(target, value);
-    Ok(())
-}
-
-fn assign_indexed_db_callback_value(target: &mut Option<Value>, value: Value) {
-    let value = value.resolve();
-    *target = is_callable(&value).then_some(value);
 }
 
 fn cache_name(value: Option<&Value>) -> Result<String, ScriptError> {
@@ -20423,13 +18500,6 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::Storage(_)
         | Value::CacheStorage(_)
         | Value::Cache(_)
-        | Value::IndexedDbFactory(_)
-        | Value::IndexedDbRequest(_)
-        | Value::IndexedDbDatabase(_)
-        | Value::IndexedDbTransaction(_)
-        | Value::IndexedDbObjectStore(_)
-        | Value::IndexedDbIndex(_)
-        | Value::IndexedDbNameList(_)
         | Value::FormData(_)
         | Value::Blob(_)
         | Value::File(_)
@@ -21079,21 +19149,6 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::Storage(left), Value::Storage(right)) => Rc::ptr_eq(left, right),
         (Value::CacheStorage(left), Value::CacheStorage(right)) => Rc::ptr_eq(left, right),
         (Value::Cache(left), Value::Cache(right)) => Rc::ptr_eq(left, right),
-        (Value::IndexedDbFactory(left), Value::IndexedDbFactory(right)) => Rc::ptr_eq(left, right),
-        (Value::IndexedDbRequest(left), Value::IndexedDbRequest(right)) => Rc::ptr_eq(left, right),
-        (Value::IndexedDbDatabase(left), Value::IndexedDbDatabase(right)) => {
-            Rc::ptr_eq(left, right)
-        }
-        (Value::IndexedDbTransaction(left), Value::IndexedDbTransaction(right)) => {
-            Rc::ptr_eq(left, right)
-        }
-        (Value::IndexedDbObjectStore(left), Value::IndexedDbObjectStore(right)) => {
-            Rc::ptr_eq(left, right)
-        }
-        (Value::IndexedDbIndex(left), Value::IndexedDbIndex(right)) => Rc::ptr_eq(left, right),
-        (Value::IndexedDbNameList(left), Value::IndexedDbNameList(right)) => {
-            Rc::ptr_eq(left, right)
-        }
         (Value::Navigator, Value::Navigator)
         | (Value::Document, Value::Document)
         | (Value::Window, Value::Window)
@@ -21556,6 +19611,7 @@ impl ScriptRuntime {
             toggles: _,
             closers: _,
             navigation: _,
+            indexed_db: _,
             pressed_dialog: _,
             hovered_node: _,
             history_activation: _,
@@ -21835,6 +19891,7 @@ impl ScriptRuntime {
         }
         self.closers.trace(tracer);
         self.navigation.trace(tracer);
+        self.indexed_db.trace(tracer);
         for record in self.observers.values() {
             record.trace(tracer);
         }
@@ -28468,6 +26525,7 @@ mod tests {
                 "#,
             )
             .expect("IndexedDB upgrade should execute");
+        runtime.advance_time(20).expect("database tasks should run");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -28522,6 +26580,7 @@ mod tests {
                 "#,
             )
             .expect("IndexedDB CRUD should execute");
+        runtime.advance_time(20).expect("database tasks should run");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -28542,6 +26601,7 @@ mod tests {
                 const status = document.getElementById("status");
                 const open = indexedDB.open("ephemeral", 1);
                 open.onsuccess = event => {
+                    event.target.result.close();
                     indexedDB.databases().then(list => {
                         const entry = list[0];
                         const deletion = indexedDB.deleteDatabase("ephemeral");
@@ -28558,6 +26618,7 @@ mod tests {
                 "#,
             )
             .expect("IndexedDB database lifecycle should execute");
+        runtime.advance_time(20).expect("database tasks should run");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -28599,6 +26660,7 @@ mod tests {
                 "#,
             )
             .expect("invalid IndexedDB operations should be contained");
+        runtime.advance_time(20).expect("database tasks should run");
         let status = document
             .borrow()
             .find_element_by_id("status")
@@ -32067,6 +30129,7 @@ mod tests {
                 "#,
             )
             .expect("IndexedDB structured clone should execute");
+        runtime.advance_time(20).expect("database tasks should run");
         let status = document
             .borrow()
             .find_element_by_id("status")
