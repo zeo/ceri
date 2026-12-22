@@ -891,7 +891,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ScriptError> {
-        self.parse_statement_in(false, false)
+        self.parse_body(false)
+    }
+
+    // the statement an if or a loop runs, which has a place of its own as one in a block does
+    fn parse_body(&mut self, allow_sloppy_function: bool) -> Result<Stmt, ScriptError> {
+        let start = self.offset()?;
+        let body = self.parse_statement_in(allow_sloppy_function, false)?;
+        Ok(match body {
+            Stmt::Expression(_) | Stmt::Return(_) | Stmt::Throw(_) => {
+                Stmt::Block(vec![Stmt::Position(start), body])
+            }
+            _ => body,
+        })
     }
 
     fn parse_statement_in(
@@ -1187,9 +1199,9 @@ impl<'a> Parser<'a> {
         let test = self.parse_expression(true)?;
         self.expect_punct(")")?;
         let allow_fun = !self.context.strict;
-        let consequent = Box::new(self.parse_statement_in(allow_fun, false)?);
+        let consequent = Box::new(self.parse_body(allow_fun)?);
         let alternate = if self.eat_word("else")? {
-            Some(Box::new(self.parse_statement_in(allow_fun, false)?))
+            Some(Box::new(self.parse_body(allow_fun)?))
         } else {
             None
         };

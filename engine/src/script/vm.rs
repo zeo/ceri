@@ -2183,7 +2183,8 @@ impl ScriptRuntime {
     #[cold]
     #[inline(never)]
     fn hit_safepoint(&mut self, sampling: bool) -> Result<u64, ScriptError> {
-        if self.step_limit.is_some_and(|limit| self.steps > limit) {
+        if self.step_limit.is_some_and(|limit| self.steps > limit) || crate::shared_bytes::stopped()
+        {
             self.interrupted = true;
         }
         if self.interrupted {
@@ -2231,7 +2232,8 @@ impl ScriptRuntime {
         if sampling && self.steps.is_multiple_of(1024) {
             self.sample_script();
         }
-        if self.step_limit.is_some_and(|limit| self.steps > limit) {
+        if self.step_limit.is_some_and(|limit| self.steps > limit) || crate::shared_bytes::stopped()
+        {
             self.interrupted = true;
         }
         if self.interrupted {

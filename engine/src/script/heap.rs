@@ -1692,25 +1692,6 @@ impl Tracer {
         frame.trace(self);
     }
 
-    pub(super) fn trace_worker(&mut self, worker: &WorkerHandle) {
-        if !self.visit_rc(worker) {
-            return;
-        }
-        let data = worker.borrow();
-        if let Some(cb) = &data.onmessage {
-            self.trace_value(cb);
-        }
-        if let Some(cb) = &data.onerror {
-            self.trace_value(cb);
-        }
-        for listener in &data.listeners {
-            self.trace_value(&listener.callback);
-            if let Some(signal) = &listener.signal {
-                self.trace_abort_signal(signal);
-            }
-        }
-    }
-
     pub(super) fn trace_typed_array(&mut self, array: &TypedArrayHandle) {
         if !self.visit_rc(array) {
             return;
@@ -1772,7 +1753,6 @@ impl Tracer {
             | Value::BlobConstructor
             | Value::FileConstructor
             | Value::AbortControllerConstructor
-            | Value::WorkerConstructor
             | Value::CacheStorage(_)
             | Value::Cache(_) => {}
             Value::Object(handle) => self.mark_object(handle.clone()),
@@ -1847,7 +1827,6 @@ impl Tracer {
             }
             Value::AbortController(ctrl) => self.trace_abort_signal(&ctrl.borrow().signal),
             Value::AbortSignal(signal) => self.trace_abort_signal(signal),
-            Value::Worker(worker) => self.trace_worker(worker),
             Value::VmIterator(iter) => {
                 if self.visit_rc(iter) {
                     iter.borrow().trace(self);
@@ -1978,7 +1957,8 @@ impl Tracer {
             | Builtin::AbortSignalAny
             | Builtin::AbortSignalHasInstance
             | Builtin::WorkerGlobalImportScripts
-            | Builtin::WorkerGlobalPostMessage(_)
+            | Builtin::WorkerGlobalPostMessage
+            | Builtin::WorkerGlobalClose
             | Builtin::WebAssemblyInstantiate
             | Builtin::WebAssemblyFunction(_) => {}
             Builtin::Native(native) => self.trace_native(native),
@@ -2070,10 +2050,6 @@ impl Tracer {
                 self.trace_abort_signal(&pair.0);
                 self.trace_value(&pair.1);
             }
-            Builtin::WorkerPostMessage(w)
-            | Builtin::WorkerTerminate(w)
-            | Builtin::WorkerAddEventListener(w)
-            | Builtin::WorkerRemoveEventListener(w) => self.trace_worker(w),
             Builtin::ClipboardWriteStep(boxed) => {
                 if self.visit_rc(&boxed.0) {
                     boxed.0.borrow().trace(self);

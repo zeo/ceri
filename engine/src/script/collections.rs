@@ -78,7 +78,6 @@ pub(super) fn value_address(value: &Value) -> usize {
         Value::FormData(handle) => address!(handle),
         Value::Bytes(handle) => address!(handle),
         Value::TypedArray(handle) => address!(handle),
-        Value::Worker(handle) => address!(handle),
         Value::AbortController(handle) => address!(handle),
         Value::AbortSignal(handle) => address!(handle),
         Value::Range(handle) => address!(handle),

@@ -423,6 +423,16 @@ pub(crate) fn allow_blocking(stop: Arc<AtomicBool>) {
     BLOCKING.with(|blocking| *blocking.borrow_mut() = Some(stop));
 }
 
+// true once this thread was told to stop
+pub(crate) fn stopped() -> bool {
+    BLOCKING.with(|blocking| {
+        let blocking = blocking.borrow();
+        blocking
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+    })
+}
+
 pub(crate) fn can_block() -> bool {
     BLOCKING.with(|blocking| blocking.borrow().is_some())
 }

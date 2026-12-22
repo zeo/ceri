@@ -4631,8 +4631,11 @@ impl ScriptRuntime {
         let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)
             .map_err(|e| e.message)?
             .ok_or_else(|| format!("worklet module {} was not found", url.path()))?;
-        if resource.body().len() > MAX_WORKER_SOURCE_BYTES {
-            return Err(format!("worklet module exceeds {WORKER_SOURCE_LIMIT}"));
+        if resource.body().len() > super::workers::MAX_WORKER_SOURCE_BYTES {
+            return Err(format!(
+                "worklet module exceeds {}",
+                super::workers::WORKER_SOURCE_LIMIT
+            ));
         }
         String::from_utf8(resource.body().to_vec())
             .map_err(|_| "worklet module is not UTF-8".to_string())

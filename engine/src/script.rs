@@ -139,6 +139,7 @@ mod webgpu;
 #[path = "script/off/webgpu.rs"]
 mod webgpu;
 mod websocket;
+mod workers;
 mod xhr;
 mod xpath;
 
@@ -180,7 +181,6 @@ use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 
 type ElementHandle = Rc<NodeHandle>;
@@ -953,7 +953,6 @@ impl ByteBuffer {
         }
     }
 }
-type WorkerHandle = Rc<RefCell<WorkerData>>;
 type WasmFunctionHandle = Rc<WasmFunctionData>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1030,7 +1029,6 @@ enum Value {
     FileList(FileListHandle),
     AbortController(AbortControllerHandle),
     AbortSignal(AbortSignalHandle),
-    Worker(WorkerHandle),
     WebAssemblyNamespace,
     Request(RequestHandle),
     HeadersConstructor,
@@ -1039,7 +1037,6 @@ enum Value {
     BlobConstructor,
     FileConstructor,
     AbortControllerConstructor,
-    WorkerConstructor,
     CacheStorage(StorageHandle),
     Cache(CacheHandle),
     VmIterator(Rc<RefCell<VmIterator>>),
@@ -1416,12 +1413,9 @@ enum Builtin {
     AbortSignalUnregister(Box<(AbortSignalHandle, Value)>),
     // aborts the signal with the reason it is called with
     AbortSignalAbortWith(AbortSignalHandle),
-    WorkerPostMessage(WorkerHandle),
-    WorkerTerminate(WorkerHandle),
-    WorkerAddEventListener(WorkerHandle),
-    WorkerRemoveEventListener(WorkerHandle),
     WorkerGlobalImportScripts,
-    WorkerGlobalPostMessage(SyncSender<WorkerEvent>),
+    WorkerGlobalPostMessage,
+    WorkerGlobalClose,
     WebAssemblyInstantiate,
     WebAssemblyFunction(WasmFunctionHandle),
     // boxed, as a native kept as a plain value is rare and would otherwise widen every value
@@ -1902,11 +1896,13 @@ pub struct ScriptRuntime {
     test262_module_source: Option<ObjectHandle>,
     // one import.meta object per module, so what a module stores on it stays there
     import_metas: HashMap<String, ObjectHandle>,
-    workers: Vec<WorkerHandle>,
-    worker_sender: Option<SyncSender<WorkerEvent>>,
-    worker_script_type: Option<WorkerScriptType>,
-    worker_resource_sender: Option<SyncSender<WorkerResourceRequest>>,
-    worker_resource_receiver: Option<Receiver<WorkerResourceRequest>>,
+    workers: HashMap<u32, workers::WorkerState>,
+    worker_calls: Option<workers::ProviderCalls>,
+    // set in a worker's own runtime
+    worker_sender: Option<workers::ParentLink>,
+    worker_script_type: Option<workers::WorkerScriptType>,
+    // close() was called: the running task finishes and no other starts
+    worker_closing: bool,
     node_handles: RefCell<HashMap<NodeId, ElementHandle>>,
     window_names: RefCell<WindowNames>,
     step_limit: Option<u64>,
@@ -1953,65 +1949,6 @@ pub(crate) fn permit_module(policies: &Policies, url: &AppUrl) -> Result<(), Scr
             "module {} was refused by the content security policy",
             url.path()
         ))),
-    }
-}
-
-struct WorkerResourceRequest {
-    request: ResourceRequest,
-    reply: SyncSender<Result<Option<ResourceResponse>, NavigationError>>,
-}
-
-struct WorkerResourceProvider {
-    sender: SyncSender<WorkerResourceRequest>,
-}
-
-impl WorkerResourceProvider {
-    fn request(
-        &self,
-        request: ResourceRequest,
-    ) -> Result<Option<ResourceResponse>, NavigationError> {
-        let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
-        self.sender
-            .try_send(WorkerResourceRequest {
-                request,
-                reply: reply_sender,
-            })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => NavigationError::ResourceProvider(
-                    "worker resource request queue is full".to_string(),
-                ),
-                TrySendError::Disconnected(_) => NavigationError::ResourceProvider(
-                    "worker resource bridge is unavailable".to_string(),
-                ),
-            })?;
-        reply_receiver.recv().map_err(|_| {
-            NavigationError::ResourceProvider("worker resource bridge is unavailable".to_string())
-        })?
-    }
-}
-
-impl ResourceProvider for WorkerResourceProvider {
-    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
-        self.provide_request(&ResourceRequest::get(url.clone()))
-    }
-
-    fn provide_request(
-        &self,
-        request: &ResourceRequest,
-    ) -> Result<Option<Resource>, NavigationError> {
-        let response = self.request(request.clone())?;
-        Ok(response
-            .filter(|response| (200..300).contains(&response.status()))
-            .map(|response| {
-                Resource::new(response.mime_type().to_string(), response.body().to_vec())
-            }))
-    }
-
-    fn provide_response(
-        &self,
-        request: &ResourceRequest,
-    ) -> Result<Option<ResourceResponse>, NavigationError> {
-        self.request(request.clone())
     }
 }
 
@@ -2238,20 +2175,6 @@ impl ModuleNamespace {
             module_source: None,
         }
     }
-}
-
-#[derive(Clone)]
-struct WorkerListener {
-    event: String,
-    callback: Value,
-    once: bool,
-    signal: Option<AbortSignalHandle>,
-}
-
-#[derive(Default)]
-struct ListenerOptions {
-    once: bool,
-    signal: Option<AbortSignalHandle>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2586,10 +2509,6 @@ struct AbortControllerData {
     signal: AbortSignalHandle,
 }
 
-const MAX_WORKER_MESSAGES: usize = 256;
-// typescript's language worker alone runs to 7 MB
-const MAX_WORKER_SOURCE_BYTES: usize = 32 * 1024 * 1024;
-const WORKER_SOURCE_LIMIT: &str = "the 32 MiB limit";
 const MAX_CLONE_DEPTH: usize = 64;
 const MAX_CLONE_NODES: usize = 1 << 20;
 const MAX_CLONE_BYTES: usize = 16 * 1024 * 1024;
@@ -2599,48 +2518,9 @@ const SPARSE_ARRAY_GAP: usize = 65_536;
 const MAX_RUNTIME_STRING_UNITS: usize = 1 << 28;
 const MAX_RUNTIME_OBJECT_PROPERTIES: usize = 1 << 20;
 
-enum WorkerCommand {
-    Message(CloneValue),
-    Terminate,
-}
-
-#[derive(Clone, Copy)]
-enum WorkerScriptType {
-    Classic,
-    Module,
-}
-
-enum WorkerEvent {
-    Message(CloneValue),
-    Error(String),
-}
-
-struct WorkerData {
-    url: AppUrl,
-    name: String,
-    command_sender: SyncSender<WorkerCommand>,
-    event_receiver: Receiver<WorkerEvent>,
-    onmessage: Option<Value>,
-    onerror: Option<Value>,
-    listeners: Vec<WorkerListener>,
-    terminated: bool,
-    termination_flag: Arc<AtomicBool>,
-    // what a page stores on the worker object, which hides a member of the same name as an own
-    // property hides one of its prototype; onmessageerror is kept here and never fires, as
-    // every message is cloned before it is sent
-    overrides: HashMap<String, Value>,
-}
-
 struct WasmFunctionData {
     module: Rc<wasm::Module>,
     function_index: u32,
-}
-
-impl Drop for WorkerData {
-    fn drop(&mut self) {
-        self.termination_flag.store(true, Ordering::Release);
-        let _ = self.command_sender.try_send(WorkerCommand::Terminate);
-    }
 }
 
 // what a page kept with a history entry, able to outlive the document that made it
@@ -2980,7 +2860,6 @@ impl ScriptRuntime {
             ("FormData", Value::FormDataConstructor),
             ("Blob", Value::BlobConstructor),
             ("File", Value::FileConstructor),
-            ("Worker", Value::WorkerConstructor),
             ("Request", Value::RequestConstructor),
             ("Response", Value::ResponseConstructor),
             ("Headers", Value::HeadersConstructor),
@@ -3272,11 +3151,11 @@ impl ScriptRuntime {
             media_recorder: mediarecorder::MediaRecorderRuntimeState::default(),
             test262_module_source: None,
             import_metas: HashMap::default(),
-            workers: Vec::new(),
+            workers: HashMap::default(),
+            worker_calls: None,
             worker_sender: None,
             worker_script_type: None,
-            worker_resource_sender: None,
-            worker_resource_receiver: None,
+            worker_closing: false,
             node_handles: RefCell::new(HashMap::default()),
             window_names: RefCell::default(),
             step_limit: None,
@@ -3655,12 +3534,6 @@ impl ScriptRuntime {
 
     fn remove_event_listeners_for_signal(&mut self, signal: &AbortSignalHandle) {
         self.remove_signal_listeners(signal);
-        for worker in &self.workers {
-            worker
-                .borrow_mut()
-                .listeners
-                .retain(|listener| !listener_uses_signal(listener, signal));
-        }
     }
 
     fn dom_error(&mut self, error: DomError) -> ScriptError {
@@ -4325,12 +4198,15 @@ impl ScriptRuntime {
     // and the scripts after it still run
     pub(crate) fn execute_reporting(&mut self, source: &str) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let outcome = parser::parse_script(source)
-            .and_then(|script| compiler::Compiler::new(source).compile_script(&script))
-            .and_then(|code| {
-                self.register_script(&code, "", false);
-                self.run_script_code(code)
-            });
+        let compiled = parser::parse_script(source)
+            .and_then(|script| compiler::Compiler::new(source).compile_script(&script));
+        if let Err(error) = &compiled {
+            self.note_unparsed(source, error.offset);
+        }
+        let outcome = compiled.and_then(|code| {
+            self.register_script(&code, "", false);
+            self.run_script_code(code)
+        });
         self.clear_script_origin();
         if let Err(error) = outcome {
             self.report_exception(error);
@@ -4363,6 +4239,7 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
+    #[cfg(test)]
     pub(crate) fn execute_module<L: ModuleSourceLoader>(
         &mut self,
         source: &str,
@@ -5776,14 +5653,10 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
-    // workers post messages from their own threads, which the page only hears when pumped,
-    // and a waitAsync promise is settled by the same pump
+    // a worker's message wakes a host that gave a waker, and any other has to pump for it; a
+    // waitAsync promise is only settled by a pump
     pub fn has_live_workers(&self) -> bool {
-        !self.async_waits.is_empty()
-            || self
-                .workers
-                .iter()
-                .any(|worker| !worker.borrow().terminated)
+        !self.async_waits.is_empty() || (self.socket_waker().is_none() && !self.workers.is_empty())
     }
 
     // history entries were already added synchronously, so they reach the browser before any
@@ -6139,6 +6012,9 @@ impl ScriptRuntime {
             {
                 next_frame = Some(self.next_task_id);
             }
+            if self.worker_closing || (one_frame && executed == MAX_TASKS_PER_ADVANCE) {
+                break;
+            }
             if executed == MAX_TASKS_PER_ADVANCE {
                 return Err(runtime_error("task queue exceeded the deterministic limit"));
             }
@@ -6357,7 +6233,6 @@ impl ScriptRuntime {
             "btoa" => Ok(Value::builtin(Builtin::Btoa)),
             "createImageBitmap" => Ok(Value::builtin(Builtin::CreateImageBitmap)),
             "AbortController" => Ok(Value::AbortControllerConstructor),
-            "Worker" => Ok(Value::WorkerConstructor),
             "fetch" => Ok(Value::builtin(Builtin::Fetch)),
             "setTimeout" => Ok(Value::builtin(Builtin::SetTimeout)),
             "clearTimeout" | "clearInterval" => Ok(Value::builtin(Builtin::ClearTimeout)),
@@ -6367,18 +6242,14 @@ impl ScriptRuntime {
             "cancelAnimationFrame" => Ok(Value::builtin(Builtin::CancelAnimationFrame)),
             "importScripts"
                 if self.worker_sender.is_some()
-                    && matches!(self.worker_script_type, Some(WorkerScriptType::Classic)) =>
+                    && self.worker_script_type == Some(workers::WorkerScriptType::Classic) =>
             {
                 Ok(Value::builtin(Builtin::WorkerGlobalImportScripts))
             }
             "postMessage" if self.worker_sender.is_some() => {
-                Ok(Value::builtin(Builtin::WorkerGlobalPostMessage(
-                    self.worker_sender
-                        .clone()
-                        .expect("worker sender checked above"),
-                )))
+                Ok(Value::builtin(Builtin::WorkerGlobalPostMessage))
             }
-            "onmessage" | "onerror" if self.worker_sender.is_some() => {
+            _ if self.worker_sender.is_some() && workers::is_worker_handler(property) => {
                 Ok(self.global.borrow().get(property).unwrap_or(Value::Null))
             }
             "ceri" => Ok(self.ceri_object()),
@@ -6885,29 +6756,6 @@ impl ScriptRuntime {
                     "FileList has no property {property}"
                 ))),
             },
-            Value::Worker(worker) => {
-                let handle = worker.clone();
-                let worker = worker.borrow();
-                if let Some(value) = worker.overrides.get(property) {
-                    return Ok(value.clone());
-                }
-                match property {
-                    "postMessage" => Ok(Value::builtin(Builtin::WorkerPostMessage(handle.clone()))),
-                    "terminate" => Ok(Value::builtin(Builtin::WorkerTerminate(handle))),
-                    "addEventListener" => {
-                        Ok(Value::builtin(Builtin::WorkerAddEventListener(handle)))
-                    }
-                    "removeEventListener" => {
-                        Ok(Value::builtin(Builtin::WorkerRemoveEventListener(handle)))
-                    }
-                    "onmessage" => Ok(worker.onmessage.clone().unwrap_or(Value::Null)),
-                    "onerror" => Ok(worker.onerror.clone().unwrap_or(Value::Null)),
-                    "url" => Ok(Value::String(worker.url.to_string().into())),
-                    "name" => Ok(Value::String(worker.name.clone().into())),
-                    "onmessageerror" => Ok(Value::Null),
-                    _ => Err(runtime_error(format!("Worker has no property {property}"))),
-                }
-            }
             Value::Blob(blob) => match property {
                 "size" => Ok(Value::Number(blob.bytes.len() as f64)),
                 "type" => Ok(Value::String(blob.mime_type.clone().into())),
@@ -6994,14 +6842,12 @@ impl ScriptRuntime {
             constructor @ (Value::FormDataConstructor
             | Value::BlobConstructor
             | Value::FileConstructor
-            | Value::AbortControllerConstructor
-            | Value::WorkerConstructor) => {
+            | Value::AbortControllerConstructor) => {
                 let name = match constructor {
                     Value::FormDataConstructor => "FormData",
                     Value::BlobConstructor => "Blob",
                     Value::FileConstructor => "File",
-                    Value::AbortControllerConstructor => "AbortController",
-                    _ => "Worker",
+                    _ => "AbortController",
                 };
                 match property {
                     "prototype" => Ok(Value::Object(self.intrinsics.hosts[name].clone())),
@@ -7448,7 +7294,7 @@ impl ScriptRuntime {
                 true
             }
             Value::Window
-                if self.worker_sender.is_some() && matches!(property, "onmessage" | "onerror") =>
+                if self.worker_sender.is_some() && workers::is_worker_handler(property) =>
             {
                 self.assign_worker_global_callback(property, value)?;
                 true
@@ -7486,17 +7332,6 @@ impl ScriptRuntime {
                         self.request_location_navigation(url.to_string(), false)?;
                     }
                 }
-                true
-            }
-            Value::Worker(worker) if matches!(property, "onmessage" | "onerror") => {
-                self.assign_worker_callback(&worker, property, value)?;
-                true
-            }
-            Value::Worker(worker) => {
-                worker
-                    .borrow_mut()
-                    .overrides
-                    .insert(property.to_string(), value);
                 true
             }
             Value::History(history) => {
@@ -7548,295 +7383,6 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn assign_worker_callback(
-        &mut self,
-        worker: &WorkerHandle,
-        property: &str,
-        value: Value,
-    ) -> Result<(), ScriptError> {
-        let callback = match value.resolve() {
-            resolved if is_callable(&resolved) => Some(value),
-            _ => None,
-        };
-        let mut worker = worker.borrow_mut();
-        match property {
-            "onmessage" => worker.onmessage = callback,
-            "onerror" => worker.onerror = callback,
-            _ => {
-                return Err(runtime_error(format!(
-                    "Worker has no writable property {property}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn construct_worker(&mut self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
-        let reference = arguments
-            .first()
-            .ok_or_else(|| runtime_error("Worker requires a script URL"))?
-            .string_value();
-        let base_url = self
-            .base_url
-            .clone()
-            .unwrap_or_else(|| self.location.borrow().clone());
-        // a blob the page made holds the script itself, and the worker's address is the page's
-        let blob = reference
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("blob:"));
-        let url = match blob {
-            true => base_url,
-            false => base_url
-                .resolve(&reference)
-                .map_err(|error| runtime_error(error.to_string()))?,
-        };
-        let address = match blob {
-            true => reference.clone(),
-            false => url.to_string(),
-        };
-        // a worker runs with the page's own powers, so only the app's scripts may start one
-        if url.is_files() {
-            return Err(runtime_error(format!(
-                "SecurityError: a worker script must come from the app origin, not {url}"
-            )));
-        }
-        // with another origin's address the worker would read that origin as its own
-        if let Some(page) = self.cors_page().filter(|page| url.origin() != *page) {
-            return Err(runtime_error(format!(
-                "SecurityError: Failed to construct 'Worker': Script at '{url}' cannot be \
-                 accessed from origin '{page}'."
-            )));
-        }
-        let check =
-            self.content_security_policy()
-                .url(Directive::Worker, &address, Initiator::default());
-        if !self.permits(check) {
-            return Err(runtime_error(format!(
-                "SecurityError: Failed to construct 'Worker': Access to the script at '{address}' \
-                 is denied by the document's Content Security Policy."
-            )));
-        }
-        let mut name = String::new();
-        let mut worker_type = WorkerScriptType::Classic;
-        if let Some(options) = arguments.get(1).map(Value::resolve) {
-            match options {
-                Value::Undefined | Value::Null => {}
-                Value::Object(options) => {
-                    for property in options.borrow().keys() {
-                        if !matches!(property.as_str(), "name" | "type" | "credentials") {
-                            return Err(runtime_error(format!(
-                                "Worker option {property} is not supported"
-                            )));
-                        }
-                    }
-                    if let Some(type_value) = options.borrow().get("type") {
-                        let type_name = type_value.string_value();
-                        worker_type = match type_name.to_ascii_lowercase().as_str() {
-                            "classic" => WorkerScriptType::Classic,
-                            "module" => WorkerScriptType::Module,
-                            _ => {
-                                return Err(runtime_error(format!(
-                                    "unsupported Worker script type {type_name}"
-                                )));
-                            }
-                        };
-                    }
-                    if let Some(worker_name) = options.borrow().get("name") {
-                        name = worker_name.string_value();
-                    }
-                }
-                _ => return Err(runtime_error("Worker options must be an object")),
-            }
-        }
-        let resources = self.resources.clone().unwrap_or_default();
-        let body = if blob {
-            self.object_url(&reference)
-                .ok_or_else(|| runtime_error(format!("worker script {reference} was not found")))?
-                .1
-        } else {
-            let provider = self.resource_provider.clone();
-            let (_, resource) = load_as_page(
-                &resources,
-                provider.as_deref(),
-                &url,
-                self.cors_page().as_deref(),
-                "same-origin",
-                "same-origin",
-            )?
-            .ok_or_else(|| runtime_error(format!("worker script {} was not found", url.path())))?;
-            if !is_javascript(&resource) {
-                return Err(runtime_error(format!(
-                    "worker script {} has unsupported MIME type {}",
-                    url.path(),
-                    resource.mime_type()
-                )));
-            }
-            resource.body().to_vec()
-        };
-        if body.len() > MAX_WORKER_SOURCE_BYTES {
-            return Err(runtime_error(format!(
-                "worker script exceeds {WORKER_SOURCE_LIMIT}"
-            )));
-        }
-        let source = String::from_utf8(body)
-            .map_err(|_| runtime_error(format!("worker script {address} is not UTF-8")))?;
-        let (command_sender, command_receiver) = mpsc::sync_channel(MAX_WORKER_MESSAGES);
-        let (event_sender, event_receiver) = mpsc::sync_channel(MAX_WORKER_MESSAGES);
-        let termination_flag = Arc::new(AtomicBool::new(false));
-        let worker_termination_flag = termination_flag.clone();
-        let worker_url = url.clone();
-        let web_mode = self.web_mode;
-        let files = self.files.clone();
-        let worker_resource_sender = if self.resource_provider.is_some() {
-            match self.worker_resource_sender.clone() {
-                Some(sender) => Some(sender),
-                None => {
-                    let (sender, receiver) = mpsc::sync_channel(MAX_WORKER_MESSAGES);
-                    self.worker_resource_sender = Some(sender.clone());
-                    self.worker_resource_receiver = Some(receiver);
-                    Some(sender)
-                }
-            }
-        } else {
-            None
-        };
-        thread::spawn(move || {
-            // a worker may sleep in Atomics.wait, and terminate() has to end that sleep
-            crate::shared_bytes::allow_blocking(worker_termination_flag.clone());
-            let document = match Document::parse("<html><body></body></html>") {
-                Ok(document) => Rc::new(RefCell::new(document)),
-                Err(error) => {
-                    let _ = event_sender.try_send(WorkerEvent::Error(error.to_string()));
-                    return;
-                }
-            };
-            let worker_provider = worker_resource_sender.map(|sender| {
-                Rc::new(WorkerResourceProvider { sender }) as Rc<dyn ResourceProvider>
-            });
-            let mut runtime = ScriptRuntime::with_context(
-                document,
-                Some(resources),
-                worker_provider,
-                Some(worker_url.clone()),
-                None,
-                None,
-                None,
-            );
-            runtime.worker_sender = Some(event_sender.clone());
-            runtime.worker_script_type = Some(worker_type);
-            runtime.set_web_mode(web_mode);
-            runtime.enter_worker_files(files);
-            runtime.global.borrow_mut().values.remove("print");
-            runtime
-                .global
-                .borrow_mut()
-                .values
-                .insert("self".to_string(), Value::Window);
-            runtime.global.borrow_mut().values.insert(
-                "postMessage".to_string(),
-                Value::builtin(Builtin::WorkerGlobalPostMessage(event_sender.clone())),
-            );
-            runtime
-                .global
-                .borrow_mut()
-                .values
-                .insert("globalThis".to_string(), Value::Window);
-            if matches!(worker_type, WorkerScriptType::Classic) {
-                runtime.global.borrow_mut().values.insert(
-                    "importScripts".to_string(),
-                    Value::builtin(Builtin::WorkerGlobalImportScripts),
-                );
-            }
-            let startup = match worker_type {
-                WorkerScriptType::Classic => runtime.execute(&source),
-                WorkerScriptType::Module => {
-                    let loader_resources = runtime.resources.clone().unwrap_or_default();
-                    let loader_provider = runtime.resource_provider.clone();
-                    // a worker script arrives without a policy header, so it runs under none
-                    let mut loader = ModuleLoader {
-                        resources: &loader_resources,
-                        provider: loader_provider.as_deref(),
-                        policies: &Policies::default(),
-                        page: runtime.cors_page(),
-                        failed: false,
-                    };
-                    runtime
-                        .execute_module(&source, worker_url.clone(), &mut loader)
-                        .map(|_| ())
-                }
-            };
-            if let Err(error) = startup {
-                let _ = event_sender.try_send(WorkerEvent::Error(error.message));
-                return;
-            }
-            while !worker_termination_flag.load(Ordering::Acquire) {
-                // a waitAsync promise settles from another thread's notify, which sends no
-                // message, so a worker holding one looks for it between short waits
-                let command = if runtime.async_waits.is_empty() {
-                    command_receiver
-                        .recv()
-                        .map_err(|_| RecvTimeoutError::Disconnected)
-                } else {
-                    command_receiver.recv_timeout(ASYNC_WAIT_POLL)
-                };
-                let command = match command {
-                    Ok(command) => command,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if runtime.settle_async_waits() > 0
-                            && let Err(error) = runtime.drain_microtasks()
-                        {
-                            let _ = event_sender.try_send(WorkerEvent::Error(error.message));
-                        }
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
-                match command {
-                    WorkerCommand::Terminate => break,
-                    WorkerCommand::Message(message) => {
-                        if worker_termination_flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let data = match message.into_value() {
-                            Ok(data) => data,
-                            Err(error) => {
-                                let _ = event_sender.try_send(WorkerEvent::Error(error.message));
-                                continue;
-                            }
-                        };
-                        let fields = HostEventFields {
-                            value: Some(data),
-                            ..HostEventFields::default()
-                        };
-                        // listener errors reach the parent through report_exception
-                        if let Err(error) = runtime.fire(ListenerTarget::Window, "message", fields)
-                        {
-                            let _ = event_sender.try_send(WorkerEvent::Error(error.message));
-                            continue;
-                        }
-                        if let Err(error) = runtime.drain_microtasks() {
-                            let _ = event_sender.try_send(WorkerEvent::Error(error.message));
-                        }
-                    }
-                }
-            }
-        });
-        let worker = Rc::new(RefCell::new(WorkerData {
-            url,
-            name,
-            command_sender,
-            event_receiver,
-            onmessage: None,
-            onerror: None,
-            listeners: Vec::new(),
-            terminated: false,
-            termination_flag,
-            overrides: HashMap::default(),
-        }));
-        self.workers.push(worker.clone());
-        Ok(Value::Worker(worker))
-    }
-
     pub fn pump(&mut self) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let processed = self.pump_workers()?
@@ -7850,93 +7396,6 @@ impl ScriptRuntime {
             + self.settle_async_waits();
         self.drain_microtasks()?;
         Ok(processed)
-    }
-
-    fn pump_worker_resource_requests(&mut self) -> Result<(), ScriptError> {
-        let Some(receiver) = self.worker_resource_receiver.as_ref() else {
-            return Ok(());
-        };
-        loop {
-            let request = match receiver.try_recv() {
-                Ok(request) => request,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            };
-            let response = self
-                .resource_provider
-                .as_ref()
-                .map_or(Ok(None), |provider| {
-                    provider.provide_response(&request.request)
-                });
-            let _ = request.reply.send(response);
-        }
-        Ok(())
-    }
-
-    fn pump_workers(&mut self) -> Result<usize, ScriptError> {
-        self.pump_worker_resource_requests()?;
-        let workers = self.workers.clone();
-        let mut processed = 0;
-        for worker in workers {
-            loop {
-                let event = match worker.borrow_mut().event_receiver.try_recv() {
-                    Ok(event) => event,
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                };
-                processed += 1;
-                match event {
-                    WorkerEvent::Message(message) => {
-                        let data = message.into_value()?;
-                        let fields = HostEventFields {
-                            value: Some(data),
-                            ..HostEventFields::default()
-                        };
-                        self.fire_worker_event(&worker, "message", fields)?;
-                    }
-                    WorkerEvent::Error(message) => {
-                        let fields = HostEventFields {
-                            message: Some(message),
-                            ..HostEventFields::default()
-                        };
-                        self.fire_worker_event(&worker, "error", fields)?;
-                    }
-                }
-            }
-        }
-        self.pump_worker_resource_requests()?;
-        Ok(processed)
-    }
-
-    // a message or error event at a Worker object, which keeps its own listener list
-    fn fire_worker_event(
-        &mut self,
-        worker: &WorkerHandle,
-        event_type: &str,
-        fields: HostEventFields,
-    ) -> Result<(), ScriptError> {
-        let callbacks = {
-            let mut worker_data = worker.borrow_mut();
-            let mut callbacks = worker_data
-                .listeners
-                .iter()
-                .filter(|listener| listener.event == event_type)
-                .map(|listener| listener.callback.clone())
-                .collect::<Vec<_>>();
-            worker_data
-                .listeners
-                .retain(|listener| !(listener.event == event_type && listener.once));
-            let handler = if event_type == "message" {
-                &worker_data.onmessage
-            } else {
-                &worker_data.onerror
-            };
-            callbacks.extend(handler.clone());
-            callbacks
-        };
-        if callbacks.is_empty() {
-            return Ok(());
-        }
-        let event = self.host_event(event_type, fields);
-        self.deliver(&event, Value::Worker(worker.clone()), callbacks)
     }
 
     fn element_node_name_js(&self, handle: &ElementHandle) -> JsStr {
@@ -10174,7 +9633,6 @@ impl ScriptRuntime {
             }),
             Value::ResponseConstructor => self.construct_response(arguments),
             Value::AbortControllerConstructor => Ok(self.construct_abort_controller()),
-            Value::WorkerConstructor => self.construct_worker(arguments),
             _ => Err(runtime_error("value is not callable")),
         }
     }
@@ -10839,15 +10297,12 @@ impl ScriptRuntime {
             | Builtin::NumberIsFinite
             | Builtin::ArrayIsArray
             | Builtin::WebAssemblyInstantiate
-            | Builtin::WebAssemblyFunction(_)
-            | Builtin::WorkerGlobalImportScripts) => {
+            | Builtin::WebAssemblyFunction(_)) => {
                 self.call_builtin_document_wasm(builtin, arguments)
             }
-            builtin @ (Builtin::WorkerAddEventListener(_)
-            | Builtin::WorkerRemoveEventListener(_)
-            | Builtin::WorkerPostMessage(_)
-            | Builtin::WorkerTerminate(_)
-            | Builtin::WorkerGlobalPostMessage(_)
+            builtin @ (Builtin::WorkerGlobalPostMessage
+            | Builtin::WorkerGlobalClose
+            | Builtin::WorkerGlobalImportScripts
             | Builtin::WindowScrollTo
             | Builtin::WindowScrollBy
             | Builtin::WindowOpen
@@ -11268,51 +10723,6 @@ impl ScriptRuntime {
                     .map(|value| Value::Number(value as f64))
                     .unwrap_or(Value::Undefined))
             }
-            Builtin::WorkerGlobalImportScripts => {
-                if !matches!(self.worker_script_type, Some(WorkerScriptType::Classic)) {
-                    return Err(runtime_error(
-                        "importScripts is only available in classic Workers",
-                    ));
-                }
-                let base_url = self
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| self.location.borrow().clone());
-                for argument in arguments {
-                    let url = base_url
-                        .resolve(&argument.string_value())
-                        .map_err(|error| runtime_error(error.to_string()))?;
-                    let resources = self.resources.clone().unwrap_or_default();
-                    let provider = self.resource_provider.clone();
-                    let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?
-                        .ok_or_else(|| {
-                            runtime_error(format!(
-                                "imported worker script {} was not found",
-                                url.path()
-                            ))
-                        })?;
-                    if !is_javascript(&resource) {
-                        return Err(runtime_error(format!(
-                            "imported worker script {} has unsupported MIME type {}",
-                            url.path(),
-                            resource.mime_type()
-                        )));
-                    }
-                    if resource.body().len() > MAX_WORKER_SOURCE_BYTES {
-                        return Err(runtime_error(format!(
-                            "imported worker script exceeds {WORKER_SOURCE_LIMIT}"
-                        )));
-                    }
-                    let source = String::from_utf8(resource.body().to_vec()).map_err(|_| {
-                        runtime_error(format!(
-                            "imported worker script {} is not UTF-8",
-                            url.path()
-                        ))
-                    })?;
-                    self.execute(&source)?;
-                }
-                Ok(Value::Undefined)
-            }
             _ => unreachable!(),
         }
     }
@@ -11324,97 +10734,10 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         match builtin {
-            Builtin::WorkerAddEventListener(worker) => {
-                let event = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                let options = listener_options(&arguments)?;
-                if !is_callable(&callback.resolve()) {
-                    return Err(runtime_error("Worker event listener must be a function"));
-                }
-                if options
-                    .signal
-                    .as_ref()
-                    .is_some_and(|signal| signal.borrow().aborted)
-                {
-                    return Ok(Value::Undefined);
-                }
-                let mut worker = worker.borrow_mut();
-                if !worker
-                    .listeners
-                    .iter()
-                    .any(|listener| event_listener_matches(listener, &event, &callback))
-                {
-                    worker.listeners.push(WorkerListener {
-                        event,
-                        callback,
-                        once: options.once,
-                        signal: options.signal,
-                    });
-                }
-                Ok(Value::Undefined)
-            }
-            Builtin::WorkerRemoveEventListener(worker) => {
-                let event = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                if !is_callable(&callback.resolve()) {
-                    return Err(runtime_error("Worker event listener must be a function"));
-                }
-                worker
-                    .borrow_mut()
-                    .listeners
-                    .retain(|listener| !event_listener_matches(listener, &event, &callback));
-                Ok(Value::Undefined)
-            }
-            Builtin::WorkerPostMessage(worker) => {
-                let transferred = self.transfer_buffers(arguments.get(1), false)?;
-                let message = clone_payload(
-                    arguments.first().unwrap_or(&Value::Undefined),
-                    MAX_CLONE_BYTES,
-                )?;
-                let worker = worker.borrow();
-                if worker.terminated {
-                    return Err(runtime_error("Worker has been terminated"));
-                }
-                worker
-                    .command_sender
-                    .try_send(WorkerCommand::Message(message))
-                    .map_err(|error| match error {
-                        TrySendError::Full(_) => runtime_error("Worker message queue is full"),
-                        TrySendError::Disconnected(_) => runtime_error("Worker is unavailable"),
-                    })?;
-                detach_buffers(transferred);
-                Ok(Value::Undefined)
-            }
-            Builtin::WorkerTerminate(worker) => {
-                let mut worker = worker.borrow_mut();
-                if !worker.terminated {
-                    worker.termination_flag.store(true, Ordering::Release);
-                    let _ = worker.command_sender.try_send(WorkerCommand::Terminate);
-                    worker.terminated = true;
-                }
-                Ok(Value::Undefined)
-            }
-            Builtin::WorkerGlobalPostMessage(sender) => {
-                let transferred = self.transfer_buffers(arguments.get(1), false)?;
-                let message = clone_payload(
-                    arguments.first().unwrap_or(&Value::Undefined),
-                    MAX_CLONE_BYTES,
-                )?;
-                sender
-                    .try_send(WorkerEvent::Message(message))
-                    .map_err(|error| match error {
-                        TrySendError::Full(_) => runtime_error("Worker message queue is full"),
-                        TrySendError::Disconnected(_) => runtime_error("Worker is unavailable"),
-                    })?;
-                detach_buffers(transferred);
+            Builtin::WorkerGlobalImportScripts => self.import_scripts(&arguments),
+            Builtin::WorkerGlobalPostMessage => self.post_to_parent(&arguments),
+            Builtin::WorkerGlobalClose => {
+                self.worker_closing = true;
                 Ok(Value::Undefined)
             }
             Builtin::WindowScrollTo => {
@@ -14732,7 +14055,6 @@ impl Value {
             Self::FileList(list) => Self::FileList(list.clone()),
             Self::AbortController(controller) => Self::AbortController(controller.clone()),
             Self::AbortSignal(signal) => Self::AbortSignal(signal.clone()),
-            Self::Worker(worker) => Self::Worker(worker.clone()),
             Self::WebAssemblyNamespace => Self::WebAssemblyNamespace,
             Self::Request(request) => Self::Request(request.clone()),
             Self::HeadersConstructor => Self::HeadersConstructor,
@@ -14741,7 +14063,6 @@ impl Value {
             Self::BlobConstructor => Self::BlobConstructor,
             Self::FileConstructor => Self::FileConstructor,
             Self::AbortControllerConstructor => Self::AbortControllerConstructor,
-            Self::WorkerConstructor => Self::WorkerConstructor,
             Self::CacheStorage(storage) => Self::CacheStorage(storage.clone()),
             Self::Cache(cache) => Self::Cache(cache.clone()),
             Self::VmIterator(iterator) => Self::VmIterator(iterator.clone()),
@@ -14877,7 +14198,6 @@ impl Value {
             Self::FileList(_) => "[object FileList]".to_string(),
             Self::AbortController(_) => "[object AbortController]".to_string(),
             Self::AbortSignal(_) => "[object AbortSignal]".to_string(),
-            Self::Worker(_) => "[object Worker]".to_string(),
             Self::WebAssemblyNamespace => "[object WebAssembly]".to_string(),
             Self::ResponseConstructor => "[function Response]".to_string(),
             Self::RequestConstructor => "[function Request]".to_string(),
@@ -14886,7 +14206,6 @@ impl Value {
             Self::BlobConstructor => "[function Blob]".to_string(),
             Self::FileConstructor => "[function File]".to_string(),
             Self::AbortControllerConstructor => "[function AbortController]".to_string(),
-            Self::WorkerConstructor => "[function Worker]".to_string(),
             Self::VmIterator(_) | Self::ArrayIter(_) => "[object Iterator]".to_string(),
             Self::Builtin(_) => "function () { [native code] }".to_string(),
         }
@@ -17269,7 +16588,6 @@ fn normalize_blob_type(value: &str) -> String {
 }
 
 const MAX_TYPED_ARRAY_BYTES: usize = 16 * 1024 * 1024;
-const ASYNC_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 fn enumerable_object_properties(value: Value) -> Result<Vec<(String, Value)>, ScriptError> {
     let properties = match value.resolve() {
@@ -18456,7 +17774,6 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::FileList(_)
         | Value::AbortController(_)
         | Value::AbortSignal(_)
-        | Value::Worker(_)
         | Value::WebAssemblyNamespace
         | Value::Error(_) => "object",
         Value::Bool(_) => "boolean",
@@ -18474,8 +17791,7 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::FormDataConstructor
         | Value::BlobConstructor
         | Value::FileConstructor
-        | Value::AbortControllerConstructor
-        | Value::WorkerConstructor => "function",
+        | Value::AbortControllerConstructor => "function",
     }
 }
 
@@ -19110,7 +18426,6 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         | (Value::BlobConstructor, Value::BlobConstructor)
         | (Value::FileConstructor, Value::FileConstructor)
         | (Value::AbortControllerConstructor, Value::AbortControllerConstructor)
-        | (Value::WorkerConstructor, Value::WorkerConstructor)
         | (Value::Clipboard, Value::Clipboard)
         | (Value::Crypto, Value::Crypto)
         | (Value::SubtleCrypto, Value::SubtleCrypto) => true,
@@ -19134,52 +18449,12 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::NodeList(left), Value::NodeList(right)) => Rc::ptr_eq(left, right),
         (Value::AbortController(left), Value::AbortController(right)) => Rc::ptr_eq(left, right),
         (Value::AbortSignal(left), Value::AbortSignal(right)) => Rc::ptr_eq(left, right),
-        (Value::Worker(left), Value::Worker(right)) => Rc::ptr_eq(left, right),
         (Value::Bytes(left), Value::Bytes(right)) => Rc::ptr_eq(left, right),
         (Value::TypedArray(left), Value::TypedArray(right)) => Rc::ptr_eq(left, right),
         (Value::Request(left), Value::Request(right)) => Rc::ptr_eq(left, right),
         (Value::Headers(left), Value::Headers(right)) => Rc::ptr_eq(left, right),
         _ => false,
     }
-}
-
-fn event_listener_matches(listener: &WorkerListener, event: &str, callback: &Value) -> bool {
-    listener.event == event && values_equal(&listener.callback, callback)
-}
-
-fn listener_options(arguments: &[Value]) -> Result<ListenerOptions, ScriptError> {
-    let Some(options) = arguments.get(2).map(Value::resolve) else {
-        return Ok(ListenerOptions::default());
-    };
-    match options {
-        Value::Undefined | Value::Null | Value::Bool(_) => Ok(ListenerOptions::default()),
-        Value::Object(options) => {
-            let options = options.borrow();
-            let signal = match options.get("signal").map(Value::resolve) {
-                None | Some(Value::Undefined) | Some(Value::Null) => None,
-                Some(Value::AbortSignal(signal)) => Some(signal),
-                Some(_) => {
-                    return Err(runtime_error(
-                        "event listener signal must be an AbortSignal",
-                    ));
-                }
-            };
-            Ok(ListenerOptions {
-                once: options.get("once").is_some_and(Value::truthy),
-                signal,
-            })
-        }
-        _ => Err(runtime_error(
-            "event listener options must be an object or boolean",
-        )),
-    }
-}
-
-fn listener_uses_signal(listener: &WorkerListener, signal: &AbortSignalHandle) -> bool {
-    listener
-        .signal
-        .as_ref()
-        .is_some_and(|candidate| Rc::ptr_eq(candidate, signal))
 }
 
 fn iterator_value(values: Vec<Value>) -> Value {
@@ -19665,10 +18940,10 @@ impl ScriptRuntime {
             test262_module_source: _,
             import_metas: _,
             workers: _,
+            worker_calls: _,
             worker_sender: _,
             worker_script_type: _,
-            worker_resource_sender: _,
-            worker_resource_receiver: _,
+            worker_closing: _,
             node_handles: _,
             window_names: _,
             step_limit: _,
@@ -19940,9 +19215,6 @@ impl ScriptRuntime {
         for meta in self.import_metas.values() {
             tracer.mark_object(meta.clone());
         }
-        for worker in &self.workers {
-            tracer.trace_worker(worker);
-        }
         for handle in self.node_handles.borrow().values() {
             tracer.mark_object(handle.object.clone());
         }
@@ -19957,11 +19229,7 @@ impl Drop for ScriptRuntime {
     fn drop(&mut self) {
         // a worker asleep in Atomics.wait hears nothing but its flag, so no page may go
         // away and leave one waiting
-        for worker in &self.workers {
-            if let Ok(worker) = worker.try_borrow() {
-                worker.termination_flag.store(true, Ordering::Release);
-            }
-        }
+        self.workers.clear();
         #[cfg(all(
             target_arch = "x86_64",
             any(target_os = "windows", target_os = "linux")
@@ -30116,7 +29384,7 @@ mod tests {
             .execute(
                 r#"
                 const status = document.getElementById("status");
-                const worker = new Worker("/worker.js", { name: "echo" });
+                const worker = new Worker("/worker.js");
                 const blockedController = new AbortController();
                 worker.addEventListener("message", () => { status.textContent = "blocked"; }, {
                   signal: blockedController.signal
@@ -30125,7 +29393,7 @@ mod tests {
                 let messages = 0;
                 worker.addEventListener("message", (event) => {
                   messages = messages + 1;
-                  status.textContent = worker.name + "|" + event.data.kind + "|" + event.data.text + "|" +
+                  status.textContent = event.data.kind + "|" + event.data.text + "|" +
                     event.data.byte + "|" + event.data.type + "|" + messages;
                 }, { once: true });
                 worker.postMessage({
@@ -30157,7 +29425,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("echo|greeting|hello!|4|text/plain|1")
+            Some("greeting|hello!|4|text/plain|1")
         );
     }
 
@@ -30218,9 +29486,9 @@ mod tests {
                 const worker = new Worker(url);
                 URL.revokeObjectURL(url);
                 worker.onmessage = (event) => { status.textContent = event.data; };
-                let gone = "";
-                try { new Worker(url); } catch (error) { gone = String(error.message).includes("was not found"); }
-                document.getElementById("gone").textContent = gone;
+                new Worker(url).onerror = (event) => {
+                    document.getElementById("gone").textContent = String(event);
+                };
                 const unset = worker.onmessageerror;
                 worker.onmessageerror = () => {};
                 worker.tag = 1;
@@ -30231,8 +29499,10 @@ mod tests {
                 "#,
             )
             .expect("a worker from a blob should start");
+        let mut processed = 0;
         for _ in 0..5000 {
-            if runtime.pump().expect("worker pump should execute") > 0 {
+            processed += runtime.pump().expect("worker pump should execute");
+            if processed == 2 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -30245,7 +29515,7 @@ mod tests {
         let gone = document.borrow().find_element_by_id("gone").unwrap();
         assert_eq!(
             document.borrow().element_text_content(gone).as_deref(),
-            Some("true")
+            Some("[object Event]")
         );
         let kept = document.borrow().find_element_by_id("kept").unwrap();
         assert_eq!(
@@ -30473,18 +29743,20 @@ mod tests {
             .execute(r#"new Worker("/worker.js", { type: "shared" });"#)
             .expect_err("unknown worker types should be rejected");
         assert!(
-            type_error
-                .message
-                .contains("unsupported Worker script type shared")
+            type_error.message.contains(
+                "The provided value 'shared' is not a valid enum value of type WorkerType."
+            )
         );
-        let missing_error = runtime
+        runtime
             .execute(r#"new Worker("/missing.js");"#)
-            .expect_err("missing packaged workers should be rejected");
-        assert!(
-            missing_error
-                .message
-                .contains("worker script /missing.js was not found")
-        );
+            .expect("a missing script is reported once it was looked for");
+        for _ in 0..5000 {
+            if runtime.pump().expect("worker pump should execute") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(runtime.logs(), ["worker script /missing.js was not found"]);
     }
 
     #[test]
@@ -30572,12 +29844,12 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("missingWorkerGlobal is not defined")
+            Some("Uncaught ReferenceError: missingWorkerGlobal is not defined")
         );
     }
 
     #[test]
-    fn worker_terminate_closes_the_page_message_endpoint() {
+    fn a_terminated_worker_ignores_messages() {
         let document = document("<p id='status'>idle</p>");
         let mut resources = ResourceBundle::default();
         resources
@@ -30595,21 +29867,17 @@ mod tests {
                 const status = document.getElementById("status");
                 const worker = new Worker("/idle-worker.js");
                 worker.terminate();
-                try {
-                  worker.postMessage("ignored");
-                } catch (error) {
-                  status.textContent = error;
-                }
+                status.textContent = String(worker.postMessage("ignored"));
                 "#,
             )
-            .expect("terminated worker should report a synchronous send error");
+            .expect("posting to a terminated worker should do nothing");
         let status = document
             .borrow()
             .find_element_by_id("status")
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("TypeError: Worker has been terminated")
+            Some("undefined")
         );
     }
 

@@ -840,6 +840,8 @@ pub(super) struct HostEventFields {
     pub(super) state: Option<Value>,
     pub(super) message: Option<String>,
     pub(super) error: Option<Value>,
+    // where an ErrorEvent's error was thrown
+    pub(super) place: Option<super::debugger::Place>,
     pub(super) related_target: Option<Value>,
     // a MessageEvent's origin and source
     pub(super) origin: Option<String>,
@@ -1058,6 +1060,11 @@ impl ScriptRuntime {
             }
             if let Some(error) = fields.error {
                 set(if rejection { "reason" } else { "error" }, error);
+            }
+            if let Some(place) = fields.place {
+                set("filename", Value::String(place.url.into()));
+                set("lineno", Value::Number(place.line as f64));
+                set("colno", Value::Number(place.column as f64));
             }
             if let Some(related) = fields.related_target {
                 set("relatedTarget", related);
@@ -2246,14 +2253,20 @@ impl ScriptRuntime {
 
     // the error event at the global object for an uncaught exception; true when script
     // canceled it, which keeps it out of the console
-    pub(super) fn report_error_event(&mut self, text: &str, error: Value) -> bool {
+    pub(super) fn report_error_event(
+        &mut self,
+        message: String,
+        error: Value,
+        place: super::debugger::Place,
+    ) -> bool {
         if self.reporting_error || self.interrupted {
             return false;
         }
         self.reporting_error = true;
         let fields = HostEventFields {
-            message: Some(format!("Uncaught {text}")),
+            message: Some(message),
             error: Some(error),
+            place: Some(place),
             ..HostEventFields::default()
         };
         let dispatch = self.fire(ListenerTarget::Window, "error", fields);
@@ -2261,8 +2274,8 @@ impl ScriptRuntime {
         dispatch.is_ok_and(|dispatch| dispatch.default_prevented)
     }
 
-    // an event at a target outside the node tree, such as a Worker or an AbortSignal, which
-    // keeps its own callbacks
+    // an event at a target outside the node tree, such as an AbortSignal, which keeps
+    // its own callbacks
     pub(super) fn deliver(
         &mut self,
         event: &Rc<EventRecord>,

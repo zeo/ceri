@@ -171,7 +171,7 @@ pub(super) fn handler_key(event: &str) -> String {
 }
 
 impl ScriptRuntime {
-    fn implements(&self, value: &Value, interface: &str) -> bool {
+    pub(super) fn implements(&self, value: &Value, interface: &str) -> bool {
         let wanted = &self.intrinsics.handlers[interface];
         let mut prototype = self.prototype_of(value);
         while let Some(current) = prototype {

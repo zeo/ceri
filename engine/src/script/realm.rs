@@ -164,6 +164,8 @@ pub(super) enum Native {
     SocketConstructor,
     Source(super::eventsource::SourceMember),
     SourceConstructor,
+    Worker(super::workers::WorkerMember),
+    WorkerConstructor,
     // an event source that lost its connection tries again
     SourceReconnect(u32),
     Notice(super::notifications::NoticeMember),
@@ -347,6 +349,7 @@ impl Native {
                 | Native::XhrConstructor
                 | Native::SocketConstructor
                 | Native::SourceConstructor
+                | Native::WorkerConstructor
                 | Native::NoticeConstructor
                 | Native::ChannelConstructor
                 | Native::WatcherConstructor
@@ -534,7 +537,6 @@ const HOST_CLASSES: &[(&str, Option<&str>)] = &[
     ("Blob", None),
     ("File", Some("Blob")),
     ("AbortController", None),
-    ("Worker", None),
 ];
 
 // the methods a prototype hands out for calls through it, which go to the object itself
@@ -581,7 +583,6 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     ("AbortController", &[("abort", 0)]),
-    ("Worker", &[("postMessage", 1), ("terminate", 0)]),
     (
         "Request",
         &[
@@ -802,6 +803,7 @@ pub(super) struct Intrinsics {
     pub(super) xhr: super::xhr::XhrInterfaces,
     pub(super) sockets: super::sockets::SocketInterfaces,
     pub(super) event_sources: super::eventsource::SourceInterfaces,
+    pub(super) workers: super::workers::WorkerInterfaces,
     pub(super) notices: super::notifications::NoticeInterfaces,
     pub(super) channels: super::broadcast::ChannelInterfaces,
     pub(super) watchers: super::close_watchers::WatcherInterfaces,
@@ -1289,6 +1291,7 @@ struct DomWebApiIntrinsics {
     observers: super::observers::ObserverInterfaces,
     xhr: super::xhr::XhrInterfaces,
     sockets: super::sockets::SocketInterfaces,
+    workers: super::workers::WorkerInterfaces,
     event_sources: super::eventsource::SourceInterfaces,
     notices: super::notifications::NoticeInterfaces,
     channels: super::broadcast::ChannelInterfaces,
@@ -2885,8 +2888,7 @@ fn init_intl_and_hosts(
             "FormData" => Value::FormDataConstructor,
             "Blob" => Value::BlobConstructor,
             "File" => Value::FileConstructor,
-            "AbortController" => Value::AbortControllerConstructor,
-            _ => Value::WorkerConstructor,
+            _ => Value::AbortControllerConstructor,
         };
         build.value(&proto, "constructor", constructor);
         hosts.insert(interface, proto);
@@ -3045,6 +3047,7 @@ fn init_dom_web_apis(
     let xhr = super::xhr::create(build, &dom.prototype("EventTarget"), globals);
     let sockets = super::sockets::create(build, &dom.prototype("EventTarget"), globals);
     let event_sources = super::eventsource::create(build, &dom.prototype("EventTarget"), globals);
+    let workers = super::workers::create(build, &dom.prototype("EventTarget"), globals);
     let notices = super::notifications::create(build, &dom.prototype("EventTarget"), globals);
     let channels = super::broadcast::create(build, &dom.prototype("EventTarget"), globals);
     let watchers = super::close_watchers::create(build, &dom.prototype("EventTarget"), globals);
@@ -3074,6 +3077,7 @@ fn init_dom_web_apis(
         xhr,
         sockets,
         event_sources,
+        workers,
         notices,
         channels,
         watchers,
@@ -3386,6 +3390,7 @@ fn create_intrinsics_inner(
         xhr: dom_web.xhr,
         sockets: dom_web.sockets,
         event_sources: dom_web.event_sources,
+        workers: dom_web.workers,
         notices: dom_web.notices,
         channels: dom_web.channels,
         watchers: dom_web.watchers,
@@ -4952,6 +4957,7 @@ impl ScriptRuntime {
             }
             Native::FetchAbort(id) => self.abort_fetch(*id),
             Native::Source(member) => self.call_source(*member, this),
+            Native::Worker(member) => self.call_worker(*member, this, arguments),
             Native::SourceReconnect(id) => self.reconnect_source(*id),
             Native::HostCreateRealm
             | Native::HostEvalScript(_)
@@ -6443,6 +6449,7 @@ impl ScriptRuntime {
             | Native::EffectConstructor
             | Native::ClipboardItemConstructor
             | Native::SourceConstructor
+            | Native::WorkerConstructor
             | Native::ReportError
             | Native::DomExceptionConstructor
             | Native::RectConstructor(_)
@@ -6714,6 +6721,9 @@ impl ScriptRuntime {
             )),
             Native::SourceConstructor => Err(self.type_error(
                 "Failed to construct 'EventSource': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
+            Native::WorkerConstructor => Err(self.type_error(
+                "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
             Native::ReportError => {
                 let error = self.throw_value(first);
@@ -7187,6 +7197,7 @@ impl ScriptRuntime {
             Native::XhrConstructor => self.construct_xhr(new_target),
             Native::SocketConstructor => self.construct_socket(arguments, new_target),
             Native::SourceConstructor => self.construct_source(arguments, new_target),
+            Native::WorkerConstructor => self.construct_worker(arguments, new_target),
             Native::NoticeConstructor => self.construct_notice(arguments, new_target),
             Native::ChannelConstructor => self.construct_channel(arguments, new_target),
             Native::WatcherConstructor => self.construct_watcher(arguments, new_target),

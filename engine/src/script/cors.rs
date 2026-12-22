@@ -967,8 +967,6 @@ mod tests {
             show("changed", fetch("/x", { integrity: digest.replace("Iw2", "Iw3") }));
             try { new Worker("https://other.example/w.js"); console.log("worker ran"); }
             catch (e) { console.log("worker", e.message.includes("cannot be accessed")); }
-            try { new Worker("/moved.js", { credentials: "omit" }); console.log("moved ran"); }
-            catch (e) { console.log("moved", e.message.includes("same-origin")); }
             const blob = URL.createObjectURL(new Blob(["b"], { type: "text/plain" }));
             const gone = URL.createObjectURL(new Blob(["g"]));
             URL.revokeObjectURL(gone);
@@ -998,12 +996,34 @@ mod tests {
                 "kind text/html",
                 "made at https://page.example",
                 "module refused",
-                "moved true",
                 "posted TypeError Failed to fetch",
                 "type text/plain;charset=x data:;charset=x;base64,ZA==",
                 "whole basic 200 body 1 2 null",
                 "worker true",
             ]
+        );
+    }
+
+    #[test]
+    fn a_worker_script_moved_to_another_origin_never_runs() {
+        let (mut runtime, sent) = page();
+        runtime
+            .execute(r#"new Worker("/moved.js").onerror = (e) => console.log("moved", e.type);"#)
+            .expect("script");
+        for _ in 0..5000 {
+            if runtime.pump().expect("pump") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            runtime.logs().last().map(String::as_str),
+            Some("moved error")
+        );
+        assert!(
+            sent.borrow()
+                .iter()
+                .all(|request| request.url().origin() == "https://page.example")
         );
     }
 

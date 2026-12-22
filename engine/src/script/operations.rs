@@ -104,8 +104,7 @@ pub(super) fn is_callable(value: &Value) -> bool {
         | Value::FormDataConstructor
         | Value::BlobConstructor
         | Value::FileConstructor
-        | Value::AbortControllerConstructor
-        | Value::WorkerConstructor => true,
+        | Value::AbortControllerConstructor => true,
         _ => false,
     }
 }
@@ -1252,7 +1251,6 @@ impl ScriptRuntime {
             Value::Blob(_) => intrinsics.hosts["Blob"].clone(),
             Value::File(_) => intrinsics.hosts["File"].clone(),
             Value::AbortController(_) => intrinsics.hosts["AbortController"].clone(),
-            Value::Worker(_) => intrinsics.hosts["Worker"].clone(),
             Value::Response(_) => intrinsics.hosts["Response"].clone(),
             value if is_callable(value) => intrinsics.function_prototype.clone(),
             _ => intrinsics.object_prototype.clone(),
@@ -1981,7 +1979,7 @@ impl ScriptRuntime {
             return Ok(());
         }
         let host_property = key == "location"
-            || (self.worker_sender.is_some() && matches!(key, "onmessage" | "onerror"));
+            || (self.worker_sender.is_some() && super::workers::is_worker_handler(key));
         if host_property {
             return self.assign_member(Value::Window, key, value);
         }
@@ -4056,7 +4054,7 @@ impl ScriptRuntime {
         if name == "location" {
             return self.request_location_navigation(value.string_value(), false);
         }
-        if self.worker_sender.is_some() && matches!(name, "onmessage" | "onerror") {
+        if self.worker_sender.is_some() && super::workers::is_worker_handler(name) {
             return self.assign_member(Value::Window, name, value);
         }
         // an event handler holds a callable object or nothing
@@ -4724,7 +4722,6 @@ fn host_instance_of(value: &Value, constructor: &Value) -> bool {
                 Value::File(_),
                 Value::FileConstructor | Value::BlobConstructor
             )
-            | (Value::Worker(_), Value::WorkerConstructor)
             | (Value::Response(_), Value::ResponseConstructor)
             | (Value::Request(_), Value::RequestConstructor)
             | (Value::Headers(_), Value::HeadersConstructor)

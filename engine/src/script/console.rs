@@ -490,18 +490,21 @@ impl ScriptRuntime {
     // an uncaught error from a task: the global error event goes first, and unless script
     // cancels it the error reaches the console and, in a worker, the parent's Worker object
     pub(super) fn report_exception(&mut self, error: ScriptError) {
-        let message = error.message.clone();
         let value = self.take_thrown(error);
         let frames = self.take_thrown_frames(&value);
         let text = self.inspect(&value, 0, &mut Vec::new());
-        if self.report_error_event(&text, value.clone()) {
+        let line = format!("Uncaught {text}");
+        let place = self.thrown_place(&frames);
+        if self.report_error_event(line.clone(), value.clone(), place.clone()) {
             return;
         }
-        if let Some(sender) = &self.worker_sender {
-            let _ = sender.try_send(WorkerEvent::Error(message));
+        if let Some(parent) = &self.worker_sender {
+            parent.send(super::workers::WorkerEvent::Error {
+                message: line.clone(),
+                place,
+            });
         }
         self.exception_record(value, frames);
-        let line = format!("Uncaught {text}");
         self.push_console_entry("error", line.clone());
         self.push_log(line);
     }

@@ -204,6 +204,14 @@ pub(super) struct Snapshot {
     reg_base: Option<usize>,
 }
 
+// a line and column in a script, both counted from one
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Place {
+    pub(super) url: String,
+    pub(super) line: u32,
+    pub(super) column: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Debugger {
     shared: Option<SharedDebug>,
@@ -214,6 +222,8 @@ pub(super) struct Debugger {
     origins: HashMap<usize, Origin>,
     // the last value thrown and not caught since, with the frames it was thrown in
     thrown: Option<(Value, Vec<Site>)>,
+    // where the last script that would not compile went wrong, until it is reported
+    unparsed: Option<Place>,
     // the breakpoints in compiled ops, by the code's address and op index; the code is held so
     // its address stays its own
     resolved: HashMap<(usize, u32), (Rc<Code>, Vec<String>)>,
@@ -414,29 +424,64 @@ impl ScriptRuntime {
             .ok_or_else(|| format!("No script for id: {id}"))
     }
 
+    fn place_of(&self, code: &Code, pc: usize) -> Place {
+        let offset = statement_offset(code, pc);
+        let (url, (line, column)) = match self.debugger.origins.get(&text_address(&code.text)) {
+            Some(origin) => (
+                origin.url.clone(),
+                locate(
+                    &code.text,
+                    &origin.lines,
+                    (origin.line, origin.column),
+                    offset,
+                ),
+            ),
+            // text that is no whole script, an eval's or the Function constructor's
+            None => {
+                let before = &code.text[..offset];
+                (
+                    String::new(),
+                    locate(before, &line_starts(before), (0, 0), offset),
+                )
+            }
+        };
+        Place {
+            url,
+            line: line + 1,
+            column: column + 1,
+        }
+    }
+
+    pub(super) fn note_unparsed(&mut self, source: &str, offset: usize) {
+        let (url, line, column) = self.debugger.origin.clone().unwrap_or_default();
+        let before = source.get(..offset).unwrap_or(source);
+        let (line, column) = locate(before, &line_starts(before), (line, column), before.len());
+        self.debugger.unparsed = Some(Place {
+            url,
+            line: line + 1,
+            column: column + 1,
+        });
+    }
+
+    // where an uncaught value came from, given the frames it was thrown in
+    pub(super) fn thrown_place(&mut self, frames: &[Site]) -> Place {
+        let unparsed = self.debugger.unparsed.take();
+        match frames.first() {
+            Some((code, pc)) => self.place_of(code, *pc),
+            None => unparsed.unwrap_or_else(|| Place {
+                url: self.location.borrow().to_string(),
+                line: 0,
+                column: 0,
+            }),
+        }
+    }
+
     // the running frames innermost first, one line each as v8 writes an error's stack
     pub(super) fn write_stack(&self, stack: &mut String) {
         for frame in self.frames.iter().rev().take(STACK_FRAMES) {
             let code = &frame.code;
-            let offset = statement_offset(code, frame.pc.saturating_sub(1));
-            let (url, (line, column)) = match self.debugger.origins.get(&text_address(&code.text)) {
-                Some(origin) => (
-                    origin.url.as_str(),
-                    locate(
-                        &code.text,
-                        &origin.lines,
-                        (origin.line, origin.column),
-                        offset,
-                    ),
-                ),
-                // text that is no whole script, an eval's or the Function constructor's
-                None => {
-                    let before = &code.text[..offset];
-                    ("", locate(before, &line_starts(before), (0, 0), offset))
-                }
-            };
-            let url = if url.is_empty() { "<anonymous>" } else { url };
-            let (line, column) = (line + 1, column + 1);
+            let Place { url, line, column } = self.place_of(code, frame.pc.saturating_sub(1));
+            let url = if url.is_empty() { "<anonymous>" } else { &url };
             let _ = match code.name.is_empty() {
                 true => write!(stack, "\n    at {url}:{line}:{column}"),
                 false => write!(stack, "\n    at {} ({url}:{line}:{column})", code.name),
