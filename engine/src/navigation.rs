@@ -7,9 +7,11 @@ use crate::layout::{
     ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
 };
 use crate::paint::Canvas;
+use crate::script::cors::ElementLoad;
 use crate::script::{
-    EntryRecord, HistoryState, HostRuntimeInfo, KeyModifiers, LayoutInputs, ModuleSourceLoader,
-    NavigationRequest, ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
+    EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
+    ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData, StorageHandle,
+    ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1112,6 +1114,8 @@ pub enum NavigationError {
     HttpStatus { path: String, status: u16 },
     ResourceNotFound(String),
     ResourceProvider(String),
+    // a load kept from the element that asked for it
+    Refused(String),
     FilePicker(String),
     Clipboard(String),
     Storage(String),
@@ -1179,6 +1183,7 @@ impl fmt::Display for NavigationError {
             Self::ResourceProvider(detail) => {
                 write!(formatter, "resource provider failed: {detail}")
             }
+            Self::Refused(detail) => formatter.write_str(detail),
             Self::FilePicker(detail) => write!(formatter, "file picker failed: {detail}"),
             Self::Clipboard(detail) => write!(formatter, "clipboard failed: {detail}"),
             Self::Storage(detail) => write!(formatter, "storage failed: {detail}"),
@@ -2181,7 +2186,7 @@ impl Browser {
                 &page.document.borrow(),
                 &page.layout_inputs,
                 &base,
-                &|url: &AppUrl| self.load_subresource(url),
+                &|url: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(page_url, url, asks),
             );
         }
         let current = page.layout_inputs.borrow().stylesheet.clone();
@@ -2312,6 +2317,28 @@ impl Browser {
             ));
         };
         Ok(LoadedResource { url, resource })
+    }
+
+    // the origin a page's cors checks run for, which pages of an app have none of
+    fn web_origin(&self, page: &AppUrl) -> Option<String> {
+        self.web_mode.then(|| page.origin().to_string())
+    }
+
+    fn load_sheet_resource(
+        &self,
+        page: &AppUrl,
+        url: &AppUrl,
+        asks: &ElementLoad,
+    ) -> Result<Resource, NavigationError> {
+        load_for_element(
+            &self.resources,
+            self.resource_provider.as_deref(),
+            self.web_origin(page).as_deref(),
+            url,
+            asks,
+            None,
+        )
+        .map(|(_, resource)| resource)
     }
 
     fn load_subresource(&self, url: &AppUrl) -> Result<Resource, NavigationError> {
@@ -2499,7 +2526,8 @@ impl Browser {
             )
         };
         // a stylesheet that fails to load is left out and the page renders without it
-        let load = |url: &AppUrl| self.load_subresource(url);
+        let load =
+            |target: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(&url, target, asks);
         let base = document_base(&url, &document.borrow());
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
@@ -5446,10 +5474,12 @@ impl Browser {
         runtime: &mut ScriptRuntime,
     ) {
         let base = &document_base(page, &runtime.document().borrow());
-        let mut module_loader = PackagedModuleLoader {
+        let mut module_loader = ModuleLoader {
             resources: &self.resources,
             provider: self.resource_provider.as_deref(),
             policies,
+            page: self.web_origin(page),
+            failed: false,
         };
         // modules run after classic scripts, so each kind keeps its own place in the source
         let mut cursors = [0, 0];
@@ -5488,24 +5518,36 @@ impl Browser {
             }
             let classic = matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_));
             runtime.set_current_script(classic.then_some(*node));
-            if let Err(error) =
-                self.execute_script(base, source, element, &mut module_loader, runtime)
-            {
+            let asks = ElementLoad::of(&runtime.document().borrow(), *node);
+            module_loader.failed = false;
+            let outcome =
+                self.execute_script(base, source, element, asks, &mut module_loader, runtime);
+            let mut loaded = matches!(outcome, Ok(true)) && !module_loader.failed;
+            if let Err(error) = outcome {
+                loaded = matches!(error, NavigationError::Script(_));
                 runtime.report(format!("script failed to load: {error}"));
             }
             runtime.set_current_script(None);
             runtime.clear_script_origin();
+            if matches!(
+                source,
+                ScriptSource::External(_) | ScriptSource::ExternalModule(_)
+            ) {
+                runtime.announce_script(*node, loaded);
+            }
         }
     }
 
+    // whether the script was let run
     fn execute_script(
         &self,
         base: &AppUrl,
         source: &ScriptSource,
         element: Initiator,
-        module_loader: &mut PackagedModuleLoader,
+        asks: ElementLoad,
+        module_loader: &mut ModuleLoader,
         runtime: &mut ScriptRuntime,
-    ) -> Result<(), NavigationError> {
+    ) -> Result<bool, NavigationError> {
         let policies = module_loader.policies;
         let check = match source {
             ScriptSource::Inline(text)
@@ -5527,18 +5569,29 @@ impl Browser {
             }
         };
         if !runtime.permits(check) {
-            return Ok(());
+            return Ok(false);
         }
+        let load = |url: &AppUrl, asks: &ElementLoad| {
+            load_for_element(
+                module_loader.resources,
+                module_loader.provider,
+                module_loader.page.as_deref(),
+                url,
+                asks,
+                Some("Script"),
+            )
+        };
         let ran = match source {
             ScriptSource::Inline(source) => runtime.execute_reporting(source),
             ScriptSource::External(reference) => {
                 let (label, resource) = if let Some((mime_type, body)) =
                     crate::image::decode_data_url(reference.trim())
                 {
+                    asks.admit(base, &body).map_err(NavigationError::Refused)?;
                     ("data:".to_string(), Resource::new(mime_type, body))
                 } else {
                     let url = base.resolve(reference)?;
-                    let resource = self.load_subresource(&url)?;
+                    let (_, resource) = load(&url, &asks)?;
                     (url.path().to_string(), resource)
                 };
                 if !is_javascript(&resource) {
@@ -5563,11 +5616,12 @@ impl Browser {
                 let (loaded_url, key, resource) = if let Some((mime_type, body)) =
                     crate::image::decode_data_url(reference.trim())
                 {
+                    asks.admit(base, &body).map_err(NavigationError::Refused)?;
                     let key = Some(reference.trim().to_string());
                     (base.clone(), key, Resource::new(mime_type, body))
                 } else {
                     let url = base.resolve(reference)?;
-                    let LoadedResource { url, resource } = self.load_subresource_with_url(&url)?;
+                    let (url, resource) = load(&url, &asks.module())?;
                     (url, None, resource)
                 };
                 if !is_javascript(&resource) {
@@ -5581,7 +5635,8 @@ impl Browser {
                 runtime.execute_module_reporting(&source, loaded_url, key, module_loader)
             }
         };
-        ran.map_err(|error| NavigationError::Script(error.to_string()))
+        ran.map(|()| true)
+            .map_err(|error| NavigationError::Script(error.to_string()))
     }
 
     fn install_error_page(&mut self, url: &AppUrl, status: u16, detail: &str) {
@@ -5622,62 +5677,122 @@ impl Browser {
     }
 }
 
-struct PackagedModuleLoader<'a> {
-    resources: &'a ResourceBundle,
-    provider: Option<&'a dyn ResourceProvider>,
-    policies: &'a Policies,
+// loads what an element asks for, held on the open web to cors, and anywhere to its digest;
+// the address is the one it came from after any redirects
+pub(crate) fn load_for_element(
+    resources: &ResourceBundle,
+    provider: Option<&dyn ResourceProvider>,
+    // the origin of a page on the open web
+    page: Option<&str>,
+    url: &AppUrl,
+    asks: &ElementLoad,
+    kind: Option<&'static str>,
+) -> Result<(AppUrl, Resource), NavigationError> {
+    let (url, resource) = match page.zip(asks.request()) {
+        Some((page, (mode, credentials))) => {
+            if mode == "same-origin" && url.origin() != page {
+                return Err(NavigationError::Refused(format!(
+                    "The resource '{url}' has an integrity attribute, but the request for it is \
+                     not made with CORS, so its integrity cannot be checked. The resource has \
+                     been blocked."
+                )));
+            }
+            crate::script::load_as_page(resources, provider, url, Some(page), mode, credentials)
+                .map_err(|error| NavigationError::Refused(error.message))?
+                .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()))?
+        }
+        None => {
+            let sent = crate::netlog::send();
+            let loaded = find_subresource_in(resources, provider, url);
+            crate::netlog::record(sent, &ResourceRequest::get(url.clone()), kind, || {
+                recorded(url, &loaded)
+            });
+            let LoadedResource { url, resource } = loaded?;
+            (url, resource)
+        }
+    };
+    asks.admit(&url, resource.body())
+        .map_err(NavigationError::Refused)?;
+    Ok((url, resource))
 }
 
-impl ModuleSourceLoader for PackagedModuleLoader<'_> {
-    fn load_module(
-        &mut self,
+pub(crate) struct ModuleLoader<'a> {
+    pub(crate) resources: &'a ResourceBundle,
+    pub(crate) provider: Option<&'a dyn ResourceProvider>,
+    pub(crate) policies: &'a Policies,
+    // the origin of a page on the open web, whose modules load as cors requests
+    pub(crate) page: Option<String>,
+    // whether a module could not be had, which fails the script that imports it
+    pub(crate) failed: bool,
+}
+
+impl ModuleLoader<'_> {
+    fn load(
+        &self,
         referrer: &AppUrl,
         reference: &str,
-    ) -> Result<(AppUrl, String), crate::script::ScriptError> {
+        kind: &ImportKind,
+    ) -> Result<(AppUrl, Vec<u8>), crate::script::ScriptError> {
+        if let ImportKind::Unsupported(other) = kind {
+            return Err(runtime_error(format!(
+                "unsupported import attribute type '{other}'"
+            )));
+        }
         let url = referrer
             .resolve(reference)
             .map_err(|error| runtime_error(error.to_string()))?;
         crate::script::permit_module(self.policies, &url)?;
-        let sent = crate::netlog::send();
-        let loaded = match self.resources.load_subresource(&url) {
-            Ok(resource) => Ok(LoadedResource {
-                url: url.clone(),
-                resource,
-            }),
-            Err(NavigationError::ResourceNotFound(path)) => self
-                .provider
-                .map(|provider| load_provider_resource(provider, &url))
-                .transpose()
-                .and_then(|loaded| {
-                    let (url, resource) = loaded
-                        .flatten()
-                        .ok_or(NavigationError::ResourceNotFound(path))?;
-                    Ok(LoadedResource { url, resource })
-                }),
-            Err(error) => Err(error),
-        };
-        crate::netlog::record(
-            sent,
-            &ResourceRequest::get(url.clone()),
+        let (url, resource) = load_for_element(
+            self.resources,
+            self.provider,
+            self.page.as_deref(),
+            &url,
+            &ElementLoad::default().module(),
             Some("Script"),
-            || recorded(&url, &loaded),
-        );
-        let LoadedResource { url, resource } = loaded.map_err(|error| match error {
+        )
+        .map_err(|error| match error {
             NavigationError::ResourceNotFound(path) => {
                 runtime_error(format!("module {path} was not found"))
             }
             error => runtime_error(error.to_string()),
         })?;
-        if !is_javascript(&resource) {
+        let fits = match kind {
+            ImportKind::Script => is_javascript(&resource),
+            ImportKind::Json => is_json(&resource),
+            _ => true,
+        };
+        if !fits {
             return Err(runtime_error(format!(
                 "module {} has unsupported MIME type {}",
                 url.path(),
                 resource.mime_type
             )));
         }
-        let source = String::from_utf8(resource.body)
+        Ok((url, resource.body))
+    }
+}
+
+impl ModuleSourceLoader for ModuleLoader<'_> {
+    fn load_module(
+        &mut self,
+        referrer: &AppUrl,
+        reference: &str,
+    ) -> Result<(AppUrl, String), crate::script::ScriptError> {
+        let (url, bytes) = self.load_module_bytes(referrer, reference, &ImportKind::Script)?;
+        let source = String::from_utf8(bytes)
             .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
         Ok((url, source))
+    }
+
+    fn load_module_bytes(
+        &mut self,
+        referrer: &AppUrl,
+        reference: &str,
+        kind: &ImportKind,
+    ) -> Result<(AppUrl, Vec<u8>), crate::script::ScriptError> {
+        let loaded = self.load(referrer, reference, kind);
+        self.failed |= loaded.is_err();
+        loaded
     }
 }
 
@@ -5707,14 +5822,16 @@ fn is_html(resource: &Resource) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
 }
 
-pub(crate) type LoadResource<'a> = &'a dyn Fn(&AppUrl) -> Result<Resource, NavigationError>;
-// the last is the shadow root a sheet is inside, whose style rules reach that tree and its
-// host and nothing in the page
+pub(crate) type LoadResource<'a> =
+    &'a dyn Fn(&AppUrl, &ElementLoad) -> Result<Resource, NavigationError>;
+// the fourth is the shadow root a sheet is inside, whose style rules reach that tree and its
+// host and nothing in the page; then what a link asks of its load
 pub(crate) type SheetSource = (
     Option<String>,
     StylesheetSource,
     Option<String>,
     Option<NodeId>,
+    ElementLoad,
 );
 
 // the stylesheet elements a document has, with their nonces and media, in tree order
@@ -5732,11 +5849,16 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
             };
             let root = document.tree_root(node);
             let scoped = document.shadow_host(root).is_some().then_some(root);
+            let asks = match source {
+                StylesheetSource::External(_) => ElementLoad::of(document, node),
+                _ => ElementLoad::default(),
+            };
             (
                 document.attribute(node, "nonce").map(str::to_string),
                 source,
                 document.attribute(node, "media").map(str::to_string),
                 scoped,
+                asks,
             )
         })
         .collect()
@@ -5822,7 +5944,7 @@ pub(crate) fn document_base(url: &AppUrl, document: &Document) -> AppUrl {
 fn load_sheet(
     load: LoadResource,
     base: &AppUrl,
-    (nonce, source, _, _): &SheetSource,
+    (nonce, source, _, _, asks): &SheetSource,
     policies: &Policies,
 ) -> Result<Option<String>, NavigationError> {
     let element = Initiator {
@@ -5842,7 +5964,7 @@ fn load_sheet(
             if !policies.permits(policies.url(Directive::StyleElem, &url.to_string(), element)) {
                 return Ok(None);
             }
-            let resource = load(&url)?;
+            let resource = load(&url, asks)?;
             if !is_css(&resource) {
                 return Err(NavigationError::UnsupportedMimeType {
                     path: url.path().to_string(),
@@ -5881,7 +6003,7 @@ fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<
     stylesheet.set_tree_links(
         sheets
             .iter()
-            .filter_map(|((_, source, media, root), text)| {
+            .filter_map(|((_, source, media, root, _), text)| {
                 let linked = matches!(source, StylesheetSource::External(_)) && !text.is_empty();
                 let text = under_media(media.as_deref(), text.as_str().into())?;
                 linked.then_some(((*root)?, text.into_owned()))
@@ -5895,7 +6017,7 @@ fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
     sheets
         .iter()
         .filter(|(_, text)| !text.is_empty())
-        .filter_map(|((_, _, media, scoped), text)| {
+        .filter_map(|((_, _, media, scoped, _), text)| {
             // a shadow tree's sheet still names keyframes and fonts for the page and tells
             // it what moves, while its style rules are held to a scope nothing is in
             let text: std::borrow::Cow<'_, str> = match scoped {
@@ -5979,7 +6101,7 @@ fn expand_imports(
         )) {
             continue;
         }
-        let Ok(resource) = load(&url) else {
+        let Ok(resource) = load(&url, &ElementLoad::default()) else {
             continue;
         };
         if !is_css(&resource) {
@@ -6089,7 +6211,10 @@ fn load_web_fonts(
                 Rc::new(move || resolve(&*fetcher)),
             ),
             None => {
-                let fetch = |url: &str| Some(load(&base.resolve(url).ok()?).ok()?.body);
+                let fetch = |url: &str| {
+                    let url = base.resolve(url).ok()?;
+                    Some(load(&url, &ElementLoad::default()).ok()?.body)
+                };
                 let (family, ranges) = (&rule.family, rule.ranges.clone());
                 match resolve(&fetch) {
                     Some(face) => {
@@ -22957,6 +23082,143 @@ c</pre>
         assert_eq!(frag.path(), "/docs/hello%20world");
         assert_eq!(frag.query(), "q=rust");
         assert_eq!(frag.fragment(), "bottom");
+    }
+
+    #[test]
+    fn page_scripts_and_sheets_answer_for_their_digests_and_fire_load_or_error() {
+        let mut resources = bundle(
+            r#"<!doctype html><script>
+            const seen = [];
+            const log = text => seen.push(text);
+            for (const type of ["load", "error"])
+                document.addEventListener(type, e => log(e.target.id + " " + type), true);
+            </script>
+            <link id="good-css" rel="stylesheet" href="/good.css" integrity="sha256-ejiE9OnAFff74Dn7oq2G3hxQfAnn/ZhxieW+ZoBogbo=">
+            <link id="bad-css" rel="stylesheet" href="/bad.css" integrity="sha256-ejiE9OnAFff74Dn7oq2G3hxQfAnn/ZhxieW+ZoBogbo=">
+            <script id="good" src="/run.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+            <script id="bad" src="/other.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+            <script id="missing" src="/missing.js"></script>
+            <script id="throws" src="/throws.js"></script>
+            <script id="module" type="module" src="/run.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+            <script id="bad-module" type="module" src="/other.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+            <script id="needs" type="module" src="/needs.js"></script>
+            <script type="module">
+                import data from "/data.json" with { type: "json" };
+                log("json " + data.n);
+            </script>
+            <body>text"#,
+        );
+        for (path, mime_type, body) in [
+            ("/run.js", "text/javascript", r#"log("ran");"#),
+            ("/other.js", "text/javascript", r#"log("other");"#),
+            ("/throws.js", "text/javascript", "throw new Error('x');"),
+            (
+                "/needs.js",
+                "text/javascript",
+                r#"import "/missing.js"; log("needs");"#,
+            ),
+            ("/data.json", "application/json", r#"{ "n": 5 }"#),
+            ("/good.css", "text/css", "body { color: rgb(1, 2, 3); }"),
+            ("/bad.css", "text/css", "body { color: red; }"),
+        ] {
+            resources.insert(path, mime_type, body).unwrap();
+        }
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(50).unwrap();
+        let seen = browser.evaluate_script("seen.join()").unwrap();
+        let mut links: Vec<&str> = seen
+            .split(',')
+            .filter(|line| line.contains("css"))
+            .collect();
+        links.sort_unstable();
+        assert_eq!(links, ["bad-css error", "good-css load"]);
+        let scripts: Vec<&str> = seen
+            .split(',')
+            .filter(|line| !line.contains("css"))
+            .collect();
+        assert_eq!(
+            scripts,
+            [
+                "ran",
+                "good load",
+                "bad error",
+                "missing error",
+                "throws load",
+                "ran",
+                "module load",
+                "bad-module error",
+                "needs error",
+                "json 5",
+            ]
+        );
+        assert_eq!(
+            browser.evaluate_script("getComputedStyle(document.body).color"),
+            Ok("rgb(1, 2, 3)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_digest_on_a_cross_origin_script_needs_cors() {
+        struct Origins;
+        impl ResourceProvider for Origins {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let url = request.url();
+                let mut headers = BTreeMap::new();
+                let (mime_type, body) = match (url.origin(), url.path()) {
+                    ("https://page.example", "/") => (
+                        "text/html",
+                        r#"<!doctype html><script>
+                        const seen = [];
+                        const log = text => seen.push(text);
+                        for (const type of ["load", "error"])
+                            document.addEventListener(type, e => log(e.target.id + " " + type), true);
+                        </script>
+                        <script id="plain" src="https://cdn.example/shut.js"></script>
+                        <script id="digest" src="https://cdn.example/open.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+                        <script id="hop" src="/hop.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+                        <script id="open" crossorigin src="https://cdn.example/open.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+                        <script id="shut" crossorigin src="https://cdn.example/shut.js" integrity="sha256-eGULpCd1hs1QB7LT1x7qkwBeKL81ZBDZq/r2horFUjU="></script>
+                        <script id="module" type="module" src="https://cdn.example/shut.js"></script>"#,
+                    ),
+                    ("https://page.example", "/hop.js") => {
+                        headers.insert(
+                            "location".to_string(),
+                            "https://cdn.example/open.js".to_string(),
+                        );
+                        return ResourceResponse::new(302, "text/plain", headers, Vec::new())
+                            .map(Some);
+                    }
+                    ("https://cdn.example", "/open.js") => {
+                        headers.insert(
+                            "access-control-allow-origin".to_string(),
+                            "https://page.example".to_string(),
+                        );
+                        ("text/javascript", r#"log("ran");"#)
+                    }
+                    ("https://cdn.example", "/shut.js") => ("text/javascript", r#"log("ran");"#),
+                    _ => return Ok(None),
+                };
+                ResourceResponse::new(200, mime_type, headers, body).map(Some)
+            }
+        }
+
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Origins))
+                .with_web_mode(true);
+        browser.navigate("https://page.example/").unwrap();
+        browser.advance_time(50).unwrap();
+        assert_eq!(
+            browser.evaluate_script("seen.join()").unwrap(),
+            "ran,plain load,digest error,hop error,ran,open load,shut error,module error"
+        );
     }
 
     #[test]

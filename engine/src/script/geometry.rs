@@ -1892,10 +1892,17 @@ impl ScriptRuntime {
         let empty = crate::navigation::ResourceBundle::default();
         let resources = self.resources.as_ref().unwrap_or(&empty);
         let provider = self.resource_provider.as_deref();
-        let load = |url: &AppUrl| match resolve_runtime_resource(resources, provider, url) {
-            Ok(Some(resource)) => Ok(resource),
-            Ok(None) => Err(NavigationError::ResourceNotFound(url.path().to_string())),
-            Err(error) => Err(NavigationError::ResourceProvider(error.message)),
+        let page = self.cors_page();
+        let load = |url: &AppUrl, asks: &cors::ElementLoad| {
+            crate::navigation::load_for_element(
+                resources,
+                provider,
+                page.as_deref(),
+                url,
+                asks,
+                None,
+            )
+            .map(|(_, resource)| resource)
         };
         let base = self
             .document_base()

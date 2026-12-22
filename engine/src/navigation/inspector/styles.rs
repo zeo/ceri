@@ -8,6 +8,7 @@ use crate::css::{
 use crate::dom::{NodeId, StylesheetSource};
 use crate::navigation::{AppUrl, Browser, Page, joined_sheets, load_web_fonts};
 use crate::script::NodeArgument;
+use crate::script::cors::ElementLoad;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -439,7 +440,7 @@ impl Browser {
             && let Some(base) = &self.current_url
         {
             let policies = page.document.borrow().content_security_policy().clone();
-            let load = |url: &AppUrl| self.load_subresource(url);
+            let load = |url: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(base, url, asks);
             load_web_fonts(&load, &inputs.fonts, base, &stylesheet, &policies);
         }
         inputs.stylesheet = Rc::new(stylesheet);

@@ -374,6 +374,66 @@ pub(super) fn integrity_holds(metadata: &str, bytes: &[u8]) -> bool {
     })
 }
 
+// what an element asks of the answer to its load: that the server lets the page read it, with
+// the credentials mode its crossorigin names, and that it has a digest its integrity lists
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ElementLoad {
+    credentials: Option<&'static str>,
+    integrity: String,
+}
+
+impl ElementLoad {
+    pub(crate) fn of(document: &Document, node: NodeId) -> Self {
+        Self {
+            credentials: document.attribute(node, "crossorigin").map(|value| {
+                match value.eq_ignore_ascii_case("use-credentials") {
+                    true => "include",
+                    false => "same-origin",
+                }
+            }),
+            integrity: document
+                .attribute(node, "integrity")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        }
+    }
+
+    // a module is always asked for with cors
+    pub(crate) fn module(mut self) -> Self {
+        self.credentials.get_or_insert("same-origin");
+        self
+    }
+
+    pub(super) fn reads_across_origins(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    // the mode and credentials a page on the open web makes the request with, or none when
+    // nothing about the answer is checked; a digest would tell the page what is in an answer
+    // it may not read, so without cors the answer has to be its own origin's
+    pub(crate) fn request(&self) -> Option<(&'static str, &'static str)> {
+        match self.credentials {
+            Some(credentials) => Some(("cors", credentials)),
+            None => (!self.integrity.is_empty()).then_some(("same-origin", "same-origin")),
+        }
+    }
+
+    pub(crate) fn admit(&self, url: &AppUrl, bytes: &[u8]) -> Result<(), String> {
+        match integrity_holds(&self.integrity, bytes) {
+            true => Ok(()),
+            false => Err(integrity_failure(url)),
+        }
+    }
+}
+
+pub(super) fn integrity_failure(url: &AppUrl) -> String {
+    format!(
+        "Failed to find a valid digest in the 'integrity' attribute for resource '{url}'. The \
+         resource has been blocked."
+    )
+}
+
 pub(super) type Preflights = Rc<RefCell<HashMap<String, Instant>>>;
 
 // one fetch from a page on the open web, followed over its redirects

@@ -488,7 +488,8 @@ impl ScriptRuntime {
     }
 
     // whether the node is a link whose stylesheet comes from another origin, whose rules a
-    // page may not read; the app's own files origin answers a link that asks with crossorigin
+    // page may not read; a link that asks with crossorigin only loads what its server lets the
+    // page read, and so does the app's own files origin
     fn loads_across_origins(&self, node: NodeId) -> bool {
         let document = self.document.borrow();
         let Some(element) = document.element(node).filter(|el| el.name == "link") else {
@@ -508,7 +509,8 @@ impl ScriptRuntime {
         };
         let origin = url.origin();
         origin != self.location.borrow().origin()
-            && !(element.attr("crossorigin").is_some() && origin == crate::navigation::FILES_ORIGIN)
+            && !(cors::ElementLoad::of(&document, node).reads_across_origins()
+                && (self.web_mode || origin == crate::navigation::FILES_ORIGIN))
     }
 
     // the sheet of a style element or stylesheet link, the same object each time
@@ -567,11 +569,13 @@ impl ScriptRuntime {
                 };
                 // a link's rules are the text its stylesheet loaded as
                 self.refresh_stylesheet();
+                let asks = cors::ElementLoad::of(&self.document.borrow(), node);
                 let inputs = self.layout_inputs.as_ref().map(|inputs| inputs.borrow());
                 let loaded = inputs.iter().flat_map(|inputs| &inputs.sheets).find(
-                    |((_, source, _, _), _)| {
-                        matches!(source, crate::dom::StylesheetSource::External(reference)
-                            if Some(reference) == href.as_ref())
+                    |((_, source, _, _, asked), _)| {
+                        *asked == asks
+                            && matches!(source, crate::dom::StylesheetSource::External(reference)
+                                if Some(reference) == href.as_ref())
                     },
                 );
                 read(&loaded.map_or_else(Vec::new, |(_, text)| split_rules(text)))

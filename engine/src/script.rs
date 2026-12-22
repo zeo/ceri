@@ -19,7 +19,8 @@ mod close_watchers;
 mod collections;
 mod compiler;
 mod console;
-mod cors;
+pub(crate) use ast::ImportKind;
+pub(crate) mod cors;
 mod cssom;
 mod curve25519;
 mod custom;
@@ -161,9 +162,9 @@ use crate::css::{Shared, StyleState};
 use crate::dom::{Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind};
 use crate::hashing::{HashMap, HashSet};
 use crate::navigation::{
-    AppUrl, ClipboardProvider, FilePicker, FilePickerRequest, NavigationError, Resource,
-    ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest, ResourceResponse,
-    is_http_redirect, is_javascript, is_json, normalize_headers,
+    AppUrl, ClipboardProvider, FilePicker, FilePickerRequest, ModuleLoader, NavigationError,
+    Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
+    ResourceResponse, is_http_redirect, is_javascript, is_json, normalize_headers,
 };
 use crate::shared_bytes::SharedBytes;
 use crate::wasm;
@@ -1936,14 +1937,6 @@ pub(crate) trait ModuleSourceLoader {
     }
 }
 
-struct RuntimeModuleLoader<'a> {
-    resources: &'a ResourceBundle,
-    provider: Option<&'a dyn ResourceProvider>,
-    policies: &'a Policies,
-    // the origin of a page on the open web, whose modules load as cors requests
-    page: Option<String>,
-}
-
 // a module the document's policy refuses fails to load, and the refusal is logged
 pub(crate) fn permit_module(policies: &Policies, url: &AppUrl) -> Result<(), ScriptError> {
     let check = policies.url(
@@ -2019,18 +2012,21 @@ impl ResourceProvider for WorkerResourceProvider {
     }
 }
 
-fn resolve_module_resource(
+// the resource with the address it came from, after any redirects
+pub(crate) fn load_as_page(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
     url: &AppUrl,
     page: Option<&str>,
     mode: &'static str,
-) -> Result<Option<Resource>, ScriptError> {
+    credentials: &'static str,
+) -> Result<Option<(AppUrl, Resource)>, ScriptError> {
     let mut web = page.map(|page| {
         cors::WebFetch::new(
             page.to_string(),
             &cors::RequestPolicy {
                 mode,
+                credentials,
                 ..Default::default()
             },
             cors::Preflights::default(),
@@ -2051,6 +2047,7 @@ fn resolve_runtime_resource(
         &ResourceRequest::get(url.clone()),
         None,
     )
+    .map(|found| found.map(|(_, resource)| resource))
 }
 
 // a script waiting on the network in place, which is no work of its own
@@ -2061,7 +2058,7 @@ fn resolve_runtime_request(
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
     web: Option<&mut cors::WebFetch>,
-) -> Result<Option<Resource>, ScriptError> {
+) -> Result<Option<(AppUrl, Resource)>, ScriptError> {
     if request.url().is_custom_origin() {
         let sent = crate::netlog::send();
         let resolved = resolve_runtime_response_with_redirects(
@@ -2085,10 +2082,11 @@ fn resolve_runtime_request(
         return resolved.map(|opt| {
             opt.filter(|r| (200..300).contains(&r.response.status()))
                 .map(|r| {
-                    Resource::new(
+                    let resource = Resource::new(
                         r.response.mime_type().to_string(),
                         r.response.body().to_vec(),
-                    )
+                    );
+                    (r.url, resource)
                 })
         });
     }
@@ -2109,7 +2107,7 @@ fn resolve_runtime_request(
         Ok(None) => Ok(crate::netlog::Reply::status(request.url(), 404)),
         Err(error) => Err(error.message.clone()),
     });
-    resolved
+    resolved.map(|found| found.map(|resource| (request.url().clone(), resource)))
 }
 
 fn resolve_runtime_response_with_redirects(
@@ -2216,79 +2214,6 @@ fn redirect_request(
     ResourceRequest::new(target, method, headers, body)
         .map(|request| request.with_cache_mode(cache_mode))
         .map_err(|error| runtime_error(error.to_string()))
-}
-
-impl ModuleSourceLoader for RuntimeModuleLoader<'_> {
-    fn load_module(
-        &mut self,
-        referrer: &AppUrl,
-        reference: &str,
-    ) -> Result<(AppUrl, String), ScriptError> {
-        let url = referrer
-            .resolve(reference)
-            .map_err(|error| runtime_error(error.to_string()))?;
-        permit_module(self.policies, &url)?;
-        let resource = resolve_module_resource(
-            self.resources,
-            self.provider,
-            &url,
-            self.page.as_deref(),
-            "cors",
-        )?
-        .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
-        if !is_javascript(&resource) {
-            return Err(runtime_error(format!(
-                "module {} has unsupported MIME type {}",
-                url.path(),
-                resource.mime_type()
-            )));
-        }
-        let source = String::from_utf8(resource.body().to_vec())
-            .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-        Ok((url, source))
-    }
-    fn load_module_bytes(
-        &mut self,
-        referrer: &AppUrl,
-        reference: &str,
-        kind: &ast::ImportKind,
-    ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
-        if let ast::ImportKind::Unsupported(other) = kind {
-            return Err(runtime_error(format!(
-                "unsupported import attribute type '{other}'"
-            )));
-        }
-        let url = referrer
-            .resolve(reference)
-            .map_err(|error| runtime_error(error.to_string()))?;
-        permit_module(self.policies, &url)?;
-        let resource = resolve_module_resource(
-            self.resources,
-            self.provider,
-            &url,
-            self.page.as_deref(),
-            "cors",
-        )?
-        .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
-        match kind {
-            ast::ImportKind::Script if !is_javascript(&resource) => {
-                return Err(runtime_error(format!(
-                    "module {} has unsupported MIME type {}",
-                    url.path(),
-                    resource.mime_type()
-                )));
-            }
-            ast::ImportKind::Json if !is_json(&resource) => {
-                return Err(runtime_error(format!(
-                    "module {} has unsupported MIME type {}",
-                    url.path(),
-                    resource.mime_type()
-                )));
-            }
-            _ => {}
-        }
-        Ok((url, resource.body().to_vec()))
-    }
 }
 
 #[derive(Clone)]
@@ -3967,11 +3892,12 @@ impl ScriptRuntime {
         let policies = self.content_security_policy();
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let mut loader = RuntimeModuleLoader {
+        let mut loader = ModuleLoader {
             resources: &resources,
             provider: provider.as_deref(),
             policies: &policies,
             page: self.cors_page(),
+            failed: false,
         };
         let outcome = self.execute_module_graph(source, url, None, &mut loader);
         self.clear_script_origin();
@@ -4478,11 +4404,12 @@ impl ScriptRuntime {
                 .map_err(|_| runtime_error("a data: module is not UTF-8"))?;
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
-            let mut loader = RuntimeModuleLoader {
+            let mut loader = ModuleLoader {
                 resources: &resources,
                 provider: provider.as_deref(),
                 policies: &policies,
                 page: self.cors_page(),
+                failed: false,
             };
             let result = self.load_and_start_module_graph(
                 &source,
@@ -4529,12 +4456,13 @@ impl ScriptRuntime {
         }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let resource = resolve_module_resource(
+        let (_, resource) = load_as_page(
             &resources,
             provider.as_deref(),
             &url,
             self.cors_page().as_deref(),
             "cors",
+            "same-origin",
         )?
         .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
         match import_type {
@@ -4548,11 +4476,12 @@ impl ScriptRuntime {
                 }
                 let source = String::from_utf8(resource.body().to_vec())
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-                let mut loader = RuntimeModuleLoader {
+                let mut loader = ModuleLoader {
                     resources: &resources,
                     provider: provider.as_deref(),
                     policies: &policies,
                     page: self.cors_page(),
+                    failed: false,
                 };
                 let result =
                     self.load_and_start_module_graph(&source, url, None, &mut loader, defer_phase);
@@ -7716,11 +7645,12 @@ impl ScriptRuntime {
                 .1
         } else {
             let provider = self.resource_provider.clone();
-            let resource = resolve_module_resource(
+            let (_, resource) = load_as_page(
                 &resources,
                 provider.as_deref(),
                 &url,
                 self.cors_page().as_deref(),
+                "same-origin",
                 "same-origin",
             )?
             .ok_or_else(|| runtime_error(format!("worker script {} was not found", url.path())))?;
@@ -7811,11 +7741,12 @@ impl ScriptRuntime {
                     let loader_resources = runtime.resources.clone().unwrap_or_default();
                     let loader_provider = runtime.resource_provider.clone();
                     // a worker script arrives without a policy header, so it runs under none
-                    let mut loader = RuntimeModuleLoader {
+                    let mut loader = ModuleLoader {
                         resources: &loader_resources,
                         provider: loader_provider.as_deref(),
                         policies: &Policies::default(),
                         page: runtime.cors_page(),
+                        failed: false,
                     };
                     runtime
                         .execute_module(&source, worker_url.clone(), &mut loader)
@@ -13956,11 +13887,7 @@ impl ScriptRuntime {
         if !options.policy.integrity.is_empty()
             && !cors::integrity_holds(&options.policy.integrity, response.response.body())
         {
-            self.report(format!(
-                "Failed to find a valid digest in the 'integrity' attribute for resource '{}'. \
-                 The resource has been blocked.",
-                response.url
-            ));
+            self.report(cors::integrity_failure(&response.url));
             return self.rejected_promise("Failed to fetch");
         }
         if let Some(web) = &web {

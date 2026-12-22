@@ -103,7 +103,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn permits_script(&mut self, node: NodeId, inline: Option<&str>, url: Option<&AppUrl>) -> bool {
+    fn permits_script(&mut self, node: NodeId, inline: Option<&str>, url: Option<&str>) -> bool {
         let nonce = self.element_nonce(node);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
@@ -112,11 +112,7 @@ impl ScriptRuntime {
         let policies = self.content_security_policy();
         let check = match (inline, url) {
             (Some(text), _) => policies.inline(crate::csp::Directive::ScriptElem, text, initiator),
-            (None, Some(url)) => policies.url(
-                crate::csp::Directive::ScriptElem,
-                &url.to_string(),
-                initiator,
-            ),
+            (None, Some(url)) => policies.url(crate::csp::Directive::ScriptElem, url, initiator),
             (None, None) => Ok(()),
         };
         self.permits(check)
@@ -165,13 +161,46 @@ impl ScriptRuntime {
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
         let policies = self.content_security_policy();
-        let load = |reference: &str, runtime: &mut Self| -> Option<(AppUrl, String)> {
-            let url = base.resolve(reference).ok()?;
-            if !runtime.permits_script(node, None, Some(&url)) {
+        let page = self.cors_page();
+        let asks = cors::ElementLoad::of(&self.document.borrow(), node);
+        let load = |reference: &str,
+                    asks: &cors::ElementLoad,
+                    runtime: &mut Self|
+         -> Option<(AppUrl, Option<String>, String)> {
+            let reference = reference.trim();
+            let written = crate::image::decode_data_url(reference)
+                .or_else(|| runtime.object_url(reference))
+                .map(|(mime_type, body)| crate::navigation::Resource::new(mime_type, body));
+            let url = match &written {
+                Some(_) => base.clone(),
+                None => base.resolve(reference).ok()?,
+            };
+            let key = written.is_some().then(|| reference.to_string());
+            let shown = key.clone().unwrap_or_else(|| url.to_string());
+            if !runtime.permits_script(node, None, Some(&shown)) {
                 return None;
             }
-            let resource =
-                resolve_runtime_resource(&resources, provider.as_deref(), &url).ok()??;
+            let loaded = match written {
+                Some(resource) => asks
+                    .admit(&url, resource.body())
+                    .map(|()| (url, resource))
+                    .map_err(NavigationError::Refused),
+                None => crate::navigation::load_for_element(
+                    &resources,
+                    provider.as_deref(),
+                    page.as_deref(),
+                    &url,
+                    asks,
+                    Some("Script"),
+                ),
+            };
+            let (url, resource) = match loaded {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    runtime.report(format!("script failed to load: {error}"));
+                    return None;
+                }
+            };
             if !is_javascript(&resource) {
                 runtime.report(format!(
                     "script {} has unsupported MIME type {}",
@@ -181,30 +210,31 @@ impl ScriptRuntime {
                 return None;
             }
             let text = String::from_utf8(resource.body().to_vec()).ok()?;
-            Some((url, text))
+            Some((url, key, text))
         };
-        let mut loader = RuntimeModuleLoader {
+        let mut loader = ModuleLoader {
             resources: &resources,
             provider: provider.as_deref(),
             policies: &policies,
-            page: self.cors_page(),
+            page: page.clone(),
+            failed: false,
         };
         let outcome = match source {
             ScriptSource::External(reference) => {
-                let Some((url, text)) = load(&reference, self) else {
+                let Some((url, key, text)) = load(&reference, &asks, self) else {
                     return false;
                 };
-                self.set_script_origin(url.to_string(), 0, 0);
+                self.set_script_origin(key.unwrap_or_else(|| url.to_string()), 0, 0);
                 let outer = self.current_script.replace(node);
                 let outcome = self.execute_reporting(&text);
                 self.current_script = outer;
                 outcome
             }
             ScriptSource::ExternalModule(reference) => {
-                let Some((url, text)) = load(&reference, self) else {
+                let Some((url, key, text)) = load(&reference, &asks.module(), self) else {
                     return false;
                 };
-                self.execute_module_reporting(&text, url, None, &mut loader)
+                self.execute_module_reporting(&text, url, key, &mut loader)
             }
             ScriptSource::InlineModule(text) => {
                 if !self.permits_script(node, Some(&text), None) {
@@ -219,7 +249,15 @@ impl ScriptRuntime {
         if let Err(error) = outcome {
             self.report(format!("script failed: {error}"));
         }
-        true
+        !loader.failed
+    }
+
+    // the load or error event of a script the parser made, once it has run or could not
+    pub(crate) fn announce_script(&mut self, node: NodeId, loaded: bool) {
+        let _heap = heap::enter(self.heap_id);
+        if let Err(error) = self.run_parsed_link(node, loaded) {
+            self.report(error.to_string());
+        }
     }
 
     // link elements inserted or updated while connected load external stylesheets and fire load or error
@@ -336,7 +374,7 @@ impl ScriptRuntime {
     }
 
     fn load_link(&mut self, node: NodeId) -> bool {
-        let (directive, href) = {
+        let (directive, href, asks) = {
             let document = self.document.borrow();
             if !document.is_connected(node) {
                 return false;
@@ -348,7 +386,11 @@ impl ScriptRuntime {
             else {
                 return false;
             };
-            (directive, href.to_string())
+            (
+                directive,
+                href.to_string(),
+                cors::ElementLoad::of(&document, node),
+            )
         };
         let nonce = self.element_nonce(node);
         let initiator = crate::csp::Initiator {
@@ -381,11 +423,24 @@ impl ScriptRuntime {
         }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let Ok(Some(resource)) = resolve_runtime_resource(&resources, provider.as_deref(), &url)
-        else {
-            return false;
-        };
-        directive != crate::csp::Directive::StyleElem || crate::navigation::is_css(&resource)
+        match crate::navigation::load_for_element(
+            &resources,
+            provider.as_deref(),
+            self.cors_page().as_deref(),
+            &url,
+            &asks,
+            None,
+        ) {
+            Ok((_, resource)) => {
+                directive != crate::csp::Directive::StyleElem
+                    || crate::navigation::is_css(&resource)
+            }
+            Err(error @ NavigationError::Refused(_)) => {
+                self.report(format!("{href} failed to load: {error}"));
+                false
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -485,6 +540,59 @@ mod tests {
         assert_eq!(
             out(&document),
             "ran made|after append|detached|nested|micro|undefined|null"
+        );
+    }
+
+    #[test]
+    fn inserted_scripts_load_written_urls_and_answer_for_their_digests() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<!DOCTYPE html><body></body>").unwrap(),
+        ));
+        let base = AppUrl::parse("https://app.ceri.invalid/").unwrap();
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/a.js", "text/javascript", r#"log("ran")"#)
+            .unwrap();
+        let mut runtime = ScriptRuntime::with_context(
+            document,
+            Some(resources),
+            None,
+            Some(base),
+            None,
+            None,
+            None,
+        );
+        runtime
+            .execute(
+                r##"
+                const seen = [];
+                globalThis.log = text => seen.push(text);
+                const digest = "sha256-F0OWGe6ZFMUSKFRHya8tZ2OTGns9Toe5JJBrANuycl8=", wrong = "sha256-" + "A".repeat(43) + "=";
+                const blob = URL.createObjectURL(new Blob(['log("ran")'], { type: "text/javascript" }));
+                (async () => {
+                    for (const src of ["/a.js", 'data:text/javascript,log("ran")', blob]) {
+                        for (const integrity of ["", digest, wrong]) {
+                            const script = document.createElement("script");
+                            Object.assign(script, { src, integrity });
+                            const type = await new Promise(done => {
+                                script.onload = script.onerror = e => done(e.type);
+                                document.body.append(script);
+                            });
+                            log(type);
+                        }
+                    }
+                    console.log(seen.join());
+                })();
+                "##,
+            )
+            .unwrap();
+        for _ in 0..20 {
+            runtime.advance_time(10).unwrap();
+        }
+        let each = "ran,load,ran,load,error";
+        assert_eq!(
+            runtime.logs().last().map(String::as_str),
+            Some([each; 3].join(",").as_str())
         );
     }
 }
