@@ -623,25 +623,15 @@ impl ScriptRuntime {
             (CodecKind::VideoEncoder, Some(WebCodecsObject::VideoFrame(frame))) => {
                 let key_frame =
                     !is_primitive(options) && self.get_property(options, "keyFrame")?.truthy();
-                let frame = frame.inner.borrow();
-                if frame.closed {
+                let (timestamp_us, duration_us) = frame.timing();
+                let Some(frame) = frame.host_frame() else {
                     return Err(self.type_error("VideoFrame is closed"));
-                }
-                self.require_codec(codec, true)?;
-                let bgra = match frame.format {
-                    VideoPixelFormat::Rgba | VideoPixelFormat::Rgbx => rgba_to_bgra(&frame.pixels),
-                    VideoPixelFormat::Bgra | VideoPixelFormat::Bgrx => frame.pixels.clone(),
                 };
+                self.require_codec(codec, true)?;
                 Ok(CodecWork::Frame {
-                    frame: HostVideoFrame {
-                        time: frame.timestamp_us as f64 / 1_000_000.0,
-                        width: frame.coded_width,
-                        height: frame.coded_height,
-                        bgra,
-                        surface: None,
-                    },
-                    timestamp_us: frame.timestamp_us,
-                    duration_us: frame.duration_us,
+                    frame,
+                    timestamp_us,
+                    duration_us,
                     options: VideoEncodeOptions { key_frame },
                 })
             }
@@ -894,19 +884,12 @@ impl ScriptRuntime {
         let (prototype, class, meta) = match output {
             CodecOutput::Frame(decoded) => (
                 &interfaces.video_frame,
-                WebCodecsObject::VideoFrame(Rc::new(VideoFrameState {
-                    inner: RefCell::new(VideoFrameInner {
-                        closed: false,
-                        format: VideoPixelFormat::Rgba,
-                        coded_width: decoded.frame.width,
-                        coded_height: decoded.frame.height,
-                        display_width: decoded.frame.width,
-                        display_height: decoded.frame.height,
-                        timestamp_us: decoded.timestamp_us,
-                        duration_us: decoded.duration_us,
-                        pixels: bgra_to_rgba(&decoded.frame.bgra),
-                    }),
-                })),
+                WebCodecsObject::VideoFrame(Rc::new(VideoFrameState::from_rgba(
+                    (decoded.frame.width, decoded.frame.height),
+                    bgra_to_rgba(&decoded.frame.bgra),
+                    decoded.timestamp_us,
+                    decoded.duration_us,
+                ))),
                 None,
             ),
             CodecOutput::Samples(data) => (

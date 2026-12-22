@@ -8132,3 +8132,140 @@ fn web_apis_exist_exactly_when_their_feature_is_built() {
     .join("\n");
     assert_eq!(found, expected);
 }
+
+#[cfg(feature = "webcodecs")]
+#[test]
+fn video_frames_copy_crop_and_convert_every_pixel_format() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const name = f => { try { f(); return "ok" } catch (e) { return e.name } };
+            const bytes = (n, f) => new Uint8Array(n).map((_, i) => f(i));
+            (async () => {
+              const rgba = bytes(4 * 2 * 4, i => i);
+              const frame = new VideoFrame(rgba, {format: "RGBA", codedWidth: 4, codedHeight: 2,
+                timestamp: 5, visibleRect: {x: 1, y: 1, width: 2, height: 1}});
+              const out = new Uint8Array(frame.allocationSize());
+              await frame.copyTo(out);
+              console.log(frame.codedWidth, frame.displayWidth, frame.visibleRect.x, out.join());
+              await frame.copyTo(out, {format: "BGRX"});
+              console.log(out.join());
+              const spaced = new Uint8Array(20).fill(9);
+              const layout = await frame.copyTo(spaced,
+                {rect: {width: 1, height: 2}, layout: [{offset: 2, stride: 8}]});
+              console.log(spaced.join(), JSON.stringify(layout));
+
+              const init = {codedWidth: 2, codedHeight: 2, timestamp: 0};
+              const show = async (format, data, more) => {
+                const f = new VideoFrame(new Uint8Array(data), {...init, format, ...more});
+                const o = new Uint8Array(f.allocationSize({format: "RGBA"}));
+                await f.copyTo(o, {format: "RGBA"});
+                return [f.format, f.allocationSize(), [...o.slice(0, 4)]].join();
+              };
+              console.log(await show("I420", [235, 16, 16, 16, 128, 128]));
+              console.log(await show("NV12", [63, 63, 63, 63, 102, 240]));
+              console.log(await show("I422", [63, 63, 63, 63, 102, 102, 240, 240]));
+              console.log(await show("I444", [63, 0, 0, 0, 102, 0, 0, 0, 240, 0, 0, 0]));
+              console.log(await show("I420A", [235, 16, 16, 16, 128, 128, 7, 0, 0, 0]));
+              console.log(await show("I420A", [235, 16, 16, 16, 128, 128, 7, 0, 0, 0], {alpha: "discard"}));
+
+              const make = more => () => new VideoFrame(rgba,
+                {format: "RGBA", codedWidth: 4, codedHeight: 2, timestamp: 0, ...more});
+              console.log([
+                {timestamp: undefined}, {format: "RGB"}, {codedWidth: 0}, {codedHeight: 3},
+                {visibleRect: {x: 3, y: 0, width: 2, height: 1}}, {displayWidth: 4},
+                {layout: [{offset: 0, stride: 8}]}, {layout: []}, {},
+              ].map(more => name(make(more))).join());
+              const chroma = {...init, format: "I420"};
+              console.log(name(() => new VideoFrame(new Uint8Array(6),
+                {...chroma, visibleRect: {x: 1, y: 0, width: 1, height: 1}})),
+                name(() => new VideoFrame(new Uint8Array(16), {...chroma,
+                  layout: [{offset: 0, stride: 2}, {offset: 3, stride: 1}, {offset: 8, stride: 1}]})),
+                name(() => new VideoFrame({}, {timestamp: 0})));
+
+              const copy = new VideoFrame(frame, {timestamp: 9, alpha: "discard"});
+              frame.close();
+              console.log(frame.format, frame.codedWidth, frame.timestamp, name(() => frame.clone()),
+                await frame.copyTo(out).catch(e => e.name), copy.format, copy.timestamp, copy.visibleRect.width);
+              console.log(JSON.stringify(copy.colorSpace),
+                JSON.stringify(new VideoColorSpace({matrix: "bt709"})),
+                name(() => new VideoColorSpace({matrix: "x"})));
+            })().catch(e => console.log("failed", e.name, e.message));
+            "#,
+        )
+        .expect("frame script");
+    runtime.advance_time(20).expect("frame promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "4 2 1 20,21,22,23,24,25,26,27",
+            "22,21,20,255,26,25,24,255",
+            "9,9,0,1,2,3,9,9,9,9,16,17,18,19,9,9,9,9,9,9 [{\"offset\":2,\"stride\":8}]",
+            "I420,6,255,255,255,255",
+            "NV12,6,255,1,0,255",
+            "I422,8,255,1,0,255",
+            "I444,12,255,1,0,255",
+            "I420A,10,255,255,255,7",
+            "I420,6,255,255,255,255",
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,ok",
+            "TypeError TypeError TypeError",
+            "null 0 5 InvalidStateError InvalidStateError RGBX 9 2",
+            "{\"fullRange\":true,\"matrix\":\"rgb\",\"primaries\":\"bt709\",\"transfer\":\"iec61966-2-1\"} {\"fullRange\":null,\"matrix\":\"bt709\",\"primaries\":null,\"transfer\":null} TypeError",
+        ]
+    );
+}
+
+#[cfg(feature = "webcodecs")]
+#[test]
+fn video_frames_take_canvas_pictures_and_refuse_empty_ones() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const name = f => { try { f(); return "ok" } catch (e) { return e.name } };
+            (async () => {
+              const canvas = document.createElement("canvas");
+              canvas.width = 4; canvas.height = 2;
+              const context = canvas.getContext("2d");
+              context.fillStyle = "lime"; context.fillRect(0, 0, 2, 2);
+              const frame = new VideoFrame(canvas, {timestamp: 1});
+              const read = async f => {
+                const out = new Uint8Array(f.allocationSize()); await f.copyTo(out);
+                return f.format + ":" + [...out.slice(0, 4), ...out.slice(8, 12)];
+              };
+              console.log(await read(frame));
+              console.log(await read(new VideoFrame(canvas, {timestamp: 1, alpha: "discard"})));
+              const solid = new OffscreenCanvas(4, 2); solid.getContext("2d", {alpha: false});
+              console.log((new VideoFrame(solid, {timestamp: 1})).format);
+              console.log(await read(new VideoFrame(new OffscreenCanvas(4, 2), {timestamp: 1})));
+
+              const big = document.createElement("canvas"); big.width = 8; big.height = 8;
+              const draw = big.getContext("2d");
+              draw.drawImage(new VideoFrame(frame, {visibleRect: {x: 0, y: 0, width: 2, height: 2},
+                displayWidth: 8, displayHeight: 6}), 0, 0);
+              console.log(draw.getImageData(7, 5, 1, 1).data.join(), draw.getImageData(7, 7, 1, 1).data.join());
+              canvas.width = 0;
+              console.log(name(() => new VideoFrame(canvas, {timestamp: 1})),
+                name(() => new VideoFrame(document.createElement("img"), {timestamp: 1})),
+                name(() => new VideoFrame(document.createElement("video"))),
+                name(() => new VideoFrame(document.createElement("div"), {timestamp: 1})));
+            })().catch(e => console.log("failed", e.name, e.message));
+            "#,
+        )
+        .expect("picture script");
+    runtime.advance_time(20).expect("picture promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "BGRA:0,255,0,255,0,0,0,0",
+            "BGRX:0,255,0,255,0,0,0,255",
+            "BGRX",
+            "BGRA:0,0,0,0,0,0,0,0",
+            "0,255,0,255 0,0,0,0",
+            "InvalidStateError InvalidStateError InvalidStateError TypeError",
+        ]
+    );
+}

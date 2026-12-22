@@ -17,6 +17,14 @@ type Rect4 = (f32, f32, f32, f32);
 // a drawImage source's pixels and the width and height script measures it in
 type Measured = (Bitmap, (f32, f32));
 
+// a VideoFrame's visible pixels, alpha not multiplied in, and the size it is shown at
+pub(super) struct FramePicture {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) display: (u32, u32),
+    pub(super) rgba: Vec<u8>,
+}
+
 // every method with the length its function reports
 const METHODS: &[(&str, u32)] = &[
     ("save", 0),
@@ -2297,7 +2305,7 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     text
 }
 
-fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
+pub(super) fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
     document
         .element(node)
         .is_some_and(|element| element.name == name && element.namespace == Namespace::Html)
@@ -3561,11 +3569,13 @@ impl ScriptRuntime {
             Value::Blob(blob) => decoded(&blob.bytes, &blob.mime_type),
             Value::File(file) => decoded(&file.bytes, &file.mime_type),
             other => match self.video_frame_rgba(other) {
-                Ok(Some((w, h, rgba))) if w > 0 && h > 0 => {
-                    Some(Bitmap::from_straight_rgba(w, h, &rgba))
-                }
+                Ok(Some(frame)) => Some(Bitmap::from_straight_rgba(
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                )),
                 Err(()) => None,
-                Ok(None) | Ok(Some(_)) => {
+                Ok(None) => {
                     let width = self.get_property(other, "width")?;
                     let width = self.coerce_uint32(width)?;
                     let height = self.get_property(other, "height")?;
@@ -3835,9 +3845,10 @@ impl ScriptRuntime {
             }
         }
         match self.video_frame_rgba(source) {
-            Ok(Some((w, h, rgba))) if w > 0 && h > 0 => {
-                let bitmap = Bitmap::from_straight_rgba(w, h, &rgba);
-                return Ok(Some((bitmap, (w as f32, h as f32))));
+            Ok(Some(frame)) => {
+                let bitmap = Bitmap::from_straight_rgba(frame.width, frame.height, &frame.rgba);
+                let shown = (frame.display.0 as f32, frame.display.1 as f32);
+                return Ok(Some((bitmap, shown)));
             }
             Err(()) => {
                 return Err(self.throw_value(dom_exception(
@@ -3845,7 +3856,7 @@ impl ScriptRuntime {
                     "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The VideoFrame is closed.",
                 )));
             }
-            Ok(None) | Ok(Some(_)) => {}
+            Ok(None) => {}
         }
         let node = match source {
             Value::Element(handle) => Some(handle.id),
@@ -3943,10 +3954,24 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    #[cfg(feature = "webcodecs")]
+    pub(super) fn canvas_is_opaque(&self, node: NodeId) -> bool {
+        self.canvas_contexts
+            .get(&node)
+            .is_some_and(|context| !context.borrow().settings.alpha)
+    }
+
+    // the size of a canvas, none for other elements
+    #[cfg(feature = "webcodecs")]
+    pub(super) fn canvas_extent(&self, node: NodeId) -> Option<(u32, u32)> {
+        let document = self.document.borrow();
+        is_html(&document, node, "canvas").then(|| canvas_size(&document, node))
+    }
+
     // whether drawing the element leaves a canvas unreadable: a tainted canvas does, and so
     // does an image or a video of another origin that was not asked for with cors, which
     // only the app's own files answer
-    fn taints_canvas(&self, node: NodeId) -> bool {
+    pub(super) fn taints_canvas(&self, node: NodeId) -> bool {
         if let Some(context) = self.canvas_contexts.get(&node) {
             return context.borrow().tainted;
         }

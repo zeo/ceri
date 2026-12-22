@@ -55,7 +55,7 @@ impl ScriptRuntime {
     pub(super) fn video_frame_rgba(
         &self,
         _value: &Value,
-    ) -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
+    ) -> Result<Option<super::canvas::FramePicture>, ()> {
         Ok(None)
     }
 
