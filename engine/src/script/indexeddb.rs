@@ -2573,6 +2573,28 @@ mod tests {
     }
 
     #[test]
+    fn a_value_of_a_hundred_thousand_items_is_cloned_and_kept() {
+        let folder = Folder::new("large");
+        let read = r#"
+            const kept = await done((await opened("big")).transaction("s").objectStore("s").get(1));
+            console.log(kept.length, kept[99999].n);
+        "#;
+        {
+            let (mut runtime, storage) = folder.runtime();
+            run_in(
+                &mut runtime,
+                r#"
+                const db = await opened("big", 1, db => db.createObjectStore("s"));
+                const items = structuredClone(Array.from({ length: 100000 }, (_, n) => ({ n })));
+                db.transaction("s", "readwrite").objectStore("s").put(items, 1);
+                "#,
+            );
+            storage.borrow().persist().unwrap();
+        }
+        assert_eq!(run_in(&mut folder.runtime().0, read), ["100000 99999"]);
+    }
+
+    #[test]
     fn commits_are_appended_until_the_file_outgrows_its_database() {
         let folder = Folder::new("append");
         let path = || {

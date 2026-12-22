@@ -2660,7 +2660,7 @@ const MAX_WORKER_MESSAGES: usize = 256;
 const MAX_WORKER_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const WORKER_SOURCE_LIMIT: &str = "the 32 MiB limit";
 const MAX_CLONE_DEPTH: usize = 64;
-const MAX_CLONE_NODES: usize = 16_384;
+const MAX_CLONE_NODES: usize = 1 << 20;
 const MAX_CLONE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLONE_STRING_BYTES: usize = 1024 * 1024;
 const MAX_RUNTIME_ARRAY_LENGTH: usize = 1 << 22;
@@ -16150,7 +16150,8 @@ impl<'a> StorageReader<'a> {
 
     fn read_count(&mut self, limit: usize, label: &str) -> io::Result<usize> {
         let count = self.read_u32()? as usize;
-        if count > limit {
+        // everything counted takes a byte or more, so a damaged count reserves no room
+        if count > limit || count > self.bytes.len() - self.offset {
             return Err(storage_invalid(format!("{label} limit exceeded")));
         }
         Ok(count)
