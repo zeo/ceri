@@ -5,12 +5,12 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
-use crate::audio::AudioRender;
 use crate::video::{
     AudioDecoderConfig, ContainerKind, DecodedAudioData, EncodedAudioChunk, EncodedAudioPacket,
     EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket, MediaCodec, MediaRecorderHost,
     VideoDecoderConfig,
 };
+use crate::web_audio::{Heard, lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaRecorderMember {
@@ -100,11 +100,7 @@ impl MediaRecorderInterfaces {
 #[derive(Clone)]
 enum TrackSource {
     Canvas(NodeId),
-    Audio {
-        render: AudioRender,
-        sample_rate: u32,
-        channels: u16,
-    },
+    Audio { heard: Heard, sample_rate: u32 },
 }
 
 struct MediaStreamTrackState {
@@ -156,6 +152,14 @@ struct MediaRecorderEntry {
     audio_configured: bool,
     segment_packets: usize,
     host: Option<MediaRecorderHost>,
+    heard_until: Option<u64>,
+}
+
+// a recorder hears a stream from the moment it starts or resumes
+fn hear(heard: &Heard, until: &mut Option<u64>, out: &mut [f32]) {
+    let tape = lock(heard);
+    let from = until.unwrap_or_else(|| tape.end());
+    *until = Some(tape.read(from, out));
 }
 
 #[derive(Default)]
@@ -600,8 +604,7 @@ impl ScriptRuntime {
 
     pub(super) fn new_audio_media_stream(
         &mut self,
-        _context: u32,
-        render: AudioRender,
+        heard: Heard,
         sample_rate: u32,
     ) -> ObjectHandle {
         let track_proto = self.intrinsics.media_recorder.media_stream_track.clone();
@@ -617,11 +620,7 @@ impl ScriptRuntime {
                 enabled: true,
                 muted: false,
                 ended: false,
-                source: TrackSource::Audio {
-                    render,
-                    sample_rate,
-                    channels: 2,
-                },
+                source: TrackSource::Audio { heard, sample_rate },
             },
         );
         self.new_media_stream_with_tracks(vec![(track_id, track_obj)])
@@ -690,7 +689,7 @@ impl ScriptRuntime {
             .unwrap_or_default();
 
         let mut video_canvas: Option<NodeId> = None;
-        let mut audio_src: Option<(AudioRender, u32, u16)> = None;
+        let mut audio_src: Option<(Heard, u32)> = None;
         let mut any_video_enabled = false;
         let mut any_audio_enabled = false;
         for tid in track_ids {
@@ -705,12 +704,10 @@ impl ScriptRuntime {
                         video_canvas = Some(*node);
                         any_video_enabled = true;
                     }
-                    TrackSource::Audio {
-                        render,
-                        sample_rate,
-                        channels,
-                    } if tr.kind == "audio" && tr.enabled && audio_src.is_none() => {
-                        audio_src = Some((render.clone(), *sample_rate, *channels));
+                    TrackSource::Audio { heard, sample_rate }
+                        if tr.kind == "audio" && tr.enabled && audio_src.is_none() =>
+                    {
+                        audio_src = Some((heard.clone(), *sample_rate));
                         any_audio_enabled = true;
                     }
                     _ => {}
@@ -728,18 +725,13 @@ impl ScriptRuntime {
         };
 
         if container == ContainerKind::Wav {
-            let (sr, ch, samples) = if let Some((render, sr, ch)) = audio_src {
-                let frames = ((u64::from(sr) * dur_ms) / 1000).clamp(128, 48_000) as usize;
-                let mut pcm = vec![0.0f32; frames * usize::from(ch)];
-                render.render(&mut pcm, usize::from(ch));
-                (sr, ch, pcm)
-            } else {
-                let sr = 48_000u32;
-                let ch = 2u16;
-                let frames = ((u64::from(sr) * dur_ms) / 1000).clamp(128, 48_000) as usize;
-                (sr, ch, vec![0.0f32; frames * usize::from(ch)])
-            };
-            let decoded = DecodedAudioData::from_interleaved(ts_us, sr, u32::from(ch), samples);
+            let sr = audio_src.as_ref().map_or(48_000, |(_, rate)| *rate);
+            let frames = ((u64::from(sr) * dur_ms) / 1000).clamp(128, 48_000) as usize;
+            let mut samples = vec![0.0f32; frames * 2];
+            if let Some((heard, _)) = &audio_src {
+                hear(heard, &mut rec.heard_until, &mut samples);
+            }
+            let decoded = DecodedAudioData::from_interleaved(ts_us, sr, 2, samples);
             host.push_pcm_audio(&decoded)?;
             rec.audio_configured = true;
             rec.segment_packets += 1;
@@ -809,11 +801,11 @@ impl ScriptRuntime {
                 ContainerKind::Mp4 => MediaCodec::Aac,
                 ContainerKind::Wav => unreachable!(),
             });
-            let (sr, ch, pcm) = if let Some((render, sr, ch)) = audio_src {
+            let (sr, ch, pcm) = if let Some((heard, sr)) = audio_src {
                 let frames = ((u64::from(sr) * dur_ms) / 1000).clamp(128, 4096) as usize;
-                let mut buf = vec![0.0f32; frames * usize::from(ch)];
-                render.render(&mut buf, usize::from(ch));
-                (sr, u32::from(ch), buf)
+                let mut buf = vec![0.0f32; frames * 2];
+                hear(&heard, &mut rec.heard_until, &mut buf);
+                (sr, 2, buf)
             } else {
                 (48_000u32, 2u32, vec![0.0f32; 256])
             };
@@ -1136,6 +1128,7 @@ impl ScriptRuntime {
                         audio_configured: false,
                         segment_packets: 0,
                         host: None,
+                        heard_until: None,
                     },
                 );
                 Ok(Value::Object(obj))
@@ -1475,6 +1468,7 @@ impl ScriptRuntime {
                     rec.timeslice_ms = timeslice_ms;
                     rec.since_flush_ms = 0;
                     rec.recorded_us = 0;
+                    rec.heard_until = None;
                     if let Err(err) = Self::open_recorder_segment(rec) {
                         rec.state = JsRecorderState::Inactive;
                         return Err(self.throw_value(dom_exception("NotSupportedError", &err)));
@@ -1524,6 +1518,7 @@ impl ScriptRuntime {
                 {
                     let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
                     rec.state = JsRecorderState::Recording;
+                    rec.heard_until = None;
                     if let Some(host) = rec.host.as_mut() {
                         let _ = host.resume();
                     }

@@ -1059,7 +1059,39 @@ pub(crate) trait Processor: Send {
     ) -> bool;
 }
 
-pub(crate) type Heard = Arc<Mutex<VecDeque<f32>>>;
+pub(crate) type Heard = Arc<Mutex<Tape>>;
+
+// the last stretch of stereo a stream destination heard, read by any number of recorders
+#[derive(Default)]
+pub(crate) struct Tape {
+    samples: VecDeque<f32>,
+    end: u64,
+}
+
+impl Tape {
+    pub(crate) fn end(&self) -> u64 {
+        self.end
+    }
+
+    fn write(&mut self, samples: &[f32], most: usize) {
+        self.samples.extend(samples);
+        self.end += samples.len() as u64;
+        let extra = self.samples.len().saturating_sub(most);
+        self.samples.drain(..extra);
+    }
+
+    // fills out with what was heard from a position and returns where to read next
+    pub(crate) fn read(&self, from: u64, out: &mut [f32]) -> u64 {
+        let start = self.end - self.samples.len() as u64;
+        let from = from.max(start);
+        let heard = self.samples.range((from - start) as usize..);
+        let count = heard.len().min(out.len());
+        for (slot, sample) in out.iter_mut().zip(heard) {
+            *slot = *sample;
+        }
+        from + count as u64
+    }
+}
 
 pub(crate) enum Dsp {
     // passes its input on, as a destination does
@@ -1367,11 +1399,7 @@ impl Unit {
                 let mut stereo = Block::default();
                 stereo.reset(2);
                 stereo.add(&inputs[0], true);
-                let mut heard = lock(heard);
-                heard.extend(&stereo.data);
-                let most = quantum.rate as usize * 2 * 10;
-                let extra = heard.len().saturating_sub(most);
-                heard.drain(..extra);
+                lock(heard).write(&stereo.data, quantum.rate as usize * 2 * 10);
             }
             Dsp::Worklet {
                 processor,
@@ -1880,6 +1908,22 @@ mod tests {
 
     fn close(value: f32, expected: f32) {
         assert!((value - expected).abs() < 1e-4, "{value} is not {expected}");
+    }
+
+    #[test]
+    fn a_tape_serves_readers_at_their_own_positions() {
+        let mut tape = Tape::default();
+        tape.write(&[1.0, 2.0, 3.0, 4.0], 6);
+        let late = tape.end();
+        let mut out = [0.0; 2];
+        let next = tape.read(0, &mut out);
+        assert_eq!((next, out), (2, [1.0, 2.0]));
+        tape.write(&[5.0, 6.0, 7.0, 8.0], 6);
+        assert_eq!((tape.read(late, &mut out), out), (6, [5.0, 6.0]));
+        assert_eq!((tape.read(0, &mut out), out), (4, [3.0, 4.0]));
+        let mut out = [0.0; 4];
+        assert_eq!((tape.read(6, &mut out), out), (8, [7.0, 8.0, 0.0, 0.0]));
+        assert_eq!(tape.read(8, &mut out), 8);
     }
 
     #[test]

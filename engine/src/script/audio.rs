@@ -4041,24 +4041,7 @@ impl ScriptRuntime {
     ) -> ObjectHandle {
         let rate = self.audio.context(context).rate;
         let heard = Heard::default();
-        let render = AudioRender::default();
-        render.set_sample_rate(rate);
-        render.set_running(true);
-        let ring = heard.clone();
-        render.set_feed(Arc::new(move |out: &mut [f32], channels: usize| {
-            let mut ring = lock(&ring);
-            for frame in out.chunks_exact_mut(channels) {
-                let (Some(left), Some(right)) = (ring.pop_front(), ring.pop_front()) else {
-                    break;
-                };
-                match frame {
-                    [only] => *only = (left + right) * 0.5,
-                    [first, second, ..] => (*first, *second) = (left, right),
-                    [] => {}
-                }
-            }
-        }));
-        let stream = self.new_audio_media_stream(context, render, rate);
+        let stream = self.new_audio_media_stream(heard.clone(), rate);
         let mut unit = Unit::new(Dsp::Capture(heard), Vec::new());
         unit.mixing.mode = CountMode::Explicit;
         self.add_node(

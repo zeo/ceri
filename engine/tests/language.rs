@@ -6167,8 +6167,13 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             globalThis.__wavChunks = [];
             wavRec.ondataavailable = (e) => globalThis.__wavChunks.push(e.data);
             wavRec.start();
+            const twin = new MediaRecorder(dest.stream, { mimeType: "audio/wav" });
+            globalThis.__twinChunks = [];
+            twin.ondataavailable = (e) => globalThis.__twinChunks.push(e.data);
+            twin.start();
             globalThis.__stopWav = () => {
               wavRec.stop();
+              twin.stop();
               actx.close();
             };
             "##,
@@ -6197,6 +6202,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
               const webmBuf = new Uint8Array(await globalThis.__webmChunks[0].arrayBuffer());
               const mp4Buf = new Uint8Array(await globalThis.__mp4Chunks[0].arrayBuffer());
               const wavBuf = new Uint8Array(await globalThis.__wavChunks[0].arrayBuffer());
+              const twinBuf = new Uint8Array(await globalThis.__twinChunks[0].arrayBuffer());
               const toHex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join("");
               const webmMagic = webmBuf[0] === 0x1A && webmBuf[1] === 0x45 && webmBuf[2] === 0xDF && webmBuf[3] === 0xA3;
               const mp4Magic = String.fromCharCode(mp4Buf[4], mp4Buf[5], mp4Buf[6], mp4Buf[7]) === "ftyp";
@@ -6211,6 +6217,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
                 wavMagic,
                 globalThis.__webmChunks[0].type,
                 globalThis.__wavChunks[0].type,
+                toHex(twinBuf) === toHex(wavBuf),
               ].join("|"));
               console.log("HEX:" + toHex(webmBuf) + "|" + toHex(mp4Buf) + "|" + toHex(wavBuf));
             })();
@@ -6223,7 +6230,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
         &[
             "true,true,true,true,true,false,false,false|true|1|video|NotSupportedError|InvalidStateError",
             "start:recording,data:true:true:true,pause:paused,resume:recording,data:true:true:true,data:true:true:true,stop:inactive",
-            "true|true|true|true|video/webm; codecs=vp9|audio/wav",
+            "true|true|true|true|video/webm; codecs=vp9|audio/wav|true",
         ]
     );
     let hex_line = runtime.logs()[3]
@@ -6252,9 +6259,13 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
     let wav_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[2]))
         .expect("wav blob must demux cleanly");
     let pcm = wav_demux.pcm_audio.expect("wav should contain pcm audio");
-    assert!(
-        pcm.samples.iter().any(|&s| (s - 0.5).abs() < 0.02),
-        "wav pcm should contain AudioContext rendered 0.5 amplitude"
+    assert_eq!(
+        pcm.samples
+            .iter()
+            .filter(|&&s| (s - 0.5).abs() < 0.02)
+            .count(),
+        4096,
+        "wav pcm should hold the whole tone in both channels"
     );
 }
 
