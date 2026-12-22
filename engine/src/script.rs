@@ -107,6 +107,7 @@ mod pattern;
 mod pattern_binary;
 mod pattern_unicode;
 mod perf_observers;
+mod pointer_lock;
 mod promises;
 mod ranges;
 mod realm;
@@ -1862,6 +1863,7 @@ pub struct ScriptRuntime {
     activated_at: Option<u64>,
     // the element the page asked to show fullscreen, which the window follows
     fullscreen_element: Option<NodeId>,
+    pointer_lock: pointer_lock::PointerLock,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
     font_set_faces: RefCell<Vec<object::ObjectHandle>>,
@@ -3131,6 +3133,7 @@ impl ScriptRuntime {
             event_sources: HashMap::default(),
             activated_at: None,
             fullscreen_element: None,
+            pointer_lock: pointer_lock::PointerLock::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
             font_sheet_faces: RefCell::new(Vec::new()),
@@ -5704,6 +5707,7 @@ impl ScriptRuntime {
         self.visible = visible;
         if !visible {
             self.leave_fullscreen()?;
+            self.leave_pointer_lock(false)?;
         }
         self.fire(
             ListenerTarget::Node(self.document_node()),
@@ -5761,10 +5765,13 @@ impl ScriptRuntime {
         self.focused_element
     }
 
-    // the focused element as a tree sees it: a focus inside a shadow tree shows as that tree's host
     fn active_element_in(&self, tree: NodeId) -> Option<NodeId> {
+        self.seen_from(tree, self.active_element()?)
+    }
+
+    // an element as a tree sees it: one inside a shadow tree shows as that tree's host
+    fn seen_from(&self, tree: NodeId, mut node: NodeId) -> Option<NodeId> {
         let document = self.document.borrow();
-        let mut node = self.active_element()?;
         loop {
             let root = document.tree_root(node);
             if root == tree {
@@ -13069,6 +13076,12 @@ impl ScriptRuntime {
             {
                 self.leave_fullscreen()?;
             }
+            if self
+                .pointer_lock_element()
+                .is_some_and(|node| !self.document.borrow().is_connected(node))
+            {
+                self.leave_pointer_lock(false)?;
+            }
             // mutation observers are notified from the microtask queue, ahead of what follows
             if self.document.borrow().has_mutations() || self.mutation_records_waiting() {
                 self.notify_mutation_observers()?;
@@ -19080,6 +19093,7 @@ impl ScriptRuntime {
             event_sources: _,
             activated_at: _,
             fullscreen_element: _,
+            pointer_lock: _,
             font_set: _,
             font_set_faces: _,
             font_sheet_faces: _,

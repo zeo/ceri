@@ -97,6 +97,13 @@ pub enum InputEvent {
         paths: Vec<std::path::PathBuf>,
     },
     FilesLeft,
+    // how far the mouse moved while the page holds the pointer in place
+    PointerMotion {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    // the window could not hold the pointer, or gave it back
+    ExitPointerLock,
     FilesDropped {
         x: f32,
         y: f32,
@@ -593,6 +600,8 @@ pub struct Frame {
     pub title: Option<String>,
     // whether the page asked for fullscreen through requestFullscreen
     pub fullscreen: bool,
+    // whether an element of the page holds the pointer through requestPointerLock
+    pub pointer_locked: bool,
     pub canvas: std::sync::Arc<Canvas>,
     // the page's canvas colour, which fills the window past this frame while one of a new
     // size is made
@@ -1439,11 +1448,10 @@ fn run_live_engine_worker(
         let command = match command {
             Some(mut command) if is_pointer_move(&command) => {
                 while let Ok(next) = commands.try_recv() {
-                    if !is_pointer_move(&next) {
+                    if let Some(next) = fold_command(&mut command, next) {
                         held = Some(next);
                         break;
                     }
-                    command = next;
                 }
                 Some(command)
             }
@@ -1736,8 +1744,11 @@ impl PausedQueue {
         };
         let mut queued = self.queued.borrow_mut();
         match queued.back_mut() {
-            Some(last) if is_pointer_move(last) && is_pointer_move(&command) => *last = command,
-            _ => queued.push_back(command),
+            Some(last) => {
+                let next = fold_command(last, command);
+                queued.extend(next);
+            }
+            None => queued.push_back(command),
         }
         incoming
     }
@@ -1786,10 +1797,53 @@ fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
     matches!(
         command,
         EngineWorkerCommand::Input {
-            event: InputEvent::PointerMove { .. },
+            event: InputEvent::PointerMove { .. } | InputEvent::PointerMotion { .. },
             ..
         }
     )
+}
+
+// folds a pointer move into the one queued just ahead of it: the newest place stands for a run
+// of them, and motion adds up. gives the event back when the two do not go together
+pub(crate) fn fold_move(last: &mut InputEvent, next: InputEvent) -> Option<InputEvent> {
+    match (&mut *last, next) {
+        (InputEvent::PointerMove { .. }, next @ InputEvent::PointerMove { .. })
+        | (InputEvent::FilesOver { .. }, next @ InputEvent::FilesOver { .. }) => *last = next,
+        (
+            InputEvent::PointerMotion { delta_x, delta_y },
+            InputEvent::PointerMotion {
+                delta_x: x,
+                delta_y: y,
+            },
+        ) => {
+            *delta_x += x;
+            *delta_y += y;
+        }
+        (_, next) => return Some(next),
+    }
+    None
+}
+
+fn fold_command(
+    last: &mut EngineWorkerCommand,
+    next: EngineWorkerCommand,
+) -> Option<EngineWorkerCommand> {
+    match (last, next) {
+        (
+            EngineWorkerCommand::Input {
+                request_id: last_id,
+                event: last,
+            },
+            EngineWorkerCommand::Input { request_id, event },
+        ) => {
+            let left = fold_move(last, event);
+            if left.is_none() {
+                *last_id = request_id;
+            }
+            left.map(|event| EngineWorkerCommand::Input { request_id, event })
+        }
+        (_, next) => Some(next),
+    }
 }
 
 fn answer(
@@ -2207,6 +2261,25 @@ impl EngineHost {
                 self.browser.set_display(size, available);
                 InputResult::default()
             }
+            InputEvent::PointerMotion { .. }
+            | InputEvent::PointerMove { .. }
+            | InputEvent::PointerDown { .. }
+            | InputEvent::PointerUp { .. }
+            | InputEvent::Click { .. }
+            | InputEvent::Scroll { .. }
+            | InputEvent::SmoothScroll { .. }
+                if self.browser.pointer_locked() =>
+            {
+                InputResult {
+                    handled: self.locked_input(event)?,
+                    ..InputResult::default()
+                }
+            }
+            InputEvent::PointerMotion { .. } => InputResult::default(),
+            InputEvent::ExitPointerLock => InputResult {
+                handled: self.browser.exit_pointer_lock()?,
+                ..InputResult::default()
+            },
             InputEvent::ExitFullscreen => InputResult {
                 handled: self.browser.exit_fullscreen()?,
                 ..InputResult::default()
@@ -2688,6 +2761,54 @@ impl EngineHost {
         })
     }
 
+    // what the mouse does while an element holds the pointer goes to that element alone
+    fn locked_input(&mut self, event: InputEvent) -> Result<bool, NavigationError> {
+        // a press that locked the pointer drags nothing further
+        self.selecting = false;
+        self.selecting_thumb = None;
+        self.resizing = None;
+        self.range_drag = None;
+        self.drag_press = None;
+        self.smooth_scroll = None;
+        let still = (0.0, 0.0);
+        match event {
+            InputEvent::PointerMotion { delta_x, delta_y }
+                if delta_x.is_finite() && delta_y.is_finite() =>
+            {
+                self.browser
+                    .dispatch_locked("pointermove", (delta_x, delta_y))
+            }
+            InputEvent::PointerDown { button, .. } => {
+                self.pointer_buttons |= button_mask(button);
+                self.browser.set_pointer_button(button_index(button), true);
+                self.browser.dispatch_locked("pointerdown", still)
+            }
+            InputEvent::PointerUp { button, .. } => {
+                let pressed_here = self.pointer_buttons & button_mask(button) != 0;
+                self.pointer_buttons &= !button_mask(button);
+                self.browser.set_pointer_button(button_index(button), false);
+                let mut handled = self.browser.dispatch_locked("pointerup", still)?;
+                if button != PointerButton::Primary && pressed_here {
+                    handled |= self.browser.dispatch_locked("auxclick", still)?;
+                    if button == PointerButton::Secondary {
+                        handled |= self.browser.dispatch_locked("contextmenu", still)?;
+                    }
+                }
+                Ok(handled)
+            }
+            InputEvent::Click { .. } => self.browser.click_locked(),
+            InputEvent::Scroll {
+                delta_x, delta_y, ..
+            }
+            | InputEvent::SmoothScroll {
+                delta_x, delta_y, ..
+            } if delta_x.is_finite() && delta_y.is_finite() => {
+                self.browser.wheel_locked(delta_x, delta_y)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub fn render(&mut self) -> Result<Option<Frame>, NavigationError> {
         self.pump_workers()?;
         self.dirty |= self.browser.settle_menu()?;
@@ -2707,6 +2828,7 @@ impl EngineHost {
             scale: self.scale,
             title: self.browser.title(),
             fullscreen: self.browser.fullscreen(),
+            pointer_locked: self.browser.pointer_locked(),
             canvas,
             background: self.browser.canvas_color(),
             planes,
@@ -5371,6 +5493,88 @@ mod tests {
             *self.text.borrow_mut() = text.to_string();
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_locked_pointer_sends_motion_presses_and_wheel_to_its_element() {
+        let mut browser = Browser::new(bundle(
+            "<body style='margin:0'><div id=a style='width:50px;height:50px'></div>\
+             <div id=b style='width:50px;height:50px'></div><script>\
+             const log = e => console.log(e.type, e.target.id, e.clientX, e.movementX, e.movementY);\
+             for (const t of ['mousemove', 'mousedown', 'mouseup', 'click', 'wheel', 'contextmenu'])\
+             addEventListener(t, log);\
+             a.onmousedown = () => { a.requestPointerLock() }</script>",
+        ));
+        browser.set_pointer_lock(true);
+        let size = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let mut host = EngineHost::new(browser, size);
+        host.navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let send = |host: &mut EngineHost, event| {
+            let seen = host.browser_mut().console_logs().len();
+            host.input(event).expect("the input lands");
+            host.input(InputEvent::AdvanceTime(1)).expect("time passes");
+            host.browser_mut().console_logs()[seen..].to_vec()
+        };
+        let motion = InputEvent::PointerMotion {
+            delta_x: 7.0,
+            delta_y: -3.0,
+        };
+        assert!(send(&mut host, motion.clone()).is_empty());
+        let to = |x| InputEvent::PointerMove { x, y: 60.0 };
+        assert_eq!(send(&mut host, to(10.0)), ["mousemove b 10 0 0"]);
+        assert_eq!(send(&mut host, to(15.0)), ["mousemove b 15 5 0"]);
+        let (x, y, button) = (20.0, 20.0, PointerButton::Primary);
+        assert_eq!(
+            send(&mut host, InputEvent::PointerDown { x, y, button }),
+            ["mousedown a 20 0 0"]
+        );
+        let frame = host.render().expect("a frame").expect("a new frame");
+        assert!(frame.pointer_locked);
+        assert!(send(&mut host, to(30.0)).is_empty());
+        assert_eq!(send(&mut host, motion.clone()), ["mousemove a 20 7 -3"]);
+        let y = 80.0;
+        assert_eq!(
+            send(&mut host, InputEvent::PointerUp { x, y, button }),
+            ["mouseup a 20 0 0"]
+        );
+        assert_eq!(
+            send(&mut host, InputEvent::Click { x, y }),
+            ["click a 20 0 0"]
+        );
+        let button = PointerButton::Secondary;
+        send(&mut host, InputEvent::PointerDown { x, y, button });
+        assert_eq!(
+            send(&mut host, InputEvent::PointerUp { x, y, button }),
+            ["mouseup a 20 0 0", "contextmenu a 20 0 0"]
+        );
+        let wheel = InputEvent::SmoothScroll {
+            x,
+            y,
+            delta_x: 0.0,
+            delta_y: 9.0,
+        };
+        assert_eq!(send(&mut host, wheel), ["wheel a 20 0 0"]);
+        send(&mut host, InputEvent::Blur);
+        let frame = host.render().expect("a frame").expect("a new frame");
+        assert!(!frame.pointer_locked);
+        assert!(send(&mut host, motion).is_empty());
+    }
+
+    #[test]
+    fn queued_pointer_motion_adds_up_while_queued_moves_give_way_to_the_newest() {
+        let motion = |delta_x, delta_y| InputEvent::PointerMotion { delta_x, delta_y };
+        let mut last = motion(1.0, 2.0);
+        assert_eq!(fold_move(&mut last, motion(3.0, -5.0)), None);
+        assert_eq!(last, motion(4.0, -3.0));
+        let place = |x| InputEvent::PointerMove { x, y: 0.0 };
+        assert_eq!(fold_move(&mut last, place(1.0)), Some(place(1.0)));
+        let mut last = place(1.0);
+        assert_eq!(fold_move(&mut last, place(2.0)), None);
+        assert_eq!(last, place(2.0));
     }
 
     fn prose_host(source: &str, width: f32, height: f32) -> (EngineHost, Rc<SharedClipboard>) {

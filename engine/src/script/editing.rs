@@ -755,9 +755,10 @@ impl ScriptRuntime {
     ) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         self.unclaimed_key = false;
-        // escape takes the page out of fullscreen before anything else sees it, as browsers do
-        if key == "Escape" && self.fullscreen_requested() {
-            return self.leave_fullscreen();
+        // escape frees the pointer and takes the page out of fullscreen before anything else
+        // sees it, as browsers do
+        if key == "Escape" && (self.leave_pointer_lock(false)? | self.leave_fullscreen()?) {
+            return Ok(true);
         }
         self.note_key_press(key);
         let Some(focused) = self.key_target() else {

@@ -492,6 +492,7 @@ static INTERFACES: &[Interface] = &[
             ("getAttributeNodeNS", OwnCall(2)),
             ("moveBefore", OwnCall(2)),
             ("requestFullscreen", Method(0)),
+            ("requestPointerLock", Method(0)),
             ("tagName", ReadOnly),
             ("localName", ReadOnly),
             ("namespaceURI", ReadOnly),
@@ -680,6 +681,7 @@ static INTERFACES: &[Interface] = &[
             ("serializable", ReadOnly),
             ("onslotchange", Handler),
             ("activeElement", ReadOnly),
+            ("pointerLockElement", ReadOnly),
             ("innerHTML", ReadWrite),
             ("setHTMLUnsafe", Method(1)),
             ("getHTML", Method(0)),
@@ -708,6 +710,8 @@ static INTERFACES: &[Interface] = &[
             ("readyState", ReadOnly),
             ("onreadystatechange", Handler),
             ("onvisibilitychange", Handler),
+            ("onpointerlockchange", Handler),
+            ("onpointerlockerror", Handler),
             ("domain", ReadWrite),
             ("visibilityState", ReadOnly),
             ("hidden", ReadOnly),
@@ -719,6 +723,8 @@ static INTERFACES: &[Interface] = &[
             ("fullscreenEnabled", ReadOnly),
             ("fullscreen", ReadOnly),
             ("exitFullscreen", Method(0)),
+            ("pointerLockElement", ReadOnly),
+            ("exitPointerLock", Method(0)),
             ("children", ReadOnly),
             ("firstElementChild", ReadOnly),
             ("lastElementChild", ReadOnly),
@@ -3382,6 +3388,17 @@ impl ScriptRuntime {
             }
             ("fonts", Access::Get) if on_document => self.font_set(),
             ("requestFullscreen", Access::Call) => self.request_fullscreen(node)?,
+            ("requestPointerLock", Access::Call) => self.request_pointer_lock(node),
+            ("exitPointerLock", Access::Call) if on_document => {
+                self.schedule_native_task(Native::UnlockPointer);
+                Value::Undefined
+            }
+            ("pointerLockElement", Access::Get) => {
+                let element = self
+                    .pointer_lock_element()
+                    .and_then(|element| self.seen_from(node, element));
+                self.optional_node(element)
+            }
             ("exitFullscreen", Access::Call) if on_document => {
                 if self.leave_fullscreen()? {
                     Value::Promise(self.fulfilled_promise(Value::Undefined))

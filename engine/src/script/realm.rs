@@ -18,6 +18,9 @@ use super::*;
 pub(super) enum Native {
     ObjectConstructor,
     ObjectCreate,
+    // the element, and whether the user had just acted when the page asked
+    LockPointer(NodeId, bool),
+    UnlockPointer,
     ObjectDefineProperty,
     ObjectDefineProperties,
     ObjectGetPrototypeOf,
@@ -6885,6 +6888,16 @@ impl ScriptRuntime {
                         )))
                     }
                 }
+            }
+            Native::LockPointer(node, active) => {
+                if let Value::Promise(promise) = &first {
+                    self.lock_pointer(*node, *active, promise)?;
+                }
+                Ok(Value::Undefined)
+            }
+            Native::UnlockPointer => {
+                self.leave_pointer_lock(true)?;
+                Ok(Value::Undefined)
             }
             Native::DecodeUri(component) => {
                 let text = self.coerce_string(first)?;

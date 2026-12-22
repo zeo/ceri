@@ -14,12 +14,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{
-    CursorIcon, Fullscreen, ResizeDirection, Theme, UserAttentionType, Window, WindowId,
-    WindowLevel,
+    CursorGrabMode, CursorIcon, Fullscreen, ResizeDirection, Theme, UserAttentionType, Window,
+    WindowId, WindowLevel,
 };
 
 type WindowSurface = Surface<OwnedDisplayHandle, Rc<Window>>;
@@ -1571,6 +1573,7 @@ struct AppWindow {
     applied_title: Option<String>,
     // the fullscreen the page last asked for, so only its changes move the window
     page_fullscreen: bool,
+    pointer_locked: bool,
     applied_cursor: Option<crate::css::Cursor>,
     viewport: Size,
     // the monitor's scale times the page zoom
@@ -1666,6 +1669,7 @@ where
                 move || {
                     let mut browser = factory(&context)?;
                     browser.set_see_through(see_through);
+                    browser.set_pointer_lock(!background_mode());
                     if let Some(reason) = recovery {
                         browser.show_recovery(500, &reason);
                     }
@@ -1698,6 +1702,7 @@ where
             backlog: std::collections::VecDeque::new(),
             applied_title: None,
             page_fullscreen: false,
+            pointer_locked: false,
             applied_cursor: None,
             viewport,
             scale: 1.0,
@@ -2271,6 +2276,7 @@ impl AppWindow {
                         self.submit(InputEvent::CompositionCancel);
                     }
                     self.applied_ime_area = None;
+                    self.hold_pointer(false);
                     self.submit(InputEvent::Blur);
                 }
                 self.publish();
@@ -2390,6 +2396,9 @@ impl AppWindow {
                 }
                 let reentered = !self.cursor_inside;
                 self.cursor_inside = true;
+                if self.pointer_locked {
+                    return;
+                }
                 let edge = self.resize_edge(position.x, position.y);
                 if edge != self.edge || reentered {
                     self.edge = edge;
@@ -2843,7 +2852,7 @@ impl AppWindow {
         };
         let page = self.applied_cursor.unwrap_or_default();
         let (icon, visible) = resolve_cursor(page, self.edge, self.cursor_inside);
-        window.set_cursor_visible(visible);
+        window.set_cursor_visible(visible && !self.pointer_locked);
         window.set_cursor(icon);
     }
 
@@ -2911,6 +2920,54 @@ impl AppWindow {
         }
     }
 
+    // keeps the pointer in place and out of sight for a page that locked it, or gives it back
+    fn hold_pointer(&mut self, locked: bool) {
+        if locked == self.pointer_locked {
+            return;
+        }
+        let Some(window) = &self.window else {
+            return;
+        };
+        // a frame made before the blur may still ask for the pointer
+        if locked && !window.has_focus() {
+            return;
+        }
+        let held = if locked {
+            window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+        } else {
+            window.set_cursor_grab(CursorGrabMode::None)
+        };
+        if let Err(error) = held {
+            eprintln!("ceri: the pointer lock did not change: {error}");
+            if locked {
+                self.submit(InputEvent::ExitPointerLock);
+                return;
+            }
+        }
+        self.pointer_locked = locked;
+        if locked {
+            self.edge = None;
+        }
+        self.show_cursor();
+    }
+
+    fn pointer_motion(&mut self, (x, y): (f64, f64)) {
+        if !self.pointer_locked {
+            return;
+        }
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            f64::from(self.scale)
+        } else {
+            1.0
+        };
+        self.submit(InputEvent::PointerMotion {
+            delta_x: (x / scale) as f32,
+            delta_y: (y / scale) as f32,
+        });
+    }
+
     fn apply_title(&mut self, frame: &Frame) {
         let title = frame
             .title
@@ -2974,6 +3031,7 @@ impl AppWindow {
         }
         self.apply_title(&frame);
         self.apply_fullscreen(&frame);
+        self.hold_pointer(frame.pointer_locked);
         let Some(output) = &mut self.output else {
             return;
         };
@@ -3319,6 +3377,14 @@ where
         self.sweep(event_loop);
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            for window in self.windows.values_mut() {
+                window.pointer_motion(delta);
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         for window in self.windows.values_mut() {
             window.poll_worker();
@@ -3495,21 +3561,15 @@ fn layout_viewport(width: u32, height: u32, scale: f32) -> Size {
     }
 }
 
-// queues input behind what already waits; a run of moves waiting only needs its newest
+// queues input behind what already waits; a run of moves waiting folds into one
 fn wait_in_backlog(backlog: &mut std::collections::VecDeque<InputEvent>, event: InputEvent) {
-    if matches!(
-        (backlog.back(), &event),
-        (
-            Some(InputEvent::PointerMove { .. }),
-            InputEvent::PointerMove { .. }
-        ) | (
-            Some(InputEvent::FilesOver { .. }),
-            InputEvent::FilesOver { .. }
-        )
-    ) {
-        backlog.pop_back();
+    match backlog.back_mut() {
+        Some(last) => {
+            let next = crate::host::fold_move(last, event);
+            backlog.extend(next);
+        }
+        None => backlog.push_back(event),
     }
-    backlog.push_back(event);
 }
 
 // deactivates the thread's text services framework manager when no window stays open so windows
@@ -4976,6 +5036,7 @@ mod tests {
             scale: 1.0,
             title: None,
             fullscreen: false,
+            pointer_locked: false,
             background: [0, 0, 0],
             canvas: std::sync::Arc::new(canvas.clone()),
             planes: vec![(plane.clone(), std::sync::Arc::new(video), None)],
@@ -5018,6 +5079,7 @@ mod tests {
             scale: 1.0,
             title: None,
             fullscreen: false,
+            pointer_locked: false,
             background: [255, 255, 255],
             canvas: std::sync::Arc::new(crate::paint::Canvas::new(
                 4,
@@ -5053,6 +5115,7 @@ mod tests {
             scale: 1.0,
             title: None,
             fullscreen: false,
+            pointer_locked: false,
             background: [10, 20, 30],
             canvas: std::sync::Arc::new(crate::paint::Canvas::new(
                 2,
@@ -5087,6 +5150,7 @@ mod tests {
             scale: 1.0,
             title: None,
             fullscreen: false,
+            pointer_locked: false,
             background: [255, 255, 255],
             canvas: std::sync::Arc::new(
                 crate::paint::Canvas::new(2, 2, crate::css::Color::transparent()).overlaid(&[(
@@ -5184,6 +5248,7 @@ mod tests {
             scale: 1.0,
             title: None,
             fullscreen: false,
+            pointer_locked: false,
             background: [255, 255, 255],
             canvas: second.clone(),
             planes: Vec::new(),
@@ -5460,6 +5525,7 @@ mod geometry_tests {
             scale: 1.0,
             title: None,
             fullscreen: false,
+            pointer_locked: false,
             background: [15, 25, 35],
             canvas,
             planes: Vec::new(),
@@ -5824,6 +5890,7 @@ mod geometry_tests {
                     title: None,
                     background: [240, 240, 240],
                     fullscreen: false,
+                    pointer_locked: false,
                     planes: Vec::new(),
                 };
                 let prev_rev = rev;
@@ -6071,6 +6138,7 @@ mod geometry_tests {
                     title: None,
                     background: [244, 246, 248],
                     fullscreen: false,
+                    pointer_locked: false,
                     planes: Vec::new(),
                 };
                 let prev_rev = rev;

@@ -1418,6 +1418,7 @@ pub struct Browser {
     local_files: bool,
     zoom: f32,
     muted: bool,
+    pointer_lock: bool,
     user_stylesheet: Option<String>,
     console_logs: std::collections::VecDeque<(String, String)>,
     last_script_ms: Cell<f64>,
@@ -1695,6 +1696,7 @@ impl Browser {
         runtime.set_script_dialogs(self.script_dialogs.clone());
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         runtime.set_host_muted(self.muted);
+        runtime.allow_pointer_lock(self.pointer_lock);
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_media_encoder(self.media_encoder.clone());
         runtime.set_socket_waker(self.waker.clone());
@@ -1784,6 +1786,7 @@ impl Browser {
             local_files: false,
             zoom: 1.0,
             muted: false,
+            pointer_lock: false,
             user_stylesheet: None,
             console_logs: std::collections::VecDeque::new(),
             last_script_ms: Cell::new(0.0),
@@ -2082,6 +2085,15 @@ impl Browser {
         self.muted = muted;
         if let Some(page) = self.page.as_mut() {
             page.runtime.set_host_muted(muted);
+        }
+    }
+
+    // lets pages lock the pointer, for a host that can hold it in place and sends
+    // `InputEvent::PointerMotion` meanwhile
+    pub fn set_pointer_lock(&mut self, allowed: bool) {
+        self.pointer_lock = allowed;
+        if let Some(page) = self.page.as_mut() {
+            page.runtime.allow_pointer_lock(allowed);
         }
     }
 
@@ -2979,6 +2991,60 @@ impl Browser {
         self.page
             .as_ref()
             .is_some_and(|page| page.runtime.fullscreen_requested())
+    }
+
+    pub(crate) fn exit_pointer_lock(&mut self) -> Result<bool, NavigationError> {
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        page.runtime.leave_pointer_lock(false).map_err(script_error)
+    }
+
+    // whether an element holds the pointer, which the window then keeps in place
+    pub fn pointer_locked(&self) -> bool {
+        self.locked_element().is_some()
+    }
+
+    fn locked_element(&self) -> Option<NodeId> {
+        self.page.as_ref()?.runtime.pointer_lock_element()
+    }
+
+    // sends a pointer event to the element holding the pointer, with how far a move went
+    pub(crate) fn dispatch_locked(
+        &mut self,
+        event: &str,
+        (x, y): (f32, f32),
+    ) -> Result<bool, NavigationError> {
+        let Some(node) = self.locked_element() else {
+            return Ok(false);
+        };
+        let (x, y) = self.unzoom_point(x, y);
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.set_pointer_movement(x, y);
+        let handled = page
+            .runtime
+            .dispatch_pointer_event(node, event)
+            .map_err(script_error)?;
+        Ok(self.process_pending_navigation()?.is_some() || handled)
+    }
+
+    pub(crate) fn click_locked(&mut self) -> Result<bool, NavigationError> {
+        match self.locked_element() {
+            Some(node) => self.activate_node(node),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn wheel_locked(&mut self, x: f32, y: f32) -> Result<bool, NavigationError> {
+        let Some(node) = self.locked_element() else {
+            return Ok(false);
+        };
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let (handled, _) = page
+            .runtime
+            .dispatch_wheel_event(node, x, y)
+            .map_err(script_error)?;
+        Ok(self.process_pending_navigation()?.is_some() || handled)
     }
 
     pub fn accessibility_tree(&self) -> Option<AccessibilityNode> {
@@ -4442,7 +4508,8 @@ impl Browser {
     }
 
     pub fn blur(&mut self) -> Result<bool, NavigationError> {
-        let handled = {
+        let unlocked = self.exit_pointer_lock()?;
+        let handled = unlocked | {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             page.runtime
                 .blur_focused()

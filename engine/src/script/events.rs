@@ -717,6 +717,10 @@ fn key_code_name(key: &str) -> String {
 pub(super) struct PointerState {
     pub(super) x: f32,
     pub(super) y: f32,
+    // whether the host has reported a position yet
+    placed: bool,
+    // how far the last move went
+    movement: (f32, f32),
     #[cfg(feature = "media")]
     pub(super) moved_at: u64,
     // the button of the current press: 0 primary, 1 auxiliary, 2 secondary
@@ -995,6 +999,10 @@ impl ScriptRuntime {
                     }
                     set("pageX", Value::Number(f64::from(pointer.x + scroll.0)));
                     set("pageY", Value::Number(f64::from(pointer.y + scroll.1)));
+                    if matches!(event_type, "pointermove" | "mousemove") {
+                        set("movementX", Value::Number(f64::from(pointer.movement.0)));
+                        set("movementY", Value::Number(f64::from(pointer.movement.1)));
+                    }
                     let button = match event_type {
                         "pointerdown" | "pointerup" | "mousedown" | "mouseup" | "auxclick"
                         | "contextmenu" => pointer.button,
@@ -2442,8 +2450,18 @@ impl ScriptRuntime {
         {
             self.pointer.moved_at = self.clock;
         }
+        self.pointer.movement = match self.pointer.placed {
+            true => (x - self.pointer.x, y - self.pointer.y),
+            false => (0.0, 0.0),
+        };
+        self.pointer.placed = true;
         self.pointer.x = x;
         self.pointer.y = y;
+    }
+
+    // motion of a locked pointer, which stays where it is
+    pub(crate) fn set_pointer_movement(&mut self, x: f32, y: f32) {
+        self.pointer.movement = (x, y);
     }
 
     pub(crate) fn set_press_on_grip(&mut self, on_grip: bool) {
@@ -2647,6 +2665,11 @@ impl ScriptRuntime {
     }
 
     // hands capture over to what script last asked for, with lost and got events
+    pub(super) fn release_pointer_capture(&mut self) -> Result<(), ScriptError> {
+        self.pointer.pending_capture = None;
+        self.process_pointer_capture()
+    }
+
     fn process_pointer_capture(&mut self) -> Result<(), ScriptError> {
         let connected = |runtime: &Self, node: NodeId| runtime.document.borrow().is_connected(node);
         if self
