@@ -3477,7 +3477,7 @@ impl ScriptRuntime {
                 None,
             )?;
             let meta = if let Some(dc) = packet.decoder_config {
-                let dc_obj = plain_object([
+                let mut entries = vec![
                     ("codec".to_string(), Value::String(dc.codec.into())),
                     (
                         "sampleRate".to_string(),
@@ -3487,8 +3487,14 @@ impl ScriptRuntime {
                         "numberOfChannels".to_string(),
                         Value::Number(f64::from(dc.number_of_channels)),
                     ),
-                ]);
-                plain_object([("decoderConfig".to_string(), dc_obj)])
+                ];
+                if let Some(desc) = dc.description {
+                    entries.push((
+                        "description".to_string(),
+                        Value::Bytes(Rc::new(RefCell::new(ByteBuffer::from(desc.to_vec())))),
+                    ));
+                }
+                plain_object([("decoderConfig".to_string(), plain_object(entries))])
             } else {
                 plain_object(Vec::new())
             };

@@ -1332,6 +1332,7 @@ pub struct Browser {
     link_opener: Option<Rc<dyn LinkOpener>>,
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
+    media_encoder: Option<Arc<dyn crate::MediaEncoder>>,
     time_zone: Option<Rc<dyn crate::TimeZone>>,
     // whether pages run by the real clock, as in a window, or by the steps a host takes
     real_time: bool,
@@ -1624,6 +1625,7 @@ impl Browser {
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         runtime.set_host_muted(self.muted);
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
+        runtime.set_media_encoder(self.media_encoder.clone());
         runtime.set_socket_waker(self.waker.clone());
         if attach_bridge
             && !self.web_mode
@@ -1700,6 +1702,7 @@ impl Browser {
             link_opener: None,
             audio_device: None,
             media_decoder: None,
+            media_encoder: None,
             time_zone: None,
             real_time: false,
             locale: None,
@@ -1815,12 +1818,17 @@ impl Browser {
         self
     }
 
-    // the speakers a page's audio contexts play through; without one they keep time silently
+    pub fn with_media_encoder(mut self, encoder: Arc<dyn crate::MediaEncoder>) -> Self {
+        self.media_encoder = Some(encoder);
+        self
+    }
+
     pub fn with_media_decoder(mut self, decoder: Arc<dyn crate::MediaDecoder>) -> Self {
         self.media_decoder = Some(decoder);
         self
     }
 
+    // the speakers a page's audio contexts play through; without one they keep time silently
     pub fn with_audio_device(mut self, device: Rc<dyn crate::AudioDevice>) -> Self {
         self.audio_device = Some(device);
         self

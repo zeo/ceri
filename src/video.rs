@@ -1114,38 +1114,39 @@ mod platform {
         DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex, IDXGIResource1,
     };
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer,
-        IMFActivate, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager,
-        IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFTransform,
-        MF_BYTESTREAM_CONTENT_TYPE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
-        MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-        MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL,
-        MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA,
-        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-        MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC,
-        MFAudioFormat_Float, MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis,
-        MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE,
-        MFSampleExtension_CleanPoint, MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER,
-        MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
-        MFVideoFormat_RGB32, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes,
+        IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+        IMFSample, IMFSourceReader, IMFTransform, MF_BYTESTREAM_CONTENT_TYPE, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+        MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL, MF_MT_MAX_MASTERING_LUMINANCE,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float,
+        MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis, MFMediaType_Audio,
+        MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
+        MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_DECODER,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
+        MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
         MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferFunction,
         MFVideoTransferMatrix, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
-        MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12, eAVEncH264VProfile_Base,
-        eAVEncH264VProfile_Main,
+        MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12, eAVEncH264VProfile,
+        eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -2313,9 +2314,6 @@ mod platform {
             let sw_flags = (MFT_ENUM_FLAG_SYNCMFT.0
                 | MFT_ENUM_FLAG_LOCALMFT.0
                 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
-            let hw_flags = (MFT_ENUM_FLAG_HARDWARE.0
-                | MFT_ENUM_FLAG_ASYNCMFT.0
-                | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
             let has_encoder = |category: GUID, major: GUID, subtype: GUID, flags: u32| -> bool {
                 let output = MFT_REGISTER_TYPE_INFO {
                     guidMajorType: major,
@@ -2350,7 +2348,8 @@ mod platform {
             };
             let detail = |category: GUID, major: GUID, subtype: GUID| CodecCapabilityDetail {
                 software: has_encoder(category, major, subtype, sw_flags),
-                hardware: has_encoder(category, major, subtype, hw_flags),
+                // hardware encoders are asynchronous, which open_video_encoder does not drive
+                hardware: false,
             };
             CodecCapabilityMatrix {
                 h264: detail(
@@ -2484,6 +2483,39 @@ mod platform {
     // safety: video encoder host creates, calls, and drops mf video encoder on one worker thread
     unsafe impl Send for MfVideoPacketEncoder {}
 
+    // false when the encoder has no such setting
+    fn set_encoder_value(transform: &IMFTransform, setting: &GUID, value: u32) -> bool {
+        let Ok(codec_api) = transform.cast::<ICodecAPI>() else {
+            return false;
+        };
+        let value = VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_UI4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { ulVal: value },
+                }),
+            },
+        };
+        // safety: the setting and its plain integer variant outlive the call
+        unsafe { codec_api.SetValue(setting, &value) }.is_ok()
+    }
+
+    // the profile a codec string such as avc1.42E01E asks for
+    fn h264_profile(codec: &str) -> eAVEncH264VProfile {
+        let profile = codec
+            .split_once('.')
+            .and_then(|(_, detail)| detail.get(..2))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match profile {
+            Some(0x42) => eAVEncH264VProfile_Base,
+            Some(0x64) => eAVEncH264VProfile_High,
+            _ => eAVEncH264VProfile_Main,
+        }
+    }
+
     pub(super) fn open_video_encoder(
         config: &VideoEncoderConfig,
     ) -> Result<Box<dyn VideoPacketEncoder>, String> {
@@ -2509,6 +2541,8 @@ mod platform {
             subtype,
             codec,
         )?;
+        // packets leave in display order, as a page's muxer expects
+        set_encoder_value(&transform, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         let fps = config.framerate.unwrap_or(30.0).clamp(1.0, 240.0).round() as u32;
         let bitrate = config
             .bitrate
@@ -2543,7 +2577,8 @@ mod platform {
                 .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
                 .map_err(text)?;
             if codec == MediaCodec::H264 {
-                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+                let profile = h264_profile(&config.codec);
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32);
                 if transform.SetOutputType(0, &out_type, 0).is_err() {
                     let _ =
                         out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
@@ -2757,21 +2792,8 @@ mod platform {
                 let _ = sample.SetSampleTime(timestamp_us.saturating_mul(10));
                 let dur = duration_us.unwrap_or(self.default_duration_us);
                 let _ = sample.SetSampleDuration((dur.min(i64::MAX as u64 / 10) as i64) * 10);
-                if options.key_frame
-                    && let Ok(codec_api) = self.transform.cast::<ICodecAPI>()
-                {
-                    let force = VARIANT {
-                        Anonymous: VARIANT_0 {
-                            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                                vt: VT_UI4,
-                                wReserved1: 0,
-                                wReserved2: 0,
-                                wReserved3: 0,
-                                Anonymous: VARIANT_0_0_0 { ulVal: 1 },
-                            }),
-                        },
-                    };
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &force);
+                if options.key_frame {
+                    set_encoder_value(&self.transform, &CODECAPI_AVEncVideoForceKeyFrame, 1);
                 }
             }
             let mut out = Vec::new();
@@ -2821,26 +2843,11 @@ mod platform {
 
         fn reconfigure_bitrate(&mut self, bitrate: u64) -> Result<bool, String> {
             let clamped = bitrate.clamp(1, u32::MAX as u64) as u32;
-            // safety: attempts dynamic bitrate update through ICodecAPI; falls back to worker reopen if unsupported
-            unsafe {
-                let Ok(codec_api) = self.transform.cast::<ICodecAPI>() else {
-                    return Ok(false);
-                };
-                let value = VARIANT {
-                    Anonymous: VARIANT_0 {
-                        Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                            vt: VT_UI4,
-                            wReserved1: 0,
-                            wReserved2: 0,
-                            wReserved3: 0,
-                            Anonymous: VARIANT_0_0_0 { ulVal: clamped },
-                        }),
-                    },
-                };
-                Ok(codec_api
-                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value)
-                    .is_ok())
-            }
+            Ok(set_encoder_value(
+                &self.transform,
+                &CODECAPI_AVEncCommonMeanBitRate,
+                clamped,
+            ))
         }
     }
 
@@ -14321,6 +14328,101 @@ clip.mp4
         assert_440hz_tone_samples(&left, 48_000, "demuxed mp4 audio queue");
 
         // round-trip 2: real platform container reader (windows mf / linux ffmpeg)
+        verify_mp4_container_with_platform_readers(&mp4);
+    }
+
+    #[test]
+    fn a_page_records_its_canvas_and_sound_into_a_playable_mp4() {
+        if host_lacks_codecs() {
+            return;
+        }
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let mut resources = ceri_engine::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                b"<canvas id='c' width='64' height='64'></canvas>\
+                  <script>\
+                  const paint = c.getContext('2d');\
+                  const fill = (color) => { paint.fillStyle = color; paint.fillRect(0, 0, 64, 64); };\
+                  fill('#ff0000');\
+                  const audio = new AudioContext({ sampleRate: 48000 });\
+                  const tone = audio.createOscillator(), half = audio.createGain();\
+                  const out = audio.createMediaStreamDestination();\
+                  tone.frequency.value = 440; half.gain.value = 0.5;\
+                  tone.connect(half).connect(out); tone.start();\
+                  const tracks = [...c.captureStream(30).getTracks(), ...out.stream.getTracks()];\
+                  const recorder = new MediaRecorder(new MediaStream(tracks), {\
+                    mimeType: 'video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"' });\
+                  const pieces = [];\
+                  recorder.onerror = (e) => console.log('error ' + e.error);\
+                  recorder.ondataavailable = (e) => { if (e.data.size) pieces.push(e.data); };\
+                  recorder.onstop = async () => {\
+                    const file = new Uint8Array(await new Blob(pieces).arrayBuffer());\
+                    console.log('pieces ' + pieces.length);\
+                    console.log('file ' + file.toHex());\
+                  };\
+                  recorder.start(200);\
+                  setTimeout(() => fill('#0000ff'), 600);\
+                  setTimeout(() => recorder.stop(), 1200);\
+                  </script>"
+                    .to_vec(),
+            )
+            .expect("insert html");
+        let mut browser = ceri_engine::Browser::new(resources)
+            .with_media_decoder(Arc::new(DesktopVideo))
+            .with_media_encoder(Arc::new(DesktopVideo));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate recorder page");
+        let started = Instant::now();
+        let mut told = 0;
+        let logged = |browser: &mut ceri_engine::Browser, prefix: &str| {
+            browser
+                .console_logs()
+                .iter()
+                .find_map(|line| line.strip_prefix(prefix).map(str::to_string))
+        };
+        let file = loop {
+            if let Some(file) = logged(&mut browser, "file ") {
+                break file;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the recording never finished: {:?}",
+                browser.console_logs()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            let now = started.elapsed().as_millis() as u64;
+            let _ = browser.advance_time(now - told);
+            told = now;
+            let _ = browser.pump();
+        };
+        assert_eq!(logged(&mut browser, "error "), None);
+        let pieces: usize = logged(&mut browser, "pieces ").unwrap().parse().unwrap();
+        assert!(pieces >= 3, "a timeslice splits the file: {pieces} pieces");
+        let mp4: Vec<u8> = file
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+
+        let demuxed = MediaSource::demux_bytes(&mp4).expect("demux the recording");
+        assert!(
+            demuxed.video_chunks.is_sorted_by_key(|c| c.timestamp_us),
+            "frames are stored in display order"
+        );
+        let video_end = demuxed.video_chunks.last().unwrap().timestamp_us;
+        let audio_end = demuxed.audio_chunks.last().unwrap().timestamp_us;
+        assert!(
+            (900_000..2_000_000).contains(&video_end) && (video_end - audio_end).abs() < 250_000,
+            "picture and sound cover the same time: {video_end} and {audio_end}"
+        );
         verify_mp4_container_with_platform_readers(&mp4);
     }
 

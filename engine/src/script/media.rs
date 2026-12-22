@@ -947,6 +947,7 @@ impl ScriptRuntime {
                         .map(|at| at.saturating_sub(self.clock))
                 }
             })
+            .chain(self.recorder_wake(frame_interval))
             .min()
     }
 

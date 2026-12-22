@@ -1131,6 +1131,7 @@ pub fn with_desktop_media(browser: Browser) -> Browser {
     browser
         .with_audio_device(Rc::new(DesktopAudio))
         .with_media_decoder(Arc::new(DesktopVideo))
+        .with_media_encoder(Arc::new(DesktopVideo))
 }
 
 #[cfg_attr(debug_assertions, inline(never))]

@@ -1,14 +1,14 @@
 // w3c mediarecorder, mediastream, mediastreamtrack, and blobevent over crate::video::MediaRecorderHost
 
+use super::canvas::Bitmap;
 use super::events::{EventRecord, ListenerTarget};
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
 use crate::video::{
-    AudioDecoderConfig, ContainerKind, DecodedAudioData, EncodedAudioChunk, EncodedAudioPacket,
-    EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket, MediaCodec, MediaRecorderHost,
-    VideoDecoderConfig,
+    AudioEncoderConfig, AudioEncoderHost, ContainerKind, DecodedAudioData, MediaCodec,
+    MediaRecorderHost, VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost, VideoFrame,
 };
 use crate::web_audio::{Heard, lock};
 
@@ -49,6 +49,8 @@ pub(crate) enum MediaRecorderMember {
     RecorderPause,
     RecorderResume,
     RecorderRequestData,
+    // a queued task that tells a recorder about something it did
+    RecorderDeliver,
 }
 
 impl MediaRecorderMember {
@@ -139,27 +141,237 @@ struct MediaRecorderEntry {
     stream: ObjectHandle,
     stream_id: u32,
     mime_type: String,
-    container: ContainerKind,
-    video_codec: Option<MediaCodec>,
-    audio_codec: Option<MediaCodec>,
     state: JsRecorderState,
     video_bps: u32,
     audio_bps: u32,
     timeslice_ms: Option<u64>,
     since_flush_ms: u64,
-    recorded_us: i64,
-    video_configured: bool,
-    audio_configured: bool,
-    segment_packets: usize,
+    // how much has been recorded, without the pauses
+    recorded_us: u64,
     host: Option<MediaRecorderHost>,
-    heard_until: Option<u64>,
+    video: Option<RecordedVideo>,
+    audio: Option<RecordedAudio>,
 }
 
-// a recorder hears a stream from the moment it starts or resumes
-fn hear(heard: &Heard, until: &mut Option<u64>, out: &mut [f32]) {
-    let tape = lock(heard);
-    let from = until.unwrap_or_else(|| tape.end());
-    *until = Some(tape.read(from, out));
+const FRAME_US: u64 = 33_333;
+const KEY_FRAME_US: u64 = 3_000_000;
+const FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct RecordedVideo {
+    track: u32,
+    canvas: NodeId,
+    encoder: VideoEncoderHost,
+    width: u32,
+    height: u32,
+    frame_due_us: u64,
+    key_due_us: u64,
+    started: bool,
+}
+
+struct RecordedAudio {
+    track: u32,
+    heard: Heard,
+    heard_until: u64,
+    rate: u32,
+    // none for wav, which keeps the samples
+    encoder: Option<AudioEncoderHost>,
+    resampler: Option<Resampler>,
+    frames: u64,
+    started: bool,
+}
+
+// linear interpolation that carries on from one buffer to the next
+struct Resampler {
+    to: u32,
+    step: f64,
+    at: f64,
+    last: [f32; 2],
+}
+
+impl Resampler {
+    fn run(&mut self, input: &[f32]) -> Vec<f32> {
+        let frames = input.len() / 2;
+        if frames == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((frames as f64 / self.step) as usize * 2 + 2);
+        while self.at < (frames - 1) as f64 {
+            let before = self.at.floor();
+            let part = (self.at - before) as f32;
+            let next = (before + 1.0) as usize;
+            for channel in 0..2 {
+                let from = if next == 0 {
+                    self.last[channel]
+                } else {
+                    input[(next - 1) * 2 + channel]
+                };
+                out.push(from + (input[next * 2 + channel] - from) * part);
+            }
+            self.at += self.step;
+        }
+        self.at -= frames as f64;
+        self.last = [input[frames * 2 - 2], input[frames * 2 - 1]];
+        out
+    }
+}
+
+impl RecordedAudio {
+    // sends on what the track played since the last call, with silence where it fell behind
+    fn feed(
+        &mut self,
+        host: &mut MediaRecorderHost,
+        enabled: bool,
+        recorded_us: u64,
+        closing: bool,
+    ) -> Result<(), String> {
+        if !closing
+            && self
+                .encoder
+                .as_ref()
+                .is_some_and(|encoder| encoder.encode_queue_size() >= 16)
+        {
+            return Ok(());
+        }
+        let mut samples = {
+            let tape = lock(&self.heard);
+            let mut samples = vec![0.0; (tape.end() - self.heard_until) as usize];
+            self.heard_until = tape.read(self.heard_until, &mut samples);
+            samples
+        };
+        if !enabled {
+            samples.fill(0.0);
+        }
+        let rate = u64::from(self.rate);
+        let due = recorded_us * rate / 1_000_000;
+        let have = self.frames + samples.len() as u64 / 2;
+        let mut behind = due.saturating_sub(have);
+        if closing {
+            behind = behind.max((rate / 50).saturating_sub(have));
+        } else if behind < rate / 10 {
+            behind = 0;
+        }
+        samples.resize(samples.len() + 2 * behind.min(rate * 10) as usize, 0.0);
+        for part in samples.chunks(self.rate as usize * 2) {
+            let at = (self.frames * 1_000_000 / rate) as i64;
+            self.frames += part.len() as u64 / 2;
+            let (rate, part) = match &mut self.resampler {
+                Some(resampler) => (resampler.to, resampler.run(part)),
+                None => (self.rate, part.to_vec()),
+            };
+            if part.is_empty() {
+                continue;
+            }
+            let data = DecodedAudioData::from_interleaved(at, rate, 2, part);
+            match &self.encoder {
+                Some(encoder) => encoder.encode(data)?,
+                None => {
+                    host.push_pcm_audio(&data)?;
+                    self.started = true;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MediaRecorderEntry {
+    // moves what the encoders have finished into the file
+    fn collect(&mut self) -> Result<(), String> {
+        let Some(host) = self.host.as_mut() else {
+            return Ok(());
+        };
+        if let Some(video) = &mut self.video {
+            for packet in video.encoder.drain_packets() {
+                host.push_video_packet(&packet)?;
+                video.started = true;
+            }
+            if let Some(error) = video.encoder.take_error() {
+                return Err(error);
+            }
+        }
+        if let Some(audio) = &mut self.audio
+            && let Some(encoder) = &audio.encoder
+        {
+            for packet in encoder.drain_packets() {
+                host.push_audio_packet(&packet)?;
+                audio.started = true;
+            }
+            if let Some(error) = encoder.take_error() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    // the file's headers describe every track, so nothing can be handed out before all have begun
+    fn next_piece(&mut self) -> Vec<u8> {
+        let begun = self.video.as_ref().is_none_or(|video| video.started)
+            && self.audio.as_ref().is_none_or(|audio| audio.started);
+        match &mut self.host {
+            Some(host) if begun => host.flush().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    // waits for the encoders and returns the end of the file
+    fn finish(&mut self, audible: bool) -> Vec<u8> {
+        let Some(mut host) = self.host.take() else {
+            return Vec::new();
+        };
+        if let Some(audio) = &mut self.audio {
+            let _ = audio.feed(&mut host, audible, self.recorded_us, true);
+        }
+        if let Some(video) = &self.video
+            && let Ok(token) = video.encoder.flush()
+        {
+            let _ = video.encoder.wait_flush(token, FINISH_TIMEOUT);
+        }
+        if let Some(encoder) = self.audio.as_ref().and_then(|audio| audio.encoder.as_ref())
+            && let Ok(token) = encoder.flush()
+        {
+            let _ = encoder.wait_flush(token, FINISH_TIMEOUT);
+        }
+        self.host = Some(host);
+        let _ = self.collect();
+        let begun = self.video.as_ref().is_some_and(|video| video.started)
+            || self.audio.as_ref().is_some_and(|audio| audio.started);
+        let bytes = match self.host.take() {
+            Some(mut host) if begun => host.stop().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.video = None;
+        self.audio = None;
+        self.timeslice_ms = None;
+        bytes
+    }
+}
+
+// a canvas over black at the size the recording began with
+fn recorder_frame(shown: Option<&Bitmap>, width: u32, height: u32, at_us: u64) -> VideoFrame {
+    let mut bgra = [0, 0, 0, 255].repeat(width as usize * height as usize);
+    if let Some(shown) = shown.filter(|shown| shown.width > 0 && shown.height > 0) {
+        // an odd canvas loses its last row or column instead of being stretched
+        let along = |at: u32, to: u32, from: u32| {
+            let from = if from > 1 { from & !1 } else { from };
+            (u64::from(at) * u64::from(from) / u64::from(to)) as usize
+        };
+        let columns: Vec<usize> = (0..width).map(|x| along(x, width, shown.width)).collect();
+        for (y, row) in bgra.chunks_exact_mut(width as usize * 4).enumerate() {
+            let start = along(y as u32, height, shown.height) * shown.width as usize;
+            let source = &shown.pixels[start..start + shown.width as usize];
+            for (pixel, column) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                let [r, g, b, _] = source[*column];
+                *pixel = [b, g, r, 255];
+            }
+        }
+    }
+    VideoFrame {
+        time: at_us as f64 / 1_000_000.0,
+        width,
+        height,
+        bgra,
+        surface: None,
+    }
 }
 
 #[derive(Default)]
@@ -512,8 +724,11 @@ fn parse_recorder_mime(raw: &str) -> Option<ParsedMime> {
     })
 }
 
-pub(super) fn is_type_supported(mime: &str) -> bool {
-    mime.trim().is_empty() || parse_recorder_mime(mime).is_some()
+struct RecorderFormat {
+    mime_type: String,
+    container: ContainerKind,
+    video: Option<MediaCodec>,
+    audio: Option<MediaCodec>,
 }
 
 fn codec_rfc6381(codec: MediaCodec) -> &'static str {
@@ -529,42 +744,109 @@ fn codec_rfc6381(codec: MediaCodec) -> &'static str {
     }
 }
 
-// minimal annex-b sps/pps/idr wrapper so mp4 h264 muxing builds valid avcc and sample boxes
-fn wrap_h264_annex_b(payload: &[u8], is_key: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 32);
-    if is_key {
-        out.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1E, 0x8D, 0x68, 0x05, 0x00]);
-        out.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
-        out.extend_from_slice(&[0, 0, 0, 1, 0x65]);
-    } else {
-        out.extend_from_slice(&[0, 0, 0, 1, 0x41]);
-    }
-    for &b in payload {
-        out.push(b);
-        if b == 0 {
-            out.push(0x03);
-        }
-    }
-    out
-}
-
-fn summarize_bitmap_payload(width: u32, height: u32, pixels: &[[u8; 4]], is_key: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(b"CMR1");
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.push(u8::from(is_key));
-    let stride = (pixels.len() / 12).max(1);
-    for px in pixels.iter().step_by(stride).take(12) {
-        out.extend_from_slice(px);
-    }
-    if out.len() < 16 {
-        out.resize(16, 0);
-    }
-    out
-}
-
 impl ScriptRuntime {
+    pub(super) fn recorder_wake(&self, frame_interval: u64) -> Option<u64> {
+        self.media_recorder
+            .recorders
+            .values()
+            .any(|rec| rec.state == JsRecorderState::Recording)
+            .then_some(frame_interval)
+    }
+
+    // the named codec, or the container's usual one, when there is an encoder for it
+    fn recorder_codec(
+        &self,
+        container: ContainerKind,
+        named: Option<MediaCodec>,
+        video: bool,
+    ) -> Option<MediaCodec> {
+        let matrix = self.media.encoder.as_ref()?.encoder_capability_matrix();
+        let usual: &[MediaCodec] = match (container, video) {
+            (ContainerKind::Webm, true) => &[MediaCodec::Vp9, MediaCodec::Av1],
+            (ContainerKind::Webm, false) => &[MediaCodec::Opus],
+            (ContainerKind::Mp4, true) => &[MediaCodec::H264, MediaCodec::Vp9, MediaCodec::Av1],
+            (ContainerKind::Mp4, false) => &[MediaCodec::Aac, MediaCodec::Opus],
+            (ContainerKind::Wav, _) => &[],
+        };
+        named
+            .as_ref()
+            .map_or(usual, std::slice::from_ref)
+            .iter()
+            .copied()
+            .find(|codec| matrix.detail(*codec).available())
+    }
+
+    fn is_recorder_type_supported(&self, mime: &str) -> bool {
+        if mime.trim().is_empty() {
+            return true;
+        }
+        let Some(parsed) = parse_recorder_mime(mime) else {
+            return false;
+        };
+        if parsed.container == ContainerKind::Wav {
+            return true;
+        }
+        let audio_only = parsed.canonical.to_ascii_lowercase().starts_with("audio/");
+        let encodes = |named, video| {
+            self.recorder_codec(parsed.container, named, video)
+                .is_some()
+        };
+        if audio_only {
+            return encodes(parsed.audio_codec, false);
+        }
+        encodes(parsed.video_codec, true)
+            && (parsed.audio_codec.is_none() || encodes(parsed.audio_codec, false))
+    }
+
+    fn recorder_format(
+        &self,
+        requested: &str,
+        has_video: bool,
+        has_audio: bool,
+    ) -> Option<RecorderFormat> {
+        let candidates: &[&str] = if !requested.trim().is_empty() {
+            &[requested]
+        } else if has_video {
+            &["video/webm", "video/mp4"]
+        } else {
+            &["audio/webm", "audio/mp4", "audio/wav"]
+        };
+        candidates.iter().find_map(|candidate| {
+            let parsed = parse_recorder_mime(candidate)?;
+            let container = parsed.container;
+            let mut format = RecorderFormat {
+                mime_type: parsed.canonical,
+                container,
+                video: None,
+                audio: None,
+            };
+            if container == ContainerKind::Wav {
+                return has_audio.then_some(format);
+            }
+            let audio_only = format.mime_type.to_ascii_lowercase().starts_with("audio/");
+            if has_video && !audio_only {
+                format.video = Some(self.recorder_codec(container, parsed.video_codec, true)?);
+            }
+            if has_audio {
+                format.audio = Some(self.recorder_codec(container, parsed.audio_codec, false)?);
+            }
+            if format.video.is_none() && format.audio.is_none() {
+                return None;
+            }
+            if format.video != parsed.video_codec || format.audio != parsed.audio_codec {
+                let essence = format.mime_type.split(';').next().unwrap_or_default();
+                let codecs: Vec<&str> = format
+                    .video
+                    .into_iter()
+                    .chain(format.audio)
+                    .map(codec_rfc6381)
+                    .collect();
+                format.mime_type = format!("{};codecs={}", essence.trim(), codecs.join(","));
+            }
+            Some(format)
+        })
+    }
+
     pub(super) fn prune_media_recorder(&mut self) {
         let live = &self.event_targets;
         self.media_recorder
@@ -652,266 +934,303 @@ impl ScriptRuntime {
         rec
     }
 
-    fn open_recorder_segment(entry: &mut MediaRecorderEntry) -> Result<(), String> {
-        let mut host = MediaRecorderHost::new(&entry.mime_type)?;
-        host.start()?;
-        if entry.state == JsRecorderState::Paused {
-            host.pause()?;
-        }
-        entry.host = Some(host);
-        entry.video_configured = false;
-        entry.audio_configured = false;
-        entry.segment_packets = 0;
-        Ok(())
+    fn track_is_live(&self, track: u32) -> bool {
+        self.media_recorder
+            .tracks
+            .get(&track)
+            .is_some_and(|track| !track.ended)
+    }
+
+    fn track_is_enabled(&self, track: u32) -> bool {
+        self.track_is_live(track) && self.media_recorder.tracks[&track].enabled
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn capture_recorder_slice(&mut self, recorder_id: u32, delta_ms: u64) -> Result<(), String> {
-        let Some(rec) = self.media_recorder.recorders.get(&recorder_id) else {
-            return Ok(());
-        };
-        if rec.state != JsRecorderState::Recording {
-            return Ok(());
-        }
-        let stream_id = rec.stream_id;
-        let container = rec.container;
-        let video_codec = rec.video_codec;
-        let audio_codec = rec.audio_codec;
-        let ts_us = rec.recorded_us;
-        let dur_ms = delta_ms.max(20);
-        let dur_us = dur_ms.saturating_mul(1000);
-
-        let track_ids: Vec<u32> = self
+    fn begin_recording(&mut self, id: u32) -> Result<(), String> {
+        let rec = &self.media_recorder.recorders[&id];
+        let mut canvas = None;
+        let mut sound = None;
+        for (track, _) in self
             .media_recorder
             .streams
-            .get(&stream_id)
-            .map(|s| s.tracks.iter().map(|(id, _)| *id).collect())
-            .unwrap_or_default();
-
-        let mut video_canvas: Option<NodeId> = None;
-        let mut audio_src: Option<(Heard, u32)> = None;
-        let mut any_video_enabled = false;
-        let mut any_audio_enabled = false;
-        for tid in track_ids {
-            if let Some(tr) = self.media_recorder.tracks.get(&tid) {
-                if tr.ended {
-                    continue;
-                }
-                match &tr.source {
-                    TrackSource::Canvas(node)
-                        if tr.kind == "video" && tr.enabled && video_canvas.is_none() =>
-                    {
-                        video_canvas = Some(*node);
-                        any_video_enabled = true;
+            .get(&rec.stream_id)
+            .map_or(&[][..], |stream| &stream.tracks)
+        {
+            match self.media_recorder.tracks.get(track) {
+                Some(state) if !state.ended => match &state.source {
+                    TrackSource::Canvas(node) => canvas = canvas.or(Some((*track, *node))),
+                    TrackSource::Audio { heard, sample_rate } => {
+                        sound = sound.or_else(|| Some((*track, heard.clone(), *sample_rate)));
                     }
-                    TrackSource::Audio { heard, sample_rate }
-                        if tr.kind == "audio" && tr.enabled && audio_src.is_none() =>
-                    {
-                        audio_src = Some((heard.clone(), *sample_rate));
-                        any_audio_enabled = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let bitmap = video_canvas.and_then(|node| self.canvas_bitmap(node));
-
-        let Some(rec) = self.media_recorder.recorders.get_mut(&recorder_id) else {
-            return Ok(());
-        };
-        let Some(host) = rec.host.as_mut() else {
-            return Ok(());
-        };
-
-        if container == ContainerKind::Wav {
-            let sr = audio_src.as_ref().map_or(48_000, |(_, rate)| *rate);
-            let frames = ((u64::from(sr) * dur_ms) / 1000).clamp(128, 48_000) as usize;
-            let mut samples = vec![0.0f32; frames * 2];
-            if let Some((heard, _)) = &audio_src {
-                hear(heard, &mut rec.heard_until, &mut samples);
-            }
-            let decoded = DecodedAudioData::from_interleaved(ts_us, sr, 2, samples);
-            host.push_pcm_audio(&decoded)?;
-            rec.audio_configured = true;
-            rec.segment_packets += 1;
-            rec.recorded_us = rec.recorded_us.saturating_add(dur_us as i64);
-            return Ok(());
-        }
-
-        let want_video = container != ContainerKind::Wav
-            && (bitmap.is_some()
-                || any_video_enabled
-                || (!any_audio_enabled
-                    && !rec.mime_type.to_ascii_lowercase().starts_with("audio/")));
-        if want_video {
-            let vcodec = video_codec.unwrap_or(match container {
-                ContainerKind::Webm => MediaCodec::Vp9,
-                ContainerKind::Mp4 => MediaCodec::H264,
-                ContainerKind::Wav => unreachable!(),
-            });
-            let (w, h, raw_payload) = if let Some(bmp) = bitmap {
-                let w = bmp.width.max(2);
-                let h = bmp.height.max(2);
-                let p = summarize_bitmap_payload(w, h, &bmp.pixels, !rec.video_configured);
-                (w, h, p)
-            } else {
-                (
-                    2u32,
-                    2u32,
-                    summarize_bitmap_payload(2, 2, &[[0, 0, 0, 255]; 4], !rec.video_configured),
-                )
-            };
-            let is_key = !rec.video_configured;
-            let mut cfg = VideoDecoderConfig::new(codec_rfc6381(vcodec));
-            cfg.coded_width = Some(w);
-            cfg.coded_height = Some(h);
-            if !rec.video_configured {
-                host.configure_video(&cfg)?;
-                rec.video_configured = true;
-            }
-            let data = if vcodec == MediaCodec::H264 {
-                wrap_h264_annex_b(&raw_payload, is_key)
-            } else {
-                raw_payload
-            };
-            let pkt = EncodedVideoPacket {
-                chunk: EncodedVideoChunk {
-                    kind: if is_key {
-                        EncodedChunkKind::Key
-                    } else {
-                        EncodedChunkKind::Delta
-                    },
-                    timestamp_us: ts_us,
-                    duration_us: Some(dur_us),
-                    data: data.into(),
                 },
-                decoder_config: if is_key { Some(cfg) } else { None },
-            };
-            host.push_video_packet(&pkt)?;
-            rec.segment_packets += 1;
+                _ => {}
+            }
         }
+        if canvas.is_none() && sound.is_none() {
+            return Err("there are no audio or video tracks to record".to_string());
+        }
+        let format = self
+            .recorder_format(&rec.mime_type, canvas.is_some(), sound.is_some())
+            .ok_or_else(|| "no encoder can record this stream".to_string())?;
+        let mut host = MediaRecorderHost::new(&format.mime_type)?;
+        host.start()?;
 
-        let want_audio = audio_src.is_some()
-            || any_audio_enabled
-            || rec.mime_type.to_ascii_lowercase().starts_with("audio/");
-        if want_audio {
-            let acodec = audio_codec.unwrap_or(match container {
-                ContainerKind::Webm => MediaCodec::Opus,
-                ContainerKind::Mp4 => MediaCodec::Aac,
-                ContainerKind::Wav => unreachable!(),
+        let encoder = self.media.encoder.as_ref();
+        let waker = &self.media.waker;
+        let mut video = None;
+        if let Some(((track, node), codec)) = canvas.zip(format.video)
+            && let Some(encoder) = encoder
+        {
+            let (width, height) = canvas::canvas_size(&self.document.borrow(), node);
+            let (width, height) = ((width & !1).max(2), (height & !1).max(2));
+            let mut config = VideoEncoderConfig::new(codec_rfc6381(codec), width, height);
+            config.bitrate = Some(u64::from(rec.video_bps.max(50_000)));
+            config.framerate = Some(30.0);
+            config.latency_mode_realtime = true;
+            let encoder = VideoEncoderHost::new(encoder.clone(), waker.clone());
+            encoder.configure(config)?;
+            video = Some(RecordedVideo {
+                track,
+                canvas: node,
+                encoder,
+                width,
+                height,
+                frame_due_us: 0,
+                key_due_us: 0,
+                started: false,
             });
-            let (sr, ch, pcm) = if let Some((heard, sr)) = audio_src {
-                let frames = ((u64::from(sr) * dur_ms) / 1000).clamp(128, 4096) as usize;
-                let mut buf = vec![0.0f32; frames * 2];
-                hear(&heard, &mut rec.heard_until, &mut buf);
-                (sr, 2, buf)
-            } else {
-                (48_000u32, 2u32, vec![0.0f32; 256])
-            };
-            let cfg = AudioDecoderConfig::new(codec_rfc6381(acodec), sr, ch);
-            if !rec.audio_configured {
-                host.configure_audio(&cfg)?;
-                rec.audio_configured = true;
+        }
+        let mut audio = None;
+        if let Some((track, heard, rate)) = sound
+            && (format.audio.is_some() || format.container == ContainerKind::Wav)
+        {
+            let mut resampler = None;
+            let mut audio_encoder = None;
+            if let Some((codec, encoder)) = format.audio.zip(encoder) {
+                let to = match (codec, rate) {
+                    (MediaCodec::Aac, 44_100) => rate,
+                    _ => 48_000,
+                };
+                resampler = (to != rate).then(|| Resampler {
+                    to,
+                    step: f64::from(rate) / f64::from(to),
+                    at: 0.0,
+                    last: [0.0; 2],
+                });
+                let mut config = AudioEncoderConfig::new(codec_rfc6381(codec), to, 2);
+                config.bitrate = Some(u64::from(rec.audio_bps.max(6_000)));
+                let encoder = AudioEncoderHost::new(encoder.clone(), waker.clone());
+                encoder.configure(config)?;
+                audio_encoder = Some(encoder);
             }
-            let mut payload = Vec::with_capacity(64);
-            payload.extend_from_slice(b"CMA1");
-            for &s in pcm.iter().take(16) {
-                let q = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-                payload.extend_from_slice(&q.to_le_bytes());
-            }
-            let pkt = EncodedAudioPacket {
-                chunk: EncodedAudioChunk {
-                    kind: EncodedChunkKind::Key,
-                    timestamp_us: ts_us,
-                    duration_us: Some(dur_us),
-                    data: payload.into(),
-                },
-                decoder_config: None,
-            };
-            host.push_audio_packet(&pkt)?;
-            rec.segment_packets += 1;
+            let heard_until = lock(&heard).end();
+            audio = Some(RecordedAudio {
+                track,
+                heard,
+                heard_until,
+                rate,
+                encoder: audio_encoder,
+                resampler,
+                frames: 0,
+                started: false,
+            });
         }
 
-        rec.recorded_us = rec.recorded_us.saturating_add(dur_us as i64);
+        let rec = self
+            .media_recorder
+            .recorders
+            .get_mut(&id)
+            .expect("a known recorder");
+        rec.mime_type = format.mime_type;
+        rec.state = JsRecorderState::Recording;
+        rec.since_flush_ms = 0;
+        rec.recorded_us = 0;
+        rec.host = Some(host);
+        rec.video = video;
+        rec.audio = audio;
         Ok(())
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn flush_recorder_segment(
-        &mut self,
-        recorder_id: u32,
-        stopping: bool,
-    ) -> Result<(), ScriptError> {
-        let should_capture = self
+    fn record_until_now(&mut self, id: u32) -> Result<(), String> {
+        let Some(rec) = self.media_recorder.recorders.get(&id) else {
+            return Ok(());
+        };
+        let now = rec.recorded_us;
+        let audible = rec
+            .audio
+            .as_ref()
+            .is_some_and(|audio| self.track_is_enabled(audio.track));
+        // a slow encoder skips frames instead of falling further behind
+        let frame = rec
+            .video
+            .as_ref()
+            .filter(|video| video.frame_due_us <= now && video.encoder.encode_queue_size() < 8)
+            .map(|video| {
+                let shown = self
+                    .track_is_enabled(video.track)
+                    .then(|| self.canvas_bitmap(video.canvas))
+                    .flatten();
+                recorder_frame(shown.as_ref(), video.width, video.height, now)
+            });
+        let Some(rec) = self.media_recorder.recorders.get_mut(&id) else {
+            return Ok(());
+        };
+        if let Some((frame, video)) = frame.zip(rec.video.as_mut()) {
+            let key_frame = video.key_due_us <= now;
+            if key_frame {
+                video.key_due_us = now + KEY_FRAME_US;
+            }
+            video.frame_due_us = (now / FRAME_US + 1) * FRAME_US;
+            video.encoder.encode(
+                frame,
+                now as i64,
+                Some(FRAME_US),
+                VideoEncodeOptions { key_frame },
+            )?;
+        }
+        if let Some((audio, host)) = rec.audio.as_mut().zip(rec.host.as_mut()) {
+            audio.feed(host, audible, now, false)?;
+        }
+        rec.collect()
+    }
+
+    fn dispatch_recorder_data(&mut self, id: u32, bytes: Vec<u8>) -> Result<(), ScriptError> {
+        let Some(rec) = self.media_recorder.recorders.get(&id) else {
+            return Ok(());
+        };
+        let blob = Value::Blob(Rc::new(BlobData {
+            bytes,
+            mime_type: rec.mime_type.clone(),
+        }));
+        let timecode = self.clock as f64;
+        let event = self.make_blob_event("dataavailable".to_string(), blob, timecode);
+        self.dispatch(&event, ListenerTarget::Object(id))?;
+        Ok(())
+    }
+
+    fn dispatch_recorder_event(&mut self, id: u32, name: &str) -> Result<(), ScriptError> {
+        let event = self.new_event("Event", name.to_string(), false, false, false, true);
+        self.dispatch(&event, ListenerTarget::Object(id))?;
+        Ok(())
+    }
+
+    fn finish_recording(&mut self, id: u32) -> Result<(), ScriptError> {
+        let audible = self
             .media_recorder
             .recorders
-            .get(&recorder_id)
-            .is_some_and(|r| r.state == JsRecorderState::Recording && r.segment_packets == 0);
-        if should_capture {
-            let _ = self.capture_recorder_slice(recorder_id, 20);
-        }
-        let (bytes, mime_type, timecode) = {
-            let Some(rec) = self.media_recorder.recorders.get_mut(&recorder_id) else {
-                return Ok(());
-            };
-            let mime = rec.mime_type.clone();
-            let tc = self.clock as f64;
-            let bytes = if rec.segment_packets == 0 {
-                if stopping {
-                    rec.host = None;
-                }
-                Vec::new()
-            } else if let Some(mut host) = rec.host.take() {
-                let out = host.stop().unwrap_or_default();
-                rec.segment_packets = 0;
-                rec.since_flush_ms = 0;
-                if !stopping {
-                    let _ = Self::open_recorder_segment(rec);
-                }
-                out
-            } else {
-                Vec::new()
-            };
-            if stopping {
-                rec.state = JsRecorderState::Inactive;
-                rec.host = None;
-                rec.timeslice_ms = None;
-                rec.since_flush_ms = 0;
-            }
-            (bytes, mime, tc)
+            .get(&id)
+            .and_then(|rec| rec.audio.as_ref())
+            .is_some_and(|audio| self.track_is_enabled(audio.track));
+        let Some(rec) = self
+            .media_recorder
+            .recorders
+            .get_mut(&id)
+            .filter(|rec| rec.host.is_some())
+        else {
+            return Ok(());
         };
-        let blob = Value::Blob(Rc::new(BlobData { bytes, mime_type }));
-        let data_event = self.make_blob_event("dataavailable".to_string(), blob, timecode);
-        self.dispatch(&data_event, ListenerTarget::Object(recorder_id))?;
-        if stopping {
-            let stop_event = self.new_event("Event", "stop".to_string(), false, false, false, true);
-            self.dispatch(&stop_event, ListenerTarget::Object(recorder_id))?;
-            self.held_targets.remove(&recorder_id);
+        rec.state = JsRecorderState::Inactive;
+        let bytes = rec.finish(audible);
+        self.dispatch_recorder_data(id, bytes)?;
+        self.dispatch_recorder_event(id, "stop")?;
+        if self
+            .media_recorder
+            .recorders
+            .get(&id)
+            .is_none_or(|rec| rec.host.is_none())
+        {
+            self.held_targets.remove(&id);
         }
         Ok(())
+    }
+
+    fn queue_recorder_task(&mut self, recorder: &Value, name: &str) {
+        self.schedule_callback(
+            Value::builtin(Builtin::native(Native::MediaRecorder(
+                MediaRecorderMember::RecorderDeliver,
+            ))),
+            vec![recorder.clone(), Value::String(name.into())],
+        );
+    }
+
+    fn deliver_to_recorder(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
+        let [recorder, Value::String(name)] = arguments else {
+            return Ok(Value::Undefined);
+        };
+        let Some(id) = target_id(recorder) else {
+            return Ok(Value::Undefined);
+        };
+        let Some(rec) = self.media_recorder.recorders.get_mut(&id) else {
+            return Ok(Value::Undefined);
+        };
+        match &*name.to_string() {
+            // the file's end already went out if the recording has stopped since
+            "dataavailable" if rec.host.is_none() => {}
+            "dataavailable" => {
+                // a failed encoder is reported by the next tick
+                let _ = rec.collect();
+                rec.since_flush_ms = 0;
+                let piece = rec.next_piece();
+                self.dispatch_recorder_data(id, piece)?;
+            }
+            "stop" if rec.state == JsRecorderState::Inactive => self.finish_recording(id)?,
+            "stop" => {}
+            other => self.dispatch_recorder_event(id, other)?,
+        }
+        Ok(Value::Undefined)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn pump_media_recorders(&mut self, delta_ms: u64) -> Result<(), ScriptError> {
-        if delta_ms == 0 || self.media_recorder.recorders.is_empty() {
-            return Ok(());
-        }
-        let active_ids: Vec<u32> = self
+        let mut active: Vec<u32> = self
             .media_recorder
             .recorders
             .iter()
             .filter_map(|(&id, rec)| (rec.state == JsRecorderState::Recording).then_some(id))
             .collect();
-        for id in active_ids {
-            let _ = self.capture_recorder_slice(id, delta_ms);
-            let due = self.media_recorder.recorders.get_mut(&id).is_some_and(|r| {
-                r.since_flush_ms = r.since_flush_ms.saturating_add(delta_ms);
-                r.timeslice_ms
-                    .is_some_and(|slice| r.since_flush_ms >= slice)
-            });
-            if due {
-                self.flush_recorder_segment(id, false)?;
+        active.sort_unstable();
+        for id in active {
+            let Some(rec) = self.media_recorder.recorders.get_mut(&id) else {
+                continue;
+            };
+            rec.recorded_us += delta_ms.saturating_mul(1000);
+            rec.since_flush_ms = rec.since_flush_ms.saturating_add(delta_ms);
+            if let Err(message) = self.record_until_now(id) {
+                if let Some(rec) = self.media_recorder.recorders.get_mut(&id) {
+                    rec.state = JsRecorderState::Inactive;
+                }
+                let event =
+                    self.new_event("ErrorEvent", "error".to_string(), false, false, false, true);
+                event.set_field("message", Value::String(message.as_str().into()));
+                event.set_field("error", dom_exception("EncodingError", &message));
+                self.dispatch(&event, ListenerTarget::Object(id))?;
+                self.finish_recording(id)?;
+                continue;
+            }
+            let Some(rec) = self.media_recorder.recorders.get(&id) else {
+                continue;
+            };
+            let video = rec.video.as_ref().map(|video| video.track);
+            let audio = rec.audio.as_ref().map(|audio| audio.track);
+            if !video
+                .into_iter()
+                .chain(audio)
+                .any(|track| self.track_is_live(track))
+            {
+                self.finish_recording(id)?;
+                continue;
+            }
+            if rec
+                .timeslice_ms
+                .is_some_and(|slice| rec.since_flush_ms >= slice)
+                && let Some(rec) = self.media_recorder.recorders.get_mut(&id)
+            {
+                let piece = rec.next_piece();
+                if !piece.is_empty() {
+                    rec.since_flush_ms = 0;
+                    self.dispatch_recorder_data(id, piece)?;
+                }
             }
         }
         Ok(())
@@ -1046,50 +1365,14 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                let parsed = if requested_mime.trim().is_empty() {
-                    let has_video = self
-                        .media_recorder
-                        .streams
-                        .get(&stream_id)
-                        .is_some_and(|s| {
-                            s.tracks.iter().any(|(tid, _)| {
-                                self.media_recorder
-                                    .tracks
-                                    .get(tid)
-                                    .is_some_and(|t| t.kind == "video")
-                            })
-                        });
-                    let has_audio = self
-                        .media_recorder
-                        .streams
-                        .get(&stream_id)
-                        .is_some_and(|s| {
-                            s.tracks.iter().any(|(tid, _)| {
-                                self.media_recorder
-                                    .tracks
-                                    .get(tid)
-                                    .is_some_and(|t| t.kind == "audio")
-                            })
-                        });
-                    let default_mime = if has_video {
-                        "video/webm"
-                    } else if has_audio {
-                        "audio/wav"
-                    } else {
-                        "video/webm"
-                    };
-                    parse_recorder_mime(default_mime).expect("default mime is supported")
-                } else {
-                    let Some(p) = parse_recorder_mime(&requested_mime) else {
-                        return Err(self.throw_value(dom_exception(
-                            "NotSupportedError",
-                            &format!(
-                                "Failed to construct 'MediaRecorder': Failed to initialize native MediaRecorder the type provided ({requested_mime}) is not supported."
-                            ),
-                        )));
-                    };
-                    p
-                };
+                if !self.is_recorder_type_supported(&requested_mime) {
+                    return Err(self.throw_value(dom_exception(
+                        "NotSupportedError",
+                        &format!(
+                            "Failed to construct 'MediaRecorder': the mimeType provided ({requested_mime}) is not supported"
+                        ),
+                    )));
+                }
                 let proto = match &new_target {
                     Value::Object(_) => self.prototype_from_constructor(&new_target)?,
                     _ => self.intrinsics.media_recorder.media_recorder.clone(),
@@ -1114,21 +1397,16 @@ impl ScriptRuntime {
                     MediaRecorderEntry {
                         stream: stream_obj,
                         stream_id,
-                        mime_type: parsed.canonical,
-                        container: parsed.container,
-                        video_codec: parsed.video_codec,
-                        audio_codec: parsed.audio_codec,
+                        mime_type: requested_mime.trim().to_string(),
                         state: JsRecorderState::Inactive,
                         video_bps,
                         audio_bps,
                         timeslice_ms: None,
                         since_flush_ms: 0,
                         recorded_us: 0,
-                        video_configured: false,
-                        audio_configured: false,
-                        segment_packets: 0,
                         host: None,
-                        heard_until: None,
+                        video: None,
+                        audio: None,
                     },
                 );
                 Ok(Value::Object(obj))
@@ -1146,9 +1424,10 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let arg = |i: usize| arguments.get(i).cloned().unwrap_or(Value::Undefined);
         match member {
+            MediaRecorderMember::RecorderDeliver => self.deliver_to_recorder(&arguments),
             MediaRecorderMember::RecorderIsTypeSupported => {
                 let mime = self.coerce_string(arg(0))?;
-                Ok(Value::Bool(is_type_supported(&mime)))
+                Ok(Value::Bool(self.is_recorder_type_supported(&mime)))
             }
             MediaRecorderMember::BlobEventData | MediaRecorderMember::BlobEventTimecode => {
                 let obj_id = match this.resolve() {
@@ -1462,23 +1741,20 @@ impl ScriptRuntime {
                     let ms = n.trunc() as u64;
                     (ms > 0).then_some(ms)
                 };
-                {
-                    let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
-                    rec.state = JsRecorderState::Recording;
-                    rec.timeslice_ms = timeslice_ms;
-                    rec.since_flush_ms = 0;
-                    rec.recorded_us = 0;
-                    rec.heard_until = None;
-                    if let Err(err) = Self::open_recorder_segment(rec) {
-                        rec.state = JsRecorderState::Inactive;
-                        return Err(self.throw_value(dom_exception("NotSupportedError", &err)));
-                    }
+                // a recording stopped just now may still have its file to hand over
+                self.finish_recording(id)?;
+                if let Err(reason) = self.begin_recording(id) {
+                    return Err(self.throw_value(dom_exception(
+                        "NotSupportedError",
+                        &format!("Failed to execute 'start' on 'MediaRecorder': {reason}"),
+                    )));
                 }
-                self.held_targets.insert(id, rec_handle);
-                let start_event =
-                    self.new_event("Event", "start".to_string(), false, false, false, true);
-                self.dispatch(&start_event, ListenerTarget::Object(id))?;
-                let _ = self.capture_recorder_slice(id, 20);
+                let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
+                rec.timeslice_ms = timeslice_ms;
+                self.held_targets.insert(id, rec_handle.clone());
+                self.queue_recorder_task(&Value::Object(rec_handle), "start");
+                // a failed encoder is reported by the next tick
+                let _ = self.record_until_now(id);
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::RecorderPause => {
@@ -1492,16 +1768,9 @@ impl ScriptRuntime {
                 if state == JsRecorderState::Paused {
                     return Ok(Value::Undefined);
                 }
-                {
-                    let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
-                    rec.state = JsRecorderState::Paused;
-                    if let Some(host) = rec.host.as_mut() {
-                        let _ = host.pause();
-                    }
-                }
-                let pause_event =
-                    self.new_event("Event", "pause".to_string(), false, false, false, true);
-                self.dispatch(&pause_event, ListenerTarget::Object(id))?;
+                let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
+                rec.state = JsRecorderState::Paused;
+                self.queue_recorder_task(&Value::Object(rec_handle), "pause");
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::RecorderResume => {
@@ -1515,17 +1784,12 @@ impl ScriptRuntime {
                 if state == JsRecorderState::Recording {
                     return Ok(Value::Undefined);
                 }
-                {
-                    let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
-                    rec.state = JsRecorderState::Recording;
-                    rec.heard_until = None;
-                    if let Some(host) = rec.host.as_mut() {
-                        let _ = host.resume();
-                    }
+                let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
+                rec.state = JsRecorderState::Recording;
+                if let Some(audio) = &mut rec.audio {
+                    audio.heard_until = lock(&audio.heard).end();
                 }
-                let resume_event =
-                    self.new_event("Event", "resume".to_string(), false, false, false, true);
-                self.dispatch(&resume_event, ListenerTarget::Object(id))?;
+                self.queue_recorder_task(&Value::Object(rec_handle), "resume");
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::RecorderRequestData => {
@@ -1535,14 +1799,22 @@ impl ScriptRuntime {
                         "Failed to execute 'requestData' on 'MediaRecorder': The MediaRecorder's state is 'inactive'.",
                     )));
                 }
-                self.flush_recorder_segment(id, false)?;
+                self.queue_recorder_task(&Value::Object(rec_handle), "dataavailable");
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::RecorderStop => {
                 if self.media_recorder.recorders[&id].state == JsRecorderState::Inactive {
                     return Ok(Value::Undefined);
                 }
-                self.flush_recorder_segment(id, true)?;
+                let rec = self.media_recorder.recorders.get_mut(&id).expect("checked");
+                // what played since the last tick belongs to the recording, unless it was paused
+                if rec.state == JsRecorderState::Paused
+                    && let Some(audio) = &mut rec.audio
+                {
+                    audio.heard_until = lock(&audio.heard).end();
+                }
+                rec.state = JsRecorderState::Inactive;
+                self.queue_recorder_task(&Value::Object(rec_handle), "stop");
                 Ok(Value::Undefined)
             }
             _ => unreachable!(),

@@ -47,6 +47,10 @@ pub(super) fn create(
 impl ScriptRuntime {
     pub(super) fn prune_media_recorder(&mut self) {}
 
+    pub(super) fn recorder_wake(&self, _frame_interval: u64) -> Option<u64> {
+        None
+    }
+
     pub(super) fn pump_media_recorders(&mut self, _delta_ms: u64) -> Result<(), ScriptError> {
         Ok(())
     }

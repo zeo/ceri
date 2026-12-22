@@ -6078,6 +6078,85 @@ fn web_audio_convolver_and_waveshaper_nodes_end_to_end() {
 #[cfg(feature = "media")]
 #[test]
 fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
+    use ceri_engine::{
+        AudioEncoderConfig, AudioPacketEncoder, CodecCapabilityDetail, CodecCapabilityMatrix,
+        EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket, MediaEncoder, VideoDecoderConfig,
+        VideoEncodeOptions, VideoEncoderConfig, VideoFrame, VideoPacketEncoder,
+    };
+
+    struct Encoder;
+    struct Packets(VideoEncoderConfig);
+    impl MediaEncoder for Encoder {
+        fn encoder_capability_matrix(&self) -> CodecCapabilityMatrix {
+            let software = CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            };
+            CodecCapabilityMatrix {
+                h264: software,
+                vp9: software,
+                opus: software,
+                ..CodecCapabilityMatrix::default()
+            }
+        }
+        fn open_video_encoder(
+            &self,
+            config: &VideoEncoderConfig,
+        ) -> Result<Box<dyn VideoPacketEncoder>, String> {
+            Ok(Box::new(Packets(config.clone())))
+        }
+        fn open_audio_encoder(
+            &self,
+            _config: &AudioEncoderConfig,
+        ) -> Result<Box<dyn AudioPacketEncoder>, String> {
+            Err("no sound is encoded here".to_string())
+        }
+    }
+    impl VideoPacketEncoder for Packets {
+        fn encode(
+            &mut self,
+            frame: &VideoFrame,
+            timestamp_us: i64,
+            duration_us: Option<u64>,
+            options: VideoEncodeOptions,
+        ) -> Result<Vec<EncodedVideoPacket>, String> {
+            // the frame's first pixel behind a nal unit length
+            let mut data = vec![0, 0, 0, 5, 0x65];
+            data.extend_from_slice(&frame.bgra[..4]);
+            let avcc = [
+                1, 0x42, 0xE0, 0x1E, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xE0, 0x1E, 1, 0, 2, 0x68, 0xCE,
+            ];
+            Ok(vec![EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if options.key_frame {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us,
+                    duration_us,
+                    data: data.into(),
+                },
+                decoder_config: Some(VideoDecoderConfig {
+                    coded_width: Some(self.0.width),
+                    coded_height: Some(self.0.height),
+                    description: self
+                        .0
+                        .codec
+                        .starts_with("avc1")
+                        .then(|| avcc.to_vec().into()),
+                    ..VideoDecoderConfig::new(self.0.codec.clone())
+                }),
+            }])
+        }
+        fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, String> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     struct Speakers(Rc<RefCell<Vec<ceri_engine::AudioRender>>>);
     struct Output;
     impl ceri_engine::AudioOutput for Output {
@@ -6102,6 +6181,10 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
     let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
     runtime.set_audio_device(Some(Rc::new(Speakers(renders.clone()))));
     runtime
+        .execute("globalThis.__bare = MediaRecorder.isTypeSupported('video/webm');")
+        .expect("asks before there is an encoder");
+    runtime.set_media_encoder(Some(std::sync::Arc::new(Encoder)));
+    runtime
         .execute(
             r##"
             const supported = [
@@ -6113,6 +6196,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
               MediaRecorder.isTypeSupported("video/bogus"),
               MediaRecorder.isTypeSupported("audio/webm; codecs=vp9"),
               MediaRecorder.isTypeSupported("audio/wav; codecs=opus"),
+              MediaRecorder.isTypeSupported("video/mp4; codecs=hvc1.1.6.L93.B0"),
             ].join(",");
 
             const canvas = document.getElementById("c");
@@ -6145,7 +6229,7 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             globalThis.__rec = rec;
             globalThis.__webmChunks = webmChunks;
             globalThis.__events = events;
-            globalThis.__meta = [supported, vstream.active, vtracks.length, vtracks[0].kind, badMimeErr, prePauseErr].join("|");
+            globalThis.__meta = [__bare, supported, vstream.active, vtracks.length, vtracks[0].kind, badMimeErr, prePauseErr].join("|");
 
             // 2. MP4 H.264 recorder
             const mp4Rec = new MediaRecorder(vstream, { mimeType: "video/mp4; codecs=avc1.42E01E" });
@@ -6190,16 +6274,21 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             globalThis.__rec.resume();
             globalThis.__rec.requestData();
             globalThis.__stopWav();
+            globalThis.__emptyErr = "";
+            try { new MediaRecorder(new MediaStream()).start(); } catch (e) { globalThis.__emptyErr = e.name; }
             "#,
         )
         .expect("pause/resume/requestData");
     runtime.advance_time(25).expect("post-resume tick");
     runtime
+        .execute("globalThis.__rec.stop();")
+        .expect("recorder stops");
+    runtime.advance_time(1).expect("stop is delivered");
+    runtime
         .execute(
             r#"
             (async () => {
-              globalThis.__rec.stop();
-              const webmBuf = new Uint8Array(await globalThis.__webmChunks[0].arrayBuffer());
+              const webmBuf = new Uint8Array(await new Blob(globalThis.__webmChunks).arrayBuffer());
               const mp4Buf = new Uint8Array(await globalThis.__mp4Chunks[0].arrayBuffer());
               const wavBuf = new Uint8Array(await globalThis.__wavChunks[0].arrayBuffer());
               const twinBuf = new Uint8Array(await globalThis.__twinChunks[0].arrayBuffer());
@@ -6211,7 +6300,8 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
               console.log(globalThis.__meta);
               console.log(globalThis.__events.join(","));
               console.log([
-                globalThis.__webmChunks.length >= 3,
+                globalThis.__webmChunks.length,
+                globalThis.__emptyErr,
                 webmMagic,
                 mp4Magic,
                 wavMagic,
@@ -6228,9 +6318,9 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
     assert_eq!(
         &runtime.logs()[..3],
         &[
-            "true,true,true,true,true,false,false,false|true|1|video|NotSupportedError|InvalidStateError",
-            "start:recording,data:true:true:true,pause:paused,resume:recording,data:true:true:true,data:true:true:true,stop:inactive",
-            "true|true|true|true|video/webm; codecs=vp9|audio/wav|true",
+            "false|true,true,true,true,true,false,false,false,false|true|1|video|NotSupportedError|InvalidStateError",
+            "start:recording,data:true:true:true,pause:recording,resume:recording,data:true:true:true,data:true:true:true,stop:inactive",
+            "3|NotSupportedError|true|true|true|video/webm; codecs=vp9|audio/wav|true",
         ]
     );
     let hex_line = runtime.logs()[3]
@@ -6246,9 +6336,16 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
     };
     let webm_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[0]))
         .expect("webm blob must demux cleanly");
-    assert!(
-        !webm_demux.video_chunks.is_empty(),
-        "webm should contain recorded video chunks"
+    let recorded: Vec<(i64, &[u8])> = webm_demux
+        .video_chunks
+        .iter()
+        .map(|chunk| (chunk.timestamp_us, &chunk.data[5..]))
+        .collect();
+    let orange = [0, 0x44, 0xFF, 0xFF];
+    assert_eq!(
+        recorded,
+        [(0, &orange[..]), (50_000, &orange), (75_000, &orange)],
+        "the joined pieces hold every frame once"
     );
     let mp4_demux = ceri_engine::MediaSource::demux_bytes(&decode_hex(parts[1]))
         .expect("mp4 blob must demux cleanly");

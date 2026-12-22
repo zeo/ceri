@@ -4161,6 +4161,7 @@ fn ticks_to_us(ticks: i64, timescale: u32) -> i64 {
     rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+#[derive(Clone)]
 struct Mp4Sample {
     pts_us: i64,
     duration_us: Option<u64>,
@@ -4168,6 +4169,7 @@ struct Mp4Sample {
     data: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct Mp4VideoTrack {
     codec: MediaCodec,
     width: u32,
@@ -4178,8 +4180,10 @@ struct Mp4VideoTrack {
     sps: Vec<Vec<u8>>,
     pps: Vec<Vec<u8>>,
     samples: Vec<Mp4Sample>,
+    fragmented_until: u64,
 }
 
+#[derive(Clone)]
 struct Mp4AudioTrack {
     codec: MediaCodec,
     sample_rate: u32,
@@ -4187,6 +4191,17 @@ struct Mp4AudioTrack {
     timescale: u32,
     description: Option<Vec<u8>>,
     samples: Vec<Mp4Sample>,
+    fragmented_until: u64,
+}
+
+impl Mp4AudioTrack {
+    fn default_delta(&self) -> u32 {
+        if self.codec == MediaCodec::Opus {
+            960
+        } else {
+            1024
+        }
+    }
 }
 
 struct Mp4TrackTiming {
@@ -4311,6 +4326,7 @@ struct Mp4ChunkRun {
 pub struct Mp4Muxer {
     video: Option<Mp4VideoTrack>,
     audio: Option<Mp4AudioTrack>,
+    fragments: u32,
 }
 
 impl Default for Mp4Muxer {
@@ -4324,6 +4340,7 @@ impl Mp4Muxer {
         Self {
             video: None,
             audio: None,
+            fragments: 0,
         }
     }
 
@@ -4365,6 +4382,7 @@ impl Mp4Muxer {
             sps,
             pps,
             samples: Vec::new(),
+            fragmented_until: 0,
         });
         Ok(())
     }
@@ -4398,6 +4416,7 @@ impl Mp4Muxer {
             timescale,
             description: description.filter(|d| !d.is_empty()).map(|d| d.to_vec()),
             samples: Vec::new(),
+            fragmented_until: 0,
         });
         Ok(())
     }
@@ -4506,6 +4525,95 @@ impl Mp4Muxer {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn file_type(&self) -> Vec<u8> {
+        let mut body = Vec::with_capacity(24);
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(if self.fragments > 0 { b"iso5" } else { b"isom" });
+        body.extend_from_slice(b"iso2");
+        if let Some(v) = &self.video {
+            body.extend_from_slice(match v.codec {
+                MediaCodec::H264 => b"avc1",
+                MediaCodec::Hevc => b"hvc1",
+                MediaCodec::Vp9 => b"vp09",
+                MediaCodec::Av1 => b"av01",
+                _ => b"mp41",
+            });
+        }
+        body.extend_from_slice(b"mp41");
+        let mut out = Vec::with_capacity(8 + body.len());
+        write_mp4_box(&mut out, b"ftyp", &body);
+        out
+    }
+
+    // takes the samples written so far as the next piece of a fragmented file, whose first
+    // piece also carries the headers, so every track must be configured by then
+    pub fn flush(&mut self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        if self.fragments == 0 {
+            if self.video.is_none() && self.audio.is_none() {
+                return Err("mp4 muxer requires at least one track".to_string());
+            }
+            self.fragments = 1;
+            out = self.file_type();
+            out.extend_from_slice(&self.fragmented_moov()?);
+        }
+        let video = self.video.as_mut().map(|v| {
+            let samples = std::mem::take(&mut v.samples);
+            let until = &mut v.fragmented_until;
+            Mp4TrackFragment::new(1, samples, v.timescale, v.timescale / 30, until)
+        });
+        let audio_id = 1 + u32::from(self.video.is_some());
+        let audio = self.audio.as_mut().map(|a| {
+            let samples = std::mem::take(&mut a.samples);
+            let delta = a.default_delta();
+            let until = &mut a.fragmented_until;
+            Mp4TrackFragment::new(audio_id, samples, a.timescale, delta, until)
+        });
+        let tracks: Vec<_> = [video, audio].into_iter().flatten().flatten().collect();
+        if !tracks.is_empty() {
+            write_mp4_fragment(&mut out, self.fragments, &tracks)?;
+            self.fragments = self.fragments.saturating_add(1);
+        }
+        Ok(out)
+    }
+
+    // the headers of a fragmented file: tracks without samples, and an mvex announcing fragments
+    fn fragmented_moov(&self) -> Result<Vec<u8>, String> {
+        let video = self.video.as_ref().map(|v| Mp4VideoTrack {
+            samples: Vec::new(),
+            ..v.clone()
+        });
+        let audio = self.audio.as_ref().map(|a| Mp4AudioTrack {
+            samples: Vec::new(),
+            ..a.clone()
+        });
+        let timing = compute_mp4_track_timing(&[], 1, 1);
+        let moov = build_mp4_moov(
+            video.as_ref(),
+            Some(&timing),
+            &[],
+            audio.as_ref(),
+            Some(&timing),
+            &[],
+            0,
+            false,
+        )?;
+        let mut mvex = Vec::new();
+        for track_id in 1..=u32::from(video.is_some()) + u32::from(audio.is_some()) {
+            let body: Vec<u8> = [track_id, 1, 0, 0, 0]
+                .iter()
+                .flat_map(|field| field.to_be_bytes())
+                .collect();
+            write_mp4_fullbox(&mut mvex, b"trex", 0, 0, &body);
+        }
+        let mut body = moov[8..].to_vec();
+        write_mp4_box(&mut body, b"mvex", &mvex);
+        let mut out = Vec::with_capacity(8 + body.len());
+        write_mp4_box(&mut out, b"moov", &body);
+        Ok(out)
+    }
+
     pub fn finish(self) -> Result<Vec<u8>, String> {
         let has_video = self.video.as_ref().is_some_and(|v| !v.samples.is_empty());
         let has_audio = self.audio.as_ref().is_some_and(|a| !a.samples.is_empty());
@@ -4522,14 +4630,7 @@ impl Mp4Muxer {
             .audio
             .as_ref()
             .filter(|a| !a.samples.is_empty())
-            .map(|a| {
-                let def = match a.codec {
-                    MediaCodec::Opus => 960,
-                    MediaCodec::Aac => 1024,
-                    _ => 1024,
-                };
-                compute_mp4_track_timing(&a.samples, a.timescale, def)
-            });
+            .map(|a| compute_mp4_track_timing(&a.samples, a.timescale, a.default_delta()));
 
         // interleave video and audio payloads into mdat in movie-timeline dts order
         let mut order: Vec<(i64, u8, usize)> = Vec::new();
@@ -4581,24 +4682,7 @@ impl Mp4Muxer {
             prev_kind = Some(kind);
         }
 
-        let mut ftyp_body = Vec::with_capacity(24);
-        ftyp_body.extend_from_slice(b"isom");
-        ftyp_body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-        ftyp_body.extend_from_slice(b"isom");
-        ftyp_body.extend_from_slice(b"iso2");
-        if let Some(v) = &self.video {
-            let brand = match v.codec {
-                MediaCodec::H264 => b"avc1",
-                MediaCodec::Hevc => b"hvc1",
-                MediaCodec::Vp9 => b"vp09",
-                MediaCodec::Av1 => b"av01",
-                _ => b"mp41",
-            };
-            ftyp_body.extend_from_slice(brand);
-        }
-        ftyp_body.extend_from_slice(b"mp41");
-        let mut ftyp = Vec::with_capacity(8 + ftyp_body.len());
-        write_mp4_box(&mut ftyp, b"ftyp", &ftyp_body);
+        let ftyp = self.file_type();
 
         // two-pass fast-start layout places moov before mdat with exact absolute chunk offsets
         let moov_pass1 = build_mp4_moov(
@@ -4663,6 +4747,103 @@ impl Mp4Muxer {
         out.extend_from_slice(&mdat_body);
         Ok(out)
     }
+}
+
+struct Mp4TrackFragment {
+    track_id: u32,
+    start: u64,
+    // how much later than its composition time the first sample had to start
+    held_back: i64,
+    timing: Mp4TrackTiming,
+    samples: Vec<Mp4Sample>,
+}
+
+impl Mp4TrackFragment {
+    fn new(
+        track_id: u32,
+        samples: Vec<Mp4Sample>,
+        timescale: u32,
+        default_delta: u32,
+        until: &mut u64,
+    ) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let timing = compute_mp4_track_timing(&samples, timescale, default_delta);
+        let wanted = us_to_ticks(timing.min_pts_us, timescale);
+        let start = (wanted.max(0) as u64).max(*until);
+        *until = start + timing.dts.last().copied().unwrap_or(0) + 1;
+        Some(Self {
+            track_id,
+            start,
+            held_back: start as i64 - wanted,
+            timing,
+            samples,
+        })
+    }
+
+    fn write(&self, moof_body: &mut Vec<u8>, data_offset: u32) {
+        let mut traf = Vec::new();
+        // the default-base-is-moof flag
+        write_mp4_fullbox(
+            &mut traf,
+            b"tfhd",
+            0,
+            0x02_0000,
+            &self.track_id.to_be_bytes(),
+        );
+        write_mp4_fullbox(&mut traf, b"tfdt", 1, 0, &self.start.to_be_bytes());
+        let mut runs = Vec::with_capacity(8 + self.samples.len() * 16);
+        runs.extend_from_slice(&(self.samples.len() as u32).to_be_bytes());
+        runs.extend_from_slice(&data_offset.to_be_bytes());
+        for (index, sample) in self.samples.iter().enumerate() {
+            let flags: u32 = if sample.is_key {
+                0x0200_0000
+            } else {
+                0x0101_0000
+            };
+            let offset = i64::from(self.timing.cts_offsets[index]) - self.held_back;
+            let offset = offset.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            runs.extend_from_slice(&self.timing.durations[index].to_be_bytes());
+            runs.extend_from_slice(&(sample.data.len() as u32).to_be_bytes());
+            runs.extend_from_slice(&flags.to_be_bytes());
+            runs.extend_from_slice(&offset.to_be_bytes());
+        }
+        // data offset, then per sample duration, size, flags and a signed composition offset
+        write_mp4_fullbox(&mut traf, b"trun", 1, 0x0F01, &runs);
+        write_mp4_box(moof_body, b"traf", &traf);
+    }
+}
+
+fn write_mp4_fragment(
+    out: &mut Vec<u8>,
+    sequence: u32,
+    tracks: &[Mp4TrackFragment],
+) -> Result<(), String> {
+    let moof = |header: usize| {
+        let mut body = Vec::new();
+        write_mp4_fullbox(&mut body, b"mfhd", 0, 0, &sequence.to_be_bytes());
+        let mut offset = header;
+        for track in tracks {
+            track.write(&mut body, offset as u32);
+            offset += track.samples.iter().map(|s| s.data.len()).sum::<usize>();
+        }
+        let mut moof = Vec::with_capacity(8 + body.len());
+        write_mp4_box(&mut moof, b"moof", &body);
+        (moof, offset - header)
+    };
+    let (sized, payload) = moof(0);
+    let header = sized.len() + 8;
+    if header + payload > i32::MAX as usize {
+        return Err("mp4 fragment exceeds 2 GiB".to_string());
+    }
+    out.extend_from_slice(&moof(header).0);
+    out.extend_from_slice(&(8 + payload as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    for sample in tracks.iter().flat_map(|track| &track.samples) {
+        out.extend_from_slice(&sample.data);
+    }
+    Ok(())
 }
 
 fn mp4_track_movie_span_ms(timing: &Mp4TrackTiming, timescale: u32) -> u64 {
@@ -5261,6 +5442,8 @@ pub struct WebmMuxer {
     audio: Option<WebmAudioTrack>,
     packets: Vec<WebmPacket>,
     next_track_number: u64,
+    // the first timestamp of a file being written in pieces
+    streamed_from_us: Option<i64>,
 }
 
 impl Default for WebmMuxer {
@@ -5276,6 +5459,7 @@ impl WebmMuxer {
             audio: None,
             packets: Vec::new(),
             next_track_number: 1,
+            streamed_from_us: None,
         }
     }
 
@@ -5430,6 +5614,39 @@ impl WebmMuxer {
             .unwrap_or(0);
         let duration_ms = (max_end_us as f64) / 1_000.0;
 
+        let mut segment_body = self.track_headers(Some(duration_ms.max(1.0)))?;
+        segment_body.extend_from_slice(&self.clusters(base_ts_us)?);
+        let mut out = Self::file_header()?;
+        write_ebml_elem(&mut out, 0x18538067, &segment_body)?;
+        Ok(out)
+    }
+
+    // takes the packets written so far as the next piece of a file whose segment has no known
+    // size, whose first piece also carries the headers, so every track must be configured by then
+    pub fn flush(&mut self) -> Result<Vec<u8>, String> {
+        self.packets
+            .sort_by_key(|p| (p.timestamp_us, p.track_number));
+        let Some(first) = self.packets.first().map(|p| p.timestamp_us) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let base_ts_us = match self.streamed_from_us {
+            Some(base) => base,
+            None => {
+                out = Self::file_header()?;
+                write_ebml_id(&mut out, 0x18538067);
+                out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+                out.extend_from_slice(&self.track_headers(None)?);
+                self.streamed_from_us = Some(first);
+                first
+            }
+        };
+        out.extend_from_slice(&self.clusters(base_ts_us)?);
+        self.packets.clear();
+        Ok(out)
+    }
+
+    fn file_header() -> Result<Vec<u8>, String> {
         let mut header_body = Vec::with_capacity(48);
         write_ebml_uint(&mut header_body, 0x4286, 1)?;
         write_ebml_uint(&mut header_body, 0x42F7, 1)?;
@@ -5438,12 +5655,19 @@ impl WebmMuxer {
         write_ebml_str(&mut header_body, 0x4282, "webm")?;
         write_ebml_uint(&mut header_body, 0x4287, 4)?;
         write_ebml_uint(&mut header_body, 0x4285, 2)?;
+        let mut out = Vec::with_capacity(header_body.len() + 16);
+        write_ebml_elem(&mut out, 0x1A45DFA3, &header_body)?;
+        Ok(out)
+    }
 
+    fn track_headers(&self, duration_ms: Option<f64>) -> Result<Vec<u8>, String> {
         let mut info_body = Vec::with_capacity(64);
         write_ebml_uint(&mut info_body, 0x2AD7B1, 1_000_000)?;
         write_ebml_str(&mut info_body, 0x4D80, "ceri")?;
         write_ebml_str(&mut info_body, 0x5741, "ceri")?;
-        write_ebml_f64(&mut info_body, 0x4489, duration_ms.max(1.0))?;
+        if let Some(duration_ms) = duration_ms {
+            write_ebml_f64(&mut info_body, 0x4489, duration_ms)?;
+        }
 
         let mut tracks_body = Vec::new();
         if let Some(v) = &self.video {
@@ -5484,10 +5708,14 @@ impl WebmMuxer {
             write_ebml_elem(&mut tracks_body, 0xAE, &entry)?;
         }
 
-        let mut segment_body = Vec::new();
-        write_ebml_elem(&mut segment_body, 0x1549A966, &info_body)?;
-        write_ebml_elem(&mut segment_body, 0x1654AE6B, &tracks_body)?;
+        let mut out = Vec::with_capacity(info_body.len() + tracks_body.len() + 16);
+        write_ebml_elem(&mut out, 0x1549A966, &info_body)?;
+        write_ebml_elem(&mut out, 0x1654AE6B, &tracks_body)?;
+        Ok(out)
+    }
 
+    fn clusters(&self, base_ts_us: i64) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
         let mut cluster_start_ms: Option<u64> = None;
         let mut cluster_body = Vec::new();
         for pkt in &self.packets {
@@ -5502,7 +5730,7 @@ impl WebmMuxer {
             };
             if start_new {
                 if !cluster_body.is_empty() {
-                    write_ebml_elem(&mut segment_body, 0x1F43B675, &cluster_body)?;
+                    write_ebml_elem(&mut out, 0x1F43B675, &cluster_body)?;
                     cluster_body.clear();
                 }
                 cluster_start_ms = Some(pkt_ms);
@@ -5518,12 +5746,8 @@ impl WebmMuxer {
             write_ebml_elem(&mut cluster_body, 0xA3, &block)?;
         }
         if !cluster_body.is_empty() {
-            write_ebml_elem(&mut segment_body, 0x1F43B675, &cluster_body)?;
+            write_ebml_elem(&mut out, 0x1F43B675, &cluster_body)?;
         }
-
-        let mut out = Vec::with_capacity(header_body.len() + segment_body.len() + 32);
-        write_ebml_elem(&mut out, 0x1A45DFA3, &header_body)?;
-        write_ebml_elem(&mut out, 0x18538067, &segment_body)?;
         Ok(out)
     }
 }
@@ -5534,6 +5758,7 @@ pub struct WavMuxer {
     channels: u16,
     format: WavSampleFormat,
     data: Vec<u8>,
+    streamed: bool,
 }
 
 impl WavMuxer {
@@ -5551,6 +5776,7 @@ impl WavMuxer {
             channels,
             format,
             data: Vec::new(),
+            streamed: false,
         })
     }
 
@@ -5633,13 +5859,33 @@ impl WavMuxer {
             .checked_add(data_len)
             .and_then(|v| v.checked_add(pad as u32))
             .ok_or_else(|| "wav riff chunk size overflowed".to_string())?;
+        let mut out = self.header(riff_size, data_len);
+        out.extend_from_slice(&self.data);
+        if pad > 0 {
+            out.push(0);
+        }
+        Ok(out)
+    }
+
+    // takes the samples written so far as the next piece of a file of unknown length
+    pub fn flush(&mut self) -> Vec<u8> {
+        let data = std::mem::take(&mut self.data);
+        if std::mem::replace(&mut self.streamed, true) {
+            return data;
+        }
+        let mut out = self.header(u32::MAX, u32::MAX);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn header(&self, riff_size: u32, data_len: u32) -> Vec<u8> {
         let (tag, bits_per_sample): (u16, u16) = match self.format {
             WavSampleFormat::Pcm16 => (1, 16),
             WavSampleFormat::Float32 => (3, 32),
         };
         let block_align = self.channels * (bits_per_sample / 8);
         let byte_rate = self.sample_rate.saturating_mul(u32::from(block_align));
-        let mut out = Vec::with_capacity(44 + self.data.len() + pad);
+        let mut out = Vec::with_capacity(45 + self.data.len());
         out.extend_from_slice(b"RIFF");
         out.extend_from_slice(&riff_size.to_le_bytes());
         out.extend_from_slice(b"WAVE");
@@ -5653,11 +5899,7 @@ impl WavMuxer {
         out.extend_from_slice(&bits_per_sample.to_le_bytes());
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&self.data);
-        if pad > 0 {
-            out.push(0);
-        }
-        Ok(out)
+        out
     }
 }
 
@@ -5678,6 +5920,7 @@ pub struct MediaRecorderHost {
     pause_started_us: Option<i64>,
     paused_offset_us: i64,
     last_end_us: Option<i64>,
+    streamed: bool,
 }
 
 impl MediaRecorderHost {
@@ -5714,6 +5957,7 @@ impl MediaRecorderHost {
             pause_started_us: None,
             paused_offset_us: 0,
             last_end_us: None,
+            streamed: false,
         })
     }
 
@@ -5907,6 +6151,20 @@ impl MediaRecorderHost {
         }
     }
 
+    // the next piece of the recording; the pieces and what stop returns join into one file
+    pub fn flush(&mut self) -> Result<Vec<u8>, String> {
+        let piece = match self.muxer.as_mut() {
+            Some(RecorderMuxer::Mp4(m)) => m.flush()?,
+            Some(RecorderMuxer::Webm(m)) => m.flush()?,
+            Some(RecorderMuxer::Wav(Some(m), _)) => m.flush(),
+            Some(RecorderMuxer::Wav(None, _)) => Vec::new(),
+            None => return Err("media recorder is already stopped".to_string()),
+        };
+        self.streamed |= !piece.is_empty();
+        Ok(piece)
+    }
+
+    // the whole seekable file, or its last piece once some of it was flushed
     pub fn stop(&mut self) -> Result<Vec<u8>, String> {
         if !matches!(
             self.state,
@@ -5918,6 +6176,11 @@ impl MediaRecorderHost {
             ));
         }
         self.state = MediaRecorderState::Stopped;
+        if self.streamed {
+            let last = self.flush();
+            self.muxer = None;
+            return last;
+        }
         match self.muxer.take() {
             Some(RecorderMuxer::Mp4(m)) => m.finish(),
             Some(RecorderMuxer::Webm(m)) => m.finish(),
@@ -7469,6 +7732,12 @@ fn demux_wav(bytes: &[u8]) -> Result<DemuxedMedia, String> {
         let id = &chunks[0..4];
         let size = u32::from_le_bytes(chunks[4..8].try_into().unwrap()) as usize;
         let rest = &chunks[8..];
+        // a streamed file does not know its length
+        let size = if id == b"data" && size == u32::MAX as usize {
+            rest.len()
+        } else {
+            size
+        };
         if size > rest.len() {
             return Err("truncated wav chunk payload".to_string());
         }
@@ -11469,6 +11738,94 @@ mod tests {
             neg_off_fmp4[off_at..off_at + 4].copy_from_slice(&i32::MIN.to_be_bytes());
             assert!(ContainerDemuxer::demux(&neg_off_fmp4).is_err());
         }
+    }
+
+    #[test]
+    fn flushed_recorder_pieces_join_into_the_file_written_at_once() {
+        let mut config = VideoDecoderConfig::new("vp09.00.10.08");
+        config.coded_width = Some(64);
+        config.coded_height = Some(64);
+        let video = |at: i64, first: bool| EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: if at % 120_000 == 0 {
+                    EncodedChunkKind::Key
+                } else {
+                    EncodedChunkKind::Delta
+                },
+                timestamp_us: at,
+                duration_us: Some(40_000),
+                data: MediaBytes::from(vec![0x82, (at / 40_000) as u8]),
+            },
+            decoder_config: first.then(|| config.clone()),
+        };
+        let audio = |at: i64, first: bool| EncodedAudioPacket {
+            chunk: EncodedAudioChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: at,
+                duration_us: Some(20_000),
+                data: MediaBytes::from(vec![0xFC, (at / 20_000) as u8, 7]),
+            },
+            decoder_config: first.then(|| AudioDecoderConfig::new("opus", 48_000, 2)),
+        };
+        for mime in ["video/mp4; codecs=vp9,opus", "video/webm; codecs=vp9,opus"] {
+            let record = |piecewise: bool| {
+                let mut host = MediaSource::media_recorder(mime).expect(mime);
+                host.start().expect("start");
+                let mut file = Vec::new();
+                for step in 0..9 {
+                    let at = step * 40_000;
+                    host.push_video_packet(&video(at, step == 0))
+                        .expect("video");
+                    for half in [at, at + 20_000] {
+                        host.push_audio_packet(&audio(half, half == 0))
+                            .expect("audio");
+                    }
+                    if piecewise && step % 4 == 3 {
+                        let piece = host.flush().expect("flush");
+                        assert!(!piece.is_empty());
+                        file.extend_from_slice(&piece);
+                        if step == 3 {
+                            MediaSource::demux_bytes(&file).expect("the first piece plays alone");
+                        }
+                    }
+                }
+                file.extend_from_slice(&host.stop().expect("stop"));
+                MediaSource::demux_bytes(&file).expect(mime)
+            };
+            let (whole, joined) = (record(false), record(true));
+            assert_eq!(joined.container, whole.container);
+            assert_eq!(joined.video_chunks.len(), 9, "{mime}");
+            assert_eq!(joined.audio_chunks.len(), 18, "{mime}");
+            for (a, b) in joined.video_chunks.iter().zip(&whole.video_chunks) {
+                assert_eq!(
+                    (a.kind, a.timestamp_us, &*a.data),
+                    (b.kind, b.timestamp_us, &*b.data),
+                    "{mime}"
+                );
+            }
+            for (a, b) in joined.audio_chunks.iter().zip(&whole.audio_chunks) {
+                assert_eq!((a.timestamp_us, &*a.data), (b.timestamp_us, &*b.data));
+            }
+        }
+
+        let tone: Vec<f32> = (0..200).map(|i| i as f32 / 400.0).collect();
+        let mut host = MediaSource::media_recorder("audio/wav").expect("wav");
+        host.start().expect("start");
+        let mut file = host.flush().expect("nothing yet");
+        assert!(file.is_empty());
+        for part in tone.chunks(100) {
+            host.push_pcm_audio(&DecodedAudioData::from_interleaved(
+                0,
+                8_000,
+                2,
+                part.to_vec(),
+            ))
+            .expect("push");
+            file.extend_from_slice(&host.flush().expect("flush"));
+        }
+        file.extend_from_slice(&host.stop().expect("stop"));
+        let pcm = MediaSource::demux_bytes(&file).expect("wav").pcm_audio;
+        assert_eq!(pcm.expect("pcm").number_of_frames, 100);
     }
 
     #[test]
