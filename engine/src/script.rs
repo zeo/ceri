@@ -61,6 +61,7 @@ mod disposables;
 mod durationformat;
 mod editing;
 mod heap;
+mod highlights;
 mod html_dom;
 #[cfg(all(
     target_arch = "x86_64",
@@ -4871,29 +4872,13 @@ impl ScriptRuntime {
         }
     }
 
-    // document prose ranges as (text node, start, end) for paint highlighting
+    // the text custom highlights cover, lowest first, then the text the selection covers
     pub(crate) fn prose_selections(&self) -> Vec<crate::layout::ProseSpan> {
-        let Some(range) = self.selection.range() else {
-            return Vec::new();
-        };
-        let range = range.get();
-        let Some((start, end)) = self
-            .boundary_position(range.start)
-            .zip(self.boundary_position(range.end))
-        else {
-            return Vec::new();
-        };
-        let spans = self.document.borrow().text_node_spans(start, end);
+        let mut spans = self.highlight_spans();
+        if let Some(range) = self.selection.range() {
+            spans.extend(self.range_text_spans(range.get()));
+        }
         spans
-            .into_iter()
-            .enumerate()
-            .map(|(index, (node, start, end))| crate::layout::ProseSpan {
-                node,
-                start,
-                end,
-                continued: index > 0,
-            })
-            .collect()
     }
 
     // the document selection as flat UTF-16 (anchor, focus) text positions

@@ -5630,6 +5630,13 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
         ("marker", _, false) => Ok(Some(PseudoElement::Marker)),
         ("placeholder", _, false) => Ok(Some(PseudoElement::Placeholder)),
         ("selection", _, false) => Ok(Some(PseudoElement::Selection)),
+        ("highlight", _, true) => {
+            let argument = name.split_once('(').map_or("", |(_, argument)| argument);
+            let argument = argument.strip_suffix(')').unwrap_or(argument).trim();
+            Ok(Some(PseudoElement::Highlight(
+                crate::css::ViewTransitionName::intern(argument),
+            )))
+        }
         ("backdrop", _, false) => Ok(Some(PseudoElement::Backdrop)),
         ("-webkit-scrollbar", _, false) => Ok(Some(PseudoElement::Scrollbar)),
         ("-webkit-scrollbar-track", _, false) => Ok(Some(PseudoElement::ScrollbarTrack)),
@@ -5668,7 +5675,7 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
             _,
             false,
         )
-        | ("highlight" | "picker" | "scroll-button", _, true) => Ok(Some(PseudoElement::Unstyled)),
+        | ("picker" | "scroll-button", _, true) => Ok(Some(PseudoElement::Unstyled)),
         _ => Err(()),
     }
 }

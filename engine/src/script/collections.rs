@@ -298,6 +298,14 @@ pub(super) enum CollectionKind {
     Set,
     WeakMap,
     WeakSet,
+    Highlight,
+    HighlightRegistry,
+}
+
+impl CollectionKind {
+    fn is_set(self) -> bool {
+        matches!(self, Self::Set | Self::Highlight)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,7 +475,13 @@ impl ScriptRuntime {
                 (ObjectClass::Map(collection), CollectionKind::Map)
                 | (ObjectClass::Set(collection), CollectionKind::Set)
                 | (ObjectClass::WeakMap(collection), CollectionKind::WeakMap)
-                | (ObjectClass::WeakSet(collection), CollectionKind::WeakSet) => Some(collection),
+                | (ObjectClass::WeakSet(collection), CollectionKind::WeakSet)
+                | (ObjectClass::HighlightRegistry(collection), CollectionKind::HighlightRegistry) => {
+                    Some(collection)
+                }
+                (ObjectClass::Highlight(record), CollectionKind::Highlight) => {
+                    Some(record.ranges.clone())
+                }
                 _ => None,
             };
             if let Some(collection) = found {
@@ -520,6 +534,13 @@ impl ScriptRuntime {
                 ObjectClass::WeakSet(collection.clone()),
                 &self.intrinsics.weak_set_prototype,
             ),
+            CollectionKind::Highlight => (
+                ObjectClass::Highlight(Rc::new(super::highlights::HighlightRecord::new(
+                    collection.clone(),
+                ))),
+                &self.intrinsics.highlights.highlight,
+            ),
+            CollectionKind::HighlightRegistry => unreachable!("the realm holds the one registry"),
         };
         let prototype = prototype.unwrap_or_else(|| fallback.clone());
         let object = new_object(JsObject::with_prototype(Some(prototype), class));
@@ -814,6 +835,9 @@ impl ScriptRuntime {
         use CollectionMethod as M;
         let first = argument(&arguments, 0);
         match method {
+            M::Constructor(CollectionKind::Highlight) => {
+                self.construct_highlight(arguments, new_target)
+            }
             M::Constructor(kind) => {
                 let Some(new_target) = new_target else {
                     return Err(self.type_error(format!("Constructor {kind:?} requires 'new'")));
@@ -823,6 +847,9 @@ impl ScriptRuntime {
                     CollectionKind::Set => self.intrinsics.set_prototype.clone(),
                     CollectionKind::WeakMap => self.intrinsics.weak_map_prototype.clone(),
                     CollectionKind::WeakSet => self.intrinsics.weak_set_prototype.clone(),
+                    CollectionKind::Highlight | CollectionKind::HighlightRegistry => {
+                        unreachable!("neither takes entries")
+                    }
                 };
                 let prototype = match &new_target {
                     Value::Object(_) => {
@@ -892,6 +919,12 @@ impl ScriptRuntime {
                 };
                 let collection = self.collection_of(&this, kind, name)?;
                 let weak = matches!(kind, CollectionKind::WeakMap | CollectionKind::WeakSet);
+                let first = match kind {
+                    CollectionKind::Highlight | CollectionKind::HighlightRegistry => {
+                        self.highlight_key(method, first, arguments.get(1))?
+                    }
+                    _ => first,
+                };
                 match method {
                     M::Get(_) => Ok(collection.borrow().get(&first).unwrap_or(Value::Undefined)),
                     M::Has(_) => Ok(Value::Bool(collection.borrow().has(&first))),
@@ -924,7 +957,7 @@ impl ScriptRuntime {
                         }
                         let receiver = argument(&arguments, 1);
                         let mut cursor = Cursor::new(collection, IterationKind::Entries, false);
-                        let set = kind == CollectionKind::Set;
+                        let set = kind.is_set();
                         loop {
                             let found = cursor.collection.borrow().entry_at(cursor.position);
                             let Some((index, key, value)) = found else {
@@ -940,11 +973,9 @@ impl ScriptRuntime {
                         }
                         Ok(Value::Undefined)
                     }
-                    M::Iterate(_, iteration) => Ok(self.cursor_value(Cursor::new(
-                        collection,
-                        iteration,
-                        kind == CollectionKind::Set,
-                    ))),
+                    M::Iterate(_, iteration) => {
+                        Ok(self.cursor_value(Cursor::new(collection, iteration, kind.is_set())))
+                    }
                     M::GetOrInsert(_) => {
                         if weak {
                             self.check_weak_key(&first)?;

@@ -13460,10 +13460,17 @@ fn paint_box_text(
         }
         _ => clip,
     };
+    let highlights =
+        paint_highlight_backgrounds(canvas, layout_box, prose_selections, clip, offset);
     let mut selected = paint_prose_selection(canvas, layout_box, prose_selections, clip, offset);
     paint_control_selection(canvas, layout_box, clip, offset, &mut selected);
-    for run in &layout_box.text {
-        paint_text(canvas, run, clip, offset);
+    for (index, run) in layout_box.text.iter().enumerate() {
+        let first = highlights.partition_point(|(at, ..)| *at < index);
+        let count = highlights[first..].partition_point(|(at, ..)| *at == index);
+        match &highlights[first..first + count] {
+            [] => paint_text(canvas, run, clip, offset),
+            pieces => paint_highlighted_text(canvas, run, pieces, clip, offset),
+        }
     }
     // selected text takes the ::selection color, drawn again inside the highlight
     if let Some(color) = layout_box.selection_color {
@@ -13480,6 +13487,177 @@ fn paint_box_text(
     paint_control_caret(canvas, layout_box, clip, offset);
 }
 
+// where a span covers a run, from its first selected character to its last
+fn span_area(run: &TextRun, span: &ProseSpan, offset: (f32, f32)) -> Option<Rect> {
+    if run.node != Some(span.node) || run.text.trim().is_empty() {
+        return None;
+    }
+    let (start, end) = run.selected_units(span.start, span.end, span.continued)?;
+    let fonts = crate::font::active_fonts();
+    let height = if fonts.is_builtin() {
+        text_advance(run.font_size) / 6.0 * 7.0
+    } else {
+        run.font_size.max(1.0)
+    };
+    // the highlight spans the visual cluster range, reversing on rtl runs and keeping
+    // ligated indic syllables atomic
+    let (left, right) = crate::layout::run_selection_span(run, start, end, &fonts);
+    let length = (right - left).max(0.0);
+    let (x, y) = (run.x + offset.0, run.y + offset.1);
+    Some(if run.writing_mode.is_vertical() {
+        Rect {
+            x,
+            y: y + left,
+            width: height,
+            height: length,
+        }
+    } else {
+        Rect {
+            x: x + left,
+            y,
+            width: length,
+            height,
+        }
+    })
+}
+
+type HighlightPiece = (usize, Rect, crate::layout::HighlightStyle);
+
+// fills behind the runs custom highlights cover, and lists the pieces by run, lowest first
+fn paint_highlight_backgrounds(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    prose_selections: &[ProseSpan],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+) -> Vec<HighlightPiece> {
+    let mut pieces = Vec::new();
+    if prose_selections.iter().all(|span| span.highlight.is_none()) {
+        return pieces;
+    }
+    for (index, run) in layout_box.text.iter().enumerate() {
+        let Some(node) = run.node else {
+            continue;
+        };
+        if clip.is_some_and(|clip| intersect_clip(Some(clip), text_run_ink(run, offset)).is_none())
+        {
+            continue;
+        }
+        for span in spans_in(prose_selections, node) {
+            let Some((_, style)) = span.highlight else {
+                continue;
+            };
+            let Some(area) = span_area(run, span, offset) else {
+                continue;
+            };
+            if let Some(color) = style.background {
+                fill_rect_optional(canvas, area.x, area.y, area.width, area.height, color, clip);
+            }
+            pieces.push((index, area, style));
+        }
+    }
+    pieces
+}
+
+// draws a run once, cut where highlights start and end, each stretch in its topmost color
+fn paint_highlighted_text(
+    canvas: &mut Canvas,
+    run: &TextRun,
+    pieces: &[HighlightPiece],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+) {
+    const FAR: f32 = 1.0e6;
+    let vertical = run.writing_mode.is_vertical();
+    let reach = |area: &Rect| {
+        if vertical {
+            (area.y, area.y + area.height)
+        } else {
+            (area.x, area.x + area.width)
+        }
+    };
+    let stretch = |from: f32, to: f32| {
+        let area = if vertical {
+            Rect {
+                x: -FAR,
+                y: from,
+                width: 2.0 * FAR,
+                height: to - from,
+            }
+        } else {
+            Rect {
+                x: from,
+                y: -FAR,
+                width: to - from,
+                height: 2.0 * FAR,
+            }
+        };
+        match clip {
+            Some(clip) => intersect_clip(Some(clip), area),
+            None => Some(area),
+        }
+    };
+    let mut cuts = vec![-FAR, FAR];
+    for (_, area, _) in pieces {
+        let (from, to) = reach(area);
+        cuts.extend([from, to]);
+    }
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup();
+    // neighbors that look the same are one stretch, so no glyph is cut without need
+    let mut stretches: Vec<(f32, f32, Color, crate::css::TextShadowList)> = Vec::new();
+    // a highlight's own lines take the color the text has with it on top
+    let mut lines = Vec::new();
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let mut color = run.color;
+        let mut shadows = run.decoration.shadows;
+        for (_, area, style) in pieces {
+            let (start, end) = reach(area);
+            if start <= from && to <= end {
+                color = style.color.unwrap_or(color);
+                if !style.decoration.shadows.is_empty() {
+                    shadows = style.decoration.shadows;
+                }
+                if style.decoration.has_lines() {
+                    lines.push((from, to, color, style.decoration));
+                }
+            }
+        }
+        match stretches.last_mut() {
+            Some(last) if last.2 == color && last.3 == shadows => last.1 = to,
+            _ => stretches.push((from, to, color, shadows)),
+        }
+    }
+    let mut decoration = run.decoration;
+    // the element's own lines keep its color under a highlight that recolors the text
+    decoration.color = decoration.color.or(Some(run.color));
+    for &(from, to, color, shadows) in &stretches {
+        let Some(area) = stretch(from, to) else {
+            continue;
+        };
+        let run = TextRun {
+            color,
+            decoration: crate::css::TextDecoration {
+                shadows,
+                ..decoration
+            },
+            ..run.clone()
+        };
+        paint_text(canvas, &run, Some(area), offset);
+    }
+    for (from, to, color, decoration) in lines {
+        if let Some(area) = stretch(from, to) {
+            let run = TextRun {
+                color,
+                decoration,
+                ..run.clone()
+            };
+            paint_decoration_lines(canvas, &run, Some(area), offset);
+        }
+    }
+}
+
 // highlights the selected UTF-16 span of runs that carry a DOM text node
 fn paint_prose_selection(
     canvas: &mut Canvas,
@@ -13490,31 +13668,12 @@ fn paint_prose_selection(
 ) -> Vec<(usize, Rect)> {
     let mut selected = Vec::new();
     for span in prose_selections {
+        if span.highlight.is_some() {
+            continue;
+        }
         for (index, run) in layout_box.text.iter().enumerate() {
-            if run.node != Some(span.node) || run.text.trim().is_empty() {
+            let Some(area) = span_area(run, span, offset) else {
                 continue;
-            }
-            let Some((selected_start, selected_end)) =
-                run.selected_units(span.start, span.end, span.continued)
-            else {
-                continue;
-            };
-            let fonts = crate::font::active_fonts();
-            let height = if fonts.is_builtin() {
-                text_advance(run.font_size) / 6.0 * 7.0
-            } else {
-                run.font_size.max(1.0)
-            };
-            // the highlight spans the visual cluster range, reversing on rtl runs and keeping
-            // ligated indic syllables atomic
-            let (vis_left, vis_right) =
-                crate::layout::run_selection_span(run, selected_start, selected_end, &fonts);
-            let selected_width = (vis_right - vis_left).max(0.0);
-            let area = Rect {
-                x: run.x + offset.0 + vis_left,
-                y: run.y + offset.1,
-                width: selected_width,
-                height,
             };
             fill_rect_optional(
                 canvas,
@@ -13575,16 +13734,24 @@ fn prose_selections_for_box(
     layout_box: &LayoutBox,
     prose_selections: &[ProseSpan],
 ) -> Vec<ProseSpan> {
-    prose_selections
-        .iter()
-        .filter(|span| {
-            layout_box
-                .text
-                .iter()
-                .any(|run| run.node == Some(span.node))
-        })
+    if prose_selections.is_empty() {
+        return Vec::new();
+    }
+    let mut nodes: Vec<_> = layout_box.text.iter().filter_map(|run| run.node).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    nodes
+        .into_iter()
+        .flat_map(|node| spans_in(prose_selections, node))
         .cloned()
         .collect()
+}
+
+// the spans of one text node, out of a list grouped by node
+fn spans_in(spans: &[ProseSpan], node: crate::dom::NodeId) -> &[ProseSpan] {
+    let first = spans.partition_point(|span| span.node < node);
+    let count = spans[first..].partition_point(|span| span.node == node);
+    &spans[first..first + count]
 }
 
 fn paint_control_selection(
@@ -18087,6 +18254,7 @@ mod tests {
                 start: 1,
                 end: 2,
                 continued: false,
+                highlight: None,
             }],
             fonts: None,
             has_scroll_timeline: false,

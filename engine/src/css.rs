@@ -17636,6 +17636,8 @@ pub(crate) enum PseudoElement {
     Placeholder,
     // the highlight behind selected text
     Selection,
+    // the text of one custom highlight
+    Highlight(ViewTransitionName),
     Marker,
     // the first letter of a block's first line, with the punctuation around it
     FirstLetter,
@@ -17706,6 +17708,7 @@ impl PseudoElement {
             Self::Unstyled => 22,
             Self::FirstLetter => 23,
             Self::Picture(image) => (19 << 27) | image.0,
+            Self::Highlight(name) => (20 << 27) | name.0.get(),
         }
     }
 }
@@ -17748,6 +17751,7 @@ impl PseudoElement {
             Self::ViewTransitionGroup(_) => "::view-transition-group",
             Self::ViewTransitionImagePair(_) => "::view-transition-image-pair",
             Self::ViewTransitionOld(_) => "::view-transition-old",
+            Self::Highlight(_) => "::highlight",
             Self::ViewTransitionNew(_) => "::view-transition-new",
             Self::Unrendered => "::unrendered",
             Self::Unstyled => "::unstyled",
@@ -19998,7 +20002,8 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                 if double
                     && matches!(
                         name.as_str(),
-                        "view-transition-group"
+                        "highlight"
+                            | "view-transition-group"
                             | "view-transition-image-pair"
                             | "view-transition-old"
                             | "view-transition-new"
@@ -20012,7 +20017,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     }
                     let argument = parse_function_argument(source, cursor)?;
                     let trimmed = argument.trim();
-                    let target = if trimmed == "*" {
+                    let target = if trimmed == "*" && name != "highlight" {
                         ViewTransitionTarget::Any
                     } else if is_valid_view_transition_ident(trimmed) {
                         ViewTransitionTarget::Named(ViewTransitionName::intern(trimmed))
@@ -20020,6 +20025,10 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         return Err(format!("invalid ::{name} argument: {source}"));
                     };
                     selector.pseudo_element = Some(match name.as_str() {
+                        "highlight" => match target {
+                            ViewTransitionTarget::Named(name) => PseudoElement::Highlight(name),
+                            ViewTransitionTarget::Any => unreachable!("refused above"),
+                        },
                         "view-transition-group" => PseudoElement::ViewTransitionGroup(target),
                         "view-transition-image-pair" => {
                             PseudoElement::ViewTransitionImagePair(target)

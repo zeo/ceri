@@ -151,6 +151,7 @@ pub(super) enum Native {
     Event(super::events::EventMember),
     EventConstructor(&'static str),
     Range(super::ranges::RangeMember),
+    Highlight(super::highlights::HighlightMember),
     RangeConstructor(&'static str),
     Window(super::geometry::WindowMethod),
     Frame(super::frames::FrameMethod),
@@ -810,6 +811,7 @@ pub(super) struct Intrinsics {
     pub(super) xpath: super::xpath::XPathInterfaces,
     pub(super) typed_om: super::typed_om::StyleOmInterfaces,
     pub(super) webgl: super::webgl::WebGlInterfaces,
+    pub(super) highlights: super::highlights::HighlightInterfaces,
     pub(super) temporal: super::temporal::TemporalInterfaces,
     pub(super) disposables: super::disposables::DisposableInterfaces,
     pub(super) cssom: super::cssom::CssomInterfaces,
@@ -1180,6 +1182,7 @@ struct PrimitiveIntrinsics {
     string_prototype: ObjectHandle,
     typed_om: super::typed_om::StyleOmInterfaces,
     webgl: super::webgl::WebGlInterfaces,
+    highlights: super::highlights::HighlightInterfaces,
 }
 
 struct IterArrayIntrinsics {
@@ -1634,6 +1637,7 @@ fn init_errors_and_primitives(
     build.method(&css, "supports", Native::CssSupports, 1);
     build.method(&css, "registerProperty", Native::CssRegisterProperty, 1);
     let typed_om = super::typed_om::create(build, object_prototype, &css, globals);
+    let highlights = super::highlights::create(build, object_prototype, &css, globals);
     let webgl = super::webgl::create(build, object_prototype, globals);
     globals.push(("CSS", Value::Object(css)));
     globals.push((
@@ -1697,6 +1701,7 @@ fn init_errors_and_primitives(
         string_prototype,
         typed_om,
         webgl,
+        highlights,
     })
 }
 
@@ -3338,6 +3343,7 @@ fn create_intrinsics_inner(
         xpath: intl.xpath,
         typed_om: prim.typed_om,
         webgl: prim.webgl,
+        highlights: prim.highlights,
         temporal: coll.temporal,
         hosts: intl.hosts,
         perf_observers: intl.perf_observers,
@@ -4771,6 +4777,7 @@ impl ScriptRuntime {
             Native::Codec(method) => self.call_codec(*method, this, arguments, None),
             Native::Intl(method) => self.call_intl((**method).clone(), this, arguments),
             Native::Range(member) => self.call_range_member(*member, this, arguments),
+            Native::Highlight(member) => self.call_highlight(*member, this, arguments),
             Native::Observer(method) => self.call_observer_method(*method, this, arguments),
             Native::Xhr(member) => self.call_xhr(*member, this, arguments),
             Native::Socket(member) => self.call_socket(*member, this, arguments),
@@ -6571,9 +6578,11 @@ impl ScriptRuntime {
         let first = argument(&arguments, 0);
         match native {
             Native::DomConstructor(name)
-            | Native::EventConstructor(name)
-            | Native::RangeConstructor(name) => Err(self.type_error(format!(
+            | Native::EventConstructor(name) => Err(self.type_error(format!(
                 "Failed to construct '{name}': Please use the 'new' operator"
+            ))),
+            Native::RangeConstructor(name) => Err(self.type_error(format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
             ))),
             Native::MatrixConstructor(_) => Err(self.type_error(
                 "Failed to construct 'DOMMatrix': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -7094,7 +7103,7 @@ impl ScriptRuntime {
             }
             Native::DomConstructor(name) => self.construct_dom(name, arguments, new_target),
             Native::EventConstructor(name) => self.construct_event(name, arguments, new_target),
-            Native::RangeConstructor(name) => self.construct_range(name, new_target),
+            Native::RangeConstructor(name) => self.construct_range(name, arguments, new_target),
             Native::ObserverConstructor(kind) => {
                 self.construct_observer(kind, arguments, new_target)
             }

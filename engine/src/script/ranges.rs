@@ -3,6 +3,7 @@
 // through every mutation, and the selection holds one such range with a direction
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
 use crate::dom::{Boundary, LiveRange, SharedRange};
@@ -22,12 +23,15 @@ pub(super) struct RangeMember {
 
 use Kind::{Get, Method};
 
-static RANGE_MEMBERS: &[(&str, Kind)] = &[
+static ABSTRACT_MEMBERS: &[(&str, Kind)] = &[
     ("startContainer", Get),
     ("startOffset", Get),
     ("endContainer", Get),
     ("endOffset", Get),
     ("collapsed", Get),
+];
+
+static RANGE_MEMBERS: &[(&str, Kind)] = &[
     ("commonAncestorContainer", Get),
     ("setStart", Method(2)),
     ("setEnd", Method(2)),
@@ -90,7 +94,14 @@ const HOW: &[(&str, f64)] = &[
 
 pub(super) struct RangeInterfaces {
     range: ObjectHandle,
+    static_range: ObjectHandle,
     selection: ObjectHandle,
+}
+
+pub(super) struct StaticRange {
+    range: LiveRange,
+    // the boundary nodes' own values, which keep the nodes alive
+    pub(super) containers: [Value; 2],
 }
 
 pub(super) fn create(
@@ -98,9 +109,15 @@ pub(super) fn create(
     object_prototype: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> RangeInterfaces {
-    let mut define = |name: &'static str, members: &'static [(&'static str, Kind)]| {
+    let mut define = |name: &'static str,
+                      members: &'static [(&'static str, Kind)],
+                      parent: Option<&(ObjectHandle, ObjectHandle)>| {
         let prototype = new_object(JsObject::with_prototype(
-            Some(object_prototype.clone()),
+            Some(
+                parent
+                    .map_or(object_prototype, |(prototype, _)| prototype)
+                    .clone(),
+            ),
             ObjectClass::Ordinary,
         ));
         for entry in members {
@@ -134,7 +151,12 @@ pub(super) fn create(
                 ..Property::hidden(Value::String(name.into()))
             },
         );
-        let constructor = build.constructor(Native::RangeConstructor(name), name, 0, &prototype);
+        let length = u32::from(name == "StaticRange");
+        let constructor =
+            build.constructor(Native::RangeConstructor(name), name, length, &prototype);
+        if let Some((_, parent)) = parent {
+            constructor.borrow_mut().set_prototype(Some(parent.clone()));
+        }
         if name == "Range" {
             for &(constant, value) in HOW {
                 for target in [&constructor, &prototype] {
@@ -150,12 +172,14 @@ pub(super) fn create(
                 }
             }
         }
-        globals.push((name, Value::Object(constructor)));
-        prototype
+        globals.push((name, Value::Object(constructor.clone())));
+        (prototype, constructor)
     };
+    let abstract_range = define("AbstractRange", ABSTRACT_MEMBERS, None);
     RangeInterfaces {
-        range: define("Range", RANGE_MEMBERS),
-        selection: define("Selection", SELECTION_MEMBERS),
+        range: define("Range", RANGE_MEMBERS, Some(&abstract_range)).0,
+        static_range: define("StaticRange", &[], Some(&abstract_range)).0,
+        selection: define("Selection", SELECTION_MEMBERS, None).0,
     }
 }
 
@@ -243,10 +267,16 @@ impl ScriptRuntime {
     pub(super) fn construct_range(
         &mut self,
         name: &str,
+        arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
+        if name == "StaticRange" {
+            return self.construct_static_range(&arguments, new_target);
+        }
         if name != "Range" {
-            return Err(self.type_error("Illegal constructor"));
+            return Err(
+                self.type_error(format!("Failed to construct '{name}': Illegal constructor"))
+            );
         }
         let range = self.new_range(LiveRange::collapsed(Boundary {
             node: self.document_node(),
@@ -257,6 +287,125 @@ impl ScriptRuntime {
             range.object.borrow_mut().set_prototype(Some(prototype));
         }
         Ok(Value::Range(range))
+    }
+
+    fn construct_static_range(
+        &mut self,
+        arguments: &[Value],
+        new_target: Value,
+    ) -> Result<Value, ScriptError> {
+        let Some(init) = arguments.first().map(Value::resolve) else {
+            return Err(self.type_error(
+                "Failed to construct 'StaticRange': 1 argument required, but only 0 present.",
+            ));
+        };
+        if is_primitive(&init) {
+            return Err(self.type_error(
+                "Failed to construct 'StaticRange': The provided value is not of type 'StaticRangeInit'.",
+            ));
+        }
+        let mut refused = false;
+        let mut boundary = |runtime: &mut Self, container: &str, offset: &str| {
+            let member = |runtime: &mut Self, key: &str| {
+                let value = runtime.get_property(&init, key)?.resolve();
+                if matches!(value, Value::Undefined) {
+                    return Err(runtime.type_error(format!(
+                        "Failed to construct 'StaticRange': Failed to read the '{key}' property from 'StaticRangeInit': Required member is undefined."
+                    )));
+                }
+                Ok(value)
+            };
+            let value = member(runtime, container)?;
+            let node = match &value {
+                Value::Element(handle) => handle.id,
+                Value::Document => runtime.document_node(),
+                value if runtime.is_boundless_node(value) => {
+                    refused = true;
+                    runtime.document_node()
+                }
+                _ => {
+                    return Err(runtime.type_error(format!(
+                        "Failed to construct 'StaticRange': Failed to read the '{container}' property from 'StaticRangeInit': Failed to convert value to 'Node'."
+                    )));
+                }
+            };
+            let offset = member(runtime, offset)?;
+            let offset = runtime.offset_argument(&[offset], 0)?;
+            Ok((Boundary { node, offset }, value))
+        };
+        let (end, end_container) = boundary(self, "endContainer", "endOffset")?;
+        let (start, start_container) = boundary(self, "startContainer", "startOffset")?;
+        if refused {
+            return Err(self.throw_value(dom_failure(
+                "InvalidNodeTypeError",
+                "Failed to construct 'StaticRange': Neither startContainer nor endContainer can be a DocumentType or Attribute node.",
+            )));
+        }
+        let default = self.intrinsics.ranges.static_range.clone();
+        let prototype = self.prototype_from_constructor_or(&new_target, &default)?;
+        Ok(Value::Object(new_object(JsObject::with_prototype(
+            Some(prototype),
+            ObjectClass::StaticRange(Rc::new(StaticRange {
+                range: LiveRange { start, end },
+                containers: [start_container, end_container],
+            })),
+        ))))
+    }
+
+    // doctypes and attributes are nodes that no boundary can be in
+    fn is_boundless_node(&self, value: &Value) -> bool {
+        let Value::Object(object) = value else {
+            return false;
+        };
+        let prototype = object.borrow().prototype.clone();
+        prototype.is_some_and(|prototype| {
+            ["DocumentType", "Attr"]
+                .iter()
+                .any(|name| ObjectHandle::ptr_eq(&prototype, &self.intrinsics.hosts[*name]))
+        })
+    }
+
+    // where a Range or a StaticRange starts and ends
+    pub(super) fn abstract_range(&self, value: &Value) -> Option<LiveRange> {
+        match value.resolve() {
+            Value::Range(range) => Some(range.get()),
+            Value::Object(object) => match &object.borrow().class {
+                ObjectClass::StaticRange(range) => Some(range.range),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // the text a range covers, one span for each text node
+    pub(super) fn range_text_spans(&self, range: LiveRange) -> Vec<crate::layout::ProseSpan> {
+        let LiveRange { start, end } = range;
+        let document = self.document.borrow();
+        if !document.is_connected(start.node) || !document.is_connected(end.node) {
+            return Vec::new();
+        }
+        let spans = if start.node == end.node && document.is_text(start.node) {
+            let end = end.offset.min(document.node_length(end.node));
+            Vec::from_iter((start.offset < end).then_some((start.node, start.offset, end)))
+        } else {
+            document
+                .boundary_text_position(start)
+                .zip(document.boundary_text_position(end))
+                .filter(|(start, end)| start < end)
+                .map(|(start, end)| document.text_node_spans(start, end))
+                .unwrap_or_default()
+        };
+        spans
+            .into_iter()
+            .enumerate()
+            .map(|(index, (node, start, end))| crate::layout::ProseSpan {
+                node,
+                start,
+                end,
+                continued: index > 0,
+                highlight: None,
+            })
+            .collect()
     }
 
     pub(super) fn selection_snapshot(&self) -> SelectionSnapshot {
@@ -850,6 +999,21 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let (name, _) = *member.entry;
+        if ABSTRACT_MEMBERS
+            .iter()
+            .any(|entry| std::ptr::eq(entry, member.entry))
+        {
+            let Some(range) = self.abstract_range(&this) else {
+                return Err(self.type_error("Illegal invocation"));
+            };
+            return Ok(match name {
+                "startContainer" => self.node_value(range.start.node),
+                "startOffset" => Value::Number(range.start.offset as f64),
+                "endContainer" => self.node_value(range.end.node),
+                "endOffset" => Value::Number(range.end.offset as f64),
+                _ => Value::Bool(Self::is_collapsed(range)),
+            });
+        }
         let result = if RANGE_MEMBERS
             .iter()
             .any(|entry| std::ptr::eq(entry, member.entry))
@@ -876,11 +1040,6 @@ impl ScriptRuntime {
         let live = range.get();
         let node_value = |runtime: &Self, node: NodeId| runtime.node_value(node);
         Ok(match name {
-            "startContainer" => node_value(self, live.start.node),
-            "startOffset" => Value::Number(live.start.offset as f64),
-            "endContainer" => node_value(self, live.end.node),
-            "endOffset" => Value::Number(live.end.offset as f64),
-            "collapsed" => Value::Bool(Self::is_collapsed(live)),
             "commonAncestorContainer" => {
                 let common = self
                     .document

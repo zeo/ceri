@@ -5899,6 +5899,101 @@ pub(crate) struct ProseSpan {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) continued: bool,
+    // the custom highlight the span belongs to, none for the selection
+    pub(crate) highlight: Option<(crate::css::ViewTransitionName, HighlightStyle)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HighlightStyle {
+    pub(crate) color: Option<Color>,
+    pub(crate) background: Option<Color>,
+    pub(crate) decoration: crate::css::TextDecoration,
+}
+
+// the spans grouped by text node, each highlight with its ::highlight() style and those that
+// style nothing left out
+pub(crate) fn styled_selections(
+    spans: &[ProseSpan],
+    document: &Document,
+    stylesheet: &Stylesheet,
+    state: &StyleState,
+) -> Vec<ProseSpan> {
+    let mut styles = HashMap::default();
+    let mut styled: Vec<_> = spans
+        .iter()
+        .filter_map(|span| {
+            let Some((name, _)) = span.highlight else {
+                return Some(span.clone());
+            };
+            let pseudo = PseudoElement::Highlight(name);
+            if !stylesheet.styles_pseudo(pseudo) && !document.has_shadow_roots() {
+                return None;
+            }
+            let element = document.parent(span.node)?;
+            let style = highlight_style(&mut styles, element, pseudo, document, stylesheet, state);
+            (style != HighlightStyle::default()).then(|| ProseSpan {
+                highlight: Some((name, style)),
+                ..span.clone()
+            })
+        })
+        .collect();
+    styled.sort_by_key(|span| span.node);
+    styled
+}
+
+// a highlight pseudo-element inherits from the same one of its element's parent
+fn highlight_style(
+    styles: &mut HashMap<(NodeId, PseudoElement), HighlightStyle>,
+    element: NodeId,
+    pseudo: PseudoElement,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    state: &StyleState,
+) -> HighlightStyle {
+    // a color no page is likely to name stands for the text's own
+    const UNSET: Color = Color {
+        red: 1,
+        green: 2,
+        blue: 3,
+        alpha: 1,
+    };
+    let mut pending = Vec::new();
+    let mut inherited = HighlightStyle::default();
+    for node in std::iter::once(element).chain(document.ancestors(element)) {
+        if let Some(&known) = styles.get(&(node, pseudo)) {
+            inherited = known;
+            break;
+        }
+        if document.element(node).is_some() {
+            pending.push(node);
+        }
+    }
+    for node in pending.into_iter().rev() {
+        let style = stylesheet.style_for(StyleContext {
+            document,
+            node,
+            pseudo: Some(pseudo),
+            parent_font_size: 16.0,
+            parent_color: inherited.color.unwrap_or(UNSET),
+            parent_weight: FontWeight::NORMAL,
+            parent_text: SharedText::of(&InheritedText::default()),
+            state,
+        });
+        let set = |color: Color| (color != UNSET).then_some(color);
+        inherited = HighlightStyle {
+            color: set(style.color),
+            background: set(style.background)
+                .filter(|color| color.alpha > 0)
+                .or(inherited.background),
+            decoration: if style.text_decoration == Default::default() {
+                inherited.decoration
+            } else {
+                style.text_decoration
+            },
+        };
+        styles.insert((node, pseudo), inherited);
+    }
+    inherited
 }
 
 #[derive(Clone, Debug)]

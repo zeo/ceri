@@ -4525,8 +4525,10 @@ impl Browser {
             container_sizes: style_state.container_sizes.clone(),
             ..StyleState::default()
         };
-        if layout.prose_selections != key.selections {
-            Rc::make_mut(&mut layout).prose_selections = key.selections.clone();
+        let selections =
+            crate::layout::styled_selections(&key.selections, &document, stylesheet, &style_state);
+        if layout.prose_selections != selections {
+            Rc::make_mut(&mut layout).prose_selections = selections;
         }
         if let Some(base) = self.current_url.as_ref() {
             self.attach_image_layers(page, base, &document, &mut layout);
@@ -11491,6 +11493,65 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
         browser.click_id("s").expect("click should run");
         let canvas = browser.paint(size).expect("page should paint");
         assert_eq!(pixel_at(&canvas, 10, 10), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn custom_highlights_paint_by_priority_and_follow_script() {
+        let resources = bundle(
+            r#"<style>body { margin: 0; font: 20px/24px sans-serif; color: rgb(0, 0, 0) }
+            ::highlight(low) { background: rgb(255, 255, 0); color: rgb(255, 0, 0) }
+            div::highlight(high) { background: rgb(0, 255, 255); text-decoration: underline 3px }</style>
+            <div><span id="t">mmmmmmmmmm</span></div><script>
+            const text = document.getElementById("t").firstChild;
+            const range = (from, to) => { const r = new Range(); r.setStart(text, from); r.setEnd(text, to); return r; };
+            const high = new Highlight(range(5, 10));
+            high.priority = 1;
+            CSS.highlights.set("high", high);
+            CSS.highlights.set("low", new Highlight(range(0, 7)));
+            const shown = name => { const s = getComputedStyle(document.querySelector("div"), name); return s.color + " " + s.backgroundColor; };
+            console.log(shown("::highlight(low)"), shown("::highlight(high)"), shown("::highlight(none-such)"));
+            setTimeout(() => CSS.highlights.clear(), 10);
+            </script>"#,
+        );
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let size = Size {
+            width: 300.0,
+            height: 40.0,
+        };
+        assert_eq!(
+            logs(&browser),
+            [
+                "rgb(255, 0, 0) rgb(255, 255, 0) rgb(0, 0, 0) rgb(0, 255, 255) rgb(0, 0, 0) rgba(0, 0, 0, 0)"
+            ]
+        );
+        let count = |browser: &Browser, color: [u8; 4]| {
+            let canvas = browser.paint(size).expect("page should paint");
+            let pixels = (0..40).flat_map(|y| (0..300).map(move |x| (x, y)));
+            pixels
+                .filter(|&(x, y)| pixel_at(&canvas, x, y) == color)
+                .count()
+        };
+        let (yellow, cyan, red) = ([255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 0, 255]);
+        let low = count(&browser, yellow);
+        let high = count(&browser, cyan);
+        assert!(low > 100 && high > 100, "{low} {high}");
+        assert!(
+            count(&browser, red) > 0,
+            "the low highlight colors its text"
+        );
+        let canvas = browser.paint(size).expect("page should paint");
+        let unbroken = (0..40).any(|y| {
+            let row: Vec<_> = (0..300).map(|x| pixel_at(&canvas, x, y) == red).collect();
+            row.windows(20).any(|part| part.iter().all(|&hit| hit))
+        });
+        assert!(unbroken, "the high one's line takes the color under it");
+        browser.advance_time(20).expect("the timer should run");
+        for color in [yellow, cyan, red] {
+            assert_eq!(count(&browser, color), 0, "{color:?} after clear()");
+        }
     }
 
     #[test]

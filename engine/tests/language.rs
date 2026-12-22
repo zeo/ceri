@@ -8269,3 +8269,54 @@ fn video_frames_take_canvas_pictures_and_refuse_empty_ones() {
         ]
     );
 }
+
+#[test]
+fn highlights_hold_ranges_and_check_what_they_are_given() {
+    let document = Document::parse("<p id=p>hello <b>world</b></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const p = document.getElementById("p"), text = p.firstChild, all = CSS.highlights;
+            const said = f => { try { return String(f()); } catch (e) { return e.name + ": " + e.message; } };
+            const range = new Range(); range.setStart(text, 0); range.setEnd(text, 5);
+            const flat = new StaticRange({startContainer: text, startOffset: 1, endContainer: p.lastChild.firstChild, endOffset: 99});
+            console.log(range instanceof AbstractRange, flat instanceof AbstractRange, flat.collapsed, flat.endOffset, range.startContainer === text);
+            const h = new Highlight(range, flat);
+            console.log(h.size, h.priority, h.type, String(h), h.add(range) === h, h.size, h.delete(flat), h.delete(flat), [...h][0] === range);
+            h.priority = 3.7; h.type = "spelling-error"; h.type = "bad";
+            console.log(h.priority, h.type);
+            console.log(all.set("a", h) === all, all.size, all.get("a") === h, all.get("z"), [...all][0][0], all === CSS.highlights);
+            console.log(CSS.supports("selector(::highlight(a))"), CSS.supports("selector(::highlight)"), CSS.supports("selector(::highlight(a b))"), CSS.supports("selector(::highlight(*))"));
+            console.log(said(() => h.add(1)));
+            console.log(said(() => all.set("x", 1)));
+            console.log(said(() => new Highlight(range, {})));
+            console.log(said(() => Highlight()));
+            console.log(said(() => new HighlightRegistry()));
+            console.log(said(() => new AbstractRange()));
+            console.log(said(() => new StaticRange()));
+            console.log(said(() => new StaticRange({startOffset: 1, endContainer: text, endOffset: 2})));
+            console.log(said(() => { const a = document.createAttribute("q"); return new StaticRange({startContainer: a, startOffset: 0, endContainer: a, endOffset: 0}); }));
+            "#,
+        )
+        .expect("highlight script");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true true false 99 true",
+            "2 0 highlight [object Highlight] true 2 true false true",
+            "3 spelling-error",
+            "true 1 true undefined a true",
+            "true false false false",
+            "TypeError: Failed to execute 'add' on 'Highlight': parameter 1 is not of type 'AbstractRange'.",
+            "TypeError: Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'.",
+            "TypeError: Failed to construct 'Highlight': parameter 2 is not of type 'AbstractRange'.",
+            "TypeError: Failed to construct 'Highlight': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            "TypeError: Illegal constructor",
+            "TypeError: Failed to construct 'AbstractRange': Illegal constructor",
+            "TypeError: Failed to construct 'StaticRange': 1 argument required, but only 0 present.",
+            "TypeError: Failed to construct 'StaticRange': Failed to read the 'startContainer' property from 'StaticRangeInit': Required member is undefined.",
+            "InvalidNodeTypeError: Failed to construct 'StaticRange': Neither startContainer nor endContainer can be a DocumentType or Attribute node.",
+        ]
+    );
+}

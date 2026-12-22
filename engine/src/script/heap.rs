@@ -2406,7 +2406,19 @@ impl Tracer {
                     }
                 }
             }
-            ObjectClass::Map(collection) | ObjectClass::Set(collection) => {
+            ObjectClass::Highlight(record) => {
+                if self.visit_rc(&record.ranges) {
+                    record.ranges.borrow().trace_strong(self);
+                }
+            }
+            ObjectClass::StaticRange(range) => {
+                for container in &range.containers {
+                    self.trace_value(container);
+                }
+            }
+            ObjectClass::Map(collection)
+            | ObjectClass::Set(collection)
+            | ObjectClass::HighlightRegistry(collection) => {
                 if self.visit_rc(collection) {
                     collection.borrow().trace_strong(self);
                 }
