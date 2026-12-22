@@ -6378,7 +6378,8 @@ fn media_recorder_timeslice_pause_resume_and_demux_roundtrip() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
-        runtime.advance_time(1).expect("timeslice tick");
+        // no time passes, as every millisecond would be recorded
+        runtime.advance_time(0).expect("timeslice tick");
     }
     runtime
         .execute(
@@ -6776,6 +6777,7 @@ fn audio_buffer_source_detune_and_worklet_port_roundtrip() {
                 src.loop,
                 Math.round(src.loopEnd * 48000),
                 reply,
+                node.port instanceof MessagePort,
               ].join("|"));
             })();
             "#,
@@ -6797,7 +6799,7 @@ fn audio_buffer_source_detune_and_worklet_port_roundtrip() {
     assert!((pcm[2] - 0.25).abs() < 1e-3, "frame1={}", pcm[2]);
     assert!((pcm[4] - 0.0).abs() < 1e-3, "frame2={}", pcm[4]);
     assert!((pcm[6] - 0.25).abs() < 1e-3, "frame3={}", pcm[6]);
-    assert_eq!(runtime.logs(), &["1|1200|true|4|42"]);
+    assert_eq!(runtime.logs(), &["1|1200|true|4|42|true"]);
 }
 
 #[cfg(feature = "webgpu")]

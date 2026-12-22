@@ -1378,19 +1378,6 @@ impl ScriptRuntime {
                     _ => self.intrinsics.media_recorder.media_recorder.clone(),
                 };
                 let obj = self.new_event_target(proto);
-                {
-                    let mut b = obj.borrow_mut();
-                    for handler in [
-                        "ondataavailable",
-                        "onstop",
-                        "onstart",
-                        "onpause",
-                        "onresume",
-                        "onerror",
-                    ] {
-                        b.insert(handler.to_string(), Value::Null);
-                    }
-                }
                 let rec_id = target_id(&Value::Object(obj.clone())).expect("recorder id");
                 self.media_recorder.recorders.insert(
                     rec_id,

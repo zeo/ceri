@@ -201,6 +201,7 @@ pub(super) fn create(
     for (prototype, name) in [
         (&media_devices, "MediaDevices"),
         (&service_workers, "ServiceWorkerContainer"),
+        (&permission_status, "PermissionStatus"),
     ] {
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, prototype);
         globals.push((name, Value::Object(constructor)));
@@ -464,7 +465,6 @@ impl ScriptRuntime {
                     let mut status = status.borrow_mut();
                     status.insert("name".to_string(), Value::String(name.into()));
                     status.insert("state".to_string(), Value::String(state.into()));
-                    status.insert("onchange".to_string(), Value::Null);
                 }
                 Ok(Value::Promise(
                     self.fulfilled_promise(Value::Object(status)),

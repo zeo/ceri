@@ -11037,7 +11037,7 @@ r.join('|')"#
             .expect("measurement after resize should run");
         assert_eq!(
             status(&document).as_deref(),
-            Some("handler|false:(min-width: 600px):false,74")
+            Some("false:(min-width: 600px):false|handler,74")
         );
     }
 

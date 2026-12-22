@@ -153,6 +153,13 @@ pub(super) fn create(
         "@@toStringTag".to_string(),
         Property::hidden(Value::String("XMLHttpRequestUpload".into())),
     );
+    let constructor = build.constructor(
+        Native::IllegalConstructor,
+        "XMLHttpRequestUpload",
+        0,
+        &upload,
+    );
+    globals.push(("XMLHttpRequestUpload", Value::Object(constructor)));
     XhrInterfaces { request, upload }
 }
 
@@ -362,10 +369,7 @@ impl ScriptRuntime {
         if let Some(answer) = answer {
             self.finish_xhr(id, answer, true)?;
         }
-        if !self
-            .event_listeners
-            .contains_key(&events::ListenerTarget::Object(id))
-        {
+        if !self.has_listeners(events::ListenerTarget::Object(id)) {
             self.held_targets.remove(&id);
         }
         Ok(Value::Undefined)

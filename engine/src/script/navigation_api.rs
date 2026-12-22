@@ -263,8 +263,7 @@ pub(super) fn create(
     let mut interface = |name: &'static str,
                          parent: &ObjectHandle,
                          getters: &[(&str, Member)],
-                         methods: &[(&str, Member, u32)],
-                         handlers: &[&str]| {
+                         methods: &[(&str, Member, u32)]| {
         let prototype = new_object(JsObject::with_prototype(
             Some(parent.clone()),
             ObjectClass::Ordinary,
@@ -274,11 +273,6 @@ pub(super) fn create(
         }
         for &(key, member, length) in methods {
             build.method(&prototype, key, Native::Navigation(member), length);
-        }
-        for key in handlers {
-            prototype
-                .borrow_mut()
-                .define(key.to_string(), Property::data(Value::Null));
         }
         prototype.borrow_mut().define(
             "@@toStringTag".to_string(),
@@ -309,12 +303,6 @@ pub(super) fn create(
                 ("back", Member::Back, 0),
                 ("forward", Member::Forward, 0),
             ],
-            &[
-                "onnavigate",
-                "onnavigatesuccess",
-                "onnavigateerror",
-                "oncurrententrychange",
-            ],
         ),
         entry: interface(
             "NavigationHistoryEntry",
@@ -327,7 +315,6 @@ pub(super) fn create(
                 ("sameDocument", Member::Entry(EntryMember::SameDocument)),
             ],
             &[("getState", Member::Entry(EntryMember::State), 0)],
-            &["ondispose"],
         ),
         destination: interface(
             "NavigationDestination",
@@ -340,7 +327,6 @@ pub(super) fn create(
                 ("sameDocument", Member::Field(Destination, "sameDocument")),
             ],
             &[("getState", Member::DestinationState, 0)],
-            &[],
         ),
         transition: interface(
             "NavigationTransition",
@@ -356,7 +342,6 @@ pub(super) fn create(
                 ("finished", Member::Field(Transition, "finished")),
             ],
             &[],
-            &[],
         ),
         activation: interface(
             "NavigationActivation",
@@ -369,7 +354,6 @@ pub(super) fn create(
                     Member::Field(Activation, "navigationType"),
                 ),
             ],
-            &[],
             &[],
         ),
     }

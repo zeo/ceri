@@ -309,10 +309,6 @@ pub(super) fn create(
     ] {
         animation.accessor(name, Native::Anim(get), set.map(Native::Anim));
     }
-    // a handler is an own property once script assigns it, and reads null before
-    for name in ["onfinish", "oncancel", "onremove"] {
-        animation.value(name, Value::Null);
-    }
     for (name, member, length) in [
         ("cancel", AnimMember::Cancel, 0),
         ("finish", AnimMember::Finish, 0),

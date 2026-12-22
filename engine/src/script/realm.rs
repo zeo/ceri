@@ -228,6 +228,9 @@ pub(super) enum Native {
     // reads one property of an object of the named host interface, for the accessor that
     // interface's prototype has for it
     HostGetter(&'static str, &'static str),
+    // read and write one on* handler attribute of the named interface
+    HandlerGetter(&'static str, &'static str),
+    HandlerSetter(&'static str, &'static str),
     // calls the named method of an object of the named host interface on that object
     HostMethod(&'static str, &'static str),
     // CaretPosition.getClientRect, the caret's rect kept on the position
@@ -813,6 +816,7 @@ pub(super) struct Intrinsics {
     pub(super) navigator_apis: super::navigator_apis::NavigatorInterfaces,
     // prototypes of interfaces whose objects only the engine makes, by name
     pub(super) hosts: HashMap<&'static str, ObjectHandle>,
+    pub(super) handlers: super::handlers::HandlerPrototypes,
     pub(super) perf_observers: super::perf_observers::PerfInterfaces,
     pub(super) paths: super::path2d::PathInterfaces,
     pub(super) matrices: super::matrices::MatrixInterfaces,
@@ -3105,7 +3109,13 @@ fn init_platform_web_apis(
         super::matrices::create(build, object_prototype, &shapes.point_read_only, globals);
     let ports = super::messaging::create(build, event_target_prototype, object_prototype, globals);
     let urls = super::urls::create(build, object_prototype, globals);
-    let audio = super::audio::create(build, event_target_prototype, object_prototype, globals);
+    let audio = super::audio::create(
+        build,
+        event_target_prototype,
+        object_prototype,
+        &ports.prototype,
+        globals,
+    );
     let text_tracks =
         super::media::create_text_tracks(build, event_target_prototype, object_prototype, globals);
     #[cfg(feature = "media")]
@@ -3359,6 +3369,7 @@ fn create_intrinsics_inner(
         webgl: prim.webgl,
         highlights: prim.highlights,
         temporal: coll.temporal,
+        handlers: super::handlers::define(&build, &globals, &intl.hosts),
         hosts: intl.hosts,
         perf_observers: intl.perf_observers,
         disposables: intl.disposables,
@@ -4697,6 +4708,13 @@ impl ScriptRuntime {
                 _ => Err(self.type_error("Illegal invocation")),
             },
             Native::HostGetter(interface, name) => self.host_member(&this, interface, name),
+            Native::HandlerGetter(interface, name) => {
+                self.handler_attribute(&this, interface, name)
+            }
+            Native::HandlerSetter(interface, name) => {
+                let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                self.set_handler_attribute(&this, interface, name, value)
+            }
             Native::HostMethod(interface, name) => {
                 let method = self.host_member(&this, interface, name)?;
                 self.call_function(method, this, arguments)

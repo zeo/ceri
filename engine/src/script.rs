@@ -36,6 +36,7 @@ mod frames;
 mod from_async;
 mod geometry;
 mod geometry_values;
+mod handlers;
 mod images;
 mod import_map;
 mod input_time;
@@ -7901,9 +7902,8 @@ impl ScriptRuntime {
             Value::IndexedDbDatabase(database) if property == "onversionchange" => {
                 assign_indexed_db_callback_value(
                     &mut database.borrow_mut().on_version_change,
-                    property,
                     value,
-                )?;
+                );
                 true
             }
             Value::IndexedDbTransaction(transaction)
@@ -7916,7 +7916,7 @@ impl ScriptRuntime {
                     "onabort" => &mut transaction.on_abort,
                     _ => unreachable!(),
                 };
-                assign_indexed_db_callback_value(target, property, value)?;
+                assign_indexed_db_callback_value(target, value);
                 true
             }
             Value::History(history) => {
@@ -7959,12 +7959,7 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let callback = match value.resolve() {
             resolved if is_callable(&resolved) => value,
-            Value::Null | Value::Undefined => Value::Null,
-            _ => {
-                return Err(runtime_error(format!(
-                    "Worker {property} must be a function or null"
-                )));
-            }
+            _ => Value::Null,
         };
         self.global
             .borrow_mut()
@@ -7981,12 +7976,7 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let callback = match value.resolve() {
             resolved if is_callable(&resolved) => Some(value),
-            Value::Null | Value::Undefined => None,
-            _ => {
-                return Err(runtime_error(format!(
-                    "Worker {property} must be a function or null"
-                )));
-            }
+            _ => None,
         };
         let mut worker = worker.borrow_mut();
         match property {
@@ -18917,27 +18907,13 @@ fn assign_indexed_db_callback(
         "onblocked" => &mut request.on_blocked,
         _ => return Err(runtime_error("unknown IDBRequest callback")),
     };
-    assign_indexed_db_callback_value(target, property, value)
+    assign_indexed_db_callback_value(target, value);
+    Ok(())
 }
 
-fn assign_indexed_db_callback_value(
-    target: &mut Option<Value>,
-    property: &str,
-    value: Value,
-) -> Result<(), ScriptError> {
-    match value.resolve() {
-        resolved if is_callable(&resolved) => {
-            *target = Some(resolved);
-            Ok(())
-        }
-        Value::Null | Value::Undefined => {
-            *target = None;
-            Ok(())
-        }
-        _ => Err(runtime_error(format!(
-            "IDB {property} callback must be a function or null"
-        ))),
-    }
+fn assign_indexed_db_callback_value(target: &mut Option<Value>, value: Value) {
+    let value = value.resolve();
+    *target = is_callable(&value).then_some(value);
 }
 
 fn cache_name(value: Option<&Value>) -> Result<String, ScriptError> {

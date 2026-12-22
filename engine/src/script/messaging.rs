@@ -12,7 +12,7 @@ pub(crate) enum PortMember {
 }
 
 pub(super) struct PortInterfaces {
-    prototype: ObjectHandle,
+    pub(super) prototype: ObjectHandle,
 }
 
 pub(super) fn create(

@@ -1057,6 +1057,7 @@ pub(super) fn create(
     build: &Builder,
     event_target: &ObjectHandle,
     object_prototype: &ObjectHandle,
+    message_port: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> AudioInterfaces {
     let mut prototypes: Vec<(AudioClass, ObjectHandle)> = Vec::new();
@@ -1089,14 +1090,10 @@ pub(super) fn create(
         prototypes.push((class, prototype));
     }
     let port_proto = new_object(JsObject::with_prototype(
-        Some(event_target.clone()),
+        Some(message_port.clone()),
         ObjectClass::Ordinary,
     ));
     define_audio_members(build, AudioClass::WorkletPort, &port_proto);
-    port_proto.borrow_mut().define(
-        "@@toStringTag".to_string(),
-        Property::hidden(Value::String("MessagePort".into())),
-    );
     prototypes.push((AudioClass::WorkletPort, port_proto));
     AudioInterfaces(prototypes)
 }

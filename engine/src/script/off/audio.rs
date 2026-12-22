@@ -19,6 +19,7 @@ pub(super) fn create(
     _build: &Builder,
     _event_target: &ObjectHandle,
     _object_prototype: &ObjectHandle,
+    _message_port: &ObjectHandle,
     _globals: &mut Vec<(&'static str, Value)>,
 ) -> AudioInterfaces {
     AudioInterfaces

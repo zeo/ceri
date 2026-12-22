@@ -4108,7 +4108,6 @@ impl ScriptRuntime {
                 Property::data(Value::String(query.clone().into())),
             );
             list.define("matches".to_string(), Property::data(Value::Bool(matches)));
-            list.define("onchange".to_string(), Property::data(Value::Null));
         }
         self.media_queries.retain(|record| record.object.is_alive());
         self.media_queries.push(MediaQueryRecord {

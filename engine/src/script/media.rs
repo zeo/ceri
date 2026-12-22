@@ -2579,7 +2579,6 @@ impl ScriptRuntime {
                 "inBandMetadataTrackDispatchType".to_string(),
                 Property::hidden(Value::String("".into())),
             );
-            obj.define("oncuechange".to_string(), Property::data(Value::Null));
         }
         self.media.tracks.insert(
             track_id,
@@ -2647,12 +2646,6 @@ impl ScriptRuntime {
         let ObjectClass::EventTarget(list_id) = list.borrow().class else {
             unreachable!("new_event_target makes event targets");
         };
-        {
-            let mut obj = list.borrow_mut();
-            obj.define("onchange".to_string(), Property::data(Value::Null));
-            obj.define("onaddtrack".to_string(), Property::data(Value::Null));
-            obj.define("onremovetrack".to_string(), Property::data(Value::Null));
-        }
         self.media.track_lists.insert(list_id, node);
         let element = self
             .media
@@ -2742,8 +2735,6 @@ impl ScriptRuntime {
                 "align".to_string(),
                 Property::data(Value::String("center".into())),
             );
-            obj.define("onenter".to_string(), Property::data(Value::Null));
-            obj.define("onexit".to_string(), Property::data(Value::Null));
         }
         cue
     }

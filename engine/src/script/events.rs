@@ -1321,7 +1321,7 @@ impl ScriptRuntime {
             });
         }
         if let ListenerTarget::Object(id) = target
-            && self.event_listeners.get(&target).is_none_or(Vec::is_empty)
+            && !self.has_listeners(target)
         {
             self.held_targets.remove(&id);
         }
@@ -1420,18 +1420,18 @@ impl ScriptRuntime {
             }
             ListenerTarget::Node(node) => Some(node),
             ListenerTarget::Object(id) => {
-                let handler = match self
+                let frame = self.frame_by_target(id).is_some();
+                let key = if frame {
+                    format!("on{event}")
+                } else {
+                    handlers::handler_key(event)
+                };
+                let handler = self
                     .event_targets
                     .get(&id)
                     .and_then(super::object::ObjectWeak::upgrade)
-                {
-                    Some(object) => object
-                        .borrow()
-                        .get(&format!("on{event}"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    _ => Value::Null,
-                };
+                    .and_then(|object| object.borrow().get(&key).cloned())
+                    .unwrap_or(Value::Null);
                 return if is_primitive(&handler) {
                     Value::Null
                 } else {
@@ -1446,10 +1446,37 @@ impl ScriptRuntime {
             .unwrap_or(Value::Null)
     }
 
+    // whether script added a listener to the target, its on* handlers aside
+    pub(super) fn has_listeners(&self, target: ListenerTarget) -> bool {
+        self.event_listeners
+            .get(&target)
+            .is_some_and(|listeners| listeners.iter().any(|listener| listener.callback.is_some()))
+    }
+
     pub(super) fn set_event_handler(&mut self, target: ListenerTarget, event: &str, value: Value) {
         let key = (target, event.to_string());
-        if is_primitive(&value) {
-            self.event_handlers.remove(&key);
+        let cleared = is_primitive(&value);
+        let replaced = match target {
+            // kept on the object, so a handler that closes over its target can be collected
+            ListenerTarget::Object(id) => {
+                let Some(object) = self
+                    .event_targets
+                    .get(&id)
+                    .and_then(super::object::ObjectWeak::upgrade)
+                else {
+                    return;
+                };
+                let key = handlers::handler_key(event);
+                let mut object = object.borrow_mut();
+                let replaced = object.get(&key).is_some_and(|value| !is_primitive(value));
+                let value = if cleared { Value::Null } else { value };
+                object.define(key, Property::hidden(value));
+                replaced
+            }
+            _ if cleared => self.event_handlers.remove(&key).is_some(),
+            _ => self.event_handlers.insert(key, value).is_some(),
+        };
+        if cleared {
             if let Some(listeners) = self.event_listeners.get_mut(&target) {
                 listeners.retain(|listener| {
                     let slot = listener.callback.is_none() && listener.event == event;
@@ -1462,7 +1489,7 @@ impl ScriptRuntime {
             return;
         }
         // the handler keeps the listener position of its first assignment
-        if self.event_handlers.insert(key, value).is_none() {
+        if !replaced {
             self.event_listeners
                 .entry(target)
                 .or_default()
@@ -1630,7 +1657,7 @@ impl ScriptRuntime {
                 ListenerTarget::Node(_) => !self
                     .event_handlers
                     .contains_key(&(target, event_type.to_string())),
-                ListenerTarget::Object(_) => true,
+                ListenerTarget::Object(id) => self.frame_by_target(id).is_some(),
             };
         if implicit {
             let handler = self.event_handler(target, event_type);
@@ -1728,7 +1755,7 @@ impl ScriptRuntime {
         } else if is_callable(callback) {
             self.call_function(callback.clone(), current.clone(), vec![argument])
         } else if kind != CallbackKind::Listener {
-            Err(self.type_error("The event handler is not a function"))
+            Ok(Value::Undefined)
         } else {
             match self.get_property(callback, "handleEvent") {
                 Ok(method) if is_callable(&method) => {
