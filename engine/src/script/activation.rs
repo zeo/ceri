@@ -178,6 +178,7 @@ impl ScriptRuntime {
                 "button" | "input" => {
                     !self.is_disabled(node)
                         && (self.popover_target(node).is_some()
+                            || self.command_target(node).is_some()
                             || (document.form_owner(node).is_some()
                                 && self.button_type(node).is_some_and(|kind| kind != "button")))
                 }
@@ -302,7 +303,7 @@ impl ScriptRuntime {
             self.toggle_details(details);
             return Ok(false);
         }
-        self.invoke_popover_target(node)?;
+        self.invoke_target(node)?;
         let form = self.document.borrow().form_owner(node);
         if let Some(form) = form {
             if self.is_submit_button(node) {
@@ -378,14 +379,11 @@ impl ScriptRuntime {
     }
 
     // the type of a button, or of an input that is one
-    fn button_type(&self, node: NodeId) -> Option<String> {
+    pub(super) fn button_type(&self, node: NodeId) -> Option<String> {
         self.with_element(node, |element| {
             let kind = element.attr("type").map(str::to_ascii_lowercase);
             match element.name.as_str() {
-                "button" => Some(
-                    kind.filter(|kind| matches!(kind.as_str(), "button" | "reset"))
-                        .unwrap_or_else(|| "submit".to_string()),
-                ),
+                "button" => Some(crate::css::button_type(element).to_string()),
                 "input" => kind.filter(|kind| {
                     matches!(kind.as_str(), "button" | "image" | "reset" | "submit")
                 }),
@@ -464,7 +462,7 @@ impl ScriptRuntime {
             (dialog, result)
         };
         match dialog {
-            Some(dialog) => self.close_dialog(dialog, result),
+            Some(dialog) => self.close_dialog(dialog, result, submitter),
             None => Ok(()),
         }
     }

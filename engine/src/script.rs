@@ -15,6 +15,7 @@ mod bridge;
 mod broadcast;
 mod canvas;
 mod clipboard;
+mod close_watchers;
 mod collections;
 mod compiler;
 mod console;
@@ -1788,7 +1789,10 @@ pub struct ScriptRuntime {
     popovers: Vec<NodeId>,
     // toggle events queued for popovers: whether each was open before its first change, and
     // how many of its tasks are still to run, the last of which fires
-    toggles: HashMap<NodeId, (bool, usize)>,
+    toggles: HashMap<NodeId, (bool, usize, Option<NodeId>)>,
+    closers: close_watchers::Closers,
+    // the open dialog the last press landed in
+    pressed_dialog: Option<NodeId>,
     // the element under the pointer, for :hover in script's selector matching
     hovered_node: Option<NodeId>,
     // a press since the last cancel script was allowed to refuse
@@ -3250,6 +3254,8 @@ impl ScriptRuntime {
             top_layer: Vec::new(),
             popovers: Vec::new(),
             toggles: HashMap::default(),
+            closers: close_watchers::Closers::default(),
+            pressed_dialog: None,
             hovered_node: None,
             history_activation: false,
             observing_mutations: false,
@@ -3714,6 +3720,10 @@ impl ScriptRuntime {
         self.forget_media(gone);
         self.dialogs.retain(|node, _| !gone(*node));
         self.top_layer.retain(|node| !gone(*node));
+        self.toggles.retain(|node, _| !gone(*node));
+        for (_, _, source) in self.toggles.values_mut() {
+            *source = source.filter(|node| !gone(*node));
+        }
     }
 
     fn remove_event_listeners_for_signal(&mut self, signal: &AbortSignalHandle) {
@@ -4921,6 +4931,7 @@ impl ScriptRuntime {
     pub(crate) fn note_pointer_press(&mut self) {
         self.pointer_modality = true;
         self.history_activation = true;
+        self.closers.note_activation();
     }
 
     fn note_key_press(&mut self, key: &str) {
@@ -4930,6 +4941,7 @@ impl ScriptRuntime {
         // escape is the one key that doesn't count as an activation
         if key != "Escape" {
             self.history_activation = true;
+            self.closers.note_activation();
         }
     }
 
@@ -7311,7 +7323,7 @@ impl ScriptRuntime {
                                     .attribute(handle.id, "type")
                                     .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
                         })
-                        .map(|handle| self.control_value(handle.id).unwrap_or_else(|| "on".into()))
+                        .and_then(|handle| self.submitted_value(handle.id))
                         .unwrap_or_default()
                         .into(),
                 )),
@@ -7520,7 +7532,17 @@ impl ScriptRuntime {
                 "id" => self.set_element_attribute(&handle, "id", value_string),
                 "innerHTML" => self.set_element_inner_html(&handle, value_string)?,
                 "outerHTML" => self.set_element_outer_html(&handle, value_string)?,
-                "value" => self.set_element_value(&handle, value_string),
+                "value" => {
+                    if !value_string.is_empty()
+                        && self.input_value_mode(handle.id) == Some(ValueMode::Filename)
+                    {
+                        return Err(self.throw_value(dom_exception(
+                            "InvalidStateError",
+                            "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.",
+                        )));
+                    }
+                    self.set_element_value(&handle, value_string)
+                }
                 "valueAsNumber" => self.set_element_value_as_number(&handle, value.number()?),
                 "valueAsDate" => {
                     let Some(kind) = self
@@ -9262,7 +9284,27 @@ impl ScriptRuntime {
     // what script and a form's data see of a control: the text in a number field only while it
     // makes a number
     fn submitted_value(&self, node: NodeId) -> Option<String> {
-        let value = self.control_value(node)?;
+        let value = match self.input_value_mode(node) {
+            Some(ValueMode::Filename) => {
+                return Some(self.control_values.get(&node).cloned().unwrap_or_default());
+            }
+            Some(ValueMode::Attribute) => {
+                return self.with_element(node, |element| {
+                    let checkable = element.attr("type").is_some_and(|kind| {
+                        matches!(
+                            kind.trim().to_ascii_lowercase().as_str(),
+                            "checkbox" | "radio"
+                        )
+                    });
+                    let default = if checkable { "on" } else { "" };
+                    element.attr("value").unwrap_or(default).to_string()
+                });
+            }
+            Some(ValueMode::Text) => {
+                self.sanitized_text_value(node, self.control_value(node).unwrap_or_default())
+            }
+            None => self.control_value(node)?,
+        };
         if let Some(kind) = self.time_kind(node) {
             let number = kind.parse(&value);
             return Some(
@@ -9754,25 +9796,17 @@ impl ScriptRuntime {
 
     fn set_element_value(&mut self, handle: &ElementHandle, value: String) -> bool {
         let node = handle.id;
-        let Some((name, is_file)) = self.with_element(node, |element| {
-            let is_file = element.name == "input"
-                && element
-                    .attr("type")
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("file"));
-            (element.name.clone(), is_file)
-        }) else {
+        let Some(name) = self.with_element(node, |element| element.name.clone()) else {
             return false;
         };
+        let mode = self.input_value_mode(node);
         if name == "select" {
             return self.set_select_value(node, &value);
         }
-        if name == "option" {
-            return self
-                .document
-                .borrow_mut()
-                .set_attribute(node, "value", value);
+        if matches!(name.as_str(), "option" | "button") || mode == Some(ValueMode::Attribute) {
+            return self.set_element_attribute(handle, "value", value);
         }
-        if is_file {
+        if mode == Some(ValueMode::Filename) {
             if !value.is_empty() {
                 return false;
             }
@@ -9829,8 +9863,102 @@ impl ScriptRuntime {
             Some("url") => trim(&one_line()),
             Some("email") if multiple => value.split(',').map(trim).collect::<Vec<_>>().join(","),
             Some("email") => trim(&one_line()),
+            Some("color") => {
+                let color = crate::css::parse_color(value.trim()).unwrap_or(Color::BLACK);
+                format!("#{:02x}{:02x}{:02x}", color.red, color.green, color.blue)
+            }
             _ => value,
         }
+    }
+
+    // how an input's value relates to its value attribute, none for other elements
+    fn input_value_mode(&self, node: NodeId) -> Option<ValueMode> {
+        self.with_element(node, |element| {
+            (element.name == "input").then(|| {
+                match element
+                    .attr("type")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio" => {
+                        ValueMode::Attribute
+                    }
+                    "file" => ValueMode::Filename,
+                    _ => ValueMode::Text,
+                }
+            })
+        })
+        .flatten()
+    }
+
+    // carries an input's value over to its new type
+    fn input_type_changed(&mut self, handle: &ElementHandle, old: ValueMode, value: String) {
+        let node = handle.id;
+        let new = self.input_value_mode(node).unwrap_or(ValueMode::Text);
+        if new == ValueMode::Text && old == ValueMode::Text {
+            if let Some(stored) = self.control_values.get(&node).cloned() {
+                let stored = self.sanitized_text_value(node, stored);
+                self.control_values.insert(node, stored);
+                let kept = self.submitted_value(node).unwrap_or_default();
+                self.control_values.insert(node, kept);
+            }
+            return;
+        }
+        if new == old {
+            return;
+        }
+        self.control_values.remove(&node);
+        self.text_selections.remove(&node);
+        self.dirty_controls.remove(&node);
+        self.last_user_edit.remove(&node);
+        if old == ValueMode::Filename {
+            self.selected_files.remove(&node);
+            self.file_lists.borrow_mut().remove(&node);
+        }
+        if old == ValueMode::Text && new == ValueMode::Attribute && !value.is_empty() {
+            self.set_element_attribute(handle, "value", value);
+        }
+    }
+
+    // copies a node as cloneNode does, with the values and checked states of the inputs in it
+    fn clone_with_state(&mut self, node: NodeId, deep: bool) -> Option<NodeId> {
+        let copy = self.document.borrow_mut().clone_node(node, deep)?;
+        if !self.dirty_controls.is_empty()
+            || !self.dirty_checked_controls.is_empty()
+            || !self.indeterminate.is_empty()
+        {
+            let pairs: Vec<_> = {
+                let document = self.document.borrow();
+                let inner =
+                    deep.then(|| document.descendants(node).zip(document.descendants(copy)));
+                std::iter::once((node, copy))
+                    .chain(inner.into_iter().flatten())
+                    .collect()
+            };
+            for (from, to) in pairs {
+                if self.dirty_controls.contains(&from)
+                    && let Some(value) = self.control_values.get(&from).cloned()
+                    && self.input_value_mode(from) != Some(ValueMode::Filename)
+                {
+                    self.control_values.insert(to, value);
+                    self.dirty_controls.insert(to);
+                }
+                if self.dirty_checked_controls.contains(&from)
+                    && let Some(&checked) = self.control_checked.get(&from)
+                {
+                    self.control_checked.insert(to, checked);
+                    self.dirty_checked_controls.insert(to);
+                    self.checked_version = self.checked_version.wrapping_add(1);
+                }
+                if self.indeterminate.contains(&from) {
+                    self.indeterminate.insert(to);
+                }
+            }
+        }
+        self.load_images_in(copy);
+        Some(copy)
     }
 
     fn element_attribute(&self, handle: &ElementHandle, name: &str) -> Option<String> {
@@ -9973,17 +10101,29 @@ impl ScriptRuntime {
         self.replace_element_text_content_at(handle.id, text)
     }
 
+    fn value_before_retyping(&self, node: NodeId, name: &str) -> Option<(ValueMode, String)> {
+        if !name.eq_ignore_ascii_case("type") {
+            return None;
+        }
+        let mode = self.input_value_mode(node)?;
+        Some((mode, self.submitted_value(node).unwrap_or_default()))
+    }
+
     fn set_element_attribute(&mut self, handle: &ElementHandle, name: &str, value: String) -> bool {
         let node = handle.id;
         let opened = name.eq_ignore_ascii_case("open")
             && self.is_details(node)
             && self.document.borrow().attribute(node, "open").is_none();
+        let retyped = self.value_before_retyping(node, name);
         let changed = self.document.borrow_mut().set_attribute(node, name, value);
+        if let Some((mode, value)) = retyped {
+            self.input_type_changed(handle, mode, value);
+        }
         if changed && (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc")) {
             self.frame_source_changed(node, name);
         }
         if opened {
-            self.queue_toggle(node, false);
+            self.queue_toggle(node, false, None);
         }
         // dispatch special reflected attributes by length so common names skip all checks
         match name.len() {
@@ -10295,12 +10435,16 @@ impl ScriptRuntime {
 
     fn remove_element_attribute(&mut self, handle: &ElementHandle, name: &str) -> bool {
         let node = handle.id;
+        let retyped = self.value_before_retyping(node, name);
         let changed = self.document.borrow_mut().remove_attribute(node, name);
+        if let Some((mode, value)) = retyped {
+            self.input_type_changed(handle, mode, value);
+        }
         if changed && (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc")) {
             self.frame_source_changed(node, name);
         }
         if changed && name.eq_ignore_ascii_case("open") && self.is_details(node) {
-            self.queue_toggle(node, true);
+            self.queue_toggle(node, true, None);
         }
         if changed
             && name.eq_ignore_ascii_case("checked")
@@ -11254,11 +11398,8 @@ impl ScriptRuntime {
                 if import {
                     let deep = arguments.get(1).is_some_and(Value::truthy);
                     let copy = self
-                        .document
-                        .borrow_mut()
-                        .clone_node(node, deep)
+                        .clone_with_state(node, deep)
                         .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                    self.load_images_in(copy);
                     return Ok(self.node_value(copy));
                 }
                 if self.document.borrow().parent(node).is_some() {
@@ -13407,11 +13548,8 @@ impl ScriptRuntime {
             Builtin::ElementCloneNode(handle) => {
                 let deep = arguments.first().is_some_and(Value::truthy);
                 let copy = self
-                    .document
-                    .borrow_mut()
-                    .clone_node(handle.id, deep)
+                    .clone_with_state(handle.id, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                self.load_images_in(copy);
                 Ok(self.node_value(copy))
             }
             Builtin::ElementSetAttribute(handle) => {
@@ -20935,6 +21073,13 @@ struct FetchOptions {
     signal: Option<AbortSignalHandle>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ValueMode {
+    Text,
+    Attribute,
+    Filename,
+}
+
 #[derive(Clone, Copy)]
 enum FetchRedirectMode {
     Follow,
@@ -21172,6 +21317,8 @@ impl ScriptRuntime {
             top_layer: _,
             popovers: _,
             toggles: _,
+            closers: _,
+            pressed_dialog: _,
             hovered_node: _,
             history_activation: _,
             observing_mutations: _,
@@ -21448,6 +21595,7 @@ impl ScriptRuntime {
         for handle in self.held_targets.values() {
             tracer.mark_object(handle.clone());
         }
+        self.closers.trace(tracer);
         for record in self.observers.values() {
             record.trace(tracer);
         }
@@ -28318,7 +28466,7 @@ mod tests {
         let error = runtime
             .execute("document.getElementById(\"file\").value = \"chosen.txt\";")
             .expect_err("file input values cannot be assigned a path");
-        assert_eq!(error.message, "property value is not writable");
+        assert!(error.message.contains("accepts a filename"));
     }
 
     #[test]

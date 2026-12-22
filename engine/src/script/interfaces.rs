@@ -214,6 +214,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onbeforetoggle", Handler),
     ("onblur", Handler),
     ("oncancel", Handler),
+    ("oncommand", Handler),
     ("oncanplay", Handler),
     ("oncanplaythrough", Handler),
     ("onchange", Handler),
@@ -1341,6 +1342,8 @@ static INTERFACES: &[Interface] = &[
             ("formNoValidate", Flag("formnovalidate")),
             ("formTarget", Attr("formtarget")),
             ("popoverTargetElement", Reference("popovertarget")),
+            ("commandForElement", Reference("commandfor")),
+            ("command", ReadWrite),
             ("value", ReadWrite),
             ("disabled", ReadWrite),
             ("name", Attr("name")),
@@ -1401,6 +1404,7 @@ static INTERFACES: &[Interface] = &[
         members: &[
             ("open", Flag("open")),
             ("returnValue", ReadWrite),
+            ("closedBy", ReadWrite),
             ("show", Method(0)),
             ("showModal", Method(0)),
             ("close", Method(0)),
@@ -2619,8 +2623,7 @@ impl ScriptRuntime {
         match (this, name, member.access) {
             (Value::Element(handle), "cloneNode", Access::Call) => {
                 let deep = arguments.first().is_some_and(Value::truthy);
-                let copy = self.document.borrow_mut().clone_node(handle.id, deep)?;
-                self.load_images_in(copy);
+                let copy = self.clone_with_state(handle.id, deep)?;
                 Some(self.node_value(copy))
             }
             (
@@ -2636,8 +2639,7 @@ impl ScriptRuntime {
                     return None;
                 }
                 let deep = arguments.get(1).is_some_and(Value::truthy);
-                let copy = self.document.borrow_mut().clone_node(handle.id, deep)?;
-                self.load_images_in(copy);
+                let copy = self.clone_with_state(handle.id, deep)?;
                 Some(self.node_value(copy))
             }
             (Value::Element(parent), "removeChild", Access::Call) => {
@@ -2881,11 +2883,8 @@ impl ScriptRuntime {
             (Value::Element(handle), "cloneNode", Access::Call) => {
                 let deep = arguments.first().is_some_and(Value::truthy);
                 let copy = self
-                    .document
-                    .borrow_mut()
-                    .clone_node(handle.id, deep)
+                    .clone_with_state(handle.id, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                self.load_images_in(copy);
                 Ok(Some(self.node_value(copy)))
             }
             (
@@ -2916,11 +2915,8 @@ impl ScriptRuntime {
                 }
                 let deep = arguments.get(1).is_some_and(Value::truthy);
                 let copy = self
-                    .document
-                    .borrow_mut()
-                    .clone_node(node, deep)
+                    .clone_with_state(node, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                self.load_images_in(copy);
                 Ok(Some(self.node_value(copy)))
             }
             (Value::Element(handle), "firstChild", Access::Get) => {
@@ -3632,7 +3628,13 @@ impl ScriptRuntime {
             | ("showPopover" | "hidePopover" | "togglePopover", Access::Call) => {
                 self.popover_member(handle, member.name(), member.access, first.clone())?
             }
-            ("returnValue", _)
+            ("command", Access::Get) => Value::String(self.button_command(node).into()),
+            ("command", _) => {
+                let value = self.coerce_string(first.clone())?;
+                self.set_element_attribute(handle, "command", value);
+                Value::Undefined
+            }
+            ("returnValue" | "closedBy", _)
             | ("show" | "showModal" | "close" | "requestClose", Access::Call) => {
                 self.dialog_member(handle, member.name(), member.access, first.clone())?
             }
@@ -4396,15 +4398,7 @@ impl ScriptRuntime {
                         Some("output") => "output",
                         Some("fieldset") => "fieldset",
                         Some("input") => input_type(element.and_then(|e| e.attr("type"))),
-                        _ => match element
-                            .and_then(|e| e.attr("type"))
-                            .map(str::to_ascii_lowercase)
-                            .as_deref()
-                        {
-                            Some("reset") => "reset",
-                            Some("button") => "button",
-                            _ => "submit",
-                        },
+                        _ => element.map_or("submit", crate::css::button_type),
                     }
                     .into(),
                 )

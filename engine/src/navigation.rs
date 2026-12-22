@@ -3732,13 +3732,20 @@ impl Browser {
                 cursor
             };
         }
-        // a press anywhere, even on no element, may close the auto popovers it is outside of
-        if event == "pointerdown" {
+        // a press anywhere, even on no element, may close the auto popovers it is outside of,
+        // and with its release a dialog
+        if matches!(event, "pointerdown" | "pointerup") {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let target = node.or_else(|| page.runtime.document().borrow().document_element());
             if let Some(target) = target {
+                let released = event == "pointerup";
+                if !released {
+                    page.runtime
+                        .light_dismiss_popovers(target)
+                        .map_err(|error| NavigationError::Script(error.to_string()))?;
+                }
                 page.runtime
-                    .light_dismiss_popovers(target)
+                    .light_dismiss_dialog(target, released)
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
             }
         }
@@ -12401,6 +12408,167 @@ return r.join(' | ');
         assert!(
             bare.click_id("out").is_err(),
             "without an opener it fails as before"
+        );
+    }
+
+    fn text_after_scripts(browser: &mut Browser) -> String {
+        browser.advance_time(100).expect("tasks should run");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        document.text_content(status)
+    }
+
+    #[test]
+    fn buttons_command_dialogs_and_popovers() {
+        let mut browser = Browser::new(bundle(
+            r##"<body style="margin: 0"><dialog id="d"></dialog><div id="p" popover>p</div><form id="f"><button id="typeless" commandfor="d" command="show-modal">s</button></form><button id="b" value="picked">b</button><p id="status"></p><script>
+                const $ = (id) => document.getElementById(id);
+                const status = $("status");
+                const log = (text) => { status.textContent += text + " "; };
+                $("f").onsubmit = (event) => { event.preventDefault(); log("submit"); };
+                for (const target of [$("d"), $("p")]) {
+                    target.addEventListener("command", (event) => log(event.command + "<" + event.source.id));
+                    target.addEventListener("toggle", (event) => log(event.newState + "<" + (event.source ? event.source.id : "")));
+                    target.addEventListener("cancel", () => log("cancel"));
+                }
+                const wait = () => new Promise((done) => setTimeout(done, 5));
+                (async () => {
+                    $("typeless").click();
+                    await wait();
+                    for (const [target, command] of [["d", "show-modal"], ["d", "close"], ["p", "toggle-popover"], ["p", "hide-popover"], ["p", "--own"], ["p", "bogus"]]) {
+                        $("b").commandForElement = $(target);
+                        $("b").command = command;
+                        $("b").click();
+                        await wait();
+                    }
+                    log($("d").returnValue);
+                })();
+            </script></body>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            text_after_scripts(&mut browser),
+            "show-modal<b open<b close<b closed<b toggle-popover<b open<b hide-popover<b closed<b --own<b picked "
+        );
+    }
+
+    #[test]
+    fn escape_and_presses_close_what_closedby_lets_them() {
+        let mut browser = Browser::new(bundle(
+            r##"<body style="margin: 0"><dialog id="d" style="position: fixed; left: 100px; top: 100px; width: 50px; height: 50px; margin: 0"></dialog><p id="status"></p><script>
+                const d = document.getElementById("d");
+                const status = document.getElementById("status");
+                const log = (text) => { status.textContent += text + " "; };
+                d.addEventListener("close", () => log("close"));
+                d.closedBy = "none";
+                d.showModal();
+                let watcher;
+                function watch() { watcher = new CloseWatcher(); watcher.onclose = () => log("watcher"); }
+                function aborted() {
+                    const control = new AbortController();
+                    const own = new CloseWatcher({ signal: control.signal });
+                    own.onclose = () => log("aborted");
+                    control.abort();
+                }
+            </script></body>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let press = |browser: &mut Browser, x: f32, y: f32| {
+            for kind in ["pointerdown", "pointerup"] {
+                browser
+                    .dispatch_at(viewport, x, y, kind)
+                    .expect("press should dispatch");
+            }
+        };
+        browser.key_down("Escape").expect("key should dispatch");
+        press(&mut browser, 10.0, 10.0);
+        assert_eq!(text_after_scripts(&mut browser), "", "none ignores both");
+        browser
+            .evaluate_script("d.closedBy = 'any'; aborted(); watch();")
+            .expect("script should run");
+        browser.key_down("Escape").expect("key should dispatch");
+        assert_eq!(text_after_scripts(&mut browser), "watcher ");
+        press(&mut browser, 120.0, 120.0);
+        assert_eq!(text_after_scripts(&mut browser), "watcher ", "inside");
+        press(&mut browser, 10.0, 10.0);
+        assert_eq!(text_after_scripts(&mut browser), "watcher close ");
+    }
+
+    #[test]
+    fn input_values_follow_their_type() {
+        let mut browser = Browser::new(bundle(
+            r##"<body><form id="f"><input type="checkbox" name="c" checked><input type="color" name="k"><input type="hidden" name="h"></form><p id="status"></p><script>
+                const out = [];
+                const make = (type) => { const input = document.createElement("input"); input.type = type; return input; };
+                for (const type of ["text", "hidden", "submit", "checkbox", "range", "color", "file"]) {
+                    const input = make(type);
+                    let row = type + ":" + input.value;
+                    try { input.value = "5"; } catch (error) { row += "!" + error.name; }
+                    row += "," + input.getAttribute("value") + "," + input.value;
+                    input.setAttribute("value", "7");
+                    row += "," + input.value;
+                    input.type = "text";
+                    out.push(row + "," + input.value);
+                }
+                for (const [from, to] of [["text", "url"], ["text", "submit"], ["text", "file"], ["number", "text"], ["checkbox", "text"]]) {
+                    const input = make(from);
+                    input.value = " x ";
+                    input.type = to;
+                    out.push(from + ">" + to + ":" + JSON.stringify([input.value, input.getAttribute("value")]));
+                }
+                const color = make("color");
+                out.push(["red", "#ABC", "nope"].map((value) => { color.value = value; return color.value; }).join());
+                const button = document.createElement("button");
+                button.value = "b";
+                out.push(button.outerHTML);
+                const form = document.getElementById("f");
+                form.elements.h.value = "z";
+                form.reset();
+                out.push([...new FormData(form)].join(";"));
+                const typed = make("text");
+                typed.value = "q";
+                const box = make("checkbox");
+                box.checked = true;
+                const holder = document.createElement("div");
+                holder.append(typed, box);
+                const copy = holder.cloneNode(true);
+                out.push(copy.firstChild.value + copy.lastChild.checked);
+                document.getElementById("status").textContent = out.join(" ");
+            </script></body>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            text_after_scripts(&mut browser),
+            [
+                "text:,null,5,5,5",
+                "hidden:,5,5,7,7",
+                "submit:,5,5,7,7",
+                "checkbox:on,5,5,7,7",
+                "range:50,null,5,5,5",
+                "color:#000000,null,#000000,#000000,#000000",
+                "file:!InvalidStateError,null,,,7",
+                r#"text>url:["x",null]"#,
+                r#"text>submit:[" x "," x "]"#,
+                r#"text>file:["",null]"#,
+                r#"number>text:["",null]"#,
+                r#"checkbox>text:[" x "," x "]"#,
+                "#ff0000,#aabbcc,#000000",
+                r#"<button value="b"></button>"#,
+                "c,on;k,#000000;h,z",
+                "qtrue",
+            ]
+            .join(" ")
         );
     }
 

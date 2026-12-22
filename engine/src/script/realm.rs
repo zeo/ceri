@@ -168,6 +168,8 @@ pub(super) enum Native {
     NoticeConstructor,
     Channel(super::broadcast::ChannelMember),
     ChannelConstructor,
+    Watcher(super::close_watchers::WatcherMember),
+    WatcherConstructor,
     // the messages posted on broadcast channels since the last task go out
     ChannelDeliver,
     Reader(super::filereader::ReaderMember),
@@ -340,6 +342,7 @@ impl Native {
                 | Native::SourceConstructor
                 | Native::NoticeConstructor
                 | Native::ChannelConstructor
+                | Native::WatcherConstructor
                 | Native::ReaderConstructor
                 | Native::AnimConstructor
                 | Native::EffectConstructor
@@ -785,6 +788,7 @@ pub(super) struct Intrinsics {
     pub(super) event_sources: super::eventsource::SourceInterfaces,
     pub(super) notices: super::notifications::NoticeInterfaces,
     pub(super) channels: super::broadcast::ChannelInterfaces,
+    pub(super) watchers: super::close_watchers::WatcherInterfaces,
     pub(super) readers: super::filereader::ReaderInterfaces,
     pub(super) ports: super::messaging::PortInterfaces,
     pub(super) traversal: super::traversal::TraversalInterfaces,
@@ -1249,6 +1253,7 @@ struct DomWebApiIntrinsics {
     event_sources: super::eventsource::SourceInterfaces,
     notices: super::notifications::NoticeInterfaces,
     channels: super::broadcast::ChannelInterfaces,
+    watchers: super::close_watchers::WatcherInterfaces,
     readers: super::filereader::ReaderInterfaces,
     traversal: super::traversal::TraversalInterfaces,
     helpers: super::iterator_helpers::HelperInterfaces,
@@ -2995,6 +3000,7 @@ fn init_dom_web_apis(
     let event_sources = super::eventsource::create(build, &dom.prototype("EventTarget"), globals);
     let notices = super::notifications::create(build, &dom.prototype("EventTarget"), globals);
     let channels = super::broadcast::create(build, &dom.prototype("EventTarget"), globals);
+    let watchers = super::close_watchers::create(build, &dom.prototype("EventTarget"), globals);
     let readers = super::filereader::create(build, &dom.prototype("EventTarget"), globals);
     let traversal = super::traversal::create(build, object_prototype, globals);
     let helpers = super::iterator_helpers::create(build, iterator_prototype, globals);
@@ -3017,6 +3023,7 @@ fn init_dom_web_apis(
         event_sources,
         notices,
         channels,
+        watchers,
         readers,
         traversal,
         helpers,
@@ -3302,6 +3309,7 @@ fn create_intrinsics_inner(
         event_sources: dom_web.event_sources,
         notices: dom_web.notices,
         channels: dom_web.channels,
+        watchers: dom_web.watchers,
         readers: dom_web.readers,
         ports: platform.ports,
         traversal: dom_web.traversal,
@@ -4757,6 +4765,7 @@ impl ScriptRuntime {
             Native::Notice(member) => self.call_notice(*member, this, arguments),
             Native::Channel(member) => self.call_channel(*member, this, arguments),
             Native::ChannelDeliver => self.deliver_broadcasts(),
+            Native::Watcher(member) => self.call_watcher(*member, this),
             Native::Reader(member) => self.call_reader(*member, this, arguments),
             Native::ReaderDeliver(id, generation) => self.deliver_reader(*id, *generation),
             Native::Port(member) => self.call_port(*member, this, arguments),
@@ -6326,6 +6335,7 @@ impl ScriptRuntime {
             | Native::SocketConstructor
             | Native::NoticeConstructor
             | Native::ChannelConstructor
+            | Native::WatcherConstructor
             | Native::ReaderConstructor
             | Native::MessageChannelConstructor
             | Native::DataTransferConstructor
@@ -6574,6 +6584,9 @@ impl ScriptRuntime {
                 .type_error("Failed to construct 'WebSocket': Please use the 'new' operator")),
             Native::NoticeConstructor => Err(self.type_error(
                 "Failed to construct 'Notification': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
+            Native::WatcherConstructor => Err(self.type_error(
+                "Failed to construct 'CloseWatcher': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
             Native::ChannelConstructor => Err(self.type_error(
                 "Failed to construct 'BroadcastChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -7077,6 +7090,7 @@ impl ScriptRuntime {
             Native::SourceConstructor => self.construct_source(arguments, new_target),
             Native::NoticeConstructor => self.construct_notice(arguments, new_target),
             Native::ChannelConstructor => self.construct_channel(arguments, new_target),
+            Native::WatcherConstructor => self.construct_watcher(arguments, new_target),
             Native::ReaderConstructor => self.construct_reader(new_target),
             Native::MessageChannelConstructor => self.construct_message_channel(new_target),
             Native::AnimConstructor => self.construct_animation(&arguments),

@@ -19420,11 +19420,24 @@ fn is_default_control(element: &Element, document: &Document, node: NodeId) -> b
     }
 }
 
+// what a button element does; one that commands another element submits only when its type
+// says so
+pub(crate) fn button_type(element: &Element) -> &'static str {
+    let kind = element.attr("type").map(str::to_ascii_lowercase);
+    match kind.as_deref() {
+        Some("submit") => "submit",
+        Some("reset") => "reset",
+        Some("button") => "button",
+        _ if element.attr("command").is_some() || element.attr("commandfor").is_some() => "button",
+        _ => "submit",
+    }
+}
+
 fn is_submit_button(element: &Element) -> bool {
     let kind = element.attr("type").map(str::to_ascii_lowercase);
     match element.name.as_str() {
         "input" => matches!(kind.as_deref(), Some("submit" | "image")),
-        "button" => !matches!(kind.as_deref(), Some("button" | "reset")),
+        "button" => button_type(element) == "submit",
         _ => false,
     }
 }

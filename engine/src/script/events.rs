@@ -270,7 +270,12 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "ToggleEvent",
         parent: "Event",
-        members: &[("oldState", Text), ("newState", Text)],
+        members: &[("oldState", Text), ("newState", Text), ("source", Any)],
+    },
+    EventInterface {
+        name: "CommandEvent",
+        parent: "Event",
+        members: &[("command", Text), ("source", Any)],
     },
     EventInterface {
         name: "PopStateEvent",
@@ -654,8 +659,8 @@ fn key_code_name(key: &str) -> String {
 // where the pointer is and which buttons are down, as the host last reported
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PointerState {
-    x: f32,
-    y: f32,
+    pub(super) x: f32,
+    pub(super) y: f32,
     #[cfg(feature = "media")]
     pub(super) moved_at: u64,
     // the button of the current press: 0 primary, 1 auxiliary, 2 secondary

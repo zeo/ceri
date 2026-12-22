@@ -1,6 +1,7 @@
 // dialog elements: show, showModal and close, the top layer modal dialogs are drawn in, and the
 // cancel escape asks for before a modal dialog closes; and popovers, which share that layer
 
+use super::close_watchers::Closable;
 use super::interfaces::Access;
 use super::realm::Native;
 use super::*;
@@ -34,14 +35,20 @@ impl ScriptRuntime {
                 self.dialogs.entry(node).or_default().return_value = value;
                 Ok(Value::Undefined)
             }
-            ("showModal", _) => self.show_dialog(handle, true),
-            ("show", _) => self.show_dialog(handle, false),
+            ("showModal", _) => self.show_dialog(node, true),
+            ("show", _) => self.show_dialog(node, false),
             ("close", _) => {
                 let result = match first {
                     Value::Undefined => None,
                     value => Some(self.coerce_string(value)?),
                 };
-                self.close_dialog(node, result)?;
+                self.close_dialog(node, result, None)?;
+                Ok(Value::Undefined)
+            }
+            ("closedBy", Access::Get) => Ok(Value::String(self.closed_by(node).into())),
+            ("closedBy", _) => {
+                let value = self.coerce_string(first)?;
+                self.set_element_attribute(handle, "closedby", value);
                 Ok(Value::Undefined)
             }
             _ => {
@@ -49,9 +56,25 @@ impl ScriptRuntime {
                     Value::Undefined => None,
                     value => Some(self.coerce_string(value)?),
                 };
-                self.request_dialog_close(node, result)?;
+                self.request_close(Closable::Element(node), result, None, false)?;
                 Ok(Value::Undefined)
             }
+        }
+    }
+
+    // what closes a dialog besides script: any, closerequest or none
+    pub(super) fn closed_by(&self, node: NodeId) -> &'static str {
+        let value = self
+            .document
+            .borrow()
+            .attribute(node, "closedby")
+            .map(str::to_ascii_lowercase);
+        match value.as_deref() {
+            Some("any") => "any",
+            Some("closerequest") => "closerequest",
+            Some("none") => "none",
+            _ if self.modal_dialogs().contains(&node) => "closerequest",
+            _ => "none",
         }
     }
 
@@ -147,16 +170,18 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("showPopover", _) => {
-                self.show_popover(node)?;
+                let source = self.popover_source(&first)?;
+                self.show_popover(node, source)?;
                 Value::Undefined
             }
             ("hidePopover", _) => {
                 self.check_popover(node)?;
-                self.hide_popover(node, true)?;
+                self.hide_popover(node, None)?;
                 Value::Undefined
             }
             _ => {
-                // togglePopover takes a boolean or { force }
+                // togglePopover takes a boolean or { force, source }
+                let source = self.popover_source(&first)?;
                 let force = match first {
                     Value::Undefined => None,
                     options if !super::operations::is_primitive(&options) => {
@@ -169,13 +194,26 @@ impl ScriptRuntime {
                 };
                 let showing = self.popovers.contains(&node);
                 match force.unwrap_or(!showing) {
-                    true if !showing => self.show_popover(node)?,
-                    false if showing => self.hide_popover(node, true)?,
+                    true if !showing => self.show_popover(node, source)?,
+                    false if showing => self.hide_popover(node, None)?,
                     _ => self.check_popover(node)?,
                 }
                 Value::Bool(self.popovers.contains(&node))
             }
         })
+    }
+
+    fn popover_source(&mut self, options: &Value) -> Result<Option<NodeId>, ScriptError> {
+        if super::operations::is_primitive(options) {
+            return Ok(None);
+        }
+        match self.get_property(options, "source")? {
+            Value::Undefined => Ok(None),
+            Value::Element(source) => Ok(Some(source.id)),
+            _ => Err(self.type_error(
+                "Failed to read the 'source' property from 'ShowPopoverOptions': Failed to convert value to 'HTMLElement'.",
+            )),
+        }
     }
 
     fn popover_target_action(&self, node: NodeId) -> &'static str {
@@ -202,34 +240,36 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn toggle_event(
+    fn before_toggle(
         &mut self,
         node: NodeId,
-        name: &str,
         opening: bool,
+        source: Option<NodeId>,
     ) -> Result<bool, ScriptError> {
         let (old, new) = if opening {
             ("closed", "open")
         } else {
             ("open", "closed")
         };
-        // only a beforetoggle toward open can be refused
-        let cancelable = opening && name == "beforetoggle";
+        // only opening can be refused
         let event = self.new_event(
             "ToggleEvent",
-            name.to_string(),
+            "beforetoggle".to_string(),
             false,
-            cancelable,
-            false,
+            opening,
+            source.is_some(),
             true,
         );
         event.set_field("oldState", Value::String(old.into()));
         event.set_field("newState", Value::String(new.into()));
+        if let Some(source) = source {
+            event.set_field("source", self.node_value(source));
+        }
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
         Ok(!event.canceled())
     }
 
-    fn show_popover(&mut self, node: NodeId) -> Result<(), ScriptError> {
+    fn show_popover(&mut self, node: NodeId, source: Option<NodeId>) -> Result<(), ScriptError> {
         self.check_popover(node)?;
         if self.popovers.contains(&node) {
             return Ok(());
@@ -246,7 +286,7 @@ impl ScriptRuntime {
                 "Invalid on popover elements that are open modal dialogs.",
             )));
         }
-        if !self.toggle_event(node, "beforetoggle", true)? {
+        if !self.before_toggle(node, true, source)? {
             return Ok(());
         }
         // a listener may have shown it, removed it or taken the attribute away
@@ -269,17 +309,24 @@ impl ScriptRuntime {
                 })
                 .collect::<Vec<_>>();
             for open in closing {
-                self.hide_popover(open, true)?;
+                self.hide_popover(open, None)?;
             }
         }
         self.popovers.push(node);
         self.top_layer.retain(|&entry| entry != node);
         self.top_layer.push(node);
-        self.queue_toggle(node, false);
+        if self.light_dismissable(node) {
+            self.watch_for_close(Closable::Element(node));
+        }
+        self.queue_toggle(node, false, source);
         Ok(())
     }
 
-    pub(super) fn hide_popover(&mut self, node: NodeId, events: bool) -> Result<(), ScriptError> {
+    pub(super) fn hide_popover(
+        &mut self,
+        node: NodeId,
+        source: Option<NodeId>,
+    ) -> Result<(), ScriptError> {
         let Some(index) = self.popovers.iter().position(|&open| open == node) else {
             return Ok(());
         };
@@ -292,25 +339,24 @@ impl ScriptRuntime {
                 .filter(|&open| self.light_dismissable(open))
                 .collect::<Vec<_>>();
             for open in above {
-                self.hide_popover(open, events)?;
+                self.hide_popover(open, None)?;
             }
         }
-        if events {
-            self.toggle_event(node, "beforetoggle", false)?;
-        }
+        self.before_toggle(node, false, source)?;
         self.popovers.retain(|&open| open != node);
         self.top_layer.retain(|&entry| entry != node);
-        if events {
-            self.queue_toggle(node, true);
-        }
+        self.closers.remove(Closable::Element(node));
+        self.queue_toggle(node, true, source);
         Ok(())
     }
 
-    // one toggle event per popover or details, from the state its first change left to the one
+    // one toggle event per popover, dialog or details, from the state its first change left to the one
     // it is in when the event fires; a later change moves the event behind it, as browsers
     // coalesce them
-    pub(super) fn queue_toggle(&mut self, node: NodeId, was_open: bool) {
-        self.toggles.entry(node).or_insert((was_open, 0)).1 += 1;
+    pub(super) fn queue_toggle(&mut self, node: NodeId, was_open: bool, source: Option<NodeId>) {
+        let toggle = self.toggles.entry(node).or_insert((was_open, 0, None));
+        toggle.1 += 1;
+        toggle.2 = source;
         self.schedule_native_task(Native::Toggle(node));
     }
 
@@ -324,8 +370,14 @@ impl ScriptRuntime {
                 .collect::<Vec<_>>()
         };
         for node in open {
-            self.queue_toggle(node, false);
+            self.queue_toggle(node, false, None);
         }
+    }
+
+    fn is_dialog(&self, node: NodeId) -> bool {
+        self.document.borrow().element(node).is_some_and(|element| {
+            element.name == "dialog" && element.namespace == crate::dom::Namespace::Html
+        })
     }
 
     pub(super) fn is_details(&self, node: NodeId) -> bool {
@@ -369,7 +421,7 @@ impl ScriptRuntime {
         if pending.1 > 0 {
             return Ok(Value::Undefined);
         }
-        let Some((was_open, _)) = self.toggles.remove(&node) else {
+        let Some((was_open, _, source)) = self.toggles.remove(&node) else {
             return Ok(Value::Undefined);
         };
         let state = |open: bool| if open { "open" } else { "closed" };
@@ -378,52 +430,132 @@ impl ScriptRuntime {
             "toggle".to_string(),
             false,
             false,
-            false,
+            source.is_some(),
             true,
         );
         event.set_field("oldState", Value::String(state(was_open).into()));
-        let open = if self.is_details(node) {
-            self.document.borrow().attribute(node, "open").is_some()
-        } else {
-            self.popovers.contains(&node)
-        };
+        let open = self.popovers.contains(&node)
+            || ((self.is_details(node) || self.is_dialog(node)) && self.dialog_open(node));
         event.set_field("newState", Value::String(state(open).into()));
+        if let Some(source) = source {
+            event.set_field("source", self.node_value(source));
+        }
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
         Ok(Value::Undefined)
     }
 
-    // the popover a button names in popovertarget, when the button is not submitting a form
-    pub(super) fn popover_target(&self, node: NodeId) -> Option<NodeId> {
-        let document = self.document.borrow();
-        let element = document.element(node)?;
-        let kind = element.attr("type").map(str::to_ascii_lowercase);
-        let invoker = match element.name.as_str() {
-            "button" => true,
-            "input" => matches!(
-                kind.as_deref(),
-                Some("button" | "submit" | "reset" | "image")
-            ),
-            _ => false,
+    // whether a button's click is free to act on another element, which in a form only the
+    // button type leaves it
+    fn acts_on_others(&self, node: NodeId) -> bool {
+        let Some(kind) = self.button_type(node) else {
+            return false;
         };
-        drop(document);
-        let target = self
-            .referenced_element(node, "popovertarget")
-            .filter(|_| invoker)?;
-        (self.popover_kind(target).is_some()
-            && !(self.is_submit_button(node) && self.document.borrow().form_owner(node).is_some()))
-        .then_some(target)
+        let document = self.document.borrow();
+        if document.form_owner(node).is_none() {
+            return true;
+        }
+        match document.element(node) {
+            Some(element) if element.name == "button" => element
+                .attr("type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("button")),
+            _ => matches!(kind.as_str(), "button" | "reset"),
+        }
     }
 
-    pub(super) fn invoke_popover_target(&mut self, node: NodeId) -> Result<(), ScriptError> {
+    // the popover a button names in popovertarget
+    pub(super) fn popover_target(&self, node: NodeId) -> Option<NodeId> {
+        self.referenced_element(node, "popovertarget")
+            .filter(|&target| self.popover_kind(target).is_some() && self.acts_on_others(node))
+    }
+
+    // the element a button names in commandfor
+    pub(super) fn command_target(&self, node: NodeId) -> Option<NodeId> {
+        let is_button = self
+            .document
+            .borrow()
+            .element(node)
+            .is_some_and(|element| element.name == "button");
+        self.referenced_element(node, "commandfor")
+            .filter(|_| is_button && self.acts_on_others(node))
+    }
+
+    // the command a button gives that element, empty when it is none a browser knows
+    pub(super) fn button_command(&self, node: NodeId) -> String {
+        let value = self
+            .document
+            .borrow()
+            .attribute(node, "command")
+            .unwrap_or_default()
+            .to_string();
+        if value.starts_with("--") {
+            return value;
+        }
+        let known = value.to_ascii_lowercase();
+        match known.as_str() {
+            "show-modal" | "close" | "request-close" | "toggle-popover" | "show-popover"
+            | "hide-popover" => known,
+            _ => String::new(),
+        }
+    }
+
+    fn invoke_command(&mut self, node: NodeId, target: NodeId) -> Result<(), ScriptError> {
+        let command = self.button_command(node);
+        let for_dialog = matches!(command.as_str(), "show-modal" | "close" | "request-close");
+        if command.is_empty() || (for_dialog && !self.is_dialog(target)) {
+            return Ok(());
+        }
+        let event = self.new_event(
+            "CommandEvent",
+            "command".to_string(),
+            false,
+            true,
+            true,
+            true,
+        );
+        event.set_field("command", Value::String(command.as_str().into()));
+        event.set_field("source", self.node_value(node));
+        self.dispatch(&event, events::ListenerTarget::Node(target))?;
+        if event.canceled() || !self.document.borrow().is_connected(target) {
+            return Ok(());
+        }
+        let result = self
+            .document
+            .borrow()
+            .attribute(node, "value")
+            .map(str::to_string);
+        let source = Some(node);
+        let showing = self.popovers.contains(&target);
+        let can_show = !showing
+            && self.popover_kind(target).is_some()
+            && !self.modal_dialogs().contains(&target);
+        match command.as_str() {
+            "show-modal" if !showing && !self.dialog_open(target) => {
+                self.open_dialog(target, true, source)
+            }
+            "close" => self.close_dialog(target, result, source),
+            "request-close" => self
+                .request_close(Closable::Element(target), result, source, false)
+                .map(|_| ()),
+            "show-popover" | "toggle-popover" if can_show => self.show_popover(target, source),
+            "hide-popover" | "toggle-popover" if showing => self.hide_popover(target, source),
+            _ => Ok(()),
+        }
+    }
+
+    // what a click on a button does to the element it names, a command before a popover
+    pub(super) fn invoke_target(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        if let Some(target) = self.command_target(node) {
+            return self.invoke_command(node, target);
+        }
         let Some(target) = self.popover_target(node) else {
             return Ok(());
         };
         let showing = self.popovers.contains(&target);
         match self.popover_target_action(node) {
-            "show" if !showing => self.show_popover(target),
-            "hide" if showing => self.hide_popover(target, true),
-            "toggle" if showing => self.hide_popover(target, true),
-            "toggle" => self.show_popover(target),
+            "show" if !showing => self.show_popover(target, Some(node)),
+            "hide" if showing => self.hide_popover(target, Some(node)),
+            "toggle" if showing => self.hide_popover(target, Some(node)),
+            "toggle" => self.show_popover(target, Some(node)),
             _ => Ok(()),
         }
     }
@@ -456,18 +588,54 @@ impl ScriptRuntime {
             .copied()
             .find(|&open| self.light_dismissable(open));
         if let Some(lowest) = closing {
-            self.hide_popover(lowest, true)?;
+            self.hide_popover(lowest, None)?;
             self.drain_microtasks()?;
         }
         Ok(())
     }
 
-    fn dialog_open(&self, node: NodeId) -> bool {
+    // a press and a release outside the newest dialog ask one with closedby=any to close
+    pub(crate) fn light_dismiss_dialog(
+        &mut self,
+        target: NodeId,
+        released: bool,
+    ) -> Result<(), ScriptError> {
+        let _heap = super::heap::enter(self.heap_id);
+        // the backdrop of a modal dialog is hit as the dialog, but is outside it
+        let on_backdrop = self.modal_dialogs().contains(&target)
+            && self.bounding_box(target).is_some_and(|rect| {
+                let (x, y) = (self.pointer.x, self.pointer.y);
+                x < rect.x || y < rect.y || x >= rect.x + rect.width || y >= rect.y + rect.height
+            });
+        let holder = {
+            let document = self.document.borrow();
+            std::iter::once(target)
+                .chain(document.ancestors(target))
+                .find(|&node| self.is_dialog(node) && self.dialog_open(node))
+                .filter(|_| !on_backdrop)
+        };
+        if !released {
+            self.pressed_dialog = holder;
+            return Ok(());
+        }
+        if self.pressed_dialog.take() != holder {
+            return Ok(());
+        }
+        if let Some(dialog) = self.topmost_dialog()
+            && holder != Some(dialog)
+            && self.closed_by(dialog) == "any"
+        {
+            self.request_close(Closable::Element(dialog), None, None, false)?;
+            self.drain_microtasks()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dialog_open(&self, node: NodeId) -> bool {
         self.document.borrow().attribute(node, "open").is_some()
     }
 
-    fn show_dialog(&mut self, handle: &ElementHandle, modal: bool) -> Result<Value, ScriptError> {
-        let node = handle.id;
+    fn show_dialog(&mut self, node: NodeId, modal: bool) -> Result<Value, ScriptError> {
         let is_modal = self.modal_dialogs().contains(&node);
         if self.dialog_open(node) {
             if is_modal == modal {
@@ -489,14 +657,36 @@ impl ScriptRuntime {
                 "The element is not in a Document.",
             )));
         }
-        self.set_element_attribute(handle, "open", String::new());
+        self.open_dialog(node, modal, None)?;
+        Ok(Value::Undefined)
+    }
+
+    fn open_dialog(
+        &mut self,
+        node: NodeId,
+        modal: bool,
+        source: Option<NodeId>,
+    ) -> Result<(), ScriptError> {
+        if !self.before_toggle(node, true, source)? {
+            return Ok(());
+        }
+        // a listener may have opened it, removed it or shown it as a popover
+        if self.dialog_open(node)
+            || self.popovers.contains(&node)
+            || (modal && !self.document.borrow().is_connected(node))
+        {
+            return Ok(());
+        }
+        self.queue_toggle(node, false, source);
+        let handle = self.node_handle(node);
+        self.set_element_attribute(&handle, "open", String::new());
         if modal {
             self.top_layer.retain(|&entry| entry != node);
             self.top_layer.push(node);
         }
+        self.watch_for_close(Closable::Element(node));
         self.dialogs.entry(node).or_default().previous_focus = self.focused_element;
-        self.focus_dialog(node)?;
-        Ok(Value::Undefined)
+        self.focus_dialog(node)
     }
 
     // the dialog's autofocus descendant, else its first focusable one, else the dialog itself
@@ -532,10 +722,17 @@ impl ScriptRuntime {
         &mut self,
         node: NodeId,
         result: Option<String>,
+        source: Option<NodeId>,
     ) -> Result<(), ScriptError> {
         if !self.dialog_open(node) {
             return Ok(());
         }
+        self.before_toggle(node, false, source)?;
+        if !self.dialog_open(node) {
+            return Ok(());
+        }
+        self.queue_toggle(node, true, source);
+        self.closers.remove(Closable::Element(node));
         let handle = self.node_handle(node);
         self.remove_element_attribute(&handle, "open");
         let was_modal = self.top_layer.contains(&node);
@@ -568,30 +765,5 @@ impl ScriptRuntime {
         let event = self.new_event("Event", "close".to_string(), false, false, false, true);
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
         Ok(Value::Undefined)
-    }
-
-    // a cancel that script can refuse only after a user activation it hasn't spent on one yet
-    pub(super) fn request_dialog_close(
-        &mut self,
-        node: NodeId,
-        result: Option<String>,
-    ) -> Result<(), ScriptError> {
-        if !self.dialog_open(node) {
-            return Ok(());
-        }
-        let cancelable = std::mem::take(&mut self.history_activation);
-        let event = self.new_event(
-            "Event",
-            "cancel".to_string(),
-            false,
-            cancelable,
-            false,
-            true,
-        );
-        self.dispatch(&event, events::ListenerTarget::Node(node))?;
-        if !event.canceled() {
-            self.close_dialog(node, result)?;
-        }
-        Ok(())
     }
 }

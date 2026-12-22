@@ -756,11 +756,7 @@ impl ScriptRuntime {
     ) -> Result<bool, ScriptError> {
         let command = modifiers.control || modifiers.meta;
         if key == "Escape" {
-            if let Some(popover) = self.topmost_auto_popover() {
-                self.hide_popover(popover, true)?;
-            } else if let Some(&dialog) = self.modal_dialogs().last() {
-                self.request_dialog_close(dialog, None)?;
-            } else {
+            if !self.close_newest()? {
                 return Ok(false);
             }
             self.drain_microtasks()?;
