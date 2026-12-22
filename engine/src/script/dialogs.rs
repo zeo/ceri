@@ -695,7 +695,16 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             match document.attribute(dialog, "autofocus") {
                 Some(_) => Vec::new(),
-                None => document.descendants(dialog).collect::<Vec<_>>(),
+                None => {
+                    let mut shown = Vec::new();
+                    let mut pending = document.flat_children(dialog).to_vec();
+                    pending.reverse();
+                    while let Some(node) = pending.pop() {
+                        pending.extend(document.flat_children(node).iter().rev());
+                        shown.push(node);
+                    }
+                    shown
+                }
             }
         };
         let focusable = descendants

@@ -1309,7 +1309,10 @@ impl ScriptRuntime {
         selection.set(Some(handle), backward);
     }
 
-    fn listed_shadow_roots(&mut self, options: Option<&Value>) -> Result<Vec<NodeId>, ScriptError> {
+    pub(super) fn listed_shadow_roots(
+        &mut self,
+        options: Option<&Value>,
+    ) -> Result<Vec<NodeId>, ScriptError> {
         let Some(options) = options.filter(|options| !is_primitive(options)) else {
             return Ok(Vec::new());
         };

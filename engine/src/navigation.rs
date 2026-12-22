@@ -22508,6 +22508,32 @@ c</pre>
             .find_map(|child| find_box(child, tag))
     }
 
+    #[test]
+    fn a_host_is_repainted_when_focus_moves_in_and_out_of_its_shadow_tree() {
+        let mut browser = Browser::new(bundle(
+            "<style>body{margin:0}#h{width:50px;height:50px;background:#f00}\
+             #h:focus{background:#00f}</style><div id=h></div><script>\
+             const r=h.attachShadow({mode:'open'});\
+             r.innerHTML='<b id=k tabindex=0></b>'</script>",
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the page loads");
+        let mut shade = |source: &str| {
+            browser.evaluate_script(source).expect(source);
+            let canvas = browser
+                .paint(Size {
+                    width: 100.0,
+                    height: 100.0,
+                })
+                .expect("the page paints");
+            pixel_at(&canvas, 25, 25)
+        };
+        assert_eq!(shade(""), [255, 0, 0, 255]);
+        assert_eq!(shade("r.getElementById('k').focus()"), [0, 0, 255, 255]);
+        assert_eq!(shade("r.getElementById('k').blur()"), [255, 0, 0, 255]);
+    }
+
     fn pixel_at(canvas: &Canvas, x: u32, y: u32) -> [u8; 4] {
         let index = ((y * canvas.width() + x) * 4) as usize;
         canvas.rgba_pixels()[index..index + 4]

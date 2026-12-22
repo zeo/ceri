@@ -4901,6 +4901,15 @@ impl_empty_shared!(
     BTreeMap<NodeId, bool>,
 );
 
+// whether one node is the other or lies above it once slots and shadow trees are in place
+fn shows(document: &Document, node: NodeId, inner: NodeId) -> bool {
+    if !document.has_shadow_roots() {
+        return document.is_inclusive_ancestor(node, inner);
+    }
+    std::iter::successors(Some(inner), |&inner| document.event_parent(inner))
+        .any(|holder| holder == node)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct StyleState {
     pub(crate) hovered: Option<NodeId>,
@@ -4980,7 +4989,7 @@ impl StyleState {
 
     fn is_hovered(&self, document: &Document, node: NodeId) -> bool {
         self.hovered
-            .is_some_and(|hovered| document.is_inclusive_ancestor(node, hovered))
+            .is_some_and(|hovered| shows(document, node, hovered))
     }
 
     pub(crate) fn is_checked(&self, element: &Element, node: NodeId) -> bool {
@@ -15141,7 +15150,7 @@ impl Stylesheet {
         to: Option<NodeId>,
     ) -> Option<Vec<NodeId>> {
         let chain = |node: Option<NodeId>| {
-            std::iter::successors(node, |&node| document.parent(node)).collect::<Vec<_>>()
+            std::iter::successors(node, |&node| document.event_parent(node)).collect::<Vec<_>>()
         };
         let (left, entered) = (chain(from), chain(to));
         let changed = left
@@ -18839,7 +18848,18 @@ impl PseudoClass {
                 |scope_root| scope_root == node,
             ),
             Self::Hover => state.is_hovered(document, node) || state.forces(node, "hover"),
-            Self::Focus => state.focused == Some(node) || state.forces(node, "focus"),
+            Self::Focus => {
+                state.focused.is_some_and(|focused| {
+                    // a host stands for whatever has the focus in its shadow tree
+                    focused == node
+                        || document.shadow_root(node).is_some_and(|root| {
+                            std::iter::successors(Some(focused), |&inner| {
+                                document.composed_parent(inner)
+                            })
+                            .any(|holder| holder == root)
+                        })
+                }) || state.forces(node, "focus")
+            }
             Self::Target => state.target == Some(node),
             Self::Lang(range) => element_language(document, node).is_some_and(|language| {
                 language
@@ -18892,13 +18912,13 @@ impl PseudoClass {
             Self::FocusWithin => {
                 state
                     .focused
-                    .is_some_and(|focused| document.is_inclusive_ancestor(node, focused))
+                    .is_some_and(|focused| shows(document, node, focused))
                     || state.forces(node, "focus-within")
             }
             Self::Active => {
                 state
                     .active
-                    .is_some_and(|active| document.is_inclusive_ancestor(node, active))
+                    .is_some_and(|active| shows(document, node, active))
                     || state.forces(node, "active")
             }
             Self::NthChild(pattern, of) | Self::NthLastChild(pattern, of) => {

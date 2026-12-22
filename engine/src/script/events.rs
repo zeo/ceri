@@ -648,6 +648,7 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         "dragleave" | "dragend" => ("DragEvent", true, false),
         "keydown" | "keyup" | "keypress" => ("KeyboardEvent", true, true),
         "beforeinput" => ("InputEvent", true, true),
+        "slotchange" => ("Event", true, false),
         "input" => ("InputEvent", true, false),
         "focus" | "blur" => ("FocusEvent", false, false),
         "focusin" | "focusout" => ("FocusEvent", true, false),
@@ -1179,7 +1180,6 @@ impl ScriptRuntime {
         self.prune_media_sources();
     }
 
-    // the targets an event visits, innermost first; the window follows a connected node
     // the targets an event visits, innermost first; a composed event leaves a shadow tree
     // through its host, and the window follows a connected node
     fn event_path(
@@ -1194,19 +1194,14 @@ impl ScriptRuntime {
             ListenerTarget::Window => return vec![target],
         };
         let document = self.document.borrow();
+        let boundary = (!composed && document.has_shadow_roots())
+            .then(|| document.tree_root(node))
+            .filter(|&root| document.shadow_host(root).is_some());
         let mut path = vec![ListenerTarget::Node(node)];
         let mut current = node;
-        loop {
-            let next = if composed {
-                document.event_parent(current)
-            } else if document.has_shadow_roots() && document.assigned_slot(current).is_some() {
-                document.assigned_slot(current)
-            } else {
-                document.parent(current)
-            };
-            let Some(next) = next else {
-                break;
-            };
+        while Some(current) != boundary
+            && let Some(next) = document.event_parent(current)
+        {
             path.push(ListenerTarget::Node(next));
             current = next;
         }
@@ -1232,6 +1227,21 @@ impl ScriptRuntime {
             path.extend(self.listener_target(&current));
         }
         path
+    }
+
+    fn related_node(&self, event: &EventRecord) -> Option<NodeId> {
+        if !self.document.borrow().has_shadow_roots() {
+            return None;
+        }
+        match event.field("relatedTarget") {
+            Some(Value::Element(related)) => Some(related.id),
+            _ => None,
+        }
+    }
+
+    fn stands_for(&self, event: &EventRecord, item: ListenerTarget) -> bool {
+        let origin = event.state.borrow().origin;
+        origin.is_some_and(|origin| ListenerTarget::Node(self.retarget(origin, item)) == item)
     }
 
     // the target as listeners at a node see it: a node inside a shadow tree they are not
@@ -1294,6 +1304,9 @@ impl ScriptRuntime {
             .is_some_and(|signal| signal.borrow().aborted)
         {
             return Ok(());
+        }
+        if event == "slotchange" {
+            self.follow_slots();
         }
         let listeners = self.event_listeners.entry(target).or_default();
         let duplicate = listeners.iter().any(|listener| {
@@ -1556,6 +1569,9 @@ impl ScriptRuntime {
             }
             return;
         }
+        if event == "slotchange" {
+            self.follow_slots();
+        }
         // the handler keeps the listener position of its first assignment
         if !replaced {
             self.event_listeners
@@ -1619,7 +1635,20 @@ impl ScriptRuntime {
     ) -> Result<bool, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
         let event_type = event.event_type();
-        let path = self.event_path(target, &event_type, event.composed);
+        let mut path = self.event_path(target, &event_type, event.composed);
+        if let ListenerTarget::Node(node) = target
+            && let Some(related) = self.related_node(event)
+        {
+            // a move between two nodes of one shadow tree is nothing to those outside it
+            let same = path.iter().position(|&item| {
+                let shown = self.retarget(node, item);
+                shown == self.retarget(related, item) && (shown != node || related != node)
+            });
+            path.truncate(same.unwrap_or(path.len()));
+        }
+        if path.is_empty() {
+            return Ok(false);
+        }
         {
             let mut state = event.state.borrow_mut();
             state.dispatching = true;
@@ -1642,24 +1671,26 @@ impl ScriptRuntime {
         let toggled = activation.and_then(|node| self.pre_activate(node));
         let mut invoked = false;
         let outcome = (|| -> Result<bool, ScriptError> {
-            for &item in path.iter().skip(1).rev() {
+            // a host is the target too for an event from inside its shadow tree
+            let stops = path
+                .iter()
+                .map(|&item| (item, item == target || self.stands_for(event, item)))
+                .collect::<Vec<_>>();
+            for &(item, targeted) in stops.iter().rev() {
                 if event.state.borrow().stop {
                     break;
                 }
-                invoked |= self.invoke_listeners(event, item, 1, true, &event_type)?;
+                let phase = if targeted { 2 } else { 1 };
+                invoked |= self.invoke_listeners(event, item, phase, true, &event_type)?;
             }
-            // at the target, capturing listeners run before the others
-            for capture in [true, false] {
-                if !event.state.borrow().stop {
-                    invoked |= self.invoke_listeners(event, target, 2, capture, &event_type)?;
+            let bubbles = event.meta.borrow().bubbles;
+            for &(item, targeted) in &stops {
+                if event.state.borrow().stop {
+                    break;
                 }
-            }
-            if event.meta.borrow().bubbles {
-                for &item in path.iter().skip(1) {
-                    if event.state.borrow().stop {
-                        break;
-                    }
-                    invoked |= self.invoke_listeners(event, item, 3, false, &event_type)?;
+                if targeted || bubbles {
+                    let phase = if targeted { 2 } else { 3 };
+                    invoked |= self.invoke_listeners(event, item, phase, false, &event_type)?;
                 }
             }
             Ok(invoked)
@@ -1708,6 +1739,10 @@ impl ScriptRuntime {
         let current = self.target_value(target);
         let origin = event.state.borrow().origin;
         let retargeted = origin.map(|origin| self.node_value(self.retarget(origin, target)));
+        if let Some(related) = self.related_node(event) {
+            let related = self.node_value(self.retarget(related, target));
+            event.set_field("relatedTarget", related);
+        }
         {
             let mut state = event.state.borrow_mut();
             state.phase = phase;
@@ -2536,11 +2571,16 @@ impl ScriptRuntime {
     // a press focuses the nearest thing that takes focus, and takes it from everything else
     // when nothing there does
     fn focus_for_press(&mut self, node: NodeId) -> Result<bool, ScriptError> {
-        let focusable = {
+        let holders = {
             let document = self.document.borrow();
             std::iter::successors(Some(node), |&node| document.composed_parent(node))
-                .find(|&node| self.is_focusable(node))
+                .collect::<Vec<_>>()
         };
+        let focusable = holders.into_iter().find(|&node| {
+            self.is_focusable(node)
+                || (self.delegates_focus(node)
+                    && (self.holds_focus(node) || self.focus_delegate(node).is_some()))
+        });
         match focusable {
             Some(focusable) => self.focus_node(focusable),
             None => self.blur_focused(),

@@ -116,6 +116,7 @@ mod rsa;
 mod script_elements;
 mod segmenter;
 mod select;
+mod slots;
 mod sockets;
 mod streams;
 mod strings;
@@ -1761,6 +1762,7 @@ pub struct ScriptRuntime {
     // a press since the last cancel script was allowed to refuse
     history_activation: bool,
     observing_mutations: bool,
+    slots: slots::Slots,
     custom_definitions: Vec<custom::Definition>,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
@@ -3057,6 +3059,7 @@ impl ScriptRuntime {
             hovered_node: None,
             history_activation: false,
             observing_mutations: false,
+            slots: slots::Slots::default(),
             custom_definitions: Vec::new(),
             custom_states: HashMap::default(),
             custom_version: 0,
@@ -3519,6 +3522,7 @@ impl ScriptRuntime {
         self.uncommitted.retain(|node, _| !gone(*node));
         self.edit_history.retain(|node, _| !gone(*node));
         self.editables.retain(|node| !gone(node));
+        self.slots.retain(|node| !gone(node));
         self.resetting_forms.retain(|node| !gone(*node));
         self.custom_validity.retain(|node, _| !gone(*node));
         self.text_selections.retain(|node, _| !gone(*node));
@@ -4471,6 +4475,15 @@ impl ScriptRuntime {
 
     pub(crate) fn focus_node(&mut self, node: NodeId) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
+        if self.delegates_focus(node) {
+            if self.holds_focus(node) {
+                return Ok(false);
+            }
+            return match self.focus_delegate(node) {
+                Some(delegate) => self.move_focus(delegate),
+                None => Ok(false),
+            };
+        }
         if !self.is_focusable(node) {
             return Ok(false);
         }
@@ -4537,6 +4550,14 @@ impl ScriptRuntime {
         let mut stops = Vec::new();
         let mut pending = vec![scope.unwrap_or(document.root())];
         while let Some(node) = pending.pop() {
+            // a negative tabindex on a host leaves its whole shadow tree out
+            if document.shadow_root(node).is_some()
+                && document.attribute(node, "tabindex").is_some()
+                && self.tab_index(node) < 0
+                && !self.holds_focus(node)
+            {
+                continue;
+            }
             pending.extend(document.flat_children(node).iter().rev());
             if self.focused_element == Some(node)
                 || (self.is_focusable(node) && self.tab_index(node) >= 0)
@@ -7760,7 +7781,10 @@ impl ScriptRuntime {
         let Some(element) = document.element(node) else {
             return false;
         };
-        if self.is_disabled(node) || crate::layout::is_inert(&document, node) {
+        if self.is_disabled(node)
+            || self.delegates_focus(node)
+            || crate::layout::is_inert(&document, node)
+        {
             return false;
         }
         // an open modal dialog leaves everything outside it inert
@@ -9222,6 +9246,7 @@ impl ScriptRuntime {
         if !self.dirty_controls.is_empty()
             || !self.dirty_checked_controls.is_empty()
             || !self.indeterminate.is_empty()
+            || self.has_clonable_shadows()
         {
             let pairs: Vec<_> = {
                 let document = self.document.borrow();
@@ -9232,6 +9257,7 @@ impl ScriptRuntime {
                     .collect()
             };
             for (from, to) in pairs {
+                self.clone_shadow(from, to);
                 if self.dirty_controls.contains(&from)
                     && let Some(value) = self.control_values.get(&from).cloned()
                     && self.input_value_mode(from) != Some(ValueMode::Filename)
@@ -10945,8 +10971,8 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::ElementBlur(handle) => {
-                if let Some(node) = Some(handle.id)
-                    && self.focused_element.as_ref() == Some(&node)
+                if self.focused_element == Some(handle.id)
+                    || self.delegates_focus(handle.id) && self.holds_focus(handle.id)
                 {
                     self.blur_focused()?;
                 }
@@ -18982,6 +19008,7 @@ impl ScriptRuntime {
             hovered_node: _,
             history_activation: _,
             observing_mutations: _,
+            slots: _,
             custom_definitions: _,
             custom_states: _,
             custom_version: _,

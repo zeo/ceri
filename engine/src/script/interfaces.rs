@@ -283,6 +283,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onselect", Handler),
     ("onselectionchange", Handler),
     ("onselectstart", Handler),
+    ("onslotchange", Handler),
     ("onstalled", Handler),
     ("onsubmit", Handler),
     ("onsuspend", Handler),
@@ -674,6 +675,10 @@ static INTERFACES: &[Interface] = &[
         members: &[
             ("host", ReadOnly),
             ("mode", ReadOnly),
+            ("delegatesFocus", ReadOnly),
+            ("clonable", ReadOnly),
+            ("serializable", ReadOnly),
+            ("onslotchange", Handler),
             ("activeElement", ReadOnly),
             ("innerHTML", ReadWrite),
             ("setHTMLUnsafe", Method(1)),
@@ -4095,12 +4100,13 @@ impl ScriptRuntime {
                 self.set_element_attribute(handle, &name, value);
                 Value::Undefined
             }
-            ("getHTML", Access::Call) if self.document.borrow().shadow_host(node).is_some() => {
-                Value::String(self.document.borrow().inner_html(node).into())
-            }
-            ("getHTML", Access::Call) => {
-                self.member(Value::Element(handle.clone()), "innerHTML")?
-            }
+            ("getHTML", Access::Call) => match self.markup_with_shadows(node, first)? {
+                Some(markup) => Value::String(markup.into()),
+                None if self.document.borrow().shadow_host(node).is_some() => {
+                    Value::String(self.document.borrow().inner_html(node).into())
+                }
+                None => self.member(Value::Element(handle.clone()), "innerHTML")?,
+            },
             ("baseURI", Access::Get) => match self.resolve_document_url("") {
                 Some(base) => Value::String(base.to_string().into()),
                 None => Value::String(self.location.borrow().to_string().into()),
@@ -4565,18 +4571,7 @@ impl ScriptRuntime {
                 self.node_value(created)
             }
             ("attachShadow", Access::Call) => {
-                let mode = match first.resolve() {
-                    options if !super::operations::is_primitive(&options) => {
-                        let mode = self.get_property(&options, "mode")?;
-                        self.coerce_string(mode)?
-                    }
-                    _ => String::new(),
-                };
-                if mode != "open" && mode != "closed" {
-                    return Err(self.type_error(
-                        "Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.",
-                    ));
-                }
+                let (open, options) = self.shadow_init(arguments.first())?;
                 let allowed = self.document.borrow().element(node).is_some_and(|element| {
                     element.name.contains('-')
                         || matches!(
@@ -4602,21 +4597,21 @@ impl ScriptRuntime {
                         )
                 });
                 let root = allowed
-                    .then(|| {
-                        self.document
-                            .borrow_mut()
-                            .attach_shadow(node, mode == "open")
-                    })
+                    .then(|| self.document.borrow_mut().attach_shadow(node, open))
                     .flatten();
-                match root {
-                    Some(root) => self.node_value(root),
-                    None => {
-                        return Err(self.throw_value(dom_exception(
-                            "NotSupportedError",
-                            "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
-                        )));
-                    }
-                }
+                let Some(root) = root else {
+                    let reason = if allowed {
+                        "Shadow root cannot be created on a host which already hosts a shadow tree."
+                    } else {
+                        "This element does not support attachShadow"
+                    };
+                    return Err(self.throw_value(dom_exception(
+                        "NotSupportedError",
+                        &format!("Failed to execute 'attachShadow' on 'Element': {reason}"),
+                    )));
+                };
+                self.set_shadow_options(root, options);
+                self.node_value(root)
             }
             ("attachInternals", Access::Call) => self.attach_internals(handle)?,
             ("shadowRoot", Access::Get) => {
@@ -4662,6 +4657,11 @@ impl ScriptRuntime {
                     .map(|(host, _)| host);
                 self.optional_node(host)
             }
+            ("clonable", Access::Get) => Value::Bool(self.shadow_options(node).clonable),
+            ("delegatesFocus", Access::Get) => {
+                Value::Bool(self.shadow_options(node).delegates_focus)
+            }
+            ("serializable", Access::Get) => Value::Bool(self.shadow_options(node).serializable),
             ("mode", Access::Get) => {
                 let open = self
                     .document
@@ -4691,9 +4691,7 @@ impl ScriptRuntime {
             ("setHTMLUnsafe", Access::Call) => {
                 let source = self.coerce_string(first.clone())?;
                 let fragment = self.parse_fragment(&source)?;
-                self.document
-                    .borrow_mut()
-                    .attach_declarative_shadows(fragment);
+                self.attach_declared_shadows(fragment);
                 let target = self
                     .document
                     .borrow_mut()

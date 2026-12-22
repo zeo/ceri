@@ -513,7 +513,7 @@ impl ScriptRuntime {
             .values()
             .any(|record| record.kind == ObserverKind::Mutation && !record.observations.is_empty());
         self.observing_mutations = observing;
-        self.document.borrow_mut().observe_mutations(observing);
+        self.journal_mutations();
         Ok(Value::Undefined)
     }
 
@@ -626,6 +626,7 @@ impl ScriptRuntime {
         self.observers
             .values()
             .any(|record| !record.queue.is_empty())
+            || self.slots.waiting()
     }
 
     fn observer_ids(&self) -> Vec<u32> {
@@ -637,6 +638,7 @@ impl ScriptRuntime {
     // turns journaled mutations into records queued on the observers that want them
     fn queue_mutation_records(&mut self) {
         let entries = self.document.borrow_mut().take_mutations();
+        self.note_slot_mutations(&entries);
         // a page may hold thousands of intersection and resize observers, which no mutation
         // concerns, so each entry is checked against the mutation observers alone
         let ids: Vec<_> = self
@@ -682,7 +684,7 @@ impl ScriptRuntime {
             let observer = record.object.upgrade().map_or(Value::Null, Value::Object);
             self.invoke_observer(callback, records, observer)?;
         }
-        Ok(())
+        self.fire_slot_changes()
     }
 
     fn invoke_observer(

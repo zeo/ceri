@@ -5680,6 +5680,56 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_delegates_focus_hands_it_to_its_shadow_tree() {
+        let page = |init: &str| {
+            format!(
+                "<style>div{{width:60px;height:40px}}</style><div id=h></div><input id=y><script>\
+                 const r=h.attachShadow({{mode:'open',{init}}});\
+                 r.innerHTML='<p id=t style=margin:0;height:20px>t</p><input id=k><input id=z>';\
+                 const st=()=>log((document.activeElement.id||'-')+'/'+\
+                 (r.activeElement?r.activeElement.id:'-')+' '+\
+                 [':focus',':focus-within',':focus-visible'].map(s=>+h.matches(s)).join(''));\
+                 </script>"
+            )
+        };
+        let delegating = page("delegatesFocus:true");
+        assert_eq!(
+            edited(
+                &delegating,
+                &["js h.focus()", "js st()", "js h.blur()", "js st()"]
+            ),
+            "h/k 110 -/- 000"
+        );
+        assert_eq!(
+            edited(
+                &delegating,
+                &[
+                    "js h.tabIndex=0",
+                    "key Tab",
+                    "js st()",
+                    "key Tab",
+                    "js st()",
+                    "key Tab",
+                    "js st()"
+                ]
+            ),
+            "h/k 110 h/z 110 y/- 000"
+        );
+        assert_eq!(edited(&delegating, &["press 15,15", "js st()"]), "h/k 110");
+        assert_eq!(
+            edited(&delegating, &["js h.tabIndex=-1", "key Tab", "js st()"]),
+            "y/- 000"
+        );
+        assert_eq!(
+            edited(
+                &page(""),
+                &["js h.focus()", "js st()", "press 15,15", "js st()"]
+            ),
+            "-/- 000 -/- 000"
+        );
+    }
+
+    #[test]
     fn an_editing_host_changes_its_lines_and_looks_as_commands_ask() {
         const HELPERS: &str = r#"<script>const exec=(...a)=>document.execCommand(...a);const state=c=>document.queryCommandState(c);const value=c=>document.queryCommandValue(c);const X=(...a)=>{log(exec(...a));D()};const Q=()=>log(['bold','underline'].map(n=>+state(n)+'/'+(+document.queryCommandIndeterm(n))+'/'+value(n)).join('|'));const E=(...a)=>{h.focus();getSelection().setBaseAndExtent(...a)};const t=s=>[...document.querySelectorAll('#h *')].flatMap(e=>[...e.childNodes]).concat([...h.childNodes]).find(n=>n.data==s)</script>"#;
         for (html, steps, expected) in [
