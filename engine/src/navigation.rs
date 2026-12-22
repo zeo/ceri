@@ -8,8 +8,8 @@ use crate::layout::{
 };
 use crate::paint::Canvas;
 use crate::script::{
-    HostRuntimeInfo, KeyModifiers, LayoutInputs, ModuleSourceLoader, NavigationRequest,
-    ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
+    HistoryState, HostRuntimeInfo, KeyModifiers, LayoutInputs, ModuleSourceLoader,
+    NavigationRequest, ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1311,9 +1311,9 @@ impl Page {
 }
 
 enum HistoryCommit {
-    Push { state: String },
-    Replace { state: String },
-    Traverse { index: usize, state: String },
+    Push { state: HistoryState },
+    Replace { state: HistoryState },
+    Traverse { index: usize, state: HistoryState },
 }
 
 pub(crate) struct PrintInputs {
@@ -1357,7 +1357,7 @@ pub struct Browser {
     page: Option<Page>,
     current_url: Option<AppUrl>,
     history: Vec<AppUrl>,
-    history_states: Vec<String>,
+    history_states: Vec<HistoryState>,
     history_document_ids: Vec<u64>,
     history_index: Option<usize>,
     current_document_id: Option<u64>,
@@ -2336,7 +2336,7 @@ impl Browser {
         self.navigate_url(
             url,
             HistoryCommit::Push {
-                state: "null".to_string(),
+                state: HistoryState::default(),
             },
             0,
         )
@@ -2524,7 +2524,7 @@ impl Browser {
         runtime.announce_parsed_links(parsed_links);
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
-                .set_history_state_serialized(state)
+                .set_history_state(state)
                 .map_err(|error| NavigationError::Script(error.to_string()))?;
         }
         let html = inspecting.then_some(source.as_str());
@@ -5107,11 +5107,11 @@ impl Browser {
                 let url = base.resolve(&reference)?;
                 let commit = if replace_history {
                     HistoryCommit::Replace {
-                        state: "null".to_string(),
+                        state: HistoryState::default(),
                     }
                 } else {
                     HistoryCommit::Push {
-                        state: "null".to_string(),
+                        state: HistoryState::default(),
                     }
                 };
                 self.navigate_url(url, commit, redirect_depth + 1)
@@ -5119,7 +5119,7 @@ impl Browser {
             NavigationRequest::Submit { request } => self.navigate_request(
                 request.with_top_level(true),
                 HistoryCommit::Push {
-                    state: "null".to_string(),
+                    state: HistoryState::default(),
                 },
                 redirect_depth + 1,
             ),
@@ -5171,7 +5171,7 @@ impl Browser {
     fn apply_state_navigation(
         &mut self,
         reference: String,
-        state: String,
+        state: HistoryState,
         replace_history: bool,
     ) -> Result<(), NavigationError> {
         let base = self.current_url.clone().ok_or(NavigationError::NoPage)?;
@@ -5181,7 +5181,7 @@ impl Browser {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             page.runtime.set_location(url.clone());
             page.runtime
-                .set_history_state_serialized(&state)
+                .set_history_state(&state)
                 .map_err(|error| NavigationError::Script(error.to_string()))?;
         }
         let commit = if replace_history {
@@ -5213,10 +5213,10 @@ impl Browser {
                 page.runtime
                     .set_history_position(self.history.len(), target);
                 page.runtime
-                    .set_history_state_serialized(&state)
+                    .set_history_state(&state)
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
                 page.runtime
-                    .dispatch_popstate(&state)
+                    .dispatch_popstate()
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
                 if let Some(old) = old {
                     page.runtime
@@ -8440,6 +8440,75 @@ mod tests {
         );
         assert_eq!(browser.current_url().unwrap().path(), "/about.html");
         assert_eq!(browser.history().len(), 2);
+    }
+
+    #[test]
+    fn history_state_is_cloned_and_steps_run_in_turn() {
+        let mut browser = Browser::new(bundle(
+            r#"<button id="go">go</button><script>
+                window.addEventListener("popstate", (event) => {
+                    console.log(location.pathname, event.state.at instanceof Date, event.state === history.state);
+                });
+                window.addEventListener("hashchange", () => console.log("hashchange"));
+                history.scrollRestoration = "manual";
+                history.scrollRestoration = "none";
+                console.log(history.scrollRestoration);
+                document.getElementById("go").addEventListener("click", () => {
+                    const loop = { at: new Date(5) };
+                    loop.self = loop;
+                    history.replaceState(loop, "", "/a");
+                    history.pushState({ at: new Date(6) }, "", "/b");
+                    history.pushState(undefined, "", "/c#end");
+                    console.log(history.length, history.state);
+                    history.back();
+                    history.back();
+                });
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("home should load");
+        browser.click_id("go").expect("the steps should run");
+        browser.advance_time(10).expect("the tasks should run");
+        assert_eq!(
+            browser.page.as_ref().expect("page").runtime.logs(),
+            ["manual", "3 undefined", "/b true true", "/a true true"]
+        );
+        assert_eq!(browser.current_url().unwrap().path(), "/a");
+        assert_eq!(browser.history().len(), 3);
+    }
+
+    #[test]
+    fn history_state_urls_stay_on_the_documents_site() {
+        let mut browser = Browser::new(bundle(
+            r#"<script>
+                const attempt = (act) => {
+                    try { act(); console.log("moved to " + location.href) }
+                    catch (error) { console.log(error.name, error.code) }
+                };
+                for (const url of ["https://example.com/", "http://app.ceri.invalid/", "https://u@app.ceri.invalid/",
+                    "https://app.ceri.invalid:8443/", "//example.com/", "data:text/html,x", "http://["]) {
+                    attempt(() => history.pushState(null, "", url));
+                    attempt(() => history.replaceState(null, "", url));
+                }
+                attempt(() => history.pushState(() => 1, ""));
+                attempt(() => history.pushState());
+                attempt(() => history.pushState(null, "", "//app.ceri.invalid/own?q#h"));
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("home should load");
+        let mut expected = vec!["SecurityError 18"; 14];
+        expected.extend([
+            "DataCloneError 25",
+            "TypeError undefined",
+            "moved to https://app.ceri.invalid/own?q#h",
+        ]);
+        assert_eq!(
+            browser.page.as_ref().expect("page").runtime.logs(),
+            expected
+        );
     }
 
     #[test]

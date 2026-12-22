@@ -1558,7 +1558,7 @@ impl ScriptRuntime {
                 }
                 return Ok(invoked);
             }
-            if self.pending_navigation.is_some() {
+            if self.is_leaving() {
                 return Ok(invoked);
             }
             Ok(self.activate(node, target, toggled.as_ref(), event.trusted)? || invoked)
@@ -2296,7 +2296,7 @@ impl ScriptRuntime {
             && self.pointer.button == 1
             && self.web_mode
             && !pointer.default_prevented
-            && self.pending_navigation.is_none()
+            && !self.is_leaving()
             && self.document.borrow().is_connected(node)
         {
             let href = self.document.borrow().link_reference(node);

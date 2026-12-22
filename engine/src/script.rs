@@ -2763,7 +2763,17 @@ impl Drop for WorkerData {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// what a page kept with a history entry, able to outlive the document that made it
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HistoryState(CloneValue);
+
+impl Default for HistoryState {
+    fn default() -> Self {
+        Self(CloneValue::Null)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NavigationRequest {
     Navigate {
         reference: String,
@@ -2774,11 +2784,11 @@ pub(crate) enum NavigationRequest {
     },
     PushState {
         reference: String,
-        state: String,
+        state: HistoryState,
     },
     ReplaceState {
         reference: String,
-        state: String,
+        state: HistoryState,
     },
     Traverse {
         delta: isize,
@@ -5858,6 +5868,15 @@ impl ScriptRuntime {
 
     // history entries were already added synchronously, so they reach the browser before any
     // navigation queued alongside them
+    // a page already on its way elsewhere skips the default action of what sent it there
+    fn is_leaving(&self) -> bool {
+        self.pending_navigation.is_some()
+            || self
+                .pending_history
+                .iter()
+                .any(|request| matches!(request, NavigationRequest::Traverse { .. }))
+    }
+
     pub(crate) fn take_navigation_request(&mut self) -> Option<NavigationRequest> {
         if self.pending_history.is_empty() {
             self.pending_navigation.take()
@@ -5871,13 +5890,9 @@ impl ScriptRuntime {
         *self.location.borrow_mut() = url;
     }
 
-    pub(crate) fn set_history_state_serialized(
-        &mut self,
-        serialized: &str,
-    ) -> Result<(), ScriptError> {
+    pub(crate) fn set_history_state(&mut self, state: &HistoryState) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let state = self.parse_json(serialized)?;
-        self.history.borrow_mut().state = state;
+        self.history.borrow_mut().state = state.0.clone().into_value()?;
         Ok(())
     }
 
@@ -5939,25 +5954,84 @@ impl ScriptRuntime {
         Ok(dispatch.handled)
     }
 
-    fn apply_history_state_locally(
+    // moves the document to a url and state at once and has the host record the entry
+    fn update_history(
         &mut self,
-        reference: &str,
-        serialized: &str,
+        url: AppUrl,
+        state: HistoryState,
+        replace: bool,
     ) -> Result<(), ScriptError> {
-        let base = self.location.borrow().clone();
-        let url = base
-            .resolve(reference)
-            .map_err(|error| runtime_error(error.to_string()))?;
-        let state = self.parse_json(serialized)?;
-        self.base_url = Some(url.clone());
-        *self.location.borrow_mut() = url;
-        self.history.borrow_mut().state = state;
+        self.set_history_state(&state)?;
+        let reference = url.to_string();
+        self.set_location(url);
+        self.queue_navigation(if replace {
+            NavigationRequest::ReplaceState { reference, state }
+        } else {
+            let mut history = self.history.borrow_mut();
+            history.index += 1;
+            history.length = history.index + 1;
+            drop(history);
+            NavigationRequest::PushState { reference, state }
+        });
         Ok(())
     }
 
-    pub(crate) fn dispatch_popstate(&mut self, serialized: &str) -> Result<bool, ScriptError> {
+    // pushState and replaceState: the state is cloned and the url must stay on the document's
+    // own site, for the origin is read from it
+    fn call_history_state(
+        &mut self,
+        arguments: &[Value],
+        replace: bool,
+    ) -> Result<Value, ScriptError> {
+        let name = if replace { "replaceState" } else { "pushState" };
+        let [state, _, rest @ ..] = arguments else {
+            return Err(runtime_error(format!(
+                "Failed to execute '{name}' on 'History': 2 arguments required, but only {} present.",
+                arguments.len()
+            )));
+        };
+        let state = HistoryState(clone_for_storage(&state.resolve())?);
+        let current = self.location.borrow().clone();
+        let url = match rest.first().map(Value::resolve) {
+            None | Some(Value::Undefined | Value::Null) => current,
+            Some(value) => {
+                let reference = self.coerce_string(value)?;
+                if reference.is_empty() {
+                    current
+                } else {
+                    let site = |url: &crate::weburl::Url| {
+                        (
+                            url.scheme().to_string(),
+                            url.username().to_string(),
+                            url.password().to_string(),
+                            url.host(),
+                        )
+                    };
+                    let own = crate::weburl::Url::parse(&current.to_string(), None);
+                    let target = self.resolve_document_url(&reference);
+                    let shown = target.as_ref().map_or(reference, ToString::to_string);
+                    match current.resolve(&shown) {
+                        Ok(url) if own.as_ref().map(site) == target.as_ref().map(site) => url,
+                        _ => {
+                            return Err(self.throw_value(dom_exception(
+                                "SecurityError",
+                                &format!(
+                                    "Failed to execute '{name}' on 'History': A history state object with URL '{shown}' cannot be created in a document with origin '{}' and URL '{current}'.",
+                                    current.origin()
+                                ),
+                            )));
+                        }
+                    }
+                }
+            }
+        };
+        self.update_history(url, state, replace)?;
+        Ok(Value::Undefined)
+    }
+
+    pub(crate) fn dispatch_popstate(&mut self) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let state = self.parse_json(serialized)?;
+        let state = self.history.borrow().state.clone();
         let fields = HostEventFields {
             state: Some(state),
             ..HostEventFields::default()
@@ -6007,23 +6081,10 @@ impl ScriptRuntime {
         replace_history: bool,
     ) -> Result<(), ScriptError> {
         let (old, new) = (current.to_string(), url.to_string());
-        self.apply_history_state_locally(&new, "null")?;
-        let state = "null".to_string();
-        if replace_history || old == new {
-            self.queue_navigation(NavigationRequest::ReplaceState {
-                reference: new.clone(),
-                state,
-            });
-        } else {
-            let index = self.history.borrow().index;
-            self.history.borrow_mut().length = index.saturating_add(2);
-            self.queue_navigation(NavigationRequest::PushState {
-                reference: new.clone(),
-                state,
-            });
-        }
+        let replace = replace_history || old == new;
+        self.update_history(url.clone(), HistoryState::default(), replace)?;
         self.scroll_to_fragment()?;
-        self.dispatch_popstate("null")?;
+        self.dispatch_popstate()?;
         if old != new {
             self.schedule_native_task(Native::HashChange(Box::new((old, new))));
         }
@@ -6038,6 +6099,10 @@ impl ScriptRuntime {
             return Ok(());
         }
         self.scroll_to_fragment()?;
+        let page = |url: &AppUrl| url.to_string().split('#').next().map(str::to_string);
+        if page(old) != page(&new) {
+            return Ok(());
+        }
         self.schedule_native_task(Native::HashChange(Box::new((
             old.to_string(),
             new.to_string(),
@@ -6087,7 +6152,9 @@ impl ScriptRuntime {
 
     fn queue_navigation(&mut self, request: NavigationRequest) {
         match request {
-            NavigationRequest::PushState { .. } | NavigationRequest::ReplaceState { .. } => {
+            NavigationRequest::PushState { .. }
+            | NavigationRequest::ReplaceState { .. }
+            | NavigationRequest::Traverse { delta: ..=-1 | 1.. } => {
                 self.pending_history.push(request)
             }
             _ => {
@@ -7740,6 +7807,10 @@ impl ScriptRuntime {
             Value::History(history) => {
                 if matches!(property, "state" | "length") {
                     false
+                } else if property == "scrollRestoration"
+                    && !matches!(value.string_value().as_str(), "auto" | "manual")
+                {
+                    true
                 } else {
                     history
                         .borrow_mut()
@@ -11768,30 +11839,8 @@ impl ScriptRuntime {
             Builtin::LocationToString => {
                 Ok(Value::String(self.location.borrow().to_string().into()))
             }
-            Builtin::HistoryPushState => {
-                let state = arguments.first().cloned().unwrap_or(Value::Null);
-                let state = self.json_text(&state)?;
-                let reference = match arguments.get(2).map(Value::resolve) {
-                    None | Some(Value::Undefined | Value::Null) => String::new(),
-                    Some(value) => self.coerce_string(value)?,
-                };
-                self.apply_history_state_locally(&reference, &state)?;
-                let index = self.history.borrow().index;
-                self.history.borrow_mut().length = index.saturating_add(2);
-                self.queue_navigation(NavigationRequest::PushState { reference, state });
-                Ok(Value::Undefined)
-            }
-            Builtin::HistoryReplaceState => {
-                let state = arguments.first().cloned().unwrap_or(Value::Null);
-                let state = self.json_text(&state)?;
-                let reference = match arguments.get(2).map(Value::resolve) {
-                    None | Some(Value::Undefined | Value::Null) => String::new(),
-                    Some(value) => self.coerce_string(value)?,
-                };
-                self.apply_history_state_locally(&reference, &state)?;
-                self.queue_navigation(NavigationRequest::ReplaceState { reference, state });
-                Ok(Value::Undefined)
-            }
+            Builtin::HistoryPushState => self.call_history_state(&arguments, false),
+            Builtin::HistoryReplaceState => self.call_history_state(&arguments, true),
             Builtin::HistoryBack => {
                 self.queue_navigation(NavigationRequest::Traverse { delta: -1 });
                 Ok(Value::Undefined)

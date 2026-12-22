@@ -323,7 +323,7 @@ impl ScriptRuntime {
             })
             .flatten()
             .flatten();
-        if self.pending_navigation.is_none()
+        if !self.is_leaving()
             && let Some((reference, blank)) = link
         {
             if blank && self.web_mode {
