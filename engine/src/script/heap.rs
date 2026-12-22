@@ -2363,6 +2363,7 @@ impl Tracer {
                 }
             }
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
+            ObjectClass::Navigation(record) => self.mark_object(record.1.clone()),
             ObjectClass::Svg(value) => {
                 if let Some(owner) = value.owner() {
                     self.trace_element(&owner);

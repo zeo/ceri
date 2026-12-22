@@ -8,7 +8,7 @@ use crate::layout::{
 };
 use crate::paint::Canvas;
 use crate::script::{
-    HistoryState, HostRuntimeInfo, KeyModifiers, LayoutInputs, ModuleSourceLoader,
+    EntryRecord, HistoryState, HostRuntimeInfo, KeyModifiers, LayoutInputs, ModuleSourceLoader,
     NavigationRequest, ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
@@ -2358,7 +2358,7 @@ impl Browser {
     fn navigate_request(
         &mut self,
         request: ResourceRequest,
-        commit: HistoryCommit,
+        mut commit: HistoryCommit,
         redirect_depth: usize,
     ) -> Result<NavigationStatus, NavigationError> {
         let requested_url = request.url().clone();
@@ -2506,6 +2506,7 @@ impl Browser {
         runtime.report_refusals();
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
         runtime.set_layout_inputs(layout_inputs.clone());
+        self.keep_entry_key(&url, &mut commit);
         // scripts that run while the page parses see the entry it is about to commit
         let (history_length, history_index) = match &commit {
             HistoryCommit::Push { .. } => {
@@ -2518,6 +2519,28 @@ impl Browser {
             HistoryCommit::Traverse { index, .. } => (self.history.len(), *index),
         };
         runtime.set_history_position(history_length, history_index);
+        let state = match &commit {
+            HistoryCommit::Push { state }
+            | HistoryCommit::Replace { state }
+            | HistoryCommit::Traverse { state, .. } => state,
+        };
+        let pushes = matches!(commit, HistoryCommit::Push { .. });
+        let (entries, offset) = self.navigation_entries(&url, state, history_index, pushes, None);
+        runtime.set_navigation_entries(entries, offset);
+        let from = self
+            .history_index
+            .filter(|&index| self.history[index].origin() == url.origin());
+        runtime.set_navigation_activation(
+            match &commit {
+                HistoryCommit::Push { .. } if self.history_index.is_some() => "push",
+                HistoryCommit::Traverse { index, .. } if self.history_index == Some(*index) => {
+                    "reload"
+                }
+                HistoryCommit::Traverse { .. } => "traverse",
+                _ => "replace",
+            },
+            from.map(|index| self.history_states[index].record(self.history[index].clone(), false)),
+        );
         runtime.load_document_images();
         runtime.load_document_frames();
         runtime.queue_parsed_details_toggles();
@@ -2615,7 +2638,7 @@ impl Browser {
     }
 
     pub fn reload(&mut self) -> Result<NavigationStatus, NavigationError> {
-        self.traverse_history(0)
+        self.traverse_history(0, true)
     }
 
     pub fn set_user_stylesheet(&mut self, css: Option<String>) {
@@ -2876,7 +2899,7 @@ impl Browser {
 
     pub fn go(&mut self, delta: isize) -> Result<bool, NavigationError> {
         let before = self.history_index;
-        self.traverse_history(delta)?;
+        self.traverse_history(delta, true)?;
         Ok(before != self.history_index)
     }
 
@@ -5086,6 +5109,7 @@ impl Browser {
             NavigationRequest::Navigate {
                 reference,
                 replace_history,
+                state,
             } => {
                 let base = self.current_url.clone().ok_or(NavigationError::NoPage)?;
                 // a javascript: link stays on the page, as void(0) and friends ask
@@ -5106,13 +5130,9 @@ impl Browser {
                 }
                 let url = base.resolve(&reference)?;
                 let commit = if replace_history {
-                    HistoryCommit::Replace {
-                        state: HistoryState::default(),
-                    }
+                    HistoryCommit::Replace { state }
                 } else {
-                    HistoryCommit::Push {
-                        state: HistoryState::default(),
-                    }
+                    HistoryCommit::Push { state }
                 };
                 self.navigate_url(url, commit, redirect_depth + 1)
             }
@@ -5131,7 +5151,30 @@ impl Browser {
                 self.apply_state_navigation(reference, state, true)?;
                 Ok(NavigationStatus::Loaded)
             }
-            NavigationRequest::Traverse { delta } => self.traverse_history(delta),
+            NavigationRequest::UpdateEntry { entry } => {
+                if let Some(state) = self
+                    .history_states
+                    .iter_mut()
+                    .find(|state| state.id() == entry.id())
+                {
+                    state.update(&entry);
+                }
+                Ok(NavigationStatus::Loaded)
+            }
+            NavigationRequest::Traverse { delta } => self.traverse_history(delta, false),
+            NavigationRequest::TraverseTo { key } => {
+                let current = self.history_index.ok_or(NavigationError::NoPage)?;
+                match self
+                    .history_states
+                    .iter()
+                    .position(|state| state.key() == key)
+                {
+                    Some(target) if target != current => {
+                        self.traverse_history(target as isize - current as isize, false)
+                    }
+                    _ => Ok(NavigationStatus::Loaded),
+                }
+            }
             // window.open: a page outside the app opens in the host's handler; the app has one
             // window per page, so an app page opens nowhere new
             NavigationRequest::Open {
@@ -5193,13 +5236,27 @@ impl Browser {
         Ok(())
     }
 
-    fn traverse_history(&mut self, delta: isize) -> Result<NavigationStatus, NavigationError> {
+    fn traverse_history(
+        &mut self,
+        delta: isize,
+        by_user: bool,
+    ) -> Result<NavigationStatus, NavigationError> {
         let current = self.history_index.ok_or(NavigationError::NoPage)?;
         let target = current as isize + delta;
         if target < 0 || target >= self.history.len() as isize {
             return Ok(NavigationStatus::Loaded);
         }
         let target = target as usize;
+        if delta != 0
+            && let Some(page) = self.page.as_mut()
+            && !page
+                .runtime
+                .announce_traversal(target, by_user)
+                .map_err(|error| NavigationError::Script(error.to_string()))?
+        {
+            self.process_pending_navigation()?;
+            return Ok(NavigationStatus::Loaded);
+        }
         let url = self.history[target].clone();
         let state = self.history_states[target].clone();
         let document_id = self.history_document_ids[target];
@@ -5215,12 +5272,16 @@ impl Browser {
                 page.runtime
                     .set_history_state(&state)
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
+                let intercepted = page
+                    .runtime
+                    .finish_traversal(current)
+                    .map_err(|error| NavigationError::Script(error.to_string()))?;
                 page.runtime
                     .dispatch_popstate()
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
                 if let Some(old) = old {
                     page.runtime
-                        .traverse_to_fragment(&old)
+                        .traverse_to_fragment(&old, !intercepted)
                         .map_err(|error| NavigationError::Script(error.to_string()))?;
                 }
             }
@@ -5248,7 +5309,47 @@ impl Browser {
         self.commit_navigation(url, commit, document_id);
     }
 
-    fn commit_navigation(&mut self, url: AppUrl, commit: HistoryCommit, document_id: u64) {
+    // the entry that takes the current one's place on the same site keeps its key
+    fn keep_entry_key(&self, url: &AppUrl, commit: &mut HistoryCommit) {
+        if let HistoryCommit::Replace { state } = commit
+            && let Some(index) = self.history_index
+            && self.history[index].origin() == url.origin()
+        {
+            state.take_place_of(&self.history_states[index]);
+        }
+    }
+
+    // the entries next to one another that share the origin of the entry at index, and the
+    // place of the first
+    fn navigation_entries(
+        &self,
+        url: &AppUrl,
+        state: &HistoryState,
+        index: usize,
+        last: bool,
+        document_id: Option<u64>,
+    ) -> (Vec<EntryRecord>, usize) {
+        let same = |&at: &usize| self.history[at].origin() == url.origin();
+        let first = (0..index).rev().take_while(same).last().unwrap_or(index);
+        let after = if last { index } else { self.history.len() };
+        let end = (index + 1..after).take_while(same).last().unwrap_or(index);
+        let entries = (first..=end)
+            .map(|at| {
+                if at == index {
+                    state.record(url.clone(), true)
+                } else {
+                    self.history_states[at].record(
+                        self.history[at].clone(),
+                        document_id == Some(self.history_document_ids[at]),
+                    )
+                }
+            })
+            .collect();
+        (entries, first)
+    }
+
+    fn commit_navigation(&mut self, url: AppUrl, mut commit: HistoryCommit, document_id: u64) {
+        self.keep_entry_key(&url, &mut commit);
         match commit {
             HistoryCommit::Push { state } => {
                 let next = self.history_index.map_or(0, |index| index + 1);
@@ -5286,6 +5387,16 @@ impl Browser {
         if let Some(page) = self.page.as_mut() {
             page.runtime
                 .set_history_position(history_length, history_index);
+        }
+        let state = &self.history_states[history_index];
+        if let Some(page) = &self.page
+            && !page.runtime.knows_entry(state.id())
+        {
+            let (entries, offset) =
+                self.navigation_entries(&url, state, history_index, false, Some(document_id));
+            if let Some(page) = self.page.as_mut() {
+                page.runtime.set_navigation_entries(entries, offset);
+            }
         }
     }
 
@@ -17312,6 +17423,92 @@ b</code></pre>
                 .expect("the script should run"),
             "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true|false|false|true|||false|true|true|true"
         );
+    }
+
+    fn logs(browser: &Browser) -> Vec<String> {
+        browser.page.as_ref().expect("page").runtime.logs().to_vec()
+    }
+
+    #[test]
+    fn a_page_takes_over_links_and_history_steps_through_navigation() {
+        let mut browser = Browser::new(bundle(
+            r##"<a id="go" href="/two">two</a><a id="stay" href="/stay">stay</a>
+            <script>
+                navigation.onnavigate = event => {
+                    const { pathname } = new URL(event.destination.url);
+                    console.log("navigate", event.navigationType, pathname, event.userInitiated,
+                        event.canIntercept, event.destination.sameDocument, event.sourceElement?.id);
+                    if (pathname === "/stay") return event.preventDefault();
+                    event.intercept({ async handler() { console.log("handler", location.pathname); } });
+                };
+                navigation.oncurrententrychange = event =>
+                    console.log("change", event.navigationType, new URL(event.from.url).pathname);
+                navigation.onnavigatesuccess = () => console.log("success", navigation.currentEntry.index);
+                navigation.onnavigateerror = event => console.log("error", event.error.name);
+                onpopstate = () => console.log("popstate");
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        browser.click_id("go").expect("click");
+        browser.advance_time(10).expect("time");
+        assert_eq!(browser.current_url().expect("url").path(), "/two");
+        assert_eq!(browser.history().len(), 2);
+        browser.click_id("stay").expect("click");
+        assert_eq!(browser.current_url().expect("url").path(), "/two");
+        browser.go(-1).expect("back");
+        browser.advance_time(10).expect("time");
+        assert_eq!(browser.current_url().expect("url").path(), "/");
+        assert_eq!(
+            logs(&browser),
+            [
+                "navigate push /two true true false go",
+                "change push /",
+                "handler /two",
+                "success 1",
+                "navigate push /stay true true false stay",
+                "error AbortError",
+                "navigate traverse / true true true undefined",
+                "change traverse /two",
+                "handler /",
+                "success 0",
+                "popstate",
+            ]
+        );
+    }
+
+    #[test]
+    fn navigation_state_outlives_the_document_that_set_it() {
+        let mut browser = Browser::new(bundle(
+            r##"<script>
+                const entry = navigation.currentEntry;
+                console.log(navigation.entries().length, entry.index, JSON.stringify(entry.getState()),
+                    navigation.activation.navigationType, navigation.canGoBack);
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        assert_eq!(logs(&browser), ["1 0 undefined replace false"]);
+        let script = |browser: &mut Browser, source: &str| {
+            browser.evaluate_script(source).expect("script");
+            browser.advance_time(10).expect("time");
+        };
+        script(
+            &mut browser,
+            "navigation.updateCurrentEntry({ state: { a: 1 } })",
+        );
+        script(&mut browser, "navigation.navigate('/next', { state: [2] })");
+        assert_eq!(logs(&browser), ["2 1 [2] push true"]);
+        script(
+            &mut browser,
+            "navigation.traverseTo(navigation.entries()[0].key)",
+        );
+        assert_eq!(browser.current_url().expect("url").path(), "/");
+        assert_eq!(logs(&browser), [r#"2 0 {"a":1} traverse false"#]);
+        script(&mut browser, "navigation.reload({ state: 3 })");
+        assert_eq!(logs(&browser), ["2 0 3 reload false"]);
     }
 
     #[test]

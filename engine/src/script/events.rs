@@ -280,7 +280,31 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "PopStateEvent",
         parent: "Event",
-        members: &[("state", Any)],
+        members: &[("state", Any), ("hasUAVisualTransition", Flag)],
+    },
+    EventInterface {
+        name: "NavigateEvent",
+        parent: "Event",
+        members: &[
+            ("navigationType", Text),
+            ("destination", Any),
+            ("canIntercept", Flag),
+            ("userInitiated", Flag),
+            ("hashChange", Flag),
+            ("signal", Any),
+            ("formData", Any),
+            ("downloadRequest", Any),
+            ("info", Any),
+            ("hasUAVisualTransition", Flag),
+            ("sourceElement", Any),
+            ("intercept", Method(0)),
+            ("scroll", Method(0)),
+        ],
+    },
+    EventInterface {
+        name: "NavigationCurrentEntryChangeEvent",
+        parent: "Event",
+        members: &[("navigationType", Any), ("from", Any)],
     },
     EventInterface {
         name: "HashChangeEvent",
@@ -568,6 +592,14 @@ impl EventRecord {
 
     pub(super) fn bubbles(&self) -> bool {
         self.meta.borrow().bubbles
+    }
+
+    pub(super) fn is_trusted(&self) -> bool {
+        self.trusted
+    }
+
+    pub(super) fn is_dispatching(&self) -> bool {
+        self.state.borrow().dispatching
     }
 
     pub(super) fn canceled(&self) -> bool {
@@ -1094,6 +1126,7 @@ impl ScriptRuntime {
         self.sockets.states.retain(|id, _| live.contains_key(id));
         self.notices.retain(|id| live.contains_key(id));
         self.animations.retain(|id| live.contains_key(&id));
+        self.navigation.prune(|id| live.contains_key(id));
         self.prune_audio();
         self.prune_media_recorder();
         #[cfg(feature = "media")]
@@ -1787,6 +1820,8 @@ impl ScriptRuntime {
             }
         }
         match (name, member.access) {
+            ("intercept", EventAccess::Call) => self.intercept_navigation(&event, first),
+            ("scroll", EventAccess::Call) => self.scroll_navigation(&event),
             ("preventDefault", EventAccess::Call) => {
                 self.cancel_event(&event);
                 Ok(Value::Undefined)
@@ -2002,6 +2037,26 @@ impl ScriptRuntime {
                 runtime.get_property(&init, name)
             }
         };
+        let required: &[(&str, &str, &str)] = match interface {
+            "NavigateEvent" => &[
+                ("destination", "NavigateEventInit", "NavigationDestination"),
+                ("signal", "NavigateEventInit", "AbortSignal"),
+            ],
+            "NavigationCurrentEntryChangeEvent" => &[(
+                "from",
+                "NavigationCurrentEntryChangeEventInit",
+                "NavigationHistoryEntry",
+            )],
+            _ => &[],
+        };
+        for (member, dictionary, class) in required {
+            let value = read(self, member)?;
+            if !self.navigation_value_is(class, &value) {
+                return Err(self.type_error(format!(
+                    "Failed to construct '{interface}': Failed to read the '{member}' property from '{dictionary}': Failed to convert value to '{class}'."
+                )));
+            }
+        }
         let bubbles = read(self, "bubbles")?.truthy();
         let cancelable = read(self, "cancelable")?.truthy();
         let composed = read(self, "composed")?.truthy();
@@ -2040,6 +2095,13 @@ impl ScriptRuntime {
                 .find(|candidate| candidate.name == *name)
                 .map(|definition| definition.parent)
         });
+        if interface == "NavigateEvent" {
+            let mut fields = event.fields.borrow_mut();
+            fields
+                .entry("navigationType".to_string())
+                .or_insert(Value::String("push".into()));
+            fields.entry("info".to_string()).or_insert(Value::Undefined);
+        }
         if interface == "PointerEvent" {
             for key in ["coalescedEvents", "predictedEvents"] {
                 let list = read(self, key)?;

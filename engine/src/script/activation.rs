@@ -307,7 +307,10 @@ impl ScriptRuntime {
         let form = self.document.borrow().form_owner(node);
         if let Some(form) = form {
             if self.is_submit_button(node) {
-                self.request_submit(form, Some(node))?;
+                self.navigation.by_user = trusted;
+                let submitted = self.request_submit(form, Some(node));
+                self.navigation.by_user = false;
+                submitted?;
             } else if self.button_type(node).as_deref() == Some("reset") {
                 self.reset_form(form)?;
             }
@@ -318,13 +321,14 @@ impl ScriptRuntime {
                     let blank = element
                         .attr("target")
                         .is_some_and(|target| target.trim().eq_ignore_ascii_case("_blank"));
-                    Some((element.attr("href")?.to_string(), blank))
+                    let download = element.attr("download").map(str::to_string);
+                    Some((element.attr("href")?.to_string(), blank, download))
                 })
             })
             .flatten()
             .flatten();
         if !self.is_leaving()
-            && let Some((reference, blank)) = link
+            && let Some((reference, blank, download)) = link
         {
             if blank && self.web_mode {
                 self.queue_navigation(NavigationRequest::Open {
@@ -332,7 +336,13 @@ impl ScriptRuntime {
                     background: false,
                 });
             } else {
-                self.request_location_navigation(reference, false)?;
+                self.navigation.next.source = Some(node);
+                self.navigation.next.download = download;
+                self.navigation.by_user = trusted;
+                let requested = self.request_location_navigation(reference, false);
+                self.navigation.by_user = false;
+                self.navigation.next = Default::default();
+                requested?;
             }
         }
         Ok(false)

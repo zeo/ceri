@@ -327,6 +327,8 @@ pub(super) enum ObjectClass {
     XPath(Rc<super::xpath::XPathObject>),
     // a Typed OM value, variable reference, numeric array or style property map
     StyleOm(Rc<super::typed_om::StyleOm>),
+    // a NavigationDestination, NavigationTransition or NavigationActivation and its fields
+    Navigation(Rc<(super::navigation_api::NavigationShape, ObjectHandle)>),
     // a WebGL context, one of its objects, or an extension, active info or precision format
     WebGl(Rc<super::webgl::GlObject>),
     // a value of one of the Temporal types

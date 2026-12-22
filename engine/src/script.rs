@@ -47,6 +47,8 @@ mod json;
 mod markup;
 mod matrices;
 mod messaging;
+mod navigation_api;
+pub(crate) use navigation_api::EntryRecord;
 mod navigator_apis;
 mod netfetch;
 mod traversal;
@@ -1791,6 +1793,7 @@ pub struct ScriptRuntime {
     // how many of its tasks are still to run, the last of which fires
     toggles: HashMap<NodeId, (bool, usize, Option<NodeId>)>,
     closers: close_watchers::Closers,
+    navigation: navigation_api::Navigation,
     // the open dialog the last press landed in
     pressed_dialog: Option<NodeId>,
     // the element under the pointer, for :hover in script's selector matching
@@ -2765,11 +2768,28 @@ impl Drop for WorkerData {
 
 // what a page kept with a history entry, able to outlive the document that made it
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HistoryState(CloneValue);
+pub(crate) struct HistoryState {
+    // what pushState was given
+    classic: CloneValue,
+    // what the Navigation API was given
+    navigation: CloneValue,
+    key: String,
+    id: String,
+}
 
 impl Default for HistoryState {
     fn default() -> Self {
-        Self(CloneValue::Null)
+        let uuid = || {
+            let mut bytes = [0; 16];
+            fill_random(&mut bytes).expect("system random source");
+            uuid_v4(bytes)
+        };
+        Self {
+            classic: CloneValue::Null,
+            navigation: CloneValue::Undefined,
+            key: uuid(),
+            id: uuid(),
+        }
     }
 }
 
@@ -2778,6 +2798,7 @@ pub(crate) enum NavigationRequest {
     Navigate {
         reference: String,
         replace_history: bool,
+        state: HistoryState,
     },
     Submit {
         request: ResourceRequest,
@@ -2790,8 +2811,15 @@ pub(crate) enum NavigationRequest {
         reference: String,
         state: HistoryState,
     },
+    // the entry's navigation state changed where it is
+    UpdateEntry {
+        entry: navigation_api::EntryRecord,
+    },
     Traverse {
         delta: isize,
+    },
+    TraverseTo {
+        key: String,
     },
     Open {
         reference: String,
@@ -3265,6 +3293,7 @@ impl ScriptRuntime {
             popovers: Vec::new(),
             toggles: HashMap::default(),
             closers: close_watchers::Closers::default(),
+            navigation: navigation_api::Navigation::default(),
             pressed_dialog: None,
             hovered_node: None,
             history_activation: false,
@@ -3429,6 +3458,7 @@ impl ScriptRuntime {
             .borrow_mut()
             .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
         self.visual_viewport = Some(self.new_event_target(prototype));
+        self.create_navigation();
         let prototype = self.intrinsics.navigator_apis.media_devices.clone();
         self.media_devices = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.service_workers.clone();
@@ -5871,10 +5901,12 @@ impl ScriptRuntime {
     // a page already on its way elsewhere skips the default action of what sent it there
     fn is_leaving(&self) -> bool {
         self.pending_navigation.is_some()
-            || self
-                .pending_history
-                .iter()
-                .any(|request| matches!(request, NavigationRequest::Traverse { .. }))
+            || self.pending_history.iter().any(|request| {
+                matches!(
+                    request,
+                    NavigationRequest::Traverse { .. } | NavigationRequest::TraverseTo { .. }
+                )
+            })
     }
 
     pub(crate) fn take_navigation_request(&mut self) -> Option<NavigationRequest> {
@@ -5892,7 +5924,7 @@ impl ScriptRuntime {
 
     pub(crate) fn set_history_state(&mut self, state: &HistoryState) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        self.history.borrow_mut().state = state.0.clone().into_value()?;
+        self.history.borrow_mut().state = state.classic.clone().into_value()?;
         Ok(())
     }
 
@@ -5954,28 +5986,6 @@ impl ScriptRuntime {
         Ok(dispatch.handled)
     }
 
-    // moves the document to a url and state at once and has the host record the entry
-    fn update_history(
-        &mut self,
-        url: AppUrl,
-        state: HistoryState,
-        replace: bool,
-    ) -> Result<(), ScriptError> {
-        self.set_history_state(&state)?;
-        let reference = url.to_string();
-        self.set_location(url);
-        self.queue_navigation(if replace {
-            NavigationRequest::ReplaceState { reference, state }
-        } else {
-            let mut history = self.history.borrow_mut();
-            history.index += 1;
-            history.length = history.index + 1;
-            drop(history);
-            NavigationRequest::PushState { reference, state }
-        });
-        Ok(())
-    }
-
     // pushState and replaceState: the state is cloned and the url must stay on the document's
     // own site, for the origin is read from it
     fn call_history_state(
@@ -5990,7 +6000,10 @@ impl ScriptRuntime {
                 arguments.len()
             )));
         };
-        let state = HistoryState(clone_for_storage(&state.resolve())?);
+        let state = HistoryState {
+            classic: clone_for_storage(&state.resolve())?,
+            ..HistoryState::default()
+        };
         let current = self.location.borrow().clone();
         let url = match rest.first().map(Value::resolve) {
             None | Some(Value::Undefined | Value::Null) => current,
@@ -5999,19 +6012,11 @@ impl ScriptRuntime {
                 if reference.is_empty() {
                     current
                 } else {
-                    let site = |url: &crate::weburl::Url| {
-                        (
-                            url.scheme().to_string(),
-                            url.username().to_string(),
-                            url.password().to_string(),
-                            url.host(),
-                        )
-                    };
                     let own = crate::weburl::Url::parse(&current.to_string(), None);
                     let target = self.resolve_document_url(&reference);
                     let shown = target.as_ref().map_or(reference, ToString::to_string);
                     match current.resolve(&shown) {
-                        Ok(url) if own.as_ref().map(site) == target.as_ref().map(site) => url,
+                        Ok(url) if navigation_api::same_site(own.as_ref(), target.as_ref()) => url,
                         _ => {
                             return Err(self.throw_value(dom_exception(
                                 "SecurityError",
@@ -6025,7 +6030,17 @@ impl ScriptRuntime {
                 }
             }
         };
-        self.update_history(url, state, replace)?;
+        if self.fire_navigate(navigation_api::Proposal {
+            kind: if replace { "replace" } else { "push" },
+            url: url.clone(),
+            same_document: true,
+            classic: true,
+            cancelable: true,
+            state: state.clone(),
+        })? {
+            self.update_history(url, state, replace)?;
+            self.commit_same_document()?;
+        }
         Ok(Value::Undefined)
     }
 
@@ -6054,19 +6069,33 @@ impl ScriptRuntime {
         {
             return Ok(());
         }
-        if reference.contains('#') {
-            let current = self.location.borrow().clone();
+        let state = self.next_entry_state();
+        let current = self.location.borrow().clone();
+        let mut replace_history = replace_history;
+        if let Ok(url) = current.resolve(&reference) {
             let without_fragment =
                 |url: &AppUrl| url.with_query_fragment(url.query(), "").to_string();
-            if let Ok(url) = current.resolve(&reference)
-                && without_fragment(&url) == without_fragment(&current)
-            {
-                return self.navigate_to_fragment(&current, &url, replace_history);
+            let same_document =
+                reference.contains('#') && without_fragment(&url) == without_fragment(&current);
+            replace_history |= self.replaces_entry(&url);
+            if !self.fire_navigate(navigation_api::Proposal {
+                kind: if replace_history { "replace" } else { "push" },
+                url: url.clone(),
+                same_document,
+                classic: false,
+                cancelable: true,
+                state: state.clone(),
+            })? {
+                return Ok(());
+            }
+            if same_document {
+                return self.navigate_to_fragment(&current, &url, replace_history, state);
             }
         }
         self.queue_navigation(NavigationRequest::Navigate {
             reference,
             replace_history,
+            state,
         });
         Ok(())
     }
@@ -6079,10 +6108,11 @@ impl ScriptRuntime {
         current: &AppUrl,
         url: &AppUrl,
         replace_history: bool,
+        state: HistoryState,
     ) -> Result<(), ScriptError> {
         let (old, new) = (current.to_string(), url.to_string());
-        let replace = replace_history || old == new;
-        self.update_history(url.clone(), HistoryState::default(), replace)?;
+        self.update_history(url.clone(), state, replace_history)?;
+        self.commit_same_document()?;
         self.scroll_to_fragment()?;
         self.dispatch_popstate()?;
         if old != new {
@@ -6092,13 +6122,19 @@ impl ScriptRuntime {
     }
 
     // a history step between two entries of this document whose fragments differ
-    pub(crate) fn traverse_to_fragment(&mut self, old: &AppUrl) -> Result<(), ScriptError> {
+    pub(crate) fn traverse_to_fragment(
+        &mut self,
+        old: &AppUrl,
+        scrolls: bool,
+    ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let new = self.location.borrow().clone();
         if old.fragment() == new.fragment() {
             return Ok(());
         }
-        self.scroll_to_fragment()?;
+        if scrolls {
+            self.scroll_to_fragment()?;
+        }
         let page = |url: &AppUrl| url.to_string().split('#').next().map(str::to_string);
         if page(old) != page(&new) {
             return Ok(());
@@ -6133,7 +6169,14 @@ impl ScriptRuntime {
         };
         self.target_element = target;
         if let Some(node) = target {
-            return self.scroll_into_view(node, &Value::Undefined);
+            self.scroll_into_view(node, &Value::Undefined)?;
+            // focus follows to the target, or leaves what had it
+            if self.is_focusable(node) {
+                self.focus_node(node)?;
+            } else {
+                self.blur_focused()?;
+            }
+            return Ok(());
         }
         if fragment.is_empty() || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top")) {
             let root = self.document.borrow().root();
@@ -6154,12 +6197,13 @@ impl ScriptRuntime {
         match request {
             NavigationRequest::PushState { .. }
             | NavigationRequest::ReplaceState { .. }
+            | NavigationRequest::UpdateEntry { .. }
+            | NavigationRequest::TraverseTo { .. }
+            | NavigationRequest::Open { .. }
             | NavigationRequest::Traverse { delta: ..=-1 | 1.. } => {
                 self.pending_history.push(request)
             }
-            _ => {
-                self.pending_navigation.get_or_insert(request);
-            }
+            _ => self.pending_navigation = Some(request),
         }
     }
 
@@ -6302,6 +6346,7 @@ impl ScriptRuntime {
             "innerWidth" => Ok(Value::Number(self.viewport.width as f64)),
             "innerHeight" => Ok(Value::Number(self.viewport.height as f64)),
             "performance" => Ok(self.performance.clone()),
+            "navigation" => Ok(self.navigation_object()),
             "visualViewport" => Ok(self
                 .visual_viewport
                 .clone()
@@ -8466,7 +8511,6 @@ impl ScriptRuntime {
             "launchQueue",
             "locationbar",
             "menubar",
-            "navigation",
             "offscreenBuffering",
             "personalbar",
             "queryLocalFonts",
@@ -11023,6 +11067,7 @@ impl ScriptRuntime {
                 };
                 url.with_query_fragment(query, url.fragment().to_string())
             };
+            self.navigation.next.source = Some(submitter.unwrap_or(node));
             self.request_location_navigation(url.to_string(), false)?;
         } else {
             let (body, content_type) = match enctype.as_str() {
@@ -11038,9 +11083,20 @@ impl ScriptRuntime {
             };
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_string(), content_type);
-            let request = ResourceRequest::new(url, "POST", headers, body)
+            let request = ResourceRequest::new(url.clone(), "POST", headers, body)
                 .map_err(|error| runtime_error(error.to_string()))?;
-            self.queue_navigation(NavigationRequest::Submit { request });
+            self.navigation.next.source = Some(submitter.unwrap_or(node));
+            self.navigation.next.form_data = Some(Value::FormData(form_data));
+            if self.fire_navigate(navigation_api::Proposal {
+                kind: "push",
+                url,
+                same_document: false,
+                classic: false,
+                cancelable: true,
+                state: HistoryState::default(),
+            })? {
+                self.queue_navigation(NavigationRequest::Submit { request });
+            }
         }
         Ok(())
     }
@@ -11833,7 +11889,7 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::LocationReload => {
-                self.queue_navigation(NavigationRequest::Traverse { delta: 0 });
+                self.reload()?;
                 Ok(Value::Undefined)
             }
             Builtin::LocationToString => {
@@ -11860,7 +11916,11 @@ impl ScriptRuntime {
                 }
                 let delta = isize::try_from(delta as i128)
                     .map_err(|_| runtime_error("history.go offset is out of range"))?;
-                self.queue_navigation(NavigationRequest::Traverse { delta });
+                if delta == 0 {
+                    self.reload()?;
+                } else {
+                    self.queue_navigation(NavigationRequest::Traverse { delta });
+                }
                 Ok(Value::Undefined)
             }
             Builtin::ElementFocus(handle) => {
@@ -21381,6 +21441,7 @@ impl ScriptRuntime {
             popovers: _,
             toggles: _,
             closers: _,
+            navigation: _,
             pressed_dialog: _,
             hovered_node: _,
             history_activation: _,
@@ -21659,6 +21720,7 @@ impl ScriptRuntime {
             tracer.mark_object(handle.clone());
         }
         self.closers.trace(tracer);
+        self.navigation.trace(tracer);
         for record in self.observers.values() {
             record.trace(tracer);
         }
@@ -28879,13 +28941,14 @@ mod tests {
                 "https://app.ceri.invalid/docs/index.html?mode=lab#top|/docs/index.html|?mode=lab|#top|https://app.ceri.invalid",
             )
         );
-        assert_eq!(
+        assert!(matches!(
             runtime.take_navigation_request(),
             Some(NavigationRequest::Navigate {
-                reference: "../next.html".to_string(),
+                reference,
                 replace_history: true,
-            })
-        );
+                ..
+            }) if reference == "../next.html"
+        ));
     }
 
     #[test]

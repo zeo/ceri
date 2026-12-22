@@ -169,6 +169,7 @@ pub(super) enum Native {
     Channel(super::broadcast::ChannelMember),
     ChannelConstructor,
     Watcher(super::close_watchers::WatcherMember),
+    Navigation(super::navigation_api::NavigationMember),
     WatcherConstructor,
     // the messages posted on broadcast channels since the last task go out
     ChannelDeliver,
@@ -789,6 +790,7 @@ pub(super) struct Intrinsics {
     pub(super) notices: super::notifications::NoticeInterfaces,
     pub(super) channels: super::broadcast::ChannelInterfaces,
     pub(super) watchers: super::close_watchers::WatcherInterfaces,
+    pub(super) navigation: super::navigation_api::NavigationInterfaces,
     pub(super) readers: super::filereader::ReaderInterfaces,
     pub(super) ports: super::messaging::PortInterfaces,
     pub(super) traversal: super::traversal::TraversalInterfaces,
@@ -1254,6 +1256,7 @@ struct DomWebApiIntrinsics {
     notices: super::notifications::NoticeInterfaces,
     channels: super::broadcast::ChannelInterfaces,
     watchers: super::close_watchers::WatcherInterfaces,
+    navigation: super::navigation_api::NavigationInterfaces,
     readers: super::filereader::ReaderInterfaces,
     traversal: super::traversal::TraversalInterfaces,
     helpers: super::iterator_helpers::HelperInterfaces,
@@ -3001,6 +3004,12 @@ fn init_dom_web_apis(
     let notices = super::notifications::create(build, &dom.prototype("EventTarget"), globals);
     let channels = super::broadcast::create(build, &dom.prototype("EventTarget"), globals);
     let watchers = super::close_watchers::create(build, &dom.prototype("EventTarget"), globals);
+    let navigation = super::navigation_api::create(
+        build,
+        object_prototype,
+        &dom.prototype("EventTarget"),
+        globals,
+    );
     let readers = super::filereader::create(build, &dom.prototype("EventTarget"), globals);
     let traversal = super::traversal::create(build, object_prototype, globals);
     let helpers = super::iterator_helpers::create(build, iterator_prototype, globals);
@@ -3024,6 +3033,7 @@ fn init_dom_web_apis(
         notices,
         channels,
         watchers,
+        navigation,
         readers,
         traversal,
         helpers,
@@ -3311,6 +3321,7 @@ fn create_intrinsics_inner(
         notices: dom_web.notices,
         channels: dom_web.channels,
         watchers: dom_web.watchers,
+        navigation: dom_web.navigation,
         readers: dom_web.readers,
         ports: platform.ports,
         traversal: dom_web.traversal,
@@ -4790,6 +4801,7 @@ impl ScriptRuntime {
             Native::UrlPattern(member) => self.call_url_pattern(*member, this, arguments),
             Native::XPath(member) => self.call_xpath(*member, this, arguments),
             Native::StyleOm(member) => self.call_style_om(*member, this, arguments),
+            Native::Navigation(member) => self.call_navigation(*member, this, arguments),
             Native::WebGl(member) => self.call_webgl(*member, this, arguments),
             Native::Temporal(member) => self.call_temporal(*member, this, arguments),
             Native::PerfObserver(member) => self.call_perf_observer(*member, this, arguments),
