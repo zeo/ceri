@@ -220,8 +220,9 @@ impl ScriptRuntime {
                 let bitmap = self
                     .canvas_bitmap(node)
                     .unwrap_or_else(|| Bitmap::new(width, height));
+                let tainted = self.source_is_tainted(&this);
                 self.reset_canvas(node);
-                Ok(self.image_bitmap_object(bitmap))
+                Ok(self.image_bitmap_object(bitmap, tainted))
             }
         }
     }

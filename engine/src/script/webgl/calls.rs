@@ -3871,6 +3871,12 @@ impl ScriptRuntime {
                 return Ok(Value::Undefined);
             }
             _ => {
+                if self.source_is_tainted(&source) {
+                    return Err(self.throw_value(dom_exception(
+                        "SecurityError",
+                        "The image element contains cross-origin data, and may not be loaded.",
+                    )));
+                }
                 let Some((source_width, source_height, rows)) = self.texture_source(&source)?
                 else {
                     return Ok(Value::Undefined);

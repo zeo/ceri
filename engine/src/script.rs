@@ -12029,6 +12029,12 @@ impl ScriptRuntime {
             }
             #[cfg(feature = "media")]
             Builtin::CanvasCaptureStream(handle) => {
+                if self.source_is_tainted(&Value::Element(handle.clone())) {
+                    return Err(self.throw_value(dom_exception(
+                        "SecurityError",
+                        "Failed to execute 'captureStream' on 'HTMLCanvasElement': Canvas is not origin-clean.",
+                    )));
+                }
                 Ok(Value::Object(self.new_canvas_media_stream(handle.id)))
             }
             #[cfg(not(feature = "media"))]
@@ -16339,7 +16345,10 @@ fn unwrap_acyclic_clone(table: &mut [CloneValue], value: CloneValue) -> CloneVal
 }
 
 fn data_clone_error(message: impl Into<String>) -> ScriptError {
-    runtime_error(format!("DataCloneError: {}", message.into()))
+    ScriptError {
+        name: "DataCloneError".to_string(),
+        ..runtime_error(message)
+    }
 }
 
 enum TransferItem {
@@ -16357,7 +16366,7 @@ fn detach_buffers(items: Vec<TransferItem>) {
                 buffer.detached = true;
             }
             TransferItem::ImageBitmap(bitmap) => {
-                bitmap.borrow_mut().take();
+                bitmap.pixels.borrow_mut().take();
             }
         }
     }
@@ -16421,7 +16430,12 @@ impl ScriptRuntime {
                             "Value at index {index} does not have a transferable type"
                         )));
                     };
-                    if bitmap.borrow().is_none() {
+                    if bitmap.tainted {
+                        return Err(data_clone_error(format!(
+                            "ImageBitmap at index {index} contains cross-origin data"
+                        )));
+                    }
+                    if bitmap.pixels.borrow().is_none() {
                         return Err(data_clone_error(format!(
                             "ImageBitmap at index {index} is already detached"
                         )));
@@ -16594,7 +16608,12 @@ fn clone_object_class(
             CloneValue::BoxedBigInt(clone_text(&n.to_string_radix(10), context, "BigInt")?)
         }
         ObjectClass::ImageBitmap(held) => {
-            let borrowed = held.borrow();
+            if held.tainted {
+                return Err(data_clone_error(
+                    "An ImageBitmap with cross-origin data could not be cloned",
+                ));
+            }
+            let borrowed = held.pixels.borrow();
             let Some(bitmap) = borrowed.as_ref() else {
                 return Err(data_clone_error(
                     "An ImageBitmap is detached and could not be cloned",
@@ -16902,11 +16921,7 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
             height,
             pixels,
         } => Value::Object(new_object(JsObject::with_class(ObjectClass::ImageBitmap(
-            Rc::new(RefCell::new(Some(canvas::Bitmap::from_raw(
-                *width,
-                *height,
-                pixels.clone(),
-            )))),
+            canvas::HeldBitmap::readable(canvas::Bitmap::from_raw(*width, *height, pixels.clone())),
         )))),
         CloneValue::TypedArray(kind, bytes) => {
             let end = bytes.len();
@@ -17143,9 +17158,7 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
             height,
             pixels,
         } => Value::Object(new_object(JsObject::with_class(ObjectClass::ImageBitmap(
-            Rc::new(RefCell::new(Some(canvas::Bitmap::from_raw(
-                width, height, pixels,
-            )))),
+            canvas::HeldBitmap::readable(canvas::Bitmap::from_raw(width, height, pixels)),
         )))),
         _ => Value::Undefined,
     })
@@ -31353,7 +31366,7 @@ mod tests {
             clone_for_storage(&shared)
                 .expect_err("a shared buffer is not stored")
                 .message,
-            "DataCloneError: A SharedArrayBuffer cannot be stored"
+            "A SharedArrayBuffer cannot be stored"
         );
     }
 
@@ -31645,7 +31658,7 @@ mod tests {
             try {
                 structuredClone(unshared);
             } catch (error) {
-                seen.push(error.message.includes("DataCloneError: value is not cloneable"));
+                seen.push(error.name === "DataCloneError" && error.message === "value is not cloneable");
             }
             show();
             "#
@@ -31777,9 +31790,9 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "DataCloneError: value is not cloneable|true|0|1,2,3|false|\
-                 DataCloneError: An ArrayBuffer is detached and could not be cloned|\
-                 DataCloneError: ArrayBuffer at index 1 is a duplicate of an earlier ArrayBuffer",
+                "value is not cloneable|true|0|1,2,3|false|\
+                 An ArrayBuffer is detached and could not be cloned|\
+                 ArrayBuffer at index 1 is a duplicate of an earlier ArrayBuffer",
             )
         );
     }

@@ -3807,7 +3807,7 @@ fn structured_clone_handles_cycles_shared_buffers_regexp_dataview_and_rejects_in
               () => structuredClone(new Proxy({}, {})),
               () => structuredClone(imm, { transfer: [imm] }),
             ].map((fn) => {
-              try { fn(); return "ok"; } catch (e) { return e.message.startsWith("DataCloneError:") ? "DataCloneError" : e.name; }
+              try { fn(); return "ok"; } catch (e) { return e instanceof DOMException && e.code === 25 ? e.name : "wrong " + e.name; }
             });
 
             console.log([
@@ -3989,7 +3989,7 @@ fn structured_clone_separates_object_and_array_pools_and_rejects_sab_transfer() 
               const sab = new SharedArrayBuffer(8);
               structuredClone(sab, { transfer: [sab] });
             } catch (e) {
-              sabTransferErr = e.message.startsWith("DataCloneError") ? "DataCloneError" : e.name;
+              sabTransferErr = e.name;
             }
 
             console.log([bad, edgeOk, sabTransferErr].join("|"));

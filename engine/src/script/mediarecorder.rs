@@ -1069,7 +1069,7 @@ impl ScriptRuntime {
             .map(|video| {
                 let shown = self
                     .track_is_enabled(video.track)
-                    .then(|| self.canvas_bitmap(video.canvas))
+                    .then(|| self.recordable_picture(video.canvas))
                     .flatten();
                 recorder_frame(shown.as_ref(), video.width, video.height, now)
             });

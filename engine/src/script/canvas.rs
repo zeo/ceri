@@ -353,6 +353,7 @@ pub(super) struct Pattern {
     bitmap: Bitmap,
     repeat: (bool, bool),
     transform: Cell<[f32; 6]>,
+    tainted: bool,
 }
 
 pub(super) type PatternHandle = Rc<Pattern>;
@@ -738,8 +739,22 @@ fn arc_points(
 // a picture for a WebGL upload: width, height and straight-alpha pixels from the top row
 pub(super) type TexturePixels = (u32, u32, Vec<[u8; 4]>);
 
-// the pixels of an ImageBitmap, gone once it is closed
-pub(crate) type ImageBitmapHandle = Rc<RefCell<Option<Bitmap>>>;
+// an ImageBitmap's pixels, gone once it is closed, and whether they came from another origin
+pub(crate) struct HeldBitmap {
+    pub(super) pixels: RefCell<Option<Bitmap>>,
+    pub(super) tainted: bool,
+}
+
+pub(crate) type ImageBitmapHandle = Rc<HeldBitmap>;
+
+impl HeldBitmap {
+    pub(super) fn readable(bitmap: Bitmap) -> ImageBitmapHandle {
+        Rc::new(Self {
+            pixels: RefCell::new(Some(bitmap)),
+            tainted: false,
+        })
+    }
+}
 
 pub(super) struct CanvasContextData {
     node: NodeId,
@@ -2858,6 +2873,7 @@ impl ScriptRuntime {
             _ => return false,
         };
         let mut context = context.borrow_mut();
+        context.tainted |= matches!(&paint, Paint::Pattern(pattern, _) if pattern.tainted);
         match property {
             "fillStyle" => context.state.fill_style = paint,
             _ => context.state.stroke_style = paint,
@@ -2896,6 +2912,7 @@ impl ScriptRuntime {
             bitmap,
             repeat,
             transform: Cell::new(IDENTITY),
+            tainted: self.source_is_tainted(&arguments[0]),
         });
         Ok(self.host_object(pattern_object(pattern), "CanvasPattern"))
     }
@@ -3549,6 +3566,7 @@ impl ScriptRuntime {
                 .ok()
                 .map(|image| Bitmap::from_image(&image))
         };
+        let tainted = self.source_is_tainted(&source);
         let mut bitmap = match &source {
             Value::Element(_) => self.canvas_source(&source).ok().flatten().map(|(b, _)| b),
             offscreen if Self::offscreen_element(offscreen).is_some() => {
@@ -3564,7 +3582,7 @@ impl ScriptRuntime {
                     super::object::ObjectClass::ImageBitmap(h) => h.clone(),
                     _ => unreachable!(),
                 };
-                held.borrow().clone()
+                held.pixels.borrow().clone()
             }
             Value::Blob(blob) => decoded(&blob.bytes, &blob.mime_type),
             Value::File(file) => decoded(&file.bytes, &file.mime_type),
@@ -3647,7 +3665,7 @@ impl ScriptRuntime {
             }
         }
         Ok(Value::Promise(match bitmap {
-            Some(bitmap) => self.fulfilled_promise(self.image_bitmap_object(bitmap)),
+            Some(bitmap) => self.fulfilled_promise(self.image_bitmap_object(bitmap, tainted)),
             None => self.rejected_promise_value(dom_exception(
                 "InvalidStateError",
                 "The source image could not be decoded.",
@@ -3728,8 +3746,11 @@ impl ScriptRuntime {
     }
 
     // an ImageBitmap holding pixels until it is closed or transferred
-    pub(super) fn image_bitmap_object(&self, bitmap: Bitmap) -> Value {
-        let held = Rc::new(RefCell::new(Some(bitmap)));
+    pub(super) fn image_bitmap_object(&self, bitmap: Bitmap, tainted: bool) -> Value {
+        let held = Rc::new(HeldBitmap {
+            pixels: RefCell::new(Some(bitmap)),
+            tainted,
+        });
         let obj = new_object(JsObject::with_class(
             super::object::ObjectClass::ImageBitmap(held),
         ));
@@ -3754,13 +3775,13 @@ impl ScriptRuntime {
         };
         match member {
             super::realm::Native::ImageBitmapWidth => Ok(Value::Number(f64::from(
-                held.borrow().as_ref().map_or(0, |b| b.width),
+                held.pixels.borrow().as_ref().map_or(0, |b| b.width),
             ))),
             super::realm::Native::ImageBitmapHeight => Ok(Value::Number(f64::from(
-                held.borrow().as_ref().map_or(0, |b| b.height),
+                held.pixels.borrow().as_ref().map_or(0, |b| b.height),
             ))),
             super::realm::Native::ImageBitmapClose => {
-                held.borrow_mut().take();
+                held.pixels.borrow_mut().take();
                 Ok(Value::Undefined)
             }
             _ => unreachable!(),
@@ -3834,7 +3855,7 @@ impl ScriptRuntime {
                 _ => None,
             };
             if let Some(held) = held {
-                let Some(bitmap) = held.borrow().clone() else {
+                let Some(bitmap) = held.pixels.borrow().clone() else {
                     return Err(self.throw_value(dom_exception(
                         "InvalidStateError",
                         "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image source is detached.",
@@ -3920,10 +3941,7 @@ impl ScriptRuntime {
             )));
         }
         let source = self.canvas_source(&arguments[0])?;
-        let taints = match &arguments[0] {
-            Value::Element(handle) => self.taints_canvas(handle.id),
-            _ => false,
-        };
+        let taints = self.source_is_tainted(&arguments[0]);
         let Some(numbers) = self.canvas_numbers("drawImage", &arguments[1..], count - 1)? else {
             return Ok(());
         };
@@ -3968,10 +3986,32 @@ impl ScriptRuntime {
         is_html(&document, node, "canvas").then(|| canvas_size(&document, node))
     }
 
+    // what a canvas shows, nothing while it holds pixels the page must not read
+    pub(super) fn recordable_picture(&self, node: NodeId) -> Option<Bitmap> {
+        (!self.taints_canvas(node))
+            .then(|| self.canvas_bitmap(node))
+            .flatten()
+    }
+
+    // whether a picture source holds pixels the page must not read
+    pub(super) fn source_is_tainted(&self, source: &Value) -> bool {
+        if let Value::Object(object) = source
+            && let super::object::ObjectClass::ImageBitmap(held) = &object.borrow().class
+        {
+            return held.tainted;
+        }
+        match source {
+            Value::Element(handle) => self.taints_canvas(handle.id),
+            other => {
+                Self::offscreen_element(other).is_some_and(|handle| self.taints_canvas(handle.id))
+            }
+        }
+    }
+
     // whether drawing the element leaves a canvas unreadable: a tainted canvas does, and so
     // does an image or a video of another origin that was not asked for with cors, which
     // only the app's own files answer
-    pub(super) fn taints_canvas(&self, node: NodeId) -> bool {
+    fn taints_canvas(&self, node: NodeId) -> bool {
         if let Some(context) = self.canvas_contexts.get(&node) {
             return context.borrow().tainted;
         }
@@ -5123,6 +5163,81 @@ mod tests {
         assert_eq!(
             runtime.document.borrow().attribute(body, "title").unwrap(),
             "CanvasRenderingContext2D save,red TypeError,TypeError mark OffscreenCanvasRenderingContext2D|mine|true|7|#000000"
+        );
+    }
+
+    #[test]
+    fn copies_of_a_tainted_canvas_stay_unreadable() {
+        let document = crate::dom::Document::parse(
+            r#"<html><body><canvas id="from" width="2" height="2"></canvas></body></html>"#,
+        )
+        .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const from = document.getElementById("from");
+                const offscreen = new OffscreenCanvas(2, 2);
+                from.getContext("2d"); offscreen.getContext("2d");
+                const log = [];
+                const attempt = (name, act) => {
+                    try { act(); log.push(name + ":ok") } catch (error) { log.push(name + ":" + error.name) }
+                };
+                const drawn = (name, draw) => {
+                    const context = new OffscreenCanvas(2, 2).getContext("2d");
+                    attempt(name, () => { draw(context); context.getImageData(0, 0, 1, 1) });
+                };
+                const run = async () => {
+                    const bitmap = await createImageBitmap(from);
+                    const again = await createImageBitmap(bitmap);
+                    drawn("bitmap", c => c.drawImage(bitmap, 0, 0));
+                    drawn("again", c => c.drawImage(again, 0, 0));
+                    drawn("pattern", c => { c.fillStyle = c.createPattern(from, "repeat") });
+                    attempt("clone", () => structuredClone(bitmap));
+                    attempt("move", () => structuredClone(bitmap, {transfer: [bitmap]}));
+                    offscreen.getContext("2d").drawImage(from, 0, 0);
+                    drawn("offscreen", c => c.drawImage(offscreen, 0, 0));
+                    const moved = offscreen.transferToImageBitmap();
+                    drawn("moved", c => c.drawImage(moved, 0, 0));
+                    drawn("emptied", c => c.drawImage(offscreen, 0, 0));
+                    console.log(log.join(" "));
+                };
+                run();
+                "#,
+            )
+            .expect("clean script should run");
+        runtime.advance_time(1).expect("bitmaps should settle");
+        let node = document.borrow().find_element_by_id("from").expect("from");
+        runtime.canvas_context(node).borrow_mut().tainted = true;
+        runtime
+            .execute("log.length = 0; run()")
+            .expect("tainted script should run");
+        runtime.advance_time(1).expect("bitmaps should settle");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "bitmap:ok again:ok pattern:ok clone:ok move:ok offscreen:ok moved:ok emptied:ok",
+                "bitmap:SecurityError again:SecurityError pattern:SecurityError clone:DataCloneError move:DataCloneError offscreen:SecurityError moved:SecurityError emptied:ok",
+            ]
+        );
+        #[cfg(feature = "media")]
+        assert!(runtime.execute("from.captureStream()").is_err());
+        #[cfg(feature = "webcodecs")]
+        assert!(
+            runtime
+                .execute("new VideoFrame(from, {timestamp: 0})")
+                .is_err()
+        );
+        assert!(
+            runtime
+                .execute(
+                    r#"
+                    const gl = new OffscreenCanvas(2, 2).getContext("webgl");
+                    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, from);"#,
+                )
+                .is_err()
         );
     }
 

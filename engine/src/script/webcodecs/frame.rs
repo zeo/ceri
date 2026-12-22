@@ -650,7 +650,7 @@ impl ScriptRuntime {
         let Ok(pixels) = self.texture_source(source) else {
             return Err(self.throw_value(dom_exception("InvalidStateError", empty)));
         };
-        if node.is_some_and(|node| self.taints_canvas(node)) {
+        if self.source_is_tainted(source) {
             return Err(self.throw_value(dom_exception(
                 "SecurityError",
                 "Failed to construct 'VideoFrame': The image source holds cross-origin data.",
